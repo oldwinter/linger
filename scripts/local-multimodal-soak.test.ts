@@ -769,6 +769,165 @@ describe("scripts/local-multimodal-soak.mjs", () => {
   }, 20_000);
 });
 
+describe("soak preflight", () => {
+  it("runs the CLI through a symlink to the script directory", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "soak-link-"));
+    try {
+      const alias = path.join(dir, "scripts");
+      await symlink(path.dirname(scriptPath), alias, "junction");
+      const entry = path.join(alias, path.basename(scriptPath));
+      const run = (arg: string) =>
+        execFileAsync(process.execPath, [entry, arg], { windowsHide: true });
+      const help = await run("--help");
+      expect(help.stdout).toContain(
+        "Usage: node scripts/local-multimodal-soak",
+      );
+      await expect(run("--bad-option")).rejects.toMatchObject({ code: 1 });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates both outputs before discovery", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "soak-preflight-"));
+    const existing = path.join(dir, "existing.md");
+    const fresh = path.join(dir, "nested", "report.json");
+    const opts = parseArgs(["--gateway-url", "http://127.0.0.1:8000"]);
+    const request = vi.fn(async () => {
+      throw new Error("Unexpected discovery");
+    });
+    vi.stubGlobal("fetch", request);
+    const sampleVmStat = vi.fn(() => null);
+    const run = (jsonOut: string, markdownOut: string) =>
+      runMultimodalSoak({ ...opts, jsonOut, markdownOut }, { sampleVmStat });
+    try {
+      await writeFile(existing, "original");
+      await expect(run(fresh, existing)).rejects.toThrow(/already exists/);
+      await expect(run(fresh, fresh)).rejects.toThrow(/distinct/);
+      const parent = path.dirname(fresh);
+      await expect(run(fresh, parent)).rejects.toThrow(/distinct/);
+      await expect(run(path.join(existing, "file"), "")).rejects.toThrow(
+        /directory/,
+      );
+      expect(request).not.toHaveBeenCalled();
+      expect(sampleVmStat).not.toHaveBeenCalled();
+      expect(await readFile(existing, "utf8")).toBe("original");
+      await expect(readFile(fresh)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      vi.unstubAllGlobals();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("soak probe error budget", () => {
+  it.each([1, 2, 50])(
+    "counts %i failed exchanges per 50 attempts without scoring missing bodies",
+    async (failures) => {
+      const opts = parseArgs([
+        "--gateway-url",
+        "http://127.0.0.1:8000",
+        "--duration-sec",
+        "0.05",
+        "--target-pid",
+        "42",
+      ]);
+      const tree = computeProcessTreeMetrics("42 1 1024 Ss", opts.targetPids);
+      const caps = ["embedding", "audio_transcription", "audio_speech", "ocr"];
+      const data = caps.map((kind) => ({
+        id: kind,
+        linger: { kind, capabilities: { [kind]: true } },
+      }));
+      const wav = buildMinimalWavBuffer();
+      const counts = new Map<string, number>();
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"],
+      });
+      vi.stubGlobal("fetch", async (url: string) => {
+        const route = new URL(url).pathname;
+        if (route === "/v1/models") return Response.json({ data });
+        const attempt = (counts.get(route) ?? 0) + 1;
+        if (attempt > 50) throw new Error("Unexpected extra round");
+        counts.set(route, attempt);
+        if (attempt <= failures) {
+          if (route === "/v1/embeddings")
+            throw new TypeError("network", { cause: { code: "ECONNRESET" } });
+          if (route === "/v1/audio/transcriptions") return new Response("{");
+          if (route === "/v1/audio/speech")
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.error(new DOMException("read", "TimeoutError"));
+                },
+              }),
+            );
+          throw new DOMException("request", "TimeoutError");
+        }
+        if (route === "/v1/embeddings")
+          return Response.json({ data: [{ embedding: [1] }] });
+        if (route === "/v1/audio/speech") return new Response(wav);
+        return Response.json({ text: "", lines: [] });
+      });
+      try {
+        const { report, markdown } = await runMultimodalSoak(opts, {
+          sampleVmStat: () => null,
+          sampleProcessTree: () => {
+            vi.advanceTimersByTime(1);
+            return tree;
+          },
+        });
+        for (const key of ["embeddings", "asr", "tts", "ocr"] as const) {
+          expect(report.metrics[key]).toMatchObject({
+            total: 50,
+            ok: 50 - failures,
+            p50Ms: failures === 50 ? null : 0,
+          });
+        }
+        expect(report.metrics.asr.meanWer).toBeNull();
+        expect(report.metrics.ocr.meanCer).toBeNull();
+        expect(report.gates.embeddings).toBe(failures === 1 ? "pass" : "fail");
+        expect(report.gates.tts).toBe(report.gates.embeddings);
+        expect(report.gates.asr).toBe(failures === 1 ? "unmeasured" : "fail");
+        expect(report.gates.ocr).toBe(report.gates.asr);
+        expect(report.verdict).toBe(
+          failures === 1 ? "INCOMPLETE_UNMEASURED" : "FAIL",
+        );
+        expect(markdown).not.toContain("null ms");
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("propagates programming errors and caller cancellation", async () => {
+    const controller = new AbortController();
+    const probe = () =>
+      runAsrProbe(
+        "http://127.0.0.1:8000",
+        "",
+        "asr",
+        buildMinimalWavBuffer(),
+        "sample.wav",
+        0,
+        null,
+        false,
+        controller.signal,
+      );
+    const bug = new TypeError("unexpected input");
+    vi.stubGlobal("fetch", async () => {
+      throw bug;
+    });
+    try {
+      await expect(probe()).rejects.toBe(bug);
+      controller.abort();
+      await expect(probe()).rejects.toBe(controller.signal.reason);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("soak ledger inputs", () => {
   it.each([
     ["--mock", "--json-out", "--format", "json"],
@@ -777,6 +936,7 @@ describe("soak ledger inputs", () => {
     ["--mock", "--mode", "live", "--gateway-url", "http://localhost"],
     ["--mock", "--sigkill-count", "4"],
     ["--mock", "--chat-model", ""],
+    ["--mock", "--corpus-dir", "labels"],
   ])("rejects ambiguous options %#", (...args) => {
     expect(() => parseArgs(args)).toThrow();
   });
@@ -1070,6 +1230,8 @@ describe("soak sample contracts", () => {
             },
           ],
         });
+      expect(init.body).toBeInstanceOf(FormData);
+      expect(init.body.get("file").type).toBe("audio/wav");
       expect(init.body.get("response_format")).toBe("json");
       return Response.json({ text: "unit test" });
     });

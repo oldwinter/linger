@@ -5,7 +5,7 @@
  * Exercises available local Unified Gateway endpoints in mixed rotation:
  *   1. POST /v1/chat/completions (streaming SSE + intentional mid-stream cancel)
  *   2. POST /v1/embeddings
- *   3. POST /v1/audio/transcriptions (JSON transcription)
+ *   3. POST /v1/audio/transcriptions (multipart upload, JSON response)
  *   4. POST /v1/audio/speech (WAVE)
  *   5. POST /v1/ocr when advertised (multipart/form-data + json base64 + raw image/*)
  *
@@ -25,11 +25,17 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
 const GIB = 1024 ** 3;
@@ -190,8 +196,17 @@ function inside(root, file) {
   );
 }
 
+async function ledgerEntry(file) {
+  try {
+    return await lstat(file);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return null;
+  }
+}
+
 // Treat the configured output roots as anchors (macOS /tmp can itself be an alias).
-export async function writeLedger(output, text) {
+async function ledgerDestination(output, writing) {
   const file = path.resolve(output);
   const root = [process.cwd(), path.resolve(os.tmpdir())].find((dir) =>
     inside(dir, file),
@@ -225,14 +240,28 @@ export async function writeLedger(output, text) {
     .split(path.sep)
     .filter(Boolean)) {
     parent = path.join(parent, part);
-    try {
-      await mkdir(parent, { mode: 0o700 });
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
+    if (writing) {
+      try {
+        await mkdir(parent, { mode: 0o700 });
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+      }
+    } else {
+      const entry = await ledgerEntry(parent);
+      if (!entry) break;
+      if (!entry.isDirectory())
+        throw new Error("Ledger parent must be a directory");
     }
     if ((await realpath(parent)) !== parent)
       throw new Error("Ledger parent must not be an alias");
   }
+  if (!writing && (await ledgerEntry(destination)))
+    throw new Error("Ledger output already exists");
+  return destination;
+}
+
+export async function writeLedger(output, text) {
+  const destination = await ledgerDestination(output, true);
   await writeFile(destination, text, { flag: "wx", mode: 0o600 });
 }
 
@@ -530,6 +559,8 @@ export function parseArgs(argv) {
     opts.gatewayUrl = validateLoopbackGatewayUrl(opts.gatewayUrl);
   } else if (opts.targetPids.length > 0) {
     throw new Error("--target-pid is only supported in --mode live");
+  } else if (opts.corpusDir) {
+    throw new Error("--corpus-dir is only supported in --mode live");
   }
   if (opts.durationSec === null) {
     opts.durationSec = opts.mode === "mock" ? 6 : 14_400; // 4 hours default in live mode
@@ -1643,9 +1674,52 @@ export async function runChatProbe(
   }
 }
 
+const transportCodes = new Set([
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_ABORTED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+]);
+
+// Count failed exchanges in the same denominator as HTTP failures. Keep
+// deadlines with probeUntil and let construction and scoring errors surface.
+async function fetchSample(started, url, init, reader = "json") {
+  let response;
+  try {
+    response = await localFetch(url, init);
+    const latencyMs = performance.now() - started;
+    if (!response.ok) return { ok: false, status: response.status, latencyMs };
+    return { ok: true, latencyMs, data: await response[reader]() };
+  } catch (err) {
+    if (init.signal?.aborted) throw err;
+    const badJson =
+      response?.ok && reader === "json" && err?.name === "SyntaxError";
+    if (
+      !badJson &&
+      !["TimeoutError", "NetworkError", "AbortError"].includes(err?.name) &&
+      !transportCodes.has(err?.code) &&
+      !transportCodes.has(err?.cause?.code)
+    )
+      throw err;
+    return { ok: false, latencyMs: performance.now() - started };
+  }
+}
+
 async function runEmbeddingProbe(baseUrl, apiKey, model, signal) {
   const started = performance.now();
-  const resp = await localFetch(`${baseUrl}/v1/embeddings`, {
+  const resp = await fetchSample(started, `${baseUrl}/v1/embeddings`, {
     signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
@@ -1655,9 +1729,8 @@ async function runEmbeddingProbe(baseUrl, apiKey, model, signal) {
         "24 GiB Apple Silicon unified memory multimodal gateway soak check",
     }),
   });
-  const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
-  const doc = await resp.json();
+  if (!resp.ok) return resp;
+  const { data: doc, latencyMs } = resp;
   const valid =
     Array.isArray(doc?.data) &&
     doc.data.length === 1 &&
@@ -1689,15 +1762,14 @@ export async function runAsrProbe(
   const url = isMock
     ? `${baseUrl}/v1/audio/transcriptions?fixture=${fixtureIdx}`
     : `${baseUrl}/v1/audio/transcriptions`;
-  const resp = await localFetch(url, {
+  const resp = await fetchSample(started, url, {
     signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey),
     body: form,
   });
-  const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs, wer: null };
-  const doc = await resp.json();
+  if (!resp.ok) return { ...resp, wer: null };
+  const { data: doc, latencyMs } = resp;
   const hasTextField = typeof doc?.text === "string";
   const text = hasTextField ? doc.text : "";
   const ok = hasTextField && (!expectedText || text.trim().length > 0);
@@ -1754,7 +1826,8 @@ export function isValidWav(bytes) {
 
 async function runTtsProbe(baseUrl, apiKey, model, signal) {
   const started = performance.now();
-  const resp = await localFetch(`${baseUrl}/v1/audio/speech`, {
+  const url = `${baseUrl}/v1/audio/speech`;
+  const init = {
     signal,
     method: "POST",
     headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
@@ -1763,10 +1836,11 @@ async function runTtsProbe(baseUrl, apiKey, model, signal) {
       input: "Local voice synthesis health check.",
       response_format: "wav",
     }),
-  });
-  const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
-  const bytes = Buffer.from(await resp.arrayBuffer());
+  };
+  const resp = await fetchSample(started, url, init, "arrayBuffer");
+  if (!resp.ok) return resp;
+  const { data, latencyMs } = resp;
+  const bytes = Buffer.from(data);
   const validWav = isValidWav(bytes);
   return { ok: validWav, latencyMs, bytes: bytes.length };
 }
@@ -1800,7 +1874,7 @@ async function runOcrProbe(
     const url = fixtureQuery
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
-    resp = await localFetch(url, {
+    resp = await fetchSample(started, url, {
       signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey),
@@ -1810,7 +1884,7 @@ async function runOcrProbe(
     const url = fixtureQuery
       ? `${baseUrl}/v1/ocr?${fixtureQuery}`
       : `${baseUrl}/v1/ocr`;
-    resp = await localFetch(url, {
+    resp = await fetchSample(started, url, {
       signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": "application/json" }),
@@ -1823,16 +1897,16 @@ async function runOcrProbe(
   } else {
     const params = new URLSearchParams({ model });
     if (isMock) params.set("fixture", String(fixtureIdx));
-    resp = await localFetch(`${baseUrl}/v1/ocr?${params.toString()}`, {
+    const url = `${baseUrl}/v1/ocr?${params.toString()}`;
+    resp = await fetchSample(started, url, {
       signal,
       method: "POST",
       headers: buildAuthHeaders(apiKey, { "Content-Type": effectiveMime }),
       body: imageBuf,
     });
   }
-  const latencyMs = performance.now() - started;
-  if (!resp.ok) return { ok: false, status: resp.status, latencyMs, cer: null };
-  const doc = await resp.json();
+  if (!resp.ok) return { ...resp, cer: null };
+  const { data: doc, latencyMs } = resp;
   const hasLines = Array.isArray(doc?.lines);
   const hasTextField = typeof doc?.text === "string";
   const text = hasTextField ? doc.text : "";
@@ -1856,19 +1930,20 @@ export function formatMarkdownLedger(report) {
   const m = report.metrics;
   const g = report.gates;
 
+  const ms = (value) => (value === null ? "N/A" : `${value} ms`);
   const ocrMeasuredText =
     m.ocr.total === 0
       ? "N/A (no OCR model discovered)"
       : m.ocr.meanCer === null
-        ? `CER N/A (smoke only — pass --corpus-dir) · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total})`
-        : `CER ${m.ocr.meanCer} · P50 ${m.ocr.p50Ms} ms (${m.ocr.ok}/${m.ocr.total})`;
+        ? `CER N/A (smoke only — pass --corpus-dir) · P50 ${ms(m.ocr.p50Ms)} (${m.ocr.ok}/${m.ocr.total})`
+        : `CER ${m.ocr.meanCer} · P50 ${ms(m.ocr.p50Ms)} (${m.ocr.ok}/${m.ocr.total})`;
 
   const asrMeasuredText =
     m.asr.total === 0
       ? "N/A (no ASR model discovered)"
       : m.asr.meanWer === null
-        ? `WER N/A (smoke only — pass --corpus-dir) · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total})`
-        : `WER ${m.asr.meanWer} · P50 ${m.asr.p50Ms} ms (${m.asr.ok}/${m.asr.total})`;
+        ? `WER N/A (smoke only — pass --corpus-dir) · P50 ${ms(m.asr.p50Ms)} (${m.asr.ok}/${m.asr.total})`
+        : `WER ${m.asr.meanWer} · P50 ${ms(m.asr.p50Ms)} (${m.asr.ok}/${m.asr.total})`;
 
   const memoryMeasuredText =
     m.memory.peakRssGiB === null
@@ -1901,10 +1976,10 @@ export function formatMarkdownLedger(report) {
     "| --- | --- | --- | --- |",
     `| Warm Chat TTFT (P50 / P95) | ${m.chat.ttftP50Ms === null ? "N/A (no completed chat)" : `${m.chat.ttftP50Ms} ms / ${m.chat.ttftP95Ms} ms`} | P50 <= ${report.thresholds.maxWarmTtftP50Ms} ms | ${formatGateBadge(g.chat)} |`,
     `| Chat Decode Throughput | ${m.chat.decodeTokPerSecAvg === null ? "N/A (no observed decode interval)" : `${m.chat.decodeTokPerSecAvg} tok/s (cancels: ${m.chat.cancelled})`} | >= ${report.thresholds.minDecodeTokPerSec} tok/s | ${formatGateBadge(g.chat)} |`,
-    `| Embeddings Latency (P50 / P95) | ${m.embeddings.total === 0 ? "N/A (no embedding model)" : `${m.embeddings.p50Ms} ms / ${m.embeddings.p95Ms} ms (${m.embeddings.ok}/${m.embeddings.total})`} | error <= 2% | ${formatGateBadge(g.embeddings)} |`,
+    `| Embeddings Latency (P50 / P95) | ${m.embeddings.total === 0 ? "N/A (no embedding model)" : `${ms(m.embeddings.p50Ms)} / ${ms(m.embeddings.p95Ms)} (${m.embeddings.ok}/${m.embeddings.total})`} | error <= 2% | ${formatGateBadge(g.embeddings)} |`,
     `| Local OCR CER & Latency | ${ocrMeasuredText} | CER <= ${report.thresholds.maxOcrCer} | ${formatGateBadge(g.ocr)} |`,
     `| Local ASR WER & Latency | ${asrMeasuredText} | WER <= ${report.thresholds.maxAsrWer} | ${formatGateBadge(g.asr)} |`,
-    `| Local TTS Latency | ${m.tts.total === 0 ? "N/A (no TTS model)" : `${m.tts.p50Ms} ms / ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total})`} | error <= 2% | ${formatGateBadge(g.tts)} |`,
+    `| Local TTS Latency | ${m.tts.total === 0 ? "N/A (no TTS model)" : `${ms(m.tts.p50Ms)} / ${ms(m.tts.p95Ms)} (${m.tts.ok}/${m.tts.total})`} | error <= 2% | ${formatGateBadge(g.tts)} |`,
     `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & continuous target sampling | ${formatGateBadge(g.memory)} |`,
     `| SIGKILL Self-Heal & Epoch Fence | ${crashMeasuredText} | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${formatGateBadge(g.crashRecovery)} |`,
     `| Post-Exit Orphan Processes | ${orphansMeasuredText} | === 0 | ${formatGateBadge(g.orphans)} |`,
@@ -1926,12 +2001,25 @@ export function formatMarkdownLedger(report) {
 
 /** Runs the full local multimodal soak benchmark in mock or live mode. */
 export async function runMultimodalSoak(opts, deps = {}) {
+  // Check both paths before discovery or startup. Nothing is reserved here.
+  const jsonPath =
+    opts.jsonOut && (await ledgerDestination(opts.jsonOut, false));
+  const markdownPath =
+    opts.markdownOut && (await ledgerDestination(opts.markdownOut, false));
+  if (
+    jsonPath &&
+    markdownPath &&
+    (inside(jsonPath, markdownPath) || inside(markdownPath, jsonPath))
+  )
+    throw new Error("Ledger outputs must use distinct, non-overlapping paths");
+
   const sampleTree = deps.sampleProcessTree ?? sampleProcessTreeMetrics;
+  const sampleVm = deps.sampleVmStat ?? sampleVmStatDarwin;
   const isMock = opts.mode === "mock";
   const startedAt = performance.now();
   const hostTotalBytes = os.totalmem();
   const hostTotalGiB = hostTotalBytes / GIB;
-  const vmBefore = sampleVmStatDarwin();
+  const vmBefore = sampleVm();
 
   const loadedCorpus = opts.corpusDir
     ? await loadLabeledCorpus(opts.corpusDir)
@@ -2087,7 +2175,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
         }
       }
 
-      // 3. Local ASR (JSON text + WER when corpus/mock provides ground truth).
+      // 3. Local ASR (multipart upload, JSON response, WER with a reference).
       if (models.asr) {
         let wavBuf;
         let wavName = "soak.wav";
@@ -2260,7 +2348,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
       mockGw = null;
     }
 
-    const vmAfter = sampleVmStatDarwin();
+    const vmAfter = sampleVm();
     const durationSec = roundNum((performance.now() - startedAt) / 1000, 2);
     const mean = (arr) =>
       arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
@@ -2584,12 +2672,7 @@ Exit codes:
   2 = INCOMPLETE_UNMEASURED (0 failures, but one or more gates unmeasured)`);
 }
 
-const isMain =
-  Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (import.meta.main) {
   try {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {

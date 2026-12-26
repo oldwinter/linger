@@ -65,7 +65,7 @@ modality resident alongside the primary LLM:
 Use distinct, new output paths below the working or temporary directory on
 each run. Existing files, aliased parents and installation or Git metadata
 paths are refused. The mock injection count accepts 0 through 3. Zero leaves
-recovery unmeasured. Do not combine mock mode with a gateway URL.
+recovery unmeasured. Do not combine mock mode with a gateway URL or `--corpus-dir`.
 
 ### 1. Multi-Process Mock Soak (All 5 Endpoints + 3x Crash Recovery)
 
@@ -80,10 +80,11 @@ node scripts/local-multimodal-soak.mjs \
 
 ### 2. Conditional live 4-hour hardware procedure
 
-The gateway at `de676857539f` accepts JSON transcription requests and returns
-a `text` field. Its router does not register `/v1/ocr`. The harness skips OCR
-unless `/v1/models` advertises `linger.capabilities.ocr: true` for the model,
-even with an explicit override. A five-route live run requires that support.
+The gateway at `de676857539f` accepts multipart transcription uploads with
+`response_format=json` and returns a JSON `text` field. Its router does not
+register `/v1/ocr`. The harness skips OCR unless `/v1/models` advertises
+`linger.capabilities.ocr: true` for the model, even with an explicit override.
+A five-route live run requires that support.
 All local clients reject redirects. Labeled inputs share a 64 MiB retained
 sample budget. Repeated entries count separately. ASR and TTS require
 PCM or float WAVE with complete, nonempty aligned data.
