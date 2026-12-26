@@ -544,6 +544,7 @@ it("keeps work-item quick actions touch-visible without triggering row navigatio
       "[@media(hover:none),(pointer:coarse)]:static",
       "[@media(hover:none),(pointer:coarse)]:basis-full",
       "[@media(hover:none),(pointer:coarse)]:bg-none",
+      "[@media(hover:none),(pointer:coarse)]:px-0",
     );
 
     const timestamp = screen.getByText("8m");
@@ -557,7 +558,7 @@ it("keeps work-item quick actions touch-visible without triggering row navigatio
     expect(buttons).toHaveLength(5);
     for (const button of buttons) {
       expect(button).toHaveClass(
-        "[@media(hover:none),(pointer:coarse)]:size-9",
+        "[@media(hover:none),(pointer:coarse)]:size-11",
       );
     }
 

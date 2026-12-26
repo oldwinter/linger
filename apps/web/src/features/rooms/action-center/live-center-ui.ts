@@ -23,18 +23,19 @@ export const LIVE_CENTER_TOUCH_ACTION_CLUSTER = [
   "[@media(hover:none),(pointer:coarse)]:static",
   "[@media(hover:none),(pointer:coarse)]:basis-full",
   "[@media(hover:none),(pointer:coarse)]:bg-none",
-  "[@media(hover:none),(pointer:coarse)]:pr-0",
+  "[@media(hover:none),(pointer:coarse)]:px-0",
   "[@media(hover:none),(pointer:coarse)]:opacity-100",
 ].join(" ");
 
 export const LIVE_CENTER_HOVER_ACTION_TRAY = [
   "inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-md bg-popover p-px",
+  "[@media(hover:none),(pointer:coarse)]:gap-0 [@media(hover:none),(pointer:coarse)]:p-0",
   "shadow-sm ring-1 ring-border",
 ].join(" ");
 
 export const LIVE_CENTER_HOVER_ICON_BTN = [
   "flex size-6 items-center justify-center rounded-[5px] text-muted-foreground",
-  "[@media(hover:none),(pointer:coarse)]:size-9",
+  "[@media(hover:none),(pointer:coarse)]:size-11",
   "transition-colors hover:bg-secondary hover:text-foreground",
   "focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
   "disabled:opacity-40",

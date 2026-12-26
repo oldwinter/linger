@@ -1137,13 +1137,14 @@ describe("LiveCenterAutomationsSection", () => {
         "[@media(hover:none),(pointer:coarse)]:static",
         "[@media(hover:none),(pointer:coarse)]:basis-full",
         "[@media(hover:none),(pointer:coarse)]:bg-none",
+        "[@media(hover:none),(pointer:coarse)]:px-0",
       );
 
       const buttons = within(actions).getAllByRole("button");
       expect(buttons).toHaveLength(3);
       for (const button of buttons) {
         expect(button).toHaveClass(
-          "[@media(hover:none),(pointer:coarse)]:size-9",
+          "[@media(hover:none),(pointer:coarse)]:size-11",
         );
       }
 
