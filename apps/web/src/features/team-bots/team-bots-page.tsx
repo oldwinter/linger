@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -162,11 +162,10 @@ function TeamBotsPanelBody({
   const effectiveBot =
     bots.find((b) => b.id === selectedBotId) ?? bots[0] ?? null;
   const effectiveBotId = effectiveBot?.id ?? "";
-  const previousBotIdRef = useRef(effectiveBotId);
+  const botVisitRef = useRef(0);
 
-  useEffect(() => {
-    if (previousBotIdRef.current === effectiveBotId) return;
-    previousBotIdRef.current = effectiveBotId;
+  useLayoutEffect(() => {
+    botVisitRef.current += 1;
     setPrivateInput("");
     setMemoryKey("");
     setMemoryContent("");
@@ -246,12 +245,16 @@ function TeamBotsPanelBody({
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     if (pendingActionsRef.current.has(lockKey)) return { ok: false };
     pendingActionsRef.current.add(lockKey);
+    // Publishing belongs to the directory. All other actions belong to one visit.
+    const visit = botVisitRef.current;
+    const isCurrent = () =>
+      lockKey === "publishBot" || visit === botVisitRef.current;
     setFeedback(null);
     try {
       const value = await fn();
-      return { ok: true, value };
+      return isCurrent() ? { ok: true, value } : { ok: false };
     } catch (err) {
-      setFeedback({ tone: "danger", text: errorMessage(err) });
+      if (isCurrent()) setFeedback({ tone: "danger", text: errorMessage(err) });
       return { ok: false };
     } finally {
       pendingActionsRef.current.delete(lockKey);
@@ -615,21 +618,6 @@ function TeamBotsPanelBody({
                   data-team-bot-card={bot.slug}
                   key={bot.id}
                   onClick={() => {
-                    if (bot.id !== effectiveBotId) {
-                      setPrivateInput("");
-                      setMemoryKey("");
-                      setMemoryContent("");
-                      setConnectorId("");
-                      setConnectorLabel("");
-                      setConnectorScopes("");
-                      setContribTitle("");
-                      setContribSummary("");
-                      setContribContent("");
-                      setContribTags("");
-                      setRoomId("room_team_general");
-                      setCandidateBody("");
-                      setFeedback(null);
-                    }
                     setSelectedBotId(bot.id);
                     setLeakCheckResult(null);
                   }}

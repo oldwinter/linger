@@ -196,6 +196,36 @@ export function LiveCenterFilterPopover({
     };
   }, [anchorRef]);
 
+  // A portal moves the filters out of the trigger's tab order. The enclosing
+  // drawer yields keyboard handling while this popup is open.
+  useLayoutEffect(() => {
+    const popup = popoverRef.current;
+    if (!popup) return;
+    popup.querySelector("button")?.focus({ preventScroll: true });
+    const handleTab = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Tab" ||
+        event.defaultPrevented ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        isImeComposition(event)
+      ) {
+        return;
+      }
+      const buttons =
+        popup.querySelectorAll<HTMLButtonElement>("button:enabled");
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (first && last && event.target === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    };
+    popup.addEventListener("keydown", handleTab);
+    return () => popup.removeEventListener("keydown", handleTab);
+  }, [layout.portalHost, popoverRef]);
+
   const statusCount = (id: AgentSidebarStatusFilter) => {
     switch (id) {
       case "all":
@@ -393,7 +423,10 @@ export function LiveCenterFilterPopover({
             "border-border text-xs font-medium text-muted-foreground",
             "transition-colors hover:bg-accent hover:text-foreground",
           )}
-          onClick={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+          onClick={() => {
+            setFilter(DEFAULT_LIVE_CENTER_FILTER);
+            popoverRef.current?.querySelector("button")?.focus();
+          }}
           type="button"
         >
           {t(tm.filterClearAll)}
