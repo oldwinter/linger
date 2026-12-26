@@ -4,6 +4,7 @@ package botimport
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -381,6 +382,80 @@ func TestHardeningLingerX_IntermediateDirSymlinkTOCTOUGuard(t *testing.T) {
 			t.Errorf("ancestor symlink to .ssh with missing leaf err = %v, want ErrSensitivePathBlocked", err)
 		} else if strings.Contains(err.Error(), botDir) {
 			t.Errorf("ancestor sensitive error leaked host path: %q", err.Error())
+		}
+	})
+}
+
+func TestHardeningLingerX_R3FortyHopDanglingSymlinkBoundary(t *testing.T) {
+	makeChain := func(t *testing.T, botDir string, hops int, finalTarget string) string {
+		t.Helper()
+		next := finalTarget
+		for i := hops - 1; i >= 0; i-- {
+			cur := filepath.Join(botDir, fmt.Sprintf("hop-%02d.md", i))
+			if err := os.Symlink(next, cur); err != nil {
+				t.Fatalf("symlink hop %d: %v", i, err)
+			}
+			next = cur
+		}
+		return next
+	}
+
+	t.Run("exact_40_hop_benign_dangling_returns_not_exist_without_host_path", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := makeChain(t, botDir, maxSymlinkResolutionHops, filepath.Join(botDir, "missing-benign.md"))
+		_, err := SafeReadWithinRoot(botDir, entry, MaxImportedFileBytes)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("40-hop benign dangling err = %v, want os.ErrNotExist", err)
+		}
+		if strings.Contains(err.Error(), botDir) {
+			t.Errorf("40-hop benign dangling leaked host path: %q", err.Error())
+		}
+	})
+
+	t.Run("41_hop_chain_exceeds_limit_and_blocks_as_escape", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := makeChain(t, botDir, maxSymlinkResolutionHops+1, filepath.Join(botDir, "missing-benign.md"))
+		_, err := SafeReadWithinRoot(botDir, entry, MaxImportedFileBytes)
+		if !errors.Is(err, ErrSymlinkEscapeBlocked) {
+			t.Fatalf("41-hop chain err = %v, want ErrSymlinkEscapeBlocked", err)
+		}
+		if strings.Contains(err.Error(), botDir) {
+			t.Errorf("41-hop chain leaked host path: %q", err.Error())
+		}
+	})
+
+	t.Run("40_hop_dangling_sensitive_target_blocks_as_sensitive", func(t *testing.T) {
+		botDir := filepath.Join(t.TempDir(), "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := makeChain(t, botDir, maxSymlinkResolutionHops, filepath.Join(botDir, ".env"))
+		_, err := SafeReadWithinRoot(botDir, entry, MaxImportedFileBytes)
+		if !errors.Is(err, ErrSensitivePathBlocked) {
+			t.Fatalf("40-hop dangling .env err = %v, want ErrSensitivePathBlocked", err)
+		}
+	})
+
+	t.Run("40_hop_dangling_outside_target_blocks_as_escape", func(t *testing.T) {
+		outer := t.TempDir()
+		botDir := filepath.Join(outer, "bot")
+		if err := os.MkdirAll(botDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideTarget := filepath.Join(outer, "outside-missing.md")
+		entry := makeChain(t, botDir, maxSymlinkResolutionHops, outsideTarget)
+		_, err := SafeReadWithinRoot(botDir, entry, MaxImportedFileBytes)
+		if !errors.Is(err, ErrSymlinkEscapeBlocked) {
+			t.Fatalf("40-hop dangling outside err = %v, want ErrSymlinkEscapeBlocked", err)
+		}
+		if strings.Contains(err.Error(), outer) {
+			t.Errorf("40-hop dangling outside leaked host path: %q", err.Error())
 		}
 	})
 }

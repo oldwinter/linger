@@ -107,7 +107,7 @@ var extraSecretDetectors = []secretDetector{
 	},
 	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?$`),
+		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?\r?$`),
 	},
 }
 
@@ -119,16 +119,148 @@ type guardedSecretDetector struct {
 
 var combinedSecretDetectors = buildCombinedSecretDetectors()
 
-func looksLikeSecretValue(rawVal string, quoted bool) bool {
+var nonSecretConstants = map[string]bool{
+	"true":      true,
+	"false":     true,
+	"null":      true,
+	"none":      true,
+	"nil":       true,
+	"undefined": true,
+	"required":  true,
+	"optional":  true,
+	"disabled":  true,
+	"enabled":   true,
+	"string":    true,
+	"number":    true,
+	"boolean":   true,
+}
+
+var yamlDocSchemaWords = map[string]bool{
+	"documentation":   true,
+	"verification":    true,
+	"authentication":  true,
+	"authorization":   true,
+	"configuration":   true,
+	"description":     true,
+	"explanation":     true,
+	"confidential":    true,
+	"confidentiality": true,
+	"information":     true,
+	"environment":     true,
+	"production":      true,
+	"development":     true,
+	"unspecified":     true,
+	"unavailable":     true,
+	"recommended":     true,
+	"deprecated":      true,
+	"inherited":       true,
+	"automatic":       true,
+	"generated":       true,
+	"encrypted":       true,
+	"plaintext":       true,
+	"anonymous":       true,
+	"unchanged":       true,
+}
+
+var pascalPlaceholderWords = map[string]bool{
+	"my":          true,
+	"your":        true,
+	"the":         true,
+	"this":        true,
+	"new":         true,
+	"old":         true,
+	"example":     true,
+	"sample":      true,
+	"demo":        true,
+	"test":        true,
+	"fake":        true,
+	"dummy":       true,
+	"mock":        true,
+	"placeholder": true,
+	"default":     true,
+	"custom":      true,
+	"api":         true,
+	"app":         true,
+	"auth":        true,
+	"access":      true,
+	"bot":         true,
+	"client":      true,
+	"user":        true,
+	"service":     true,
+	"bearer":      true,
+	"oauth":       true,
+	"jwt":         true,
+	"session":     true,
+	"signing":     true,
+	"master":      true,
+	"private":     true,
+	"public":      true,
+	"encryption":  true,
+	"webhook":     true,
+	"secret":      true,
+	"token":       true,
+	"key":         true,
+	"keys":        true,
+	"pass":        true,
+	"password":    true,
+	"passwd":      true,
+	"passphrase":  true,
+	"credential":  true,
+	"credentials": true,
+	"value":       true,
+	"val":         true,
+	"here":        true,
+	"string":      true,
+	"text":        true,
+	"id":          true,
+}
+
+func isPascalCasePlaceholder(val string) bool {
+	if len(val) < 2 || val[0] < 'A' || val[0] > 'Z' {
+		return false
+	}
+	hasLower := false
+	words := make([]string, 0, 4)
+	start := 0
+	for i := range len(val) {
+		c := val[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			if i > start {
+				words = append(words, strings.ToLower(val[start:i]))
+				start = i
+			}
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		default:
+			return false
+		}
+	}
+	if !hasLower {
+		return false
+	}
+	words = append(words, strings.ToLower(val[start:]))
+	if len(words) < 2 {
+		return false
+	}
+	for _, w := range words {
+		if !pascalPlaceholderWords[w] {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlaceholderOrNonSecretValue(rawVal string, quoted bool) bool {
 	trimmed := strings.TrimSpace(rawVal)
 	if !quoted {
 		if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.ContainsAny(trimmed, "()[]{}<>") {
-			return false
+			return true
 		}
 		lowerRef := strings.ToLower(trimmed)
 		for _, prefix := range []string{"process.env.", "env.", "os.", "config.", "cfg.", "ctx.", "req.", "opts.", "self.", "this."} {
 			if strings.HasPrefix(lowerRef, prefix) {
-				return false
+				return true
 			}
 		}
 	}
@@ -137,27 +269,47 @@ func looksLikeSecretValue(rawVal string, quoted bool) bool {
 		val = val[1 : len(val)-1]
 	}
 	if len(val) < 8 || strings.Contains(val, "[REDACTED:") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if nonSecretConstants[lower] {
+		return true
+	}
+	for _, marker := range []string{
+		"placeholder", "example", "sample", "dummy",
+		"changeme", "change_me", "change-me",
+		"replaceme", "replace_me", "replace-me",
+		"insert_here", "insert-here", "redacted",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "your_") || strings.HasPrefix(lower, "your-") ||
+		strings.HasPrefix(lower, "todo_") || strings.HasPrefix(lower, "todo-") ||
+		strings.HasSuffix(lower, "_todo") || strings.HasSuffix(lower, "-todo") {
+		return true
+	}
+	return isPascalCasePlaceholder(val)
+}
+
+func isShortPlainWord(val string) bool {
+	if len(val) >= 20 {
 		return false
 	}
 	var upperCount, lowerCount int
-	var hasDigit, hasSymbol bool
 	for i := range len(val) {
 		c := val[i]
 		switch {
-		case c >= '0' && c <= '9':
-			hasDigit = true
 		case c >= 'a' && c <= 'z':
 			lowerCount++
 		case c >= 'A' && c <= 'Z':
 			upperCount++
-		case c > 0x20 && c < 0x7f:
-			hasSymbol = true
+		default:
+			return false
 		}
 	}
-	if hasDigit || hasSymbol {
-		return true
-	}
-	return upperCount >= 2 && lowerCount >= 2
+	return !(upperCount >= 2 && lowerCount >= 2)
 }
 
 func validateAuthHeaderMatch(match string) bool {
@@ -165,33 +317,59 @@ func validateAuthHeaderMatch(match string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	return looksLikeSecretValue(fields[len(fields)-1], false)
-}
-
-func validateAssignmentMatch(match string) bool {
-	idx := strings.IndexAny(match, ":=")
-	if idx < 0 || idx+1 >= len(match) {
+	val := fields[len(fields)-1]
+	if isPlaceholderOrNonSecretValue(val, false) {
 		return false
 	}
-	rhs := strings.TrimSpace(match[idx+1:])
+	return !isShortPlainWord(val)
+}
+
+func extractAssignmentValue(match string) (val string, quoted bool, ok bool) {
+	cleaned := strings.TrimRight(match, "\r")
+	idx := strings.IndexAny(cleaned, ":=")
+	if idx < 0 || idx+1 >= len(cleaned) {
+		return "", false, false
+	}
+	rhs := strings.TrimSpace(cleaned[idx+1:])
 	if rhs == "" {
-		return false
+		return "", false, false
 	}
 	quote := rhs[0]
 	if quote == '"' || quote == '\'' || quote == '`' {
 		end := strings.IndexByte(rhs[1:], quote)
 		if end < 0 {
-			return false
+			return "", false, false
 		}
-		return looksLikeSecretValue(rhs[:end+2], true)
+		return rhs[:end+2], true, true
 	}
-	// Strip optional trailing YAML comment (" # ...").
 	if commentIdx := strings.Index(rhs, " #"); commentIdx >= 0 {
 		rhs = strings.TrimSpace(rhs[:commentIdx])
 	} else if commentIdx := strings.Index(rhs, "\t#"); commentIdx >= 0 {
 		rhs = strings.TrimSpace(rhs[:commentIdx])
 	}
-	return looksLikeSecretValue(rhs, false)
+	return rhs, false, rhs != ""
+}
+
+func validateHighConfidenceAssignmentMatch(match string) bool {
+	val, quoted, ok := extractAssignmentValue(match)
+	if !ok {
+		return false
+	}
+	return !isPlaceholderOrNonSecretValue(val, quoted)
+}
+
+func validateYAMLAssignmentMatch(match string) bool {
+	val, quoted, ok := extractAssignmentValue(match)
+	if !ok {
+		return false
+	}
+	if isPlaceholderOrNonSecretValue(val, quoted) {
+		return false
+	}
+	if !quoted && yamlDocSchemaWords[strings.ToLower(val)] {
+		return false
+	}
+	return true
 }
 
 func applySecretDetector(current string, detector guardedSecretDetector) (string, int) {
@@ -348,9 +526,8 @@ func buildCombinedSecretDetectors() []guardedSecretDetector {
 				appendDetector(extra, v)
 			}
 			appendDetector(det, nil)
-			for _, extra := range extraInline {
-				appendDetector(extra, validateAssignmentMatch)
-			}
+			appendDetector(extraInline[0], validateHighConfidenceAssignmentMatch)
+			appendDetector(extraInline[1], validateYAMLAssignmentMatch)
 			continue
 		}
 		appendDetector(det, nil)
@@ -661,7 +838,7 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 
 	cur := filepath.Clean(targetPath)
 	visited := make(map[string]bool, 8)
-	for range maxSymlinkResolutionHops {
+	for hops := 0; hops <= maxSymlinkResolutionHops; hops++ {
 		info, lerr := os.Lstat(cur)
 		if lerr != nil {
 			matchedRoot, rel, inside := pathWithinAnyRoot(roots, cur)
@@ -670,6 +847,9 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			}
 			if IsSensitivePath(rel) || IsSensitivePath(filepath.Base(cur)) {
 				return ErrSensitivePathBlocked
+			}
+			if hops == maxSymlinkResolutionHops {
+				return sanitizeReadError(cause)
 			}
 			if next, classified, ok := inspectFailedAncestorSymlink(roots, matchedRoot, rel, visited); ok {
 				if classified != nil {
@@ -686,7 +866,7 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			}
 			return sanitizeReadError(cause)
 		}
-		if visited[cur] {
+		if hops == maxSymlinkResolutionHops || visited[cur] {
 			return ErrSymlinkEscapeBlocked
 		}
 		visited[cur] = true
@@ -868,39 +1048,64 @@ func sanitizeDisplayText(s string) string {
 	return clean
 }
 
-func sanitizeUntrustedText(s string) (string, int) {
+func stripNULAndInvalidUTF8(s string) string {
 	if strings.IndexByte(s, 0) >= 0 {
 		s = strings.ReplaceAll(s, "\x00", "")
 	}
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, "")
 	}
-	res := RedactSecrets(s)
-	return res.Text, res.Count
+	return s
+}
+
+func replaceNULAndInvalidUTF8WithSpace(s string) string {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", " ")
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, " ")
+	}
+	return s
+}
+
+// sanitizeUntrustedText redacts secrets BEFORE stripping NUL/invalid UTF-8 so
+// word boundaries adjacent to NUL or invalid UTF-8 bytes are preserved, then
+// strips NUL/invalid UTF-8 and runs a second redaction pass so removing bad
+// bytes can never assemble or expose a raw secret.
+func sanitizeUntrustedText(s string) (string, int) {
+	first := RedactSecrets(s)
+	cleaned := first.Text
+	if strings.IndexByte(cleaned, 0) < 0 && utf8.ValidString(cleaned) {
+		return cleaned, first.Count
+	}
+	// Guard against tokens bounded by invalid UTF-8 bytes that might not split
+	// on regex word boundaries before normalization.
+	spaced := replaceNULAndInvalidUTF8WithSpace(cleaned)
+	mid := RedactSecrets(spaced)
+	if mid.Count > 0 {
+		cleaned = mid.Text
+	} else {
+		cleaned = stripNULAndInvalidUTF8(cleaned)
+	}
+	second := RedactSecrets(cleaned)
+	return second.Text, first.Count + mid.Count + second.Count
 }
 
 func sanitizePathSegments(slashRel string) string {
-	cleaned := slashRel
-	if strings.IndexByte(cleaned, 0) >= 0 {
-		cleaned = strings.ReplaceAll(cleaned, "\x00", "")
-	}
-	if !utf8.ValidString(cleaned) {
-		cleaned = strings.ToValidUTF8(cleaned, "")
-	}
-	parts := strings.Split(cleaned, "/")
+	parts := strings.Split(slashRel, "/")
 	changed := false
 	for i, part := range parts {
 		if part == "" {
 			continue
 		}
-		redacted := RedactSecrets(part)
-		if redacted.Count > 0 {
-			parts[i] = redacted.Text
+		cleaned, _ := sanitizeUntrustedText(part)
+		if cleaned != part {
+			parts[i] = cleaned
 			changed = true
 		}
 	}
 	if !changed {
-		return cleaned
+		return slashRel
 	}
 	return strings.Join(parts, "/")
 }
@@ -944,6 +1149,10 @@ func sanitizeCandidateForApply(selected ImportCandidate) ImportCandidate {
 	var n int
 	cand.ID, n = sanitizeUntrustedText(cand.ID)
 	extraRedactions += n
+
+	cleanSource, srcN := sanitizeUntrustedText(string(cand.Source))
+	cand.Source = SourceKind(cleanSource)
+	extraRedactions += srcN
 
 	cand.Name, n = sanitizeUntrustedText(cand.Name)
 	extraRedactions += n

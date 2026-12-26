@@ -304,8 +304,9 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		return ApplyResult{}, ErrConfirmationRequired
 	}
 	candidateID := strings.TrimSpace(opts.CandidateID)
-	if candidateID == "" {
-		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, candidateID)
+	cleanLookupID := strings.TrimSpace(sanitizeDisplayText(candidateID))
+	if candidateID == "" || cleanLookupID == "" {
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
 	}
 	var selected *ImportCandidate
 	for i := range opts.Preview.Candidates {
@@ -315,9 +316,12 @@ func ApplyImport(opts ApplyOptions) (ApplyResult, error) {
 		}
 	}
 	if selected == nil {
-		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, sanitizeDisplayText(candidateID))
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
 	}
 	sanitized := sanitizeCandidateForApply(*selected)
+	if strings.TrimSpace(sanitized.ID) == "" {
+		return ApplyResult{}, fmt.Errorf("%w: %q", ErrCandidateNotFound, cleanLookupID)
+	}
 	plan := BuildImportPlan(sanitized, opts.Existing)
 	name := sanitized.Name
 	description := sanitized.Description

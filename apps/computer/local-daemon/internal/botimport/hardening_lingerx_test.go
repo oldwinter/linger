@@ -759,3 +759,188 @@ func TestHardeningLingerX_ApplyImportMaliciousPreviewBoundaryCleaning(t *testing
 		t.Errorf("expected legitimate skill:skills/good.md in Plan.Comes, got %v", res.Plan.Comes)
 	}
 }
+
+func TestHardeningLingerX_R3SecretRegressionAndPlaceholderGuards(t *testing.T) {
+	mustRedact := []struct {
+		name   string
+		input  string
+		needle string
+	}{
+		{name: "prefixed_pure_alpha_secret_token", input: "MY_SECRET_TOKEN=abcdefghijklmnop", needle: "abcdefghijklmnop"},
+		{name: "github_token_pure_alpha", input: "GITHUB_TOKEN=supersecretvalueonlyletters", needle: "supersecretvalueonlyletters"},
+		{name: "jwt_secret_pure_alpha", input: "JWT_SECRET=alllowercasejwtsecretvalue", needle: "alllowercasejwtsecretvalue"},
+		{name: "encryption_key_pure_alpha", input: "ENCRYPTION_KEY=alllowercaseencryptionkey", needle: "alllowercaseencryptionkey"},
+		{name: "quoted_passphrase_with_spaces", input: `passphrase="correct horse battery staple"`, needle: "correct horse battery staple"},
+		{name: "yaml_pure_alpha_token", input: "token: supersecretvalue", needle: "supersecretvalue"},
+		{name: "yaml_quoted_passphrase", input: `secret: "correct horse battery staple"`, needle: "correct horse battery staple"},
+		{name: "json_quoted_pure_alpha_token", input: `{"token": "supersecrettoken"}`, needle: "supersecrettoken"},
+		{name: "auth_header_long_alpha_token", input: "Authorization: Token abcdefghijklmnopqrstuvwx", needle: "abcdefghijklmnopqrstuvwx"},
+	}
+
+	for _, tc := range mustRedact {
+		t.Run(tc.name, func(t *testing.T) {
+			res := RedactSecrets(tc.input)
+			if res.Count < 1 {
+				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1", tc.input, res.Count)
+			}
+			if strings.Contains(res.Text, tc.needle) {
+				t.Errorf("secret %q leaked in %q", tc.needle, res.Text)
+			}
+			again := RedactSecrets(res.Text)
+			if again.Count != 0 || again.Text != res.Text {
+				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
+			}
+		})
+	}
+
+	mustNotRedact := []string{
+		"GITHUB_TOKEN=YourApiKeyHere",
+		"JWT_SECRET=MySecretToken",
+		"ENCRYPTION_KEY=ExampleApiKey",
+		"token: ExampleSecretToken",
+		"secret: MySecretKey",
+		"token: MyExampleSecret",
+		"Authorization: Token YourApiKeyHere",
+		"Authorization: Token ExampleApiKey",
+		"Authorization: Token verification is required.",
+	}
+	for _, sample := range mustNotRedact {
+		res := RedactSecrets(sample)
+		if res.Count != 0 || res.Text != sample {
+			t.Errorf("placeholder/prose %q was falsely redacted: %+v", sample, res)
+		}
+	}
+}
+
+func TestHardeningLingerX_R3YAMLCRLFLineEndings(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		needles []string
+	}{
+		{
+			name:    "crlf_unquoted_token",
+			input:   "token: my_crlf_secret_1234\r\n",
+			needles: []string{"my_crlf_secret_1234"},
+		},
+		{
+			name:    "crlf_quoted_secret",
+			input:   "  secret: \"quoted_crlf_secret_5678\"\r\n",
+			needles: []string{"quoted_crlf_secret_5678"},
+		},
+		{
+			name:    "crlf_multiline_yaml",
+			input:   "auth:\r\n  token: crlf_tok_1111\r\n  secret: 'crlf_sec_2222'\r\n",
+			needles: []string{"crlf_tok_1111", "crlf_sec_2222"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := RedactSecrets(tc.input)
+			if res.Count < len(tc.needles) {
+				t.Errorf("RedactSecrets(%q) Count = %d, want >= %d", tc.input, res.Count, len(tc.needles))
+			}
+			for _, needle := range tc.needles {
+				if strings.Contains(res.Text, needle) {
+					t.Errorf("CRLF YAML secret %q leaked in %q", needle, res.Text)
+				}
+			}
+			again := RedactSecrets(res.Text)
+			if again.Count != 0 || again.Text != res.Text {
+				t.Errorf("RedactSecrets not idempotent on CRLF YAML: first=%+v second=%+v", res, again)
+			}
+		})
+	}
+}
+
+func TestHardeningLingerX_R3NULAdjacentTokenRedactionAndSourceClean(t *testing.T) {
+	fakeGH := "ghp" + "_1234567890abcdefghij1234567890"
+	fakeOpenAI := "sk" + "-proj-AbCdEfGhIjKlMnOpQrStUvWx1234"
+	splitGH := "ghp_\x001234567890abcdefghij1234567890"
+
+	t.Run("nul_and_invalid_utf8_adjacent_tokens_redacted_across_apply_plan_and_errors", func(t *testing.T) {
+		candID := "id\x00" + fakeGH
+		preview := ImportPreview{
+			Candidates: []ImportCandidate{
+				{
+					ID:                   candID,
+					Source:               SourceKind("orca\x00" + fakeGH),
+					Name:                 "foo\x00" + fakeGH,
+					Description:          "a\x00" + fakeOpenAI + "\x00b",
+					CompiledInstructions: "id\xff" + fakeGH + "\xfesuffix",
+					MemorySeed:           "- split " + splitGH,
+					Warnings:             []string{"warn\x00" + fakeOpenAI},
+				},
+			},
+		}
+
+		res, err := ApplyImport(ApplyOptions{
+			Preview:     preview,
+			CandidateID: candID,
+			Confirm:     true,
+		})
+		if err != nil {
+			t.Fatalf("ApplyImport = %v", err)
+		}
+
+		fields := []string{
+			res.CandidateID,
+			string(res.Source),
+			res.Name,
+			res.Description,
+			res.Instructions,
+			res.Memory,
+		}
+		fields = append(fields, res.Warnings...)
+		fields = append(fields, res.Plan.Comes...)
+
+		for _, v := range fields {
+			if strings.Contains(v, fakeGH) || strings.Contains(v, fakeOpenAI) {
+				t.Errorf("NUL/invalid-UTF8-adjacent token leaked in ApplyResult field: %q", v)
+			}
+			if strings.IndexByte(v, 0) >= 0 || !utf8.ValidString(v) {
+				t.Errorf("NUL or invalid UTF-8 survived in ApplyResult field: %q", v)
+			}
+		}
+
+		// sanitizePathSegments with NUL-adjacent token must redact before stripping NUL.
+		sanitizedPath := sanitizePathSegments("skills/foo\x00" + fakeGH + ".md")
+		if strings.Contains(sanitizedPath, fakeGH) || strings.IndexByte(sanitizedPath, 0) >= 0 {
+			t.Errorf("sanitizePathSegments leaked NUL-adjacent token: %q", sanitizedPath)
+		}
+
+		// ErrCandidateNotFound must not leak NUL-adjacent token.
+		_, missErr := ApplyImport(ApplyOptions{
+			Preview:     preview,
+			CandidateID: "missing\x00" + fakeGH,
+			Confirm:     true,
+		})
+		if !errors.Is(missErr, ErrCandidateNotFound) {
+			t.Fatalf("err = %v, want ErrCandidateNotFound", missErr)
+		}
+		if strings.Contains(missErr.Error(), fakeGH) || strings.IndexByte(missErr.Error(), 0) >= 0 {
+			t.Errorf("ErrCandidateNotFound leaked NUL-adjacent token: %q", missErr.Error())
+		}
+	})
+
+	t.Run("pure_nul_candidate_id_rejected_fail_closed", func(t *testing.T) {
+		preview := ImportPreview{
+			Candidates: []ImportCandidate{
+				{
+					ID:                   "\x00\x00",
+					Source:               SourceOrca,
+					Name:                 "Null ID Bot",
+					CompiledInstructions: "Hi",
+				},
+			},
+		}
+		if _, err := ApplyImport(ApplyOptions{
+			Preview:     preview,
+			CandidateID: "\x00\x00",
+			Confirm:     true,
+		}); !errors.Is(err, ErrCandidateNotFound) {
+			t.Fatalf("ApplyImport with pure-NUL CandidateID err = %v, want ErrCandidateNotFound", err)
+		}
+	})
+}
