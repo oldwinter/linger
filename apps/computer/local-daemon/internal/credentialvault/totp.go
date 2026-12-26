@@ -85,6 +85,9 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 		if decoded, unescErr := url.PathUnescape(label); unescErr == nil {
 			label = decoded
 		}
+		if hasControlChars(label) {
+			return nil, fmt.Errorf("%w: otpauth URI label contains control characters", ErrInvalidTOTP)
+		}
 		if idx := strings.Index(label, ":"); idx >= 0 {
 			parsed.Issuer = strings.TrimSpace(label[:idx])
 			parsed.AccountLabel = strings.TrimSpace(label[idx+1:])
@@ -96,7 +99,9 @@ func ParseTOTPInput(rawInput string, digits int, period int, algorithm string) (
 		if queryErr != nil {
 			return nil, queryErr
 		}
-		if iss := strings.TrimSpace(q.Get("issuer")); iss != "" {
+		if rawIssuer := q.Get("issuer"); hasControlChars(rawIssuer) {
+			return nil, fmt.Errorf("%w: otpauth URI issuer contains control characters", ErrInvalidTOTP)
+		} else if iss := strings.TrimSpace(rawIssuer); iss != "" {
 			parsed.Issuer = iss
 		}
 		rawSecret = strings.TrimSpace(q.Get("secret"))

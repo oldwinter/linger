@@ -211,6 +211,15 @@ func (s *Service) Status() VaultStatus {
 	}
 	if locked && s.allowPrivateFSFallback && (!hasEnv || env.Backend == BackendPrivateFS) {
 		backend = BackendPrivateFS
+		if reason := s.verifyPrivateFSFallbackStatusLocked(env, hasEnv); reason != "" {
+			return VaultStatus{
+				Available:      false,
+				StorageBackend: BackendPrivateFS,
+				Locked:         true,
+				EntryCount:     len(meta),
+				DegradedReason: reason,
+			}
+		}
 		locked = false
 	}
 
@@ -289,6 +298,10 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 	}
 	bundle, err := s.loadBundleLocked(key)
 	if err != nil {
+		return EntryMetadata{}, err
+	}
+
+	if err := validateSaveEntryMetadata(req); err != nil {
 		return EntryMetadata{}, err
 	}
 
@@ -415,6 +428,9 @@ func (s *Service) SaveEntry(req SaveEntryRequest) (EntryMetadata, error) {
 			} else {
 				meta.AccountLabel = parsed.AccountLabel
 			}
+		}
+		if hasControlChars(meta.Issuer) || hasControlChars(meta.AccountLabel) {
+			return EntryMetadata{}, newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "TOTP metadata must not contain control characters")
 		}
 		meta.TOTPDigits = parsed.Digits
 		meta.TOTPPeriod = parsed.Period
@@ -714,7 +730,12 @@ func (s *Service) ensureKeyLocked() ([]byte, StorageBackend, error) {
 		return nil, BackendUnavailable, newVaultError(http.StatusLocked, "VAULT_LOCKED",
 			"Local credential vault requires an unlocked OS Keychain / safeStorage master key")
 	}
-	key, err := s.loadOrCreateFallbackKeyLocked()
+	var key []byte
+	if hasEnv {
+		key, err = s.loadExistingFallbackKeyLocked()
+	} else {
+		key, err = s.loadOrCreateFallbackKeyLocked()
+	}
 	if err != nil {
 		return nil, BackendUnavailable, err
 	}

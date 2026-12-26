@@ -27,14 +27,12 @@ var (
 // paths, ports, userinfo, control characters, wildcard IPs, and wildcard
 // public suffixes such as "*.com" or "*.co.uk".
 func NormalizeDomainPattern(raw string) (string, error) {
+	if hasControlChars(raw) {
+		return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidDomain)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > 255 {
 		return "", fmt.Errorf("%w: domain cannot be empty or exceed 255 characters", ErrInvalidDomain)
-	}
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
-			return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidDomain)
-		}
 	}
 	if ip := net.ParseIP(trimmed); ip != nil {
 		if ip.IsLoopback() {

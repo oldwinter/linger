@@ -582,6 +582,7 @@ func TestHardeningHTTPHandlerBodyLimitsContentTypeNullAndHeaders(t *testing.T) {
 
 	// 3. Stream read error (not payload size overflow) must return 400, NOT 413.
 	errReq := httptest.NewRequest(http.MethodPost, "/credential-vault/entries/delete", nil)
+	errReq.Header.Set("Content-Type", "application/json")
 	errReq.Body = failingReadCloser{err: io.ErrUnexpectedEOF}
 	errRec := httptest.NewRecorder()
 	handler.ServeHTTP(errRec, errReq)
@@ -593,6 +594,7 @@ func TestHardeningHTTPHandlerBodyLimitsContentTypeNullAndHeaders(t *testing.T) {
 	oversized := bytes.Repeat([]byte("a"), maxControlBodyBytes+64)
 	for _, path := range []string{"/credential-vault/entries", "/credential-vault/clear"} {
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(oversized))
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusRequestEntityTooLarge {
@@ -609,6 +611,7 @@ func TestHardeningHTTPHandlerBodyLimitsContentTypeNullAndHeaders(t *testing.T) {
 	})
 	for _, body := range []string{`null`, `{"target_domain":"erp.acme.com"} {"extra":1}`, `not-json`} {
 		req := httptest.NewRequest(http.MethodPost, "/credential-vault/secure-fill", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
@@ -619,14 +622,16 @@ func TestHardeningHTTPHandlerBodyLimitsContentTypeNullAndHeaders(t *testing.T) {
 		t.Errorf("SecureFormFiller was invoked for malformed/null JSON body")
 	}
 
-	// 6. Malformed body on /clear must return 400, while empty body returns 200.
+	// 6. Malformed body on /clear must return 400, while empty body with JSON Content-Type returns 200.
 	badClearReq := httptest.NewRequest(http.MethodPost, "/credential-vault/clear", strings.NewReader(`not-json`))
+	badClearReq.Header.Set("Content-Type", "application/json")
 	badClearRec := httptest.NewRecorder()
 	handler.ServeHTTP(badClearRec, badClearReq)
 	if badClearRec.Code != http.StatusBadRequest {
 		t.Errorf("malformed POST /clear status = %d, want 400", badClearRec.Code)
 	}
 	emptyClearReq := httptest.NewRequest(http.MethodPost, "/credential-vault/clear", nil)
+	emptyClearReq.Header.Set("Content-Type", "application/json")
 	emptyClearRec := httptest.NewRecorder()
 	handler.ServeHTTP(emptyClearRec, emptyClearReq)
 	if emptyClearRec.Code != http.StatusOK {
@@ -702,4 +707,481 @@ func TestHardeningConcurrentVaultAndScrubberRaceSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestHardeningR2SecFetchSiteAllowSameOriginRejectOthers(t *testing.T) {
+	t.Parallel()
+
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+	handler := svc.HTTPHandler()
+
+	allowedValues := []string{"", "none", "NONE", "  none  ", "same-origin", "Same-Origin", "  SAME-ORIGIN  "}
+	for _, val := range allowedValues {
+		req := httptest.NewRequest(http.MethodGet, "/credential-vault/status", nil)
+		if val != "" {
+			req.Header.Set("Sec-Fetch-Site", val)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("Sec-Fetch-Site=%q status = %d, want 200 (body=%s)", val, rec.Code, rec.Body.String())
+		}
+	}
+
+	rejectedValues := []string{"cross-site", "Cross-Site", "same-site", "Same-Site", "spoofed", "none, same-origin"}
+	for _, val := range rejectedValues {
+		req := httptest.NewRequest(http.MethodGet, "/credential-vault/status", nil)
+		req.Header.Set("Sec-Fetch-Site", val)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("Sec-Fetch-Site=%q status = %d, want 403", val, rec.Code)
+		}
+	}
+
+	// Origin header must still be rejected even with Sec-Fetch-Site: same-origin.
+	originReq := httptest.NewRequest(http.MethodGet, "/credential-vault/status", nil)
+	originReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	originReq.Header.Set("Origin", "https://evil.example")
+	originRec := httptest.NewRecorder()
+	handler.ServeHTTP(originRec, originReq)
+	if originRec.Code != http.StatusForbidden {
+		t.Errorf("Origin + Sec-Fetch-Site: same-origin status = %d, want 403", originRec.Code)
+	}
+}
+
+func TestHardeningR2PrivateFSStatusVerifiesFallbackKey(t *testing.T) {
+	t.Parallel()
+
+	// 1. Brand-new empty vault with AllowPrivateFSFallback=true remains available and unlocked.
+	freshSvc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService fresh: %v", err)
+	}
+	defer freshSvc.Close()
+	if st := freshSvc.Status(); !st.Available || st.Locked || st.StorageBackend != BackendPrivateFS || st.DegradedReason != "" {
+		t.Fatalf("fresh privatefs Status() = %+v, want Available=true Locked=false BackendPrivateFS", st)
+	}
+
+	seedVault := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		svc, err := NewService(ServiceOptions{
+			StateDirectory:         dir,
+			AllowPrivateFSFallback: true,
+		})
+		if err != nil {
+			t.Fatalf("NewService seed: %v", err)
+		}
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			VaultRef: "vault_pfs_check",
+			Kind:     KindLogin,
+			Title:    "PrivateFS Check",
+			Domains:  []string{"erp.acme.com"},
+			Username: "alice",
+			Password: "PrivateFSPassword!1",
+		}); err != nil {
+			t.Fatalf("SaveEntry seed: %v", err)
+		}
+		svc.Close()
+		vaultDir := filepath.Join(dir, vaultSubdirName)
+		return dir, filepath.Join(vaultDir, fallbackKeyFile), filepath.Join(vaultDir, encryptedVaultFile)
+	}
+
+	// 2. Healthy reopened privatefs vault reports Available=true, Locked=false.
+	healthyDir, _, _ := seedVault(t)
+	healthySvc, err := NewService(ServiceOptions{
+		StateDirectory:         healthyDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen healthy: %v", err)
+	}
+	defer healthySvc.Close()
+	if st := healthySvc.Status(); !st.Available || st.Locked || st.StorageBackend != BackendPrivateFS || st.EntryCount != 1 || st.DegradedReason != "" {
+		t.Fatalf("healthy reopened privatefs Status() = %+v, want Available=true Locked=false EntryCount=1", st)
+	}
+
+	// 3. Deleted fallback.key must fail closed: Available=false, Locked=true, sanitized DegradedReason.
+	missingDir, missingKeyPath, _ := seedVault(t)
+	if err := os.Remove(missingKeyPath); err != nil {
+		t.Fatalf("remove fallback.key: %v", err)
+	}
+	missingSvc, err := NewService(ServiceOptions{
+		StateDirectory:         missingDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen missing key: %v", err)
+	}
+	defer missingSvc.Close()
+	if st := missingSvc.Status(); st.Available || !st.Locked || st.DegradedReason == "" || strings.Contains(st.DegradedReason, missingDir) {
+		t.Fatalf("missing fallback.key Status() = %+v, want Available=false Locked=true sanitized DegradedReason", st)
+	}
+
+	// 4. Corrupt fallback.key must fail closed.
+	corruptDir, corruptKeyPath, _ := seedVault(t)
+	if err := os.WriteFile(corruptKeyPath, []byte("%%%not-valid-base64%%%\n"), 0o600); err != nil {
+		t.Fatalf("corrupt fallback.key: %v", err)
+	}
+	corruptSvc, err := NewService(ServiceOptions{
+		StateDirectory:         corruptDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen corrupt key: %v", err)
+	}
+	defer corruptSvc.Close()
+	if st := corruptSvc.Status(); st.Available || !st.Locked || st.DegradedReason == "" || strings.Contains(st.DegradedReason, corruptDir) {
+		t.Fatalf("corrupt fallback.key Status() = %+v, want Available=false Locked=true sanitized DegradedReason", st)
+	}
+
+	// 5. All-zero fallback.key must fail closed.
+	zeroDir, zeroKeyPath, _ := seedVault(t)
+	zeroB64 := base64.StdEncoding.EncodeToString(make([]byte, masterKeyBytes)) + "\n"
+	if err := os.WriteFile(zeroKeyPath, []byte(zeroB64), 0o600); err != nil {
+		t.Fatalf("zero fallback.key: %v", err)
+	}
+	zeroSvc, err := NewService(ServiceOptions{
+		StateDirectory:         zeroDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen zero key: %v", err)
+	}
+	defer zeroSvc.Close()
+	if st := zeroSvc.Status(); st.Available || !st.Locked || st.DegradedReason == "" || strings.Contains(st.DegradedReason, zeroDir) {
+		t.Fatalf("all-zero fallback.key Status() = %+v, want Available=false Locked=true sanitized DegradedReason", st)
+	}
+
+	// 6. Mismatched fallback.key (even with spoofed envelope key_fingerprint) must fail closed via AEAD.
+	mismatchDir, mismatchKeyPath, mismatchEncPath := seedVault(t)
+	wrongKey := testMasterKey(t)
+	wrongB64 := base64.StdEncoding.EncodeToString(wrongKey) + "\n"
+	if err := os.WriteFile(mismatchKeyPath, []byte(wrongB64), 0o600); err != nil {
+		t.Fatalf("write wrong fallback.key: %v", err)
+	}
+	rawEnv, err := os.ReadFile(mismatchEncPath)
+	if err != nil {
+		t.Fatalf("read enc: %v", err)
+	}
+	var envMap map[string]any
+	if err := json.Unmarshal(rawEnv, &envMap); err != nil {
+		t.Fatalf("unmarshal enc: %v", err)
+	}
+	envMap["key_fingerprint"] = fingerprintKey(wrongKey)
+	tampered, _ := json.Marshal(envMap)
+	if err := os.WriteFile(mismatchEncPath, tampered, 0o600); err != nil {
+		t.Fatalf("write tampered enc: %v", err)
+	}
+	mismatchSvc, err := NewService(ServiceOptions{
+		StateDirectory:         mismatchDir,
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen mismatch key: %v", err)
+	}
+	defer mismatchSvc.Close()
+	if st := mismatchSvc.Status(); st.Available || !st.Locked || st.DegradedReason == "" || strings.Contains(st.DegradedReason, mismatchDir) {
+		t.Fatalf("mismatched fallback.key Status() = %+v, want Available=false Locked=true sanitized DegradedReason", st)
+	}
+}
+
+func TestHardeningR2MutatingJSONRequiresContentType(t *testing.T) {
+	t.Parallel()
+
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+	handler := svc.HTTPHandler()
+
+	// Missing Content-Type on any mutating JSON endpoint must return 415.
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"clear with empty object", "/credential-vault/clear", `{}`},
+		{"clear with empty body", "/credential-vault/clear", ``},
+		{"unlock", "/credential-vault/unlock", `{"master_key_base64":"AAAA"}`},
+		{"entries save", "/credential-vault/entries", `{"kind":"login","title":"T","domains":["erp.acme.com"],"password":"x"}`},
+		{"entries reveal", "/credential-vault/entries/reveal", `{"vault_ref":"vault_x"}`},
+		{"entries delete", "/credential-vault/entries/delete", `{"vault_ref":"vault_x"}`},
+		{"secure fill", "/credential-vault/secure-fill", `{"target_domain":"erp.acme.com","save_to_vault":false}`},
+	}
+	for _, tc := range cases {
+		var bodyReader io.Reader
+		if tc.body != "" {
+			bodyReader = strings.NewReader(tc.body)
+		}
+		req := httptest.NewRequest(http.MethodPost, tc.path, bodyReader)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("%s without Content-Type: status = %d, want 415 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// application/json with or without charset parameter succeeds on /clear.
+	for _, ct := range []string{"application/json", "application/json; charset=utf-8", "APPLICATION/JSON; charset=UTF-8"} {
+		req := httptest.NewRequest(http.MethodPost, "/credential-vault/clear", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", ct)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("POST /clear with Content-Type=%q status = %d, want 200 (body=%s)", ct, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestHardeningR2StrictJSONRejectsUnknownFieldsAndDuplicateKeys(t *testing.T) {
+	t.Parallel()
+
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	fillerCalled := false
+	svc.SetSecureFormFiller(func(req SecureFormFillRequest) (SecureFormFillResult, error) {
+		fillerCalled = true
+		return SecureFormFillResult{Status: "filled"}, nil
+	})
+	handler := svc.HTTPHandler()
+
+	badPayloads := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"unknown field on clear", "/credential-vault/clear", `{"bogus":1}`},
+		{"unknown field on delete", "/credential-vault/entries/delete", `{"vault_ref":"vault_x","extra":true}`},
+		{"unknown top-level field on secure-fill", "/credential-vault/secure-fill", `{"target_domain":"erp.acme.com","save_to_vault":false,"bogus":1}`},
+		{"unknown nested field on secure-fill", "/credential-vault/secure-fill", `{"target_domain":"erp.acme.com","save_to_vault":false,"fields":[{"id":"p","field_type":"password","value":"x","bogus":1}]}`},
+		{"duplicate top-level key on delete", "/credential-vault/entries/delete", `{"vault_ref":"vault_a","vault_ref":"vault_b"}`},
+		{"case-folded duplicate key on delete", "/credential-vault/entries/delete", `{"vault_ref":"vault_a","VAULT_REF":"vault_b"}`},
+		{"duplicate nested key in secure-fill fields", "/credential-vault/secure-fill", `{"target_domain":"erp.acme.com","save_to_vault":false,"fields":[{"id":"a","id":"b","field_type":"password","value":"x"}]}`},
+		{"duplicate nested key in contact_fields", "/credential-vault/entries", `{"kind":"contact","title":"C","domains":["erp.acme.com"],"contact_fields":{"phone":"1","phone":"2"}}`},
+		{"excessive nesting depth", "/credential-vault/clear", strings.Repeat(`{"a":`, 40) + `1` + strings.Repeat(`}`, 40)},
+	}
+	for _, tc := range badPayloads {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if fillerCalled {
+		t.Fatalf("SecureFormFiller must not be invoked on unknown fields or duplicate keys")
+	}
+
+	// Valid complete JSON payloads must still succeed.
+	saveReq := httptest.NewRequest(http.MethodPost, "/credential-vault/entries", strings.NewReader(
+		`{"vault_ref":"vault_valid_json","kind":"login","title":"Valid JSON","domains":["erp.acme.com"],"tags":["work"],"username":"alice","password":"ValidPassword!1","notes":"line1\n\tline2"}`,
+	))
+	saveReq.Header.Set("Content-Type", "application/json")
+	saveRec := httptest.NewRecorder()
+	handler.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("valid POST /entries status = %d, want 200 (body=%s)", saveRec.Code, saveRec.Body.String())
+	}
+
+	fillReq := httptest.NewRequest(http.MethodPost, "/credential-vault/secure-fill", strings.NewReader(
+		`{"decision_id":"d1","target_domain":"erp.acme.com","save_to_vault":false,"fields":[{"id":"pw","label":"Password","field_type":"password","browser_ref":"e1","value":"Secret!1"}]}`,
+	))
+	fillReq.Header.Set("Content-Type", "application/json")
+	fillRec := httptest.NewRecorder()
+	handler.ServeHTTP(fillRec, fillReq)
+	if fillRec.Code != http.StatusOK || !fillerCalled {
+		t.Fatalf("valid POST /secure-fill status = %d fillerCalled=%v, want 200 and true (body=%s)", fillRec.Code, fillerCalled, fillRec.Body.String())
+	}
+}
+
+func TestHardeningR2ScrubberPreservesPrimaryUnderTightCapacity(t *testing.T) {
+	t.Parallel()
+
+	// maxEntries=1: derived variants of "a b+c%d" MUST NOT evict the primary secret itself.
+	s1 := NewSecretScrubber(time.Minute, 1)
+	defer s1.Clear()
+	secret1 := "a b+c%d"
+	s1.Register([]byte(secret1))
+	if got := s1.ScrubString("leak=" + secret1 + " end"); strings.Contains(got, secret1) || !strings.Contains(got, RedactedPlaceholder) {
+		t.Fatalf("maxEntries=1 evicted primary secret: got %q", got)
+	}
+	if got := s1.ScrubString("q=a+b%2Bc%25d"); strings.Contains(got, "a+b") || !strings.Contains(got, RedactedPlaceholder) {
+		t.Fatalf("maxEntries=1 failed to scrub encoded echo via primary: got %q", got)
+	}
+
+	// maxEntries=2: registering two primary secrets with special characters must retain BOTH primaries.
+	s2 := NewSecretScrubber(time.Minute, 2)
+	defer s2.Clear()
+	primaryA := "alpha beta+gamma%1"
+	primaryB := "delta epsilon+zeta%2"
+	s2.Register([]byte(primaryA))
+	if got := s2.ScrubString("a=" + primaryA); strings.Contains(got, primaryA) || !strings.Contains(got, RedactedPlaceholder) {
+		t.Fatalf("maxEntries=2 evicted first primary after its own variants: got %q", got)
+	}
+	s2.Register([]byte(primaryB))
+	if got := s2.ScrubString("a=" + primaryA + " b=" + primaryB); strings.Contains(got, primaryA) || strings.Contains(got, primaryB) {
+		t.Fatalf("maxEntries=2 failed to retain both primary secrets: got %q", got)
+	}
+}
+
+func TestHardeningR2MetadataControlCharValidation(t *testing.T) {
+	t.Parallel()
+
+	svc, err := NewService(ServiceOptions{
+		StateDirectory:         t.TempDir(),
+		AllowPrivateFSFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	ctrlSamples := []string{"bad\x00val", "bad\x1b[31mval", "bad\r\nval", "bad\x7fval"}
+
+	for _, bad := range ctrlSamples {
+		// Title
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: bad, Domains: []string{"erp.acme.com"}, Username: "alice", Password: "Password!1",
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in Title=%q", bad)
+		}
+		// Username
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: "Login", Domains: []string{"erp.acme.com"}, Username: bad, Password: "Password!1",
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in Username=%q", bad)
+		}
+		// Tags
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: "Login", Domains: []string{"erp.acme.com"}, Tags: []string{"ok", bad}, Username: "alice", Password: "Password!1",
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in Tags=%q", bad)
+		}
+		// Domain (including trailing \r\n)
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: "Login", Domains: []string{"erp.acme.com" + bad[3:]}, Username: "alice", Password: "Password!1",
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in Domains suffix=%q", bad[3:])
+		}
+		// Issuer
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindTOTP, Title: "2FA", Domains: []string{"erp.acme.com"}, TOTPInput: "JBSWY3DPEHPK3PXP", Issuer: bad,
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in Issuer=%q", bad)
+		}
+		// AccountLabel
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindTOTP, Title: "2FA", Domains: []string{"erp.acme.com"}, TOTPInput: "JBSWY3DPEHPK3PXP", AccountLabel: bad,
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in AccountLabel=%q", bad)
+		}
+		// Notes (rejects \x00, \x1b, \r\n, \x7f)
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: "Login", Domains: []string{"erp.acme.com"}, Username: "alice", Password: "Password!1", Notes: bad,
+		}); err == nil {
+			t.Errorf("SaveEntry accepted disallowed control chars in Notes=%q", bad)
+		}
+		// ContactFields key (even alongside a valid field)
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindContact, Title: "Contact", Domains: []string{"erp.acme.com"},
+			ContactFields: map[string]string{"phone": "555-0100", bad: "val"},
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in ContactFields key=%q", bad)
+		}
+		// ContactFields value
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindContact, Title: "Contact", Domains: []string{"erp.acme.com"},
+			ContactFields: map[string]string{"phone": bad},
+		}); err == nil {
+			t.Errorf("SaveEntry accepted control chars in ContactFields value=%q", bad)
+		}
+	}
+
+	// Single-line fields must also reject bare \n and \t.
+	for _, singleBad := range []string{"a\nb", "a\tb"} {
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindLogin, Title: "Login", Domains: []string{"erp.acme.com"}, Username: singleBad, Password: "Password!1",
+		}); err == nil {
+			t.Errorf("SaveEntry accepted newline/tab in Username=%q", singleBad)
+		}
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindTOTP, Title: "2FA", Domains: []string{"erp.acme.com"}, TOTPInput: "JBSWY3DPEHPK3PXP", Issuer: singleBad,
+		}); err == nil {
+			t.Errorf("SaveEntry accepted newline/tab in Issuer=%q", singleBad)
+		}
+		if _, err := svc.SaveEntry(SaveEntryRequest{
+			Kind: KindTOTP, Title: "2FA", Domains: []string{"erp.acme.com"}, TOTPInput: "JBSWY3DPEHPK3PXP", AccountLabel: singleBad,
+		}); err == nil {
+			t.Errorf("SaveEntry accepted newline/tab in AccountLabel=%q", singleBad)
+		}
+	}
+
+	// Percent-encoded control chars inside otpauth:// issuer/account label must also be rejected.
+	if _, err := svc.SaveEntry(SaveEntryRequest{
+		Kind: KindTOTP, Title: "2FA URI", Domains: []string{"erp.acme.com"},
+		TOTPInput: "otpauth://totp/Acme%1bCorp:alice%0d%0a@acme.com?secret=JBSWY3DPEHPK3PXP",
+	}); err == nil {
+		t.Errorf("SaveEntry accepted percent-encoded control chars in otpauth:// issuer/label")
+	}
+
+	// Valid UTF-8 (including Unicode CJK escapes) / symbol metadata and multiline Notes with \n and \t must save cleanly.
+	utf8Title := "\u516c\u53f8 ERP (\u751f\u4ea7) - \u767b\u5f55"
+	utf8Issuer := "Acme \u79d1\u6280"
+	utf8Account := "\u5f20\u4f1f (Admin)"
+	savedLogin, err := svc.SaveEntry(SaveEntryRequest{
+		VaultRef: "vault_utf8_ok",
+		Kind:     KindLogin,
+		Title:    utf8Title,
+		Domains:  []string{"erp.acme.com"},
+		Tags:     []string{"\u5de5\u4f5c", "prod-eu"},
+		Username: "\u5f20\u4f1f@acme.com",
+		Password: `P@ss!#$%^&*()_+-=[]{}|;:',.<>?/~`,
+		Notes:    "Line 1 \u5907\u6ce8\n\tLine 2 (ok)",
+	})
+	if err != nil {
+		t.Fatalf("SaveEntry valid UTF-8 login failed: %v", err)
+	}
+	if savedLogin.Title != utf8Title {
+		t.Fatalf("unexpected saved UTF-8 title: %q", savedLogin.Title)
+	}
+
+	savedTOTP, err := svc.SaveEntry(SaveEntryRequest{
+		VaultRef:     "vault_utf8_totp",
+		Kind:         KindTOTP,
+		Title:        "Enterprise SSO \u4ee4\u724c",
+		Domains:      []string{"sso.acme.com"},
+		TOTPInput:    "JBSWY3DPEHPK3PXP",
+		Issuer:       utf8Issuer,
+		AccountLabel: utf8Account,
+	})
+	if err != nil {
+		t.Fatalf("SaveEntry valid UTF-8 TOTP failed: %v", err)
+	}
+	if savedTOTP.Issuer != utf8Issuer || savedTOTP.AccountLabel != utf8Account {
+		t.Fatalf("unexpected saved TOTP metadata: %+v", savedTOTP)
+	}
 }

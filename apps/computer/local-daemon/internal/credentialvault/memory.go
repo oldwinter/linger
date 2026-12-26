@@ -150,7 +150,7 @@ func (s *SecretScrubber) Register(secret []byte) {
 		}
 		updated := false
 		for i := range s.entries {
-			if string(s.entries[i].raw) == string(cand) {
+			if bytes.Equal(s.entries[i].raw, cand) {
 				s.nextSeq++
 				s.entries[i].expiresAt = exp
 				s.entries[i].seq = s.nextSeq
@@ -166,7 +166,12 @@ func (s *SecretScrubber) Register(secret []byte) {
 			continue
 		}
 		if len(s.entries) >= s.maxEntries {
-			s.entries = evictOldestScrubberEntry(s.entries)
+			var evicted bool
+			s.entries, evicted = evictScrubberEntryForInsert(s.entries, isPrimary)
+			if !evicted {
+				ZeroBytes(cand)
+				continue
+			}
 		}
 		s.nextSeq++
 		s.entries = append(s.entries, scrubberEntry{raw: cand, expiresAt: exp, seq: s.nextSeq, isPrimary: isPrimary})

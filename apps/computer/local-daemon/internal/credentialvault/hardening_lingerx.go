@@ -3,6 +3,7 @@ package credentialvault
 import (
 	"bytes"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,7 +20,10 @@ import (
 	vaultfs "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
-const maxFallbackKeyCreateRetries = 4
+const (
+	maxFallbackKeyCreateRetries = 4
+	maxStrictJSONDepth          = 32
+)
 
 // isNumericOrHexFinalLabel reports whether the rightmost label of host is an
 // all-decimal or 0x-prefixed hexadecimal number (WHATWG URL Standard "ends in
@@ -191,26 +196,32 @@ func zeroFullSliceCapacity(buf []byte) {
 	ZeroBytes(buf[:cap(buf)])
 }
 
-// evictOldestScrubberEntry zeroes and removes the best eviction victim:
-// derived (non-primary) variants are evicted oldest-first before any primary
-// raw secret is dropped, and primary secrets are evicted strictly oldest-first
-// by (expiresAt, seq). This ensures longest or freshly registered raw secrets
-// are never evicted prematurely ahead of stale entries or derived variants.
-func evictOldestScrubberEntry(entries []scrubberEntry) []scrubberEntry {
+// evictScrubberEntryForInsert zeroes and removes one eviction victim to make
+// room for a new entry. Derived (non-primary) variants are NEVER allowed to
+// evict any primary raw secret: if incomingIsPrimary is false and every slot is
+// occupied by a primary secret, it returns (entries, false) so the caller skips
+// the derived variant without dropping any primary secret.
+func evictScrubberEntryForInsert(entries []scrubberEntry, incomingIsPrimary bool) ([]scrubberEntry, bool) {
 	if len(entries) == 0 {
-		return entries
+		return entries, true
 	}
-	victim := 0
-	for i := 1; i < len(entries); i++ {
-		if scrubberEntryOlderForEviction(entries[i], entries[victim]) {
+	victim := -1
+	for i := range entries {
+		if !incomingIsPrimary && entries[i].isPrimary {
+			continue
+		}
+		if victim == -1 || scrubberEntryOlderForEviction(entries[i], entries[victim]) {
 			victim = i
 		}
+	}
+	if victim == -1 {
+		return entries, false
 	}
 	ZeroBytes(entries[victim].raw)
 	entries[victim].raw = nil
 	copy(entries[victim:], entries[victim+1:])
 	entries[len(entries)-1] = scrubberEntry{}
-	return entries[:len(entries)-1]
+	return entries[:len(entries)-1], true
 }
 
 func scrubberEntryOlderForEviction(cand, cur scrubberEntry) bool {
@@ -250,6 +261,113 @@ func hasControlChars(s string) bool {
 	return false
 }
 
+// hasDisallowedMultilineControlChars reports whether s contains NUL, DEL, CR,
+// or any ASCII control byte other than '\n' and '\t'.
+func hasDisallowedMultilineControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSaveEntryMetadata(req SaveEntryRequest) error {
+	if hasControlChars(req.VaultRef) {
+		return newVaultError(http.StatusBadRequest, "INVALID_VAULT_REF", "vault_ref must not contain control characters")
+	}
+	if hasControlChars(req.Title) {
+		return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Entry title must be 1 to 120 printable characters")
+	}
+	for _, domain := range req.Domains {
+		if hasControlChars(domain) {
+			return newVaultError(http.StatusBadRequest, "INVALID_DOMAIN", "Domain binding must not contain control characters")
+		}
+	}
+	for _, tag := range req.Tags {
+		if hasControlChars(tag) {
+			return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Tags must not contain control characters")
+		}
+	}
+	if hasControlChars(req.Username) {
+		return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Username must not contain control characters")
+	}
+	if hasControlChars(req.Issuer) {
+		return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Issuer must not contain control characters")
+	}
+	if hasControlChars(req.AccountLabel) {
+		return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Account label must not contain control characters")
+	}
+	if hasDisallowedMultilineControlChars(req.Notes) {
+		return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Notes contain disallowed control characters")
+	}
+	for _, k := range sortedMapKeys(req.ContactFields) {
+		if hasControlChars(k) {
+			return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Contact field name must not contain control characters")
+		}
+		if hasDisallowedMultilineControlChars(req.ContactFields[k]) {
+			return newVaultError(http.StatusBadRequest, "INVALID_ENTRY", "Contact field value contains disallowed control characters")
+		}
+	}
+	return nil
+}
+
+// verifyPrivateFSFallbackStatusLocked verifies that the on-disk privatefs
+// fallback key is present (when a persisted vault exists), readable, non-zero,
+// and cryptographically able to unlock the encrypted envelope. Returns an empty
+// string when healthy or a sanitized degraded reason code otherwise.
+func (s *Service) verifyPrivateFSFallbackStatusLocked(env *encryptedVaultDisk, hasEnv bool) string {
+	path := filepath.Join(s.dir, fallbackKeyFile)
+	raw, err := vaultfs.ReadFile(path, maxFallbackKeyBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !hasEnv {
+				return ""
+			}
+			return "fallback_key_missing"
+		}
+		return "fallback_key_unreadable"
+	}
+	key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	ZeroBytes(raw)
+	defer ZeroBytes(key)
+	if decErr != nil || len(key) != masterKeyBytes || isAllZeroBytes(key) {
+		return "fallback_key_corrupt"
+	}
+	if hasEnv {
+		if env.KeyFingerprint != "" && env.KeyFingerprint != fingerprintKey(key) {
+			return "fallback_key_mismatch"
+		}
+		if _, loadErr := s.loadBundleLocked(key); loadErr != nil {
+			var vErr *VaultError
+			if errors.As(loadErr, &vErr) && vErr.Code == "VAULT_DECRYPT_FAILED" {
+				return "fallback_key_mismatch"
+			}
+			return degradedReasonFromEnvelopeErr(loadErr)
+		}
+	}
+	return ""
+}
+
+func (s *Service) loadExistingFallbackKeyLocked() ([]byte, error) {
+	path := filepath.Join(s.dir, fallbackKeyFile)
+	raw, err := vaultfs.ReadFile(path, maxFallbackKeyBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, newVaultError(http.StatusLocked, "VAULT_LOCKED", "Local credential vault fallback key is missing")
+		}
+		return nil, fmt.Errorf("read credential vault fallback key: %w", err)
+	}
+	key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	ZeroBytes(raw)
+	if decErr != nil || len(key) != masterKeyBytes || isAllZeroBytes(key) {
+		ZeroBytes(key)
+		return nil, errors.New("corrupt credential vault fallback key")
+	}
+	return key, nil
+}
+
 func envelopeRequiresExternalKey(env *encryptedVaultDisk) bool {
 	return env != nil && env.Backend != "" && env.Backend != BackendPrivateFS
 }
@@ -284,17 +402,20 @@ func checkVaultRequestSecurity(w http.ResponseWriter, r *http.Request) bool {
 		writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Cross-origin access to local credential vault is forbidden")
 		return false
 	}
-	if secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secFetchSite != "" && secFetchSite != "none" {
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "", "none", "same-origin":
+		return true
+	default:
 		writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Browser-initiated cross-site access to local credential vault is forbidden")
 		return false
 	}
-	return true
 }
 
 func checkJSONContentType(w http.ResponseWriter, r *http.Request) bool {
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
-		return true
+		writeJSONError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false
 	}
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
@@ -357,13 +478,88 @@ func readBoundedSecretBody(w http.ResponseWriter, r *http.Request, limit int64) 
 	}
 }
 
+func validateNoDuplicateJSONKeys(raw []byte, maxDepth int) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if err := validateJSONToken(dec, tok, 0, maxDepth); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON token")
+	}
+	return nil
+}
+
+func validateJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) error {
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if depth >= maxDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected JSON object key")
+			}
+			folded := strings.ToLower(key)
+			if _, dup := seen[folded]; dup {
+				return errors.New("duplicate JSON object key")
+			}
+			seen[folded] = struct{}{}
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := validateJSONToken(dec, valTok, depth+1, maxDepth); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim('}') {
+			return errors.New("unterminated JSON object")
+		}
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := validateJSONToken(dec, elemTok, depth+1, maxDepth); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return errors.New("unterminated JSON array")
+		}
+	}
+	return nil
+}
+
 func decodeStrictJSONObject(w http.ResponseWriter, raw []byte, dst any) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "Request body must be a JSON object")
 		return false
 	}
+	if err := validateNoDuplicateJSONKeys(trimmed, maxStrictJSONDepth); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload")
+		return false
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON payload")
 		return false
@@ -388,7 +584,7 @@ func decodeOptionalEmptyObject(w http.ResponseWriter, r *http.Request) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return true
 	}
-	var payload map[string]any
+	var payload struct{}
 	return decodeStrictJSONObject(w, raw, &payload)
 }
 
