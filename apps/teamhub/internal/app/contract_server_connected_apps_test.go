@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -431,6 +433,106 @@ func TestSearchToolsDirectGoogleVsNonGoogleWithoutComposioKey(t *testing.T) {
 		}
 		if strings.Contains(rec.Body.String(), string(teamhubagentapi.AgentApiErrorCodeProviderKeyRequired)) {
 			t.Fatalf("configured Composio returned provider_key_required: %s", rec.Body.String())
+		}
+	})
+}
+
+func TestSearchAppToolsLogsRedactedWarnOn503AndTimeout(t *testing.T) {
+	t.Run("search endpoint emits redacted WARN on 503 without leaking query or token", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+		var logBuf bytes.Buffer
+		fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+		const secretQuery = "find confidential-payroll-token-998877 in feishu"
+		rec := fixture.post(t, "/api/agent/v1/apps/tools/search", map[string]any{
+			"query":   secretQuery,
+			"app_key": externalsource.FeishuMailAppKey,
+		})
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d body=%s, want 503", rec.Code, rec.Body.String())
+		}
+
+		rawLogs := logBuf.String()
+		if strings.Contains(rawLogs, secretQuery) || strings.Contains(rawLogs, "confidential-payroll-token-998877") {
+			t.Fatalf("WARN log leaked user search query: %s", rawLogs)
+		}
+		if strings.Contains(rawLogs, "Bearer") || strings.Contains(rawLogs, "th_agt_") {
+			t.Fatalf("WARN log leaked credential material: %s", rawLogs)
+		}
+
+		var entry map[string]any
+		lines := strings.Split(strings.TrimSpace(rawLogs), "\n")
+		if len(lines) == 0 || lines[0] == "" {
+			t.Fatalf("expected structured WARN log on 503, got empty output")
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
+			t.Fatalf("decode structured log: %v (raw=%s)", err, rawLogs)
+		}
+		if entry["level"] != "WARN" || entry["operation"] != "search_app_tools" {
+			t.Fatalf("unexpected log level/operation: %+v", entry)
+		}
+		if entry["status"] != float64(http.StatusServiceUnavailable) || entry["error_code"] != "provider_unavailable" {
+			t.Fatalf("unexpected log status/error_code: %+v", entry)
+		}
+		if entry["stage"] != "service_unavailable" {
+			t.Fatalf("expected stage=service_unavailable, got %+v", entry)
+		}
+		if _, ok := entry["duration_ms"].(float64); !ok {
+			t.Fatalf("expected numeric duration_ms in WARN log: %+v", entry)
+		}
+		if _, ok := entry["connection_count"].(float64); !ok {
+			t.Fatalf("expected connection_count in WARN log: %+v", entry)
+		}
+		if _, ok := entry["app_count"].(float64); !ok {
+			t.Fatalf("expected app_count in WARN log: %+v", entry)
+		}
+	})
+
+	t.Run("503 wrapping DeadlineExceeded logs timeout classification and stage counts", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		app := &App{logger: slog.New(slog.NewJSONHandler(&logBuf, nil))}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("request_id", "req_503_timeout")
+
+		err := errors.Join(&agentconnectedapps.Error{
+			Code:            "provider_unavailable",
+			Message:         "The connected app provider is unavailable",
+			Retryable:       true,
+			Stage:           "connection_status",
+			ConnectionCount: 5,
+			AppCount:        4,
+		}, context.DeadlineExceeded)
+		app.writeAgentConnectedAppsError(c, "search_app_tools", err)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d want 503", rec.Code)
+		}
+		var entry map[string]any
+		if decodeErr := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); decodeErr != nil {
+			t.Fatalf("decode log: %v raw=%q", decodeErr, logBuf.String())
+		}
+		if entry["level"] != "WARN" || entry["request_id"] != "req_503_timeout" ||
+			entry["stage"] != "connection_status" || entry["error_kind"] != "deadline_exceeded" ||
+			entry["timeout"] != true || entry["connection_count"] != float64(5) || entry["app_count"] != float64(4) {
+			t.Fatalf("unexpected timeout WARN log: %+v", entry)
+		}
+	})
+
+	t.Run("non-503 non-timeout errors do not emit unavailable WARN", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		app := &App{logger: slog.New(slog.NewJSONHandler(&logBuf, nil))}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		app.writeAgentConnectedAppsError(c, "search_app_tools", &agentconnectedapps.Error{
+			Code:    "app_not_connected",
+			Message: "No active delegated connected app matches this search",
+		})
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status=%d want 409", rec.Code)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("unexpected log for 409 error: %s", logBuf.String())
 		}
 	})
 }

@@ -17,14 +17,17 @@ import (
 )
 
 const (
-	defaultBaseURL           = "https://backend.composio.dev"
-	defaultRetryLimit        = 2
-	defaultFetchConcurrency  = 4
-	defaultMaxThreadBytes    = 1 << 20
-	defaultMaxBodyBytes      = 256 << 10
-	defaultMaxBatchBytes     = 10 << 20
-	defaultMaxRetryAfter     = 10 * time.Second
-	maxRateLimitCooldownSecs = 86400
+	defaultBaseURL             = "https://backend.composio.dev"
+	defaultRetryLimit          = 2
+	defaultFetchConcurrency    = 4
+	defaultMaxThreadBytes      = 1 << 20
+	defaultMaxBodyBytes        = 256 << 10
+	defaultMaxBatchBytes       = 10 << 20
+	defaultMaxRetryAfter       = 10 * time.Second
+	defaultToolCacheTTL        = 5 * time.Minute
+	defaultToolCacheMaxEntries = 512
+	defaultSingleflightTimeout = 20 * time.Second
+	maxRateLimitCooldownSecs   = 86400
 )
 
 type Config struct {
@@ -55,6 +58,7 @@ type Client struct {
 	maxBodyBytes     int
 	maxBatchBytes    int
 	maxRetryAfter    time.Duration
+	latestTools      latestToolCache
 }
 
 type ConnectionStatus string
@@ -564,6 +568,13 @@ func (c *Client) RevokeConnection(ctx context.Context, connectedAccountID string
 }
 
 func (c *Client) GetTool(ctx context.Context, toolSlug, version string) (Tool, error) {
+	if version == "latest" {
+		return c.getLatestToolCached(ctx, toolSlug)
+	}
+	return c.fetchToolUncached(ctx, toolSlug, version)
+}
+
+func (c *Client) fetchToolUncached(ctx context.Context, toolSlug, version string) (Tool, error) {
 	parameters := url.Values{}
 	parameters.Set("version", version)
 	var response Tool

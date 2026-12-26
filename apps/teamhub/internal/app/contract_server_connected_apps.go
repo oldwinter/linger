@@ -72,8 +72,9 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 		return
 	}
 	searchCtx := agentauth.WithConnectedAppKey(c.Request.Context(), trimmedAppKey)
+	startedAt := time.Now()
 	result, err := a.agentConnectedApps.Search(searchCtx, token, input)
-	if a.askForProviderKey(c, token, trimmedAppKey, err) || a.writeAgentConnectedAppsError(c, "search_app_tools", err) {
+	if a.askForProviderKey(c, token, trimmedAppKey, err) || a.writeAgentConnectedAppsErrorWithDuration(c, "search_app_tools", err, time.Since(startedAt)) {
 		return
 	}
 	c.JSON(http.StatusOK, agentSearchAppToolsResponse(result))
@@ -169,6 +170,10 @@ func agentConnectedAppToContract(connection agentconnectedapps.ConnectedApp) tea
 }
 
 func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err error) bool {
+	return a.writeAgentConnectedAppsErrorWithDuration(c, operation, err, 0)
+}
+
+func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation string, err error, duration time.Duration) bool {
 	if err == nil {
 		return false
 	}
@@ -176,6 +181,9 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 	code := teamhubagentapi.AgentApiErrorCodeInternalError
 	message := "Connected Apps could not complete the request"
 	var issues []teamhubagentapi.AgentApiErrorIssue
+	stage := ""
+	connectionCount := 0
+	appCount := 0
 	switch {
 	case errors.Is(err, agentconnectedapps.ErrInvalid):
 		status, code, message = http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidInput, "Connected app tool input is invalid"
@@ -190,6 +198,9 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 		if errors.As(err, &domainError) {
 			code = teamhubagentapi.AgentApiErrorCode(domainError.Code)
 			message = domainError.Message
+			stage = domainError.Stage
+			connectionCount = domainError.ConnectionCount
+			appCount = domainError.AppCount
 			for _, issue := range domainError.Issues {
 				issues = append(issues, teamhubagentapi.AgentApiErrorIssue{Path: issue.Path, Code: issue.Code, Message: issue.Message})
 			}
@@ -218,6 +229,34 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 				status, code, message, issues = http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Connected Apps could not complete the request", nil
 			}
 		}
+	}
+	isTimeout := errors.Is(err, context.DeadlineExceeded)
+	if (status == http.StatusServiceUnavailable || isTimeout) && a.logger != nil {
+		logStage := stage
+		if logStage == "" {
+			logStage = "unknown"
+		}
+		errorKind := string(code)
+		switch {
+		case isTimeout:
+			errorKind = "deadline_exceeded"
+		case errors.Is(err, context.Canceled):
+			errorKind = "context_canceled"
+		case status == http.StatusServiceUnavailable:
+			errorKind = "provider_unavailable"
+		}
+		a.logger.Warn("connected apps operation unavailable",
+			"request_id", c.GetString("request_id"),
+			"operation", operation,
+			"status", status,
+			"error_code", string(code),
+			"error_kind", errorKind,
+			"stage", logStage,
+			"timeout", isTimeout,
+			"connection_count", connectionCount,
+			"app_count", appCount,
+			"duration_ms", max(int64(0), duration.Milliseconds()),
+		)
 	}
 	if status == http.StatusInternalServerError && a.logger != nil {
 		a.logger.Error("execute Connected Apps operation",

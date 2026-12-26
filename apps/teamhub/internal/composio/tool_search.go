@@ -1,15 +1,23 @@
 package composio
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
 )
+
+const maxSearchCandidateSlugs = 100
 
 var (
 	ErrToolDiscovery         = errors.New("Composio tool discovery failed")
@@ -127,33 +135,314 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 	}
 	sort.Strings(schemaSlugs)
 	slugs = append(slugs, schemaSlugs...)
-	tools := make([]Tool, 0, input.Limit)
-	seen := make(map[string]bool)
+
+	candidates := make([]string, 0, min(len(slugs), maxSearchCandidateSlugs))
+	seen := make(map[string]struct{}, min(len(slugs), maxSearchCandidateSlugs))
 	for _, slug := range slugs {
-		if seen[slug] || !searchToolSlugPattern.MatchString(slug) {
+		if _, duplicate := seen[slug]; duplicate || !searchToolSlugPattern.MatchString(slug) {
 			continue
 		}
-		seen[slug] = true
-		if len(seen) > 100 {
+		seen[slug] = struct{}{}
+		if len(seen) > maxSearchCandidateSlugs {
 			break
 		}
-		// Search hints/schemaRefs are not execution metadata. Resolve the current
-		// concrete version and full schema, then enforce toolkit provenance.
-		tool, err := c.GetTool(ctx, slug, "latest")
-		if status, ok := ErrorStatus(err); ok && status == http.StatusNotFound {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if tool.Slug != slug || tool.Toolkit.Slug != input.ToolkitSlug || tool.IsDeprecated ||
-			!searchToolVersionPattern.MatchString(tool.Version) || tool.InputParameters == nil {
-			continue
-		}
-		tools = append(tools, tool)
-		if len(tools) >= input.Limit {
+		candidates = append(candidates, slug)
+	}
+	if len(candidates) == 0 {
+		return []Tool{}, nil
+	}
+
+	type resolvedCandidate struct {
+		done  bool
+		valid bool
+		tool  Tool
+		err   error
+	}
+
+	results := make([]resolvedCandidate, len(candidates))
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	concurrency := min(c.effectiveFetchConcurrency(), len(candidates))
+	var (
+		mu            sync.Mutex
+		nextIdx       int
+		settledPrefix int
+		validCount    int
+		stop          bool
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				if stop || nextIdx >= len(candidates) || workCtx.Err() != nil {
+					mu.Unlock()
+					return
+				}
+				idx := nextIdx
+				nextIdx++
+				mu.Unlock()
+
+				slug := candidates[idx]
+				// Search hints/schemaRefs are not execution metadata. Resolve the current
+				// concrete version and full schema, then enforce toolkit provenance.
+				tool, err := c.GetTool(workCtx, slug, "latest")
+				entry := resolvedCandidate{done: true}
+				switch {
+				case err != nil:
+					if status, ok := ErrorStatus(err); !ok || status != http.StatusNotFound {
+						entry.err = err
+					}
+				case tool.Slug == slug && tool.Toolkit.Slug == input.ToolkitSlug && !tool.IsDeprecated &&
+					searchToolVersionPattern.MatchString(tool.Version) && tool.InputParameters != nil:
+					entry.valid = true
+					entry.tool = tool
+				}
+
+				mu.Lock()
+				results[idx] = entry
+				for settledPrefix < len(candidates) && results[settledPrefix].done {
+					settled := results[settledPrefix]
+					if settled.err != nil {
+						stop = true
+						cancel()
+						break
+					}
+					if settled.valid {
+						validCount++
+						if validCount >= input.Limit {
+							stop = true
+							cancel()
+							break
+						}
+					}
+					settledPrefix++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	tools := make([]Tool, 0, min(input.Limit, len(candidates)))
+	for _, res := range results {
+		if !res.done {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			break
+		}
+		if res.err != nil {
+			return nil, res.err
+		}
+		if res.valid {
+			tools = append(tools, res.tool)
+			if len(tools) >= input.Limit {
+				break
+			}
 		}
 	}
 	return tools, nil
+}
+
+func (c *Client) effectiveFetchConcurrency() int {
+	if c != nil && c.fetchConcurrency > 0 {
+		return c.fetchConcurrency
+	}
+	return defaultFetchConcurrency
+}
+
+// latestToolCache keeps bounded short-TTL metadata for read-only
+// GetTool(slug, "latest") lookups and deduplicates concurrent misses.
+type latestToolCache struct {
+	mu         sync.Mutex
+	entries    map[string]*list.Element
+	order      *list.List
+	ttl        time.Duration
+	maxEntries int
+	now        func() time.Time
+	group      singleflight.Group
+}
+
+type cachedLatestTool struct {
+	slug      string
+	tool      Tool
+	expiresAt time.Time
+}
+
+func (cache *latestToolCache) currentTime() time.Time {
+	if cache.now != nil {
+		return cache.now()
+	}
+	return time.Now()
+}
+
+func (cache *latestToolCache) effectiveTTL() time.Duration {
+	if cache.ttl > 0 {
+		return cache.ttl
+	}
+	return defaultToolCacheTTL
+}
+
+func (cache *latestToolCache) effectiveMaxEntries() int {
+	if cache.maxEntries > 0 {
+		return cache.maxEntries
+	}
+	return defaultToolCacheMaxEntries
+}
+
+func (cache *latestToolCache) get(slug string) (Tool, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.entries == nil || cache.order == nil {
+		return Tool{}, false
+	}
+	elem, ok := cache.entries[slug]
+	if !ok {
+		return Tool{}, false
+	}
+	entry := elem.Value.(*cachedLatestTool)
+	if !cache.currentTime().Before(entry.expiresAt) {
+		cache.order.Remove(elem)
+		delete(cache.entries, slug)
+		return Tool{}, false
+	}
+	cache.order.MoveToFront(elem)
+	return cloneTool(entry.tool), true
+}
+
+func (cache *latestToolCache) set(slug string, tool Tool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.entries == nil {
+		cache.entries = make(map[string]*list.Element)
+		cache.order = list.New()
+	}
+	now := cache.currentTime()
+	expiresAt := now.Add(cache.effectiveTTL())
+	cloned := cloneTool(tool)
+	if elem, ok := cache.entries[slug]; ok {
+		entry := elem.Value.(*cachedLatestTool)
+		entry.tool = cloned
+		entry.expiresAt = expiresAt
+		cache.order.MoveToFront(elem)
+		return
+	}
+	elem := cache.order.PushFront(&cachedLatestTool{
+		slug:      slug,
+		tool:      cloned,
+		expiresAt: expiresAt,
+	})
+	cache.entries[slug] = elem
+	limit := cache.effectiveMaxEntries()
+	for cache.order.Len() > limit {
+		oldest := cache.order.Back()
+		if oldest == nil {
+			break
+		}
+		cache.order.Remove(oldest)
+		delete(cache.entries, oldest.Value.(*cachedLatestTool).slug)
+	}
+}
+
+func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool, error) {
+	if err := ctx.Err(); err != nil {
+		return Tool{}, err
+	}
+	if c.key() == "" {
+		return Tool{}, ErrNotConfigured
+	}
+	if tool, ok := c.latestTools.get(toolSlug); ok {
+		return tool, nil
+	}
+	ch := c.latestTools.group.DoChan(toolSlug, func() (any, error) {
+		if tool, ok := c.latestTools.get(toolSlug); ok {
+			return tool, nil
+		}
+		timeout := defaultSingleflightTimeout
+		if c.httpClient != nil && c.httpClient.Timeout > 0 {
+			timeout = c.httpClient.Timeout
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		tool, err := c.fetchToolUncached(fetchCtx, toolSlug, "latest")
+		if err != nil {
+			return Tool{}, err
+		}
+		c.latestTools.set(toolSlug, tool)
+		return tool, nil
+	})
+	select {
+	case <-ctx.Done():
+		return Tool{}, ctx.Err()
+	case result := <-ch:
+		if result.Err != nil {
+			return Tool{}, result.Err
+		}
+		tool, _ := result.Val.(Tool)
+		return cloneTool(tool), nil
+	}
+}
+
+func cloneTool(tool Tool) Tool {
+	cloned := tool
+	if tool.InputParameters != nil {
+		cloned.InputParameters = cloneMap(tool.InputParameters)
+	}
+	if tool.Tags != nil {
+		cloned.Tags = slices.Clone(tool.Tags)
+	}
+	if tool.Annotations != nil {
+		annotations := *tool.Annotations
+		if annotations.ReadOnlyHint != nil {
+			v := *annotations.ReadOnlyHint
+			annotations.ReadOnlyHint = &v
+		}
+		if annotations.DestructiveHint != nil {
+			v := *annotations.DestructiveHint
+			annotations.DestructiveHint = &v
+		}
+		if annotations.IdempotentHint != nil {
+			v := *annotations.IdempotentHint
+			annotations.IdempotentHint = &v
+		}
+		if annotations.OpenWorldHint != nil {
+			v := *annotations.OpenWorldHint
+			annotations.OpenWorldHint = &v
+		}
+		cloned.Annotations = &annotations
+	}
+	return cloned
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneValue(v)
+	}
+	return dst
+}
+
+func cloneValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneMap(typed)
+	case []any:
+		dst := make([]any, len(typed))
+		for i, item := range typed {
+			dst[i] = cloneValue(item)
+		}
+		return dst
+	case []string:
+		return slices.Clone(typed)
+	default:
+		return v
+	}
 }
