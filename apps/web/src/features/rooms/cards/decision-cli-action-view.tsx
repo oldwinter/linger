@@ -5,7 +5,7 @@ import {
   CommandLineIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { Fragment, useId, useState } from "react";
+import { Fragment, useEffect, useId, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
@@ -13,6 +13,8 @@ import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+
+import { useOptionalApprovalUxCard } from "./approval-ux-lingerx/approval-ux-card-context";
 
 import {
   type CliActionConfirmationView,
@@ -47,9 +49,23 @@ export function CliActionDecisionView({
   const t = useT();
   const simplifyApprovalCards =
     resolveLayoutPolicyFromContext(useInterfaceMode()).simplifyApprovalCards;
+  const approvalUx = useOptionalApprovalUxCard();
   const [commandOpen, setCommandOpen] = useState(false);
   const [rationaleOpen, setRationaleOpen] = useState(false);
   const detailsPanelId = useId();
+  const hasCollapsibleDetails = Boolean(
+    view.command_preview ||
+    (simplifyApprovalCards && (view.frozen_diff?.length ?? 0) > 0),
+  );
+  useEffect(() => {
+    if (!approvalUx) return;
+    approvalUx.reportExpanded({
+      open: commandOpen,
+      triggerExpand: hasCollapsibleDetails
+        ? () => setCommandOpen(true)
+        : undefined,
+    });
+  }, [approvalUx, commandOpen, hasCollapsibleDetails]);
   const sanitizedRationale = view.agent_rationale
     ? sanitizeAgentRationaleText(view.agent_rationale)
     : "";

@@ -1,11 +1,24 @@
 import {
   type ForwardedRef,
   type RefObject,
+  useCallback,
+  useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useSyncExternalStore,
 } from "react";
 
+import { useT } from "@/i18n/use-translation";
+import { useOptionalApprovalUxRoomScope } from "../cards/approval-ux-lingerx/approval-ux-card-context";
+import { approvalUxMessages } from "../cards/approval-ux-lingerx/approval-ux.messages";
+import {
+  clearApprovalRejectionHint,
+  clearRoomComposerApprovalState,
+  getApprovalRejectionHint,
+  setRoomComposerApprovalState,
+  subscribeApprovalUxScope,
+} from "../cards/approval-ux-lingerx/approval-ux-store";
 import {
   clampComposerCustomHeight,
   computeMaxComposerHeight,
@@ -47,6 +60,7 @@ export function useComposerTextarea({
     attachmentIntentKeyRef,
     canAcceptFiles,
     replaceAttachment,
+    selectedFiles,
     setAttachmentError,
     updateSelectedFiles,
   },
@@ -54,6 +68,7 @@ export function useComposerTextarea({
   draft: {
     body,
     bodyRef,
+    documentContexts,
     highlightContentRef,
     pendingCaretRef,
     selectedDocumentsRef,
@@ -63,16 +78,131 @@ export function useComposerTextarea({
     setDocumentContexts,
     setMessageError,
     sheetTextareaRef,
+    submitting,
     textareaRef,
     updateBody,
     visibleBody,
   },
   insertion: { insertEveryoneMentionAtCursor, insertMentionAtCursor },
-  picker: { closePicker, rearviewComposer },
-  quoteReply: { stageQuoteReply },
+  picker: { closePicker, mentionQuery, rearviewComposer, slashPickerOpen },
+  quoteReply: { stageQuoteReply, stagedQuoteReply },
   ref,
   voiceModeEntered,
 }: ComposerTextareaInput) {
+  const t = useT();
+  const approvalScope = useOptionalApprovalUxRoomScope();
+  const approvalScopeKey = approvalScope?.scopeKey ?? "";
+  const subscribeApprovalScope = useCallback(
+    (listener: () => void) =>
+      approvalScopeKey
+        ? subscribeApprovalUxScope(approvalScopeKey, listener)
+        : () => {},
+    [approvalScopeKey],
+  );
+  const getRejectionHintSnapshot = useCallback(
+    () =>
+      approvalScopeKey ? getApprovalRejectionHint(approvalScopeKey) : null,
+    [approvalScopeKey],
+  );
+  const rejectionHint = useSyncExternalStore(
+    subscribeApprovalScope,
+    getRejectionHintSnapshot,
+    getRejectionHintSnapshot,
+  );
+  const hasAttachments = selectedFiles.length > 0;
+  const hasQuoteOrReference =
+    Boolean(stagedQuoteReply) ||
+    Boolean(blockQuote.quote) ||
+    documentContexts.length > 0 ||
+    rearviewComposer.attachedEntries.length > 0;
+  const pickerOpen = Boolean(mentionQuery || slashPickerOpen);
+
+  useEffect(() => {
+    if (!approvalScopeKey) return;
+    if (body.length > 0 || submitting) {
+      clearApprovalRejectionHint(approvalScopeKey);
+    }
+  }, [approvalScopeKey, body, submitting]);
+
+  useLayoutEffect(() => {
+    if (!approvalScopeKey) return;
+    const textarea = textareaRef.current;
+    if (textarea && !textarea.hasAttribute("data-chat-composer")) return;
+    setRoomComposerApprovalState(approvalScopeKey, {
+      disabled: Boolean(textarea?.disabled),
+      hasAttachments,
+      hasQuoteOrReference,
+      isEmpty: body.trim().length === 0,
+      pickerOpen,
+      submitting,
+      textareaElement: textarea,
+      voiceModeActive: voiceModeEntered,
+    });
+    return () => {
+      clearRoomComposerApprovalState(approvalScopeKey, textarea);
+    };
+  }, [
+    approvalScopeKey,
+    body,
+    hasAttachments,
+    hasQuoteOrReference,
+    pickerOpen,
+    submitting,
+    textareaRef,
+    voiceModeEntered,
+  ]);
+
+  const basePlaceholderRef = useRef<string | null>(null);
+  const appliedRejectionPlaceholderRef = useRef<string | null>(null);
+  const rejectionPlaceholderText = t(
+    approvalUxMessages.postRejectionPlaceholder,
+  );
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea || !textarea.hasAttribute("data-chat-composer")) return;
+
+    if (textarea.placeholder !== appliedRejectionPlaceholderRef.current) {
+      basePlaceholderRef.current = textarea.placeholder;
+    }
+
+    const shouldApplyRejectionPlaceholder =
+      Boolean(approvalScopeKey) &&
+      rejectionHint !== null &&
+      body.length === 0 &&
+      !voiceModeEntered &&
+      !textarea.disabled;
+
+    if (shouldApplyRejectionPlaceholder) {
+      if (textarea.placeholder !== rejectionPlaceholderText) {
+        textarea.placeholder = rejectionPlaceholderText;
+      }
+      textarea.dataset.approvalRejectionPlaceholder = "true";
+      appliedRejectionPlaceholderRef.current = rejectionPlaceholderText;
+    } else if (appliedRejectionPlaceholderRef.current !== null) {
+      if (basePlaceholderRef.current !== null) {
+        textarea.placeholder = basePlaceholderRef.current;
+      }
+      delete textarea.dataset.approvalRejectionPlaceholder;
+      appliedRejectionPlaceholderRef.current = null;
+    }
+
+    return () => {
+      if (appliedRejectionPlaceholderRef.current !== null) {
+        if (basePlaceholderRef.current !== null) {
+          textarea.placeholder = basePlaceholderRef.current;
+        }
+        delete textarea.dataset.approvalRejectionPlaceholder;
+        appliedRejectionPlaceholderRef.current = null;
+      }
+    };
+  }, [
+    approvalScopeKey,
+    body,
+    rejectionHint,
+    rejectionPlaceholderText,
+    textareaRef,
+    voiceModeEntered,
+  ]);
   useImperativeHandle(ref, () => ({
     submitDraft,
     addFiles,

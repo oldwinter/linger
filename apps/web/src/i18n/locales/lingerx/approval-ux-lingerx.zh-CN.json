@@ -1,0 +1,9 @@
+{
+  "approvalUxLingerx": {
+    "cooldownGuardedHint": "防误触保护中…",
+    "expandToReviewAction": "展开查看完整内容",
+    "expandToReviewHint": "展开查看完整内容后再批准",
+    "keyboardShortcutEnter": "Enter",
+    "postRejectionPlaceholder": "告诉助手这次哪里不对，或希望改成什么做法…"
+  }
+}

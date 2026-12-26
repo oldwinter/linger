@@ -20,6 +20,7 @@ import {
   displayAgentOpeningQuestion,
   openingSubmissionAnswers,
 } from "../../cards/agent-opening";
+import { ApprovalUxCardProvider } from "../../cards/approval-ux-lingerx/approval-ux-card-context";
 import { DecisionCard } from "../../cards/decision-card";
 import { createRoomCardDecisionController } from "../../cards/room-card-decision-controller";
 import type { RoomCardDecision } from "../../cards/room-message-card-contract";
@@ -93,15 +94,25 @@ export function AgentTaskDecisionCard({
       className="rounded-[10px] border border-border bg-app-surface-soft/50 p-2"
       data-testid={`sidebar-decision-${decision.decision_id}`}
     >
-      <DecisionCard
+      <ApprovalUxCardProvider
         card={decision.card}
         currentActorId={currentActorId}
-        messageId={decision.message_id}
-        onDecision={handleDecision}
+        forceActive
+        guardedSurface
         roomId={decision.room_id}
         roomMemberDecisionAllowed={decision.room_member_decision_allowed}
         tenantId={tenantId}
-      />
+      >
+        <DecisionCard
+          card={decision.card}
+          currentActorId={currentActorId}
+          messageId={decision.message_id}
+          onDecision={handleDecision}
+          roomId={decision.room_id}
+          roomMemberDecisionAllowed={decision.room_member_decision_allowed}
+          tenantId={tenantId}
+        />
+      </ApprovalUxCardProvider>
     </div>
   );
 }
