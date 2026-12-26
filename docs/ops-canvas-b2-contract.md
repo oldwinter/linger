@@ -17,25 +17,27 @@ This document specifies the TeamHub Track B2 wire contract, safety circuit break
   - Every endpoint requires an active Human session (`401 UNAUTHENTICATED`), enforces Tenant boundaries (`404 NOT_FOUND`), enforces caller visibility of `source` and `target` before idempotency/cycle checks (`404 OPS_CANVAS_NODE_NOT_FOUND`), and restricts wire visibility/mutation/approval strictly to the wire's creating `accountId` (`404 OPS_CANVAS_WIRE_NOT_FOUND` to other accounts in the same Tenant).
   - Production `WakeDispatcher.DispatchHandoff` re-verifies live `active_room_members`, `room_actor_participating`, and `/btw` ownership under canonical membership-before-room lock ordering at delivery time so revoked members can never hijack delayed handoffs (`403 OPS_CANVAS_TARGET_UNAUTHORIZED`, 0 messages written).
 - **Non-Negotiable Safety Circuit Breakers**:
-  1. **Atomic DAG Cycle Detection (Create, Re-enable & Endpoint Mutation)**:
-     - Rejects self-loops (`A -> A`) and any multi-hop directed cycle (`A -> B -> C -> A`, including when re-enabling a previously disabled wire via `PATCH enabled=true` or mutating `source`/`target`) across all `enabled` wires in the Tenant under the atomic file lock.
+  1. **Atomic Alias-Aware DAG Cycle Detection (Create, Re-enable & Endpoint Mutation)**:
+     - Rejects self-loops (`A -> A`), direct room/agent execution-alias self-loops (`room:dm -> agent:a` or `agent:a -> room:dm` where `a` is `dm`'s direct agent), and any multi-hop directed cycle (`A -> B -> C -> A`, including cross-kind cycles through direct rooms/side chats and re-enabling a previously disabled wire via `PATCH enabled=true` or mutating `source`/`target`) across all `enabled` wires in the Tenant under the atomic file lock.
      - Returns HTTP `409 Conflict` with error code `OPS_CANVAS_WIRE_CYCLE_DETECTED`, a descriptive message naming the cycle nodes, and `details[0] = { field: "target", code: "self_loop" | "wire_cycle", reason: "Cycle path: ..." }`. Any node in a cross-account cycle not visible to the caller is redacted as `[restricted-node]`.
-  2. **Runtime Hard Hop Cap (`maxHops <= 5`) + Defense-in-Depth Lineage + Idempotent `operationId`**:
-     - Every execution carries immutable lineage metadata (`chainId`, `hopCount`, `visitedNodeIds`, `operationId`) persisted across hops and process restarts.
+  2. **Runtime Hard Hop Cap (`maxHops <= 5`) + Durable Cross-Kind Lineage + Idempotent `operationId`**:
+     - Every execution carries immutable lineage metadata (`chainId`, `hopCount`, `visitedNodeIds`, `operationId`) persisted both in the sidecar store under every dispatched execution key (`wire.target`, concrete `room:<targetRoomId>`, and concrete `agent:<targetAgentId>`) and inside the hidden `agent_runtime` wake message header (`visited=...`) read back by `LatestSettledAgentRun` when a woken run settles. Cross-kind room/agent handoffs therefore never reset `hopCount` to `0` or create unbounded runtime loops.
      - Runtime enforces both `incomingHopCount < min(wire.maxHops, 5)` (hops 1..5 allowed; hop 6 hard-blocked with `status: "blocked_max_hops"`, `reasonCode: "max_hops_exceeded"`) and `target not in visitedNodeIds` (`status: "blocked_cycle"`, `reasonCode: "runtime_cycle_detected"`).
      - Duplicate trigger events with the same `(wireId, operationId)` or `(wireId, sourceEventId)` are strictly idempotent across concurrent replays and restarts.
   3. **Fail-Closed Owner Approval / High-Risk / Cross-Trust-Domain `Needs you` Gate**:
      - Before dispatching, every candidate run passes through `EvaluateHandoffRisk`:
        - `wire.requireOwnerApproval == true` (`reasonCode: "owner_approval_required"`),
        - Target Room or Agent attached to an enabled external channel bridge (`external_channel_bindings`, `external_conversation_links`, or `im_channel_bindings` -> `reasonCode: "external_channel_target"`),
-       - Cross-trust-domain boundary (target Agent owned/sponsored by another human or computer, cross-computer Agent-to-Agent crossing, or private `/btw`/DM room crossing into a multi-human shared room -> `reasonCode: "cross_trust_domain"`),
+       - Cross-trust-domain boundary (target Agent owned/sponsored by another human or computer, cross-computer Agent-to-Agent crossing, or any private `/btw` cabin, Direct DM room, Thread inside a private room, or standard Side Chat of a Direct room — resolved via bounded recursive ancestry CTE over `parent_room_id` and `side_chat_of_room_id` — crossing into a multi-human shared room -> `reasonCode: "cross_trust_domain"`),
        - Structural external URI/webhook reference in `handoffPromptTemplate` (`reasonCode: "external_egress_risk"`),
        - Organization Enterprise Policy Lock (`handoff.dispatch` or `outbound_send` locked, or graduated autonomy disabled -> `reasonCode: "policy_approval_required"`),
-       - Risk assessor lookup error (fail-closed -> `reasonCode: "risk_evaluation_failed"`).
-     - Any matching condition suspends the run in `awaiting_approval` (`approvalRequestId: "hwapr_..."`), projects an `approval:<approvalRequestId>` node with `status: "needs_you"` and marks the target node `status: "needs_you"` in `GET /ops-canvas/snapshot`, and broadcasts an SSE invalidation hint. Execution dispatches only after explicit Human owner approval via `POST /handoff-wires/{wireId}/approve` (which re-verifies wire enabled state, hop cap, cycle lineage, and live target membership).
-  4. **Cut-to-Cancel (`DELETE` or `PATCH enabled=false`)**:
-     - Immediately transitions all unclaimed `queued` and `awaiting_approval` pending runs on that wire to `cancelled` with `reasonCode: "wire_cut"`, updates `lastRunReceipt`, and broadcasts SSE invalidation.
-     - Never kills or aborts already-dispatched independent downstream executions; returns honest `cancelledPendingCount` and `untouchedRunningDownstreamCount`.
+       - Enterprise Policy Lock lookup error (fail-closed -> `reasonCode: "policy_evaluation_failed"`),
+       - Risk assessor missing (`nil`) or lookup error (fail-closed -> `reasonCode: "risk_evaluation_failed"`).
+     - Any matching condition suspends the run in `awaiting_approval` (`approvalRequestId: "hwapr_..."`), projects an `approval:<approvalRequestId>` node with `status: "needs_you"` and marks the target node `status: "needs_you"` in `GET /ops-canvas/snapshot`, and broadcasts an SSE invalidation hint. Execution dispatches only after explicit Human owner approval via `POST /handoff-wires/{wireId}/approve` (which re-verifies wire enabled state, hop cap, cycle lineage, and live target membership under the wire lock).
+  4. **Linearized Cut-to-Cancel (`DELETE` or `PATCH enabled=false`)**:
+     - Dispatch in both `TriggerHandoff` (after unlocked risk evaluation) and `ApproveRun` re-verifies wire enabled state and linearizes dispatch + commit under the per-tenant wire lock, eliminating TOCTOU windows where a cut or disabled wire could still dispatch.
+     - Immediately transitions all pending `queued` and `awaiting_approval` runs on that wire to `cancelled` with `reasonCode: "wire_cut"`, always updates `lastRunReceipt` to `status: "cancelled", reasonCode: "wire_cut"` (even when `cancelledPendingCount == 0`), and broadcasts SSE invalidation.
+     - Never kills or aborts already-dispatched independent downstream executions; returns honest `cancelledPendingCount` and `untouchedRunningDownstreamCount` derived strictly from live running executions on the target (never counting historical completed dispatches when the target is idle).
      - Records per-account deleted tombstones so stale `/approve` calls on deleted wires fail closed with `409 OPS_CANVAS_WIRE_CUT` (and disabled wires return `409 OPS_CANVAS_WIRE_DISABLED`).
   5. **Production Lifecycle Hooks (Zero Polling)**:
      - `task` + `on_complete`: wired through `workitem.OnWorkItemSettled` and `taskexecution.OnTaskSettled`.
@@ -254,7 +256,7 @@ Response (`200 OK`):
     "hopCount": 1,
     "chainId": "hchain_1122334455667788",
     "reasonCode": "wire_cut",
-    "message": "Wire cut: cancelled 2 pending handoff(s); 1 already-dispatched downstream execution(s) left untouched",
+    "message": "Wire cut: cancelled 2 pending handoff(s); 1 currently running downstream execution(s) left untouched",
     "updatedAt": "2026-12-26T10:08:00Z"
   }
 }

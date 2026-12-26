@@ -55,7 +55,7 @@ func (a *App) registerOpsCanvas() {
 		DataRoot:                 dataRoot,
 		WakeCallback:             wakeDispatcher.Dispatch,
 		HandoffDispatchCallback:  wakeDispatcher.DispatchHandoff,
-		EnterpriseAutoReviewLock: a.enterpriseAutoReviewLockChecker(),
+		EnterpriseAutoReviewLock: a.opsCanvasEnterpriseAutoReviewLockChecker(),
 		EventPublisher:           a.publishOpsCanvasInvalidation,
 		Logger:                   a.logger,
 	})

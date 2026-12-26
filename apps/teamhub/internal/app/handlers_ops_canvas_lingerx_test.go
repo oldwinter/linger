@@ -538,6 +538,12 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 	}
 }
 
+type opsCanvasAllowRiskAssessor struct{}
+
+func (opsCanvasAllowRiskAssessor) AssessHandoffRisk(_ context.Context, _ opscanvas.HandoffRiskRequest) (opscanvas.HandoffRiskDecision, error) {
+	return opscanvas.HandoffRiskDecision{}, nil
+}
+
 func TestOpsCanvasHandoffWireHandlersCRUDCycleApproveRejectCutAndAuth(t *testing.T) {
 	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
 	syntheticSecret := "sk-" + "proj-WirePromptSecretToken1234567890"
@@ -568,13 +574,14 @@ func TestOpsCanvasHandoffWireHandlersCRUDCycleApproveRejectCutAndAuth(t *testing
 	svc := opscanvas.New(opscanvas.Config{
 		Reader:   reader,
 		DataRoot: t.TempDir(),
-		HandoffDispatchCallback: func(_ context.Context, _ opscanvas.HandoffDispatchEvent) error {
+		HandoffDispatchCallback: func(_ context.Context, _ opscanvas.HandoffDispatchEvent) (opscanvas.HandoffDispatchReceipt, error) {
 			handoffDispatches.Add(1)
-			return nil
+			return opscanvas.HandoffDispatchReceipt{}, nil
 		},
-		EventPublisher: a.publishOpsCanvasInvalidation,
-		Logger:         a.logger,
-		Now:            func() time.Time { return now },
+		HandoffRiskAssessor: opsCanvasAllowRiskAssessor{},
+		EventPublisher:      a.publishOpsCanvasInvalidation,
+		Logger:              a.logger,
+		Now:                 func() time.Time { return now },
 	})
 	a.opsCanvas = svc
 
@@ -753,7 +760,9 @@ func TestOpsCanvasHandoffWireHandlersCRUDCycleApproveRejectCutAndAuth(t *testing
 		t.Fatalf("owner approve status=%d body=%s dispatches=%d", recApp.Code, recApp.Body.String(), handoffDispatches.Load())
 	}
 
-	// Trigger a second awaiting_approval run on wire 1, then Cut-to-Cancel via DELETE -> 200 cancelledPendingCount=1 untouched=1 -> stale approve returns 409 OPS_CANVAS_WIRE_CUT!
+	// Trigger a second awaiting_approval run on wire 1, then Cut-to-Cancel via DELETE ->
+	// a1 is currently idle so untouchedRunningDownstreamCount MUST be honestly 0 (not historical dispatched count 1!),
+	// while cancelledPendingCount=1 and stale approve returns 409 OPS_CANVAS_WIRE_CUT!
 	rec2, err := svc.TriggerHandoff(context.Background(), opscanvas.HandoffTriggerEvent{
 		TenantID:      "ten_1",
 		Source:        opscanvas.HandoffEndpoint{Kind: opscanvas.HandoffEndpointKindRoom, ID: "r1"},
@@ -776,8 +785,8 @@ func TestOpsCanvasHandoffWireHandlersCRUDCycleApproveRejectCutAndAuth(t *testing
 	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
 		t.Fatalf("unmarshal delete response: %v", err)
 	}
-	if !delResp.Deleted || delResp.CancelledPendingCount != 1 || delResp.UntouchedRunningDownstreamCount != 1 {
-		t.Fatalf("unexpected delete Cut-to-Cancel counts: %+v", delResp)
+	if !delResp.Deleted || delResp.CancelledPendingCount != 1 || delResp.UntouchedRunningDownstreamCount != 0 {
+		t.Fatalf("unexpected delete Cut-to-Cancel counts for idle target a1: %+v", delResp)
 	}
 
 	cStaleApp, recStaleApp := opsCanvasTestContext(

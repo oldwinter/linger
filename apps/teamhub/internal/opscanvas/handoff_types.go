@@ -262,11 +262,20 @@ type HandoffWireDecisionResult struct {
 type HandoffTriggerEvent struct {
 	TenantID      string
 	Source        HandoffEndpoint
+	SourceAliases []string
 	Trigger       HandoffTrigger
 	SourceEventID string
 	OperationID   string
 	Lineage       *HandoffLineage
 	SourceSummary string
+}
+
+// HandoffDispatchReceipt reports the concrete room and agent actors that
+// received an authorized handoff wake so lineage propagation binds both
+// canonical wire targets and their runtime execution aliases.
+type HandoffDispatchReceipt struct {
+	TargetRoomID  string
+	TargetAgentID string
 }
 
 // HandoffDispatchEvent carries an authorized handoff payload ready for downstream delivery.
@@ -287,8 +296,9 @@ type HandoffDispatchEvent struct {
 	TriggeredAt    time.Time
 }
 
-// HandoffDispatchCallback delivers an authorized handoff message to its target room or agent.
-type HandoffDispatchCallback func(ctx context.Context, event HandoffDispatchEvent) error
+// HandoffDispatchCallback delivers an authorized handoff message to its target room or agent
+// and returns the concrete execution room/agent identifiers that received it.
+type HandoffDispatchCallback func(ctx context.Context, event HandoffDispatchEvent) (HandoffDispatchReceipt, error)
 
 // HandoffRiskRequest describes a candidate handoff execution evaluated before dispatch.
 type HandoffRiskRequest struct {
@@ -317,9 +327,12 @@ type HandoffRiskAssessor interface {
 
 // EnterpriseAutoReviewLockChecker reports whether organization Enterprise Policy
 // Lock forces Ask-First approval or disables graduated autonomy for a category.
-type EnterpriseAutoReviewLockChecker func(ctx context.Context, tenantID, actionCategory string) (locked bool, disableGraduatedAutonomy bool)
+// Returning a non-nil error forces handoff risk evaluation to fail closed.
+type EnterpriseAutoReviewLockChecker func(ctx context.Context, tenantID, actionCategory string) (locked bool, disableGraduatedAutonomy bool, err error)
 
-// SettledAgentRun describes the latest terminal run observed for an Agent.
+// SettledAgentRun describes the latest terminal run observed for an Agent,
+// including any durable handoff lineage extracted from the wake message that
+// triggered the run.
 type SettledAgentRun struct {
 	RunID              string
 	RoomID             string
@@ -327,6 +340,7 @@ type SettledAgentRun struct {
 	Status             string
 	AgentHasActiveRuns bool
 	RoomHasActiveRuns  bool
+	HandoffLineage     *HandoffLineage
 }
 
 // RunCompletionInspector is an optional Reader extension that returns the latest

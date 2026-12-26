@@ -68,7 +68,6 @@ func New(cfg Config) *Service {
 		cfg.EnterpriseAutoReviewLock,
 		cfg.EventPublisher,
 		logger,
-		cfg.WakeClaimTTL,
 		nowFn,
 	)
 	return &Service{
@@ -188,8 +187,8 @@ func (s *Service) ListHandoffWires(_ context.Context, scope Scope) ([]HandoffWir
 }
 
 // CreateHandoffWire validates endpoint visibility, DAG acyclicity across enabled
-// wires, bounded prompt/maxHops limits, and per-account idempotency before
-// persisting a new live handoff wire.
+// wires (including direct room/agent execution aliases), bounded prompt/maxHops
+// limits, and per-account idempotency before persisting a new live handoff wire.
 func (s *Service) CreateHandoffWire(ctx context.Context, scope Scope, input CreateHandoffWireInput) (HandoffWireCreateResult, error) {
 	if s == nil || s.reader == nil || s.handoff == nil {
 		return HandoffWireCreateResult{}, ErrUnavailable
@@ -197,15 +196,15 @@ func (s *Service) CreateHandoffWire(ctx context.Context, scope Scope, input Crea
 	if err := validateScope(scope); err != nil {
 		return HandoffWireCreateResult{}, err
 	}
-	visible, err := s.loadVisibleNodes(ctx, scope)
+	raw, visible, err := s.loadVisibleState(ctx, scope)
 	if err != nil {
 		return HandoffWireCreateResult{}, err
 	}
-	return s.handoff.Create(ctx, scope, input, visible)
+	return s.handoff.Create(ctx, scope, input, raw, visible)
 }
 
-// UpdateHandoffWire updates an owned handoff wire with atomic DAG cycle checks
-// on enable/endpoint mutation and Cut-to-Cancel when disabling.
+// UpdateHandoffWire updates an owned handoff wire with atomic alias-aware DAG
+// cycle checks on enable/endpoint mutation and Cut-to-Cancel when disabling.
 func (s *Service) UpdateHandoffWire(ctx context.Context, scope Scope, wireID string, input UpdateHandoffWireInput) (HandoffWireUpdateResult, error) {
 	if s == nil || s.reader == nil || s.handoff == nil {
 		return HandoffWireUpdateResult{}, ErrUnavailable
@@ -213,11 +212,11 @@ func (s *Service) UpdateHandoffWire(ctx context.Context, scope Scope, wireID str
 	if err := validateScope(scope); err != nil {
 		return HandoffWireUpdateResult{}, err
 	}
-	visible, err := s.loadVisibleNodes(ctx, scope)
+	raw, visible, err := s.loadVisibleState(ctx, scope)
 	if err != nil {
 		return HandoffWireUpdateResult{}, err
 	}
-	return s.handoff.Update(ctx, scope, wireID, input, visible)
+	return s.handoff.Update(ctx, scope, wireID, input, raw, visible)
 }
 
 // DeleteHandoffWire applies Cut-to-Cancel to pending runs, leaves already-dispatched
@@ -229,11 +228,11 @@ func (s *Service) DeleteHandoffWire(ctx context.Context, scope Scope, wireID str
 	if err := validateScope(scope); err != nil {
 		return DeleteHandoffWireResult{}, err
 	}
-	visible, err := s.loadVisibleNodes(ctx, scope)
+	raw, visible, err := s.loadVisibleState(ctx, scope)
 	if err != nil {
 		return DeleteHandoffWireResult{}, err
 	}
-	return s.handoff.Delete(ctx, scope, wireID, visible)
+	return s.handoff.Delete(ctx, scope, wireID, raw, visible)
 }
 
 // ApproveHandoffWireRun authorizes and dispatches a pending awaiting_approval
@@ -357,36 +356,43 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 		}
 	}
 
-	// Evaluate on_complete live handoff wires for the settled agent (and its room when idle).
+	// Evaluate on_complete live handoff wires for the settled agent (and its room when idle),
+	// propagating both wake-message lineage and cross-kind execution aliases in one batch.
 	if s.handoff != nil && strings.TrimSpace(agentActorID) != "" {
 		if inspector, ok := s.reader.(RunCompletionInspector); ok {
 			settled, runErr := inspector.LatestSettledAgentRun(ctx, tenantID, agentActorID)
 			if runErr != nil {
 				s.logger.WarnContext(ctx, "ops_canvas.handoff_settled_run_lookup_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "error", runErr)
 			} else if settled.Status == "succeeded" && settled.RunID != "" {
+				batch := make([]HandoffTriggerEvent, 0, 2)
 				if !settled.AgentHasActiveRuns {
-					receipts, hErr := s.handoff.TriggerHandoff(ctx, HandoffTriggerEvent{
+					var aliases []string
+					if settled.RoomID != "" {
+						aliases = []string{RoomNodeID(settled.RoomID)}
+					}
+					batch = append(batch, HandoffTriggerEvent{
 						TenantID:      tenantID,
 						Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: agentActorID},
+						SourceAliases: aliases,
 						Trigger:       HandoffTriggerOnComplete,
 						SourceEventID: "agent-run:" + settled.RunID,
+						Lineage:       settled.HandoffLineage,
 					})
-					if hErr != nil {
-						s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "error", hErr)
-					}
-					if len(receipts) > 0 {
-						triggeredAny = true
-					}
 				}
 				if settled.RoomID != "" && !settled.RoomHasActiveRuns {
-					receipts, hErr := s.handoff.TriggerHandoff(ctx, HandoffTriggerEvent{
+					batch = append(batch, HandoffTriggerEvent{
 						TenantID:      tenantID,
 						Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: settled.RoomID},
+						SourceAliases: []string{AgentNodeID(agentActorID)},
 						Trigger:       HandoffTriggerOnComplete,
 						SourceEventID: "room-run:" + settled.RunID,
+						Lineage:       settled.HandoffLineage,
 					})
+				}
+				if len(batch) > 0 {
+					receipts, hErr := s.handoff.TriggerHandoffEvents(ctx, batch)
 					if hErr != nil {
-						s.logger.WarnContext(ctx, "ops_canvas.room_handoff_trigger_failed", "tenant_id", tenantID, "room_id", settled.RoomID, "error", hErr)
+						s.logger.WarnContext(ctx, "ops_canvas.agent_handoff_trigger_failed", "tenant_id", tenantID, "agent_actor_id", agentActorID, "room_id", settled.RoomID, "error", hErr)
 					}
 					if len(receipts) > 0 {
 						triggeredAny = true
@@ -536,18 +542,23 @@ func (s *Service) OnDecisionSettled(ctx context.Context, tenantID, decisionID, r
 	return nil
 }
 
-func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
+func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, map[string]Node, error) {
 	now := s.now().UTC()
 	raw, err := s.reader.LoadRawState(ctx, scope, now)
 	if err != nil {
-		return nil, err
+		return RawState{}, nil, err
 	}
 	snap := BuildSnapshot(now, raw, nil, DefaultLayout(now))
 	visible := make(map[string]Node, len(snap.Nodes))
 	for _, n := range snap.Nodes {
 		visible[n.ID] = n
 	}
-	return visible, nil
+	return raw, visible, nil
+}
+
+func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
+	_, visible, err := s.loadVisibleState(ctx, scope)
+	return visible, err
 }
 
 func validateScope(scope Scope) error {

@@ -17,8 +17,6 @@ import (
 
 type handoffWireEngine struct {
 	store       *sidecarStore
-	instanceID  string
-	claimTTL    time.Duration
 	lineageTTL  time.Duration
 	cbMu        sync.RWMutex
 	dispatchCB  HandoffDispatchCallback
@@ -36,7 +34,6 @@ func newHandoffWireEngine(
 	lockChecker EnterpriseAutoReviewLockChecker,
 	publisher EventPublisher,
 	logger *slog.Logger,
-	claimTTL time.Duration,
 	now func() time.Time,
 ) *handoffWireEngine {
 	if now == nil {
@@ -45,13 +42,8 @@ func newHandoffWireEngine(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if claimTTL <= 0 {
-		claimTTL = DefaultWakeClaimTTL
-	}
 	return &handoffWireEngine{
 		store:       store,
-		instanceID:  newRandomHexID("hwinst"),
-		claimTTL:    claimTTL,
 		lineageTTL:  DefaultHandoffLineageTTL,
 		dispatchCB:  dispatchCB,
 		riskAssess:  riskAssessor,
@@ -80,20 +72,10 @@ func (e *handoffWireEngine) getDispatchCallback() HandoffDispatchCallback {
 	return e.dispatchCB
 }
 
-func (e *handoffWireEngine) SetRiskAssessor(assessor HandoffRiskAssessor) {
-	e.cbMu.Lock()
-	e.riskAssess = assessor
-	e.cbMu.Unlock()
-}
-
 func (e *handoffWireEngine) getRiskDependencies() (HandoffRiskAssessor, EnterpriseAutoReviewLockChecker) {
 	e.cbMu.RLock()
 	defer e.cbMu.RUnlock()
 	return e.riskAssess, e.lockChecker
-}
-
-func hasActiveHandoffClaim(run persistedHandoffRun, now time.Time) bool {
-	return run.ClaimToken != "" && run.ClaimExpiresAt != nil && run.ClaimExpiresAt.After(now)
 }
 
 func validateHandoffPrompt(raw string) (string, error) {
@@ -200,12 +182,14 @@ func (e *handoffWireEngine) ListWiresForAccount(scope Scope) ([]HandoffWire, err
 }
 
 // Create validates endpoint visibility, schema bounds, per-account idempotency,
-// self-loops, and tenant-wide enabled DAG acyclicity under a cross-process
-// advisory file lock before persisting a new live handoff wire.
+// self-loops (including direct room/agent execution aliases), and tenant-wide
+// enabled DAG acyclicity under a cross-process advisory file lock before
+// persisting a new live handoff wire.
 func (e *handoffWireEngine) Create(
 	ctx context.Context,
 	scope Scope,
 	input CreateHandoffWireInput,
+	raw RawState,
 	visibleNodes map[string]Node,
 ) (HandoffWireCreateResult, error) {
 	opID := strings.TrimSpace(input.OperationID)
@@ -253,12 +237,21 @@ func (e *handoffWireEngine) Create(
 		}
 	}
 
-	// 2. Reject self-loops immediately (even when created disabled).
-	if source.CanonicalNodeID() == target.CanonicalNodeID() {
-		nodeID := source.CanonicalNodeID()
+	aliases := buildTargetCompletionAliases(raw)
+	srcCanonical := source.CanonicalNodeID()
+	dstCanonical := target.CanonicalNodeID()
+
+	// 2. Reject self-loops and direct execution-alias self-loops immediately (even when created disabled).
+	if srcCanonical == dstCanonical {
 		return HandoffWireCreateResult{}, &WireCycleError{
 			SelfLoop: true,
-			Path:     []string{nodeID, nodeID},
+			Path:     []string{srcCanonical, dstCanonical},
+		}
+	}
+	if containsString(aliases[dstCanonical], srcCanonical) {
+		return HandoffWireCreateResult{}, &WireCycleError{
+			SelfLoop: true,
+			Path:     sanitizeCyclePathForCaller([]string{srcCanonical, dstCanonical, srcCanonical}, visibleNodes),
 		}
 	}
 
@@ -304,11 +297,11 @@ func (e *handoffWireEngine) Create(
 			}
 		}
 
-		// 5. Tenant-wide DAG cycle detection under atomic lock for enabled wires.
+		// 5. Tenant-wide alias-aware DAG cycle detection under atomic lock for enabled wires.
 		if enabled {
-			if cycle := findWireCyclePath(state.Wires, "", source.CanonicalNodeID(), target.CanonicalNodeID()); len(cycle) > 0 {
+			if cycle, selfLoop := findWireCyclePath(state.Wires, "", srcCanonical, dstCanonical, aliases); len(cycle) > 0 {
 				return &WireCycleError{
-					SelfLoop: false,
+					SelfLoop: selfLoop,
 					Path:     sanitizeCyclePathForCaller(cycle, visibleNodes),
 				}
 			}
@@ -356,13 +349,14 @@ func (e *handoffWireEngine) Create(
 }
 
 // Update mutates an owned handoff wire under cross-process locking, re-running
-// tenant-wide DAG cycle checks whenever enabling or mutating endpoints, and
-// applying Cut-to-Cancel when transitioning enabled true -> false.
+// tenant-wide alias-aware DAG cycle checks whenever enabling or mutating
+// endpoints, and applying Cut-to-Cancel when transitioning enabled true -> false.
 func (e *handoffWireEngine) Update(
 	ctx context.Context,
 	scope Scope,
 	wireID string,
 	input UpdateHandoffWireInput,
+	raw RawState,
 	visibleNodes map[string]Node,
 ) (HandoffWireUpdateResult, error) {
 	wireID = strings.TrimSpace(wireID)
@@ -430,6 +424,7 @@ func (e *handoffWireEngine) Update(
 		nextMaxHops = &mh
 	}
 
+	aliases := buildTargetCompletionAliases(raw)
 	var result HandoffWireUpdateResult
 	err := e.store.withWireLock(scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
@@ -471,10 +466,18 @@ func (e *handoffWireEngine) Update(
 			candidate.MaxHops = *nextMaxHops
 		}
 
-		// Self-loop check on updated endpoints.
-		if candidate.Source.CanonicalNodeID() == candidate.Target.CanonicalNodeID() {
-			nodeID := candidate.Source.CanonicalNodeID()
-			return &WireCycleError{SelfLoop: true, Path: []string{nodeID, nodeID}}
+		candSrc := candidate.Source.CanonicalNodeID()
+		candDst := candidate.Target.CanonicalNodeID()
+
+		// Self-loop and direct execution-alias self-loop check on updated endpoints.
+		if candSrc == candDst {
+			return &WireCycleError{SelfLoop: true, Path: []string{candSrc, candDst}}
+		}
+		if containsString(aliases[candDst], candSrc) {
+			return &WireCycleError{
+				SelfLoop: true,
+				Path:     sanitizeCyclePathForCaller([]string{candSrc, candDst, candSrc}, visibleNodes),
+			}
 		}
 
 		// Duplicate wire check against caller's other wires.
@@ -489,11 +492,11 @@ func (e *handoffWireEngine) Update(
 			}
 		}
 
-		// Re-run tenant-wide DAG cycle detection whenever resulting wire is enabled.
+		// Re-run tenant-wide alias-aware DAG cycle detection whenever resulting wire is enabled.
 		if candidate.Enabled {
-			if cycle := findWireCyclePath(state.Wires, wireID, candidate.Source.CanonicalNodeID(), candidate.Target.CanonicalNodeID()); len(cycle) > 0 {
+			if cycle, selfLoop := findWireCyclePath(state.Wires, wireID, candSrc, candDst, aliases); len(cycle) > 0 {
 				return &WireCycleError{
-					SelfLoop: false,
+					SelfLoop: selfLoop,
 					Path:     sanitizeCyclePathForCaller(cycle, visibleNodes),
 				}
 			}
@@ -502,8 +505,8 @@ func (e *handoffWireEngine) Update(
 		now := e.now().UTC()
 		var cancelledPending, untouchedDownstream int
 		if prevEnabled && !candidate.Enabled {
-			targetRunning := isEndpointNodeWorking(visibleNodes, candidate.Target)
-			cancelledPending, untouchedDownstream = cutWirePendingRuns(&candidate, targetRunning, now)
+			liveRunning := countLiveRunningOnEndpoint(raw, visibleNodes, candidate.Target)
+			cancelledPending, untouchedDownstream = cutWirePendingRuns(&candidate, liveRunning, now)
 		}
 		candidate.UpdatedAt = now
 		candidate.Runs = trimPersistedHandoffRuns(candidate.Runs, MaxTerminalHandoffRunsRetained)
@@ -535,6 +538,7 @@ func (e *handoffWireEngine) Delete(
 	ctx context.Context,
 	scope Scope,
 	wireID string,
+	raw RawState,
 	visibleNodes map[string]Node,
 ) (DeleteHandoffWireResult, error) {
 	wireID = strings.TrimSpace(wireID)
@@ -561,8 +565,8 @@ func (e *handoffWireEngine) Delete(
 
 		now := e.now().UTC()
 		target := state.Wires[idx]
-		targetRunning := isEndpointNodeWorking(visibleNodes, target.Target)
-		cancelledPending, untouchedDownstream := cutWirePendingRuns(&target, targetRunning, now)
+		liveRunning := countLiveRunningOnEndpoint(raw, visibleNodes, target.Target)
+		cancelledPending, untouchedDownstream := cutWirePendingRuns(&target, liveRunning, now)
 
 		state.Wires = append(state.Wires[:idx], state.Wires[idx+1:]...)
 		state.DeletedTombstones = append(state.DeletedTombstones, persistedDeletedWire{
@@ -592,24 +596,22 @@ func (e *handoffWireEngine) Delete(
 	return result, nil
 }
 
-// cutWirePendingRuns transitions all unclaimed queued and awaiting_approval runs
-// on wire to cancelled with reasonCode "wire_cut", while leaving already-dispatched
-// (and actively mid-flight) downstream executions untouched and honestly counted.
-func cutWirePendingRuns(wire *persistedHandoffWire, targetRunning bool, now time.Time) (cancelledPending int, untouchedDownstream int) {
+// cutWirePendingRuns transitions all pending queued and awaiting_approval runs
+// on wire to cancelled with reasonCode "wire_cut", computes honest live running
+// downstream counts strictly from active executions on wire.Target (never
+// counting historical completed dispatches when idle), and always records a
+// wire_cut receipt on wire.LastRunReceipt.
+func cutWirePendingRuns(wire *persistedHandoffWire, liveRunningTargetCount int, now time.Time) (cancelledPending int, untouchedDownstream int) {
 	var (
 		lastCancelledOpID  string
 		lastCancelledHop   int
 		lastCancelledChain string
+		dispatchedCount    int
 	)
 	for i := range wire.Runs {
 		r := &wire.Runs[i]
 		switch r.Status {
 		case HandoffRunStatusQueued, HandoffRunStatusAwaitingApproval:
-			if hasActiveHandoffClaim(*r, now) {
-				// Delivery is actively in flight in Phase 2; never abort an already-launched downstream execution.
-				untouchedDownstream++
-				continue
-			}
 			r.Status = HandoffRunStatusCancelled
 			r.ReasonCode = "wire_cut"
 			r.Message = "Cancelled because handoff wire was cut or disabled"
@@ -623,27 +625,61 @@ func cutWirePendingRuns(wire *persistedHandoffWire, targetRunning bool, now time
 			lastCancelledHop = r.HopCount
 			lastCancelledChain = r.ChainID
 		case HandoffRunStatusDispatched:
-			untouchedDownstream++
+			dispatchedCount++
 		}
 	}
-	if untouchedDownstream == 0 && targetRunning && wire.LastRunReceipt != nil && wire.LastRunReceipt.Status == HandoffRunStatusDispatched {
-		untouchedDownstream = 1
+	if dispatchedCount == 0 && wire.LastRunReceipt != nil && wire.LastRunReceipt.Status == HandoffRunStatusDispatched {
+		dispatchedCount = 1
 	}
-	if cancelledPending > 0 {
-		msg := fmt.Sprintf("Wire cut: cancelled %d pending handoff(s); %d already-dispatched downstream execution(s) left untouched",
-			cancelledPending, untouchedDownstream)
-		receipt := HandoffRunReceipt{
-			OperationID: lastCancelledOpID,
-			Status:      HandoffRunStatusCancelled,
-			HopCount:    lastCancelledHop,
-			ChainID:     lastCancelledChain,
-			ReasonCode:  "wire_cut",
-			Message:     msg,
-			UpdatedAt:   now,
-		}
-		wire.LastRunReceipt = &receipt
+	if liveRunningTargetCount > 0 && dispatchedCount > 0 {
+		untouchedDownstream = min(dispatchedCount, liveRunningTargetCount)
 	}
+
+	opID := lastCancelledOpID
+	if opID == "" {
+		opID = newRandomHexID("hwcut")
+	}
+	msg := fmt.Sprintf("Wire cut: cancelled %d pending handoff(s); %d currently running downstream execution(s) left untouched",
+		cancelledPending, untouchedDownstream)
+	receipt := HandoffRunReceipt{
+		OperationID: opID,
+		Status:      HandoffRunStatusCancelled,
+		HopCount:    lastCancelledHop,
+		ChainID:     lastCancelledChain,
+		ReasonCode:  "wire_cut",
+		Message:     msg,
+		UpdatedAt:   now,
+	}
+	wire.LastRunReceipt = &receipt
 	return cancelledPending, untouchedDownstream
+}
+
+func countLiveRunningOnEndpoint(raw RawState, visibleNodes map[string]Node, ep HandoffEndpoint) int {
+	norm := ep.Normalize()
+	switch norm.Kind {
+	case HandoffEndpointKindRoom:
+		for _, rm := range raw.Rooms {
+			if rm.ID == norm.ID {
+				if rm.ActiveRunCount > 0 {
+					return rm.ActiveRunCount
+				}
+				break
+			}
+		}
+	case HandoffEndpointKindAgent:
+		for _, ag := range raw.Agents {
+			if ag.ActorID == norm.ID {
+				if strings.EqualFold(ag.ActiveRunStatus, "running") {
+					return 1
+				}
+				break
+			}
+		}
+	}
+	if isEndpointNodeWorking(visibleNodes, norm) {
+		return 1
+	}
+	return 0
 }
 
 func isEndpointNodeWorking(visibleNodes map[string]Node, ep HandoffEndpoint) bool {
@@ -654,52 +690,68 @@ func isEndpointNodeWorking(visibleNodes map[string]Node, ep HandoffEndpoint) boo
 	return ok && node.Status == NodeStatusWorking
 }
 
-type claimedHandoffCandidate struct {
+type queuedHandoffCandidate struct {
 	wire         HandoffWire
 	operationID  string
 	chainID      string
 	hopCount     int
 	visitedNodes []string
-	claimToken   string
 	triggeredAt  time.Time
-}
-
-type phase2HandoffOutcome struct {
-	candidate         claimedHandoffCandidate
-	status            HandoffRunStatus
-	approvalRequestID string
-	reasonCode        string
-	message           string
-	riskFlags         []string
-	err               error
+	risk         HandoffRiskDecision
 }
 
 // TriggerHandoff evaluates all enabled handoff wires matching (event.Source, event.Trigger)
-// inside event.TenantID. It strictly enforces (wireId, operationId) and sourceEventID
-// idempotency, runtime visitedNodeIds cycle detection, hard maxHops <= 5 caps,
-// fail-closed owner-approval / cross-trust-domain gating, and live target authorization.
+// inside event.TenantID.
 func (e *handoffWireEngine) TriggerHandoff(ctx context.Context, event HandoffTriggerEvent) ([]HandoffRunReceipt, error) {
-	tenantID := strings.TrimSpace(event.TenantID)
-	source := event.Source.Normalize()
-	trigger := HandoffTrigger(strings.TrimSpace(string(event.Trigger)))
-	if tenantID == "" || !source.ValidSource() || !ValidHandoffTrigger(trigger) {
+	return e.TriggerHandoffEvents(ctx, []HandoffTriggerEvent{event})
+}
+
+// TriggerHandoffEvents evaluates one or more events from the same settlement
+// batch inside a tenant, sharing active lineage resolution across sibling
+// source aliases (e.g. agent + room for the same settled run) and linearizing
+// risk-evaluated dispatches under the wire lock so Cut-to-Cancel never suffers
+// a TOCTOU dispatch leak.
+func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []HandoffTriggerEvent) ([]HandoffRunReceipt, error) {
+	if len(events) == 0 {
 		return nil, nil
 	}
-	sourceEventID := strings.TrimSpace(event.SourceEventID)
-	explicitOpID := strings.TrimSpace(event.OperationID)
-	if explicitOpID != "" && (len(explicitOpID) > MaxOperationIDLength || !operationIDPattern.MatchString(explicitOpID)) {
-		return nil, fmt.Errorf("%w: trigger operationId is invalid", ErrInvalidInput)
+	tenantID := strings.TrimSpace(events[0].TenantID)
+	if tenantID == "" {
+		return nil, nil
+	}
+	validEvents := make([]HandoffTriggerEvent, 0, len(events))
+	for _, ev := range events {
+		if strings.TrimSpace(ev.TenantID) != tenantID {
+			continue
+		}
+		src := ev.Source.Normalize()
+		tr := HandoffTrigger(strings.TrimSpace(string(ev.Trigger)))
+		if !src.ValidSource() || !ValidHandoffTrigger(tr) {
+			continue
+		}
+		explicitOpID := strings.TrimSpace(ev.OperationID)
+		if explicitOpID != "" && (len(explicitOpID) > MaxOperationIDLength || !operationIDPattern.MatchString(explicitOpID)) {
+			return nil, fmt.Errorf("%w: trigger operationId is invalid", ErrInvalidInput)
+		}
+		ev.Source = src
+		ev.Trigger = tr
+		ev.SourceEventID = strings.TrimSpace(ev.SourceEventID)
+		ev.OperationID = explicitOpID
+		validEvents = append(validEvents, ev)
+	}
+	if len(validEvents) == 0 {
+		return nil, nil
 	}
 
 	var (
 		immediateReceipts []HandoffRunReceipt
-		candidates        []claimedHandoffCandidate
+		candidates        []queuedHandoffCandidate
 		mutatedInPhase1   bool
 	)
 
 	// Phase 1: Atomically inspect matching enabled wires, enforce idempotency,
-	// enforce runtime cycle + hop<=5 circuit breakers, and persist claimed queued
-	// runs under cross-process flock.
+	// enforce runtime cycle + hop<=5 circuit breakers, and persist UNCLAIMED
+	// queued runs (immediately cancellable by Cut-to-Cancel during Phase 2).
 	err := e.store.withWireLock(tenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(tenantID)
 		if err != nil {
@@ -708,48 +760,104 @@ func (e *handoffWireEngine) TriggerHandoff(ctx context.Context, event HandoffTri
 		now := e.now().UTC()
 		state.ActiveLineage = pruneExpiredActiveLineage(state.ActiveLineage, now, e.lineageTTL)
 
-		sourceKey := source.CanonicalNodeID()
-		consumedLineageAccounts := make(map[string]struct{})
+		consumedChains := make(map[string]struct{})
 
-		for i := range state.Wires {
-			w := &state.Wires[i]
-			if !w.Enabled {
-				continue
-			}
-			if w.Source.Normalize() != source || w.Trigger != trigger {
-				continue
-			}
+		for _, event := range validEvents {
+			sourceKey := event.Source.CanonicalNodeID()
+			lookupKeys := buildLineageLookupKeys(sourceKey, event.SourceAliases)
 
-			opID := deriveTriggerOperationID(w.WireID, trigger, sourceEventID, explicitOpID)
+			for i := range state.Wires {
+				w := &state.Wires[i]
+				if !w.Enabled {
+					continue
+				}
+				if w.Source.Normalize() != event.Source || w.Trigger != event.Trigger {
+					continue
+				}
 
-			// Strict idempotency on (wireId, operationId) and (wireId, sourceEventID).
-			if hasExistingHandoffRun(w.Runs, opID, sourceEventID) {
-				continue
-			}
+				opID := deriveTriggerOperationID(w.WireID, event.Trigger, event.SourceEventID, event.OperationID)
 
-			// Resolve incoming lineage (explicit event lineage or persisted active target lineage).
-			lineage := resolveIncomingLineage(event.Lineage, state.ActiveLineage, w.AccountID, sourceKey)
-			if event.Lineage == nil {
-				consumedLineageAccounts[w.AccountID] = struct{}{}
-			}
-			visited := appendUnique(append([]string(nil), lineage.VisitedNodeIDs...), sourceKey)
-			incomingHop := max(0, lineage.HopCount)
-			nextHop := incomingHop + 1
-			effectiveMax := clampHandoffHops(w.MaxHops)
-			targetKey := w.Target.CanonicalNodeID()
+				// Strict idempotency on (wireId, operationId) and (wireId, sourceEventID).
+				if hasExistingHandoffRun(w.Runs, opID, event.SourceEventID) {
+					continue
+				}
 
-			// Defense-in-depth runtime cycle guard (even if wire graph changed mid-flight).
-			if containsString(visited, targetKey) {
-				msg := fmt.Sprintf("Handoff halted: target %s already visited in lineage chain %s", targetKey, lineage.ChainID)
+				// Resolve incoming lineage from explicit wake metadata or persisted active lineage
+				// across both the canonical source key and its execution aliases.
+				lineage, matchedChainID := resolveIncomingLineage(event.Lineage, state.ActiveLineage, w.AccountID, sourceKey, lookupKeys)
+				if matchedChainID != "" {
+					consumedChains[w.AccountID+"\x00"+matchedChainID] = struct{}{}
+				} else if event.Lineage != nil && strings.TrimSpace(event.Lineage.ChainID) != "" {
+					// Also clear any matching ActiveLineage entry for this explicit chain
+					// so a later unrelated human run does not inherit stale alias lineage.
+					consumedChains[w.AccountID+"\x00"+strings.TrimSpace(event.Lineage.ChainID)] = struct{}{}
+				}
+				visited := appendUnique(append([]string(nil), lineage.VisitedNodeIDs...), sourceKey)
+				incomingHop := max(0, lineage.HopCount)
+				nextHop := incomingHop + 1
+				effectiveMax := clampHandoffHops(w.MaxHops)
+				targetKey := w.Target.CanonicalNodeID()
+
+				// Defense-in-depth runtime cycle guard (even if wire graph changed mid-flight).
+				if containsString(visited, targetKey) {
+					msg := fmt.Sprintf("Handoff halted: target %s already visited in lineage chain %s", targetKey, lineage.ChainID)
+					run := persistedHandoffRun{
+						OperationID:    opID,
+						SourceEventID:  event.SourceEventID,
+						Status:         HandoffRunStatusBlockedCycle,
+						ChainID:        lineage.ChainID,
+						HopCount:       nextHop,
+						VisitedNodeIDs: visited,
+						ReasonCode:     "runtime_cycle_detected",
+						Message:        SanitizeSingleLine(msg, MaxSummaryRunes),
+						CreatedAt:      now,
+						UpdatedAt:      now,
+					}
+					rec := run.toReceipt()
+					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					immediateReceipts = append(immediateReceipts, rec)
+					mutatedInPhase1 = true
+					continue
+				}
+
+				// Hard runtime hop cap: strictly enforce hopCount < min(wire.MaxHops, 5)
+				// so hop 6 is NEVER dispatched.
+				if incomingHop >= effectiveMax {
+					msg := fmt.Sprintf("Handoff halted at hop %d: exceeds maxHops limit (%d)", nextHop, effectiveMax)
+					run := persistedHandoffRun{
+						OperationID:    opID,
+						SourceEventID:  event.SourceEventID,
+						Status:         HandoffRunStatusBlockedMaxHops,
+						ChainID:        lineage.ChainID,
+						HopCount:       nextHop,
+						VisitedNodeIDs: visited,
+						ReasonCode:     "max_hops_exceeded",
+						Message:        SanitizeSingleLine(msg, MaxSummaryRunes),
+						CreatedAt:      now,
+						UpdatedAt:      now,
+					}
+					rec := run.toReceipt()
+					w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					immediateReceipts = append(immediateReceipts, rec)
+					mutatedInPhase1 = true
+					continue
+				}
+
+				// Persist unclaimed queued run so a concurrent Cut-to-Cancel during
+				// unlocked risk evaluation cancels it deterministically with 0 dispatches.
 				run := persistedHandoffRun{
 					OperationID:    opID,
-					SourceEventID:  sourceEventID,
-					Status:         HandoffRunStatusBlockedCycle,
+					SourceEventID:  event.SourceEventID,
+					Status:         HandoffRunStatusQueued,
 					ChainID:        lineage.ChainID,
 					HopCount:       nextHop,
 					VisitedNodeIDs: visited,
-					ReasonCode:     "runtime_cycle_detected",
-					Message:        SanitizeSingleLine(msg, MaxSummaryRunes),
+					PromptRendered: SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
+					Message:        "Queued for risk evaluation and handoff dispatch",
 					CreatedAt:      now,
 					UpdatedAt:      now,
 				}
@@ -757,76 +865,23 @@ func (e *handoffWireEngine) TriggerHandoff(ctx context.Context, event HandoffTri
 				w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
-				immediateReceipts = append(immediateReceipts, rec)
 				mutatedInPhase1 = true
-				continue
-			}
 
-			// Hard runtime hop cap: strictly enforce hopCount < min(wire.MaxHops, 5)
-			// so hop 6 is NEVER dispatched.
-			if incomingHop >= effectiveMax {
-				msg := fmt.Sprintf("Handoff halted at hop %d: exceeds maxHops limit (%d)", nextHop, effectiveMax)
-				run := persistedHandoffRun{
-					OperationID:    opID,
-					SourceEventID:  sourceEventID,
-					Status:         HandoffRunStatusBlockedMaxHops,
-					ChainID:        lineage.ChainID,
-					HopCount:       nextHop,
-					VisitedNodeIDs: visited,
-					ReasonCode:     "max_hops_exceeded",
-					Message:        SanitizeSingleLine(msg, MaxSummaryRunes),
-					CreatedAt:      now,
-					UpdatedAt:      now,
-				}
-				rec := run.toReceipt()
-				w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
-				w.LastRunReceipt = &rec
-				w.UpdatedAt = now
-				immediateReceipts = append(immediateReceipts, rec)
-				mutatedInPhase1 = true
-				continue
+				candidates = append(candidates, queuedHandoffCandidate{
+					wire:         w.toDomain(tenantID),
+					operationID:  opID,
+					chainID:      lineage.ChainID,
+					hopCount:     nextHop,
+					visitedNodes: visited,
+					triggeredAt:  now,
+				})
 			}
-
-			// Claim candidate run under flock before running risk evaluation / dispatch outside flock.
-			token := newRandomHexID("hwclaim")
-			exp := now.Add(e.claimTTL)
-			run := persistedHandoffRun{
-				OperationID:    opID,
-				SourceEventID:  sourceEventID,
-				Status:         HandoffRunStatusQueued,
-				ChainID:        lineage.ChainID,
-				HopCount:       nextHop,
-				VisitedNodeIDs: visited,
-				PromptRendered: SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
-				Message:        "Queued for risk evaluation and handoff dispatch",
-				CreatedAt:      now,
-				UpdatedAt:      now,
-				ClaimToken:     token,
-				ClaimOwner:     e.instanceID,
-				ClaimExpiresAt: &exp,
-			}
-			rec := run.toReceipt()
-			w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
-			w.LastRunReceipt = &rec
-			w.UpdatedAt = now
-			mutatedInPhase1 = true
-
-			candidates = append(candidates, claimedHandoffCandidate{
-				wire:         w.toDomain(tenantID),
-				operationID:  opID,
-				chainID:      lineage.ChainID,
-				hopCount:     nextHop,
-				visitedNodes: visited,
-				claimToken:   token,
-				triggeredAt:  now,
-			})
 		}
 
-		// Consume active lineage entries on sourceKey after all matching wires
-		// for this event have captured it, so unrelated future runs on sourceKey
-		// start fresh while fan-out wires from the same event share the chain.
-		if len(consumedLineageAccounts) > 0 {
-			state.ActiveLineage = consumeActiveLineage(state.ActiveLineage, consumedLineageAccounts, sourceKey)
+		// Consume active lineage entries for chains captured by this settlement
+		// batch so sibling alias entries never leak onto future unrelated runs.
+		if len(consumedChains) > 0 {
+			state.ActiveLineage = consumeActiveLineageChains(state.ActiveLineage, consumedChains)
 		}
 
 		if mutatedInPhase1 {
@@ -845,193 +900,221 @@ func (e *handoffWireEngine) TriggerHandoff(ctx context.Context, event HandoffTri
 		return immediateReceipts, nil
 	}
 
-	// Phase 2: Outside flock, evaluate risk/cross-trust gate and dispatch only
-	// when explicitly safe (or suspend into awaiting_approval / needs_you).
+	// Phase 2: Outside flock, evaluate risk/cross-trust/policy gate ONLY.
+	// Never dispatch outside the lock so Cut-to-Cancel cannot race past dispatch.
 	assessor, lockChecker := e.getRiskDependencies()
-	dispatchCB := e.getDispatchCallback()
-
-	outcomes := make([]phase2HandoffOutcome, 0, len(candidates))
-	var errs []error
-	for _, cand := range candidates {
-		risk := EvaluateHandoffRisk(ctx, assessor, lockChecker, HandoffRiskRequest{
+	for i := range candidates {
+		candidates[i].risk = EvaluateHandoffRisk(ctx, assessor, lockChecker, HandoffRiskRequest{
 			TenantID:     tenantID,
-			AccountID:    cand.wire.AccountID,
-			HumanActorID: cand.wire.HumanActorID,
-			Wire:         cand.wire,
-			OperationID:  cand.operationID,
-			ChainID:      cand.chainID,
-			HopCount:     cand.hopCount,
-		})
-		if risk.RequiresOwnerApproval {
-			approvalID := newRandomHexID("hwapr")
-			reason := risk.ReasonCode
-			if reason == "" {
-				reason = "owner_approval_required"
-			}
-			msg := risk.Explanation
-			if msg == "" {
-				msg = "Awaiting explicit owner approval before dispatching handoff"
-			}
-			outcomes = append(outcomes, phase2HandoffOutcome{
-				candidate:         cand,
-				status:            HandoffRunStatusAwaitingApproval,
-				approvalRequestID: approvalID,
-				reasonCode:        reason,
-				message:           SanitizeSingleLine(msg, MaxSummaryRunes),
-				riskFlags:         risk.Flags,
-			})
-			continue
-		}
-
-		if dispatchCB == nil {
-			errUnavail := fmt.Errorf("%w: handoff dispatch callback is not configured", ErrUnavailable)
-			errs = append(errs, errUnavail)
-			outcomes = append(outcomes, phase2HandoffOutcome{
-				candidate:  cand,
-				status:     HandoffRunStatusFailed,
-				reasonCode: "dispatcher_unavailable",
-				message:    "Handoff dispatcher is unavailable",
-				err:        errUnavail,
-			})
-			continue
-		}
-
-		dispatchErr := dispatchCB(ctx, HandoffDispatchEvent{
-			TenantID:       tenantID,
-			AccountID:      cand.wire.AccountID,
-			HumanActorID:   cand.wire.HumanActorID,
-			WireID:         cand.wire.WireID,
-			OperationID:    cand.operationID,
-			Source:         cand.wire.Source,
-			Target:         cand.wire.Target,
-			Trigger:        cand.wire.Trigger,
-			Prompt:         cand.wire.HandoffPromptTemplate,
-			ChainID:        cand.chainID,
-			HopCount:       cand.hopCount,
-			MaxHops:        cand.wire.MaxHops,
-			VisitedNodeIDs: append([]string(nil), cand.visitedNodes...),
-			TriggeredAt:    cand.triggeredAt,
-		})
-		if dispatchErr != nil {
-			errs = append(errs, dispatchErr)
-			reasonCode, msg := classifyHandoffDispatchError(dispatchErr)
-			e.logger.WarnContext(ctx, "ops_canvas.handoff_dispatch_failed",
-				"tenant_id", tenantID,
-				"wire_id", cand.wire.WireID,
-				"operation_id", cand.operationID,
-				"reason_code", reasonCode,
-				"error", dispatchErr,
-			)
-			outcomes = append(outcomes, phase2HandoffOutcome{
-				candidate:  cand,
-				status:     HandoffRunStatusFailed,
-				reasonCode: reasonCode,
-				message:    msg,
-				err:        dispatchErr,
-			})
-			continue
-		}
-
-		outcomes = append(outcomes, phase2HandoffOutcome{
-			candidate: cand,
-			status:    HandoffRunStatusDispatched,
-			message:   fmt.Sprintf("Dispatched handoff to %s (hop %d/%d)", cand.wire.Target.CanonicalNodeID(), cand.hopCount, cand.wire.MaxHops),
+			AccountID:    candidates[i].wire.AccountID,
+			HumanActorID: candidates[i].wire.HumanActorID,
+			Wire:         candidates[i].wire,
+			OperationID:  candidates[i].operationID,
+			ChainID:      candidates[i].chainID,
+			HopCount:     candidates[i].hopCount,
 		})
 	}
 
-	// Phase 3: Re-acquire flock, verify wire and ClaimToken ownership, commit
-	// final receipts, and propagate active lineage on dispatched targets.
+	// Phase 3: Re-acquire flock per candidate, verify wire STILL exists, is enabled,
+	// and the run is STILL queued (not cut/cancelled during Phase 2), then either
+	// suspend in awaiting_approval or linearize dispatchCB + commit atomically.
+	dispatchCB := e.getDispatchCallback()
 	finalReceipts := append([]HandoffRunReceipt(nil), immediateReceipts...)
-	commitErr := e.store.withWireLock(tenantID, func() error {
-		state, err := e.store.readHandoffStateUnlocked(tenantID)
-		if err != nil {
-			return err
-		}
-		now := e.now().UTC()
-		changed := false
+	var errs []error
+	publishedAny := mutatedInPhase1
 
-		for _, outcome := range outcomes {
-			wireIdx := findWireIndexByID(state.Wires, outcome.candidate.wire.WireID)
+	for _, cand := range candidates {
+		commitErr := e.store.withWireLock(tenantID, func() error {
+			state, err := e.store.readHandoffStateUnlocked(tenantID)
+			if err != nil {
+				return err
+			}
+			now := e.now().UTC()
+			wireIdx := findWireIndexByID(state.Wires, cand.wire.WireID)
 			if wireIdx < 0 {
-				continue
+				// Wire was deleted by Cut-to-Cancel during Phase 2 -> 0 dispatches!
+				return nil
 			}
 			w := &state.Wires[wireIdx]
-			runIdx := findRunIndexByOpID(w.Runs, outcome.candidate.operationID)
+			runIdx := findRunIndexByOpID(w.Runs, cand.operationID)
 			if runIdx < 0 {
-				continue
+				return nil
 			}
 			r := &w.Runs[runIdx]
-			if r.ClaimToken != outcome.candidate.claimToken {
-				continue
+			if r.Status != HandoffRunStatusQueued {
+				// Run was already cancelled by Cut-to-Cancel (or settled) during Phase 2 -> 0 dispatches!
+				return nil
 			}
-			// If wire was disabled while awaiting risk evaluation and we did NOT
-			// dispatch yet, honor Cut-to-Cancel cleanly.
-			if !w.Enabled && outcome.status == HandoffRunStatusAwaitingApproval {
+			if !w.Enabled {
 				r.Status = HandoffRunStatusCancelled
 				r.ReasonCode = "wire_cut"
 				r.Message = "Cancelled because handoff wire was disabled"
 				r.CancelledAt = &now
 				r.UpdatedAt = now
-				r.ClaimToken = ""
-				r.ClaimOwner = ""
-				r.ClaimExpiresAt = nil
 				rec := r.toReceipt()
 				w.LastRunReceipt = &rec
 				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
+				}
 				finalReceipts = append(finalReceipts, rec)
-				changed = true
-				continue
+				publishedAny = true
+				return nil
 			}
 
-			r.Status = outcome.status
-			r.ApprovalRequestID = outcome.approvalRequestID
-			r.ReasonCode = outcome.reasonCode
-			r.Message = SanitizeSingleLine(outcome.message, MaxSummaryRunes)
-			if len(outcome.riskFlags) > 0 {
-				r.RiskFlags = append([]string(nil), outcome.riskFlags...)
+			// Re-verify runtime cycle and maxHops in case wire settings changed during Phase 2.
+			effectiveMax := clampHandoffHops(w.MaxHops)
+			targetKey := w.Target.CanonicalNodeID()
+			if containsString(r.VisitedNodeIDs, targetKey) {
+				r.Status = HandoffRunStatusBlockedCycle
+				r.ReasonCode = "runtime_cycle_detected"
+				r.Message = SanitizeSingleLine(fmt.Sprintf("Handoff halted: target %s already visited in lineage chain %s", targetKey, r.ChainID), MaxSummaryRunes)
+				r.UpdatedAt = now
+				rec := r.toReceipt()
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
+				}
+				finalReceipts = append(finalReceipts, rec)
+				publishedAny = true
+				return nil
 			}
-			r.UpdatedAt = now
-			r.ClaimToken = ""
-			r.ClaimOwner = ""
-			r.ClaimExpiresAt = nil
-			if outcome.status == HandoffRunStatusDispatched {
-				ts := now
-				r.DispatchedAt = &ts
-				targetKey := w.Target.CanonicalNodeID()
-				propagatedVisited := appendUnique(append([]string(nil), r.VisitedNodeIDs...), targetKey)
-				state.ActiveLineage = upsertActiveLineage(state.ActiveLineage, persistedActiveLineage{
+			if r.HopCount > effectiveMax {
+				r.Status = HandoffRunStatusBlockedMaxHops
+				r.ReasonCode = "max_hops_exceeded"
+				r.Message = SanitizeSingleLine(fmt.Sprintf("Handoff halted at hop %d: exceeds maxHops limit (%d)", r.HopCount, effectiveMax), MaxSummaryRunes)
+				r.UpdatedAt = now
+				rec := r.toReceipt()
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
+				}
+				finalReceipts = append(finalReceipts, rec)
+				publishedAny = true
+				return nil
+			}
+
+			if cand.risk.RequiresOwnerApproval {
+				approvalID := newRandomHexID("hwapr")
+				reason := cand.risk.ReasonCode
+				if reason == "" {
+					reason = "owner_approval_required"
+				}
+				msg := cand.risk.Explanation
+				if msg == "" {
+					msg = "Awaiting explicit owner approval before dispatching handoff"
+				}
+				r.Status = HandoffRunStatusAwaitingApproval
+				r.ApprovalRequestID = approvalID
+				r.ReasonCode = reason
+				r.Message = SanitizeSingleLine(msg, MaxSummaryRunes)
+				if len(cand.risk.Flags) > 0 {
+					r.RiskFlags = append([]string(nil), cand.risk.Flags...)
+				}
+				r.UpdatedAt = now
+				rec := r.toReceipt()
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
+				}
+				finalReceipts = append(finalReceipts, rec)
+				publishedAny = true
+				return nil
+			}
+
+			// Linearized dispatch point-of-no-return under wire lock: Cut cannot
+			// return until dispatch + commit complete, and dispatch cannot run
+			// after Cut has disabled or deleted the wire.
+			var (
+				dispatchReceipt HandoffDispatchReceipt
+				dispatchErr     error
+			)
+			if dispatchCB == nil {
+				dispatchErr = fmt.Errorf("%w: handoff dispatch callback is not configured", ErrUnavailable)
+			} else {
+				dispatchReceipt, dispatchErr = dispatchCB(ctx, HandoffDispatchEvent{
+					TenantID:       tenantID,
 					AccountID:      w.AccountID,
-					NodeKey:        targetKey,
+					HumanActorID:   w.HumanActorID,
+					WireID:         w.WireID,
+					OperationID:    r.OperationID,
+					Source:         w.Source.Normalize(),
+					Target:         w.Target.Normalize(),
+					Trigger:        w.Trigger,
+					Prompt:         w.HandoffPromptTemplate,
 					ChainID:        r.ChainID,
 					HopCount:       r.HopCount,
-					VisitedNodeIDs: propagatedVisited,
-					SourceWireID:   w.WireID,
-					UpdatedAt:      now,
+					MaxHops:        effectiveMax,
+					VisitedNodeIDs: append([]string(nil), r.VisitedNodeIDs...),
+					TriggeredAt:    cand.triggeredAt,
 				})
+			}
+
+			r.UpdatedAt = now
+			if dispatchErr != nil {
+				errs = append(errs, dispatchErr)
+				reasonCode, msg := classifyHandoffDispatchError(dispatchErr)
+				e.logger.WarnContext(ctx, "ops_canvas.handoff_dispatch_failed",
+					"tenant_id", tenantID,
+					"wire_id", w.WireID,
+					"operation_id", r.OperationID,
+					"reason_code", reasonCode,
+					"error", dispatchErr,
+				)
+				r.Status = HandoffRunStatusFailed
+				r.ReasonCode = reasonCode
+				r.Message = msg
+			} else {
+				ts := now
+				r.Status = HandoffRunStatusDispatched
+				r.ReasonCode = ""
+				r.Message = SanitizeSingleLine(fmt.Sprintf("Dispatched handoff to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
+				r.DispatchedAt = &ts
+				state.ActiveLineage = recordDispatchedLineage(
+					state.ActiveLineage,
+					w.AccountID,
+					w.WireID,
+					w.Target,
+					dispatchReceipt,
+					r.ChainID,
+					r.HopCount,
+					r.VisitedNodeIDs,
+					now,
+				)
 			}
 
 			rec := r.toReceipt()
 			w.LastRunReceipt = &rec
 			w.UpdatedAt = now
 			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+				return writeErr
+			}
 			finalReceipts = append(finalReceipts, rec)
-			changed = true
-		}
-
-		if !changed {
+			publishedAny = true
 			return nil
+		})
+		if commitErr != nil {
+			errs = append(errs, commitErr)
 		}
-		return e.store.writeHandoffStateUnlocked(tenantID, state)
-	})
-	if commitErr != nil {
-		errs = append(errs, commitErr)
 	}
 
-	e.publishUpdate(ctx, tenantID)
+	if publishedAny {
+		e.publishUpdate(ctx, tenantID)
+	}
 	return finalReceipts, errors.Join(errs...)
 }
 
-// ApproveRun authorizes and dispatches a suspended awaiting_approval handoff run.
+// ApproveRun authorizes and dispatches a suspended awaiting_approval handoff run
+// in a single wire-locked critical section so Cut-to-Cancel cannot race past
+// dispatch or produce inconsistent ErrWireCut errors after publishing.
 // It fails closed if the wire was cut/deleted (ErrWireCut), disabled (ErrWireDisabled),
 // exceeds current maxHops/visitedNodeIds limits, or fails live target authorization.
 func (e *handoffWireEngine) ApproveRun(
@@ -1048,16 +1131,14 @@ func (e *handoffWireEngine) ApproveRun(
 		return HandoffWireDecisionResult{}, fmt.Errorf("%w: operationId is invalid", ErrInvalidInput)
 	}
 
+	dispatchCB := e.getDispatchCallback()
 	var (
-		replayResult *HandoffWireDecisionResult
-		claimed      *claimedHandoffCandidate
-		blockedErr   error
-		blockedDirty bool
+		finalResult   HandoffWireDecisionResult
+		returnedErr   error
+		shouldPublish bool
 	)
 
-	// Phase 1: Validate ownership, wire enabled state, hop/cycle invariants, and
-	// claim the awaiting_approval run under cross-process flock.
-	err := e.store.withWireLock(scope.TenantID, func() error {
+	lockErr := e.store.withWireLock(scope.TenantID, func() error {
 		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
 		if err != nil {
 			return err
@@ -1090,12 +1171,11 @@ func (e *handoffWireEngine) ApproveRun(
 
 		switch r.Status {
 		case HandoffRunStatusDispatched:
-			res := HandoffWireDecisionResult{
+			finalResult = HandoffWireDecisionResult{
 				Wire:             w.toDomain(scope.TenantID),
 				Receipt:          r.toReceipt(),
 				IdempotentReplay: true,
 			}
-			replayResult = &res
 			return nil
 		case HandoffRunStatusCancelled:
 			return ErrWireCut
@@ -1103,10 +1183,6 @@ func (e *handoffWireEngine) ApproveRun(
 			// proceed
 		default:
 			return ErrHandoffRunNotAwaitingReview
-		}
-
-		if hasActiveHandoffClaim(*r, now) {
-			return ErrHandoffRunInFlight
 		}
 
 		// Re-check runtime cycle & hop cap in case maxHops was tightened while pending.
@@ -1123,8 +1199,8 @@ func (e *handoffWireEngine) ApproveRun(
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
 			}
-			blockedErr = &WireCycleError{Path: append(append([]string(nil), r.VisitedNodeIDs...), targetKey)}
-			blockedDirty = true
+			returnedErr = &WireCycleError{Path: append(append([]string(nil), r.VisitedNodeIDs...), targetKey)}
+			shouldPublish = true
 			return nil
 		}
 		if r.HopCount > effectiveMax {
@@ -1138,89 +1214,35 @@ func (e *handoffWireEngine) ApproveRun(
 			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
 				return writeErr
 			}
-			blockedErr = fmt.Errorf("%w: hop %d exceeds limit %d", ErrMaxHopsExceeded, r.HopCount, effectiveMax)
-			blockedDirty = true
+			returnedErr = fmt.Errorf("%w: hop %d exceeds limit %d", ErrMaxHopsExceeded, r.HopCount, effectiveMax)
+			shouldPublish = true
 			return nil
 		}
 
-		token := newRandomHexID("hwclaim")
-		exp := now.Add(e.claimTTL)
-		r.Status = HandoffRunStatusQueued
-		r.ClaimToken = token
-		r.ClaimOwner = e.instanceID
-		r.ClaimExpiresAt = &exp
-		r.UpdatedAt = now
-		w.UpdatedAt = now
-
-		if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-			return writeErr
-		}
-		claimed = &claimedHandoffCandidate{
-			wire:         w.toDomain(scope.TenantID),
-			operationID:  r.OperationID,
-			chainID:      r.ChainID,
-			hopCount:     r.HopCount,
-			visitedNodes: append([]string(nil), r.VisitedNodeIDs...),
-			claimToken:   token,
-			triggeredAt:  now,
-		}
-		return nil
-	})
-	if err != nil {
-		return HandoffWireDecisionResult{}, err
-	}
-	if blockedDirty {
-		e.publishUpdate(ctx, scope.TenantID)
-		return HandoffWireDecisionResult{}, blockedErr
-	}
-	if replayResult != nil {
-		return *replayResult, nil
-	}
-
-	// Phase 2: Deliver approved handoff outside flock with live target authorization.
-	dispatchCB := e.getDispatchCallback()
-	var dispatchErr error
-	if dispatchCB == nil {
-		dispatchErr = fmt.Errorf("%w: handoff dispatch callback is not configured", ErrUnavailable)
-	} else {
-		dispatchErr = dispatchCB(ctx, HandoffDispatchEvent{
-			TenantID:       scope.TenantID,
-			AccountID:      scope.AccountID,
-			HumanActorID:   scope.HumanActorID,
-			WireID:         claimed.wire.WireID,
-			OperationID:    claimed.operationID,
-			Source:         claimed.wire.Source,
-			Target:         claimed.wire.Target,
-			Trigger:        claimed.wire.Trigger,
-			Prompt:         claimed.wire.HandoffPromptTemplate,
-			ChainID:        claimed.chainID,
-			HopCount:       claimed.hopCount,
-			MaxHops:        claimed.wire.MaxHops,
-			VisitedNodeIDs: append([]string(nil), claimed.visitedNodes...),
-			TriggeredAt:    claimed.triggeredAt,
-		})
-	}
-
-	// Phase 3: Commit final dispatched/failed status under flock.
-	var finalResult HandoffWireDecisionResult
-	commitErr := e.store.withWireLock(scope.TenantID, func() error {
-		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
-		if err != nil {
-			return err
-		}
-		now := e.now().UTC()
-		wireIdx := findWireIndexByID(state.Wires, claimed.wire.WireID)
-		if wireIdx < 0 {
-			return ErrWireCut
-		}
-		w := &state.Wires[wireIdx]
-		runIdx := findRunIndexByOpID(w.Runs, claimed.operationID)
-		if runIdx < 0 {
-			return ErrHandoffRunNotFound
-		}
-		r := &w.Runs[runIdx]
-		if r.ClaimToken != claimed.claimToken {
-			return ErrHandoffRunInFlight
+		// Linearized dispatch + commit under wire lock with live target authorization.
+		var (
+			dispatchReceipt HandoffDispatchReceipt
+			dispatchErr     error
+		)
+		if dispatchCB == nil {
+			dispatchErr = fmt.Errorf("%w: handoff dispatch callback is not configured", ErrUnavailable)
+		} else {
+			dispatchReceipt, dispatchErr = dispatchCB(ctx, HandoffDispatchEvent{
+				TenantID:       scope.TenantID,
+				AccountID:      scope.AccountID,
+				HumanActorID:   scope.HumanActorID,
+				WireID:         w.WireID,
+				OperationID:    r.OperationID,
+				Source:         w.Source.Normalize(),
+				Target:         w.Target.Normalize(),
+				Trigger:        w.Trigger,
+				Prompt:         w.HandoffPromptTemplate,
+				ChainID:        r.ChainID,
+				HopCount:       r.HopCount,
+				MaxHops:        effectiveMax,
+				VisitedNodeIDs: append([]string(nil), r.VisitedNodeIDs...),
+				TriggeredAt:    now,
+			})
 		}
 
 		r.ClaimToken = ""
@@ -1238,24 +1260,24 @@ func (e *handoffWireEngine) ApproveRun(
 			}
 			r.ReasonCode = reasonCode
 			r.Message = msg
+			returnedErr = dispatchErr
 		} else {
 			ts := now
 			r.Status = HandoffRunStatusDispatched
 			r.ReasonCode = "owner_approved"
-			r.Message = SanitizeSingleLine(fmt.Sprintf("Approved by owner and dispatched to %s (hop %d/%d)", w.Target.CanonicalNodeID(), r.HopCount, clampHandoffHops(w.MaxHops)), MaxSummaryRunes)
+			r.Message = SanitizeSingleLine(fmt.Sprintf("Approved by owner and dispatched to %s (hop %d/%d)", targetKey, r.HopCount, effectiveMax), MaxSummaryRunes)
 			r.DispatchedAt = &ts
-
-			targetKey := w.Target.CanonicalNodeID()
-			propagatedVisited := appendUnique(append([]string(nil), r.VisitedNodeIDs...), targetKey)
-			state.ActiveLineage = upsertActiveLineage(state.ActiveLineage, persistedActiveLineage{
-				AccountID:      w.AccountID,
-				NodeKey:        targetKey,
-				ChainID:        r.ChainID,
-				HopCount:       r.HopCount,
-				VisitedNodeIDs: propagatedVisited,
-				SourceWireID:   w.WireID,
-				UpdatedAt:      now,
-			})
+			state.ActiveLineage = recordDispatchedLineage(
+				state.ActiveLineage,
+				w.AccountID,
+				w.WireID,
+				w.Target,
+				dispatchReceipt,
+				r.ChainID,
+				r.HopCount,
+				r.VisitedNodeIDs,
+				now,
+			)
 		}
 
 		rec := r.toReceipt()
@@ -1270,15 +1292,17 @@ func (e *handoffWireEngine) ApproveRun(
 			Receipt:          rec,
 			IdempotentReplay: false,
 		}
+		shouldPublish = true
 		return nil
 	})
-	e.publishUpdate(ctx, scope.TenantID)
-
-	if commitErr != nil {
-		return HandoffWireDecisionResult{}, commitErr
+	if shouldPublish {
+		e.publishUpdate(ctx, scope.TenantID)
 	}
-	if dispatchErr != nil {
-		return HandoffWireDecisionResult{}, dispatchErr
+	if lockErr != nil {
+		return HandoffWireDecisionResult{}, lockErr
+	}
+	if returnedErr != nil {
+		return HandoffWireDecisionResult{}, returnedErr
 	}
 	return finalResult, nil
 }
@@ -1342,9 +1366,7 @@ func (e *handoffWireEngine) RejectRun(
 		case HandoffRunStatusDispatched:
 			return ErrHandoffRunAlreadyDispatched
 		case HandoffRunStatusAwaitingApproval, HandoffRunStatusQueued:
-			if hasActiveHandoffClaim(*r, now) {
-				return ErrHandoffRunAlreadyDispatched
-			}
+			// Safe to cancel directly because dispatch runs under withWireLock.
 		default:
 			return ErrHandoffRunNotAwaitingReview
 		}
@@ -1388,16 +1410,58 @@ func (e *handoffWireEngine) publishUpdate(ctx context.Context, tenantID string) 
 	}
 }
 
+// buildTargetCompletionAliases maps each canonical target node ID to any
+// additional canonical node IDs that emit on_complete when that target executes
+// (e.g., waking a direct room executes its direct agent; waking an agent
+// dispatches into its primary direct room).
+func buildTargetCompletionAliases(raw RawState) map[string][]string {
+	aliases := make(map[string][]string)
+	parentDirectAgent := make(map[string]string, len(raw.Rooms))
+	for _, rm := range raw.Rooms {
+		if aid := strings.TrimSpace(rm.DirectAgentActorID); aid != "" {
+			parentDirectAgent[rm.ID] = aid
+		}
+	}
+	for _, rm := range raw.Rooms {
+		directAgent := strings.TrimSpace(rm.DirectAgentActorID)
+		if directAgent == "" && rm.SideChatOfRoomID != "" {
+			directAgent = parentDirectAgent[rm.SideChatOfRoomID]
+		}
+		if directAgent == "" {
+			continue
+		}
+		roomKey := RoomNodeID(rm.ID)
+		agentKey := AgentNodeID(directAgent)
+		aliases[roomKey] = appendUnique(aliases[roomKey], agentKey)
+		if strings.TrimSpace(rm.SideChatOfRoomID) == "" {
+			aliases[agentKey] = appendUnique(aliases[agentKey], roomKey)
+		}
+	}
+	for k := range aliases {
+		sort.Strings(aliases[k])
+	}
+	return aliases
+}
+
 // findWireCyclePath builds the directed graph of all enabled wires in the tenant
-// (excluding excludeWireID) and returns the exact cycle path if adding edge
-// fromNode -> toNode creates a self-loop or multi-hop directed cycle.
-func findWireCyclePath(wires []persistedHandoffWire, excludeWireID, fromNode, toNode string) []string {
+// (excluding excludeWireID), expands target completion aliases across each wire
+// hop, and returns the exact cycle path if adding edge fromNode -> toNode
+// creates a self-loop or multi-hop directed cycle.
+func findWireCyclePath(
+	wires []persistedHandoffWire,
+	excludeWireID, fromNode, toNode string,
+	aliases map[string][]string,
+) ([]string, bool) {
 	if fromNode == "" || toNode == "" {
-		return nil
+		return nil, false
 	}
 	if fromNode == toNode {
-		return []string{fromNode, toNode}
+		return []string{fromNode, toNode}, true
 	}
+	if containsString(aliases[toNode], fromNode) {
+		return []string{fromNode, toNode, fromNode}, true
+	}
+
 	adj := make(map[string][]string)
 	for _, w := range wires {
 		if !w.Enabled || (excludeWireID != "" && w.WireID == excludeWireID) {
@@ -1416,8 +1480,17 @@ func findWireCyclePath(wires []persistedHandoffWire, excludeWireID, fromNode, to
 
 	parent := map[string]string{toNode: ""}
 	queue := []string{toNode}
-	found := false
+	for _, alias := range aliases[toNode] {
+		if alias == "" || alias == toNode {
+			continue
+		}
+		if _, visited := parent[alias]; !visited {
+			parent[alias] = toNode
+			queue = append(queue, alias)
+		}
+	}
 
+	found := false
 	for len(queue) > 0 && !found {
 		curr := queue[0]
 		queue = queue[1:]
@@ -1431,10 +1504,27 @@ func findWireCyclePath(wires []persistedHandoffWire, excludeWireID, fromNode, to
 				parent[next] = curr
 				queue = append(queue, next)
 			}
+			for _, alias := range aliases[next] {
+				if alias == "" || alias == next {
+					continue
+				}
+				if alias == fromNode {
+					parent[fromNode] = next
+					found = true
+					break
+				}
+				if _, visited := parent[alias]; !visited {
+					parent[alias] = next
+					queue = append(queue, alias)
+				}
+			}
+			if found {
+				break
+			}
 		}
 	}
 	if !found {
-		return nil
+		return nil, false
 	}
 
 	chain := []string{fromNode}
@@ -1444,7 +1534,7 @@ func findWireCyclePath(wires []persistedHandoffWire, excludeWireID, fromNode, to
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
-	return append([]string{fromNode}, chain...)
+	return append([]string{fromNode}, chain...), false
 }
 
 func deriveTriggerOperationID(wireID string, trigger HandoffTrigger, sourceEventID, explicitOpID string) string {
@@ -1470,11 +1560,68 @@ func hasExistingHandoffRun(runs []persistedHandoffRun, opID, sourceEventID strin
 	return false
 }
 
+func buildLineageLookupKeys(sourceKey string, aliases []string) []string {
+	keys := make([]string, 0, 1+len(aliases))
+	if sourceKey != "" {
+		keys = append(keys, sourceKey)
+	}
+	for _, alias := range aliases {
+		if trimmed := strings.TrimSpace(alias); trimmed != "" {
+			keys = appendUnique(keys, trimmed)
+		}
+	}
+	return keys
+}
+
+func targetLineageKeys(target HandoffEndpoint, receipt HandoffDispatchReceipt) []string {
+	keys := make([]string, 0, 3)
+	if canonical := target.CanonicalNodeID(); canonical != "" {
+		keys = appendUnique(keys, canonical)
+	}
+	if roomID := strings.TrimSpace(receipt.TargetRoomID); roomID != "" {
+		keys = appendUnique(keys, RoomNodeID(roomID))
+	}
+	if agentID := strings.TrimSpace(receipt.TargetAgentID); agentID != "" {
+		keys = appendUnique(keys, AgentNodeID(agentID))
+	}
+	return keys
+}
+
+func recordDispatchedLineage(
+	entries []persistedActiveLineage,
+	accountID, wireID string,
+	target HandoffEndpoint,
+	receipt HandoffDispatchReceipt,
+	chainID string,
+	hopCount int,
+	visitedNodeIDs []string,
+	now time.Time,
+) []persistedActiveLineage {
+	targetKeys := targetLineageKeys(target, receipt)
+	propagatedVisited := append([]string(nil), visitedNodeIDs...)
+	for _, key := range targetKeys {
+		propagatedVisited = appendUnique(propagatedVisited, key)
+	}
+	for _, key := range targetKeys {
+		entries = upsertActiveLineage(entries, persistedActiveLineage{
+			AccountID:      accountID,
+			NodeKey:        key,
+			ChainID:        chainID,
+			HopCount:       hopCount,
+			VisitedNodeIDs: append([]string(nil), propagatedVisited...),
+			SourceWireID:   wireID,
+			UpdatedAt:      now,
+		})
+	}
+	return entries
+}
+
 func resolveIncomingLineage(
 	explicit *HandoffLineage,
 	active []persistedActiveLineage,
 	accountID, sourceKey string,
-) HandoffLineage {
+	lookupKeys []string,
+) (HandoffLineage, string) {
 	if explicit != nil {
 		chainID := strings.TrimSpace(explicit.ChainID)
 		if chainID == "" {
@@ -1484,22 +1631,41 @@ func resolveIncomingLineage(
 			ChainID:        chainID,
 			HopCount:       max(0, explicit.HopCount),
 			VisitedNodeIDs: append([]string(nil), explicit.VisitedNodeIDs...),
+		}, ""
+	}
+	var best *persistedActiveLineage
+	for i := range active {
+		entry := &active[i]
+		if entry.AccountID != accountID || !containsString(lookupKeys, entry.NodeKey) {
+			continue
+		}
+		if best == nil ||
+			entry.HopCount > best.HopCount ||
+			(entry.HopCount == best.HopCount && entry.UpdatedAt.After(best.UpdatedAt)) {
+			best = entry
 		}
 	}
-	for _, entry := range active {
-		if entry.AccountID == accountID && entry.NodeKey == sourceKey {
-			return HandoffLineage{
-				ChainID:        entry.ChainID,
-				HopCount:       max(0, entry.HopCount),
-				VisitedNodeIDs: append([]string(nil), entry.VisitedNodeIDs...),
+	if best != nil {
+		visited := append([]string(nil), best.VisitedNodeIDs...)
+		for i := range active {
+			entry := &active[i]
+			if entry.AccountID == accountID && entry.ChainID == best.ChainID {
+				for _, v := range entry.VisitedNodeIDs {
+					visited = appendUnique(visited, v)
+				}
 			}
 		}
+		return HandoffLineage{
+			ChainID:        best.ChainID,
+			HopCount:       max(0, best.HopCount),
+			VisitedNodeIDs: visited,
+		}, best.ChainID
 	}
 	return HandoffLineage{
 		ChainID:        newRandomHexID("hchain"),
 		HopCount:       0,
 		VisitedNodeIDs: []string{sourceKey},
-	}
+	}, ""
 }
 
 func pruneExpiredActiveLineage(entries []persistedActiveLineage, now time.Time, ttl time.Duration) []persistedActiveLineage {
@@ -1525,16 +1691,14 @@ func upsertActiveLineage(entries []persistedActiveLineage, next persistedActiveL
 	return append(entries, next)
 }
 
-func consumeActiveLineage(entries []persistedActiveLineage, accounts map[string]struct{}, nodeKey string) []persistedActiveLineage {
+func consumeActiveLineageChains(entries []persistedActiveLineage, consumedChains map[string]struct{}) []persistedActiveLineage {
 	if len(entries) == 0 {
 		return nil
 	}
 	out := make([]persistedActiveLineage, 0, len(entries))
 	for _, entry := range entries {
-		if entry.NodeKey == nodeKey {
-			if _, consumed := accounts[entry.AccountID]; consumed {
-				continue
-			}
+		if _, consumed := consumedChains[entry.AccountID+"\x00"+entry.ChainID]; consumed {
+			continue
 		}
 		out = append(out, entry)
 	}

@@ -49,16 +49,30 @@ func EvaluateHandoffRisk(
 		)
 	}
 
-	// 2. Enterprise Policy Lock overrides auto-dispatch across all handoffs or outbound sends.
+	// 2. Enterprise Policy Lock overrides auto-dispatch across all handoffs or outbound sends (FAIL CLOSED on lookup errors!).
 	if lockChecker != nil {
-		if locked, disableGraduated := lockChecker(ctx, req.TenantID, "handoff.dispatch"); locked || disableGraduated {
+		locked, disableGraduated, err := lockChecker(ctx, req.TenantID, "handoff.dispatch")
+		if err != nil {
+			addFlag(
+				"policy_lock_error",
+				"policy_evaluation_failed",
+				"Organization policy evaluation failed closed; explicit owner approval is required",
+			)
+		} else if locked || disableGraduated {
 			addFlag(
 				"enterprise_policy_locked",
 				"policy_approval_required",
 				"Organization policy requires explicit owner approval for live handoff dispatch",
 			)
 		}
-		if lockedOutbound, _ := lockChecker(ctx, req.TenantID, "outbound_send"); lockedOutbound {
+		lockedOutbound, _, outboundErr := lockChecker(ctx, req.TenantID, "outbound_send")
+		if outboundErr != nil {
+			addFlag(
+				"policy_lock_error",
+				"policy_evaluation_failed",
+				"Organization outbound policy evaluation failed closed; explicit owner approval is required",
+			)
+		} else if lockedOutbound {
 			addFlag(
 				"enterprise_outbound_locked",
 				"policy_approval_required",
@@ -76,29 +90,36 @@ func EvaluateHandoffRisk(
 		)
 	}
 
-	// 4. Real database / trust-boundary / external-channel assessor (FAIL CLOSED on error!).
-	if assessor != nil {
-		assessed, err := assessor.AssessHandoffRisk(ctx, req)
-		if err != nil {
-			addFlag(
-				"risk_assessor_error",
-				"risk_evaluation_failed",
-				"Risk evaluation failed closed; explicit owner approval is required",
-			)
-			return decision
+	// 4. Real database / trust-boundary / external-channel assessor (FAIL CLOSED when nil or on error!).
+	if assessor == nil {
+		addFlag(
+			"risk_assessor_unavailable",
+			"risk_evaluation_failed",
+			"Risk assessor is unavailable; failing closed and requiring explicit owner approval",
+		)
+		return decision
+	}
+
+	assessed, err := assessor.AssessHandoffRisk(ctx, req)
+	if err != nil {
+		addFlag(
+			"risk_assessor_error",
+			"risk_evaluation_failed",
+			"Risk evaluation failed closed; explicit owner approval is required",
+		)
+		return decision
+	}
+	if assessed.RequiresOwnerApproval {
+		decision.RequiresOwnerApproval = true
+		for _, f := range assessed.Flags {
+			decision.Flags = appendUnique(decision.Flags, f)
 		}
-		if assessed.RequiresOwnerApproval {
-			decision.RequiresOwnerApproval = true
-			for _, f := range assessed.Flags {
-				decision.Flags = appendUnique(decision.Flags, f)
-			}
-			// Prioritize higher-severity external/cross-trust reason codes over the generic default.
-			if assessed.ReasonCode != "" && (decision.ReasonCode == "" || decision.ReasonCode == "owner_approval_required") {
-				decision.ReasonCode = assessed.ReasonCode
-			}
-			if assessed.Explanation != "" && (decision.Explanation == "" || decision.ReasonCode == assessed.ReasonCode) {
-				decision.Explanation = SanitizeSingleLine(assessed.Explanation, MaxSummaryRunes)
-			}
+		// Prioritize higher-severity external/cross-trust reason codes over the generic default.
+		if assessed.ReasonCode != "" && (decision.ReasonCode == "" || decision.ReasonCode == "owner_approval_required") {
+			decision.ReasonCode = assessed.ReasonCode
+		}
+		if assessed.Explanation != "" && (decision.Explanation == "" || decision.ReasonCode == assessed.ReasonCode) {
+			decision.Explanation = SanitizeSingleLine(assessed.Explanation, MaxSummaryRunes)
 		}
 	}
 
@@ -122,7 +143,7 @@ func newPostgresHandoffRiskAssessor(pool *pgxpool.Pool) HandoffRiskAssessor {
 // AssessHandoffRisk evaluates real persisted external-send and trust-boundary signals.
 func (a *pgHandoffRiskAssessor) AssessHandoffRisk(ctx context.Context, req HandoffRiskRequest) (HandoffRiskDecision, error) {
 	if a == nil || a.pool == nil {
-		return HandoffRiskDecision{}, nil
+		return HandoffRiskDecision{}, fmt.Errorf("%w: handoff risk assessor database pool is nil", ErrUnavailable)
 	}
 	out := HandoffRiskDecision{Flags: []string{}}
 	mark := func(flag, reasonCode, explanation string) {
@@ -170,14 +191,46 @@ SELECT (
 			)
 		}
 
-		// Check private-to-shared trust crossing when source is a private /btw or DM room
-		// and target room contains other human members beyond the wire owner.
+		// Check private-to-shared trust crossing when the source room OR any ancestor
+		// along parent_room_id / side_chat_of_room_id is a private /btw cabin or direct
+		// DM room, and the target room contains other human members beyond the wire owner.
 		if source.Kind == HandoffEndpointKindRoom {
 			var sourcePrivate bool
 			err := a.pool.QueryRow(ctx, `
-SELECT (coalesce(side_chat_kind, '') = 'btw' OR direct_human_actor_id IS NOT NULL)::boolean
-FROM rooms
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`, tenantID, source.ID).Scan(&sourcePrivate)
+WITH RECURSIVE ancestry AS (
+    SELECT rm.id,
+           rm.parent_room_id,
+           rm.side_chat_of_room_id,
+           coalesce(rm.side_chat_kind, '')::text AS side_chat_kind,
+           rm.direct_human_actor_id,
+           0 AS depth,
+           ARRAY[rm.id]::text[] AS path
+    FROM rooms rm
+    WHERE rm.tenant_id = $1
+      AND rm.id = $2
+      AND rm.deleted_at IS NULL
+    UNION ALL
+    SELECT anc.id,
+           anc.parent_room_id,
+           anc.side_chat_of_room_id,
+           coalesce(anc.side_chat_kind, '')::text AS side_chat_kind,
+           anc.direct_human_actor_id,
+           a.depth + 1 AS depth,
+           a.path || anc.id
+    FROM ancestry a
+    JOIN rooms anc
+      ON anc.tenant_id = $1
+     AND anc.deleted_at IS NULL
+     AND anc.id IN (a.parent_room_id, a.side_chat_of_room_id)
+    WHERE a.depth < 16
+      AND NOT (anc.id = ANY(a.path))
+)
+SELECT EXISTS (
+    SELECT 1
+    FROM ancestry
+    WHERE side_chat_kind = 'btw'
+       OR direct_human_actor_id IS NOT NULL
+)::boolean`, tenantID, source.ID).Scan(&sourcePrivate)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return HandoffRiskDecision{}, fmt.Errorf("check source room trust zone: %w", err)
 			}

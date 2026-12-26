@@ -201,7 +201,8 @@ LIMIT 1`, tenantID, rawID).Scan(&status)
 
 // LatestSettledAgentRun returns the most recent local run observed for
 // agentActorID inside tenantID alongside live active-run flags for both the
-// agent and that run's room, enabling idempotent on_complete handoff triggers.
+// agent and that run's room, plus any durable handoff lineage read back from
+// the agent_runtime wake message that triggered the run.
 func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, agentActorID string) (SettledAgentRun, error) {
 	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
 		return SettledAgentRun{}, nil
@@ -210,10 +211,12 @@ func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, ag
 		out         SettledAgentRun
 		agentActive int64
 		roomActive  int64
+		wakeBody    string
 	)
 	err := r.pool.QueryRow(ctx, `
 WITH latest AS (
     SELECT run.run_id,
+           run.context_key,
            coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '')::text AS room_id,
            coalesce(ctx.task_id, '')::text AS task_id,
            run.status
@@ -246,13 +249,36 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
                  AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = (SELECT room_id FROM latest)
                  AND run.status IN ('running', 'queued')
            )::bigint
-       END`, tenantID, agentActorID).Scan(
+       END,
+       coalesce((
+           SELECT m.body
+           FROM agent_runtime_inputs inp
+           JOIN messages m
+             ON m.id = inp.source_message_id
+            AND m.tenant_id = $1
+            AND m.message_kind = 'agent_runtime'
+           WHERE inp.context_key = (SELECT context_key FROM latest)
+             AND (
+                 inp.local_run_id = (SELECT run_id FROM latest)
+                 OR EXISTS (
+                     SELECT 1
+                     FROM agent_local_run_inputs link
+                     WHERE link.run_id = (SELECT run_id FROM latest)
+                       AND link.context_key = inp.context_key
+                       AND link.input_id = inp.input_id
+                 )
+             )
+             AND m.body LIKE '%[Ops Canvas handoff %'
+           ORDER BY inp.input_sequence DESC
+           LIMIT 1
+       ), '')::text`, tenantID, agentActorID).Scan(
 		&out.RunID,
 		&out.RoomID,
 		&out.TaskID,
 		&out.Status,
 		&agentActive,
 		&roomActive,
+		&wakeBody,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SettledAgentRun{}, nil
@@ -262,6 +288,9 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
 	}
 	out.AgentHasActiveRuns = agentActive > 0
 	out.RoomHasActiveRuns = roomActive > 0
+	if lineage, ok := parseHandoffLineageFromMessage(wakeBody); ok {
+		out.HandoffLineage = lineage
+	}
 	return out, nil
 }
 

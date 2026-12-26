@@ -480,11 +480,11 @@ func TestHandoffWireRuntimeHopCap5AllowVsHop6BlockAndVisitedCycleGuard(t *testin
 	svc := New(Config{
 		Reader:   reader,
 		DataRoot: dataRoot,
-		HandoffDispatchCallback: func(_ context.Context, ev HandoffDispatchEvent) error {
+		HandoffDispatchCallback: func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 			mu.Lock()
 			dispatched = append(dispatched, ev)
 			mu.Unlock()
-			return nil
+			return HandoffDispatchReceipt{}, nil
 		},
 		HandoffRiskAssessor: &fakeRiskAssessor{},
 		EventPublisher: func(_ context.Context, _ string) {
@@ -625,9 +625,9 @@ func TestHandoffWireIdempotentOperationReplayConcurrentAndAcrossRestart(t *testi
 		return New(Config{
 			Reader:   reader,
 			DataRoot: dataRoot,
-			HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) error {
+			HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 				dispatchCount.Add(1)
-				return nil
+				return HandoffDispatchReceipt{}, nil
 			},
 			HandoffRiskAssessor: &fakeRiskAssessor{},
 			Now:                 func() time.Time { return now },
@@ -734,9 +734,9 @@ func TestHandoffWireNeedsYouRiskGateApproveRejectAndStaleCutChecks(t *testing.T)
 	svc := New(Config{
 		Reader:   reader,
 		DataRoot: t.TempDir(),
-		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) error {
+		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 			dispatchCount.Add(1)
-			return nil
+			return HandoffDispatchReceipt{}, nil
 		},
 		HandoffRiskAssessor: assessor,
 		EventPublisher: func(_ context.Context, _ string) {
@@ -933,9 +933,9 @@ func TestHandoffWireCutToCancelLeavesDispatchedDownstreamUntouched(t *testing.T)
 	svc := New(Config{
 		Reader:   reader,
 		DataRoot: t.TempDir(),
-		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) error {
+		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 			dispatchedCount.Add(1)
-			return nil
+			return HandoffDispatchReceipt{}, nil
 		},
 		HandoffRiskAssessor: &fakeRiskAssessor{},
 		EventPublisher: func(_ context.Context, _ string) {
@@ -1182,16 +1182,16 @@ func TestHandoffWireOnApprovalAndEnterprisePolicyLock(t *testing.T) {
 	svc := New(Config{
 		Reader:   reader,
 		DataRoot: t.TempDir(),
-		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) error {
+		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
 			dispatches.Add(1)
-			return nil
+			return HandoffDispatchReceipt{}, nil
 		},
 		HandoffRiskAssessor: &fakeRiskAssessor{},
-		EnterpriseAutoReviewLock: func(_ context.Context, _, category string) (bool, bool) {
+		EnterpriseAutoReviewLock: func(_ context.Context, _, category string) (bool, bool, error) {
 			if lockEnabled.Load() && category == "handoff.dispatch" {
-				return true, false
+				return true, false, nil
 			}
-			return false, false
+			return false, false, nil
 		},
 		Now: func() time.Time { return now },
 	})
@@ -1266,5 +1266,563 @@ func TestHandoffWireOnApprovalAndEnterprisePolicyLock(t *testing.T) {
 	}
 	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, "op-hop3-pending"); !errors.Is(err, ErrMaxHopsExceeded) {
 		t.Fatalf("approve exceeding lowered maxHops err = %v, want ErrMaxHopsExceeded", err)
+	}
+}
+
+func TestHandoffWireCrossKindRoomAgentLineageAndAliasCyclePrevention(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	// 1. Static alias-aware DAG validation rejects direct room <-> direct agent self-loops and multi-hop alias cycles.
+	t.Run("static_alias_cycle_rejection", func(t *testing.T) {
+		reader := newFakeReader()
+		reader.setRaw("ten_alias", RawState{
+			Rooms: []RoomRecord{
+				{ID: "r_dm", Name: "DM with A1", DirectAgentActorID: "a1", UpdatedAt: now},
+				{ID: "r_sc", Name: "Side Chat of DM", SideChatOfRoomID: "r_dm", SideChatKind: "standard", UpdatedAt: now},
+				{ID: "r_shared", Name: "Shared Room", UpdatedAt: now},
+			},
+			Agents: []AgentRecord{
+				{ActorID: "a1", DisplayName: "Agent 1", UpdatedAt: now},
+				{ActorID: "a2", DisplayName: "Agent 2", UpdatedAt: now},
+			},
+		})
+		svc := New(Config{
+			Reader:              reader,
+			DataRoot:            t.TempDir(),
+			HandoffRiskAssessor: &fakeRiskAssessor{},
+			Now:                 func() time.Time { return now },
+		})
+		scope := Scope{AccountID: "acc_1", TenantID: "ten_alias", HumanActorID: "human_1"}
+
+		// room:r_dm -> agent:a1 MUST be rejected as direct alias self-loop!
+		_, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_dm"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Loop back to direct agent",
+		})
+		var cycleErr *WireCycleError
+		if !errors.As(err, &cycleErr) || !cycleErr.SelfLoop {
+			t.Fatalf("r_dm -> a1 err = %v, want WireCycleError(SelfLoop=true)", err)
+		}
+
+		// agent:a1 -> room:r_dm MUST be rejected as direct alias self-loop!
+		_, err = svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_dm"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Loop back to direct room",
+		})
+		cycleErr = nil
+		if !errors.As(err, &cycleErr) || !cycleErr.SelfLoop {
+			t.Fatalf("a1 -> r_dm err = %v, want WireCycleError(SelfLoop=true)", err)
+		}
+
+		// agent:a1 -> room:r_sc (side chat of direct room of a1) MUST also be rejected as self-loop!
+		_, err = svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_sc"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Loop back via side chat",
+		})
+		cycleErr = nil
+		if !errors.As(err, &cycleErr) || !cycleErr.SelfLoop {
+			t.Fatalf("a1 -> r_sc err = %v, want WireCycleError(SelfLoop=true)", err)
+		}
+
+		// Legitimate non-cyclic room:r_dm -> room:r_sc MUST be allowed!
+		if _, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_dm"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_sc"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Forward summary to side chat",
+		}); err != nil {
+			t.Fatalf("r_dm -> r_sc should be allowed, got err: %v", err)
+		}
+
+		// Multi-hop cross-kind alias cycle: r_dm -> a2, then a2 -> a1 MUST be rejected!
+		if _, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_dm"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a2"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Delegate to A2",
+		}); err != nil {
+			t.Fatalf("create r_dm -> a2: %v", err)
+		}
+		_, err = svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a2"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Close alias cycle back to A1 (executes in r_dm)",
+		})
+		cycleErr = nil
+		if !errors.As(err, &cycleErr) || cycleErr.SelfLoop {
+			t.Fatalf("a2 -> a1 closing r_dm cycle err = %v, want multi-hop WireCycleError", err)
+		}
+		if got := strings.Join(cycleErr.Path, " -> "); got != "agent:a2 -> agent:a1 -> room:r_dm -> agent:a2" {
+			t.Fatalf("alias cycle path = %q, want agent:a2 -> agent:a1 -> room:r_dm -> agent:a2", got)
+		}
+	})
+
+	// 2. Runtime cross-kind loop prevention: room:R -> agent:A AND agent:A -> room:R in a shared room
+	// with distinct fresh RunIDs (run1, run2, run3) MUST NEVER reset hop=0 or loop unboundedly.
+	for _, tc := range []struct {
+		name   string
+		source HandoffEndpoint
+		target HandoffEndpoint
+	}{
+		{
+			name:   "room_to_agent_shared_room",
+			source: HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_shared"},
+			target: HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+		},
+		{
+			name:   "agent_to_room_shared_room",
+			source: HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			target: HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "r_shared"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := newFakeRunInspectorReader()
+			reader.setRaw("ten_loop", RawState{
+				Rooms:  []RoomRecord{{ID: "r_shared", Name: "Shared Room", UpdatedAt: now}},
+				Agents: []AgentRecord{{ActorID: "a1", DisplayName: "Agent 1", UpdatedAt: now}},
+			})
+
+			backend := newMemWakeBackend()
+			backend.activeAgents["a1"] = true
+			backend.rooms["r_shared"] = &memWakeRoom{
+				meta:    wakeRoomMeta{Found: true, MembershipRoomID: "r_shared"},
+				members: map[string]bool{"human_1": true, "a1": true},
+			}
+			dispatcher := NewWakeDispatcher(WakeDispatcherConfig{backend: backend})
+
+			svc := New(Config{
+				Reader:                  reader,
+				DataRoot:                t.TempDir(),
+				HandoffDispatchCallback: dispatcher.DispatchHandoff,
+				HandoffRiskAssessor:     &fakeRiskAssessor{},
+				Now:                     func() time.Time { return now },
+			})
+			scope := Scope{AccountID: "acc_1", TenantID: "ten_loop", HumanActorID: "human_1"}
+
+			if _, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+				Source:                tc.source,
+				Target:                tc.target,
+				Trigger:               HandoffTriggerOnComplete,
+				HandoffPromptTemplate: "Continue task",
+				RequireOwnerApproval:  boolPtr(false),
+			}); err != nil {
+				t.Fatalf("CreateHandoffWire %s: %v", tc.name, err)
+			}
+
+			// Run 1 finishes in r_shared -> hop 1 dispatches ONCE!
+			reader.setSettledRun("ten_loop", "a1", SettledAgentRun{
+				RunID:  "run_1",
+				RoomID: "r_shared",
+				Status: "succeeded",
+			})
+			if err := svc.OnAgentWorkSettled(ctx, "ten_loop", "a1"); err != nil {
+				t.Fatalf("OnAgentWorkSettled run_1: %v", err)
+			}
+			if got := len(backend.messages["r_shared"]); got != 1 {
+				t.Fatalf("after run_1 expected 1 wake message, got %d", got)
+			}
+
+			// Verify wake message embeds durable visited lineage and parses back cleanly!
+			parsedLineage, ok := parseHandoffLineageFromMessage(backend.messages["r_shared"][0])
+			if !ok || parsedLineage == nil || parsedLineage.HopCount != 1 {
+				t.Fatalf("parseHandoffLineageFromMessage failed: ok=%t lineage=%+v body=%q", ok, parsedLineage, backend.messages["r_shared"][0])
+			}
+			if !containsString(parsedLineage.VisitedNodeIDs, "room:r_shared") || !containsString(parsedLineage.VisitedNodeIDs, "agent:a1") {
+				t.Fatalf("wake message visited missing room/agent aliases: %+v", parsedLineage.VisitedNodeIDs)
+			}
+
+			// Run 2 (distinct RunID!) finishes in r_shared WITHOUT explicit HandoffLineage:
+			// ActiveLineage + SourceAliases MUST still block it as blocked_cycle!
+			reader.setSettledRun("ten_loop", "a1", SettledAgentRun{
+				RunID:  "run_2",
+				RoomID: "r_shared",
+				Status: "succeeded",
+			})
+			if err := svc.OnAgentWorkSettled(ctx, "ten_loop", "a1"); err != nil {
+				t.Fatalf("OnAgentWorkSettled run_2: %v", err)
+			}
+			if got := len(backend.messages["r_shared"]); got != 1 {
+				t.Fatalf("LOOP VIOLATION: run_2 must NOT re-dispatch; got %d wake messages", got)
+			}
+			wires, _ := svc.ListHandoffWires(ctx, scope)
+			if len(wires) != 1 || wires[0].LastRunReceipt == nil ||
+				wires[0].LastRunReceipt.Status != HandoffRunStatusBlockedCycle ||
+				wires[0].LastRunReceipt.ReasonCode != "runtime_cycle_detected" ||
+				wires[0].LastRunReceipt.HopCount != 2 {
+				t.Fatalf("expected run_2 blocked_cycle hop 2, got %+v", wires[0].LastRunReceipt)
+			}
+
+			// Run 3 WITH explicit wake-message readback lineage (even after ActiveLineage was consumed!)
+			// MUST ALSO stay blocked with 0 extra dispatches!
+			reader.setSettledRun("ten_loop", "a1", SettledAgentRun{
+				RunID:          "run_3",
+				RoomID:         "r_shared",
+				Status:         "succeeded",
+				HandoffLineage: parsedLineage,
+			})
+			if err := svc.OnAgentWorkSettled(ctx, "ten_loop", "a1"); err != nil {
+				t.Fatalf("OnAgentWorkSettled run_3: %v", err)
+			}
+			if got := len(backend.messages["r_shared"]); got != 1 {
+				t.Fatalf("LOOP VIOLATION: run_3 with wake lineage must NOT re-dispatch; got %d messages", got)
+			}
+		})
+	}
+}
+
+func TestHandoffWireCutToCancelZeroTOCTOURace(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 15, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	for _, cutMode := range []string{"delete", "disable"} {
+		t.Run("trigger_vs_"+cutMode, func(t *testing.T) {
+			reader := newFakeReader()
+			reader.setRaw("ten_toctou", RawState{
+				Tasks:  []TaskRecord{{ID: "t1", Title: "T1", State: "in_progress", UpdatedAt: now}},
+				Agents: []AgentRecord{{ActorID: "a1", DisplayName: "A1", UpdatedAt: now}},
+			})
+
+			enteredRisk := make(chan struct{})
+			releaseRisk := make(chan struct{})
+			var dispatchCalls atomic.Int32
+
+			assessor := &fakeRiskAssessor{
+				fn: func(_ context.Context, _ HandoffRiskRequest) (HandoffRiskDecision, error) {
+					close(enteredRisk)
+					<-releaseRisk
+					return HandoffRiskDecision{}, nil
+				},
+			}
+			svc := New(Config{
+				Reader:   reader,
+				DataRoot: t.TempDir(),
+				HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+					dispatchCalls.Add(1)
+					return HandoffDispatchReceipt{}, nil
+				},
+				HandoffRiskAssessor: assessor,
+				Now:                 func() time.Time { return now },
+			})
+			scope := Scope{AccountID: "acc_1", TenantID: "ten_toctou", HumanActorID: "human_1"}
+			created, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+				Source:                HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+				Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+				Trigger:               HandoffTriggerOnComplete,
+				HandoffPromptTemplate: "Dispatch unless cut",
+				RequireOwnerApproval:  boolPtr(false),
+			})
+			if err != nil {
+				t.Fatalf("CreateHandoffWire: %v", err)
+			}
+
+			triggerDone := make(chan error, 1)
+			go func() {
+				_, tErr := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+					TenantID:      "ten_toctou",
+					Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+					Trigger:       HandoffTriggerOnComplete,
+					SourceEventID: "evt-race-1",
+				})
+				triggerDone <- tErr
+			}()
+
+			// Wait until TriggerHandoff is paused inside Phase 2 risk evaluation.
+			<-enteredRisk
+
+			// Execute Cut-to-Cancel BEFORE releasing Phase 2 risk evaluation.
+			if cutMode == "delete" {
+				delRes, delErr := svc.DeleteHandoffWire(ctx, scope, created.Wire.WireID)
+				if delErr != nil {
+					t.Fatalf("DeleteHandoffWire during risk eval: %v", delErr)
+				}
+				if delRes.CancelledPendingCount != 1 {
+					t.Fatalf("DeleteHandoffWire CancelledPendingCount = %d, want 1", delRes.CancelledPendingCount)
+				}
+			} else {
+				updRes, updErr := svc.UpdateHandoffWire(ctx, scope, created.Wire.WireID, UpdateHandoffWireInput{
+					Enabled: boolPtr(false),
+				})
+				if updErr != nil {
+					t.Fatalf("PATCH enabled=false during risk eval: %v", updErr)
+				}
+				if updRes.CancelledPendingCount != 1 {
+					t.Fatalf("PATCH enabled=false CancelledPendingCount = %d, want 1", updRes.CancelledPendingCount)
+				}
+			}
+
+			// Release risk evaluation and wait for TriggerHandoff to finish.
+			close(releaseRisk)
+			if tErr := <-triggerDone; tErr != nil {
+				t.Fatalf("TriggerHandoff returned err: %v", tErr)
+			}
+			if got := dispatchCalls.Load(); got != 0 {
+				t.Fatalf("TOCTOU VIOLATION (%s): cut wire still dispatched %d wake(s)!", cutMode, got)
+			}
+
+			if cutMode == "disable" {
+				wires, _ := svc.ListHandoffWires(ctx, scope)
+				if len(wires) != 1 || wires[0].Enabled ||
+					wires[0].LastRunReceipt == nil ||
+					wires[0].LastRunReceipt.Status != HandoffRunStatusCancelled ||
+					wires[0].LastRunReceipt.ReasonCode != "wire_cut" {
+					t.Fatalf("disabled wire receipt was overwritten after cut: %+v", wires[0].LastRunReceipt)
+				}
+			}
+		})
+	}
+
+	// Race ApproveRun against DELETE across 12 iterations: strictly linearizable!
+	t.Run("approve_vs_delete_linearizable", func(t *testing.T) {
+		for iter := 0; iter < 12; iter++ {
+			reader := newFakeReader()
+			reader.setRaw("ten_app_race", RawState{
+				Tasks:  []TaskRecord{{ID: "t1", Title: "T1", State: "in_progress", UpdatedAt: now}},
+				Agents: []AgentRecord{{ActorID: "a1", DisplayName: "A1", UpdatedAt: now}},
+			})
+			var dispatches atomic.Int32
+			svc := New(Config{
+				Reader:   reader,
+				DataRoot: t.TempDir(),
+				HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+					time.Sleep(2 * time.Millisecond)
+					dispatches.Add(1)
+					return HandoffDispatchReceipt{}, nil
+				},
+				HandoffRiskAssessor: &fakeRiskAssessor{},
+				Now:                 func() time.Time { return now },
+			})
+			scope := Scope{AccountID: "acc_1", TenantID: "ten_app_race", HumanActorID: "human_1"}
+			created, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+				Source:                HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+				Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+				Trigger:               HandoffTriggerOnComplete,
+				HandoffPromptTemplate: "Approve or cut cleanly",
+				RequireOwnerApproval:  boolPtr(true),
+			})
+			if err != nil {
+				t.Fatalf("iter %d create: %v", iter, err)
+			}
+			receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+				TenantID:      "ten_app_race",
+				Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+				Trigger:       HandoffTriggerOnComplete,
+				SourceEventID: fmt.Sprintf("evt-app-%d", iter),
+			})
+			if err != nil || len(receipts) != 1 {
+				t.Fatalf("iter %d trigger: (%+v, %v)", iter, receipts, err)
+			}
+
+			start := make(chan struct{})
+			var (
+				appRes HandoffWireDecisionResult
+				appErr error
+				delRes DeleteHandoffWireResult
+				delErr error
+				wg     sync.WaitGroup
+			)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				appRes, appErr = svc.ApproveHandoffWireRun(ctx, scope, created.Wire.WireID, receipts[0].OperationID)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				delRes, delErr = svc.DeleteHandoffWire(ctx, scope, created.Wire.WireID)
+			}()
+			close(start)
+			wg.Wait()
+
+			if delErr != nil {
+				t.Fatalf("iter %d delete err: %v", iter, delErr)
+			}
+			d := dispatches.Load()
+			switch {
+			case appErr == nil:
+				// Approve linearized BEFORE Cut!
+				if d != 1 || appRes.Receipt.Status != HandoffRunStatusDispatched || delRes.CancelledPendingCount != 0 {
+					t.Fatalf("iter %d approve-first invariant broken: dispatches=%d app=%+v del=%+v", iter, d, appRes.Receipt, delRes)
+				}
+			case errors.Is(appErr, ErrWireCut):
+				// Cut linearized BEFORE Approve!
+				if d != 0 || delRes.CancelledPendingCount != 1 {
+					t.Fatalf("iter %d cut-first invariant broken: dispatches=%d appErr=%v del=%+v", iter, d, appErr, delRes)
+				}
+			default:
+				t.Fatalf("iter %d unexpected approve err: %v", iter, appErr)
+			}
+		}
+	})
+}
+
+func TestHandoffWireFailClosedEnterpriseLockErrorAndNilAssessor(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 30, 0, 0, time.UTC)
+	ctx := context.Background()
+	reader := newFakeReader()
+	reader.setRaw("ten_fc", RawState{
+		Tasks:  []TaskRecord{{ID: "t1", Title: "T1", State: "in_progress", UpdatedAt: now}},
+		Agents: []AgentRecord{{ActorID: "a1", DisplayName: "A1", UpdatedAt: now}},
+	})
+	scope := Scope{AccountID: "acc_1", TenantID: "ten_fc", HumanActorID: "human_1"}
+
+	// 1. Transient EnterpriseAutoReviewLock error MUST fail closed into awaiting_approval (policy_evaluation_failed).
+	t.Run("enterprise_policy_lookup_error_fails_closed", func(t *testing.T) {
+		var dispatches atomic.Int32
+		svc := New(Config{
+			Reader:   reader,
+			DataRoot: t.TempDir(),
+			HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+				dispatches.Add(1)
+				return HandoffDispatchReceipt{}, nil
+			},
+			HandoffRiskAssessor: &fakeRiskAssessor{},
+			EnterpriseAutoReviewLock: func(_ context.Context, _, _ string) (bool, bool, error) {
+				return false, false, errors.New("enterprise policy store unavailable")
+			},
+			Now: func() time.Time { return now },
+		})
+		if _, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Low risk prompt",
+			RequireOwnerApproval:  boolPtr(false),
+		}); err != nil {
+			t.Fatalf("CreateHandoffWire: %v", err)
+		}
+		receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+			TenantID:      "ten_fc",
+			Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+			Trigger:       HandoffTriggerOnComplete,
+			SourceEventID: "evt-lock-err",
+		})
+		if err != nil {
+			t.Fatalf("TriggerHandoff: %v", err)
+		}
+		if len(receipts) != 1 || receipts[0].Status != HandoffRunStatusAwaitingApproval || receipts[0].ReasonCode != "policy_evaluation_failed" {
+			t.Fatalf("policy lookup error MUST fail closed to awaiting_approval(policy_evaluation_failed), got %+v", receipts)
+		}
+		if dispatches.Load() != 0 {
+			t.Fatalf("policy lookup error MUST NOT dispatch; got %d", dispatches.Load())
+		}
+	})
+
+	// 2. Nil HandoffRiskAssessor MUST fail closed into awaiting_approval (risk_evaluation_failed).
+	t.Run("nil_risk_assessor_fails_closed", func(t *testing.T) {
+		var dispatches atomic.Int32
+		svc := New(Config{
+			Reader:   reader,
+			DataRoot: t.TempDir(),
+			HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+				dispatches.Add(1)
+				return HandoffDispatchReceipt{}, nil
+			},
+			HandoffRiskAssessor: nil, // intentionally omitted!
+			Now:                 func() time.Time { return now },
+		})
+		if _, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a1"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Low risk prompt",
+			RequireOwnerApproval:  boolPtr(false),
+		}); err != nil {
+			t.Fatalf("CreateHandoffWire: %v", err)
+		}
+		receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+			TenantID:      "ten_fc",
+			Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+			Trigger:       HandoffTriggerOnComplete,
+			SourceEventID: "evt-nil-assessor",
+		})
+		if err != nil {
+			t.Fatalf("TriggerHandoff: %v", err)
+		}
+		if len(receipts) != 1 || receipts[0].Status != HandoffRunStatusAwaitingApproval || receipts[0].ReasonCode != "risk_evaluation_failed" {
+			t.Fatalf("nil risk assessor MUST fail closed to awaiting_approval(risk_evaluation_failed), got %+v", receipts)
+		}
+		if dispatches.Load() != 0 {
+			t.Fatalf("nil risk assessor MUST NOT dispatch; got %d", dispatches.Load())
+		}
+	})
+}
+
+func TestHandoffWireCutHonestIdleDownstreamCountAndZeroPendingReceipt(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 45, 0, 0, time.UTC)
+	ctx := context.Background()
+	reader := newFakeReader()
+	reader.setRaw("ten_honest", RawState{
+		Tasks: []TaskRecord{{ID: "t1", Title: "T1", State: "in_progress", UpdatedAt: now}},
+		// Target agent is currently IDLE (no active run)!
+		Agents: []AgentRecord{{ActorID: "a_idle", DisplayName: "Idle Agent", UpdatedAt: now}},
+	})
+	svc := New(Config{
+		Reader:   reader,
+		DataRoot: t.TempDir(),
+		HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+			return HandoffDispatchReceipt{}, nil
+		},
+		HandoffRiskAssessor: &fakeRiskAssessor{},
+		Now:                 func() time.Time { return now },
+	})
+	scope := Scope{AccountID: "acc_1", TenantID: "ten_honest", HumanActorID: "human_1"}
+
+	created, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "a_idle"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Run historical job",
+		RequireOwnerApproval:  boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("CreateHandoffWire: %v", err)
+	}
+
+	// Dispatch 3 historical runs that have since completed (target agent is idle!).
+	for i := 1; i <= 3; i++ {
+		if _, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+			TenantID:      "ten_honest",
+			Source:        HandoffEndpoint{Kind: HandoffEndpointKindTask, ID: "t1"},
+			Trigger:       HandoffTriggerOnComplete,
+			SourceEventID: fmt.Sprintf("hist-evt-%d", i),
+		}); err != nil {
+			t.Fatalf("trigger historical %d: %v", i, err)
+		}
+	}
+
+	// Cut via PATCH enabled=false with 0 pending runs -> untouched MUST be 0 (not 3!),
+	// and LastRunReceipt MUST still record status=cancelled reasonCode=wire_cut!
+	upd, err := svc.UpdateHandoffWire(ctx, scope, created.Wire.WireID, UpdateHandoffWireInput{
+		Enabled: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("PATCH enabled=false: %v", err)
+	}
+	if upd.CancelledPendingCount != 0 || upd.UntouchedRunningDownstreamCount != 0 {
+		t.Fatalf("idle target Cut counts = (cancelled=%d, untouched=%d), want (0, 0)", upd.CancelledPendingCount, upd.UntouchedRunningDownstreamCount)
+	}
+	if upd.Wire.LastRunReceipt == nil || upd.Wire.LastRunReceipt.Status != HandoffRunStatusCancelled || upd.Wire.LastRunReceipt.ReasonCode != "wire_cut" {
+		t.Fatalf("PATCH enabled=false with 0 pending MUST still record wire_cut receipt, got %+v", upd.Wire.LastRunReceipt)
+	}
+
+	// Delete wire with 0 pending runs -> untouched=0 and LastRunReceipt still records wire_cut!
+	del, err := svc.DeleteHandoffWire(ctx, scope, created.Wire.WireID)
+	if err != nil {
+		t.Fatalf("DeleteHandoffWire: %v", err)
+	}
+	if del.CancelledPendingCount != 0 || del.UntouchedRunningDownstreamCount != 0 {
+		t.Fatalf("idle target Delete counts = (cancelled=%d, untouched=%d), want (0, 0)", del.CancelledPendingCount, del.UntouchedRunningDownstreamCount)
+	}
+	if del.LastRunReceipt == nil || del.LastRunReceipt.Status != HandoffRunStatusCancelled || del.LastRunReceipt.ReasonCode != "wire_cut" {
+		t.Fatalf("DELETE with 0 pending MUST still record wire_cut receipt, got %+v", del.LastRunReceipt)
 	}
 }
