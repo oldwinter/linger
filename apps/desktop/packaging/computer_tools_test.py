@@ -492,7 +492,17 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         thin = os.path.join(modules, "@img", "sharp", "sharp.node")
         fat = os.path.join(modules, "@cua", "driver")
         plain = os.path.join(modules, "canvas", "skia.node")
-        for path, data in ((thin, MACHO), (fat, b"\xca\xfe\xba\xbe\0\0\0\2" + b"\0" * 24), (plain, MACHO)):
+        fat_data = (
+            b"\xca\xfe\xba\xbe"
+            + (2).to_bytes(4, "big")
+            + (0x0100000C).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (0x01000007).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + (48 + len(MACHO)).to_bytes(4, "big") + len(MACHO).to_bytes(4, "big") + (0).to_bytes(4, "big")
+            + MACHO
+            + MACHO
+        )
+        for path, data in ((thin, MACHO), (fat, fat_data), (plain, MACHO)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as out:
                 out.write(data)

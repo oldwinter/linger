@@ -355,6 +355,149 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         # Must return immediately without blocking on the FIFO and ignore symlinks.
         self.assertEqual(self.mac.macho_files(app), ["Contents/Resources/tool"])
 
+    def test_truncated_fat_oom_and_truncated_thin_files_rejected(self):
+        root = tempfile.mkdtemp(prefix="linger-macho-trunc-")
+        self.addCleanup(shutil.rmtree, root)
+        app = os.path.join(root, "LingerX.app")
+        modules = os.path.join(app, "Contents", "Resources", "node_modules", "@bad")
+        os.makedirs(modules, exist_ok=True)
+
+        bad_files = {
+            "trunc-fat32-low-nfat": b"\xca\xfe\xba\xbe" + _be32(2) + b"\0" * 24,
+            "trunc-fat32-one": b"\xca\xfe\xba\xbe" + _be32(1) + b"\0" * 40,
+            "trunc-fat-cigam": b"\xbe\xba\xfe\xca" + _le32(1) + b"\0" * 40,
+            "trunc-fat64": b"\xca\xfe\xba\xbf" + _be32(1) + b"\0" * 40,
+            "oom-fat-cigam64": b"\xbf\xba\xfe\xca" + _le32(0xFFFFFFFF) + b"\0" * 40,
+            "trunc-thin-4b": self.mac.MH_MAGIC_64,
+            "trunc-thin32-le": self.mac.MH_MAGIC_32 + b"\0" * 23,
+            "trunc-thin32-be": self.mac.MH_CIGAM_32 + b"\0" * 23,
+            "trunc-thin64-le": self.mac.MH_MAGIC_64 + b"\0" * 27,
+            "trunc-thin64-be": self.mac.MH_CIGAM_64 + b"\0" * 27,
+        }
+        for name, data in bad_files.items():
+            full = os.path.join(modules, name)
+            with open(full, "wb") as out:
+                out.write(data)
+            self.assertEqual(list(self.mac._macho_slices(data)), [], f"{name} should yield no slices")
+
+        self.assertEqual(self.mac.macho_files(app), [])
+
+        # Calling signing_scopes directly on an untrusted FAT_CIGAM_64 with nfat=0xffffffff must not OOM.
+        rel_oom = "Contents/Resources/node_modules/@bad/oom-fat-cigam64"
+        self.assertEqual(self.mac.signing_scopes(app, rel_oom), [f"{rel_oom}@0"])
+
+    def test_overlapping_fat_slices_rejected_fail_closed(self):
+        root = tempfile.mkdtemp(prefix="linger-fat-overlap-")
+        self.addCleanup(shutil.rmtree, root)
+        app = os.path.join(root, "LingerX.app")
+        bin_dir = os.path.join(app, "Contents", "MacOS")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        slice_a = _signed_macho(0x10000, magic=self.mac.MH_MAGIC_64)
+        slice_b = _signed_macho(0x10000, magic=self.mac.MH_MAGIC_64)
+        header_end = 8 + 20 * 2
+
+        def arch_entry(offset, size):
+            return _be32(0x0100000C) + _be32(0) + _be32(offset) + _be32(size) + _be32(0)
+
+        # Case 1: two arch entries pointing to the exact same slice range.
+        dup_overlap = (
+            self.mac.FAT_MAGIC
+            + _be32(2)
+            + arch_entry(header_end, len(slice_a))
+            + arch_entry(header_end, len(slice_a))
+            + slice_a
+        )
+        # Case 2: partially overlapping ranges (second starts inside first).
+        partial_overlap = (
+            self.mac.FAT_MAGIC
+            + _be32(2)
+            + arch_entry(header_end, len(slice_a) + 32)
+            + arch_entry(header_end + len(slice_a), len(slice_b))
+            + slice_a
+            + slice_b
+        )
+        # Case 3: out-of-order overlapping ranges (second listed before first).
+        reversed_overlap = (
+            self.mac.FAT_MAGIC
+            + _be32(2)
+            + arch_entry(header_end + len(slice_a), len(slice_b))
+            + arch_entry(header_end, len(slice_a) + 32)
+            + slice_a
+            + slice_b
+        )
+
+        for name, data in (
+            ("dup", dup_overlap),
+            ("partial", partial_overlap),
+            ("reversed", reversed_overlap),
+        ):
+            with self.subTest(overlap=name):
+                self.assertEqual(list(self.mac._macho_slices(data)), [])
+                untouched, changed = self.mac.strip_macho_runtime_flags(data)
+                self.assertFalse(changed)
+                self.assertEqual(untouched, data)
+                self.assertFalse(self.mac.developer_id_signed(data))
+                with open(os.path.join(bin_dir, name), "wb") as out:
+                    out.write(data)
+
+        self.assertEqual(self.mac.macho_files(app), [])
+
+    def test_developer_id_signed_covers_all_thin_and_fat_formats(self):
+        thin_variants = {
+            "thin-64-le": self.mac.MH_MAGIC_64,
+            "thin-32-le": self.mac.MH_MAGIC_32,
+            "thin-64-be": self.mac.MH_CIGAM_64,
+            "thin-32-be": self.mac.MH_CIGAM_32,
+        }
+        signed_slices = {}
+        for name, magic in thin_variants.items():
+            with self.subTest(thin=name):
+                valid = _signed_macho(0x10000, cms=b"cms-cert", magic=magic)
+                signed_slices[name] = valid
+                self.assertTrue(self.mac.developer_id_signed(valid))
+                # Missing CS_RUNTIME, ad-hoc flag, or empty/missing CMS must all fail.
+                self.assertFalse(self.mac.developer_id_signed(_signed_macho(0x0, cms=b"cms-cert", magic=magic)))
+                self.assertFalse(self.mac.developer_id_signed(_signed_macho(0x10002, cms=b"cms-cert", magic=magic)))
+                self.assertFalse(self.mac.developer_id_signed(_signed_macho(0x10000, cms=b"", magic=magic)))
+                self.assertFalse(self.mac.developer_id_signed(_signed_macho(0x10000, cms=None, magic=magic)))
+
+        fat_variants = {
+            "fat-32-be": self.mac.FAT_MAGIC,
+            "fat-32-le": self.mac.FAT_CIGAM,
+            "fat-64-be": self.mac.FAT_MAGIC_64,
+            "fat-64-le": self.mac.FAT_CIGAM_64,
+        }
+        for name, fat_magic in fat_variants.items():
+            with self.subTest(fat=name):
+                all_signed = _fat_macho(
+                    [signed_slices["thin-64-le"], signed_slices["thin-32-le"], signed_slices["thin-64-be"], signed_slices["thin-32-be"]],
+                    magic=fat_magic,
+                )
+                self.assertTrue(self.mac.developer_id_signed(all_signed))
+
+                # Any single unsigned / ad-hoc / no-runtime slice must fail the whole FAT binary.
+                mixed_unsigned = _fat_macho(
+                    [signed_slices["thin-64-le"], _signed_macho(0x0, cms=b"cms-cert", magic=self.mac.MH_CIGAM_32)],
+                    magic=fat_magic,
+                )
+                self.assertFalse(self.mac.developer_id_signed(mixed_unsigned))
+                mixed_adhoc = _fat_macho(
+                    [signed_slices["thin-64-be"], _signed_macho(0x10002, cms=b"", magic=self.mac.MH_MAGIC_32)],
+                    magic=fat_magic,
+                )
+                self.assertFalse(self.mac.developer_id_signed(mixed_adhoc))
+
+        # Empty, truncated, unsigned, and Java .class inputs must return False.
+        for label, bad in (
+            ("empty", b""),
+            ("short", self.mac.MH_MAGIC_64),
+            ("unsigned", MACHO_UNSIGNED),
+            ("java_class", b"\xca\xfe\xba\xbe\x00\x00\x00\x34" + b"\x00" * 64),
+        ):
+            with self.subTest(bad=label):
+                self.assertFalse(self.mac.developer_id_signed(bad))
+
 
 class MacSigningModesTest(unittest.TestCase):
     def setUp(self):

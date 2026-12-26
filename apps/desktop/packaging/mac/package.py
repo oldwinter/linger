@@ -366,9 +366,8 @@ def check_window_share_helper(arch, required=False):
             )
         return
     with open(path, "rb") as source:
-        magic = source.read(4)
-    if magic not in MACHO_MAGIC:
-        sys.exit(f"{path} is not a Mach-O executable")
+        if not _macho_slices_from_stream(source, os.path.getsize(path)):
+            sys.exit(f"{path} is not a Mach-O executable")
 
 
 def bundled_node(path):
@@ -403,53 +402,13 @@ MACHO_MAGIC = set(THIN_MACHO_HEADERS) | set(FAT_MACHO_HEADERS)
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSMAGIC_BLOBWRAPPER = 0xFADE0B01
+CS_ADHOC = 0x2
 CS_REQUIRE_LV = 0x2000
 CS_RUNTIME = 0x10000
 CS_NON_APPLE_STRIP_FLAGS = CS_RUNTIME | CS_REQUIRE_LV
 CD_VERSION_EXECSEG = 0x20400
 CD_VERSION_RUNTIME = 0x20500
-
-
-def _is_fat_macho_file(source, header):
-    """Distinguishes FAT Mach-O binaries from Java .class files sharing 0xCAFEBABE.
-
-    Java .class files encode major_version >= 45 in bytes 6..7 (making the u32
-    at offset 4 at least 45). Keep fast header-only acceptance for low slice
-    counts (matching minimal unit-test FAT stubs) and structurally validate
-    larger counts via _macho_slices().
-    """
-    if len(header) < 8:
-        return False
-    fat = FAT_MACHO_HEADERS[header[:4]]
-    nfat = _u32(header, 4, fat[1])
-    if nfat == 0:
-        return False
-    if header[:4] != FAT_MAGIC or nfat < 45:
-        return True
-    source.seek(0)
-    return any(_macho_slices(source.read()))
-
-
-def macho_files(app):
-    """Bundle-relative POSIX paths of the Mach-O files in app, sorted."""
-    found = []
-    for root, _, files in os.walk(app):
-        for name in files:
-            path = os.path.join(root, name)
-            try:
-                st = os.lstat(path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            with open(path, "rb") as source:
-                header = source.read(8)
-                magic = header[:4]
-                if magic in THIN_MACHO_HEADERS or (
-                    magic in FAT_MACHO_HEADERS and _is_fat_macho_file(source, header)
-                ):
-                    found.append(os.path.relpath(path, app).replace(os.sep, "/"))
-    return sorted(found)
 
 
 def _u32(data, at, endian):
@@ -472,94 +431,178 @@ def _is_excluded_from_signing(path):
     return path == CUA_APP or path.startswith(CUA_APP + "/")
 
 
-def _macho_slices(data):
-    """Yields (start, end) byte ranges of validated thin Mach-O slices in data.
+def _validate_macho_slices(read_at, total):
+    """Returns validated [(start, end), ...] thin Mach-O slice byte ranges.
 
-    Validates every FAT architecture entry structurally (bounds and thin
-    Mach-O slice magic) so non-Mach-O files that share 0xCAFEBABE (such as
-    Java .class files) are ignored without an arbitrary slice-count cap.
+    Validates thin header length and, for all four FAT variants (32/64-bit,
+    big/little endian), verifies that arch entries stay within file bounds,
+    never overlap, and each starts with a valid thin Mach-O header. Non-Mach-O
+    files sharing 0xCAFEBABE (such as Java .class files) or malformed/truncated
+    headers fail closed and return [].
     """
-    total = len(data)
     if total < 28:
-        return
-    magic = data[:4]
+        return []
+    header = read_at(0, 8)
+    if len(header) < 4:
+        return []
+    magic = header[:4]
     thin = THIN_MACHO_HEADERS.get(magic)
     if thin is not None:
-        if total >= thin[0]:
-            yield 0, total
-        return
+        return [(0, total)] if total >= thin[0] else []
     fat = FAT_MACHO_HEADERS.get(magic)
-    if fat is None:
-        return
+    if fat is None or len(header) < 8:
+        return []
     entry_size, endian, is_64 = fat
-    nfat = _u32(data, 4, endian)
+    nfat = _u32(header, 4, endian)
     header_end = 8 + entry_size * nfat
-    if nfat == 0 or header_end > total:
-        return
-    slices = []
-    for index in range(nfat):
-        at = 8 + entry_size * index
+    # Each non-overlapping thin slice needs at least a 28-byte header past header_end.
+    if nfat == 0 or header_end + 28 * nfat > total:
+        return []
+
+    def parse_entry(buf, at):
         if is_64:
-            start = _u64(data, at + 8, endian)
-            size = _u64(data, at + 16, endian)
+            start = _u64(buf, at + 8, endian)
+            size = _u64(buf, at + 16, endian)
         else:
-            start = _u32(data, at + 8, endian)
-            size = _u32(data, at + 12, endian)
+            start = _u32(buf, at + 8, endian)
+            size = _u32(buf, at + 12, endian)
         end = start + size
         if start < header_end or size < 28 or end > total:
-            return
-        slice_info = THIN_MACHO_HEADERS.get(data[start:start + 4])
-        if slice_info is None or size < slice_info[0]:
-            return
-        slices.append((start, end))
-    yield from slices
+            return None
+        return start, end
+
+    # Probe the first entry before reading a large arch table so non-FAT files
+    # fail in O(1) without allocating a large table buffer.
+    first_raw = read_at(8, entry_size)
+    if len(first_raw) < entry_size:
+        return []
+    first = parse_entry(first_raw, 0)
+    if first is None:
+        return []
+    first_info = THIN_MACHO_HEADERS.get(read_at(first[0], 4))
+    if first_info is None or (first[1] - first[0]) < first_info[0]:
+        return []
+    slices = [first]
+    if nfat > 1:
+        rest_len = entry_size * (nfat - 1)
+        rest = read_at(8 + entry_size, rest_len)
+        if len(rest) < rest_len:
+            return []
+        for index in range(nfat - 1):
+            entry = parse_entry(rest, entry_size * index)
+            if entry is None:
+                return []
+            slices.append(entry)
+    prev_end = header_end
+    for start, end in sorted(slices):
+        if start < prev_end:
+            return []
+        prev_end = end
+    for start, end in slices[1:]:
+        slice_info = THIN_MACHO_HEADERS.get(read_at(start, 4))
+        if slice_info is None or (end - start) < slice_info[0]:
+            return []
+    return slices
+
+
+def _macho_slices(data):
+    """Yields (start, end) byte ranges of validated thin Mach-O slices in data."""
+    yield from _validate_macho_slices(lambda offset, length: data[offset:offset + length], len(data))
+
+
+def _macho_slices_from_stream(source, total):
+    """Returns validated [(start, end), ...] thin Mach-O slices from a seekable binary stream."""
+    def read_at(offset, length):
+        source.seek(offset)
+        return source.read(length)
+
+    return _validate_macho_slices(read_at, total)
+
+
+def _is_macho_bytes(data):
+    return bool(_validate_macho_slices(lambda offset, length: data[offset:offset + length], len(data)))
+
+
+def macho_files(app):
+    """Bundle-relative POSIX paths of the Mach-O files in app, sorted."""
+    found = []
+    for root, _, files in os.walk(app):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+                continue
+            with open(path, "rb") as source:
+                if _macho_slices_from_stream(source, st.st_size):
+                    found.append(os.path.relpath(path, app).replace(os.sep, "/"))
+    return sorted(found)
+
+
+def _slice_signature_blobs(data, slice_start, slice_end):
+    """Returns [(slot, blob_off, blob_end), ...] for a thin Mach-O slice's
+    LC_CODE_SIGNATURE superblob, or None if absent or malformed."""
+    slice_info = THIN_MACHO_HEADERS.get(data[slice_start:slice_start + 4])
+    if slice_info is None:
+        return None
+    header_size, endian = slice_info
+    if slice_end - slice_start < header_size:
+        return None
+    ncmds = _u32(data, slice_start + 16, endian)
+    cursor = slice_start + header_size
+    sig_range = None
+    for _ in range(ncmds):
+        if cursor + 8 > slice_end:
+            break
+        cmd = _u32(data, cursor, endian)
+        cmdsize = _u32(data, cursor + 4, endian)
+        if cmdsize < 8 or cursor + cmdsize > slice_end:
+            break
+        if cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
+            dataoff = _u32(data, cursor + 8, endian)
+            datasize = _u32(data, cursor + 12, endian)
+            sig_start = slice_start + dataoff
+            sig_end = sig_start + datasize
+            if datasize >= 12 and sig_end <= slice_end:
+                sig_range = (sig_start, sig_end)
+        cursor += cmdsize
+    if sig_range is None:
+        return None
+    sig_start, sig_end = sig_range
+    if _be32(data, sig_start) != CSMAGIC_EMBEDDED_SIGNATURE:
+        return None
+    super_len = _be32(data, sig_start + 4)
+    blob_count = _be32(data, sig_start + 8)
+    super_end = min(sig_start + super_len, sig_end) if super_len >= 12 else sig_end
+    index_end = 12 + 8 * blob_count
+    if index_end > super_end - sig_start:
+        return None
+    blobs = []
+    for index in range(blob_count):
+        slot = _be32(data, sig_start + 12 + 8 * index)
+        blob_rel = _be32(data, sig_start + 16 + 8 * index)
+        blob_off = sig_start + blob_rel
+        if blob_rel < index_end or blob_off + 8 > super_end:
+            continue
+        blob_len = _be32(data, blob_off + 4)
+        blob_end = min(blob_off + blob_len, super_end)
+        if blob_len < 8 or blob_end < blob_off + 8:
+            continue
+        blobs.append((slot, blob_off, blob_end))
+    return blobs
 
 
 def _iter_code_directory_ranges(data):
     """Yields (start, end) byte ranges of every CodeDirectory blob in data."""
     for slice_start, slice_end in _macho_slices(data):
-        slice_info = THIN_MACHO_HEADERS.get(data[slice_start:slice_start + 4])
-        if slice_info is None:
+        blobs = _slice_signature_blobs(data, slice_start, slice_end)
+        if not blobs:
             continue
-        header_size, endian = slice_info
-        if slice_end - slice_start < header_size:
-            continue
-        ncmds = _u32(data, slice_start + 16, endian)
-        cursor = slice_start + header_size
-        for _ in range(ncmds):
-            if cursor + 8 > slice_end:
-                break
-            cmd = _u32(data, cursor, endian)
-            cmdsize = _u32(data, cursor + 4, endian)
-            if cmdsize < 8 or cursor + cmdsize > slice_end:
-                break
-            if cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
-                dataoff = _u32(data, cursor + 8, endian)
-                datasize = _u32(data, cursor + 12, endian)
-                sig_start = slice_start + dataoff
-                sig_end = sig_start + datasize
-                if (
-                    datasize >= 12
-                    and sig_end <= slice_end
-                    and _be32(data, sig_start) == CSMAGIC_EMBEDDED_SIGNATURE
-                ):
-                    super_len = _be32(data, sig_start + 4)
-                    blob_count = _be32(data, sig_start + 8)
-                    super_end = min(sig_start + super_len, sig_end) if super_len >= 12 else sig_end
-                    index_end = 12 + 8 * blob_count
-                    if index_end <= super_end - sig_start:
-                        for index in range(blob_count):
-                            blob_rel = _be32(data, sig_start + 16 + 8 * index)
-                            cd_off = sig_start + blob_rel
-                            if blob_rel < index_end or cd_off + 16 > super_end:
-                                continue
-                            if _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
-                                continue
-                            cd_len = _be32(data, cd_off + 4)
-                            cd_end = min(cd_off + cd_len, super_end)
-                            if cd_len >= 16 and cd_end >= cd_off + 16:
-                                yield cd_off, cd_end
-            cursor += cmdsize
+        for _, blob_off, blob_end in blobs:
+            if blob_end - blob_off >= 16 and _be32(data, blob_off) == CSMAGIC_CODEDIRECTORY:
+                yield blob_off, blob_end
 
 
 def has_runtime_or_lv_flags(data):
@@ -660,27 +703,35 @@ def developer_id_signed(data):
     """Whether every slice of the Mach-O in data has a certificate signature
     with the hardened runtime, which notarization requires. A linker's ad-hoc
     signature has neither."""
-    if data[:4] == FAT_MAGIC:
-        entries = [8 + 20 * index for index in range(_be32(data, 4))]
-        images = [data[_be32(data, at + 8):_be32(data, at + 8) + _be32(data, at + 12)] for at in entries]
-    else:
-        images = [data]
-    for image in images:
-        if image[:4] != b"\xcf\xfa\xed\xfe":
+    slices = list(_macho_slices(data))
+    if not slices:
+        return False
+    for slice_start, slice_end in slices:
+        blobs = _slice_signature_blobs(data, slice_start, slice_end)
+        if not blobs:
             return False
-        signature, cursor = b"", 32
-        for _ in range(_le32(image, 16)):
-            if _le32(image, cursor) == 0x1D:  # LC_CODE_SIGNATURE
-                start = _le32(image, cursor + 8)
-                signature = image[start:start + _le32(image, cursor + 12)]
-            cursor += _le32(image, cursor + 4)
-        if _be32(signature, 0) != 0xFADE0CC0:  # embedded signature superblob
+        cd_range = next(
+            (
+                (off, end)
+                for slot, off, end in blobs
+                if slot == 0 and end - off >= 16 and _be32(data, off) == CSMAGIC_CODEDIRECTORY
+            ),
+            None,
+        )
+        cms_range = next(
+            (
+                (off, end)
+                for slot, off, end in blobs
+                if slot == 0x10000 and _be32(data, off) == CSMAGIC_BLOBWRAPPER
+            ),
+            None,
+        )
+        if cd_range is None or cms_range is None:
             return False
-        blobs = {_be32(signature, 12 + 8 * index): signature[_be32(signature, 16 + 8 * index):]
-                 for index in range(_be32(signature, 8))}
-        flags = _be32(blobs.get(0, b""), 12)  # the CodeDirectory's flags
-        cms = blobs.get(0x10000, b"")  # the CMS signature blob, empty when ad-hoc
-        if flags & 0x2 or not flags & 0x10000 or _be32(cms, 4) <= 8:
+        flags = _be32(data, cd_range[0] + 12)
+        cms_len = _be32(data, cms_range[0] + 4)
+        cms_actual_len = cms_range[1] - cms_range[0]
+        if flags & CS_ADHOC or not (flags & CS_RUNTIME) or cms_len <= 8 or cms_actual_len <= 8:
             return False
     return True
 
@@ -692,7 +743,7 @@ def unsigned_archive_files(archive):
         for member in tar:
             if member.isfile():
                 data = tar.extractfile(member).read()
-                if data[:4] in MACHO_MAGIC and not developer_id_signed(data):
+                if _is_macho_bytes(data) and not developer_id_signed(data):
                     unsigned.append(member.name)
     return unsigned
 
@@ -729,13 +780,17 @@ def check_flattened_native_signed(app):
         dirnames.sort()
         for name in sorted(files):
             path = os.path.join(root, name)
-            if os.path.islink(path):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
                 continue
             with open(path, "rb") as source:
-                magic = source.read(4)
-                if magic not in MACHO_MAGIC:
+                if not _macho_slices_from_stream(source, st.st_size):
                     continue
-                data = magic + source.read()
+                source.seek(0)
+                data = source.read()
             if not developer_id_signed(data):
                 unsigned.append(os.path.relpath(path, app).replace(os.sep, "/"))
     if unsigned:
@@ -754,11 +809,17 @@ def signing_scopes(app, path):
     """
     if "@" not in path:
         return [path]
-    with open(os.path.join(app, path), "rb") as source:
-        header = source.read(8)
-    fat = FAT_MACHO_HEADERS.get(header[:4])
-    slices = _u32(header, 4, fat[1]) if fat and len(header) >= 8 else 1
-    return [f"{path}@{index}" for index in range(slices)]
+    full = os.path.join(app, *path.split("/"))
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return [f"{path}@0"]
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+        return [f"{path}@0"]
+    with open(full, "rb") as source:
+        slices = _macho_slices_from_stream(source, st.st_size)
+    count = len(slices) if slices else 1
+    return [f"{path}@{index}" for index in range(count)]
 
 
 class Signing:
