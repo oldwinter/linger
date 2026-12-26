@@ -1024,10 +1024,16 @@ function MessageComposerView({
           )
       ).filter((agent) => !agentPeek.busyAgentIds.includes(agent.id))
     : [];
+  const rearview = controller.rearviewComposer.attachedEntries.length
+    ? {
+        entries: controller.rearviewComposer.attachedEntries,
+        onRemove: controller.rearviewComposer.removeAttachedEntry,
+      }
+    : undefined;
   const compact =
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
-    controller.rearviewComposer.attachedEntries.length === 0 &&
+    !rearview &&
     controller.unresolvedDocuments.length === 0 &&
     selectedContextMessages.length === 0 &&
     selectedFiles.length === 0 &&
@@ -1119,13 +1125,13 @@ function MessageComposerView({
             )
           }
         />
-        {controller.rearviewComposer.attachedEntries.length > 0 ? (
+        {rearview && !controller.focusSheetState ? (
           <Suspense fallback={null}>
             <RearviewComposerChips
-              entries={controller.rearviewComposer.attachedEntries}
+              {...rearview}
+              editorRef={textareaRef}
               onJumpToRoom={controller.rearviewComposer.jumpToSourceRoom}
               onRegisterNavigate={controller.rearviewComposer.registerNavigate}
-              onRemove={controller.rearviewComposer.removeAttachedEntry}
             />
           </Suspense>
         ) : null}
@@ -1215,6 +1221,7 @@ function MessageComposerView({
             initialSelection={controller.focusSheetState.selection}
             maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
             messageError={messageError}
+            rearview={rearview}
             onClose={controller.closeFocusSheet}
             onDismissQuoteReply={dismissQuoteReply}
             onEditBody={controller.editBody}
@@ -1249,7 +1256,7 @@ function MessageComposerView({
                 !controller.blockQuote.quote &&
                 selectedFiles.length === 0 &&
                 documentContexts.length === 0 &&
-                controller.rearviewComposer.attachedEntries.length === 0)
+                !rearview)
             }
             stagedQuoteReply={stagedQuoteReply}
             submitting={submitting}

@@ -67,7 +67,7 @@ export function useComposerTextarea({
     visibleBody,
   },
   insertion: { insertEveryoneMentionAtCursor, insertMentionAtCursor },
-  picker: { closePicker },
+  picker: { closePicker, rearviewComposer },
   quoteReply: { stageQuoteReply },
   ref,
   voiceModeEntered,
@@ -88,6 +88,7 @@ export function useComposerTextarea({
     },
     clearDraft: () => {
       blockQuote.remove();
+      rearviewComposer.clearAttachedEntries();
       setDocumentContexts([]);
       updateBody("", []);
       setAttachmentError(null);

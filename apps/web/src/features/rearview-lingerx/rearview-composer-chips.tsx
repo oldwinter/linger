@@ -1,5 +1,5 @@
 import { ArrowUpRight01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
-import { useLayoutEffect } from "react";
+import { type RefObject, useLayoutEffect } from "react";
 import {
   type NavigateFunction,
   useInRouterContext,
@@ -17,6 +17,7 @@ import {
 import { rearviewMessages as m } from "./rearview.messages";
 
 export interface RearviewComposerChipsProps {
+  readonly editorRef: RefObject<HTMLTextAreaElement | null>;
   readonly entries: readonly RearviewEntry[];
   readonly onJumpToRoom?: (entry: RearviewEntry) => void;
   readonly onRegisterNavigate?: (navigate: NavigateFunction | null) => void;
@@ -44,6 +45,7 @@ function RearviewChipRouterBridge({
  * while the local jump button uses `entry.x.roomId` + `createSourceJumpState()`.
  */
 export function RearviewComposerChips({
+  editorRef,
   entries,
   onJumpToRoom,
   onRegisterNavigate,
@@ -102,7 +104,10 @@ export function RearviewComposerChips({
               className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid={`rearview-composer-chip-remove-${entry.i}`}
               data-voice-risk="never"
-              onClick={() => onRemove(entry.i)}
+              onClick={() => {
+                onRemove(entry.i);
+                editorRef.current?.focus({ preventScroll: true });
+              }}
               type="button"
             >
               <Icon icon={Cancel01Icon} size={11} />
