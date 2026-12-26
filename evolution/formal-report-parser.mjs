@@ -14,6 +14,7 @@ export const MAX_SUMMARY_LENGTH = 2000;
 export const MAX_REASON_LENGTH = 300;
 export const MAX_REPRO_COMMAND_LENGTH = 500;
 export const MAX_EVIDENCE_PATH_LENGTH = 260;
+export const MAX_BATCH_DEPTH = 8;
 const MAX_JOINED_REASONS = 10;
 
 const PASS_OR_NON_BUG_STATUSES = new Set([
@@ -40,9 +41,67 @@ const REPLAY_TOKEN_RE = /\btpbt\d+_[A-Za-z0-9_-]+\b/g;
 const UUID_RE =
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const LONG_HEX_RE = /\b(?:0x[0-9a-f]{4,}|[0-9a-f]{12,})\b/gi;
-const WINDOWS_ABS_PATH_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"'`<>()[\]{},;]+/g;
-const POSIX_ABS_PATH_RE =
-  /(?<![:/A-Za-z0-9._-])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\/?/g;
+const QUOTED_DOUBLE_RE = /"([^"\n]{1,4096})"/g;
+const QUOTED_SINGLE_RE = /'([^'\n]{1,4096})'/g;
+// Single-pass left-to-right token scanner:
+// 1) file:// URLs (sanitized as local paths)
+// 2) non-file URLs with 2+ char schemes (protected verbatim, never mangled)
+// 3) Windows drive paths (requiring non-alphanumeric before drive letter) & UNC paths
+// 4) Host-root POSIX paths that may contain spaces in directory segments
+// 5) General POSIX absolute & multi-slash/UNC-style paths (supporting +, Unicode, etc.)
+const UNQUOTED_PATH_OR_URL_RE = new RegExp(
+  [
+    // Group 1: file:// URL
+    String.raw`(\bfile:\/\/\/?[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;])`,
+    // Group 2: non-file URL (http://, https://, ws://, wss://, etc.) — preserved verbatim
+    String.raw`(\b[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{}]+)`,
+    // Group 3: Windows drive path (supporting spaced/parenthesized dirs like Program Files (x86)) or UNC path
+    String.raw`((?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:(?:[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;\\/\n]+(?: [^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;\\/\n]+){0,3}[\\/])+[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;\\/\n]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;\\/\n]|[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;])|\\\\[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;\\/\n]+[\\/][^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;])`,
+    // Group 4: Known host-root POSIX paths allowing spaced/parenthesized directory names
+    String.raw`((?<![:/\p{L}\p{N}._-])\/+(?:Users|home|Volumes|Library|Applications|var|tmp|opt|private|etc|root|mnt|abs)\/(?:[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;/]+(?: [^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;/]+){0,3}\/)+[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;/]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;/]\/?)`,
+    // Group 5: General POSIX absolute & multi-slash paths (///Users/..., //server/share/..., /abs/..., Unicode/+/parens)
+    String.raw`((?<![:/\p{L}\p{N}._-])\/+(?:[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;/]+\/)+[^\s"'` +
+      "`" +
+      String.raw`<>[\]{},;/]*[^\s"'` +
+      "`" +
+      String.raw`<>()[\]{},;/]\/?)`,
+  ].join("|"),
+  "giu",
+);
 
 export function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -98,8 +157,19 @@ function isAbsoluteLikePath(normalizedPosix) {
   return (
     normalizedPosix.startsWith("/") ||
     /^[A-Za-z]:\//.test(normalizedPosix) ||
-    normalizedPosix.startsWith("file://")
+    /^file:\/\//i.test(normalizedPosix)
   );
+}
+
+function disambiguateExternalAbsolutePath(rawPath) {
+  const cleaned = stripControlChars(String(rawPath ?? "")).trim();
+  const normalizedPosix = cleaned
+    .replaceAll("\\", "/")
+    .replace(/^file:\/\//i, "")
+    .replace(/\/+$/, "");
+  const base = safeBasename(normalizedPosix);
+  if (!base) return null;
+  return `${base}#${shortHash(normalizedPosix)}`;
 }
 
 function hasParentTraversal(normalizedPosix) {
@@ -130,7 +200,7 @@ export function sanitizeRepoRelativePath(
   if (cleaned.length === 0) return null;
 
   let posix = cleaned.replaceAll("\\", "/");
-  if (posix.startsWith("file://")) {
+  if (/^file:\/\//i.test(posix)) {
     posix = posix.slice("file://".length);
     if (/^\/[A-Za-z]:\//.test(posix)) {
       posix = posix.slice(1);
@@ -169,25 +239,63 @@ export function sanitizeRepoRelativePath(
   return truncateDeterministic(normalized, MAX_EVIDENCE_PATH_LENGTH);
 }
 
+function rewriteAbsolutePathToken(token, repoRoot, tracker = null) {
+  const repoRel = sanitizeRepoRelativePath(token, repoRoot);
+  if (repoRel) return repoRel;
+  if (tracker) tracker.hadUnmappedAbsolute = true;
+  const posix = token.replaceAll("\\", "/").replace(/^file:\/\//i, "");
+  return safeBasename(posix) ?? "<path>";
+}
+
+function isWholeAbsolutePathCandidate(value) {
+  const posix = value.trim().replaceAll("\\", "/");
+  if (/^file:\/\//i.test(posix)) return true;
+  if (/^[A-Za-z]:\//.test(posix)) return true;
+  if (posix.startsWith("/") && posix.replace(/^\/+/, "").includes("/")) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeUnquotedText(text, repoRoot, tracker = null) {
+  return text.replace(
+    UNQUOTED_PATH_OR_URL_RE,
+    (match, fileUrl, safeUrl, winPath, hostPosixPath, generalPosixPath) => {
+      if (safeUrl) return safeUrl;
+      const pathToken =
+        fileUrl ?? winPath ?? hostPosixPath ?? generalPosixPath ?? match;
+      return rewriteAbsolutePathToken(pathToken, repoRoot, tracker);
+    },
+  );
+}
+
 /**
  * Sanitizes any absolute path occurrences inside free-form text (messages,
- * errors, repro commands) by rewriting repo paths to repo-relative form and
- * collapsing arbitrary host paths to their basename.
+ * errors, repro commands) by preserving non-file URLs verbatim, rewriting
+ * repo-scoped paths to repo-relative form, and collapsing arbitrary host paths
+ * (including spaced quoted paths, multi-slash/UNC paths, and file:// URLs) to
+ * their basename in linear time.
  */
-export function sanitizeTextPaths(text, repoRoot = DEFAULT_REPO_ROOT) {
+export function sanitizeTextPaths(
+  text,
+  repoRoot = DEFAULT_REPO_ROOT,
+  tracker = null,
+) {
   const clean = collapseWhitespace(text);
   if (clean.length === 0) return "";
 
-  const rewritePathToken = (token) => {
-    const repoRel = sanitizeRepoRelativePath(token, repoRoot);
-    if (repoRel) return repoRel;
-    const posix = token.replaceAll("\\", "/");
-    return safeBasename(posix) ?? "<path>";
-  };
+  const sanitizeQuoted = (input, re, quote) =>
+    input.replace(re, (full, inner) => {
+      const trimmed = inner.trim();
+      if (trimmed.length > 0 && isWholeAbsolutePathCandidate(trimmed)) {
+        return `${quote}${rewriteAbsolutePathToken(trimmed, repoRoot, tracker)}${quote}`;
+      }
+      return `${quote}${sanitizeUnquotedText(inner, repoRoot, tracker)}${quote}`;
+    });
 
-  return clean
-    .replace(WINDOWS_ABS_PATH_RE, rewritePathToken)
-    .replace(POSIX_ABS_PATH_RE, rewritePathToken);
+  let result = sanitizeQuoted(clean, QUOTED_DOUBLE_RE, '"');
+  result = sanitizeQuoted(result, QUOTED_SINGLE_RE, "'");
+  return sanitizeUnquotedText(result, repoRoot, tracker);
 }
 
 function sanitizeIdentifier(raw, repoRoot = DEFAULT_REPO_ROOT) {
@@ -198,9 +306,46 @@ function sanitizeIdentifier(raw, repoRoot = DEFAULT_REPO_ROOT) {
   if (isAbsoluteLikePath(posix)) {
     const repoRel = sanitizeRepoRelativePath(cleaned, repoRoot);
     if (repoRel) return repoRel;
-    return safeBasename(posix);
+    return disambiguateExternalAbsolutePath(cleaned);
   }
   return sanitizeTextPaths(cleaned, repoRoot);
+}
+
+function tokenizeShellArgs(command) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        i += 1;
+        current += command[i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
 }
 
 export function sanitizeReproCommand(
@@ -212,20 +357,32 @@ export function sanitizeReproCommand(
   const cleaned = collapseWhitespace(rawCommand);
   if (cleaned.length === 0) return fallbackCommand;
 
-  const tokens = cleaned.split(" ");
-  let hadUnmappedAbsolute = false;
+  const tracker = { hadUnmappedAbsolute: false };
+  const tokens = tokenizeShellArgs(cleaned);
   const sanitizedTokens = tokens.map((token) => {
-    const posix = token.replaceAll("\\", "/");
-    if (!isAbsoluteLikePath(posix)) {
-      return sanitizeTextPaths(token, repoRoot);
+    const wrappedDouble =
+      token.length >= 2 && token.startsWith('"') && token.endsWith('"');
+    const wrappedSingle =
+      token.length >= 2 && token.startsWith("'") && token.endsWith("'");
+    if (wrappedDouble || wrappedSingle) {
+      const quote = wrappedDouble ? '"' : "'";
+      const inner = token.slice(1, -1);
+      const posix = inner.trim().replaceAll("\\", "/");
+      if (isAbsoluteLikePath(posix)) {
+        const rewritten = rewriteAbsolutePathToken(inner, repoRoot, tracker);
+        return `${quote}${rewritten}${quote}`;
+      }
+      return `${quote}${sanitizeTextPaths(inner, repoRoot, tracker)}${quote}`;
     }
-    const repoRel = sanitizeRepoRelativePath(token, repoRoot);
-    if (repoRel) return repoRel;
-    hadUnmappedAbsolute = true;
-    return safeBasename(posix) ?? "<path>";
+
+    const posix = token.replaceAll("\\", "/");
+    if (isAbsoluteLikePath(posix)) {
+      return rewriteAbsolutePathToken(token, repoRoot, tracker);
+    }
+    return sanitizeTextPaths(token, repoRoot, tracker);
   });
 
-  if (hadUnmappedAbsolute && fallbackCommand) {
+  if (tracker.hadUnmappedAbsolute && fallbackCommand) {
     return fallbackCommand;
   }
   return truncateDeterministic(
@@ -544,11 +701,109 @@ function resolveModelId(entry, fallbackPrefix, index, repoRoot) {
     const rel = sanitizeRepoRelativePath(entry?.[pathField], repoRoot);
     if (rel) return rel;
     if (typeof entry?.[pathField] === "string") {
-      const base = safeBasename(entry[pathField].replaceAll("\\", "/"));
-      if (base) return base;
+      const raw = entry[pathField].trim();
+      if (raw.length > 0) {
+        const posix = raw.replaceAll("\\", "/");
+        if (isAbsoluteLikePath(posix)) {
+          const disambiguated = disambiguateExternalAbsolutePath(raw);
+          if (disambiguated) return disambiguated;
+        }
+        const base = safeBasename(posix);
+        if (base) return base;
+      }
     }
   }
   return `unnamed-${fallbackPrefix}-${index + 1}`;
+}
+
+/**
+ * Unified top-level health evaluator shared by formal-gate, Tear suite,
+ * scalar summary, and bare fallback reports (N-P2-1 / N-P3-4).
+ */
+function evaluateTopLevelHealth(report, label, scalarKeys, repoRoot, errors) {
+  const reasons = [];
+  let maxScalar = 0;
+  let sawValidZero = false;
+
+  if (
+    hasOwn(report, "ok") &&
+    report.ok !== undefined &&
+    report.ok !== null &&
+    typeof report.ok !== "boolean"
+  ) {
+    errors.push(`${label} field ok must be a boolean`);
+  } else if (report.ok === false) {
+    reasons.push("ok=false");
+  }
+
+  if (
+    hasOwn(report, "passed") &&
+    report.passed !== undefined &&
+    report.passed !== null &&
+    typeof report.passed !== "boolean"
+  ) {
+    errors.push(`${label} field passed must be a boolean`);
+  } else if (report.passed === false) {
+    reasons.push("passed=false");
+  }
+
+  if (
+    hasOwn(report, "status") &&
+    report.status !== undefined &&
+    report.status !== null
+  ) {
+    if (typeof report.status !== "string") {
+      errors.push(`${label} field status must be a string`);
+    } else {
+      const norm = report.status.trim().toLowerCase();
+      if (!PASS_OR_NON_BUG_STATUSES.has(norm)) {
+        reasons.push(`status=${report.status.trim() || "(empty)"}`);
+      }
+    }
+  }
+
+  if (
+    hasOwn(report, "verdict") &&
+    report.verdict !== undefined &&
+    report.verdict !== null
+  ) {
+    if (typeof report.verdict !== "string") {
+      errors.push(`${label} field verdict must be a string`);
+    } else {
+      const norm = report.verdict.trim();
+      if (norm !== "PASS" && norm !== "pass") {
+        reasons.push(`verdict=${norm || "(empty)"}`);
+      }
+    }
+  }
+
+  if (
+    hasOwn(report, "errors") &&
+    report.errors !== undefined &&
+    report.errors !== null
+  ) {
+    if (!Array.isArray(report.errors)) {
+      errors.push(`${label} field errors must be an array`);
+    } else if (report.errors.length > 0) {
+      for (const err of report.errors) {
+        reasons.push(formatErrorElement(err, repoRoot));
+      }
+    }
+  }
+
+  for (const key of scalarKeys) {
+    const field = validateNonNegativeField(report, key, label, errors);
+    if (field.present && field.valid && field.value !== null) {
+      if (field.value > 0) {
+        reasons.push(`${key}=${field.value}`);
+        maxScalar = Math.max(maxScalar, field.value);
+      } else {
+        sawValidZero = true;
+      }
+    }
+  }
+
+  return { reasons, maxScalar, sawValidZero };
 }
 
 function parseFormalGateReport(report, options) {
@@ -831,93 +1086,35 @@ function parseFormalGateReport(report, options) {
     }
   }
 
-  // Top-level formal-gate status / ok / scalar violation checks
-  const topReasons = [];
-  let topScalarMax = 0;
-  if (
-    hasOwn(report, "ok") &&
-    report.ok !== undefined &&
-    report.ok !== null &&
-    typeof report.ok !== "boolean"
-  ) {
-    errors.push("formal-gate report field ok must be a boolean");
-  } else if (report.ok === false) {
-    topReasons.push("ok=false");
-  }
-
-  if (
-    hasOwn(report, "passed") &&
-    report.passed !== undefined &&
-    report.passed !== null &&
-    typeof report.passed !== "boolean"
-  ) {
-    errors.push("formal-gate report field passed must be a boolean");
-  } else if (report.passed === false) {
-    topReasons.push("passed=false");
-  }
-
-  if (
-    hasOwn(report, "status") &&
-    report.status !== undefined &&
-    report.status !== null
-  ) {
-    if (typeof report.status !== "string") {
-      errors.push("formal-gate report field status must be a string");
-    } else {
-      const norm = report.status.trim().toLowerCase();
-      if (!PASS_OR_NON_BUG_STATUSES.has(norm)) {
-        topReasons.push(`status=${report.status.trim() || "(empty)"}`);
-      }
-    }
-  }
-
-  if (
-    hasOwn(report, "verdict") &&
-    report.verdict !== undefined &&
-    report.verdict !== null
-  ) {
-    if (typeof report.verdict !== "string") {
-      errors.push("formal-gate report field verdict must be a string");
-    } else {
-      const norm = report.verdict.trim();
-      if (norm !== "PASS" && norm !== "pass") {
-        topReasons.push(`verdict=${norm || "(empty)"}`);
-      }
-    }
-  }
-
-  for (const key of ["tla_violations", "violations"]) {
-    const field = validateNonNegativeField(
-      report,
-      key,
-      "formal-gate report",
-      errors,
-    );
-    if (field.valid && field.value !== null && field.value > 0) {
-      topReasons.push(`${key}=${field.value}`);
-      topScalarMax = Math.max(topScalarMax, field.value);
-    }
-  }
+  // Unified top-level formal-gate health checks (ok, passed, status, verdict, errors, scalar counters)
+  const topHealth = evaluateTopLevelHealth(
+    report,
+    "formal-gate report",
+    ["tla_violations", "violations"],
+    repoRoot,
+    errors,
+  );
 
   const currentViolationWeight = violations.reduce(
     (sum, item) => sum + item.weight,
     0,
   );
   if (
-    topReasons.length > 0 &&
-    (currentViolationWeight === 0 || topScalarMax > currentViolationWeight)
+    topHealth.reasons.length > 0 &&
+    (currentViolationWeight === 0 ||
+      topHealth.maxScalar > currentViolationWeight)
   ) {
     const fallbackWeight =
       currentViolationWeight === 0
-        ? Math.max(1, topScalarMax)
-        : topScalarMax - currentViolationWeight;
+        ? Math.max(1, topHealth.maxScalar)
+        : topHealth.maxScalar - currentViolationWeight;
     violations.push({
       kind: "formal-gate-fallback",
       weight: fallbackWeight,
       suite: "formal-gate",
       modelId: "formal-gate",
       invariant: null,
-      reasons: topReasons,
+      reasons: topHealth.reasons,
       summary: null,
       reproCommand: "pnpm formal:check",
       evidencePaths: ["scripts/formal/formal-gate.mjs"],
@@ -945,104 +1142,259 @@ function parseFormalGateReport(report, options) {
   };
 }
 
+function isNonEmptyFailureValue(value) {
+  return (
+    value !== undefined && value !== null && value !== false && value !== ""
+  );
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function mergeFailClosedBool(outer, inner, key) {
+  const oVal = hasOwn(outer, key) ? outer[key] : undefined;
+  const iVal = hasOwn(inner, key) ? inner[key] : undefined;
+  if (oVal === false || iVal === false) return false;
+  if (oVal !== undefined && oVal !== null && typeof oVal !== "boolean") {
+    return oVal;
+  }
+  if (iVal !== undefined && iVal !== null && typeof iVal !== "boolean") {
+    return iVal;
+  }
+  if (oVal === true || iVal === true) return true;
+  return undefined;
+}
+
+function classifyStatusValue(val) {
+  if (val === undefined || val === null) return "absent";
+  if (typeof val !== "string") return "invalid";
+  const norm = val.trim().toLowerCase();
+  if (FAIL_STATUSES.has(norm)) return "fail";
+  if (PASS_OR_NON_BUG_STATUSES.has(norm)) return "pass";
+  return "unrecognized";
+}
+
+function mergeFailClosedStatus(outer, inner) {
+  const oVal = hasOwn(outer, "status") ? outer.status : undefined;
+  const iVal = hasOwn(inner, "status") ? inner.status : undefined;
+  const oKind = classifyStatusValue(oVal);
+  const iKind = classifyStatusValue(iVal);
+  if (oKind === "fail") return oVal;
+  if (iKind === "fail") return iVal;
+  if (oKind === "invalid" || oKind === "unrecognized") return oVal;
+  if (iKind === "invalid" || iKind === "unrecognized") return iVal;
+  if (oKind === "pass") return oVal;
+  if (iKind === "pass") return iVal;
+  return undefined;
+}
+
+function classifyVerdictValue(val) {
+  if (val === undefined || val === null) return "absent";
+  if (typeof val !== "string") return "invalid";
+  const norm = val.trim();
+  if (norm === "PASS" || norm === "pass") return "pass";
+  return "fail";
+}
+
+function mergeFailClosedVerdict(outer, inner) {
+  const oVal = hasOwn(outer, "verdict") ? outer.verdict : undefined;
+  const iVal = hasOwn(inner, "verdict") ? inner.verdict : undefined;
+  const oKind = classifyVerdictValue(oVal);
+  const iKind = classifyVerdictValue(iVal);
+  if (oKind === "fail") return oVal;
+  if (iKind === "fail") return iVal;
+  if (oKind === "invalid") return oVal;
+  if (iKind === "invalid") return iVal;
+  if (oKind === "pass") return oVal;
+  if (iKind === "pass") return iVal;
+  return undefined;
+}
+
+function mergeFailClosedFailedRuns(outer, inner) {
+  const candidates = [];
+  for (const [obj, key] of [
+    [outer, "failed_runs"],
+    [outer, "failedRuns"],
+    [inner, "failed_runs"],
+    [inner, "failedRuns"],
+  ]) {
+    if (hasOwn(obj, key) && obj[key] !== undefined && obj[key] !== null) {
+      candidates.push(obj[key]);
+    }
+  }
+  if (candidates.length === 0) return undefined;
+
+  let maxValid = null;
+  let firstInvalid = undefined;
+  let sawInvalid = false;
+  for (const val of candidates) {
+    const num = finiteNumber(val);
+    if (num === null || num < 0) {
+      if (!sawInvalid) {
+        sawInvalid = true;
+        firstInvalid = val;
+      }
+    } else if (maxValid === null || num > maxValid) {
+      maxValid = num;
+    }
+  }
+  if (maxValid !== null && maxValid > 0) return maxValid;
+  if (sawInvalid) return firstInvalid;
+  return maxValid;
+}
+
+function mergeFailClosedArrayField(outer, inner, key, extraErrors) {
+  const oPresent =
+    hasOwn(outer, key) && outer[key] !== undefined && outer[key] !== null;
+  const iPresent =
+    hasOwn(inner, key) && inner[key] !== undefined && inner[key] !== null;
+  if (!oPresent && !iPresent) return undefined;
+
+  const union = [];
+  if (oPresent) {
+    if (Array.isArray(outer[key])) union.push(...outer[key]);
+    else extraErrors.push(`Tear wrapper field ${key} must be an array`);
+  }
+  if (iPresent) {
+    if (Array.isArray(inner[key])) union.push(...inner[key]);
+    else extraErrors.push(`Tear report field ${key} must be an array`);
+  }
+  return union;
+}
+
 function normalizeTearEntry(rawEntry) {
-  if (!isPlainObject(rawEntry)) return null;
+  if (!isPlainObject(rawEntry)) return { entry: null, extraErrors: [] };
+
+  if (
+    hasOwn(rawEntry, "report") &&
+    rawEntry.report !== undefined &&
+    rawEntry.report !== null &&
+    !isPlainObject(rawEntry.report)
+  ) {
+    return {
+      entry: null,
+      extraErrors: ["Tear entry field report must be a JSON object"],
+    };
+  }
+
   if (isPlainObject(rawEntry.report)) {
     const rep = rawEntry.report;
+    const extraErrors = [];
+    const mergedFailures = mergeFailClosedArrayField(
+      rawEntry,
+      rep,
+      "failures",
+      extraErrors,
+    );
+    const mergedErrors = mergeFailClosedArrayField(
+      rawEntry,
+      rep,
+      "errors",
+      extraErrors,
+    );
+
+    const outerFailure = isNonEmptyFailureValue(rawEntry.failure)
+      ? rawEntry.failure
+      : undefined;
+    const innerFailure = isNonEmptyFailureValue(rep.failure)
+      ? rep.failure
+      : undefined;
+    let mergedFailure = innerFailure ?? outerFailure;
+    let finalFailures = mergedFailures;
+    if (outerFailure !== undefined && innerFailure !== undefined) {
+      finalFailures = [...(mergedFailures ?? []), outerFailure];
+      mergedFailure = innerFailure;
+    }
+
     const primaryFailure =
-      rep.failure ?? (Array.isArray(rep.failures) ? rep.failures[0] : null);
+      (isPlainObject(mergedFailure) ? mergedFailure : null) ??
+      (Array.isArray(finalFailures) && isPlainObject(finalFailures[0])
+        ? finalFailures[0]
+        : null);
+
     const merged = {
       ...rep,
-      id: rawEntry.test ?? rep.testId ?? rep.id ?? rep.name,
+      id: rawEntry.test ?? rep.testId ?? rep.id ?? rep.name ?? rawEntry.id,
       target: rep.target ?? rawEntry.target,
-      status: rawEntry.status ?? rep.status,
-      verdict: rawEntry.verdict ?? rep.verdict,
-      passed:
-        typeof rawEntry.passed === "boolean"
-          ? rawEntry.passed
-          : typeof rep.passed === "boolean"
-            ? rep.passed
-            : undefined,
-      ok:
-        typeof rawEntry.ok === "boolean"
-          ? rawEntry.ok
-          : typeof rep.ok === "boolean"
-            ? rep.ok
-            : undefined,
+      status: mergeFailClosedStatus(rawEntry, rep),
+      verdict: mergeFailClosedVerdict(rawEntry, rep),
+      passed: mergeFailClosedBool(rawEntry, rep, "passed"),
+      ok: mergeFailClosedBool(rawEntry, rep, "ok"),
       runs: rep.runs ?? rawEntry.runs,
-      failed_runs:
-        rep.failed_runs ??
-        rep.failedRuns ??
-        rawEntry.failed_runs ??
-        rawEntry.failedRuns,
+      failed_runs: mergeFailClosedFailedRuns(rawEntry, rep),
       replay_token:
-        rep.replay_token ??
-        rawEntry.replay_token ??
-        primaryFailure?.replayToken ??
+        nonEmptyString(rep.replay_token) ??
+        nonEmptyString(rawEntry.replay_token) ??
+        nonEmptyString(primaryFailure?.replayToken) ??
         null,
       failure_name:
-        rep.failure_name ??
-        rawEntry.failure_name ??
-        primaryFailure?.kind?.name ??
-        primaryFailure?.origin?.operator ??
+        nonEmptyString(rep.failure_name) ??
+        nonEmptyString(rawEntry.failure_name) ??
+        nonEmptyString(primaryFailure?.kind?.name) ??
+        nonEmptyString(primaryFailure?.origin?.operator) ??
         null,
       failure_message:
-        rep.failure_message ??
-        rawEntry.failure_message ??
-        primaryFailure?.kind?.message ??
+        nonEmptyString(rep.failure_message) ??
+        nonEmptyString(rawEntry.failure_message) ??
+        nonEmptyString(primaryFailure?.kind?.message) ??
         null,
-      failure: rep.failure ?? rawEntry.failure,
-      failures: rep.failures ?? rawEntry.failures,
-      errors: rep.errors ?? rawEntry.errors,
+      failure: mergedFailure,
+      failures: finalFailures,
+      errors: mergedErrors,
     };
-    // Preserve wrapper vs inner status conflict (e.g. wrapper status="fail" with inner status="pass").
-    if (
-      typeof rawEntry.status === "string" &&
-      typeof rep.status === "string" &&
-      FAIL_STATUSES.has(rep.status.trim().toLowerCase()) &&
-      !FAIL_STATUSES.has(rawEntry.status.trim().toLowerCase())
-    ) {
-      merged.status = rep.status;
-    }
-    return merged;
+    return { entry: merged, extraErrors };
   }
 
   const primaryFailure =
-    rawEntry.failure ??
-    (Array.isArray(rawEntry.failures) ? rawEntry.failures[0] : null);
+    (isPlainObject(rawEntry.failure) ? rawEntry.failure : null) ??
+    (Array.isArray(rawEntry.failures) && isPlainObject(rawEntry.failures[0])
+      ? rawEntry.failures[0]
+      : null);
   return {
-    ...rawEntry,
-    id: rawEntry.id ?? rawEntry.testId ?? rawEntry.test ?? rawEntry.name,
-    target: rawEntry.target,
-    status: rawEntry.status,
-    verdict: rawEntry.verdict,
-    failed_runs: rawEntry.failed_runs ?? rawEntry.failedRuns,
-    replay_token: rawEntry.replay_token ?? primaryFailure?.replayToken ?? null,
-    failure_name:
-      rawEntry.failure_name ??
-      primaryFailure?.kind?.name ??
-      primaryFailure?.origin?.operator ??
-      null,
-    failure_message:
-      rawEntry.failure_message ?? primaryFailure?.kind?.message ?? null,
+    entry: {
+      ...rawEntry,
+      id: rawEntry.id ?? rawEntry.testId ?? rawEntry.test ?? rawEntry.name,
+      target: rawEntry.target,
+      status: rawEntry.status,
+      verdict: rawEntry.verdict,
+      failed_runs: rawEntry.failed_runs ?? rawEntry.failedRuns,
+      replay_token:
+        nonEmptyString(rawEntry.replay_token) ??
+        nonEmptyString(primaryFailure?.replayToken) ??
+        null,
+      failure_name:
+        nonEmptyString(rawEntry.failure_name) ??
+        nonEmptyString(primaryFailure?.kind?.name) ??
+        nonEmptyString(primaryFailure?.origin?.operator) ??
+        null,
+      failure_message:
+        nonEmptyString(rawEntry.failure_message) ??
+        nonEmptyString(primaryFailure?.kind?.message) ??
+        null,
+    },
+    extraErrors: [],
   };
 }
 
 function parseSingleTearEntry(rawEntry, index, options) {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
-  const entry = normalizeTearEntry(rawEntry);
+  const { entry, extraErrors } = normalizeTearEntry(rawEntry);
   if (!entry) {
     return {
       violation: null,
       passed: false,
-      errors: [`Tear result entry[${index}] must be a non-null JSON object`],
+      errors:
+        extraErrors.length > 0
+          ? extraErrors
+          : [`Tear result entry[${index}] must be a non-null JSON object`],
     };
   }
 
   const modelId = resolveModelId(entry, "tear", index, repoRoot);
   const label = `Tear result entry "${modelId}"`;
   const reasons = [];
-  const errors = [];
+  const errors = [...extraErrors];
 
   if (
     hasOwn(entry, "passed") &&
@@ -1343,103 +1695,35 @@ function parseTearSuiteReport(report, options) {
     });
   }
 
-  // P2-1 & P2-2: Check all top-level failure flags and scalar violation counters.
-  const topReasons = [];
-  let topScalarMax = 0;
-
-  if (
-    hasOwn(report, "ok") &&
-    report.ok !== undefined &&
-    report.ok !== null &&
-    typeof report.ok !== "boolean"
-  ) {
-    errors.push("Tear report field ok must be a boolean");
-  } else if (report.ok === false) {
-    topReasons.push("ok=false");
-  }
-
-  if (
-    hasOwn(report, "passed") &&
-    report.passed !== undefined &&
-    report.passed !== null &&
-    typeof report.passed !== "boolean"
-  ) {
-    errors.push("Tear report field passed must be a boolean");
-  } else if (report.passed === false) {
-    topReasons.push("passed=false");
-  }
-
-  if (
-    hasOwn(report, "status") &&
-    report.status !== undefined &&
-    report.status !== null
-  ) {
-    if (typeof report.status !== "string") {
-      errors.push("Tear report field status must be a string");
-    } else {
-      const norm = report.status.trim().toLowerCase();
-      if (!PASS_OR_NON_BUG_STATUSES.has(norm)) {
-        topReasons.push(`status=${report.status.trim() || "(empty)"}`);
-      }
-    }
-  }
-
-  if (
-    hasOwn(report, "verdict") &&
-    report.verdict !== undefined &&
-    report.verdict !== null
-  ) {
-    if (typeof report.verdict !== "string") {
-      errors.push("Tear report field verdict must be a string");
-    } else {
-      const norm = report.verdict.trim();
-      if (norm !== "PASS" && norm !== "pass") {
-        topReasons.push(`verdict=${norm || "(empty)"}`);
-      }
-    }
-  }
-
-  for (const key of ["tla_violations", "violations", "failed_models"]) {
-    const field = validateNonNegativeField(report, key, "Tear report", errors);
-    if (field.valid && field.value !== null && field.value > 0) {
-      topReasons.push(`${key}=${field.value}`);
-      topScalarMax = Math.max(topScalarMax, field.value);
-    }
-  }
-
-  if (
-    hasOwn(report, "errors") &&
-    report.errors !== undefined &&
-    report.errors !== null
-  ) {
-    if (!Array.isArray(report.errors)) {
-      errors.push("Tear report field errors must be an array");
-    } else if (report.errors.length > 0) {
-      for (const err of report.errors) {
-        topReasons.push(formatErrorElement(err, repoRoot));
-      }
-    }
-  }
+  // Unified top-level Tear suite health checks (ok, passed, status, verdict, errors, scalar counters)
+  const topHealth = evaluateTopLevelHealth(
+    report,
+    "Tear report",
+    ["tla_violations", "violations", "failed_models"],
+    repoRoot,
+    errors,
+  );
 
   const currentViolationWeight = violations.reduce(
     (sum, item) => sum + item.weight,
     0,
   );
   if (
-    topReasons.length > 0 &&
-    (currentViolationWeight === 0 || topScalarMax > currentViolationWeight)
+    topHealth.reasons.length > 0 &&
+    (currentViolationWeight === 0 ||
+      topHealth.maxScalar > currentViolationWeight)
   ) {
     const fallbackWeight =
       currentViolationWeight === 0
-        ? Math.max(1, topScalarMax)
-        : topScalarMax - currentViolationWeight;
+        ? Math.max(1, topHealth.maxScalar)
+        : topHealth.maxScalar - currentViolationWeight;
     violations.push({
       kind: "tear-fallback",
       weight: fallbackWeight,
       suite: "tear-suite",
       modelId: "tear-suite",
       invariant: "formal verification failed",
-      reasons: topReasons,
+      reasons: topHealth.reasons,
       summary: null,
       reproCommand: "node evolution/guards/run-tear-suite.mjs --runs 200",
       evidencePaths: ["evolution/guards/run-tear-suite.mjs"],
@@ -1466,75 +1750,27 @@ function parseTearSuiteReport(report, options) {
   };
 }
 
-function parseScalarSummaryReport(report) {
+function parseScalarSummaryReport(report, options = {}) {
+  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const violations = [];
   const errors = [];
-  const reasons = [];
-  let maxCount = 0;
-  let sawValidZero = false;
+  const topHealth = evaluateTopLevelHealth(
+    report,
+    "formal summary",
+    ["tla_violations", "violations"],
+    repoRoot,
+    errors,
+  );
 
-  for (const key of ["tla_violations", "violations"]) {
-    const field = validateNonNegativeField(
-      report,
-      key,
-      "formal summary",
-      errors,
-    );
-    if (field.present && field.valid && field.value !== null) {
-      if (field.value > 0) {
-        reasons.push(`${key}=${field.value}`);
-        maxCount = Math.max(maxCount, field.value);
-      } else {
-        sawValidZero = true;
-      }
-    }
-  }
-
-  if (
-    hasOwn(report, "ok") &&
-    report.ok !== undefined &&
-    report.ok !== null &&
-    typeof report.ok !== "boolean"
-  ) {
-    errors.push("formal summary field ok must be a boolean");
-  } else if (report.ok === false) {
-    reasons.push("ok=false");
-  }
-
-  if (
-    hasOwn(report, "passed") &&
-    report.passed !== undefined &&
-    report.passed !== null &&
-    typeof report.passed !== "boolean"
-  ) {
-    errors.push("formal summary field passed must be a boolean");
-  } else if (report.passed === false) {
-    reasons.push("passed=false");
-  }
-
-  if (
-    hasOwn(report, "status") &&
-    report.status !== undefined &&
-    report.status !== null
-  ) {
-    if (typeof report.status !== "string") {
-      errors.push("formal summary field status must be a string");
-    } else if (
-      !PASS_OR_NON_BUG_STATUSES.has(report.status.trim().toLowerCase())
-    ) {
-      reasons.push(`status=${report.status.trim() || "(empty)"}`);
-    }
-  }
-
-  if (reasons.length > 0) {
-    const weight = Math.max(1, maxCount);
+  if (topHealth.reasons.length > 0) {
+    const weight = Math.max(1, topHealth.maxScalar);
     violations.push({
       kind: "scalar-summary",
       weight,
       suite: "formal-summary",
       modelId: "formal-summary",
       invariant: "invariant violations reported",
-      reasons,
+      reasons: topHealth.reasons,
       summary: null,
       reproCommand: "pnpm formal:check",
       evidencePaths: ["scripts/formal/formal-gate.mjs"],
@@ -1559,8 +1795,8 @@ function parseScalarSummaryReport(report) {
 
   return {
     violations: [],
-    passedCount: sawValidZero ? 1 : 0,
-    errors: sawValidZero
+    passedCount: topHealth.sawValidZero ? 1 : 0,
+    errors: topHealth.sawValidZero
       ? []
       : ["formal summary contains no measurable violations count"],
     totalViolationCount: 0,
@@ -1741,18 +1977,48 @@ function isSingleTearResult(item) {
     hasOwn(item, "id") ||
     hasOwn(item, "failure") ||
     hasOwn(item, "failures") ||
-    hasOwn(item, "verdict") ||
-    item.status === "violated"
+    hasOwn(item, "verdict")
   );
 }
 
 /**
  * Parses a single formal verification payload (or array of payloads) into a
- * canonical fail-closed result shared by scorecard and intake.
+ * canonical fail-closed result shared by scorecard and intake. Guards against
+ * circular and excessively nested arrays (N-P3-3).
  */
 export function parseFormalReport(input, options = {}) {
+  const seen = options._seen ?? new WeakSet();
+  const depth = options._depth ?? 0;
+
   if (Array.isArray(input)) {
-    return parseFormalReportBatch(input, options);
+    if (seen.has(input)) {
+      return {
+        violations: [],
+        passedCount: 0,
+        errors: ["circular reference detected in formal report batch"],
+        totalViolationCount: 0,
+      };
+    }
+    if (depth >= MAX_BATCH_DEPTH) {
+      return {
+        violations: [],
+        passedCount: 0,
+        errors: [
+          `formal report batch nesting exceeds maximum depth (${MAX_BATCH_DEPTH})`,
+        ],
+        totalViolationCount: 0,
+      };
+    }
+    seen.add(input);
+    try {
+      return parseFormalReportBatch(input, {
+        ...options,
+        _seen: seen,
+        _depth: depth + 1,
+      });
+    } finally {
+      seen.delete(input);
+    }
   }
 
   if (!isPlainObject(input)) {
@@ -1773,7 +2039,7 @@ export function parseFormalReport(input, options = {}) {
   }
 
   if (isScalarSummaryReport(input)) {
-    return parseScalarSummaryReport(input);
+    return parseScalarSummaryReport(input, options);
   }
 
   if (isLegacyFormalResult(input)) {
@@ -1790,7 +2056,17 @@ export function parseFormalReport(input, options = {}) {
     };
   }
 
-  if (input.ok === false) {
+  // N-P3-4: Bare top-level health objects ({ status: "fail"|"failed"|"error"|"violated", ok: false, errors: [...] })
+  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+  const bareErrors = [];
+  const bareHealth = evaluateTopLevelHealth(
+    input,
+    "formal result",
+    [],
+    repoRoot,
+    bareErrors,
+  );
+  if (bareHealth.reasons.length > 0) {
     return {
       violations: [
         {
@@ -1799,7 +2075,7 @@ export function parseFormalReport(input, options = {}) {
           suite: "formal-gate",
           modelId: "formal-gate",
           invariant: null,
-          reasons: ["ok=false"],
+          reasons: bareHealth.reasons,
           summary: null,
           reproCommand: "pnpm formal:check",
           evidencePaths: ["scripts/formal/formal-gate.mjs"],
@@ -1812,14 +2088,23 @@ export function parseFormalReport(input, options = {}) {
         },
       ],
       passedCount: 0,
-      errors: [],
+      errors: bareErrors,
       totalViolationCount: 1,
+    };
+  }
+  if (bareErrors.length > 0) {
+    return {
+      violations: [],
+      passedCount: 0,
+      errors: bareErrors,
+      totalViolationCount: 0,
     };
   }
 
   if (
-    typeof input.status === "string" &&
-    PASS_OR_NON_BUG_STATUSES.has(input.status.trim().toLowerCase())
+    input.ok === true ||
+    (typeof input.status === "string" &&
+      PASS_OR_NON_BUG_STATUSES.has(input.status.trim().toLowerCase()))
   ) {
     return {
       violations: [],
@@ -1838,6 +2123,23 @@ export function parseFormalReport(input, options = {}) {
 }
 
 export function parseFormalReportBatch(inputs, options = {}) {
+  const seen = options._seen ?? new WeakSet();
+  const depth = options._depth ?? 0;
+
+  if (Array.isArray(inputs) && options._seen === undefined) {
+    // Entry point called directly with an array: register root array in seen to catch `a.push(a)`.
+    seen.add(inputs);
+    try {
+      return parseFormalReportBatch(inputs, {
+        ...options,
+        _seen: seen,
+        _depth: depth + 1,
+      });
+    } finally {
+      seen.delete(inputs);
+    }
+  }
+
   const items = Array.isArray(inputs) ? inputs : [inputs];
   const violations = [];
   const errors = [];
@@ -1846,6 +2148,8 @@ export function parseFormalReportBatch(inputs, options = {}) {
   for (let index = 0; index < items.length; index += 1) {
     const parsed = parseFormalReport(items[index], {
       ...options,
+      _seen: seen,
+      _depth: depth,
       itemIndex: index,
     });
     violations.push(...parsed.violations);

@@ -1658,6 +1658,183 @@ describe("evolution/collect-scorecard.mjs", () => {
         },
         expected: "invalid",
       },
+      // N-P2-1: Top-level verdict / errors on scalar summary and formal-gate reports
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, verdict: 'FAIL' }",
+        payload: { tla_violations: 0, verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { violations: 0, verdict: 'FAIL' }",
+        payload: { violations: 0, verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, errors: ['boom'] }",
+        payload: { tla_violations: 0, errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, errors: 'not-array' }",
+        payload: { tla_violations: 0, errors: "not-array" },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-1: formal-gate with top-level errors=['boom']",
+        payload: { ...greenGate, errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: formal-gate with invalid top-level errors='bad'",
+        payload: { ...greenGate, errors: "bad" },
+        expected: "invalid",
+      },
+      // N-P2-2: Tear wrapper/inner bidirectional fail-closed conflict matrix
+      {
+        name: "N-P2-2: wrapper passed=true must not mask inner passed=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              passed: true,
+              report: { testId: "m", status: "pass", passed: false },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper ok=true must not mask inner ok=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              ok: true,
+              report: { testId: "m", status: "pass", ok: false },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper verdict=PASS must not mask inner verdict=FAIL",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              verdict: "PASS",
+              report: { testId: "m", status: "pass", verdict: "FAIL" },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner empty failures=[] must not swallow wrapper failures=['boom']",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", failures: [] },
+              failures: ["boom"],
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner empty errors=[] must not swallow wrapper errors=['boom']",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", errors: [] },
+              errors: ["boom"],
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner passed=true must not mask wrapper passed=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              passed: false,
+              report: { testId: "m", status: "pass", passed: true },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper/inner non-array errors fails closed",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", errors: "bad" },
+              errors: [],
+            },
+          ],
+        },
+        expected: "invalid",
+      },
+      // N-P3-4: Bare top-level failure status / verdict / errors objects
+      {
+        name: "N-P3-4: bare { status: 'fail' }",
+        payload: { status: "fail" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'failed' }",
+        payload: { status: "failed" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'error' }",
+        payload: { status: "error" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'violated' }",
+        payload: { status: "violated" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { verdict: 'FAIL' }",
+        payload: { verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { errors: ['boom'] }",
+        payload: { errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
     ];
 
     for (const tc of matrix) {
@@ -1716,6 +1893,43 @@ describe("evolution/collect-scorecard.mjs", () => {
         );
       }
     }
+
+    // N-P3-3: Circular arrays and excessively nested arrays fail closed without stack overflow.
+    const selfCycle = [];
+    selfCycle.push(selfCycle);
+    assert.deepEqual(extractFormalMetrics(selfCycle), {});
+    const cycleIntake = adaptFormalVerificationBatch(selfCycle, { now });
+    assert.equal(cycleIntake.findings.length, 0);
+    assert.ok(
+      cycleIntake.errors.some((err) => /circular/i.test(err)),
+      `expected circular error, got ${JSON.stringify(cycleIntake.errors)}`,
+    );
+
+    const mutualA = [];
+    const mutualB = [mutualA];
+    mutualA.push(mutualB);
+    assert.deepEqual(extractFormalMetrics(mutualA), {});
+    const mutualIntake = adaptFormalVerificationBatch(mutualA, { now });
+    assert.ok(mutualIntake.errors.some((err) => /circular/i.test(err)));
+
+    let deepNested = greenGate;
+    for (let depth = 0; depth < 10; depth += 1) {
+      deepNested = [deepNested];
+    }
+    assert.deepEqual(extractFormalMetrics(deepNested), {});
+    const deepIntake = adaptFormalVerificationBatch(deepNested, { now });
+    assert.ok(deepIntake.errors.some((err) => /maximum depth/i.test(err)));
+
+    // Non-circular shared sub-array in a DAG batch still parses cleanly without false cycle errors.
+    const sharedSub = [greenGate];
+    assert.deepEqual(extractFormalMetrics([sharedSub, sharedSub]), {
+      tla_violations: 0,
+    });
+    const dagIntake = adaptFormalVerificationBatch([sharedSub, sharedSub], {
+      now,
+    });
+    assert.deepEqual(dagIntake.errors, []);
+    assert.equal(dagIntake.skippedNonBugCount, 4);
   });
 });
 

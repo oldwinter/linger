@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -10,6 +11,8 @@ import {
   MAX_REPRO_COMMAND_LENGTH,
   MAX_SUMMARY_LENGTH,
   MAX_TITLE_LENGTH,
+  sanitizeReproCommand,
+  sanitizeTextPaths,
 } from "../formal-report-parser.mjs";
 import {
   buildDispatchPlan,
@@ -1058,6 +1061,117 @@ describe("ingest-findings", () => {
     );
     // Two 200k-char failure messages differing only at the tail still produce distinct fingerprints.
     assert.notEqual(hostileBatch.findings[1].id, hostileBatch.findings[2].id);
+  });
+
+  it("preserves non-file URLs while stripping multi-slash, spaced, Unicode, quoted, and file:// host paths without ReDoS (N-P3-1)", () => {
+    const cases = [
+      [
+        "url http://127.0.0.1:3000/a/b failed",
+        "url http://127.0.0.1:3000/a/b failed",
+      ],
+      [
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc",
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc",
+      ],
+      ["file:///Users/me/secret.txt", "secret.txt"],
+      [
+        "file:///Users/me/linger/apps/web/src/room.tsx",
+        "apps/web/src/room.tsx",
+      ],
+      ["crash at ///Users/alice/secret/x.log", "crash at x.log"],
+      ["//server/share/secret.log", "secret.log"],
+      ["/Users/John Doe/secret/file.ts", "file.ts"],
+      ["/Users/John Doe/My Secret Dir/file.ts", "file.ts"],
+      ["/Users/me/project+1/secret.tear.ts", "secret.tear.ts"],
+      ["/Users/café/secret.tear.ts", "secret.tear.ts"],
+      ["(see /Users/alice/app(1)/secret.log)", "(see secret.log)"],
+      ["C:\\Program Files (x86)\\My App\\secret\\app.exe", "app.exe"],
+    ];
+
+    for (const [input, expected] of cases) {
+      assert.equal(sanitizeTextPaths(input), expected);
+    }
+
+    // Quoted paths with spaces in repro_command never bypass sanitization.
+    assert.equal(
+      sanitizeReproCommand('cat "/Users/John Doe/secret/a.txt"', ""),
+      'cat "a.txt"',
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        'cat "/Users/John Doe/secret/a.txt"',
+        "pnpm formal:check",
+      ),
+      "pnpm formal:check",
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        'node "/Users/John Doe/linger/scripts/formal/formal-gate.mjs"',
+        "pnpm formal:check",
+      ),
+      'node "scripts/formal/formal-gate.mjs"',
+    );
+
+    // 200k-character adversarial stress inputs complete without ReDoS (< 20ms each).
+    const stressInputs = [
+      "x".repeat(200_000),
+      "/".repeat(200_000),
+      `/Users/${"a ".repeat(100_000)}`,
+      `C:\\${"a ".repeat(100_000)}`,
+      `/Users/${"a(1) ".repeat(40_000)}`,
+      "/a/".repeat(66_000),
+    ];
+    for (const stress of stressInputs) {
+      const start = performance.now();
+      sanitizeTextPaths(stress);
+      const elapsedMs = performance.now() - start;
+      assert.ok(
+        elapsedMs < 20,
+        `sanitizeTextPaths took ${elapsedMs.toFixed(2)}ms (>= 20ms) on ${stress.length}-char stress input`,
+      );
+    }
+  });
+
+  it("disambiguates unnamed models sharing a basename across distinct external absolute paths (N-P3-2)", () => {
+    const now = "2026-12-27T07:30:00.000Z";
+    const payload = {
+      results: [
+        {
+          target: "/tmp/a/model.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+        {
+          target: "/tmp/b/model.tear.ts",
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+      ],
+    };
+    const firstRun = adaptFormalVerificationBatch(payload, { now });
+    const secondRun = adaptFormalVerificationBatch(payload, { now });
+
+    assert.deepEqual(firstRun.errors, []);
+    assert.equal(firstRun.findings.length, 2);
+    assert.notEqual(
+      firstRun.findings[0].id,
+      firstRun.findings[1].id,
+      "distinct external absolute paths with the same basename must not collide",
+    );
+    assert.equal(firstRun.findings[0].id, secondRun.findings[0].id);
+    assert.equal(firstRun.findings[1].id, secondRun.findings[1].id);
+    for (const finding of firstRun.findings) {
+      assert.match(finding.title, /model\.tear\.ts#[a-f0-9]{8}/);
+      assert.equal(finding.title.includes("/tmp/"), false);
+      assert.equal(finding.summary.includes("/tmp/"), false);
+      assert.equal(finding.repro_command.includes("/tmp/"), false);
+      assert.equal(
+        finding.evidence_paths.some((p) => p.includes("/tmp/")),
+        false,
+      );
+    }
   });
 
   it("ignores closed issues when deduplicating, supports Markdown-only bodies, and queries gh issue list when offline issues are omitted", () => {
