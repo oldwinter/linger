@@ -397,6 +397,64 @@ describe("LocalModelsPage", () => {
     expect(within(card("Qwen3.5 9B")).getByText("Recommended")).toBeVisible();
   });
 
+  it.each(["Recheck memory", "Start Gemma 3 27B", "Stop Qwen3 Coder 30B"])(
+    "refreshes expanded performance after %s without reopening the row",
+    async (action) => {
+      const fixture = setup();
+      let samples = 1;
+      fixture.runtime.server.on("GET", staticMetricsPath, ({ params }) => ({
+        computer_id: params.computerId,
+        available: true,
+        online: true,
+        viewer_is_owner: true,
+        captured_at: "2026-12-22T09:00:00Z",
+        models: [
+          {
+            id: "qwen3-coder-30b:Q4_K_M",
+            display_name: "Qwen3 Coder 30B",
+            sample_count: samples,
+            decode_points: [],
+            ttft_points: [],
+            prefill_points: [],
+          },
+        ],
+      }));
+      await renderPage(fixture);
+      await findModels();
+      const recheck = screen.getByRole("button", { name: "Recheck memory" });
+      await waitFor(() => expect(recheck).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+      expect(await screen.findByText("Last 1 request")).toBeVisible();
+      samples = 2;
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      const confirmation = screen.queryByRole("dialog");
+      if (confirmation)
+        fireEvent.click(
+          within(confirmation).getByRole("button", { name: "Stop" }),
+        );
+      expect(await screen.findByText("Last 2 requests")).toBeVisible();
+    },
+  );
+
+  it("keeps recheck usable when an older server lacks static metrics", async () => {
+    const fixture = setup();
+    const metrics = vi.fn(() => teamHubErrorResponse(404, "NOT_FOUND"));
+    fixture.runtime.server.on("GET", staticMetricsPath, metrics);
+    await renderPage(fixture);
+    await findModels();
+    const recheck = screen.getByRole("button", { name: "Recheck memory" });
+    await waitFor(() => expect(recheck).toBeEnabled());
+    expect(metrics).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(1));
+    fireEvent.click(recheck);
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(recheck).toBeEnabled());
+    expect(
+      screen.getByRole("region", { name: "Qwen3 Coder 30B details" }),
+    ).toBeVisible();
+  });
+
   it("expands each row on its own to show a model's key figures", async () => {
     await renderPage(setup());
     await findModels();

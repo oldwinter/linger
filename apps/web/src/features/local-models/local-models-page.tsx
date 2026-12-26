@@ -93,7 +93,10 @@ import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
 import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
 import { matchStaticMetricsForModel } from "./local-model-performance";
-import { localModelsStaticMetricsQueryOptions } from "./local-models-static-metrics-queries";
+import {
+  localModelsStaticMetricsQueryKey,
+  localModelsStaticMetricsQueryOptions,
+} from "./local-models-static-metrics-queries";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
@@ -797,6 +800,11 @@ function ComputerModels({
       });
     },
     onSuccess: (_data, options) => {
+      if (!options?.automatic) {
+        void queryClient.invalidateQueries({
+          queryKey: localModelsStaticMetricsQueryKey(tenantId, computerId),
+        });
+      }
       if (options?.reconnected && hasOwnedSource) {
         void queryClient.invalidateQueries({
           queryKey: modelSourceQueryKey(tenantId, computerId),
