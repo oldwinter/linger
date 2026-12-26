@@ -106,9 +106,10 @@ func (s *Service) IssueForUser(ctx context.Context, userID string) (*IssuedToken
 }
 
 func (s *Service) resolvePlanWindow(ctx context.Context, userID string, now time.Time) (plan string, exp, graceUntil time.Time, err error) {
+	maxGrace := config.EffectiveGracePeriod(s.cfg.GracePeriod)
 	if s.cfg.Mode == config.ModeSelfHosted {
 		exp = now.Add(365 * 24 * time.Hour)
-		return config.PlanSelfHosted, exp, exp.Add(s.cfg.GracePeriod), nil
+		return config.PlanSelfHosted, exp, exp.Add(maxGrace), nil
 	}
 
 	var storedPlan string
@@ -120,91 +121,197 @@ func (s *Service) resolvePlanWindow(ctx context.Context, userID string, now time
 		storedPlan = config.PlanFree
 	}
 
-	var (
-		subPlan      string
-		subStatus    string
-		periodEndStr sql.NullString
-		graceStr     sql.NullString
-	)
-	subErr := s.db.QueryRow(ctx,
-		`SELECT plan, status, current_period_end, grace_until
+	rows, subErr := s.db.Query(ctx,
+		`SELECT plan, status, current_period_end, grace_until, updated_at
 		 FROM subscriptions
 		 WHERE user_id = ?
-		 ORDER BY updated_at DESC
-		 LIMIT 1`,
+		 ORDER BY updated_at DESC`,
 		userID,
-	).Scan(&subPlan, &subStatus, &periodEndStr, &graceStr)
+	)
+	if subErr != nil {
+		return "", time.Time{}, time.Time{}, subErr
+	}
+	defer rows.Close()
 
 	defaultExp := now.Add(s.cfg.TokenTTL)
-	if subErr != nil {
-		if !errors.Is(subErr, sql.ErrNoRows) {
-			return "", time.Time{}, time.Time{}, subErr
-		}
-		return storedPlan, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
-	}
+	bestPlan := config.PlanFree
+	bestExp := defaultExp
+	bestGrace := defaultExp.Add(maxGrace)
+	rowCount := 0
 
+	for rows.Next() {
+		rowCount++
+		var (
+			subPlan      string
+			subStatus    string
+			periodEndStr sql.NullString
+			graceStr     sql.NullString
+			updatedAtStr sql.NullString
+		)
+		if scanErr := rows.Scan(&subPlan, &subStatus, &periodEndStr, &graceStr, &updatedAtStr); scanErr != nil {
+			return "", time.Time{}, time.Time{}, scanErr
+		}
+		candPlan, candExp, candGrace := evaluateEntitlementRow(subPlan, subStatus, periodEndStr, graceStr, updatedAtStr, now, defaultExp, maxGrace)
+		if entitlementPlanRank(candPlan) > entitlementPlanRank(bestPlan) ||
+			(candPlan != config.PlanFree && candPlan == bestPlan && candGrace.After(bestGrace)) {
+			bestPlan = candPlan
+			bestExp = candExp
+			bestGrace = candGrace
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	if rowCount == 0 {
+		return storedPlan, defaultExp, defaultExp.Add(maxGrace), nil
+	}
+	return bestPlan, bestExp, bestGrace, nil
+}
+
+func entitlementPlanRank(plan string) int {
+	switch plan {
+	case config.PlanSelfHosted:
+		return 3
+	case config.PlanCompanionPro:
+		return 2
+	case config.PlanCompanionSync:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isBoundedPeriodEnd(periodEnd, now, updatedAt time.Time, hasUpdatedAt bool) bool {
+	if periodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
+		return false
+	}
+	if hasUpdatedAt && periodEnd.After(updatedAt.Add(config.MaxSubscriptionPeriodHorizon)) {
+		return false
+	}
+	return true
+}
+
+func clampGraceWindow(rawGrace, now, periodEnd time.Time, hasPeriodEnd bool, updatedAt time.Time, hasUpdatedAt bool, maxGrace time.Duration) time.Time {
+	capped := rawGrace
+	if hasPeriodEnd {
+		if periodEnd.After(now) {
+			bound := periodEnd.Add(maxGrace)
+			if capped.After(bound) {
+				capped = bound
+			}
+			return capped
+		}
+		anchor := periodEnd
+		if hasUpdatedAt && updatedAt.After(anchor) {
+			anchor = updatedAt
+		}
+		bound := anchor.Add(maxGrace)
+		if capped.After(bound) {
+			capped = bound
+		}
+		if nowBound := now.Add(maxGrace); capped.After(nowBound) {
+			capped = nowBound
+		}
+		return capped
+	}
+	if hasUpdatedAt {
+		bound := updatedAt.Add(maxGrace)
+		if capped.After(bound) {
+			capped = bound
+		}
+	}
+	if nowBound := now.Add(maxGrace); capped.After(nowBound) {
+		capped = nowBound
+	}
+	return capped
+}
+
+func evaluateEntitlementRow(subPlan, subStatus string, periodEndStr, graceStr, updatedAtStr sql.NullString, now, defaultExp time.Time, maxGrace time.Duration) (string, time.Time, time.Time) {
 	periodEnd, hasPeriodEnd := parseOptionalTime(periodEndStr)
 	subGrace, hasGrace := parseOptionalTime(graceStr)
-	if !config.IsValidPlan(subPlan) {
-		subPlan = config.PlanFree
+	updatedAt, hasUpdatedAt := parseOptionalTime(updatedAtStr)
+	if !config.IsValidPlan(subPlan) || subPlan == config.PlanFree {
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
+	}
+	if hasPeriodEnd && !isBoundedPeriodEnd(periodEnd, now, updatedAt, hasUpdatedAt) {
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
 	}
 
 	switch subStatus {
 	case "active", "trialing":
 		if hasPeriodEnd {
 			if periodEnd.After(now) {
-				graceUntil = periodEnd.Add(s.cfg.GracePeriod)
-				if hasGrace && subGrace.After(graceUntil) {
-					graceUntil = subGrace
+				graceUntil := periodEnd.Add(maxGrace)
+				if hasGrace {
+					clamped := clampGraceWindow(subGrace, now, periodEnd, true, updatedAt, hasUpdatedAt, maxGrace)
+					if clamped.After(graceUntil) {
+						graceUntil = clamped
+					}
 				}
-				return subPlan, periodEnd, graceUntil, nil
+				return subPlan, periodEnd, graceUntil
 			}
 			// Period has elapsed even if the subscription row status is still
-			// active/trialing (e.g. prepaid redeem codes): honor only the grace
-			// window and never mint a fresh active TTL past expiry.
-			graceEnd := periodEnd.Add(s.cfg.GracePeriod)
+			// active/trialing (e.g. prepaid redeem codes): honor only the bounded
+			// grace window and never mint a fresh active TTL past expiry.
+			graceEnd := periodEnd.Add(maxGrace)
 			if hasGrace {
-				graceEnd = subGrace
+				graceEnd = clampGraceWindow(subGrace, now, periodEnd, true, updatedAt, hasUpdatedAt, maxGrace)
 			}
 			if graceEnd.After(now) {
 				expTime := periodEnd
 				if expTime.Unix() >= now.Unix() {
 					expTime = now.Add(-time.Second)
 				}
-				return subPlan, expTime, graceEnd, nil
+				return subPlan, expTime, graceEnd
 			}
-			return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
+			return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
 		}
 		if hasGrace {
-			if subGrace.After(now) {
-				return subPlan, now.Add(-time.Second), subGrace, nil
+			graceEnd := clampGraceWindow(subGrace, now, time.Time{}, false, updatedAt, hasUpdatedAt, maxGrace)
+			if graceEnd.After(now) {
+				return subPlan, now.Add(-time.Second), graceEnd
 			}
-			return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
+			return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
 		}
 		// Never treat an active/trialing cloud subscription without a bounded
 		// current_period_end or grace_until as permanently valid.
-		return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
-	case "past_due", "canceled", "cancelled":
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
+	case "past_due":
 		if hasPeriodEnd && periodEnd.After(now) {
-			graceEnd := periodEnd.Add(s.cfg.GracePeriod)
+			graceEnd := periodEnd.Add(maxGrace)
 			if hasGrace {
-				graceEnd = subGrace
+				graceEnd = clampGraceWindow(subGrace, now, periodEnd, true, updatedAt, hasUpdatedAt, maxGrace)
 			}
 			if graceEnd.Before(periodEnd) {
 				graceEnd = periodEnd
 			}
-			return subPlan, periodEnd, graceEnd, nil
+			return subPlan, periodEnd, graceEnd
 		}
-		if hasGrace && subGrace.After(now) {
-			expTime := periodEnd
-			if !hasPeriodEnd || expTime.IsZero() || expTime.Unix() >= now.Unix() {
-				expTime = now.Add(-time.Second)
+		if hasGrace {
+			graceEnd := clampGraceWindow(subGrace, now, periodEnd, hasPeriodEnd, updatedAt, hasUpdatedAt, maxGrace)
+			if graceEnd.After(now) {
+				expTime := periodEnd
+				if !hasPeriodEnd || expTime.IsZero() || expTime.Unix() >= now.Unix() {
+					expTime = now.Add(-time.Second)
+				}
+				return subPlan, expTime, graceEnd
 			}
-			return subPlan, expTime, subGrace, nil
 		}
-		return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
+	case "canceled", "cancelled":
+		if hasPeriodEnd && periodEnd.After(now) {
+			return subPlan, periodEnd, periodEnd
+		}
+		if !hasPeriodEnd && hasGrace {
+			graceEnd := clampGraceWindow(subGrace, now, time.Time{}, false, updatedAt, hasUpdatedAt, maxGrace)
+			if graceEnd.After(now) {
+				return subPlan, now.Add(-time.Second), graceEnd
+			}
+		}
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
 	default:
-		return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
+		// paused, disputed, refunded, expired, or unknown statuses fail closed.
+		return config.PlanFree, defaultExp, defaultExp.Add(maxGrace)
 	}
 }
 

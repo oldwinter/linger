@@ -28,7 +28,28 @@ const (
 	BlobBackendS3    = "s3"
 
 	DefaultGraceDays = 14
+
+	// MaxSubscriptionPeriodHorizon bounds the furthest current_period_end
+	// accepted from a billing webhook or honored during cloud enforcement
+	// (annual plan plus renewal buffer; rejects far-future timestamps such as 2999).
+	MaxSubscriptionPeriodHorizon = 400 * 24 * time.Hour
+
+	// MaxGracePeriod caps the maximum offline/billing grace window beyond a
+	// subscription period end (or row update timestamp when period has elapsed).
+	MaxGracePeriod = 30 * 24 * time.Hour
 )
+
+// EffectiveGracePeriod returns grace bounded to (0, MaxGracePeriod], falling
+// back to DefaultGraceDays when unset or non-positive.
+func EffectiveGracePeriod(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		grace = DefaultGraceDays * 24 * time.Hour
+	}
+	if grace > MaxGracePeriod {
+		return MaxGracePeriod
+	}
+	return grace
+}
 
 // PlanQuota defines resource limits and feature gates for a subscription tier.
 // Negative values (-1) represent unlimited allowance.
@@ -288,9 +309,7 @@ func (c *Config) Validate() error {
 	if len(c.Quotas) == 0 {
 		c.Quotas = DefaultQuotas()
 	}
-	if c.GracePeriod <= 0 {
-		c.GracePeriod = DefaultGraceDays * 24 * time.Hour
-	}
+	c.GracePeriod = EffectiveGracePeriod(c.GracePeriod)
 	if c.TokenTTL <= 0 {
 		c.TokenTTL = 24 * time.Hour
 	}

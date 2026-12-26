@@ -31,9 +31,7 @@ type LemonSqueezyProvider struct {
 
 // NewLemonSqueezyProvider constructs a LemonSqueezyProvider.
 func NewLemonSqueezyProvider(cfg config.BillingConfig, gracePeriod time.Duration) *LemonSqueezyProvider {
-	if gracePeriod <= 0 {
-		gracePeriod = config.DefaultGraceDays * 24 * time.Hour
-	}
+	gracePeriod = config.EffectiveGracePeriod(gracePeriod)
 	variantPlans := make(map[string]string, len(cfg.LemonSqueezyVariantPlans))
 	planVariants := make(map[string]string, len(cfg.LemonSqueezyVariantPlans))
 	for variant, plan := range cfg.LemonSqueezyVariantPlans {
@@ -120,17 +118,41 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 			CustomData map[string]string `json:"custom_data"`
 		} `json:"meta"`
 		Data struct {
+			Type       string `json:"type"`
 			ID         string `json:"id"`
 			Attributes struct {
 				Status         string          `json:"status"`
+				Resolution     string          `json:"resolution"`
+				Outcome        string          `json:"outcome"`
 				SubscriptionID json.RawMessage `json:"subscription_id"`
+				OrderID        json.RawMessage `json:"order_id"`
+				CustomerID     json.RawMessage `json:"customer_id"`
 				VariantID      json.RawMessage `json:"variant_id"`
 				RenewsAt       string          `json:"renews_at"`
 				EndsAt         string          `json:"ends_at"`
 				TrialEndsAt    string          `json:"trial_ends_at"`
 				UpdatedAt      string          `json:"updated_at"`
+				CreatedAt      string          `json:"created_at"`
 				Refunded       *bool           `json:"refunded"`
+				RefundedAmount int64           `json:"refunded_amount"`
 			} `json:"attributes"`
+			Relationships struct {
+				Subscription struct {
+					Data struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				} `json:"subscription"`
+				Order struct {
+					Data struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				} `json:"order"`
+				Customer struct {
+					Data struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				} `json:"customer"`
+			} `json:"relationships"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -140,12 +162,42 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 		return nil, fmt.Errorf("%w: missing event_name or data.id", ErrInvalidWebhookPayload)
 	}
 
-	externalID := strings.TrimSpace(rawJSONToString(payload.Data.Attributes.SubscriptionID))
-	if externalID == "" {
-		externalID = payload.Data.ID
+	evLower := strings.ToLower(strings.TrimSpace(payload.Meta.EventName))
+	attr := payload.Data.Attributes
+
+	subscriptionID := strings.TrimSpace(rawJSONToString(attr.SubscriptionID))
+	if subscriptionID == "" {
+		subscriptionID = strings.TrimSpace(payload.Data.Relationships.Subscription.Data.ID)
+	}
+	if subscriptionID == "" && isLemonSqueezySubscriptionResourceEvent(evLower) {
+		subscriptionID = strings.TrimSpace(payload.Data.ID)
 	}
 
-	variantID := strings.TrimSpace(rawJSONToString(payload.Data.Attributes.VariantID))
+	orderID := strings.TrimSpace(rawJSONToString(attr.OrderID))
+	if orderID == "" {
+		orderID = strings.TrimSpace(payload.Data.Relationships.Order.Data.ID)
+	}
+	if orderID == "" && strings.HasPrefix(evLower, "order_") {
+		orderID = strings.TrimSpace(payload.Data.ID)
+	}
+
+	var invoiceID string
+	switch evLower {
+	case "subscription_payment_success", "subscription_payment_recovered", "subscription_payment_failed", "subscription_payment_refunded":
+		invoiceID = strings.TrimSpace(payload.Data.ID)
+	}
+
+	customerID := strings.TrimSpace(rawJSONToString(attr.CustomerID))
+	if customerID == "" {
+		customerID = strings.TrimSpace(payload.Data.Relationships.Customer.Data.ID)
+	}
+
+	externalID := subscriptionID
+	if externalID == "" {
+		externalID = strings.TrimSpace(payload.Data.ID)
+	}
+
+	variantID := strings.TrimSpace(rawJSONToString(attr.VariantID))
 	plan := resolvePaidPlan(p.variantPlans, variantID)
 
 	eventID := strings.TrimSpace(payload.Meta.WebhookID)
@@ -157,32 +209,51 @@ func (p *LemonSqueezyProvider) ParseAndVerifyWebhook(_ context.Context, headers 
 		eventID = payload.Meta.EventName + ":" + payload.Data.ID + ":" + hex.EncodeToString(sum[:8])
 	}
 
-	status, ignored := classifyLemonSqueezyEvent(payload.Meta.EventName, payload.Data.Attributes.Status, payload.Data.Attributes.Refunded)
+	status, ignored, isTransition, disputeWon := classifyLemonSqueezyEvent(
+		payload.Meta.EventName,
+		attr.Status,
+		attr.Resolution,
+		attr.Outcome,
+		attr.Refunded,
+		attr.RefundedAmount,
+	)
 	if !ignored && status == "active" && variantID != "" && plan == "" {
 		status = "ignored"
 		ignored = true
 	}
 
-	periodEnd := parseTimestampPtr(payload.Data.Attributes.RenewsAt)
+	eventTime := parseTimestampPtr(attr.UpdatedAt)
+	if eventTime == nil {
+		eventTime = parseTimestampPtr(attr.CreatedAt)
+	}
+
+	periodEnd := parseTimestampPtr(attr.RenewsAt)
 	if periodEnd == nil {
-		periodEnd = parseTimestampPtr(payload.Data.Attributes.EndsAt)
+		periodEnd = parseTimestampPtr(attr.EndsAt)
 	}
 	if periodEnd == nil {
-		periodEnd = parseTimestampPtr(payload.Data.Attributes.TrialEndsAt)
+		periodEnd = parseTimestampPtr(attr.TrialEndsAt)
 	}
 	graceUntil := computeWebhookGraceUntil(status, periodEnd, p.gracePeriod)
 
 	return &WebhookEvent{
-		Provider:         p.Name(),
-		EventID:          eventID,
-		EventType:        payload.Meta.EventName,
-		UserID:           strings.TrimSpace(payload.Meta.CustomData["user_id"]),
-		ExternalID:       externalID,
-		Plan:             plan,
-		Status:           status,
-		Ignored:          ignored,
-		CurrentPeriodEnd: periodEnd,
-		GraceUntil:       graceUntil,
+		Provider:          p.Name(),
+		EventID:           eventID,
+		EventType:         payload.Meta.EventName,
+		EventTime:         eventTime,
+		UserID:            strings.TrimSpace(payload.Meta.CustomData["user_id"]),
+		ExternalID:        externalID,
+		SubscriptionID:    subscriptionID,
+		CustomerID:        customerID,
+		InvoiceID:         invoiceID,
+		OrderID:           orderID,
+		Plan:              plan,
+		Status:            status,
+		Ignored:           ignored,
+		IsStateTransition: isTransition,
+		DisputeWon:        disputeWon,
+		CurrentPeriodEnd:  periodEnd,
+		GraceUntil:        graceUntil,
 		Metadata: map[string]string{
 			"variant_id": variantID,
 		},
@@ -197,49 +268,101 @@ func (p *LemonSqueezyProvider) RedeemCode(_ context.Context, _ RedeemRequest) (*
 	return nil, ErrUnsupportedOperation
 }
 
-func classifyLemonSqueezyEvent(eventName, attrStatus string, refunded *bool) (string, bool) {
+func isLemonSqueezySubscriptionResourceEvent(ev string) bool {
+	switch ev {
+	case "subscription_created",
+		"subscription_updated",
+		"subscription_resumed",
+		"subscription_unpaused",
+		"subscription_plan_changed",
+		"subscription_paused",
+		"subscription_cancelled",
+		"subscription_expired":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyLemonSqueezyEvent(eventName, attrStatus, resolution, outcome string, refunded *bool, refundedAmount int64) (status string, ignored bool, isTransition bool, disputeWon bool) {
 	ev := strings.ToLower(strings.TrimSpace(eventName))
 	st := strings.ToLower(strings.TrimSpace(attrStatus))
+	res := strings.ToLower(strings.TrimSpace(resolution))
+	out := strings.ToLower(strings.TrimSpace(outcome))
 
 	switch ev {
-	case "subscription_created", "subscription_updated", "subscription_resumed", "subscription_unpaused":
+	case "subscription_created":
 		switch st {
 		case "active", "on_trial":
-			return "active", false
+			return "active", false, false, false
 		case "past_due", "unpaid":
-			return "past_due", false
+			return "past_due", false, false, false
 		case "paused":
-			return "paused", false
+			return "paused", false, false, false
 		case "cancelled", "canceled":
-			return "canceled", false
+			return "canceled", false, false, false
 		case "expired":
-			return "expired", false
+			return "expired", false, false, false
 		default:
-			return "ignored", true
+			return "ignored", true, false, false
+		}
+	case "subscription_updated", "subscription_resumed", "subscription_unpaused", "subscription_plan_changed":
+		switch st {
+		case "active", "on_trial":
+			return "active", false, false, false
+		case "past_due", "unpaid":
+			return "past_due", false, true, false
+		case "paused":
+			return "paused", false, true, false
+		case "cancelled", "canceled":
+			return "canceled", false, true, false
+		case "expired":
+			return "expired", false, true, false
+		default:
+			return "ignored", true, false, false
 		}
 	case "subscription_payment_success", "subscription_payment_recovered":
 		if refunded != nil && *refunded {
-			return "ignored", true
+			return "ignored", true, false, false
 		}
-		if st != "" && st != "paid" && st != "active" && st != "on_trial" {
-			return "ignored", true
+		// Require explicit paid/active status; empty status must not activate.
+		if st != "paid" && st != "active" && st != "on_trial" {
+			return "ignored", true, false, false
 		}
-		return "active", false
+		return "active", false, true, false
 	case "subscription_payment_failed":
-		return "past_due", false
+		return "past_due", false, true, false
 	case "subscription_paused":
-		return "paused", false
+		return "paused", false, true, false
 	case "subscription_cancelled":
-		return "canceled", false
+		return "canceled", false, true, false
 	case "subscription_expired":
-		return "expired", false
+		return "expired", false, true, false
 	case "order_refunded", "subscription_payment_refunded":
-		if refunded != nil && !*refunded {
-			return "ignored", true
+		// Strict fail-closed policy: both full and partial refunds revoke access.
+		if (refunded != nil && *refunded) ||
+			st == "refunded" ||
+			st == "partial_refund" ||
+			st == "partially_refunded" ||
+			refundedAmount > 0 {
+			return "refunded", false, true, false
 		}
-		return "refunded", false
+		if refunded == nil && st != "paid" && st != "pending" {
+			return "refunded", false, true, false
+		}
+		return "ignored", true, false, false
+	case "dispute_created":
+		return "disputed", false, true, false
+	case "dispute_resolved":
+		won := (st == "won" || res == "won" || out == "won") &&
+			st != "lost" && res != "lost" && out != "lost" &&
+			st != "refunded" && res != "refunded" && out != "refunded"
+		if won {
+			return "active", false, true, true
+		}
+		return "refunded", false, true, false
 	default:
-		return "ignored", true
+		return "ignored", true, false, false
 	}
 }
 

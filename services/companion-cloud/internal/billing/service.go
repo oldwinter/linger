@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -122,101 +123,6 @@ func (s *Service) Redeem(ctx context.Context, userID, code string) (*RedeemResul
 	return s.redeem.RedeemCode(ctx, RedeemRequest{UserID: userID, Code: code})
 }
 
-type subscriptionUpsert struct {
-	ID               string
-	UserID           string
-	Provider         string
-	ExternalID       string
-	Plan             string
-	Status           string
-	CurrentPeriodEnd any
-	GraceUntil       any
-	MetadataJSON     string
-	Now              string
-}
-
-func upsertSubscriptionTx(ctx context.Context, tx *storage.Tx, rec subscriptionUpsert) error {
-	_, err := tx.Exec(ctx,
-		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, metadata_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(provider, external_id) DO UPDATE SET
-		   plan = excluded.plan,
-		   status = excluded.status,
-		   current_period_end = COALESCE(excluded.current_period_end, subscriptions.current_period_end),
-		   grace_until = COALESCE(excluded.grace_until, subscriptions.grace_until),
-		   metadata_json = excluded.metadata_json,
-		   updated_at = excluded.updated_at`,
-		rec.ID, rec.UserID, rec.Provider, rec.ExternalID, rec.Plan, rec.Status,
-		rec.CurrentPeriodEnd, rec.GraceUntil, rec.MetadataJSON, rec.Now, rec.Now,
-	)
-	return err
-}
-
-type existingSubscription struct {
-	ID               string
-	UserID           string
-	ExternalID       string
-	Plan             string
-	Status           string
-	CurrentPeriodEnd *time.Time
-	GraceUntil       *time.Time
-}
-
-func loadSubscriptionByExternalTx(ctx context.Context, tx *storage.Tx, provider, externalID string) (*existingSubscription, bool, error) {
-	if strings.TrimSpace(externalID) == "" {
-		return nil, false, nil
-	}
-	var (
-		rec          existingSubscription
-		periodEndStr sql.NullString
-		graceStr     sql.NullString
-	)
-	err := tx.QueryRow(ctx,
-		`SELECT id, user_id, external_id, plan, status, current_period_end, grace_until
-		 FROM subscriptions
-		 WHERE provider = ? AND external_id = ?`,
-		provider, externalID,
-	).Scan(&rec.ID, &rec.UserID, &rec.ExternalID, &rec.Plan, &rec.Status, &periodEndStr, &graceStr)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	rec.CurrentPeriodEnd = parseNullTime(periodEndStr)
-	rec.GraceUntil = parseNullTime(graceStr)
-	return &rec, true, nil
-}
-
-func loadLatestUserSubscriptionByProviderTx(ctx context.Context, tx *storage.Tx, userID, provider string) (*existingSubscription, bool, error) {
-	var (
-		rec          existingSubscription
-		periodEndStr sql.NullString
-		graceStr     sql.NullString
-	)
-	err := tx.QueryRow(ctx,
-		`SELECT id, user_id, external_id, plan, status, current_period_end, grace_until
-		 FROM subscriptions
-		 WHERE user_id = ? AND provider = ?
-		 ORDER BY updated_at DESC
-		 LIMIT 1`,
-		userID, provider,
-	).Scan(&rec.ID, &rec.UserID, &rec.ExternalID, &rec.Plan, &rec.Status, &periodEndStr, &graceStr)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	rec.CurrentPeriodEnd = parseNullTime(periodEndStr)
-	rec.GraceUntil = parseNullTime(graceStr)
-	return &rec, true, nil
-}
-
-func isImmediateRevocationStatus(status string) bool {
-	return status == "refunded" || status == "expired"
-}
-
 func hasExplicitCatalogItemID(metadata map[string]string) bool {
 	if len(metadata) == 0 {
 		return false
@@ -240,10 +146,16 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 	payloadHash := hex.EncodeToString(payloadSum[:])
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
+	maxGrace := config.EffectiveGracePeriod(s.cfg.GracePeriod)
+	eventAt := now
+	if event.EventTime != nil {
+		eventAt = event.EventTime.UTC()
+	}
 
 	var (
-		duplicate bool
-		ignored   = event.Ignored
+		duplicate        bool
+		ignored          = event.Ignored
+		pendingTombstone *revocationTombstone
 	)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
 		eventRowID, err := randomHexID("evt_")
@@ -267,36 +179,56 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 			return nil
 		}
 
-		existing, foundExisting, err := loadSubscriptionByExternalTx(ctx, tx, event.Provider, event.ExternalID)
+		existing, foundExisting, err := resolveSubscriptionForEventTx(ctx, tx, event)
 		if err != nil {
 			return err
 		}
 
 		userID := strings.TrimSpace(event.UserID)
-		if userID == "" && foundExisting {
+		if foundExisting {
+			if userID != "" && existing.UserID != userID {
+				return ErrSubscriptionOwnershipMismatch
+			}
 			userID = existing.UserID
 		}
-		if foundExisting && userID != "" && existing.UserID != userID {
-			ignored = true
-			event.Ignored = true
-			return nil
-		}
-		if userID == "" {
-			ignored = true
-			event.Ignored = true
-			return nil
+
+		// Never silently swallow unresolved state-transition or refund/dispute
+		// events into billing_events: return a retryable error without committing
+		// billing_events, and record a tombstone for explicit subscription
+		// revocations so a late-arriving creation event cannot activate it.
+		if !foundExisting && (event.IsStateTransition || event.Status == "refunded" || event.Status == "disputed") {
+			if event.Status == "active" && !event.DisputeWon {
+				// E.g. LemonSqueezy subscription_payment_success for a free/unknown user
+				// without an existing subscription fails closed without creating a row.
+				if event.Plan == "" || event.CurrentPeriodEnd == nil {
+					if strings.TrimSpace(event.SubscriptionID) != "" {
+						return ErrUnresolvedWebhookTarget
+					}
+					ignored = true
+					event.Ignored = true
+					return nil
+				}
+			} else {
+				if strings.TrimSpace(event.SubscriptionID) != "" && isTombstoneStatus(event.Status) {
+					pendingTombstone = &revocationTombstone{
+						Provider:   event.Provider,
+						ExternalID: strings.TrimSpace(event.SubscriptionID),
+						Status:     event.Status,
+						EventID:    event.EventID,
+						EventAt:    eventAt,
+					}
+				}
+				return ErrUnresolvedWebhookTarget
+			}
 		}
 
-		// Refund and expiry webhooks (such as Stripe charge.refunded or
-		// LemonSqueezy order_refunded) often carry a charge/order ID instead of
-		// the subscription ID. Resolve the account's latest subscription for
-		// the same provider so revocation updates the active row rather than
-		// leaving it active or inserting an orphan row.
-		if !foundExisting && isImmediateRevocationStatus(event.Status) {
-			existing, foundExisting, err = loadLatestUserSubscriptionByProviderTx(ctx, tx, userID, event.Provider)
-			if err != nil {
-				return err
+		if userID == "" {
+			if isImmediateRevocationStatus(event.Status) || event.Status == "disputed" {
+				return ErrUnresolvedWebhookTarget
 			}
+			ignored = true
+			event.Ignored = true
+			return nil
 		}
 
 		metaBytes, _ := json.Marshal(event.Metadata)
@@ -304,8 +236,124 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 			metaBytes = []byte("{}")
 		}
 
+		if foundExisting {
+			// If this is a retry of a previously tombstoned pre-activation
+			// revocation after the creation event materialized the row in
+			// revoked state, confirm idempotently and clear the tombstone.
+			if tomb, hasTomb, tombErr := loadTombstoneTx(ctx, tx, event.Provider, existing.ExternalID); tombErr != nil {
+				return tombErr
+			} else if hasTomb {
+				if tomb.EventID == event.EventID {
+					if err := deleteTombstoneTx(ctx, tx, event.Provider, existing.ExternalID); err != nil {
+						return err
+					}
+					nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
+					if _, err := tx.Exec(ctx,
+						`UPDATE subscriptions
+						 SET metadata_json = ?,
+						     last_event_at = ?,
+						     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+						     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+						     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+						     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+						     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+						     updated_at = ?
+						 WHERE id = ? AND user_id = ?`,
+						string(metaBytes), nextEventAt,
+						event.CustomerID, event.InvoiceID, event.ChargeID, event.PaymentIntentID, event.OrderID,
+						nowStr, existing.ID, userID,
+					); err != nil {
+						return err
+					}
+					return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
+				}
+				if event.Status == "active" || event.Status == "past_due" {
+					ignored = true
+					event.Ignored = true
+					return nil
+				}
+			}
+
+			// Sticky terminal states: refunded and expired rows can never be
+			// resurrected by subsequent active/past_due/canceled/paused events.
+			if isTerminalSubscriptionStatus(existing.Status) {
+				ignored = true
+				event.Ignored = true
+				return nil
+			}
+
+			// Disputed rows can only be resolved to refunded (dispute lost) or
+			// restored to active by an explicit won dispute_resolved event.
+			if existing.Status == "disputed" && event.Status != "refunded" && !(event.Status == "active" && event.DisputeWon) {
+				ignored = true
+				event.Ignored = true
+				return nil
+			}
+
+			// Reject stale/out-of-order events whose provider timestamp is older
+			// than the last applied event on this subscription. Always allow
+			// fail-closed refund/dispute revocations through.
+			if existing.LastEventAt != nil && event.EventTime != nil && event.EventTime.Before(*existing.LastEventAt) {
+				if event.Status != "refunded" && event.Status != "disputed" {
+					ignored = true
+					event.Ignored = true
+					return nil
+				}
+			}
+		}
+
 		switch event.Status {
 		case "active":
+			targetExternalID := event.ExternalID
+			if foundExisting {
+				targetExternalID = existing.ExternalID
+			} else if strings.TrimSpace(event.SubscriptionID) != "" {
+				targetExternalID = strings.TrimSpace(event.SubscriptionID)
+			}
+
+			// Check for a pre-activation revocation tombstone before creating a
+			// new subscription row so out-of-order creation never resurrects it.
+			if !foundExisting {
+				tomb, hasTomb, tombErr := loadTombstoneTx(ctx, tx, event.Provider, targetExternalID)
+				if tombErr != nil {
+					return tombErr
+				}
+				if hasTomb {
+					subID, err := randomHexID("sub_")
+					if err != nil {
+						return err
+					}
+					tombAt := tomb.EventAt
+					if tombAt.IsZero() {
+						tombAt = now
+					}
+					if err := upsertSubscriptionTx(ctx, tx, subscriptionUpsert{
+						ID:                    subID,
+						UserID:                userID,
+						Provider:              event.Provider,
+						ExternalID:            targetExternalID,
+						Plan:                  config.PlanFree,
+						Status:                tomb.Status,
+						CurrentPeriodEnd:      nil,
+						GraceUntil:            nil,
+						MetadataJSON:          string(metaBytes),
+						LastEventAt:           tombAt.UTC().Format(time.RFC3339Nano),
+						ProviderCustomerID:    event.CustomerID,
+						LatestInvoiceID:       event.InvoiceID,
+						LatestChargeID:        event.ChargeID,
+						LatestPaymentIntentID: event.PaymentIntentID,
+						LatestOrderID:         event.OrderID,
+						Now:                   nowStr,
+					}); err != nil && !errors.Is(err, errTerminalSubscriptionConflict) {
+						return err
+					}
+					ignored = true
+					event.Ignored = true
+					event.Status = tomb.Status
+					return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
+				}
+			}
+
 			effectivePlan := event.Plan
 			if effectivePlan != "" && !isPaidCloudPlan(effectivePlan) {
 				ignored = true
@@ -331,8 +379,21 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 			}
 
 			effectivePeriodEnd := event.CurrentPeriodEnd
-			if effectivePeriodEnd == nil && foundExisting {
+			if effectivePeriodEnd != nil {
+				if effectivePeriodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
+					return fmt.Errorf("%w: current_period_end exceeds maximum subscription horizon", ErrInvalidWebhookPayload)
+				}
+				if foundExisting && existing.CurrentPeriodEnd != nil && effectivePeriodEnd.Before(*existing.CurrentPeriodEnd) {
+					// Require monotonic current_period_end on active updates.
+					ignored = true
+					event.Ignored = true
+					return nil
+				}
+			} else if foundExisting {
 				effectivePeriodEnd = existing.CurrentPeriodEnd
+				if effectivePeriodEnd != nil && effectivePeriodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
+					return fmt.Errorf("%w: current_period_end exceeds maximum subscription horizon", ErrInvalidWebhookPayload)
+				}
 			}
 			if effectivePeriodEnd == nil {
 				// Never persist an unbounded active cloud subscription.
@@ -342,9 +403,26 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				return nil
 			}
 
+			// A won dispute can only restore access if the paid period is still active.
+			if event.DisputeWon && !effectivePeriodEnd.After(now) {
+				nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
+				if _, err := tx.Exec(ctx,
+					`UPDATE subscriptions
+					 SET plan = ?, status = 'expired', current_period_end = NULL, grace_until = NULL,
+					     metadata_json = ?, last_event_at = ?, updated_at = ?
+					 WHERE id = ? AND user_id = ?`,
+					config.PlanFree, string(metaBytes), nextEventAt, nowStr, existing.ID, userID,
+				); err != nil {
+					return err
+				}
+				event.Status = "expired"
+				return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
+			}
+
+			maxGraceBound := effectivePeriodEnd.Add(maxGrace)
 			effectiveGrace := event.GraceUntil
-			if effectiveGrace == nil {
-				g := effectivePeriodEnd.Add(s.cfg.GracePeriod)
+			if effectiveGrace == nil || effectiveGrace.After(maxGraceBound) {
+				g := maxGraceBound
 				effectiveGrace = &g
 			}
 
@@ -352,54 +430,62 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 			if err != nil {
 				return err
 			}
-			targetExternalID := event.ExternalID
+			var existingLastEventAt *time.Time
 			if foundExisting {
-				targetExternalID = existing.ExternalID
+				existingLastEventAt = existing.LastEventAt
 			}
+			nextEventAt := maxEventTime(existingLastEventAt, eventAt).Format(time.RFC3339Nano)
 			if err := upsertSubscriptionTx(ctx, tx, subscriptionUpsert{
-				ID:               subID,
-				UserID:           userID,
-				Provider:         event.Provider,
-				ExternalID:       targetExternalID,
-				Plan:             effectivePlan,
-				Status:           "active",
-				CurrentPeriodEnd: effectivePeriodEnd.UTC().Format(time.RFC3339Nano),
-				GraceUntil:       effectiveGrace.UTC().Format(time.RFC3339Nano),
-				MetadataJSON:     string(metaBytes),
-				Now:              nowStr,
+				ID:                    subID,
+				UserID:                userID,
+				Provider:              event.Provider,
+				ExternalID:            targetExternalID,
+				Plan:                  effectivePlan,
+				Status:                "active",
+				CurrentPeriodEnd:      effectivePeriodEnd.UTC().Format(time.RFC3339Nano),
+				GraceUntil:            effectiveGrace.UTC().Format(time.RFC3339Nano),
+				MetadataJSON:          string(metaBytes),
+				LastEventAt:           nextEventAt,
+				ProviderCustomerID:    event.CustomerID,
+				LatestInvoiceID:       event.InvoiceID,
+				LatestChargeID:        event.ChargeID,
+				LatestPaymentIntentID: event.PaymentIntentID,
+				LatestOrderID:         event.OrderID,
+				Now:                   nowStr,
 			}); err != nil {
+				if errors.Is(err, errTerminalSubscriptionConflict) {
+					ignored = true
+					event.Ignored = true
+					return nil
+				}
 				return err
 			}
 			event.Plan = effectivePlan
 			event.CurrentPeriodEnd = effectivePeriodEnd
 			event.GraceUntil = effectiveGrace
-
-			effectiveUserPlan := config.PlanFree
-			if effectivePeriodEnd.After(now) || effectiveGrace.After(now) {
-				effectiveUserPlan = effectivePlan
-			}
-			_, err = tx.Exec(ctx,
-				`UPDATE users SET plan = ?, updated_at = ? WHERE id = ?`,
-				effectiveUserPlan, nowStr, userID,
-			)
-			return err
+			return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
 
 		case "past_due", "canceled":
 			if !foundExisting {
-				// Non-activating failure/cancellation webhooks must never create
-				// a paid subscription or grant grace access to a free account.
+				// Non-activating creation events (e.g. subscription.created with
+				// canceled/past_due) must never create a paid subscription.
 				ignored = true
 				event.Ignored = true
 				return nil
 			}
+			// Always preserve existing.Plan on non-active events; never allow a
+			// payment failure or cancellation webhook to upgrade the plan tier.
 			effectivePlan := existing.Plan
-			if isPaidCloudPlan(event.Plan) {
-				effectivePlan = event.Plan
+			effectivePeriodEnd := existing.CurrentPeriodEnd
+			if event.CurrentPeriodEnd != nil {
+				if event.CurrentPeriodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
+					return fmt.Errorf("%w: current_period_end exceeds maximum subscription horizon", ErrInvalidWebhookPayload)
+				}
+				if effectivePeriodEnd == nil || event.CurrentPeriodEnd.Before(*effectivePeriodEnd) {
+					effectivePeriodEnd = event.CurrentPeriodEnd
+				}
 			}
-			effectivePeriodEnd := event.CurrentPeriodEnd
-			if effectivePeriodEnd == nil {
-				effectivePeriodEnd = existing.CurrentPeriodEnd
-			}
+
 			var effectiveGrace *time.Time
 			if event.Status == "canceled" {
 				if effectivePeriodEnd != nil {
@@ -412,8 +498,12 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				} else if existing.GraceUntil != nil {
 					effectiveGrace = existing.GraceUntil
 				} else if effectivePeriodEnd != nil {
-					g := effectivePeriodEnd.Add(s.cfg.GracePeriod)
+					g := effectivePeriodEnd.Add(maxGrace)
 					effectiveGrace = &g
+				}
+				if effectiveGrace != nil {
+					clamped := clampBillingGrace(*effectiveGrace, now, effectivePeriodEnd, &now, maxGrace)
+					effectiveGrace = &clamped
 				}
 			}
 
@@ -424,24 +514,27 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 			if effectiveGrace != nil {
 				graceUntilVal = effectiveGrace.UTC().Format(time.RFC3339Nano)
 			}
+			nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
 			if _, err := tx.Exec(ctx,
 				`UPDATE subscriptions
-				 SET plan = ?, status = ?, current_period_end = ?, grace_until = ?, metadata_json = ?, updated_at = ?
-				 WHERE id = ?`,
-				effectivePlan, event.Status, periodEndVal, graceUntilVal, string(metaBytes), nowStr, existing.ID,
+				 SET plan = ?, status = ?, current_period_end = ?, grace_until = ?, metadata_json = ?,
+				     last_event_at = ?,
+				     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+				     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+				     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+				     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+				     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+				     updated_at = ?
+				 WHERE id = ? AND user_id = ?`,
+				effectivePlan, event.Status, periodEndVal, graceUntilVal, string(metaBytes),
+				nextEventAt,
+				event.CustomerID, event.InvoiceID, event.ChargeID, event.PaymentIntentID, event.OrderID,
+				nowStr, existing.ID, userID,
 			); err != nil {
 				return err
 			}
-
-			effectiveUserPlan := config.PlanFree
-			if (effectivePeriodEnd != nil && effectivePeriodEnd.After(now)) || (effectiveGrace != nil && effectiveGrace.After(now)) {
-				effectiveUserPlan = effectivePlan
-			}
-			_, err = tx.Exec(ctx,
-				`UPDATE users SET plan = ?, updated_at = ? WHERE id = ?`,
-				effectiveUserPlan, nowStr, userID,
-			)
-			return err
+			event.Plan = effectivePlan
+			return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
 
 		case "paused":
 			if !foundExisting {
@@ -449,19 +542,47 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				event.Ignored = true
 				return nil
 			}
+			nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
 			if _, err := tx.Exec(ctx,
 				`UPDATE subscriptions
-				 SET status = 'paused', metadata_json = ?, updated_at = ?
-				 WHERE id = ?`,
-				string(metaBytes), nowStr, existing.ID,
+				 SET status = 'paused', metadata_json = ?, last_event_at = ?,
+				     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+				     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+				     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+				     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+				     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+				     updated_at = ?
+				 WHERE id = ? AND user_id = ?`,
+				string(metaBytes), nextEventAt,
+				event.CustomerID, event.InvoiceID, event.ChargeID, event.PaymentIntentID, event.OrderID,
+				nowStr, existing.ID, userID,
 			); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx,
-				`UPDATE users SET plan = ?, updated_at = ? WHERE id = ?`,
-				config.PlanFree, nowStr, userID,
-			)
-			return err
+			return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
+
+		case "disputed":
+			if !foundExisting {
+				return ErrUnresolvedWebhookTarget
+			}
+			nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
+			if _, err := tx.Exec(ctx,
+				`UPDATE subscriptions
+				 SET status = 'disputed', metadata_json = ?, last_event_at = ?,
+				     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+				     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+				     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+				     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+				     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+				     updated_at = ?
+				 WHERE id = ? AND user_id = ?`,
+				string(metaBytes), nextEventAt,
+				event.CustomerID, event.InvoiceID, event.ChargeID, event.PaymentIntentID, event.OrderID,
+				nowStr, existing.ID, userID,
+			); err != nil {
+				return err
+			}
+			return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
 
 		case "expired", "refunded":
 			if !foundExisting {
@@ -469,19 +590,25 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				event.Ignored = true
 				return nil
 			}
+			nextEventAt := maxEventTime(existing.LastEventAt, eventAt).Format(time.RFC3339Nano)
 			if _, err := tx.Exec(ctx,
 				`UPDATE subscriptions
-				 SET plan = ?, status = ?, current_period_end = NULL, grace_until = NULL, metadata_json = ?, updated_at = ?
-				 WHERE id = ?`,
-				config.PlanFree, event.Status, string(metaBytes), nowStr, existing.ID,
+				 SET plan = ?, status = ?, current_period_end = NULL, grace_until = NULL,
+				     metadata_json = ?, last_event_at = ?,
+				     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+				     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+				     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+				     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+				     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+				     updated_at = ?
+				 WHERE id = ? AND user_id = ?`,
+				config.PlanFree, event.Status, string(metaBytes), nextEventAt,
+				event.CustomerID, event.InvoiceID, event.ChargeID, event.PaymentIntentID, event.OrderID,
+				nowStr, existing.ID, userID,
 			); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx,
-				`UPDATE users SET plan = ?, updated_at = ? WHERE id = ?`,
-				config.PlanFree, nowStr, userID,
-			)
-			return err
+			return syncUserPlanTx(ctx, tx, userID, now, maxGrace)
 
 		default:
 			ignored = true
@@ -490,6 +617,9 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 		}
 	})
 	if err != nil {
+		if pendingTombstone != nil && errors.Is(err, ErrUnresolvedWebhookTarget) {
+			_ = s.recordRevocationTombstone(ctx, *pendingTombstone, nowStr)
+		}
 		return nil, err
 	}
 
@@ -503,45 +633,77 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 	}, nil
 }
 
-// GetUserSubscription returns the latest subscription record for userID.
+// GetUserSubscription returns the effective subscription state for userID after
+// applying period and grace expiry bounds.
 func (s *Service) GetUserSubscription(ctx context.Context, userID string) (*SubscriptionStatus, error) {
 	if s.cfg.Mode == config.ModeSelfHosted {
 		return s.providers["self_hosted"].GetSubscriptionStatus(ctx, "self_hosted")
 	}
-	var (
-		provider     string
-		externalID   string
-		plan         string
-		status       string
-		periodEndStr sql.NullString
-		graceStr     sql.NullString
-	)
-	err := s.db.QueryRow(ctx,
-		`SELECT provider, external_id, plan, status, current_period_end, grace_until
+	rows, err := s.db.Query(ctx,
+		`SELECT provider, external_id, plan, status, current_period_end, grace_until, updated_at
 		 FROM subscriptions
 		 WHERE user_id = ?
-		 ORDER BY updated_at DESC
-		 LIMIT 1`,
+		 ORDER BY updated_at DESC`,
 		userID,
-	).Scan(&provider, &externalID, &plan, &status, &periodEndStr, &graceStr)
+	)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return &SubscriptionStatus{
-				Provider: "none",
-				Plan:     config.PlanFree,
-				Status:   "active",
-			}, nil
-		}
 		return nil, err
 	}
-	return &SubscriptionStatus{
-		Provider:         provider,
-		ExternalID:       externalID,
-		Plan:             plan,
-		Status:           status,
-		CurrentPeriodEnd: parseNullTime(periodEndStr),
-		GraceUntil:       parseNullTime(graceStr),
-	}, nil
+	defer rows.Close()
+
+	now := s.now().UTC()
+	maxGrace := config.EffectiveGracePeriod(s.cfg.GracePeriod)
+
+	var (
+		latest *SubscriptionStatus
+		best   *SubscriptionStatus
+	)
+	for rows.Next() {
+		var (
+			provider     string
+			externalID   string
+			plan         string
+			status       string
+			periodEndStr sql.NullString
+			graceStr     sql.NullString
+			updatedAtStr sql.NullString
+		)
+		if scanErr := rows.Scan(&provider, &externalID, &plan, &status, &periodEndStr, &graceStr, &updatedAtStr); scanErr != nil {
+			return nil, scanErr
+		}
+		periodEnd := parseNullTime(periodEndStr)
+		graceUntil := parseNullTime(graceStr)
+		updatedAt := parseNullTime(updatedAtStr)
+		effPlan, effStatus := evaluateEffectiveSubscriptionState(plan, status, periodEnd, graceUntil, updatedAt, now, maxGrace)
+		cand := &SubscriptionStatus{
+			Provider:         provider,
+			ExternalID:       externalID,
+			Plan:             effPlan,
+			Status:           effStatus,
+			CurrentPeriodEnd: periodEnd,
+			GraceUntil:       graceUntil,
+		}
+		if latest == nil {
+			latest = cand
+		}
+		if best == nil || billingPlanRank(cand.Plan) > billingPlanRank(best.Plan) {
+			best = cand
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if latest == nil {
+		return &SubscriptionStatus{
+			Provider: "none",
+			Plan:     config.PlanFree,
+			Status:   "active",
+		}, nil
+	}
+	if best != nil && best.Plan != config.PlanFree {
+		return best, nil
+	}
+	return latest, nil
 }
 
 // RegisterRoutes attaches billing endpoints to mux.
@@ -644,6 +806,10 @@ func (s *Service) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusUnauthorized, "INVALID_WEBHOOK_SIGNATURE", err.Error())
 		case errors.Is(err, ErrInvalidWebhookPayload), errors.Is(err, ErrUnsupportedOperation):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_WEBHOOK_PAYLOAD", err.Error())
+		case errors.Is(err, ErrUnresolvedWebhookTarget):
+			httpx.WriteError(w, http.StatusServiceUnavailable, "WEBHOOK_TARGET_UNRESOLVED", err.Error())
+		case errors.Is(err, ErrSubscriptionOwnershipMismatch):
+			httpx.WriteError(w, http.StatusConflict, "SUBSCRIPTION_OWNERSHIP_MISMATCH", err.Error())
 		default:
 			httpx.WriteError(w, http.StatusInternalServerError, "WEBHOOK_ERROR", err.Error())
 		}

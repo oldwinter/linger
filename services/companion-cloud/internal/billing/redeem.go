@@ -39,9 +39,7 @@ type RedeemCodeProvider struct {
 
 // NewRedeemCodeProvider constructs a RedeemCodeProvider backed by db.
 func NewRedeemCodeProvider(db *storage.DB, gracePeriod time.Duration) *RedeemCodeProvider {
-	if gracePeriod <= 0 {
-		gracePeriod = config.DefaultGraceDays * 24 * time.Hour
-	}
+	gracePeriod = config.EffectiveGracePeriod(gracePeriod)
 	return &RedeemCodeProvider{
 		db:          db,
 		gracePeriod: gracePeriod,

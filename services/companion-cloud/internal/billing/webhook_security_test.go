@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -150,33 +151,29 @@ func TestNonPaymentWebhooksNeverUpgradeFreeUsers(t *testing.T) {
 	assertNoSubscriptionRows(t, db, stripeUID)
 	assertUserPlan(t, authSvc, entSvc, stripeUID, stripeTok, config.PlanFree)
 
-	// 2. Paddle transaction.payment_failed (status: "billed").
+	// 2. Paddle transaction.payment_failed (status: "billed") fails closed with retryable
+	// unresolved-target error without committing billing_events or upgrading the free account.
 	paddleBody := []byte(fmt.Sprintf(`{
 		"event_id":"evt_pdl_failed_1",
 		"event_type":"transaction.payment_failed",
 		"data":{"id":"txn_failed_1","status":"billed","custom_data":{"user_id":%q}}
 	}`, paddleUID))
 	pdlRes, err := billSvc.HandleWebhook(ctx, "paddle", paddleHeaders(*now, paddleBody), paddleBody)
-	if err != nil {
-		t.Fatalf("paddle transaction.payment_failed returned error: %v", err)
-	}
-	if pdlRes.Processed || pdlRes.Event.Status == "active" || pdlRes.Event.Plan == config.PlanCompanionSync || pdlRes.Event.Plan == config.PlanCompanionPro {
-		t.Fatalf("paddle transaction.payment_failed must not activate free user: res=%+v event=%+v", pdlRes, pdlRes.Event)
+	if !errors.Is(err, ErrUnresolvedWebhookTarget) || pdlRes != nil {
+		t.Fatalf("paddle transaction.payment_failed expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", pdlRes, err)
 	}
 	assertNoSubscriptionRows(t, db, paddleUID)
 	assertUserPlan(t, authSvc, entSvc, paddleUID, paddleTok, config.PlanFree)
 
-	// 3. LemonSqueezy order_refunded (status: "refunded").
+	// 3. LemonSqueezy order_refunded (status: "refunded") fails closed with retryable
+	// unresolved-target error without committing billing_events or upgrading the free account.
 	lsBody := []byte(fmt.Sprintf(`{
 		"meta":{"event_name":"order_refunded","webhook_id":"wh_ls_refund_1","custom_data":{"user_id":%q}},
 		"data":{"id":"ord_refund_1","attributes":{"status":"refunded"}}
 	}`, lsUID))
 	lsRes, err := billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(lsBody), lsBody)
-	if err != nil {
-		t.Fatalf("lemon_squeezy order_refunded returned error: %v", err)
-	}
-	if lsRes.Processed || lsRes.Event.Status == "active" || lsRes.Event.Plan == config.PlanCompanionSync || lsRes.Event.Plan == config.PlanCompanionPro {
-		t.Fatalf("lemon_squeezy order_refunded must not activate free user: res=%+v event=%+v", lsRes, lsRes.Event)
+	if !errors.Is(err, ErrUnresolvedWebhookTarget) || lsRes != nil {
+		t.Fatalf("lemon_squeezy order_refunded expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", lsRes, err)
 	}
 	assertNoSubscriptionRows(t, db, lsUID)
 	assertUserPlan(t, authSvc, entSvc, lsUID, lsTok, config.PlanFree)
@@ -194,8 +191,9 @@ func TestStripeWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 	futureEnd := now.Add(30 * 24 * time.Hour).Unix()
 
 	cases := []struct {
-		name string
-		body func(uid string) string
+		name             string
+		expectUnresolved bool
+		body             func(uid string) string
 	}{
 		{
 			name: "checkout_completed_unpaid",
@@ -228,13 +226,15 @@ func TestStripeWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			},
 		},
 		{
-			name: "charge_refunded_free_user",
+			name:             "charge_refunded_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"id":"evt_s6","type":"charge.refunded","data":{"object":{"id":"ch_6","status":"succeeded","refunded":true,"metadata":{"user_id":%q}}}}`, uid)
 			},
 		},
 		{
-			name: "invoice_payment_failed_free_user",
+			name:             "invoice_payment_failed_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"id":"evt_s7","type":"invoice.payment_failed","data":{"object":{"id":"in_7","subscription":"sub_7","status":"open","metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}}`, uid)
 			},
@@ -294,7 +294,8 @@ func TestStripeWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			},
 		},
 		{
-			name: "subscription_deleted_free_user",
+			name:             "subscription_deleted_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"id":"evt_s17","type":"customer.subscription.deleted","data":{"object":{"id":"sub_17","status":"canceled","metadata":{"user_id":%q}}}}`, uid)
 			},
@@ -312,14 +313,20 @@ func TestStripeWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			uid, tok := registerFreeUser(t, authSvc, fmt.Sprintf("stripe-case-%d@example.com", i))
 			body := []byte(tc.body(uid))
 			res, err := billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, body), body)
-			if err != nil {
-				t.Fatalf("HandleWebhook error: %v", err)
-			}
-			if res.Processed {
-				t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
-			}
-			if !res.Ignored || res.Event.Status == "active" {
-				t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+			if tc.expectUnresolved {
+				if !errors.Is(err, ErrUnresolvedWebhookTarget) || res != nil {
+					t.Fatalf("expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", res, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("HandleWebhook error: %v", err)
+				}
+				if res.Processed {
+					t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
+				}
+				if !res.Ignored || res.Event.Status == "active" {
+					t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+				}
 			}
 			assertNoSubscriptionRows(t, db, uid)
 			assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanFree)
@@ -333,11 +340,13 @@ func TestPaddleWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 	futureEnd := now.Add(30 * 24 * time.Hour).Format(time.RFC3339)
 
 	cases := []struct {
-		name string
-		body func(uid string) string
+		name             string
+		expectUnresolved bool
+		body             func(uid string) string
 	}{
 		{
-			name: "transaction_payment_failed_billed",
+			name:             "transaction_payment_failed_billed",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"event_id":"evt_p1","event_type":"transaction.payment_failed","data":{"id":"txn_1","status":"billed","custom_data":{"user_id":%q}}}`, uid)
 			},
@@ -391,13 +400,15 @@ func TestPaddleWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			},
 		},
 		{
-			name: "subscription_canceled_free_user",
+			name:             "subscription_canceled_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"event_id":"evt_p10","event_type":"subscription.canceled","data":{"id":"sub_p10","status":"canceled","custom_data":{"user_id":%q}}}`, uid)
 			},
 		},
 		{
-			name: "adjustment_refund_free_user",
+			name:             "adjustment_refund_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"event_id":"evt_p11","event_type":"adjustment.created","data":{"id":"adj_11","action":"refund","status":"approved","custom_data":{"user_id":%q}}}`, uid)
 			},
@@ -415,14 +426,20 @@ func TestPaddleWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			uid, tok := registerFreeUser(t, authSvc, fmt.Sprintf("paddle-case-%d@example.com", i))
 			body := []byte(tc.body(uid))
 			res, err := billSvc.HandleWebhook(ctx, "paddle", paddleHeaders(*now, body), body)
-			if err != nil {
-				t.Fatalf("HandleWebhook error: %v", err)
-			}
-			if res.Processed {
-				t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
-			}
-			if !res.Ignored || res.Event.Status == "active" {
-				t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+			if tc.expectUnresolved {
+				if !errors.Is(err, ErrUnresolvedWebhookTarget) || res != nil {
+					t.Fatalf("expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", res, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("HandleWebhook error: %v", err)
+				}
+				if res.Processed {
+					t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
+				}
+				if !res.Ignored || res.Event.Status == "active" {
+					t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+				}
 			}
 			assertNoSubscriptionRows(t, db, uid)
 			assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanFree)
@@ -436,11 +453,13 @@ func TestLemonSqueezyWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 	futureEnd := now.Add(30 * 24 * time.Hour).Format(time.RFC3339)
 
 	cases := []struct {
-		name string
-		body func(uid string) string
+		name             string
+		expectUnresolved bool
+		body             func(uid string) string
 	}{
 		{
-			name: "order_refunded",
+			name:             "order_refunded",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"meta":{"event_name":"order_refunded","webhook_id":"wh_l1","custom_data":{"user_id":%q}},"data":{"id":"ord_1","attributes":{"status":"refunded"}}}`, uid)
 			},
@@ -452,13 +471,15 @@ func TestLemonSqueezyWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			},
 		},
 		{
-			name: "subscription_payment_failed_free_user",
+			name:             "subscription_payment_failed_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"meta":{"event_name":"subscription_payment_failed","webhook_id":"wh_l3","custom_data":{"user_id":%q}},"data":{"id":"inv_3","attributes":{"subscription_id":"sub_l3","status":"pending","variant_id":"var_pro"}}}`, uid)
 			},
 		},
 		{
-			name: "subscription_payment_refunded_free_user",
+			name:             "subscription_payment_refunded_free_user",
+			expectUnresolved: true,
 			body: func(uid string) string {
 				return fmt.Sprintf(`{"meta":{"event_name":"subscription_payment_refunded","webhook_id":"wh_l4","custom_data":{"user_id":%q}},"data":{"id":"inv_4","attributes":{"subscription_id":"sub_l4","status":"refunded"}}}`, uid)
 			},
@@ -530,14 +551,20 @@ func TestLemonSqueezyWebhookFailClosedMatrixForFreeUsers(t *testing.T) {
 			uid, tok := registerFreeUser(t, authSvc, fmt.Sprintf("ls-case-%d@example.com", i))
 			body := []byte(tc.body(uid))
 			res, err := billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(body), body)
-			if err != nil {
-				t.Fatalf("HandleWebhook error: %v", err)
-			}
-			if res.Processed {
-				t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
-			}
-			if !res.Ignored || res.Event.Status == "active" {
-				t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+			if tc.expectUnresolved {
+				if !errors.Is(err, ErrUnresolvedWebhookTarget) || res != nil {
+					t.Fatalf("expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", res, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("HandleWebhook error: %v", err)
+				}
+				if res.Processed {
+					t.Fatalf("expected non-processed ignored webhook, got res=%+v event=%+v", res, res.Event)
+				}
+				if !res.Ignored || res.Event.Status == "active" {
+					t.Fatalf("expected ignored non-active event, got res=%+v event=%+v", res, res.Event)
+				}
 			}
 			assertNoSubscriptionRows(t, db, uid)
 			assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanFree)
@@ -556,9 +583,9 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 		period2 := now.Add(60 * 24 * time.Hour).Unix()
 
 		checkoutPaid := []byte(fmt.Sprintf(`{
-			"id":"evt_str_life_1","type":"checkout.session.completed",
-			"data":{"object":{"id":"cs_life_1","subscription":"sub_str_life","client_reference_id":%q,"status":"complete","payment_status":"paid","current_period_end":%d,"items":{"data":[{"price":{"id":"price_pro"}}]}}}
-		}`, uid, period1))
+			"id":"evt_str_life_1","type":"checkout.session.completed","created":%d,
+			"data":{"object":{"id":"cs_life_1","subscription":"sub_str_life","customer":"cus_str_life","client_reference_id":%q,"status":"complete","payment_status":"paid","current_period_end":%d,"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+		}`, now.Unix(), uid, period1))
 		res, err := billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, checkoutPaid), checkoutPaid)
 		if err != nil || !res.Processed {
 			t.Fatalf("stripe paid checkout failed: res=%+v err=%v", res, err)
@@ -566,10 +593,10 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 		assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanCompanionPro)
 
 		// Payment failure moves existing subscription to past_due without losing paid period.
-		payFail := []byte(`{
-			"id":"evt_str_life_2","type":"invoice.payment_failed",
-			"data":{"object":{"id":"in_fail_2","subscription":"sub_str_life","status":"open"}}
-		}`)
+		payFail := []byte(fmt.Sprintf(`{
+			"id":"evt_str_life_2","type":"invoice.payment_failed","created":%d,
+			"data":{"object":{"id":"in_fail_2","subscription":"sub_str_life","customer":"cus_str_life","status":"open"}}
+		}`, now.Unix()+10))
 		res, err = billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, payFail), payFail)
 		if err != nil || !res.Processed {
 			t.Fatalf("stripe payment_failed failed: res=%+v err=%v", res, err)
@@ -579,11 +606,11 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 			t.Fatalf("expected past_due companion_pro, got %+v err=%v", sub, err)
 		}
 
-		// Renewal invoice.paid restores active status and extends period_end.
+		// Renewal invoice.paid restores active status, extends period_end, and records charge/invoice linkage.
 		renew := []byte(fmt.Sprintf(`{
-			"id":"evt_str_life_3","type":"invoice.paid",
-			"data":{"object":{"id":"in_paid_3","subscription":"sub_str_life","status":"paid","paid":true,"lines":{"data":[{"period":{"end":%d}}]}}}
-		}`, period2))
+			"id":"evt_str_life_3","type":"invoice.paid","created":%d,
+			"data":{"object":{"id":"in_paid_3","subscription":"sub_str_life","customer":"cus_str_life","charge":"ch_refund_4","payment_intent":"pi_life_3","status":"paid","paid":true,"lines":{"data":[{"period":{"end":%d}}]}}}
+		}`, now.Unix()+20, period2))
 		res, err = billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, renew), renew)
 		if err != nil || !res.Processed {
 			t.Fatalf("stripe invoice.paid failed: res=%+v err=%v", res, err)
@@ -593,11 +620,11 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 			t.Fatalf("expected renewed active companion_pro until %d, got %+v err=%v", period2, sub, err)
 		}
 
-		// Refund immediately revokes paid access to PlanFree.
+		// Refund with real Stripe Charge linkage (and NO metadata) immediately revokes paid access to PlanFree.
 		refund := []byte(fmt.Sprintf(`{
-			"id":"evt_str_life_4","type":"charge.refunded",
-			"data":{"object":{"id":"ch_refund_4","status":"succeeded","refunded":true,"metadata":{"user_id":%q}}}
-		}`, uid))
+			"id":"evt_str_life_4","type":"charge.refunded","created":%d,
+			"data":{"object":{"id":"ch_refund_4","invoice":"in_paid_3","customer":"cus_str_life","payment_intent":"pi_life_3","status":"succeeded","refunded":true}}
+		}`, now.Unix()+30))
 		res, err = billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, refund), refund)
 		if err != nil || !res.Processed {
 			t.Fatalf("stripe charge.refunded failed: res=%+v err=%v", res, err)
@@ -669,8 +696,8 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 
 		created := []byte(fmt.Sprintf(`{
 			"meta":{"event_name":"subscription_created","webhook_id":"wh_ls_life_1","custom_data":{"user_id":%q}},
-			"data":{"id":"sub_ls_life","attributes":{"status":"active","variant_id":"var_pro","renews_at":%q}}
-		}`, uid, period1))
+			"data":{"type":"subscriptions","id":"sub_ls_life","attributes":{"status":"active","order_id":4001,"customer_id":9001,"variant_id":"var_pro","renews_at":%q,"updated_at":%q}}
+		}`, uid, period1, now.Format(time.RFC3339)))
 		res, err := billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(created), created)
 		if err != nil || !res.Processed {
 			t.Fatalf("ls subscription_created failed: res=%+v err=%v", res, err)
@@ -678,10 +705,10 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 		assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanCompanionPro)
 
 		// Payment failure transitions existing subscription to past_due.
-		payFail := []byte(`{
+		payFail := []byte(fmt.Sprintf(`{
 			"meta":{"event_name":"subscription_payment_failed","webhook_id":"wh_ls_life_2"},
-			"data":{"id":"inv_ls_2","attributes":{"subscription_id":"sub_ls_life","status":"pending"}}
-		}`)
+			"data":{"type":"subscription-invoices","id":"inv_ls_2","attributes":{"subscription_id":"sub_ls_life","customer_id":9001,"status":"pending","updated_at":%q}}
+		}`, now.Add(10*time.Second).Format(time.RFC3339)))
 		res, err = billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(payFail), payFail)
 		if err != nil || !res.Processed {
 			t.Fatalf("ls payment_failed failed: res=%+v err=%v", res, err)
@@ -691,22 +718,31 @@ func TestPaidSubscriptionLifecycleDowngradeRefundAndRenewalAcrossAllProviders(t 
 			t.Fatalf("expected past_due, got %+v err=%v", sub, err)
 		}
 
-		// Payment success renews existing subscription back to active.
-		renew := []byte(fmt.Sprintf(`{
+		// Real documented LemonSqueezy Subscription Invoice payload has NO renews_at;
+		// subscription_payment_success recovers past_due -> active, and subscription_updated extends renews_at.
+		renewInv := []byte(fmt.Sprintf(`{
 			"meta":{"event_name":"subscription_payment_success","webhook_id":"wh_ls_life_3"},
-			"data":{"id":"inv_ls_3","attributes":{"subscription_id":"sub_ls_life","status":"paid","renews_at":%q}}
-		}`, period2))
-		res, err = billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(renew), renew)
+			"data":{"type":"subscription-invoices","id":"inv_ls_3","attributes":{"subscription_id":"sub_ls_life","customer_id":9001,"billing_reason":"renewal","status":"paid","refunded":false,"updated_at":%q}}
+		}`, now.Add(20*time.Second).Format(time.RFC3339)))
+		res, err = billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(renewInv), renewInv)
 		if err != nil || !res.Processed {
 			t.Fatalf("ls payment_success failed: res=%+v err=%v", res, err)
 		}
+		renewSub := []byte(fmt.Sprintf(`{
+			"meta":{"event_name":"subscription_updated","webhook_id":"wh_ls_life_3b"},
+			"data":{"type":"subscriptions","id":"sub_ls_life","attributes":{"status":"active","order_id":4001,"customer_id":9001,"variant_id":"var_pro","renews_at":%q,"updated_at":%q}}
+		}`, period2, now.Add(25*time.Second).Format(time.RFC3339)))
+		res, err = billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(renewSub), renewSub)
+		if err != nil || !res.Processed {
+			t.Fatalf("ls subscription_updated renewal failed: res=%+v err=%v", res, err)
+		}
 		assertUserPlan(t, authSvc, entSvc, uid, tok, config.PlanCompanionPro)
 
-		// Order refund immediately revokes paid access to PlanFree.
+		// Order refund matching the subscription's order_id (4001) immediately revokes paid access to PlanFree.
 		refund := []byte(fmt.Sprintf(`{
 			"meta":{"event_name":"order_refunded","webhook_id":"wh_ls_life_4","custom_data":{"user_id":%q}},
-			"data":{"id":"ord_ls_4","attributes":{"status":"refunded"}}
-		}`, uid))
+			"data":{"type":"orders","id":"4001","attributes":{"status":"refunded","refunded":true,"updated_at":%q}}
+		}`, uid, now.Add(30*time.Second).Format(time.RFC3339)))
 		res, err = billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(refund), refund)
 		if err != nil || !res.Processed {
 			t.Fatalf("ls order_refunded failed: res=%+v err=%v", res, err)

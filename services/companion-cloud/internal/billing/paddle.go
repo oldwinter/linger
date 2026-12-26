@@ -33,9 +33,7 @@ type PaddleProvider struct {
 
 // NewPaddleProvider constructs a PaddleProvider.
 func NewPaddleProvider(cfg config.BillingConfig, gracePeriod time.Duration) *PaddleProvider {
-	if gracePeriod <= 0 {
-		gracePeriod = config.DefaultGraceDays * 24 * time.Hour
-	}
+	gracePeriod = config.EffectiveGracePeriod(gracePeriod)
 	pricePlans := make(map[string]string, len(cfg.PaddlePricePlans))
 	planPrices := make(map[string]string, len(cfg.PaddlePricePlans))
 	for price, plan := range cfg.PaddlePricePlans {
@@ -150,13 +148,18 @@ func (p *PaddleProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 	}
 
 	var payload struct {
-		EventID   string `json:"event_id"`
-		EventType string `json:"event_type"`
-		Data      struct {
+		EventID    string `json:"event_id"`
+		EventType  string `json:"event_type"`
+		OccurredAt string `json:"occurred_at"`
+		Data       struct {
 			ID                   string            `json:"id"`
 			SubscriptionID       string            `json:"subscription_id"`
+			CustomerID           string            `json:"customer_id"`
+			TransactionID        string            `json:"transaction_id"`
 			Action               string            `json:"action"`
 			Status               string            `json:"status"`
+			UpdatedAt            string            `json:"updated_at"`
+			CreatedAt            string            `json:"created_at"`
 			CustomData           map[string]string `json:"custom_data"`
 			CurrentBillingPeriod struct {
 				EndsAt string `json:"ends_at"`
@@ -178,9 +181,20 @@ func (p *PaddleProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 		return nil, fmt.Errorf("%w: missing event_id, event_type, or data.id", ErrInvalidWebhookPayload)
 	}
 
-	externalID := strings.TrimSpace(payload.Data.SubscriptionID)
+	evLower := strings.ToLower(strings.TrimSpace(payload.EventType))
+	subscriptionID := strings.TrimSpace(payload.Data.SubscriptionID)
+	if subscriptionID == "" && strings.HasPrefix(evLower, "subscription.") {
+		subscriptionID = strings.TrimSpace(payload.Data.ID)
+	}
+	customerID := strings.TrimSpace(payload.Data.CustomerID)
+	chargeID := strings.TrimSpace(payload.Data.TransactionID)
+	if chargeID == "" && strings.HasPrefix(evLower, "transaction.") {
+		chargeID = strings.TrimSpace(payload.Data.ID)
+	}
+
+	externalID := subscriptionID
 	if externalID == "" {
-		externalID = payload.Data.ID
+		externalID = strings.TrimSpace(payload.Data.ID)
 	}
 
 	var priceID string
@@ -189,10 +203,18 @@ func (p *PaddleProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 	}
 	plan := resolvePaidPlan(p.pricePlans, priceID)
 
-	status, ignored := classifyPaddleEvent(payload.EventType, payload.Data.Status, payload.Data.Action)
+	status, ignored, isTransition := classifyPaddleEvent(payload.EventType, payload.Data.Status, payload.Data.Action)
 	if !ignored && status == "active" && priceID != "" && plan == "" {
 		status = "ignored"
 		ignored = true
+	}
+
+	eventTime := parseTimestampPtr(payload.OccurredAt)
+	if eventTime == nil {
+		eventTime = parseTimestampPtr(payload.Data.UpdatedAt)
+	}
+	if eventTime == nil {
+		eventTime = parseTimestampPtr(payload.Data.CreatedAt)
 	}
 
 	periodEnd := parseTimestampPtr(payload.Data.CurrentBillingPeriod.EndsAt)
@@ -202,16 +224,21 @@ func (p *PaddleProvider) ParseAndVerifyWebhook(_ context.Context, headers http.H
 	graceUntil := computeWebhookGraceUntil(status, periodEnd, p.gracePeriod)
 
 	return &WebhookEvent{
-		Provider:         p.Name(),
-		EventID:          payload.EventID,
-		EventType:        payload.EventType,
-		UserID:           strings.TrimSpace(payload.Data.CustomData["user_id"]),
-		ExternalID:       externalID,
-		Plan:             plan,
-		Status:           status,
-		Ignored:          ignored,
-		CurrentPeriodEnd: periodEnd,
-		GraceUntil:       graceUntil,
+		Provider:          p.Name(),
+		EventID:           payload.EventID,
+		EventType:         payload.EventType,
+		EventTime:         eventTime,
+		UserID:            strings.TrimSpace(payload.Data.CustomData["user_id"]),
+		ExternalID:        externalID,
+		SubscriptionID:    subscriptionID,
+		CustomerID:        customerID,
+		ChargeID:          chargeID,
+		Plan:              plan,
+		Status:            status,
+		Ignored:           ignored,
+		IsStateTransition: isTransition,
+		CurrentPeriodEnd:  periodEnd,
+		GraceUntil:        graceUntil,
 		Metadata: map[string]string{
 			"price_id": priceID,
 		},
@@ -226,49 +253,62 @@ func (p *PaddleProvider) RedeemCode(_ context.Context, _ RedeemRequest) (*Redeem
 	return nil, ErrUnsupportedOperation
 }
 
-func classifyPaddleEvent(eventType, dataStatus, action string) (string, bool) {
+func classifyPaddleEvent(eventType, dataStatus, action string) (string, bool, bool) {
 	ev := strings.ToLower(strings.TrimSpace(eventType))
 	st := strings.ToLower(strings.TrimSpace(dataStatus))
 	act := strings.ToLower(strings.TrimSpace(action))
 
 	switch ev {
 	case "subscription.activated", "subscription.resumed":
-		if st != "" && st != "active" && st != "trialing" {
-			return "ignored", true
+		if st != "active" && st != "trialing" {
+			return "ignored", true, false
 		}
-		return "active", false
-	case "subscription.created", "subscription.updated":
+		return "active", false, false
+	case "subscription.created":
 		switch st {
 		case "active", "trialing":
-			return "active", false
+			return "active", false, false
 		case "past_due":
-			return "past_due", false
+			return "past_due", false, false
 		case "paused":
-			return "paused", false
+			return "paused", false, false
 		case "canceled":
-			return "canceled", false
+			return "canceled", false, false
 		default:
-			return "ignored", true
+			return "ignored", true, false
+		}
+	case "subscription.updated":
+		switch st {
+		case "active", "trialing":
+			return "active", false, false
+		case "past_due":
+			return "past_due", false, true
+		case "paused":
+			return "paused", false, true
+		case "canceled":
+			return "canceled", false, true
+		default:
+			return "ignored", true, false
 		}
 	case "transaction.completed", "transaction.paid":
-		if st != "" && st != "completed" && st != "paid" {
-			return "ignored", true
+		if st != "completed" && st != "paid" {
+			return "ignored", true, false
 		}
-		return "active", false
+		return "active", false, false
 	case "subscription.past_due", "transaction.payment_failed", "transaction.past_due":
-		return "past_due", false
+		return "past_due", false, true
 	case "subscription.paused":
-		return "paused", false
+		return "paused", false, true
 	case "subscription.canceled", "transaction.canceled":
-		return "canceled", false
+		return "canceled", false, true
 	case "transaction.refunded":
-		return "refunded", false
+		return "refunded", false, true
 	case "adjustment.created", "adjustment.updated":
-		if (act == "refund" || act == "chargeback") && (st == "" || st == "approved") {
-			return "refunded", false
+		if (act == "refund" || act == "chargeback") && st == "approved" {
+			return "refunded", false, true
 		}
-		return "ignored", true
+		return "ignored", true, false
 	default:
-		return "ignored", true
+		return "ignored", true, false
 	}
 }
