@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -724,5 +726,30 @@ func TestSubsessionNotificationPolicyMatrixAndWorkerDispatch(t *testing.T) {
 	}
 	if len(deliveredKinds) != 2 || deliveredKinds[1] != KindMessage {
 		t.Fatalf("opted-in delivered %v, want second kind %q", deliveredKinds, KindMessage)
+	}
+
+	// Corrupt/unreadable preference storage FAILS OPEN so push alerts are never
+	// silently swallowed on a disk/parse fault.
+	corruptRoot := t.TempDir()
+	corruptPrefs := notificationprefs.New(notificationprefs.Config{
+		StorageRoot: corruptRoot,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if _, err := corruptPrefs.Update("acc_sub_1", notificationprefs.Preferences{SubsessionCompletionNotifications: false}); err != nil {
+		t.Fatalf("seed corruptPrefs: %v", err)
+	}
+	entries, err := os.ReadDir(corruptRoot)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("read corruptRoot entries=%v err=%v", entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptRoot, entries[0].Name()), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("corrupt pref file: %v", err)
+	}
+	worker.SetNotificationPreferences(corruptPrefs)
+	if err := worker.Work(t.Context(), &river.Job[Args]{Args: Args{EventID: "evt_sub_1", TenantID: "ten_1"}}); err != nil {
+		t.Fatalf("worker.Work corrupt prefs fail-open: %v", err)
+	}
+	if len(deliveredKinds) != 3 || deliveredKinds[2] != KindMessage {
+		t.Fatalf("corrupt prefs failed closed; delivered=%v, want third kind %q", deliveredKinds, KindMessage)
 	}
 }

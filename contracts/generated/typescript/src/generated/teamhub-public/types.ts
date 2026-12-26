@@ -19036,6 +19036,11 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
+    /**
+     * @description Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+     * @enum {string}
+     */
+    SubsessionOrigin: "agent_spawned" | "user_initiated" | "unknown";
     /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
@@ -19053,6 +19058,8 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links. */
       bound_work_item_id?: components["schemas"]["Id"];
+      /** @description Optional provenance indicating whether this Side Chat was started by an Agent (agent_spawned) or a Human (user_initiated). Omitted by older servers, which clients treat as unknown (fail-open). */
+      subsession_origin?: components["schemas"]["SubsessionOrigin"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];

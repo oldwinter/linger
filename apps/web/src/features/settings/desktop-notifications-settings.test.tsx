@@ -390,4 +390,87 @@ describe("Sub-session completion notifications setting", () => {
     ).toBeVisible();
     expect(reloadedToggle).toHaveAttribute("aria-checked", "true");
   });
+
+  it("prevents stale out-of-order PUT responses or errors from clobbering a newer toggle", async () => {
+    stubNotification("granted");
+    const runtime = createTestTeamHubRuntime();
+    const pendingResolvers: Array<{
+      reject: (error: Error) => void;
+      resolve: (value: {
+        subsession_completion_notifications: boolean;
+      }) => void;
+      value: boolean;
+    }> = [];
+
+    runtime.server
+      .on("GET", "/v0/account/notification-preferences", () => ({
+        subsession_completion_notifications: false,
+      }))
+      .on("PUT", "/v0/account/notification-preferences", ({ body }) => {
+        const value = Boolean(
+          (body as { subsession_completion_notifications?: boolean })
+            ?.subsession_completion_notifications,
+        );
+        return new Promise((resolve, reject) => {
+          pendingResolvers.push({ reject, resolve, value });
+        });
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { useAccountNotificationPreferences } =
+      await import("./notification-preferences");
+    const { renderHook } = await import("@testing-library/react");
+
+    const { result } = renderHook(
+      () => useAccountNotificationPreferences("account-race"),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await waitFor(() =>
+      expect(result.current.subsessionCompletionNotifications).toBe(false),
+    );
+
+    // Fire two overlapping mutations: req #1 (true, slow) then req #2 (false, fast).
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.setSubsessionCompletionNotifications(true);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(1));
+
+    act(() => {
+      p2 = result.current.setSubsessionCompletionNotifications(false);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+    expect(result.current.subsessionCompletionNotifications).toBe(false);
+
+    // Req #2 resolves first with false.
+    await act(async () => {
+      pendingResolvers[1]!.resolve({
+        subsession_completion_notifications: false,
+      });
+      await p2;
+    });
+    expect(result.current.subsessionCompletionNotifications).toBe(false);
+
+    // Stale Req #1 fails late: MUST NOT roll back or flash an error for the newer toggle!
+    await act(async () => {
+      pendingResolvers[0]!.reject(new Error("late timeout"));
+      await p1;
+    });
+    expect(result.current.subsessionCompletionNotifications).toBe(false);
+    expect(result.current.saveError).toBe(false);
+    expect(result.current.saving).toBe(false);
+  });
 });

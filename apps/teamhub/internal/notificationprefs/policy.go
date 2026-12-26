@@ -73,7 +73,7 @@ type DispatchDecision struct {
 // SubsessionOrigin, failing open to OriginUnknown for unrecognized values.
 func NormalizeOrigin(raw string) SubsessionOrigin {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "agent_spawned", "agent_delegate", "agent_delegated", "delegated_task", "agent_dispatch", "subagent", "subsession", "background_subsession":
+	case "agent", "agent_spawned", "agent_delegate", "agent_delegated", "delegated_task", "agent_dispatch", "subagent", "subsession", "background_subsession":
 		return OriginAgentSpawned
 	case "user_initiated", "user", "human", "human_initiated", "manual", "interactive":
 		return OriginUserInitiated
@@ -83,35 +83,22 @@ func NormalizeOrigin(raw string) SubsessionOrigin {
 }
 
 // ClassifyHerdrCoreOrigin resolves the SubsessionOrigin of a herdr-core
-// terminal from structured labels and parent lineage. Explicit user labels
-// always win; absent or ambiguous metadata fails open to OriginUnknown.
-func ClassifyHerdrCoreOrigin(labels map[string]string, parent string) SubsessionOrigin {
-	if labels != nil {
-		if rawOrigin, ok := labels["linger.origin"]; ok && strings.TrimSpace(rawOrigin) != "" {
-			return NormalizeOrigin(rawOrigin)
-		}
+// terminal from structured provenance labels. Explicit linger.origin always
+// wins; managed task delegation metadata classifies as agent_spawned. A bare
+// parent terminal reference without explicit provenance is ambiguous (a Human
+// running a nested child terminal also inherits parent) and fails open to
+// OriginUnknown.
+func ClassifyHerdrCoreOrigin(labels map[string]string, _ string) SubsessionOrigin {
+	if labels == nil {
+		return OriginUnknown
 	}
-	if strings.TrimSpace(parent) != "" {
+	if rawOrigin, ok := labels["linger.origin"]; ok && strings.TrimSpace(rawOrigin) != "" {
+		return NormalizeOrigin(rawOrigin)
+	}
+	if sourceKey := strings.TrimSpace(labels["linger.task_source_key"]); strings.HasPrefix(sourceKey, "task_delegation:") || strings.HasPrefix(sourceKey, "agent_dispatch:") {
 		return OriginAgentSpawned
 	}
 	return OriginUnknown
-}
-
-// ClassifyTaskSourceOrigin resolves the SubsessionOrigin of a delegated Work
-// Item or Room from its task source key and creator actor kind.
-func ClassifyTaskSourceOrigin(taskSourceKey, creatorKind string) SubsessionOrigin {
-	key := strings.TrimSpace(taskSourceKey)
-	if strings.HasPrefix(key, "task_delegation:") || strings.HasPrefix(key, "agent_dispatch:") {
-		return OriginAgentSpawned
-	}
-	switch strings.ToLower(strings.TrimSpace(creatorKind)) {
-	case "human":
-		return OriginUserInitiated
-	case "agent":
-		return OriginAgentSpawned
-	default:
-		return OriginUnknown
-	}
 }
 
 // IsMandatoryBypassEvent reports whether event is an actionable Needs You,

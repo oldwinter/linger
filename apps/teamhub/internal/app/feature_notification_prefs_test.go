@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -99,5 +100,37 @@ func TestAccountNotificationPreferencesHandlersRoundTripAndPersistence(t *testin
 	}
 	if !reloaded.SubsessionCompletionNotifications {
 		t.Fatalf("reloaded SubsessionCompletionNotifications = false, want true")
+	}
+
+	// 4. Corrupt preference file returns HTTP 500 instead of silently falling back to false,
+	//    and a subsequent PUT heals the stored file cleanly.
+	entries, err := os.ReadDir(storageRoot)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("read storageRoot entries=%v err=%v", entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(storageRoot, entries[0].Name()), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("corrupt stored file: %v", err)
+	}
+	cCorrupt, recCorrupt := localAiTestContextWithSession(
+		http.MethodGet,
+		"/v0/account/notification-preferences",
+		nil,
+		gin.Params{},
+		session,
+	)
+	restarted.getAccountNotificationPreferences(cCorrupt)
+	if recCorrupt.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt GET status=%d want 500 body=%s", recCorrupt.Code, recCorrupt.Body.String())
+	}
+	cHeal, recHeal := localAiTestContextWithSession(
+		http.MethodPut,
+		"/v0/account/notification-preferences",
+		map[string]any{"subsession_completion_notifications": false},
+		gin.Params{},
+		session,
+	)
+	restarted.putAccountNotificationPreferences(cHeal)
+	if recHeal.Code != http.StatusOK {
+		t.Fatalf("healing PUT status=%d want 200 body=%s", recHeal.Code, recHeal.Body.String())
 	}
 }

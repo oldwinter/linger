@@ -360,15 +360,20 @@ func TestEvaluateHerdrCoreSubsessionPolicyMatrix(t *testing.T) {
 	}
 	origins := []originCase{
 		{
+			name:           "explicit agent label",
+			labels:         map[string]string{HerdrCoreLabelOrigin: "agent"},
+			isAgentSpawned: true,
+		},
+		{
 			name:           "agent_spawned label",
 			labels:         map[string]string{HerdrCoreLabelOrigin: "agent_spawned"},
 			isAgentSpawned: true,
 		},
 		{
-			name:           "child parent without user label",
+			name:           "bare child parent without explicit origin fails open",
 			labels:         map[string]string{HerdrCoreLabelRoom: "room-1"},
 			parent:         "parent-term-1",
-			isAgentSpawned: true,
+			isAgentSpawned: false,
 		},
 		{
 			name:           "user_initiated label overrides parent",

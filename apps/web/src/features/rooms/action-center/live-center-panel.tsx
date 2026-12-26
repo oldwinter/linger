@@ -131,8 +131,11 @@ import {
 } from "./live-center-ui";
 import {
   buildLiveCenterUnreadsModel,
+  captureOptimisticRoomReadWatermark,
   clearRetainedReadNotification,
+  reconcileOptimisticRoomReads,
   selectUnreadNotificationItem,
+  type OptimisticRoomReadWatermark,
   type RetainedReadNotification,
   type UnreadNotificationItem,
 } from "./live-center-unreads";
@@ -288,9 +291,9 @@ export function LiveCenterPanel({
   const [retainedReadNotification, setRetainedReadNotification] =
     useState<RetainedReadNotification | null>(null);
   const [selectedUnreadId, setSelectedUnreadId] = useState<string | null>(null);
-  const [optimisticReadRoomIds, setOptimisticReadRoomIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
+  const [optimisticReadWatermarks, setOptimisticReadWatermarks] = useState<
+    ReadonlyMap<string, OptimisticRoomReadWatermark>
+  >(() => new Map());
   const [collapsedGroups, setCollapsedGroups] = useState<
     ReadonlySet<AgentSidebarGroupId>
   >(() => new Set<AgentSidebarGroupId>(["closed"]));
@@ -513,24 +516,38 @@ export function LiveCenterPanel({
   );
 
   const filterActive = isLiveCenterFilterActive(filter);
+  const activeOptimisticReadWatermarks = useMemo(
+    () => reconcileOptimisticRoomReads(optimisticReadWatermarks, rooms),
+    [optimisticReadWatermarks, rooms],
+  );
+  useEffect(() => {
+    if (activeOptimisticReadWatermarks !== optimisticReadWatermarks) {
+      setOptimisticReadWatermarks(activeOptimisticReadWatermarks);
+    }
+  }, [activeOptimisticReadWatermarks, optimisticReadWatermarks]);
   const unreadsModel = useMemo(
     () =>
       buildLiveCenterUnreadsModel({
         model,
-        optimisticReadRoomIds,
+        optimisticReadWatermarks: activeOptimisticReadWatermarks,
         query: filter.query,
         retainedRead: view === "unreads" ? retainedReadNotification : null,
         rooms,
       }),
     [
+      activeOptimisticReadWatermarks,
       filter.query,
       model,
-      optimisticReadRoomIds,
       retainedReadNotification,
       rooms,
       view,
     ],
   );
+  useEffect(() => {
+    if (unreadsModel.retainedReadSuperseded && retainedReadNotification) {
+      setRetainedReadNotification(clearRetainedReadNotification());
+    }
+  }, [retainedReadNotification, unreadsModel.retainedReadSuperseded]);
   const handleSelectView = useCallback((nextView: LiveCenterView) => {
     setView(nextView);
     if (nextView !== "unreads") {
@@ -541,7 +558,7 @@ export function LiveCenterPanel({
   const handleRefreshFeed = useCallback(async () => {
     setRetainedReadNotification(clearRetainedReadNotification());
     setSelectedUnreadId(null);
-    setOptimisticReadRoomIds(new Set());
+    setOptimisticReadWatermarks(new Map());
     await actions.handleRefreshAll();
   }, [actions]);
   const upNextAgentOptions = useMemo(() => {
@@ -599,17 +616,18 @@ export function LiveCenterPanel({
       }
       if (transition.shouldMarkRead && item.room) {
         const roomToMark = item.room;
-        setOptimisticReadRoomIds((current) => {
-          const next = new Set(current);
-          next.add(roomToMark.id);
+        const watermark = captureOptimisticRoomReadWatermark(roomToMark);
+        setOptimisticReadWatermarks((current) => {
+          const next = new Map(current);
+          next.set(roomToMark.id, watermark);
           return next;
         });
         if (runtime) {
           void actions.handleMarkRoomRead(roomToMark, {
             onFailed: () => {
-              setOptimisticReadRoomIds((current) => {
-                if (!current.has(roomToMark.id)) return current;
-                const next = new Set(current);
+              setOptimisticReadWatermarks((current) => {
+                if (current.get(roomToMark.id) !== watermark) return current;
+                const next = new Map(current);
                 next.delete(roomToMark.id);
                 return next;
               });

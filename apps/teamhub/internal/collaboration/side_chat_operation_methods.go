@@ -15,12 +15,20 @@ import (
 // or a stealth, owner-isolated /btw Side Cabin with zero approval cards and an
 // independent Meta Execution Context.
 func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest) (httpapi.SideChatSummary, error) {
-	return s.createSideChat(ctx, accountID, roomID, request, "")
+	return s.createSideChat(ctx, accountID, "", roomID, request, "")
 }
 
 // CreateSideChatWithOperationID creates a Side Chat idempotently when an operation ID is provided.
 func (s *Service) CreateSideChatWithOperationID(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
-	return s.createSideChat(ctx, accountID, roomID, request, strings.TrimSpace(operationID))
+	return s.createSideChat(ctx, accountID, "", roomID, request, strings.TrimSpace(operationID))
+}
+
+// CreateSideChatByAgentWithOperationID creates a Side Chat on behalf of the
+// Sponsor while recording the calling Agent as rooms.created_by_actor_id so
+// sub-session notification provenance distinguishes agent-spawned Side Chats
+// from human-opened Side Chats.
+func (s *Service) CreateSideChatByAgentWithOperationID(ctx context.Context, accountID, creatorAgentActorID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
+	return s.createSideChat(ctx, accountID, strings.TrimSpace(creatorAgentActorID), roomID, request, strings.TrimSpace(operationID))
 }
 
 func lookupSideChatCreateOperationReplay(ctx context.Context, tx pgx.Tx, key idempotency.Key, hash []byte) (httpapi.SideChatSummary, bool, error) {

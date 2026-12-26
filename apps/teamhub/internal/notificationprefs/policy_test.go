@@ -17,6 +17,7 @@ func TestEvaluateSubsessionNotificationMatrix(t *testing.T) {
 		EventNeedsYou,
 		EventApproval,
 		EventQuestionCard,
+		EventKind("unrecognized_critical_event"),
 	}
 	settings := []bool{false, true}
 
@@ -41,7 +42,7 @@ func TestEvaluateSubsessionNotificationMatrix(t *testing.T) {
 						origin, event, enabled, decision.Suppress, decision.Reason, shouldSuppress)
 				}
 
-				if (event == EventNeedsYou || event == EventApproval || event == EventQuestionCard) &&
+				if (event == EventNeedsYou || event == EventApproval || event == EventQuestionCard || event == EventKind("unrecognized_critical_event")) &&
 					decision.Reason != ReasonMandatoryBypassActionable {
 					t.Fatalf("origin=%q event=%q enabled=%v: got Reason=%q, want %q",
 						origin, event, enabled, decision.Reason, ReasonMandatoryBypassActionable)
@@ -61,6 +62,11 @@ func TestClassifyHerdrCoreOrigin(t *testing.T) {
 		want   SubsessionOrigin
 	}{
 		{
+			name:   "explicit agent label",
+			labels: map[string]string{"linger.origin": "agent"},
+			want:   OriginAgentSpawned,
+		},
+		{
 			name:   "explicit agent_spawned label",
 			labels: map[string]string{"linger.origin": "agent_spawned"},
 			want:   OriginAgentSpawned,
@@ -71,16 +77,38 @@ func TestClassifyHerdrCoreOrigin(t *testing.T) {
 			want:   OriginAgentSpawned,
 		},
 		{
-			name:   "explicit user_initiated label overrides parent",
-			labels: map[string]string{"linger.origin": "user_initiated"},
+			name:   "explicit delegated task source key label",
+			labels: map[string]string{"linger.task_source_key": "task_delegation:op-1"},
+			want:   OriginAgentSpawned,
+		},
+		{
+			name:   "explicit agent dispatch source key label",
+			labels: map[string]string{"linger.task_source_key": "agent_dispatch:op-2"},
+			want:   OriginAgentSpawned,
+		},
+		{
+			name:   "explicit user label never silenced",
+			labels: map[string]string{"linger.origin": "user"},
 			parent: "parent-term-1",
 			want:   OriginUserInitiated,
 		},
 		{
-			name:   "child parent without label is agent_spawned",
+			name:   "explicit user_initiated label overrides parent and task key",
+			labels: map[string]string{"linger.origin": "user_initiated", "linger.task_source_key": "task_delegation:op-1"},
+			parent: "parent-term-1",
+			want:   OriginUserInitiated,
+		},
+		{
+			name:   "bare parent without explicit origin fails open to unknown",
 			labels: map[string]string{"linger.room": "room_1"},
 			parent: "parent-term-1",
-			want:   OriginAgentSpawned,
+			want:   OriginUnknown,
+		},
+		{
+			name:   "bare parent with nil labels fails open to unknown",
+			labels: nil,
+			parent: "parent-term-1",
+			want:   OriginUnknown,
 		},
 		{
 			name:   "missing label and parent fails open to unknown",
@@ -90,6 +118,7 @@ func TestClassifyHerdrCoreOrigin(t *testing.T) {
 		{
 			name:   "unrecognized origin token fails open to unknown",
 			labels: map[string]string{"linger.origin": "custom_external"},
+			parent: "parent-term-1",
 			want:   OriginUnknown,
 		},
 	}
@@ -97,29 +126,15 @@ func TestClassifyHerdrCoreOrigin(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := ClassifyHerdrCoreOrigin(tc.labels, tc.parent); got != tc.want {
+			got := ClassifyHerdrCoreOrigin(tc.labels, tc.parent)
+			if got != tc.want {
 				t.Fatalf("ClassifyHerdrCoreOrigin(%v, %q) = %q, want %q", tc.labels, tc.parent, got, tc.want)
 			}
+			decision := EvaluateSubsessionNotification(got, EventCompletion, false)
+			wantSuppress := tc.want == OriginAgentSpawned
+			if decision.Suppress != wantSuppress {
+				t.Fatalf("EvaluateSubsessionNotification(%q, completion, false).Suppress = %v, want %v", got, decision.Suppress, wantSuppress)
+			}
 		})
-	}
-}
-
-func TestClassifyTaskSourceOrigin(t *testing.T) {
-	t.Parallel()
-
-	if got := ClassifyTaskSourceOrigin("task_delegation:op-1", "human"); got != OriginAgentSpawned {
-		t.Fatalf("task_delegation source key: got %q, want %q", got, OriginAgentSpawned)
-	}
-	if got := ClassifyTaskSourceOrigin("agent_dispatch:op-2", "human"); got != OriginAgentSpawned {
-		t.Fatalf("agent_dispatch source key: got %q, want %q", got, OriginAgentSpawned)
-	}
-	if got := ClassifyTaskSourceOrigin("", "human"); got != OriginUserInitiated {
-		t.Fatalf("human creator: got %q, want %q", got, OriginUserInitiated)
-	}
-	if got := ClassifyTaskSourceOrigin("", "agent"); got != OriginAgentSpawned {
-		t.Fatalf("agent creator: got %q, want %q", got, OriginAgentSpawned)
-	}
-	if got := ClassifyTaskSourceOrigin("", ""); got != OriginUnknown {
-		t.Fatalf("missing provenance: got %q, want %q", got, OriginUnknown)
 	}
 }

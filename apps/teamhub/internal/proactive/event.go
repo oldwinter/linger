@@ -459,14 +459,20 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		if !notificationprefs.IsMandatoryBypassEvent(eventKind) && origin == notificationprefs.OriginAgentSpawned {
 			subsessionEnabled := false
 			if prefs := s.subsessionNotificationPrefs(); prefs != nil {
-				if ownerActor, actorErr := queries.GetActor(ctx, store.GetActorParams{
+				ownerActor, actorErr := queries.GetActor(ctx, store.GetActorParams{
 					ID:       owner.ActorID,
 					TenantID: owner.TenantID,
-				}); actorErr == nil && ownerActor.AccountID.Valid {
+				})
+				if actorErr != nil || !ownerActor.AccountID.Valid || strings.TrimSpace(ownerActor.AccountID.String) == "" {
+					// Fail open on actor/account lookup errors so alerts are never silently dropped.
+					s.log().WarnContext(ctx, "proactive.subsession_prefs_lookup_failed_fail_open",
+						"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID, "error", actorErr)
+					subsessionEnabled = true
+				} else {
 					subsessionEnabled = prefs.SubsessionCompletionNotificationsEnabled(ownerActor.AccountID.String)
 				}
 			}
-			decision := notificationprefs.EvaluateSubsessionNotification(origin, eventKind, subsessionEnabled)
+			decision := EvaluateHerdrCoreSubsessionPolicy(event, subsessionEnabled)
 			if decision.Suppress {
 				if err := record(ctx, queries, owner, candidate, false); err != nil {
 					return Outcome{}, err

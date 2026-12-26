@@ -73,6 +73,7 @@ type sideChatSummaryRow struct {
 	BoundWorkItemID          string
 	QuickAskEphemeral        bool
 	ReasoningEffortOverride  string
+	SubsessionOrigin         string
 	CreatedAt                pgtype.Timestamptz
 	UpdatedAt                pgtype.Timestamptz
 	ArchivedAt               pgtype.Timestamptz
@@ -165,6 +166,9 @@ func sideChatSummaryModel(row sideChatSummaryRow) httpapi.SideChatSummary {
 		effort := row.ReasoningEffortOverride
 		model.ReasoningEffortOverride = &effort
 	}
+	if origin := httpapi.SubsessionOrigin(strings.TrimSpace(row.SubsessionOrigin)); origin.Valid() {
+		model.SubsessionOrigin = &origin
+	}
 	if row.ArchivedAt.Valid {
 		archived := row.ArchivedAt.Time
 		model.ArchivedAt = &archived
@@ -199,6 +203,7 @@ func sideChatSummaryFromListRow(row store.ListSideChatsForDirectRoomRow) httpapi
 		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
+		SubsessionOrigin:         row.SubsessionOrigin,
 		CreatedAt:                row.CreatedAt,
 		UpdatedAt:                row.UpdatedAt,
 		ArchivedAt:               row.ArchivedAt,
@@ -228,6 +233,7 @@ func sideChatSummaryFromTenantListRow(row store.ListSideChatsForTenantAccountRow
 		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
+		SubsessionOrigin:         row.SubsessionOrigin,
 		CreatedAt:                row.CreatedAt,
 		UpdatedAt:                row.UpdatedAt,
 		ArchivedAt:               row.ArchivedAt,
@@ -257,6 +263,7 @@ func sideChatSummaryFromGetRow(row store.GetSideChatSummaryForAccountRow) httpap
 		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
+		SubsessionOrigin:         row.SubsessionOrigin,
 		CreatedAt:                row.CreatedAt,
 		UpdatedAt:                row.UpdatedAt,
 		ArchivedAt:               row.ArchivedAt,
@@ -572,7 +579,7 @@ func (s *Service) ListTenantSideChats(ctx context.Context, accountID, tenantID s
 	return httpapi.SideChatList{Items: items}, nil
 }
 
-func (s *Service) createSideChat(ctx context.Context, accountID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
+func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentActorID, roomID string, request httpapi.SideChatCreateRequest, operationID string) (httpapi.SideChatSummary, error) {
 	opToken := strings.TrimSpace(operationID)
 	if len(opToken) > 128 {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
@@ -815,7 +822,29 @@ func (s *Service) createSideChat(ctx context.Context, accountID, roomID string, 
 	for _, activeAgent := range activeAgents {
 		agentIDs = append(agentIDs, activeAgent.ID)
 	}
-	if err := tenantmembership.LockAgents(ctx, queries, agentIDs...); err != nil {
+	roomCreator := human
+	excludeCreatorFromMembers := false
+	lockAgentIDs := append([]string(nil), agentIDs...)
+	if trimmedCreatorAgentID := strings.TrimSpace(creatorAgentActorID); trimmedCreatorAgentID != "" {
+		creatorActor, creatorErr := queries.GetActor(ctx, store.GetActorParams{
+			ID:       trimmedCreatorAgentID,
+			TenantID: parent.TenantID,
+		})
+		if creatorErr != nil {
+			return httpapi.SideChatSummary{}, internal("load Side Chat Agent creator", creatorErr)
+		}
+		if creatorActor.Kind != "agent" {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		roomCreator = creatorActor
+		lockAgentIDs = append(lockAgentIDs, creatorActor.ID)
+		if idx := slices.Index(memberActorIDs, creatorActor.ID); idx >= 0 {
+			memberActorIDs = slices.Delete(slices.Clone(memberActorIDs), idx, idx+1)
+		} else {
+			excludeCreatorFromMembers = true
+		}
+	}
+	if err := tenantmembership.LockAgents(ctx, queries, lockAgentIDs...); err != nil {
 		return httpapi.SideChatSummary{}, internal("lock Side Chat Agents", err)
 	}
 
@@ -842,11 +871,12 @@ func (s *Service) createSideChat(ctx context.Context, accountID, roomID string, 
 	created, err := roomcreation.Create(ctx, queries, roomcreation.Spec{
 		TenantID:                  parent.TenantID,
 		Name:                      title,
-		Creator:                   human,
+		Creator:                   roomCreator,
 		Owner:                     human,
 		MemberActorIDs:            memberActorIDs,
 		AgentsAuthorized:          true,
 		SuppressAgentMetaContexts: true,
+		ExcludeCreatorFromMembers: excludeCreatorFromMembers,
 	})
 	if err != nil {
 		return httpapi.SideChatSummary{}, internal("create Side Chat Room", err)

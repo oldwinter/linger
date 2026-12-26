@@ -26,7 +26,9 @@ import {
 import { LiveCenterPanel } from "./live-center-panel";
 import {
   buildLiveCenterUnreadsModel,
+  captureOptimisticRoomReadWatermark,
   clearRetainedReadNotification,
+  reconcileOptimisticRoomReads,
   selectUnreadNotificationItem,
 } from "./live-center-unreads";
 
@@ -74,6 +76,7 @@ function makeDecision(
   id: string,
   createdAt: string,
   kind: "connector_write" | "question" = "connector_write",
+  roomId = `room_${id}`,
 ): TeamHubNeedsYouDecisionItem {
   return {
     card: {
@@ -101,7 +104,7 @@ function makeDecision(
     created_at: createdAt,
     decision_id: id,
     message_id: `msg_${id}`,
-    room_id: `room_${id}`,
+    room_id: roomId,
     room_kind: "direct",
     room_member_decision_allowed: false,
     room_name: kind === "question" ? "Planning Chat" : "Calendar Helper",
@@ -127,7 +130,7 @@ function makeInbox(
 }
 
 describe("live center unreads model state machine", () => {
-  it("orders notifications strictly newest-first, retains clicked FYI read item without jumping, and locks actionable badges", () => {
+  it("pins actionable approvals above FYI items, sorts newest-first within each tier, retains clicked FYI read item without jumping, and locks actionable badges", () => {
     const fyiNewest = makeRoom("room_fyi_new", {
       name: "Weekly Digest",
       updated_at: "2026-12-26T09:20:00Z",
@@ -160,30 +163,36 @@ describe("live center unreads model state machine", () => {
       workItems: [],
     });
 
-    // 1. Strict newest-first order and initial badge count = 4 (2 actionable + 2 FYI).
+    // 1. Actionable approvals/questions pin above ordinary FYI items (even when
+    //    FYI is newer), with strict newest-first order within each tier.
     const initial = buildLiveCenterUnreadsModel({
       model: liveModel,
       retainedRead: null,
       rooms,
     });
     expect(initial.items.map((item) => item.id)).toEqual([
-      "fyi_room:room_fyi_new",
       "decision:dec_approval",
-      "fyi_room:room_fyi_old",
       "decision:dec_question",
+      "fyi_room:room_fyi_new",
+      "fyi_room:room_fyi_old",
     ]);
     expect(initial.badgeCount).toBe(4);
     expect(initial.actionableCount).toBe(2);
     expect(initial.fyiUnreadCount).toBe(2);
 
-    // 2. Click FYI newest item: badge immediately drops 4 -> 3 while item stays anchored at index 0.
-    const fyiTransition = selectUnreadNotificationItem(null, initial.items[0]!);
+    // 2. Click FYI newest item: badge immediately drops 4 -> 3 while item stays anchored at index 2.
+    const fyiTransition = selectUnreadNotificationItem(null, initial.items[2]!);
     expect(fyiTransition.shouldMarkRead).toBe(true);
     expect(fyiTransition.nextRetained?.id).toBe("fyi_room:room_fyi_new");
 
     const roomsAfterRead = rooms.map((room) =>
       room.id === "room_fyi_new"
-        ? { ...room, unread_mention_count: 0, unread_message_count: 0 }
+        ? {
+            ...room,
+            read_through_room_seq: 5,
+            unread_mention_count: 0,
+            unread_message_count: 0,
+          }
         : room,
     );
     const afterFyiClick = buildLiveCenterUnreadsModel({
@@ -192,17 +201,17 @@ describe("live center unreads model state machine", () => {
       rooms: roomsAfterRead,
     });
     expect(afterFyiClick.items.map((item) => item.id)).toEqual([
-      "fyi_room:room_fyi_new",
       "decision:dec_approval",
-      "fyi_room:room_fyi_old",
       "decision:dec_question",
+      "fyi_room:room_fyi_new",
+      "fyi_room:room_fyi_old",
     ]);
-    expect(afterFyiClick.items[0]?.retainedRead).toBe(true);
+    expect(afterFyiClick.items[2]?.retainedRead).toBe(true);
     expect(afterFyiClick.badgeCount).toBe(3);
 
     // 3. Click actionable approval item: previously retained FYI item naturally leaves,
     //    AND clicking the approval NEVER decrements the badge (stays 3).
-    const approvalItem = afterFyiClick.items[1]!;
+    const approvalItem = afterFyiClick.items[0]!;
     const approvalTransition = selectUnreadNotificationItem(
       fyiTransition.nextRetained,
       approvalItem,
@@ -217,8 +226,8 @@ describe("live center unreads model state machine", () => {
     });
     expect(afterApprovalClick.items.map((item) => item.id)).toEqual([
       "decision:dec_approval",
-      "fyi_room:room_fyi_old",
       "decision:dec_question",
+      "fyi_room:room_fyi_old",
     ]);
     expect(afterApprovalClick.badgeCount).toBe(3);
     expect(afterApprovalClick.actionableCount).toBe(2);
@@ -244,11 +253,127 @@ describe("live center unreads model state machine", () => {
       rooms: roomsAfterRead,
     });
     expect(afterApprovalSnoozed.items.map((item) => item.id)).toEqual([
-      "fyi_room:room_fyi_old",
       "decision:dec_question",
+      "fyi_room:room_fyi_old",
     ]);
     expect(afterApprovalSnoozed.badgeCount).toBe(2);
     expect(afterApprovalSnoozed.actionableCount).toBe(1);
+  });
+
+  it("lets a live new FYI unread or approval supersede a retained read snapshot on the same room", () => {
+    const roomA = makeRoom("room_a", {
+      name: "Release Room",
+      updated_at: "2026-12-26T09:10:00Z",
+    });
+    const baseModel = buildLiveCenterModel({
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: makeInbox(),
+      nowMs: Date.parse("2026-12-26T09:30:00Z"),
+      rooms: [roomA],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+    const initial = buildLiveCenterUnreadsModel({
+      model: baseModel,
+      retainedRead: null,
+      rooms: [roomA],
+    });
+    const clickFyi = selectUnreadNotificationItem(null, initial.items[0]!);
+    const watermarks = new Map([
+      [roomA.id, captureOptimisticRoomReadWatermark(roomA)],
+    ]);
+
+    // While staying on the retained FYI row, a newer FYI message arrives in room_a.
+    const roomANewMessage = makeRoom("room_a", {
+      latest_message: {
+        author: {
+          display_name: "Helper",
+          id: "actor_agent",
+          kind: "agent",
+          tenant_id: TENANT_ID,
+        },
+        created_at: "2026-12-26T09:15:00Z",
+        id: "msg_room_a_v2",
+        raw_message: "Brand new urgent update",
+        room_seq: 6,
+      },
+      latest_room_seq: 6,
+      name: "Release Room",
+      read_through_room_seq: 5,
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:15:00Z",
+    });
+    const prunedWatermarks = reconcileOptimisticRoomReads(watermarks, [
+      roomANewMessage,
+    ]);
+    expect(prunedWatermarks.size).toBe(0);
+
+    const afterNewFyi = buildLiveCenterUnreadsModel({
+      model: baseModel,
+      optimisticReadWatermarks: prunedWatermarks,
+      retainedRead: clickFyi.nextRetained,
+      rooms: [roomANewMessage],
+    });
+    expect(afterNewFyi.retainedReadSuperseded).toBe(true);
+    expect(afterNewFyi.badgeCount).toBe(1);
+    expect(afterNewFyi.fyiUnreadCount).toBe(1);
+    expect(afterNewFyi.items).toHaveLength(1);
+    expect(afterNewFyi.items[0]?.retainedRead).toBe(false);
+    expect(afterNewFyi.items[0]?.preview).toBe("Brand new urgent update");
+    expect(afterNewFyi.items[0]?.unreadCount).toBe(1);
+
+    // Clicking the newly arrived live unread in the same room marks IT read even
+    // if currentRetained still pointed to the older snapshot ID.
+    const clickNewFyi = selectUnreadNotificationItem(
+      clickFyi.nextRetained,
+      afterNewFyi.items[0]!,
+    );
+    expect(clickNewFyi.shouldMarkRead).toBe(true);
+
+    // While staying on the retained FYI row, an approval arrives in the SAME room_a.
+    const roomAApproval = makeDecision(
+      "dec_room_a",
+      "2026-12-26T09:16:00Z",
+      "connector_write",
+      "room_a",
+    );
+    const modelWithApproval = buildLiveCenterModel({
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: makeInbox([roomAApproval]),
+      nowMs: Date.parse("2026-12-26T09:30:00Z"),
+      rooms: [
+        {
+          ...roomA,
+          read_through_room_seq: 5,
+          unread_mention_count: 0,
+          unread_message_count: 0,
+        },
+      ],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+    const afterSameRoomApproval = buildLiveCenterUnreadsModel({
+      model: modelWithApproval,
+      retainedRead: clickFyi.nextRetained,
+      rooms: [
+        {
+          ...roomA,
+          read_through_room_seq: 5,
+          unread_mention_count: 0,
+          unread_message_count: 0,
+        },
+      ],
+    });
+    expect(afterSameRoomApproval.retainedReadSuperseded).toBe(true);
+    expect(afterSameRoomApproval.items.map((item) => item.id)).toEqual([
+      "decision:dec_room_a",
+    ]);
+    expect(afterSameRoomApproval.items[0]?.actionable).toBe(true);
+    expect(afterSameRoomApproval.badgeCount).toBe(1);
   });
 
   it("pins waiting_for_approval sub-tasks above ordinary running tasks in Live Center", () => {
@@ -306,7 +431,7 @@ describe("live center unreads model state machine", () => {
 });
 
 describe("LiveCenterPanel Unreads tab UI integration", () => {
-  it("decrements badge immediately while retaining clicked FYI unread in place, evicts on tab switch/refresh, and locks actionable badge on click", async () => {
+  it("pins approvals above FYI, retains clicked FYI read item in place, clears optimistic watermark so future unreads reappear, and lets same-room live unreads beat retention", async () => {
     const runtime = createTestTeamHubRuntime();
     const markReadCalls: Array<{ roomId: string; throughRoomSeq: number }> = [];
     const approvalDecision = makeDecision(
@@ -356,20 +481,22 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
       defaultOptions: { queries: { retry: false } },
     });
 
-    render(
+    const renderPanel = (roomsProp: TeamHubRoomListItem[]) => (
       <MemoryRouter>
         <QueryClientProvider client={queryClient}>
           <TeamHubRuntimeProvider runtime={runtime}>
             <LiveCenterPanel
               failedRoomIds={[]}
-              rooms={[fyiRoomB, fyiRoomA]}
+              rooms={roomsProp}
               runningRoomIds={[]}
               tenantId={TENANT_ID}
             />
           </TeamHubRuntimeProvider>
         </QueryClientProvider>
-      </MemoryRouter>,
+      </MemoryRouter>
     );
+
+    const { rerender } = render(renderPanel([fyiRoomB, fyiRoomA]));
 
     const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
     await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads3"));
@@ -379,8 +506,8 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     const list = await screen.findByTestId("live-center-unreads-list");
     const rowsBefore = within(list).getAllByRole("listitem");
     expect(rowsBefore.map((el) => el.getAttribute("data-testid"))).toEqual([
-      "live-center-unread-item-fyi_room:room_fyi_a",
       "live-center-unread-item-decision:dec_ui_1",
+      "live-center-unread-item-fyi_room:room_fyi_a",
       "live-center-unread-item-fyi_room:room_fyi_b",
     ]);
 
@@ -405,10 +532,56 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
         .getAllByRole("listitem")
         .map((el) => el.getAttribute("data-testid")),
     ).toEqual([
-      "live-center-unread-item-fyi_room:room_fyi_a",
       "live-center-unread-item-decision:dec_ui_1",
+      "live-center-unread-item-fyi_room:room_fyi_a",
       "live-center-unread-item-fyi_room:room_fyi_b",
     ]);
+
+    // Server confirms room_fyi_a is read (unread_message_count: 0, read_through_room_seq: 5).
+    const fyiRoomAConfirmedRead: TeamHubRoomListItem = {
+      ...fyiRoomA,
+      read_through_room_seq: 5,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    };
+    rerender(renderPanel([fyiRoomB, fyiRoomAConfirmedRead]));
+
+    // P2-1 & P1-1: While user is STILL on the retained row for room_fyi_a,
+    // a brand new unread message arrives in room_fyi_a!
+    // It MUST NOT be swallowed by optimisticReadWatermarks OR retainedRead!
+    const fyiRoomANewUnread: TeamHubRoomListItem = {
+      ...fyiRoomAConfirmedRead,
+      latest_message: {
+        ...fyiRoomA.latest_message!,
+        created_at: "2026-12-26T09:25:00Z",
+        id: "msg_room_fyi_a_new",
+        raw_message: "Follow-up summary just arrived",
+        room_seq: 6,
+      },
+      latest_room_seq: 6,
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:25:00Z",
+    };
+    rerender(renderPanel([fyiRoomB, fyiRoomANewUnread]));
+
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads3"));
+    const liveRowA = screen.getByTestId(
+      "live-center-unread-item-fyi_room:room_fyi_a",
+    );
+    expect(liveRowA).not.toHaveAttribute("data-retained-read", "true");
+    expect(liveRowA).toHaveTextContent("Follow-up summary just arrived");
+
+    // Clicking the newly arrived unread in room_fyi_a marks seq 6 read!
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_fyi_a"),
+    );
+    await waitFor(() =>
+      expect(markReadCalls).toEqual([
+        { roomId: "room_fyi_a", throughRoomSeq: 5 },
+        { roomId: "room_fyi_a", throughRoomSeq: 6 },
+      ]),
+    );
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads2"));
 
     // Click actionable approval item: previously retained FYI item leaves,
     // AND approval badge stays locked at 2!

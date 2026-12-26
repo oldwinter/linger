@@ -47,13 +47,27 @@ export interface UnreadNotificationItem {
 }
 
 /**
+ * Versioned watermark captured when an FYI unread Room is optimistically marked
+ * read. It suppresses only the exact acknowledged activity snapshot while the
+ * server round-trip settles, and automatically invalidates as soon as the
+ * server confirms `unreadCount === 0` or any newer Room activity arrives.
+ */
+export interface OptimisticRoomReadWatermark {
+  readonly ackedRoomSeq: number;
+  readonly latestMessageId?: string;
+  readonly latestTimestampMs: number;
+}
+
+/**
  * Pure in-memory session state keeping one clicked FYI unread notification
  * anchored in place while the user reads it, without mutating backend schemas
  * or causing items below it to jump upward.
  */
 export interface RetainedReadNotification {
   readonly id: string;
+  readonly roomId?: string;
   readonly snapshot: UnreadNotificationItem;
+  readonly watermark?: OptimisticRoomReadWatermark;
 }
 
 export interface LiveCenterUnreadsModel {
@@ -61,6 +75,7 @@ export interface LiveCenterUnreadsModel {
   readonly badgeCount: number;
   readonly fyiUnreadCount: number;
   readonly items: readonly UnreadNotificationItem[];
+  readonly retainedReadSuperseded: boolean;
 }
 
 export interface SelectUnreadNotificationResult {
@@ -72,6 +87,152 @@ function parseIsoMs(iso: string | null | undefined): number {
   if (typeof iso !== "string" || iso.trim().length === 0) return 0;
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function roomActivityTimestampIso(
+  room: TeamHubRoomListItem,
+): string | undefined {
+  return room.latest_message?.created_at ?? room.updated_at ?? room.created_at;
+}
+
+function roomActivitySeq(room: TeamHubRoomListItem): number {
+  return Math.max(
+    room.latest_message?.room_seq ?? 0,
+    room.latest_room_seq ?? 0,
+  );
+}
+
+function roomUnreadCount(room: TeamHubRoomListItem): number {
+  return Math.max(
+    room.unread_message_count ?? 0,
+    room.unread_mention_count ?? 0,
+  );
+}
+
+/** Captures the current room watermark being acknowledged by mark-as-read. */
+export function captureOptimisticRoomReadWatermark(
+  room: TeamHubRoomListItem,
+): OptimisticRoomReadWatermark {
+  return {
+    ackedRoomSeq: Math.max(
+      roomActivitySeq(room),
+      room.read_through_room_seq ?? 0,
+    ),
+    latestMessageId: room.latest_message?.id,
+    latestTimestampMs: parseIsoMs(roomActivityTimestampIso(room)),
+  };
+}
+
+/**
+ * Reports whether `room` now reflects activity newer than `watermark`
+ * (higher room sequence, new latest message ID, or strictly later timestamp).
+ */
+export function hasNewerRoomActivityThanWatermark(
+  room: TeamHubRoomListItem,
+  watermark: OptimisticRoomReadWatermark,
+): boolean {
+  const currentSeq = roomActivitySeq(room);
+  if (watermark.ackedRoomSeq > 0 && currentSeq > watermark.ackedRoomSeq) {
+    return true;
+  }
+  const currentMessageId = room.latest_message?.id;
+  if (
+    currentMessageId !== undefined &&
+    watermark.latestMessageId !== undefined &&
+    currentMessageId !== watermark.latestMessageId
+  ) {
+    return true;
+  }
+  if (
+    currentMessageId !== undefined &&
+    watermark.latestMessageId === undefined
+  ) {
+    return true;
+  }
+  const currentTs = parseIsoMs(roomActivityTimestampIso(room));
+  if (currentTs > watermark.latestTimestampMs) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true only while an optimistic read watermark still describes the
+ * exact unconfirmed unread state of `room`. Once the server confirms unread=0,
+ * advances `read_through_room_seq` past the watermark with new unreads, or
+ * delivers newer room activity, the optimistic suppression immediately expires.
+ */
+export function isOptimisticRoomReadActive(
+  room: TeamHubRoomListItem,
+  watermark: OptimisticRoomReadWatermark | undefined,
+): boolean {
+  if (!watermark) return false;
+  if (roomUnreadCount(room) <= 0) return false;
+  if (
+    watermark.ackedRoomSeq > 0 &&
+    (room.read_through_room_seq ?? 0) >= watermark.ackedRoomSeq
+  ) {
+    return false;
+  }
+  if (hasNewerRoomActivityThanWatermark(room, watermark)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Prunes settled or superseded entries from the optimistic read watermark map
+ * so acknowledged Rooms never remain suppressed once confirmed or updated.
+ * Returns the original map reference unchanged when no pruning is needed.
+ */
+export function reconcileOptimisticRoomReads(
+  current: ReadonlyMap<string, OptimisticRoomReadWatermark>,
+  rooms: readonly TeamHubRoomListItem[],
+): ReadonlyMap<string, OptimisticRoomReadWatermark> {
+  if (current.size === 0) return current;
+  const roomsById = new Map<string, TeamHubRoomListItem>();
+  for (const room of rooms) {
+    if (room?.id) roomsById.set(room.id, room);
+  }
+  let changed = false;
+  const next = new Map<string, OptimisticRoomReadWatermark>();
+  for (const [roomId, watermark] of current) {
+    const room = roomsById.get(roomId);
+    if (!room || !isOptimisticRoomReadActive(room, watermark)) {
+      changed = true;
+      continue;
+    }
+    next.set(roomId, watermark);
+  }
+  return changed ? next : current;
+}
+
+function isLiveUnreadNewerThanRetained(
+  liveItem: UnreadNotificationItem,
+  retained: RetainedReadNotification,
+): boolean {
+  if (liveItem.room && retained.watermark) {
+    if (hasNewerRoomActivityThanWatermark(liveItem.room, retained.watermark)) {
+      return true;
+    }
+    if (
+      retained.watermark.ackedRoomSeq > 0 &&
+      (liveItem.room.read_through_room_seq ?? 0) >=
+        retained.watermark.ackedRoomSeq &&
+      liveItem.unreadCount > 0
+    ) {
+      return true;
+    }
+  }
+  if (liveItem.timestampMs > retained.snapshot.timestampMs) {
+    return true;
+  }
+  const liveMsgId = liveItem.room?.latest_message?.id;
+  const retainedMsgId = retained.snapshot.room?.latest_message?.id;
+  if (liveMsgId && retainedMsgId && liveMsgId !== retainedMsgId) {
+    return true;
+  }
+  return false;
 }
 
 function previewText(raw: string | null | undefined): string | undefined {
@@ -102,12 +263,15 @@ function isDecisionQuestionCard(
 /**
  * Pure selection transition for clicking a notification item in Unreads:
  *
- * - Clicking an unread FYI item (`actionable: false`): marks it read
- *   (`shouldMarkRead: true`) so the unread badge immediately decrements by 1,
- *   while capturing its snapshot in `nextRetained` so the row stays anchored
- *   in place and highlighted while being read.
- * - Clicking the already-retained FYI item again: keeps it retained in place
- *   without re-firing mark-read.
+ * - Clicking an unread FYI item (`actionable: false`, `retainedRead: false`):
+ *   marks it read (`shouldMarkRead: true`) so the unread badge immediately
+ *   decrements by 1, while capturing its snapshot and watermark in
+ *   `nextRetained` so the row stays anchored in place while being read.
+ * - Clicking the already-retained FYI item again (`retainedRead: true`): keeps
+ *   it retained in place without re-firing mark-read.
+ * - Clicking a newly arrived live unread in the same room (`retainedRead: false`
+ *   with the same `id`): marks the new unread read and captures its fresh
+ *   watermark.
  * - Clicking an actionable item (`actionable: true`, e.g., approval, Needs You,
  *   question card, blocked terminal, failed run): clears any previously
  *   retained FYI item and NEVER marks the actionable item read (Actionable
@@ -123,19 +287,25 @@ export function selectUnreadNotificationItem(
       shouldMarkRead: false,
     };
   }
-  if (item.retainedRead || currentRetained?.id === item.id) {
+  const retainedRoomId = item.room?.id ?? item.threadId ?? item.roomId;
+  const watermark = item.room
+    ? captureOptimisticRoomReadWatermark(item.room)
+    : undefined;
+  if (item.retainedRead) {
     return {
       nextRetained:
         currentRetained?.id === item.id
           ? currentRetained
           : {
               id: item.id,
+              roomId: retainedRoomId,
               snapshot: {
                 ...item,
                 mentionCount: 0,
                 retainedRead: true,
                 unreadCount: 0,
               },
+              watermark,
             },
       shouldMarkRead: false,
     };
@@ -143,12 +313,14 @@ export function selectUnreadNotificationItem(
   return {
     nextRetained: {
       id: item.id,
+      roomId: retainedRoomId,
       snapshot: {
         ...item,
         mentionCount: 0,
         retainedRead: true,
         unreadCount: 0,
       },
+      watermark,
     },
     shouldMarkRead: true,
   };
@@ -163,23 +335,28 @@ export function clearRetainedReadNotification(): null {
 }
 
 /**
- * Builds the Live Center Unreads feed in strict newest-first order with:
+ * Builds the Live Center Unreads feed with:
  * 1. Actionable items (`Needs You`, approvals, unanswered question cards,
  *    blocked terminals, waiting-approval sub-tasks, failed runs, due tracking)
- *    whose badge count stays locked until resolved, snoozed, or dismissed.
+ *    pinned strictly above ordinary FYI items, newest-first within each tier,
+ *    with their badge count locked until resolved, snoozed, or dismissed.
  * 2. Ordinary FYI unread rooms/mentions whose badge count drops immediately
  *    when clicked while the selected item stays anchored in place via
- *    `retainedRead`.
+ *    `retainedRead` — unless a newer unread or actionable event arrives in the
+ *    same room, in which case the live unread/actionable item always wins.
  */
 export function buildLiveCenterUnreadsModel({
   model,
-  optimisticReadRoomIds,
+  optimisticReadWatermarks,
   query = "",
   retainedRead,
   rooms,
 }: {
   readonly model: LiveCenterModel;
-  readonly optimisticReadRoomIds?: ReadonlySet<string>;
+  readonly optimisticReadWatermarks?: ReadonlyMap<
+    string,
+    OptimisticRoomReadWatermark
+  >;
   readonly query?: string;
   readonly retainedRead: RetainedReadNotification | null;
   readonly rooms: readonly TeamHubRoomListItem[];
@@ -305,6 +482,8 @@ export function buildLiveCenterUnreadsModel({
     ) {
       continue;
     }
+    if (task.origin_room_id) actionableRoomIds.add(task.origin_room_id);
+    if (task.assignee_room_id) actionableRoomIds.add(task.assignee_room_id);
     const originRoom = task.origin_room_id
       ? roomsById.get(task.origin_room_id)
       : undefined;
@@ -443,6 +622,7 @@ export function buildLiveCenterUnreadsModel({
 
   // 6. Ordinary FYI unread rooms / threads (messages and @mentions not already
   //    covered by an actionable decision / failure on the same room).
+  const liveFyiById = new Map<string, UnreadNotificationItem>();
   for (const room of rooms) {
     if (!room?.id || isRoomArchivedOrInactiveDirectPeer(room)) continue;
     if (actionableRoomIds.has(room.id)) continue;
@@ -450,15 +630,16 @@ export function buildLiveCenterUnreadsModel({
     const unreadMentions = room.unread_mention_count ?? 0;
     const unreadCount = Math.max(unreadMessages, unreadMentions);
     if (unreadCount <= 0) continue;
-    if (optimisticReadRoomIds?.has(room.id)) continue;
+    if (
+      isOptimisticRoomReadActive(room, optimisticReadWatermarks?.get(room.id))
+    ) {
+      continue;
+    }
 
     const id = `fyi_room:${room.id}`;
     const title = roomDisplayName(room);
     const preview = previewText(room.latest_message?.raw_message);
-    if (!matchesSearchQuery([title, preview], normalizedQuery)) continue;
-
-    const timestampIso =
-      room.latest_message?.created_at ?? room.updated_at ?? room.created_at;
+    const timestampIso = roomActivityTimestampIso(room);
     const isThread = room.kind === "thread" && Boolean(room.parent_room_id);
     const popoverTarget: ActivityPopoverTarget = isThread
       ? {
@@ -471,7 +652,7 @@ export function buildLiveCenterUnreadsModel({
           roomId: room.id,
         };
 
-    itemsById.set(id, {
+    const item: UnreadNotificationItem = {
       actionable: false,
       id,
       kind: "fyi_room_unread",
@@ -486,37 +667,67 @@ export function buildLiveCenterUnreadsModel({
       timestampMs: parseIsoMs(timestampIso),
       title,
       unreadCount,
-    });
+    };
+    liveFyiById.set(id, item);
+    if (matchesSearchQuery([title, preview], normalizedQuery)) {
+      itemsById.set(id, item);
+    }
   }
 
   // 7. Selected Retention: keep the currently selected FYI read item anchored
   //    in place at its original timestamp so clicking an FYI unread never pulls
-  //    the rug out from under the rows below it.
+  //    the rug out from under the rows below it — UNLESS a new live unread or
+  //    actionable approval/event arrives for the same room, in which case the
+  //    live item always supersedes the stale read snapshot.
+  let retainedReadSuperseded = false;
   if (retainedRead && !retainedRead.snapshot.actionable) {
-    const existing = itemsById.get(retainedRead.id);
-    const retainedEntry: UnreadNotificationItem = {
-      ...(existing ?? retainedRead.snapshot),
-      mentionCount: 0,
-      retainedRead: true,
-      timestampIso: retainedRead.snapshot.timestampIso,
-      timestampMs: retainedRead.snapshot.timestampMs,
-      unreadCount: 0,
-    };
-    if (
-      matchesSearchQuery(
-        [retainedEntry.title, retainedEntry.preview],
-        normalizedQuery,
-      )
-    ) {
-      itemsById.set(retainedRead.id, retainedEntry);
+    const retainedRoomId =
+      retainedRead.roomId ??
+      retainedRead.snapshot.room?.id ??
+      retainedRead.snapshot.threadId ??
+      retainedRead.snapshot.roomId;
+    const liveSameRoomFyi = liveFyiById.get(retainedRead.id);
+    const supersededByActionable = Boolean(
+      retainedRoomId && actionableRoomIds.has(retainedRoomId),
+    );
+    const supersededByNewerFyi = Boolean(
+      liveSameRoomFyi &&
+      isLiveUnreadNewerThanRetained(liveSameRoomFyi, retainedRead),
+    );
+
+    if (supersededByActionable || supersededByNewerFyi) {
+      retainedReadSuperseded = true;
+    } else {
+      const retainedEntry: UnreadNotificationItem = {
+        ...(liveSameRoomFyi ?? retainedRead.snapshot),
+        mentionCount: 0,
+        retainedRead: true,
+        timestampIso: retainedRead.snapshot.timestampIso,
+        timestampMs: retainedRead.snapshot.timestampMs,
+        unreadCount: 0,
+      };
+      if (
+        matchesSearchQuery(
+          [retainedEntry.title, retainedEntry.preview],
+          normalizedQuery,
+        )
+      ) {
+        itemsById.set(retainedRead.id, retainedEntry);
+      }
     }
   }
 
-  // 8. Strict newest-first sort (descending timestampMs, deterministic id tie-break).
-  const items = [...itemsById.values()].sort(
-    (left, right) =>
-      right.timestampMs - left.timestampMs || left.id.localeCompare(right.id),
-  );
+  // 8. Actionable / approval items always pin ahead of ordinary FYI items,
+  //    with strict newest-first ordering (and deterministic id tie-break)
+  //    within each tier.
+  const items = [...itemsById.values()].sort((left, right) => {
+    if (left.actionable !== right.actionable) {
+      return left.actionable ? -1 : 1;
+    }
+    return (
+      right.timestampMs - left.timestampMs || left.id.localeCompare(right.id)
+    );
+  });
 
   let actionableCount = 0;
   let fyiUnreadCount = 0;
@@ -533,5 +744,6 @@ export function buildLiveCenterUnreadsModel({
     badgeCount: actionableCount + fyiUnreadCount,
     fyiUnreadCount,
     items,
+    retainedReadSuperseded,
   };
 }
