@@ -192,6 +192,7 @@ export async function queryRecordingCandidates(
       summary_length_mode?: RecordingSessionSource["summaryLengthMode"] | null;
       auto_format_instructions?: string | null;
       auto_format_variables?: string[] | null;
+      summary_attendees?: string[] | null;
     }[]
   >`
     SELECT capture_id AS id, tenant_id, room_id, room_name, document_id,
@@ -201,7 +202,7 @@ export async function queryRecordingCandidates(
       owner_memo_markdown, summary_template_id, summary_template_name_en,
       summary_template_sections, summary_template_prompt_instructions,
       summary_template_allowed_variables, summary_length_mode,
-      auto_format_instructions, auto_format_variables
+      auto_format_instructions, auto_format_variables, summary_attendees
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
@@ -238,6 +239,14 @@ export async function queryRecordingCandidates(
       humanIsMember: row.human_is_member,
       ...(title ? { title } : {}),
       ...(durationLabel ? { durationLabel } : {}),
+      ...(Array.isArray(row.summary_attendees)
+        ? (() => {
+            const attendees = row.summary_attendees
+              .map((name) => (typeof name === "string" ? name.trim() : ""))
+              .filter(Boolean);
+            return attendees.length > 0 ? { attendees } : {};
+          })()
+        : {}),
       ...(row.output_language ? { outputLanguage: row.output_language } : {}),
       ...(row.owner_memo_markdown?.trim()
         ? { ownerMemoMarkdown: row.owner_memo_markdown.trim() }
@@ -548,6 +557,9 @@ export function recordingCollection(
       ...(normalizedTitle ? { title: normalizedTitle } : {}),
       ...(candidate.durationLabel
         ? { durationLabel: candidate.durationLabel }
+        : {}),
+      ...(candidate.attendees && candidate.attendees.length > 0
+        ? { attendees: candidate.attendees }
         : {}),
       outputLanguage: candidate.outputLanguage,
       ...(candidate.summaryTemplateId

@@ -156,6 +156,7 @@ describe("meeting-prompt-isolation", () => {
         ownerMemoMarkdown: secretMemo,
         summaryTemplateId: "product_review",
         summaryLengthMode: "detailed",
+        attendees: ["Alice Chen", "Bob Lin"],
       },
       "Speaker 1: Ship Wave 1 backend.",
     );
@@ -164,5 +165,32 @@ describe("meeting-prompt-isolation", () => {
     expect(diskJson).not.toContain(secretMemo);
     expect(diskJson).not.toContain("ownerMemoMarkdown");
     expect(getTransientOwnerMemo(collection)).toBe(secretMemo);
+    expect(collection.recording?.attendees).toEqual(["Alice Chen", "Bob Lin"]);
+  });
+
+  it("normalizes built-in template IDs case-insensitively and substitutes attendees", () => {
+    const opts = {
+      summaryTemplateId: "PRODUCT_REVIEW",
+      summaryLengthMode: "standard" as const,
+      meetingTitle: "API Design Review",
+      attendees: ["Alice Chen", "Bob Lin"],
+      summaryTemplatePromptInstructions:
+        "Review {{meeting_title}} with {{attendees}}.",
+      summaryTemplateAllowedVariables: ["meeting_title", "attendees"],
+    };
+    const addendum = buildMeetingSummaryInstructionAddendum(opts);
+    expect(addendum).toContain(
+      "Template structure (product_review — Product / Requirement Review):",
+    );
+    expect(addendum).toContain("Scope & Goals");
+
+    const payload = renderFusedMeetingEvidencePayload(
+      "Alice Chen: Let us finalize the contract.",
+      opts,
+    );
+    expect(payload).toContain("attendees: Alice Chen, Bob Lin");
+    expect(payload).toContain(
+      "Review API Design Review with Alice Chen, Bob Lin.",
+    );
   });
 });

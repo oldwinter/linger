@@ -37,6 +37,8 @@ func TestAnarlogMeetingWorkspaceMigrationUpAndDown(t *testing.T) {
 		"auto_summarize_meetings",
 		"summary_template_sections",
 		"summary_template_prompt_instructions",
+		"summary_attendees",
+		"CHECK (length_mode IS NULL OR length_mode IN ('concise', 'standard', 'detailed'))",
 	} {
 		if !strings.Contains(upPart, needle) {
 			t.Errorf("up migration missing %q", needle)

@@ -155,16 +155,15 @@ CREATE TABLE public.meeting_summary_configs (
     tenant_id text NOT NULL,
     owner_actor_id text NOT NULL,
     capture_session_id text NOT NULL,
-    template_id text NOT NULL DEFAULT 'auto',
-    length_mode text NOT NULL DEFAULT 'standard',
+    template_id text,
+    length_mode text,
     calendar_series_id text,
     manual_requested_at timestamp with time zone,
     last_summary_memo_fused boolean NOT NULL DEFAULT false,
-    share_safe_summary_markdown text,
     updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, owner_actor_id, capture_session_id),
     CONSTRAINT meeting_summary_configs_length_mode_check
-        CHECK (length_mode IN ('concise', 'standard', 'detailed')),
+        CHECK (length_mode IS NULL OR length_mode IN ('concise', 'standard', 'detailed')),
     CONSTRAINT meeting_summary_configs_owner_fkey
         FOREIGN KEY (owner_actor_id, tenant_id) REFERENCES public.actors(id, tenant_id) ON DELETE CASCADE,
     CONSTRAINT meeting_summary_configs_capture_fkey
@@ -191,8 +190,8 @@ SELECT
     account.generation_language AS output_language,
     COALESCE(memo.memo_markdown, '')::text AS owner_memo_markdown,
     memo.updated_at AS owner_memo_updated_at,
-    COALESCE(cfg.template_id, pref.default_template_id, 'auto')::text AS summary_template_id,
-    COALESCE(cfg.length_mode, pref.default_length_mode, 'standard')::text AS summary_length_mode,
+    COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto')::text AS summary_template_id,
+    COALESCE(cfg.length_mode, series.length_mode, pref.default_length_mode, 'standard')::text AS summary_length_mode,
     COALESCE(pref.auto_format_instructions, '')::text AS auto_format_instructions,
     COALESCE(pref.auto_format_variables, '[]'::jsonb) AS auto_format_variables,
     COALESCE(pref.auto_summarize_meetings, true) AS auto_summarize_meetings,
@@ -201,7 +200,24 @@ SELECT
     COALESCE(tpl.name_en, '')::text AS summary_template_name_en,
     COALESCE(tpl.sections, '[]'::jsonb) AS summary_template_sections,
     COALESCE(tpl.prompt_instructions, '')::text AS summary_template_prompt_instructions,
-    COALESCE(tpl.allowed_variables, '[]'::jsonb) AS summary_template_allowed_variables
+    COALESCE(tpl.allowed_variables, '[]'::jsonb) AS summary_template_allowed_variables,
+    COALESCE(
+        (
+            SELECT jsonb_agg(b.display_name ORDER BY b.is_self DESC, b.speaker_id)
+            FROM public.meeting_speaker_bindings b
+            WHERE b.tenant_id = recording.tenant_id
+              AND b.owner_actor_id = subject.represented_human_actor_id
+              AND b.capture_session_id = recording.capture_id
+              AND length(btrim(b.display_name)) > 0
+        ),
+        CASE
+            WHEN length(btrim(COALESCE(pref.self_speaker_display_name, ''))) > 0
+                THEN jsonb_build_array(btrim(pref.self_speaker_display_name))
+            WHEN length(btrim(COALESCE(recording.creator_name, ''))) > 0
+                THEN jsonb_build_array(btrim(recording.creator_name))
+            ELSE '[]'::jsonb
+        END
+    ) AS summary_attendees
 FROM memory_source.subject_recordings recording
 JOIN public.capture_sessions capture
   ON capture.id = recording.capture_id AND capture.tenant_id = recording.tenant_id
@@ -220,10 +236,14 @@ LEFT JOIN public.meeting_summary_configs cfg
   ON cfg.tenant_id = recording.tenant_id
  AND cfg.owner_actor_id = subject.represented_human_actor_id
  AND cfg.capture_session_id = recording.capture_id
+LEFT JOIN public.meeting_series_template_defaults series
+  ON series.tenant_id = recording.tenant_id
+ AND series.owner_actor_id = subject.represented_human_actor_id
+ AND series.calendar_series_id = cfg.calendar_series_id
 LEFT JOIN public.meeting_summary_templates tpl
   ON tpl.tenant_id = recording.tenant_id
  AND tpl.owner_actor_id = subject.represented_human_actor_id
- AND tpl.id = COALESCE(cfg.template_id, pref.default_template_id, 'auto')
+ AND tpl.id = COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto')
 LEFT JOIN public.meeting_transcript_revisions rev
   ON rev.tenant_id = recording.tenant_id
  AND rev.owner_actor_id = subject.represented_human_actor_id

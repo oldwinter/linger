@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -974,4 +976,378 @@ func TestAnarlogTemplatesPreferencesAutoSummarizeAndFusedGeneration(t *testing.T
 		t.Fatalf("DELETE series default status=%d body=%s", status, body)
 	}
 	_ = voice.CaptureQuickNotesArgs{}
+}
+
+// TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation covers all
+// R3 hardening regressions against real PostgreSQL + HTTP:
+//   - [P1] Cleared memo after auto Memory summary never leaks paraphrased summary or title on default share;
+//   - [P2] Writing a memo or recording memo fusion never shadows workspace default custom template/length;
+//   - [P3-1] Built-in template IDs normalize to canonical lowercase;
+//   - [P3-2] SQL view exposes summary_attendees from speaker bindings;
+//   - [P3-3] Regenerate commits template/length before async Memory call and rolls back cleanly on Memory error;
+//   - [P3-4] Over-length / malformed OpenAPI IDs return 400 INVALID_REQUEST.
+func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	const (
+		fusedMemoryTitle  = "Secret Merger Board Brief"
+		fusedMemorySecret = "PARAPHRASED_FLOOR_PRICE_18M_DO_NOT_LEAK"
+	)
+
+	var (
+		mu                sync.Mutex
+		memoryEntryReads  int
+		rejectRegenStatus int
+		observedInHandler struct {
+			checked    bool
+			templateID string
+			lengthMode string
+			hasManual  bool
+		}
+		envPoolForHook *pgxpool.Pool
+		hookCaptureID  string
+	)
+	memoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/internal/v1/memory/entries/"):
+			mu.Lock()
+			memoryEntryReads++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":      strings.TrimPrefix(r.URL.Path, "/internal/v1/memory/entries/"),
+				"title":   fusedMemoryTitle,
+				"summary": "Board approved " + fusedMemorySecret,
+				"content": "## Executive Summary\n- Board approved " + fusedMemorySecret,
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/internal/v1/memory/meetings/") && strings.HasSuffix(r.URL.Path, "/regenerate"):
+			mu.Lock()
+			reject := rejectRegenStatus
+			pool := envPoolForHook
+			capID := hookCaptureID
+			mu.Unlock()
+			// [P3-3] Verify requested template/length/manual_requested_at were ALREADY
+			// committed in PostgreSQL before Memory was called (zero worker race).
+			if pool != nil && capID != "" {
+				var tplID, lenMode *string
+				var manualAt *time.Time
+				if err := pool.QueryRow(r.Context(), `
+					SELECT template_id, length_mode, manual_requested_at
+					FROM meeting_summary_configs
+					WHERE capture_session_id=$1
+					LIMIT 1
+				`, capID).Scan(&tplID, &lenMode, &manualAt); err == nil {
+					mu.Lock()
+					observedInHandler.checked = true
+					if tplID != nil {
+						observedInHandler.templateID = *tplID
+					}
+					if lenMode != nil {
+						observedInHandler.lengthMode = *lenMode
+					}
+					observedInHandler.hasManual = manualAt != nil
+					mu.Unlock()
+				}
+			}
+			if reject != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(reject)
+				_, _ = w.Write([]byte(`{"error":{"code":"conflict","message":"ineligible"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"capture_id":     capID,
+				"summary_status": "pending",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer memoryServer.Close()
+
+	env, alice, _ := newVoiceServiceEnv(t, func(cfg *config.Config) {
+		cfg.NodeServicesURL = memoryServer.URL
+		cfg.NodeServicesInternalToken = "test-memory-token"
+	})
+
+	var aliceActorID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT id FROM actors WHERE tenant_id=$1 AND account_id='account_alice' AND kind='human'`, acmeTenant).Scan(&aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+
+	groupRoomID := "room_anarlog_r3"
+	captureID := "cap_anarlog_r3"
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO rooms(id,tenant_id,name,created_by_actor_id)
+		VALUES($1,$2,'Anarlog R3 Room',$3)
+	`, groupRoomID, acmeTenant, aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id)
+		VALUES ($1,$2,$3,'owner',$3)
+	`, groupRoomID, acmeTenant, aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,purpose,provider_room_name,participant_identity,closed_at)
+		VALUES('vs_anarlog_r3',$1,$2,$3,'closed','hardware_control','anarlog-r3-room','anarlog-r3-p',now())
+	`, acmeTenant, groupRoomID, aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO capture_sessions(
+			id,tenant_id,room_id,created_by_actor_id,status,voice_session_id,
+			requested_transcript_start_offset_ms,transcript_start_offset_ms,transcript_end_offset_ms,
+			quick_notes_state,quick_notes,quick_notes_memo_fused
+		) VALUES (
+			$1,$2,$3,$4,'finalized','vs_anarlog_r3',0,0,90000,'failed',NULL,false
+		)
+	`, captureID, acmeTenant, groupRoomID, aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO voice_transcript_segments(
+			id,event_id,voice_session_id,capture_session_id,media_epoch,lane,
+			start_offset_ms,end_offset_ms,text,normalized_text,kind,speaker_id
+		) VALUES (
+			'seg_r3_safe','ev_r3_safe','vs_anarlog_r3',$1,0,'live',
+			1000,5000,'We reviewed Q3 sprint velocity and test coverage.','we reviewed q3 sprint velocity and test coverage.','speech','spk_1'
+		)
+	`, captureID); err != nil {
+		t.Fatal(err)
+	}
+
+	// [P1] Exact cleared-memo auto-summary reproduction:
+	// 1. Capture has quick_notes=NULL, quick_notes_memo_fused=false.
+	// 2. Alice writes a private memo (while automatic Memory summary runs and fuses it).
+	memoPath := "/v0/tenants/" + acmeTenant + "/me/meetings/" + captureID + "/memo"
+	sharePath := "/v0/tenants/" + acmeTenant + "/me/meetings/" + captureID + "/share"
+	if status, _, body := env.request(alice, http.MethodPut, memoPath, map[string]any{
+		"memo_markdown":    "# Confidential\n- Floor price is $18M",
+		"expected_version": 0,
+	}, ""); status != http.StatusOK {
+		t.Fatalf("PUT non-empty memo status=%d body=%s", status, body)
+	}
+	// 3. Alice later CLEARS her memo to "".
+	if status, _, body := env.request(alice, http.MethodPut, memoPath, map[string]any{
+		"memo_markdown":    "",
+		"expected_version": 1,
+	}, ""); status != http.StatusOK {
+		t.Fatalf("PUT cleared memo status=%d body=%s", status, body)
+	}
+	// 4. Default share (include_memo omitted/false) MUST NOT call Memory or leak
+	//    either fusedMemoryTitle or fusedMemorySecret; falls back to transcript-only.
+	status, _, body := env.request(alice, http.MethodPost, sharePath, map[string]any{}, "")
+	if status != http.StatusOK {
+		t.Fatalf("P1 cleared-memo default share status=%d body=%s", status, body)
+	}
+	if strings.Contains(string(body), fusedMemorySecret) || strings.Contains(string(body), fusedMemoryTitle) {
+		t.Fatalf("P1 PRIVACY VIOLATION: cleared-memo default share leaked memo-fused summary or title: %s", body)
+	}
+	var p1Safe httpapi.MeetingShareResult
+	if err := json.Unmarshal(body, &p1Safe); err != nil || p1Safe.MemoIncluded || p1Safe.MemoExcludedFromSummary == nil || !*p1Safe.MemoExcludedFromSummary {
+		t.Fatalf("P1 expected memo_included=false and memo_excluded_from_summary=true, got %+v err=%v", p1Safe, err)
+	}
+	if !strings.Contains(p1Safe.ExportedMarkdown, "Q3 sprint velocity") {
+		t.Fatalf("P1 expected transcript-only fallback, got: %s", p1Safe.ExportedMarkdown)
+	}
+	mu.Lock()
+	readsBeforeOptIn := memoryEntryReads
+	mu.Unlock()
+	if readsBeforeOptIn != 0 {
+		t.Fatalf("P1 default share should not even read memo-tainted Memory summary, got %d reads", readsBeforeOptIn)
+	}
+	// Explicit include_memo=true DOES include the Memory summary.
+	status, _, body = env.request(alice, http.MethodPost, sharePath, map[string]any{
+		"include_memo": true,
+	}, "")
+	if status != http.StatusOK || !strings.Contains(string(body), fusedMemorySecret) || !strings.Contains(string(body), fusedMemoryTitle) {
+		t.Fatalf("expected include_memo=true to include fused memory summary, status=%d body=%s", status, body)
+	}
+
+	// [P2] Workspace default custom template & length_mode MUST NOT be shadowed
+	// by memo writes or RecordQuickNotesMemoFusion!
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/templates", map[string]any{
+		"slug":                "exec_brief_r3",
+		"name_en":             "Exec Brief R3",
+		"sections":            []map[string]any{{"key": "exec", "heading_en": "Executive Takeaways", "guidance": "Lead with risks"}},
+		"prompt_instructions": "Summarize {{meeting_title}} for {{attendees}}.",
+		"allowed_variables":   []string{"meeting_title", "attendees"},
+		"default_length_mode": "detailed",
+	}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create custom template status=%d body=%s", status, body)
+	}
+	var customTpl httpapi.MeetingSummaryTemplate
+	if err := json.Unmarshal(body, &customTpl); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, body := env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/preferences", map[string]any{
+		"default_template_id": customTpl.Id,
+		"default_length_mode": "detailed",
+	}, ""); status != http.StatusOK {
+		t.Fatalf("set workspace default template status=%d body=%s", status, body)
+	}
+	// Bind speaker so [P3-2] summary_attendees is populated too.
+	if status, _, body := env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/speakers/spk_1", map[string]any{
+		"display_name": "Alice Chen",
+		"is_self":      true,
+	}, ""); status != http.StatusOK {
+		t.Fatalf("PUT speaker binding status=%d body=%s", status, body)
+	}
+	// Verify meeting_summary_configs row created by memo taint has NULL overrides.
+	var cfgTpl, cfgLen *string
+	var cfgFused bool
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT template_id, length_mode, last_summary_memo_fused
+		FROM meeting_summary_configs
+		WHERE tenant_id=$1 AND owner_actor_id=$2 AND capture_session_id=$3
+	`, acmeTenant, aliceActorID, captureID).Scan(&cfgTpl, &cfgLen, &cfgFused); err != nil {
+		t.Fatal(err)
+	}
+	if cfgTpl != nil || cfgLen != nil || !cfgFused {
+		t.Fatalf("P2 expected NULL template_id/length_mode and last_summary_memo_fused=true, got tpl=%v len=%v fused=%t", cfgTpl, cfgLen, cfgFused)
+	}
+	// Verify Go ResolveQuickNotesContext resolves custom workspace default template + detailed!
+	mwSvc := meetingworkspace.New(meetingworkspace.Config{Pool: env.pool})
+	if err := mwSvc.RecordQuickNotesMemoFusion(t.Context(), acmeTenant, aliceActorID, captureID, true); err != nil {
+		t.Fatal(err)
+	}
+	genCtx, err := mwSvc.ResolveQuickNotesContext(t.Context(), acmeTenant, aliceActorID, captureID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if genCtx.Template.ID != customTpl.Id || genCtx.LengthMode != meetingworkspace.LengthModeDetailed ||
+		len(genCtx.Template.Sections) != 1 || genCtx.Template.Sections[0].HeadingEn != "Executive Takeaways" {
+		t.Fatalf("P2 workspace default shadowed after memo fusion: got template=%+v length=%q", genCtx.Template, genCtx.LengthMode)
+	}
+
+	// Verify memory_source.meeting_summary_inputs view SQL expression directly!
+	var viewTplID, viewLenMode, viewTplName, viewPrompt string
+	var viewSections, viewAttendees []byte
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT
+			COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto'),
+			COALESCE(cfg.length_mode, series.length_mode, pref.default_length_mode, 'standard'),
+			COALESCE(tpl.name_en, ''),
+			COALESCE(tpl.sections, '[]'::jsonb),
+			COALESCE(tpl.prompt_instructions, ''),
+			COALESCE(
+				(
+					SELECT jsonb_agg(b.display_name ORDER BY b.is_self DESC, b.speaker_id)
+					FROM public.meeting_speaker_bindings b
+					WHERE b.tenant_id = $1 AND b.owner_actor_id = $2 AND b.capture_session_id = $3
+				),
+				'[]'::jsonb
+			)
+		FROM public.meeting_workspace_preferences pref
+		LEFT JOIN public.meeting_summary_configs cfg
+		  ON cfg.tenant_id = pref.tenant_id AND cfg.owner_actor_id = pref.owner_actor_id AND cfg.capture_session_id = $3
+		LEFT JOIN public.meeting_series_template_defaults series
+		  ON series.tenant_id = pref.tenant_id AND series.owner_actor_id = pref.owner_actor_id AND series.calendar_series_id = cfg.calendar_series_id
+		LEFT JOIN public.meeting_summary_templates tpl
+		  ON tpl.tenant_id = pref.tenant_id AND tpl.owner_actor_id = pref.owner_actor_id
+		 AND tpl.id = COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto')
+		WHERE pref.tenant_id = $1 AND pref.owner_actor_id = $2
+	`, acmeTenant, aliceActorID, captureID).Scan(&viewTplID, &viewLenMode, &viewTplName, &viewSections, &viewPrompt, &viewAttendees); err != nil {
+		t.Fatal(err)
+	}
+	if viewTplID != customTpl.Id || viewLenMode != "detailed" || viewTplName != "Exec Brief R3" ||
+		!strings.Contains(string(viewSections), "Executive Takeaways") ||
+		!strings.Contains(viewPrompt, "{{attendees}}") ||
+		!strings.Contains(string(viewAttendees), "Alice Chen") {
+		t.Fatalf("P2/P3-2 view resolution mismatch: tpl=%q len=%q name=%q sections=%s prompt=%q attendees=%s",
+			viewTplID, viewLenMode, viewTplName, viewSections, viewPrompt, viewAttendees)
+	}
+
+	// [P3-1] Built-in template IDs normalize to canonical lowercase.
+	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/preferences", map[string]any{
+		"default_template_id": "PRODUCT_REVIEW",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("P3-1 uppercase builtin preference status=%d body=%s", status, body)
+	}
+	var normPrefs httpapi.MeetingWorkspacePreferences
+	if err := json.Unmarshal(body, &normPrefs); err != nil || normPrefs.DefaultTemplateId != "product_review" {
+		t.Fatalf("P3-1 expected canonical lowercase 'product_review', got %+v err=%v", normPrefs, err)
+	}
+	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/series-defaults/cal_case_norm", map[string]any{
+		"template_id": "Decisions_Actions",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("P3-1 uppercase builtin series default status=%d body=%s", status, body)
+	}
+	var normSeries httpapi.MeetingSeriesTemplateDefault
+	if err := json.Unmarshal(body, &normSeries); err != nil || normSeries.TemplateId != "decisions_actions" {
+		t.Fatalf("P3-1 expected canonical lowercase 'decisions_actions', got %+v err=%v", normSeries, err)
+	}
+
+	// [P3-3] Regenerate commits template/length BEFORE calling Memory and rolls back on Memory 409!
+	mu.Lock()
+	envPoolForHook = env.pool
+	hookCaptureID = captureID
+	rejectRegenStatus = http.StatusConflict
+	mu.Unlock()
+	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{
+		"template_id": "one_on_one",
+		"length_mode": "concise",
+	}, ""); status != http.StatusConflict {
+		t.Fatalf("P3-3 expected 409 on memory reject, got %d body=%s", status, body)
+	}
+	// Verify DB was rolled back to NULL template_id/length_mode while preserving last_summary_memo_fused=true!
+	var afterRejectTpl, afterRejectLen *string
+	var afterRejectFused bool
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT template_id, length_mode, last_summary_memo_fused
+		FROM meeting_summary_configs
+		WHERE tenant_id=$1 AND owner_actor_id=$2 AND capture_session_id=$3
+	`, acmeTenant, aliceActorID, captureID).Scan(&afterRejectTpl, &afterRejectLen, &afterRejectFused); err != nil {
+		t.Fatal(err)
+	}
+	if afterRejectTpl != nil || afterRejectLen != nil || !afterRejectFused {
+		t.Fatalf("P3-3 expected rollback to NULL overrides with memo taint preserved, got tpl=%v len=%v fused=%t", afterRejectTpl, afterRejectLen, afterRejectFused)
+	}
+	// Now allow Memory 200 and verify DB ALREADY had template_id='one_on_one' + length_mode='concise' inside Memory handler!
+	mu.Lock()
+	rejectRegenStatus = 0
+	observedInHandler.checked = false
+	mu.Unlock()
+	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{
+		"template_id": "ONE_ON_ONE",
+		"length_mode": "concise",
+	}, ""); status != http.StatusOK {
+		t.Fatalf("P3-3 regenerate status=%d body=%s", status, body)
+	}
+	mu.Lock()
+	obs := observedInHandler
+	mu.Unlock()
+	if !obs.checked || obs.templateID != "one_on_one" || obs.lengthMode != "concise" || !obs.hasManual {
+		t.Fatalf("P3-3 expected config committed before Memory call, observed=%+v", obs)
+	}
+
+	// [P3-4] OpenAPI Id maxLength & pattern validation returns 400 INVALID_REQUEST.
+	overCapID := strings.Repeat("c", 65)
+	overTplID := strings.Repeat("t", 129)
+	overSeriesID := strings.Repeat("s", 257)
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{"over-length captureSessionId", http.MethodGet, "/v0/tenants/" + acmeTenant + "/me/meetings/" + overCapID + "/memo", nil},
+		{"bad target_room_id pattern", http.MethodPost, sharePath, map[string]any{"target_room_id": "bad..room"}},
+		{"over-length target_room_id", http.MethodPost, sharePath, map[string]any{"target_room_id": strings.Repeat("r", 65)}},
+		{"over-length templateId PATCH", http.MethodPatch, "/v0/tenants/" + acmeTenant + "/me/meetings/templates/" + overTplID, map[string]any{"name_en": "X"}},
+		{"over-length templateId DELETE", http.MethodDelete, "/v0/tenants/" + acmeTenant + "/me/meetings/templates/" + overTplID, nil},
+		{"over-length templateId favorite", http.MethodPut, "/v0/tenants/" + acmeTenant + "/me/meetings/templates/" + overTplID + "/favorite", map[string]any{"is_favorite": true}},
+		{"over-length calendarSeriesId DELETE", http.MethodDelete, "/v0/tenants/" + acmeTenant + "/me/meetings/series-defaults/" + overSeriesID, nil},
+	} {
+		status, _, body := env.request(alice, tc.method, tc.path, tc.body, "")
+		if status != http.StatusBadRequest {
+			t.Fatalf("P3-4 %s: status=%d want 400 body=%s", tc.name, status, body)
+		}
+	}
 }

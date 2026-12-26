@@ -102,6 +102,8 @@ export interface RecordingSessionSource {
   sourceVersion?: string;
   /** Formatted meeting duration label (e.g. "12m 30s"). */
   durationLabel?: string;
+  /** Resolved meeting speaker/attendee display names for {{attendees}}. */
+  attendees?: string[];
   /** Selected built-in or custom summary template ID. */
   summaryTemplateId?: string;
   /** Resolved custom template display name when using a custom template. */

@@ -2060,16 +2060,15 @@ type MeetingSpeakerBinding struct {
 }
 
 type MeetingSummaryConfig struct {
-	TenantID                 string             `json:"tenant_id"`
-	OwnerActorID             string             `json:"owner_actor_id"`
-	CaptureSessionID         string             `json:"capture_session_id"`
-	TemplateID               string             `json:"template_id"`
-	LengthMode               string             `json:"length_mode"`
-	CalendarSeriesID         pgtype.Text        `json:"calendar_series_id"`
-	ManualRequestedAt        pgtype.Timestamptz `json:"manual_requested_at"`
-	LastSummaryMemoFused     bool               `json:"last_summary_memo_fused"`
-	ShareSafeSummaryMarkdown pgtype.Text        `json:"share_safe_summary_markdown"`
-	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	CaptureSessionID     string             `json:"capture_session_id"`
+	TemplateID           pgtype.Text        `json:"template_id"`
+	LengthMode           pgtype.Text        `json:"length_mode"`
+	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
+	ManualRequestedAt    pgtype.Timestamptz `json:"manual_requested_at"`
+	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
 type MeetingSummaryTemplate struct {
@@ -2326,6 +2325,7 @@ type MemorySourceMeetingSummaryInput struct {
 	SummaryTemplateSections           []byte             `json:"summary_template_sections"`
 	SummaryTemplatePromptInstructions string             `json:"summary_template_prompt_instructions"`
 	SummaryTemplateAllowedVariables   []byte             `json:"summary_template_allowed_variables"`
+	SummaryAttendees                  interface{}        `json:"summary_attendees"`
 }
 
 type MemorySourceMessageAttachment struct {

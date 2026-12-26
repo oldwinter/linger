@@ -316,8 +316,9 @@ function resolveTemplateDefinition(options: MeetingSummaryPromptOptions): {
   sections: readonly MeetingTemplateSection[];
   promptInstructions: string;
 } {
-  const id = (options.summaryTemplateId ?? "auto").trim() || "auto";
-  const builtin = BUILTIN_TEMPLATES[id];
+  const rawId = (options.summaryTemplateId ?? "auto").trim() || "auto";
+  const builtin = BUILTIN_TEMPLATES[rawId.toLowerCase()];
+  const id = builtin ? builtin.id : rawId;
   const sections =
     options.summaryTemplateSections &&
     options.summaryTemplateSections.length > 0

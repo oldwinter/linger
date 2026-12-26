@@ -251,8 +251,37 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
 	}
-	// Call Memory BEFORE mutating summary configs or resetting quick notes so
+	// Snapshot and commit validated template/length/manual_requested_at BEFORE
+	// enqueueing Memory so the async worker never races ahead and reads stale
+	// preferences. Roll back the snapshot if Memory rejects the request so
 	// 404/409/503 responses leave existing state untouched.
+	var (
+		snapshot  meetingworkspace.SummaryConfigSnapshot
+		committed bool
+	)
+	if a.meetingWorkspace != nil && hasPrepared {
+		var snapErr error
+		snapshot, snapErr = a.meetingWorkspace.SnapshotSummaryConfig(
+			c.Request.Context(),
+			wiki.TenantID,
+			wiki.OwnerActorID,
+			captureSessionID,
+		)
+		if a.writeMeetingWorkspaceError(c, "snapshot meeting summary config", snapErr) {
+			return
+		}
+		commitErr := a.meetingWorkspace.CommitManualSummaryConfig(
+			c.Request.Context(),
+			wiki.TenantID,
+			wiki.OwnerActorID,
+			captureSessionID,
+			prepared,
+		)
+		if a.writeMeetingWorkspaceError(c, "commit meeting summary config", commitErr) {
+			return
+		}
+		committed = true
+	}
 	result, err := a.memory.RegenerateMeetingSummaryWithOptions(
 		c.Request.Context(),
 		wiki.TenantID,
@@ -264,34 +293,33 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 			Force:      force,
 		},
 	)
-	switch {
-	case errors.Is(err, memoryclient.ErrInvalidMeetingRequest):
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture ID is invalid")
-		return
-	case errors.Is(err, memoryclient.ErrMemoryEntryNotFound):
-		a.writeError(c, http.StatusNotFound, "MEETING_NOT_FOUND", "Meeting was not found")
-		return
-	case errors.Is(err, memoryclient.ErrMeetingRegenerationUnavailable):
-		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
-		return
-	case err != nil:
-		requestID, _ := c.Get("request_id")
-		if a.logger != nil {
-			a.logger.Error("regenerate meeting summary", "request_id", requestID, "error", err)
+	if err != nil {
+		if a.meetingWorkspace != nil && committed {
+			if rbErr := a.meetingWorkspace.RestoreSummaryConfig(
+				c.Request.Context(),
+				wiki.TenantID,
+				wiki.OwnerActorID,
+				captureSessionID,
+				snapshot,
+			); rbErr != nil && a.logger != nil {
+				a.logger.Warn("rollback meeting summary config after memory failure", "capture_session_id", captureSessionID, "error", rbErr)
+			}
 		}
-		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
-		return
-	}
-	if a.meetingWorkspace != nil && hasPrepared {
-		if commitErr := a.meetingWorkspace.CommitManualSummaryConfig(
-			c.Request.Context(),
-			wiki.TenantID,
-			wiki.OwnerActorID,
-			captureSessionID,
-			prepared,
-		); commitErr != nil && a.logger != nil {
-			a.logger.Warn("commit meeting summary config", "capture_session_id", captureSessionID, "error", commitErr)
+		switch {
+		case errors.Is(err, memoryclient.ErrInvalidMeetingRequest):
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture ID is invalid")
+		case errors.Is(err, memoryclient.ErrMemoryEntryNotFound):
+			a.writeError(c, http.StatusNotFound, "MEETING_NOT_FOUND", "Meeting was not found")
+		case errors.Is(err, memoryclient.ErrMeetingRegenerationUnavailable):
+			a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
+		default:
+			requestID, _ := c.Get("request_id")
+			if a.logger != nil {
+				a.logger.Error("regenerate meeting summary", "request_id", requestID, "error", err)
+			}
+			a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		}
+		return
 	}
 	if a.voice != nil && a.voiceQuickNotes != nil && force {
 		if qnErr := a.voice.TriggerManualQuickNotes(c.Request.Context(), wiki.TenantID, wiki.OwnerActorID, captureSessionID); qnErr != nil && a.logger != nil {

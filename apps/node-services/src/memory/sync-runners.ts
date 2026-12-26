@@ -268,6 +268,9 @@ export async function stageSessionRawForWiki(
         ...(recording.durationLabel
           ? { durationLabel: recording.durationLabel }
           : {}),
+        ...(recording.attendees && recording.attendees.length > 0
+          ? { attendees: recording.attendees }
+          : {}),
         ...(transientOwnerMemo
           ? { ownerMemoMarkdown: transientOwnerMemo }
           : {}),

@@ -72,6 +72,7 @@ var (
 	templatePlaceholderPattern = regexp.MustCompile(`\{\{([^}]*)\}\}`)
 	templateSlugPattern        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	speakerIDPattern           = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	openAPIIDPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
 // ValidateTemplateVariables verifies that every declared variable and every
