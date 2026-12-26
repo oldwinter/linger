@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -805,6 +806,61 @@ func TestHTTPHandlerAndMCPContractHardening(t *testing.T) {
 		if code != http.StatusAccepted {
 			t.Fatalf("expected 202 Accepted for id:null notification, got status=%d body=%s", code, raw)
 		}
+		code2, _, raw2 := postMCP(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		if code2 != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted for omitted-id notification, got status=%d body=%s", code2, raw2)
+		}
+	})
+
+	t.Run("mcp_explicit_null_id_requests_dispatched_and_cache_control_no_store", func(t *testing.T) {
+		// P2-1: Explicit "id": null on regular JSON-RPC requests must dispatch normally and echo "id": null.
+		respList, err := http.Post(mcpURL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":null,"method":"tools/list"}`))
+		if err != nil {
+			t.Fatalf("MCP tools/list id:null failed: %v", err)
+		}
+		defer func() { _ = respList.Body.Close() }()
+		if gotCC := respList.Header.Get("Cache-Control"); gotCC != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store on MCP 200, got %q", gotCC)
+		}
+		var listBuf bytes.Buffer
+		_, _ = listBuf.ReadFrom(respList.Body)
+		if respList.StatusCode != http.StatusOK || !strings.Contains(listBuf.String(), `"id":null`) || !strings.Contains(listBuf.String(), `"vault_search"`) {
+			t.Fatalf("expected 200 JSON-RPC tools/list response echoing id:null, got status=%d body=%s", respList.StatusCode, listBuf.String())
+		}
+
+		// P2-1: Explicit "id": null on unknown method returns -32601 JSON-RPC error echoing "id": null.
+		codeErr, parsedErr, rawErr := postMCP(`{"jsonrpc":"2.0","id":null,"method":"unknown/null-id"}`)
+		errObj, _ := parsedErr["error"].(map[string]any)
+		if codeErr != http.StatusOK || errObj == nil || errObj["code"] != float64(-32601) || !strings.Contains(rawErr, `"id":null`) {
+			t.Fatalf("expected JSON-RPC -32601 echoing id:null, got status=%d body=%s", codeErr, rawErr)
+		}
+
+		// P3-5: Verify Cache-Control: no-store across MCP error and notification HTTP statuses (202, 400, 403, 405, 413).
+		checkNoStore := func(name string, req *http.Request, wantStatus int) {
+			t.Helper()
+			r, rerr := http.DefaultClient.Do(req)
+			if rerr != nil {
+				t.Fatalf("%s request failed: %v", name, rerr)
+			}
+			defer func() { _ = r.Body.Close() }()
+			if r.StatusCode != wantStatus {
+				t.Fatalf("%s: expected status %d, got %d", name, wantStatus, r.StatusCode)
+			}
+			if got := r.Header.Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("%s: expected Cache-Control: no-store, got %q", name, got)
+			}
+		}
+		req202, _ := http.NewRequest(http.MethodPost, mcpURL, strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+		checkNoStore("202_notify", req202, http.StatusAccepted)
+		req400, _ := http.NewRequest(http.MethodPost, mcpURL, strings.NewReader(`{not-json`))
+		checkNoStore("400_bad_json", req400, http.StatusBadRequest)
+		req403, _ := http.NewRequest(http.MethodPost, mcpURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req403.Header.Set("Origin", "https://evil.example")
+		checkNoStore("403_origin", req403, http.StatusForbidden)
+		req405, _ := http.NewRequest(http.MethodGet, mcpURL, nil)
+		checkNoStore("405_get", req405, http.StatusMethodNotAllowed)
+		req413, _ := http.NewRequest(http.MethodPost, mcpURL, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping","params":{"p":"`+strings.Repeat("x", 1024*1024+32)+`"}}`))
+		checkNoStore("413_too_large", req413, http.StatusRequestEntityTooLarge)
 	})
 
 	t.Run("mcp_unknown_method_returns_32601", func(t *testing.T) {
@@ -867,4 +923,368 @@ func TestHTTPHandlerAndMCPContractHardening(t *testing.T) {
 			t.Fatalf("expected non-VaultError MCP tool error to be sanitized as [INTERNAL_ERROR], got %s", buf2.String())
 		}
 	})
+}
+
+// Round 2 (P2-2): CommonMark section 4.5 4-space / tab fence indentation rules in both
+// ParseMarkdown and Service.Read (findHeadingLineRange).
+func TestCommonMarkFourSpaceFenceIndentation(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := createTestVault(t, true)
+
+	// Probe (a): 4-space indented closing fence inside a real fenced block must NOT close it.
+	insideFence := "# Doc A\n\n```markdown\n    ```\n#fake-inside-tag [[FakeInsideLink]]\n## Target Heading\nfake-inside-body\n```\n\n## Target Heading\n\nreal-after-fence-body #real-after-tag\n"
+	// Probe (b): Standalone 4-space or tab indented ``` outside any fence must NOT open a fence to EOF.
+	standaloneIndented := "# Doc B\n\n    ```\n    indented code example\n\n\t```\n\n## Visible Heading\n\nVisible content #visible-tag and [[Doc A]].\n"
+
+	if err := os.WriteFile(filepath.Join(vaultDir, "DocA.md"), []byte(insideFence), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "DocB.md"), []byte(standaloneIndented), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parsedA := ParseMarkdown("DocA.md", insideFence)
+	for _, tg := range parsedA.Tags {
+		if tg == "fake-inside-tag" {
+			t.Fatalf("4-space fence prematurely closed fenced block, leaked tag: %v", parsedA.Tags)
+		}
+	}
+	if len(parsedA.Links) != 0 {
+		t.Fatalf("4-space fence prematurely closed fenced block, leaked links: %+v", parsedA.Links)
+	}
+
+	parsedB := ParseMarkdown("DocB.md", standaloneIndented)
+	hasVisible := false
+	for _, tg := range parsedB.Tags {
+		if tg == "visible-tag" {
+			hasVisible = true
+		}
+	}
+	if !hasVisible || len(parsedB.Links) != 1 || parsedB.Links[0].RawTarget != "Doc A" {
+		t.Fatalf("standalone 4-space/tab ``` hid subsequent tags/links: tags=%v links=%+v", parsedB.Tags, parsedB.Links)
+	}
+
+	svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+	st, err := svc.Mount(ctx, MountRequest{RootPath: vaultDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify findHeadingLineRange in Service.Read applies the same CommonMark 4-space rule.
+	readA, err := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "DocA.md", Heading: "Target Heading"}, nil)
+	if err != nil {
+		t.Fatalf("Read DocA heading: %v", err)
+	}
+	if strings.Contains(readA.Content, "fake-inside-body") || !strings.Contains(readA.Content, "real-after-fence-body") {
+		t.Fatalf("findHeadingLineRange prematurely closed fence on 4-space line: %q", readA.Content)
+	}
+
+	readB, err := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "DocB.md", Heading: "Visible Heading"}, nil)
+	if err != nil {
+		t.Fatalf("Read DocB heading: %v", err)
+	}
+	if !strings.Contains(readB.Content, "Visible content") || readB.StartLine == 1 {
+		t.Fatalf("findHeadingLineRange hid heading after 4-space/tab ```: L%d-L%d %q", readB.StartLine, readB.EndLine, readB.Content)
+	}
+}
+
+// Round 2 (P2-3): UpdateAccess must roll back in-memory state and return a sanitized VaultError
+// with zero host path leakage when registry persistence fails, and exported Service methods
+// must sanitize raw OS/SQLite errors.
+func TestUpdateAccessRollbackAndServiceErrorSanitization(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := createTestVault(t, true)
+	if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "Note.md"), []byte("# Note\n\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	secretStateParent := filepath.Join(t.TempDir(), "HostSecretStateDir77")
+	svc, err := NewService(ServiceOptions{StateDirectory: secretStateParent, DisableWatcher: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	st, err := svc.Mount(ctx, MountRequest{RootPath: vaultDir, Label: "OriginalLabel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid label must NOT partially mutate AccessMode or WritableSubpath.
+	if _, err := svc.UpdateAccess(ctx, AccessUpdateRequest{
+		VaultID:         st.VaultID,
+		AccessMode:      AccessAppendInbox,
+		WritableSubpath: "Inbox",
+		Label:           "bad\nlabel",
+	}); err == nil {
+		t.Fatal("expected invalid label to fail")
+	}
+	afterBadLabel, err := svc.Status(ctx, st.VaultID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterBadLabel.AccessMode != AccessReadOnly || afterBadLabel.WritableSubpath != "" || afterBadLabel.Label != "OriginalLabel" {
+		t.Fatalf("failed UpdateAccess label validation mutated in-memory state: %+v", afterBadLabel)
+	}
+
+	// On non-root POSIX hosts, make stateDir/local-vaults read-only (0500) so saveRegistryLocked fails.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		regDir := filepath.Join(secretStateParent, "local-vaults")
+		if err := os.Chmod(regDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(regDir, 0o700) }()
+
+		_, uerr := svc.UpdateAccess(ctx, AccessUpdateRequest{
+			VaultID:         st.VaultID,
+			AccessMode:      AccessAppendInbox,
+			WritableSubpath: "Inbox",
+			Label:           "ShouldRollback",
+		})
+		assertVaultErrCode(t, uerr, ErrCodeInternal)
+		if strings.Contains(uerr.Error(), secretStateParent) || strings.Contains(uerr.Error(), "HostSecretStateDir77") || strings.Contains(uerr.Error(), "registry.json") {
+			t.Fatalf("UpdateAccess error leaked host state directory path: %q", uerr.Error())
+		}
+
+		// In-memory record must be rolled back completely to read_only / OriginalLabel.
+		rolledBack, serr := svc.Status(ctx, st.VaultID, false)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if rolledBack.AccessMode != AccessReadOnly || rolledBack.WritableSubpath != "" || rolledBack.Label != "OriginalLabel" {
+			t.Fatalf("UpdateAccess did not roll back in-memory state on persistence failure: %+v", rolledBack)
+		}
+	}
+
+	// Exported Service methods (Search/Outline/Backlinks) must return sanitized VaultError on closed store.
+	svc.mu.RLock()
+	mv := svc.vaults[st.VaultID]
+	svc.mu.RUnlock()
+	_ = mv.store.Close()
+
+	if _, serr := svc.Search(ctx, SearchRequest{Vault: st.VaultID, Query: "Body"}, nil); serr == nil {
+		t.Fatal("expected Search on closed store to fail")
+	} else {
+		assertVaultErrCode(t, serr, ErrCodeInternal)
+	}
+	if _, oerr := svc.Outline(ctx, OutlineRequest{Vault: st.VaultID}, nil); oerr == nil {
+		t.Fatal("expected Outline on closed store to fail")
+	} else {
+		assertVaultErrCode(t, oerr, ErrCodeInternal)
+	}
+	if _, berr := svc.Backlinks(ctx, BacklinksRequest{Vault: st.VaultID, Path: "Note.md"}, nil); berr == nil {
+		t.Fatal("expected Backlinks on closed store to fail")
+	} else {
+		assertVaultErrCode(t, berr, ErrCodeInternal)
+	}
+}
+
+// Round 2 (P2-4): Inline tag extraction excludes Markdown link destinations [Jump](#section),
+// URL fragments https://a/#frag, HTML entities &#x1f600;, punctuation-only #- / #/,
+// and supports fullwidth CJK closing/exclamation/question/quote punctuation boundaries.
+func TestInlineTagLinkDestinationPunctuationAndFullwidthBoundaries(t *testing.T) {
+	doc := strings.Join([]string{
+		"# Tag Edge Cases",
+		"Link anchor [Jump](#section) and nested [Doc](https://example.com/a_(b)#nested-frag) #after-link",
+		"Bare URL https://a/#frag and entity &#x1f600; and escaped \\#not-escaped",
+		"Punctuation-only #- and #/ and #--- and #/// must be ignored.",
+		"\u5b8c\u6210\uff01#tag-bang \uff08\u8bf4\u660e\uff09#tag-paren \u300c\u6807\u9898\u300d#tag-quote \u300a\u4e66\u300b#tag-book \u7591\u95ee\uff1f#tag-q",
+	}, "\n")
+
+	parsed := ParseMarkdown("Tags.md", doc)
+	gotSet := map[string]bool{}
+	for _, tg := range parsed.Tags {
+		gotSet[tg] = true
+	}
+
+	wantTags := []string{"after-link", "tag-bang", "tag-paren", "tag-quote", "tag-book", "tag-q"}
+	for _, want := range wantTags {
+		if !gotSet[want] {
+			t.Fatalf("expected tag %q in parsed tags %v", want, parsed.Tags)
+		}
+	}
+	forbiddenTags := []string{"section", "nested-frag", "frag", "x1f600", "not-escaped", "-", "/", "---", "///"}
+	for _, bad := range forbiddenTags {
+		if gotSet[bad] {
+			t.Fatalf("forbidden false tag %q extracted into %v", bad, parsed.Tags)
+		}
+	}
+}
+
+// Round 2 (P3-1 & P3-2): Frontmatter sub-second RFC3339Nano timestamps, recursive nested map
+// sanitization, deterministic case-variant key iteration, and deduplicated aliases.
+func TestFrontmatterSubSecondNestedMapAndDeterministicKeys(t *testing.T) {
+	doc := `---
+Title: Upper Title
+title: Lower Title
+updated: 2026-12-26T10:20:30.789Z
+alias: Shared Name, Second Name
+aliases:
+  - shared name
+  - Third Name
+meta:
+  created: 2026-12-26
+  modified: 2026-12-26T10:20:30.789Z
+  Author: Alice
+---
+# Body Heading
+
+Text.
+`
+	first := ParseMarkdown("Det.md", doc)
+	if first.Frontmatter["updated"] != "2026-12-26T10:20:30.789Z" {
+		t.Fatalf("expected RFC3339Nano sub-second precision, got %#v", first.Frontmatter["updated"])
+	}
+	meta, ok := first.Frontmatter["meta"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested map in frontmatter[meta], got %T (%#v)", first.Frontmatter["meta"], first.Frontmatter["meta"])
+	}
+	if meta["created"] != "2026-12-26" || meta["modified"] != "2026-12-26T10:20:30.789Z" || meta["author"] != "Alice" {
+		t.Fatalf("nested map was not recursively sanitized: %#v", meta)
+	}
+	if len(first.Aliases) != 3 || first.Aliases[0] != "Shared Name" || first.Aliases[1] != "Second Name" || first.Aliases[2] != "Third Name" {
+		t.Fatalf("expected deterministic deduplicated aliases, got %#v", first.Aliases)
+	}
+
+	// Repeat 20 times to confirm deterministic key iteration regardless of Go map randomization.
+	for i := 0; i < 20; i++ {
+		next := ParseMarkdown("Det.md", doc)
+		if next.Title != first.Title || strings.Join(next.Aliases, "|") != strings.Join(first.Aliases, "|") {
+			t.Fatalf("non-deterministic frontmatter parse on run %d: title=%q aliases=%v vs %q %v", i, next.Title, next.Aliases, first.Title, first.Aliases)
+		}
+	}
+}
+
+// Round 2 (P3-3): BuildCleanSnippet centers window on NFD/NFC cross-form matches (and ASCII fallback).
+func TestBuildCleanSnippetNFDNFCCenteredWindowing(t *testing.T) {
+	prefix := strings.Repeat("filler words before match ", 25) // 650 runes
+	suffix := strings.Repeat(" trailing context words", 10)
+
+	nfdDoc := prefix + "target re\u0301sume\u0301 marker" + suffix
+	nfcDoc := prefix + "target r\u00e9sum\u00e9 marker" + suffix
+
+	// NFD note + NFC query must center on "re\u0301sume\u0301" (not offset 0).
+	snip1 := BuildCleanSnippet(nfdDoc, "r\u00e9sum\u00e9", 120)
+	if !strings.HasPrefix(snip1, "...") || !strings.Contains(snip1, "re\u0301sume\u0301") {
+		t.Fatalf("expected centered snippet for NFD note + NFC query, got %q", snip1)
+	}
+
+	// NFC note + NFD query must center on "r\u00e9sum\u00e9" (not offset 0).
+	snip2 := BuildCleanSnippet(nfcDoc, "re\u0301sume\u0301", 120)
+	if !strings.HasPrefix(snip2, "...") || !strings.Contains(snip2, "r\u00e9sum\u00e9") {
+		t.Fatalf("expected centered snippet for NFC note + NFD query, got %q", snip2)
+	}
+
+	// NFD note + ASCII query must also center on the match via diacritic-stripped fallback.
+	snip3 := BuildCleanSnippet(nfdDoc, "resume", 120)
+	if !strings.HasPrefix(snip3, "...") || !strings.Contains(snip3, "re\u0301sume\u0301") {
+		t.Fatalf("expected centered snippet for NFD note + ASCII query, got %q", snip3)
+	}
+}
+
+// Round 2 (P3-4): Stale FTS eviction runs on deterministic permanent content/access errors
+// while preserving existing index rows across transient I/O errors (e.g. EIO, EMFILE).
+func TestSyncEvictsPermanentErrorsAndPreservesTransientIOErrors(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transientNote := filepath.Join(vaultDir, "Transient.md")
+	permanentNote := filepath.Join(vaultDir, "Permanent.md")
+	if err := os.WriteFile(transientNote, []byte("# Transient\n\ntransient-keep-token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(permanentNote, []byte("# Permanent\n\npermanent-evict-token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenVaultStore(filepath.Join(base, "index.sqlite"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if _, err := store.Sync(ctx, "lvlt_test1234", "Test", vaultDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance mtime on both notes so incremental Sync attempts to re-read both.
+	future := time.Now().Add(3 * time.Second)
+	for _, p := range []string{transientNote, permanentNote} {
+		if err := os.Chtimes(p, future, future); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Inject transient EIO for Transient.md and permanent errNoteBinary for Permanent.md.
+	store.readNoteFn = func(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
+		switch relPath {
+		case "Transient.md":
+			return nil, &os.PathError{Op: "read", Path: relPath, Err: syscall.EIO}
+		case "Permanent.md":
+			return nil, errNoteBinary
+		default:
+			return readRegularInsideRoot(root, relPath, maxBytes)
+		}
+	}
+
+	if _, err := store.Sync(ctx, "lvlt_test1234", "Test", vaultDir, false); err != nil {
+		t.Fatalf("Sync with transient+permanent read errors: %v", err)
+	}
+
+	rec := VaultRecord{VaultID: "lvlt_test1234", VaultName: "Test", RootPath: vaultDir}
+	keepHits, err := store.Search(ctx, rec, SearchRequest{Query: "transient-keep-token"}, 5)
+	if err != nil || len(keepHits) != 1 || keepHits[0].RelPath != "Transient.md" {
+		t.Fatalf("transient EIO wiped existing indexed note: hits=%+v err=%v", keepHits, err)
+	}
+	evictHits, err := store.Search(ctx, rec, SearchRequest{Query: "permanent-evict-token"}, 5)
+	if err != nil || len(evictHits) != 0 {
+		t.Fatalf("permanent binary error failed to evict stale note: hits=%+v err=%v", evictHits, err)
+	}
+}
+
+// Round 2 (P3-6): Block ':' anywhere in ValidateRelativePath (NTFS ADS streams) and
+// validate every canonical path component inside SafeResolveFile.
+func TestSecurityColonADSAndNestedCanonicalComponents(t *testing.T) {
+	for _, bad := range []string{
+		"id_rsa:x.md",
+		"note.md:Zone.Identifier",
+		"dir/sub:stream.md",
+		":leading.md",
+	} {
+		_, err := ValidateRelativePath(bad)
+		assertVaultErrCode(t, err, ErrCodeInvalidPath)
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultDir := filepath.Join(base, "VaultADS")
+	nestedDirs := []string{
+		"sub/.obsidian/secret.md",
+		"sub/node_modules/pkg/readme.md",
+		"sub/id_rsa/note.md",
+		"sub/private.key/note.md",
+	}
+	for _, rel := range nestedDirs {
+		full := filepath.Join(vaultDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("# Secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, rerr := SafeResolveFile(vaultDir, rel)
+		assertVaultErrCode(t, rerr, ErrCodeSensitivePath)
+	}
 }

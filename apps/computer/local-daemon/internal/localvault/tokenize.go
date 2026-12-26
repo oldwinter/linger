@@ -1,8 +1,12 @@
 package localvault
 
 import (
+	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 func isCJKScript(r rune) bool {
@@ -222,22 +226,10 @@ func BuildCleanSnippet(rawText, query string, maxRunes int) string {
 	if len(runes) <= maxRunes {
 		return clean
 	}
-	lowerClean := strings.ToLower(clean)
 	frags := ExtractQueryFragments(query)
-	bestBytePos := -1
-	for _, f := range frags {
-		if f == "" {
-			continue
-		}
-		if idx := strings.Index(lowerClean, f); idx >= 0 {
-			if bestBytePos < 0 || idx < bestBytePos {
-				bestBytePos = idx
-			}
-		}
-	}
+	matchRune := findBestSnippetMatchRune(clean, frags)
 	startRune := 0
-	if bestBytePos > 0 {
-		matchRune := mapLowerByteOffsetToRune(runes, bestBytePos)
+	if matchRune > 0 {
 		startRune = matchRune - maxRunes/3
 		if startRune < 0 {
 			startRune = 0
@@ -261,20 +253,105 @@ func BuildCleanSnippet(rawText, query string, maxRunes int) string {
 	return snippet
 }
 
-// mapLowerByteOffsetToRune maps a UTF-8 byte offset inside strings.ToLower(string(runes))
-// back to the corresponding rune index in runes, avoiding out-of-bounds panics or
-// mid-rune slicing when Unicode case folding changes UTF-8 byte or rune lengths
-// (for example U+023A -> U+2C65 or Turkish U+0130 -> 'i' + U+0307).
-func mapLowerByteOffsetToRune(runes []rune, lowerByteOffset int) int {
-	if lowerByteOffset <= 0 {
+type normByteSpan struct {
+	normByteStart int
+	origRuneStart int
+}
+
+// buildNormSearchIndex normalizes clean into lowercased NFC (or diacritic-stripped
+// lowercase when stripMarks is true) along NFC boundary segments, tracking the exact
+// original rune index for each segment so matched byte offsets map cleanly back to
+// []rune(clean) regardless of NFD/NFC or Unicode case-fold length changes.
+func buildNormSearchIndex(clean string, stripMarks bool) (string, []normByteSpan) {
+	var b strings.Builder
+	b.Grow(len(clean))
+	spans := make([]normByteSpan, 0, 32)
+	bytePos := 0
+	runeIdx := 0
+	for bytePos < len(clean) {
+		rest := clean[bytePos:]
+		next := norm.NFC.NextBoundaryInString(rest, true)
+		if next <= 0 {
+			_, sz := utf8.DecodeRuneInString(rest)
+			if sz <= 0 {
+				break
+			}
+			next = sz
+		}
+		seg := rest[:next]
+		spans = append(spans, normByteSpan{normByteStart: b.Len(), origRuneStart: runeIdx})
+		if stripMarks {
+			b.WriteString(stripDiacriticsLower(seg))
+		} else {
+			b.WriteString(strings.ToLower(norm.NFC.String(seg)))
+		}
+		bytePos += next
+		runeIdx += utf8.RuneCountInString(seg)
+	}
+	return b.String(), spans
+}
+
+func stripDiacriticsLower(s string) string {
+	decomposed := norm.NFD.String(strings.ToLower(s))
+	var out strings.Builder
+	out.Grow(len(decomposed))
+	for _, r := range decomposed {
+		if !isCombiningMark(r) {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func mapNormByteOffsetToRune(spans []normByteSpan, byteOffset int) int {
+	if byteOffset <= 0 || len(spans) == 0 {
 		return 0
 	}
-	lowerBytes := 0
-	for idx, r := range runes {
-		if lowerBytes >= lowerByteOffset {
-			return idx
-		}
-		lowerBytes += len(strings.ToLower(string(r)))
+	idx := sort.Search(len(spans), func(i int) bool {
+		return spans[i].normByteStart > byteOffset
+	})
+	if idx == 0 {
+		return 0
 	}
-	return len(runes)
+	return spans[idx-1].origRuneStart
+}
+
+func findBestSnippetMatchRune(clean string, frags []string) int {
+	if len(frags) == 0 {
+		return -1
+	}
+	nfcLower, nfcSpans := buildNormSearchIndex(clean, false)
+	bestByte := -1
+	for _, f := range frags {
+		nf := strings.ToLower(norm.NFC.String(f))
+		if nf == "" {
+			continue
+		}
+		if idx := strings.Index(nfcLower, nf); idx >= 0 {
+			if bestByte < 0 || idx < bestByte {
+				bestByte = idx
+			}
+		}
+	}
+	if bestByte >= 0 {
+		return mapNormByteOffsetToRune(nfcSpans, bestByte)
+	}
+	// Fallback: diacritic-stripped match so ASCII queries (e.g. "resume") also center
+	// on accented NFC/NFD notes matching FTS5 remove_diacritics semantics.
+	plainLower, plainSpans := buildNormSearchIndex(clean, true)
+	for _, f := range frags {
+		pf := stripDiacriticsLower(f)
+		if pf == "" {
+			continue
+		}
+		if idx := strings.Index(plainLower, pf); idx >= 0 {
+			if bestByte < 0 || idx < bestByte {
+				bestByte = idx
+			}
+		}
+	}
+	if bestByte >= 0 {
+		return mapNormByteOffsetToRune(plainSpans, bestByte)
+	}
+	return -1
 }

@@ -103,6 +103,21 @@ type VaultStore struct {
 	counts       storeCounts
 	countsValid  bool
 	now          func() time.Time
+	readNoteFn   func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
+}
+
+var (
+	errNoteNonRegular = errors.New("vault note is not a regular file")
+	errNoteTooLarge   = errors.New("vault note exceeds maximum size")
+	errNoteBinary     = errors.New("vault note is binary or non-UTF-8")
+)
+
+func shouldEvictOnReadError(err error) bool {
+	return errors.Is(err, errNoteBinary) ||
+		errors.Is(err, errNoteTooLarge) ||
+		errors.Is(err, errNoteNonRegular) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission)
 }
 
 // OpenVaultStore opens or creates a private SQLite FTS5 index at dbPath.
@@ -309,14 +324,18 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 				continue
 			}
 		}
-		data, rerr := readRegularInsideRoot(root, cand.relPath, MaxNoteFileBytes)
+		readFn := s.readNoteFn
+		if readFn == nil {
+			readFn = readRegularInsideRoot
+		}
+		data, rerr := readFn(root, cand.relPath, MaxNoteFileBytes)
 		if rerr != nil {
 			if ctx.Err() != nil {
 				return ReindexResult{}, ctx.Err()
 			}
-			// If a previously indexed note became binary, non-UTF-8, oversized, or unreadable,
-			// evict its stale index rows instead of retaining ghost hits.
-			if !forceFull {
+			// Evict stale index rows only on deterministic permanent content/access errors;
+			// preserve existing index entries across transient I/O failures (e.g. EMFILE, EIO).
+			if !forceFull && shouldEvictOnReadError(rerr) {
 				if st, ok := existing[cand.relPath]; ok {
 					removedIDs = append(removedIDs, st.noteID)
 				}
@@ -509,15 +528,24 @@ func readRegularInsideRoot(root *os.Root, relPath string, maxBytes int64) ([]byt
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
-		return nil, errors.New("not a readable bounded file")
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNoteNonRegular
+	}
+	if info.Size() > maxBytes {
+		return nil, errNoteTooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes {
-		return nil, errors.New("file too large")
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errNoteTooLarge
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return nil, errors.New("binary file")
+		return nil, errNoteBinary
 	}
 	return data, nil
 }

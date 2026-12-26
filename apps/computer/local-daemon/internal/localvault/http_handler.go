@@ -217,7 +217,7 @@ func writeVaultHTTPError(w http.ResponseWriter, err error) {
 	}
 	writeJSON(w, http.StatusInternalServerError, map[string]any{
 		"error": map[string]any{
-			"code":    "INTERNAL_ERROR",
+			"code":    ErrCodeInternal,
 			"message": "Internal local vault error.",
 		},
 	})

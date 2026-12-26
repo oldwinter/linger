@@ -164,6 +164,20 @@ func (s *Service) loadRegistry() error {
 	return nil
 }
 
+func sanitizeServiceError(err error, fallback string) error {
+	if err == nil {
+		return nil
+	}
+	var ve *VaultError
+	if errors.As(err, &ve) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return newVaultError(ErrCodeInternal, describeSafeFSError(err, fallback), http.StatusInternalServerError)
+}
+
 func (s *Service) saveRegistryLocked() error {
 	records := make([]VaultRecord, 0, len(s.vaults))
 	for _, v := range s.vaults {
@@ -180,10 +194,14 @@ func (s *Service) saveRegistryLocked() error {
 		Vaults:        records,
 	}, "", "  ")
 	if err != nil {
-		return err
+		return newVaultError(ErrCodeInternal, "Failed to encode local vault registry.", http.StatusInternalServerError)
 	}
 	encoded = append(encoded, '\n')
-	return pfs.WriteFile(s.registryPath, encoded, false)
+	if err := pfs.WriteFile(s.registryPath, encoded, false); err != nil {
+		slog.Warn("localvault.save_registry_failed", "error", err)
+		return newVaultError(ErrCodeInternal, describeSafeFSError(err, "Failed to persist local vault registry"), http.StatusInternalServerError)
+	}
+	return nil
 }
 
 func (s *Service) indexPath(vaultID string) string {
@@ -258,7 +276,7 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return VaultStatus{}, errors.New("local vault service is closed")
+		return VaultStatus{}, newVaultError(ErrCodeInternal, "Local vault service is closed.", http.StatusServiceUnavailable)
 	}
 	for _, existing := range s.vaults {
 		if sameHostPath(existing.record.RootPath, realRoot) {
@@ -287,7 +305,8 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	mv, err := s.openMountedVault(rec)
 	if err != nil {
 		s.mu.Unlock()
-		return VaultStatus{}, err
+		slog.Warn("localvault.open_store_failed", "vault_id", rec.VaultID, "error", err)
+		return VaultStatus{}, sanitizeServiceError(err, "Failed to initialize local vault index")
 	}
 	s.vaults[rec.VaultID] = mv
 	if err := s.saveRegistryLocked(); err != nil {
@@ -319,7 +338,11 @@ func (s *Service) Unmount(selector string) error {
 	}
 	vaultID := mv.record.VaultID
 	delete(s.vaults, vaultID)
-	saveErr := s.saveRegistryLocked()
+	if saveErr := s.saveRegistryLocked(); saveErr != nil {
+		s.vaults[vaultID] = mv
+		s.mu.Unlock()
+		return saveErr
+	}
 	s.mu.Unlock()
 
 	if mv.watcher != nil {
@@ -331,7 +354,11 @@ func (s *Service) Unmount(selector string) error {
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_ = os.Remove(idxBase + suffix)
 	}
-	return errors.Join(saveErr, closeErr)
+	if closeErr != nil {
+		slog.Warn("localvault.unmount_close_failed", "vault_id", vaultID, "error", closeErr)
+		return sanitizeServiceError(closeErr, "Failed to close local vault index")
+	}
+	return nil
 }
 
 // UpdateAccess updates the host-authoritative access_mode and writable_subpath.
@@ -356,17 +383,21 @@ func (s *Service) UpdateAccess(ctx context.Context, req AccessUpdateRequest) (Va
 		s.mu.Unlock()
 		return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "writable_subpath must be empty for read_only mode.", http.StatusBadRequest)
 	}
-	mv.record.AccessMode = req.AccessMode
-	mv.record.WritableSubpath = writableSubpath
+	prevRecord := mv.record
+	nextRecord := prevRecord
+	nextRecord.AccessMode = req.AccessMode
+	nextRecord.WritableSubpath = writableSubpath
 	if label := strings.TrimSpace(req.Label); label != "" {
 		if len(label) > 120 || hasControlChars(label) {
 			s.mu.Unlock()
 			return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "label must be within 120 printable characters.", http.StatusBadRequest)
 		}
-		mv.record.Label = label
+		nextRecord.Label = label
 	}
-	mv.record.UpdatedAt = nowUTCString(s.now)
+	nextRecord.UpdatedAt = nowUTCString(s.now)
+	mv.record = nextRecord
 	if err := s.saveRegistryLocked(); err != nil {
+		mv.record = prevRecord
 		s.mu.Unlock()
 		return VaultStatus{}, err
 	}
@@ -422,7 +453,7 @@ func (s *Service) Reindex(ctx context.Context, selector string, full bool) ([]Re
 	for _, snap := range targets {
 		res, serr := snap.store.Sync(ctx, snap.record.VaultID, snap.record.VaultName, snap.record.RootPath, full)
 		if serr != nil {
-			return nil, serr
+			return nil, sanitizeServiceError(serr, "Failed to reindex local vault")
 		}
 		results = append(results, res)
 	}
@@ -457,7 +488,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 		}
 		hits, serr := mv.store.Search(ctx, mv.record, req, limit)
 		if serr != nil {
-			return SearchResponse{}, serr
+			return SearchResponse{}, sanitizeServiceError(serr, "Local vault search failed")
 		}
 		allHits = append(allHits, hits...)
 	} else if len(targets) > 1 {
@@ -483,7 +514,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 		wg.Wait()
 		for i := range targets {
 			if errs[i] != nil {
-				return SearchResponse{}, errs[i]
+				return SearchResponse{}, sanitizeServiceError(errs[i], "Local vault search failed")
 			}
 			allHits = append(allHits, hitsByVault[i]...)
 		}
@@ -531,7 +562,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 	} else if strings.TrimSpace(req.Wikilink) != "" {
 		_, normRel, _, err = mv.store.ResolveNoteTarget(ctx, "", req.Wikilink)
 		if err != nil {
-			return ReadResponse{}, err
+			return ReadResponse{}, sanitizeServiceError(err, "Failed to resolve vault note target")
 		}
 		if effectiveHeading == "" {
 			_, wlHeading, _ := splitWikilinkInner(stripWikilinkBrackets(req.Wikilink))
@@ -543,7 +574,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 
 	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes)
 	if err != nil {
-		return ReadResponse{}, err
+		return ReadResponse{}, sanitizeServiceError(err, "Failed to read local vault note")
 	}
 	content := strings.TrimPrefix(string(data), "\ufeff")
 	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
@@ -632,9 +663,13 @@ func (s *Service) Backlinks(ctx context.Context, req BacklinksRequest, allowedID
 	}
 	noteID, relPath, title, err := mv.store.ResolveNoteTarget(ctx, req.Path, req.Wikilink)
 	if err != nil {
-		return BacklinksResponse{}, err
+		return BacklinksResponse{}, sanitizeServiceError(err, "Failed to resolve vault note target")
 	}
-	return mv.store.Backlinks(ctx, mv.record, noteID, relPath, title, req.IncludeOutgoing)
+	res, err := mv.store.Backlinks(ctx, mv.record, noteID, relPath, title, req.IncludeOutgoing)
+	if err != nil {
+		return BacklinksResponse{}, sanitizeServiceError(err, "Failed to query local vault backlinks")
+	}
+	return res, nil
 }
 
 // Outline returns folder, tag, and recent-note structure for a vault.
@@ -649,7 +684,11 @@ func (s *Service) Outline(ctx context.Context, req OutlineRequest, allowedIDs []
 	if mv.store.Stale(queryFreshnessTTL) {
 		_, _ = mv.store.Sync(ctx, mv.record.VaultID, mv.record.VaultName, mv.record.RootPath, false)
 	}
-	return mv.store.Outline(ctx, mv.record, req)
+	res, err := mv.store.Outline(ctx, mv.record, req)
+	if err != nil {
+		return OutlineResponse{}, sanitizeServiceError(err, "Failed to build local vault outline")
+	}
+	return res, nil
 }
 
 // AppendInbox performs a controlled note creation or append inside a vault's
@@ -943,14 +982,14 @@ func findHeadingLineRange(lines []string, queryHeading string) (startLine, endLi
 	fenceLen := 0
 	matchLevel := 0
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(trimmed, inFence, fenceChar, fenceLen); isFenceLine {
+		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(line, inFence, fenceChar, fenceLen); isFenceLine {
 			inFence, fenceChar, fenceLen = nextInFence, nextChar, nextLen
 			continue
 		}
 		if inFence {
 			continue
 		}
+		trimmed := strings.TrimSpace(line)
 		m := atxHeadingRe.FindStringSubmatch(trimmed)
 		if m == nil {
 			continue

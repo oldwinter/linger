@@ -1,6 +1,7 @@
 package localvault
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
@@ -125,7 +126,7 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 		line := lines[idx]
 		trimmed := strings.TrimSpace(line)
 
-		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(trimmed, inFence, fenceChar, fenceLen); isFenceLine {
+		if nextInFence, nextChar, nextLen, isFenceLine := updateFenceState(line, inFence, fenceChar, fenceLen); isFenceLine {
 			inFence = nextInFence
 			fenceChar = nextChar
 			fenceLen = nextLen
@@ -214,7 +215,14 @@ func parseFrontmatter(fmText string, note *ParsedNote) bool {
 	if err := yaml.Unmarshal([]byte(fmText), &raw); err != nil || raw == nil {
 		return false
 	}
-	for k, v := range raw {
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	aliasSeen := map[string]bool{}
+	for _, k := range keys {
+		v := raw[k]
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == "" {
 			continue
@@ -231,7 +239,13 @@ func parseFrontmatter(fmText string, note *ParsedNote) bool {
 		case "tags", "tag":
 			note.Tags = append(note.Tags, extractStringSlice(sanitized)...)
 		case "aliases", "alias":
-			note.Aliases = append(note.Aliases, extractAliasSlice(sanitized)...)
+			for _, alias := range extractAliasSlice(sanitized) {
+				dedupKey := strings.ToLower(alias)
+				if !aliasSeen[dedupKey] {
+					aliasSeen[dedupKey] = true
+					note.Aliases = append(note.Aliases, alias)
+				}
+			}
 		}
 	}
 	return true
@@ -247,21 +261,53 @@ func sanitizeFrontmatterValue(v any) any {
 		if val.Hour() == 0 && val.Minute() == 0 && val.Second() == 0 && val.Nanosecond() == 0 && val.Location() == time.UTC {
 			return val.Format("2006-01-02")
 		}
+		if val.Nanosecond() != 0 {
+			return val.Format(time.RFC3339Nano)
+		}
 		return val.Format(time.RFC3339)
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		out := make(map[string]any, len(val))
+		for _, k := range keys {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "" {
+				continue
+			}
+			if sanitized := sanitizeFrontmatterValue(val[k]); sanitized != nil {
+				out[lk] = sanitized
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
 	case []any:
 		out := make([]string, 0, len(val))
 		for _, item := range val {
 			if item == nil {
 				continue
 			}
-			if t, ok := item.(time.Time); ok {
-				if s, ok := sanitizeFrontmatterValue(t).(string); ok && s != "" {
+			sanitized := sanitizeFrontmatterValue(item)
+			if sanitized == nil {
+				continue
+			}
+			if s, ok := sanitized.(string); ok {
+				if s != "" {
 					out = append(out, s)
 				}
 				continue
 			}
-			s := strings.TrimSpace(fmt.Sprint(item))
-			if s != "" {
+			if encoded, err := json.Marshal(sanitized); err == nil {
+				if s := strings.TrimSpace(string(encoded)); s != "" {
+					out = append(out, s)
+				}
+				continue
+			}
+			if s := strings.TrimSpace(fmt.Sprint(sanitized)); s != "" {
 				out = append(out, s)
 			}
 		}
@@ -320,28 +366,48 @@ func normalizeTag(raw string) string {
 	t := strings.TrimSpace(raw)
 	t = strings.TrimPrefix(t, "#")
 	t = strings.Trim(t, `"'.,;:!?()[]{}`)
+	t = strings.Trim(t, "/")
 	if t == "" || pureDigitsRe.MatchString(t) || hexColorRe.MatchString(t) {
+		return ""
+	}
+	hasAlphaNum := false
+	for _, r := range t {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlphaNum = true
+			break
+		}
+	}
+	if !hasAlphaNum {
 		return ""
 	}
 	return strings.ToLower(t)
 }
 
-func updateFenceState(trimmed string, inFence bool, fenceChar byte, fenceLen int) (nextInFence bool, nextChar byte, nextLen int, isFenceLine bool) {
-	if len(trimmed) < 3 {
+func updateFenceState(line string, inFence bool, fenceChar byte, fenceLen int) (nextInFence bool, nextChar byte, nextLen int, isFenceLine bool) {
+	// Per CommonMark section 4.5, a code fence may be indented by at most 3 spaces (never 4+ spaces or tabs).
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	if indent >= 4 || (indent < len(line) && line[indent] == '\t') {
 		return inFence, fenceChar, fenceLen, false
 	}
-	ch := trimmed[0]
+	afterIndent := line[indent:]
+	if len(afterIndent) < 3 {
+		return inFence, fenceChar, fenceLen, false
+	}
+	ch := afterIndent[0]
 	if ch != '`' && ch != '~' {
 		return inFence, fenceChar, fenceLen, false
 	}
 	count := 0
-	for count < len(trimmed) && trimmed[count] == ch {
+	for count < len(afterIndent) && afterIndent[count] == ch {
 		count++
 	}
 	if count < 3 {
 		return inFence, fenceChar, fenceLen, false
 	}
-	rest := trimmed[count:]
+	rest := afterIndent[count:]
 	if !inFence {
 		// Per CommonMark section 4.5, a backtick opening fence info string must not contain backticks.
 		if ch == '`' && strings.IndexByte(rest, '`') >= 0 {
@@ -404,25 +470,69 @@ func isTagBoundaryRune(r rune) bool {
 	if unicode.IsSpace(r) {
 		return true
 	}
-	switch r {
-	case '(', '[', ',', ';',
-		'\uff08', '\u3010', '\u300c', '\u300e', '\u300a',
-		'\uff0c', '\u3001', '\uff1b', '\uff1a', '\u3002':
-		return true
-	default:
+	if !unicode.IsPunct(r) {
 		return false
 	}
+	switch r {
+	case '/', '-', '_', '#', '\\', '&':
+		return false
+	default:
+		return true
+	}
+}
+
+func isTagStartRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func markdownLinkDestMask(runes []rune) []bool {
+	n := len(runes)
+	var mask []bool
+	for i := 0; i < n-1; i++ {
+		if runes[i] != ']' || runes[i+1] != '(' {
+			continue
+		}
+		depth := 1
+		p := i + 2
+		for p < n && depth > 0 {
+			if runes[p] == '\\' && p+1 < n {
+				p += 2
+				continue
+			}
+			switch runes[p] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+			p++
+		}
+		if depth == 0 {
+			if mask == nil {
+				mask = make([]bool, n)
+			}
+			for k := i + 2; k < p-1; k++ {
+				mask[k] = true
+			}
+			i = p - 1
+		}
+	}
+	return mask
 }
 
 func extractInlineTags(line string) []string {
 	var tags []string
 	runes := []rune(line)
 	n := len(runes)
+	inLinkDest := markdownLinkDestMask(runes)
 	for i := 0; i < n; i++ {
 		if runes[i] != '#' {
 			continue
 		}
-		// Must be start of line or preceded by whitespace / opening bracket / CJK separator,
+		if inLinkDest != nil && inLinkDest[i] {
+			continue
+		}
+		// Must be start of line or preceded by whitespace / non-path punctuation,
 		// and never an Obsidian self-heading wikilink [[#Heading]].
 		if i > 0 {
 			prev := runes[i-1]
@@ -433,8 +543,8 @@ func extractInlineTags(line string) []string {
 				continue
 			}
 		}
-		// Ignore ATX headings (# followed by space or #).
-		if i+1 >= n || unicode.IsSpace(runes[i+1]) || runes[i+1] == '#' {
+		// Require a letter, digit, or underscore immediately after '#' (rejecting headings, #-, #/).
+		if i+1 >= n || !isTagStartRune(runes[i+1]) {
 			continue
 		}
 		j := i + 1

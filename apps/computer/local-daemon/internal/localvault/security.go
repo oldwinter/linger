@@ -262,8 +262,35 @@ func sameHostPathFold(left, right string, caseInsensitive bool) bool {
 	return cl == cr
 }
 
-func isPathWithinRoot(root, target string) bool {
-	return isPathWithinRootFold(root, target, isCaseInsensitiveHostOS())
+func relativePathWithinRootFold(root, target string, caseInsensitive bool) (string, bool) {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if !caseInsensitive {
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+		return filepath.ToSlash(rel), true
+	}
+	rootVol := filepath.VolumeName(cleanRoot)
+	targetVol := filepath.VolumeName(cleanTarget)
+	if !strings.EqualFold(rootVol, targetVol) {
+		return "", false
+	}
+	if filepath.IsAbs(cleanRoot) != filepath.IsAbs(cleanTarget) {
+		return "", false
+	}
+	rootSegs := splitHostPathSegments(strings.TrimPrefix(cleanRoot, rootVol))
+	targetSegs := splitHostPathSegments(strings.TrimPrefix(cleanTarget, targetVol))
+	if len(targetSegs) <= len(rootSegs) {
+		return "", false
+	}
+	for i := range rootSegs {
+		if !strings.EqualFold(rootSegs[i], targetSegs[i]) {
+			return "", false
+		}
+	}
+	return strings.Join(targetSegs[len(rootSegs):], "/"), true
 }
 
 func sameHostPath(left, right string) bool {
@@ -470,8 +497,8 @@ func ValidateRelativePath(raw string) (string, error) {
 	if strings.Contains(raw, `\`) || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") {
 		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a relative POSIX path.", http.StatusBadRequest)
 	}
-	if len(raw) >= 2 && raw[1] == ':' {
-		return "", newVaultError(ErrCodeInvalidPath, "Drive-qualified paths are not allowed.", http.StatusBadRequest)
+	if strings.ContainsRune(raw, ':') {
+		return "", newVaultError(ErrCodeInvalidPath, "Colon characters and drive/stream-qualified paths are not allowed.", http.StatusBadRequest)
 	}
 	segments := strings.Split(raw, "/")
 	cleanParts := make([]string, 0, len(segments))
@@ -574,11 +601,19 @@ func SafeResolveFile(rootReal, relPath string) (string, string, error) {
 		return "", "", newVaultError(ErrCodeSymlinkEscape, "Cannot verify canonical path of vault note.", http.StatusForbidden)
 	}
 	realTarget = filepath.Clean(realTarget)
-	if !isPathWithinRoot(rootReal, realTarget) || sameHostPath(rootReal, realTarget) {
+	canonRel, ok := relativePathWithinRootFold(rootReal, realTarget, isCaseInsensitiveHostOS())
+	if !ok {
 		return "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
 	}
-	if isSensitiveVaultPath(filepath.Base(realTarget)) {
+	if isSensitiveVaultPath(canonRel) {
 		return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
+	}
+	for _, seg := range strings.Split(canonRel, "/") {
+		trimmed := strings.TrimSpace(seg)
+		winTrimmed := strings.TrimRight(trimmed, ". ")
+		if isSensitiveVaultPath(seg) || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
+			return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
+		}
 	}
 	return normRel, realTarget, nil
 }

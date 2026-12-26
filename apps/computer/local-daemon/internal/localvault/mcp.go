@@ -227,6 +227,7 @@ func (m *vaultMCPServer) close() error {
 }
 
 func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.EscapedPath() != m.path || r.Header.Get("Origin") != "" {
 		http.Error(w, "Invalid local vault tool authority", http.StatusForbidden)
 		return
@@ -263,7 +264,10 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmedID := bytes.TrimSpace(req.ID)
-	if len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null")) {
+	// Per JSON-RPC 2.0 section 4, omitted "id" is always a notification (HTTP 202).
+	// Also tolerate MCP clients sending explicit "id": null strictly on notifications/* methods,
+	// while still dispatching regular requests (e.g. tools/list) with explicit "id": null normally.
+	if len(trimmedID) == 0 || (bytes.Equal(trimmedID, []byte("null")) && strings.HasPrefix(req.Method, "notifications/")) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -296,7 +300,7 @@ func (m *vaultMCPServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		payload, callErr := m.dispatchTool(r.Context(), params.Name, params.Arguments)
 		if callErr != nil {
-			errText := "[INTERNAL_ERROR] Local vault operation failed."
+			errText := "[" + ErrCodeInternal + "] Local vault operation failed."
 			var ve *VaultError
 			if errors.As(callErr, &ve) {
 				errText = fmt.Sprintf("[%s] %s", ve.Code, ve.Message)
