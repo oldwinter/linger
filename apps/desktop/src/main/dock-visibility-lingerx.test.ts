@@ -2380,6 +2380,53 @@ describe("DockVisibilityLingerxModule", () => {
     }
   });
 
+  it("keeps one poll of grace until the final timed-out restore settles", async () => {
+    vi.useFakeTimers();
+    let visible = false;
+    const restores: Array<() => void> = [];
+    const h = createTestHost({
+      platform: "darwin",
+      dock: {
+        hide: () => {
+          visible = false;
+        },
+        isVisible: () => visible,
+        show: () =>
+          new Promise<void>((resolve) => {
+            restores.push(resolve);
+          }),
+      },
+      configPatch: { hideDockOnClose: true },
+      checkTrayAvailable: () => true,
+      isTrayAvailableSync: () => true,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 250,
+      dockShowTimeoutMs: 10,
+    });
+    await h.host.start();
+    for (let i = 0; i < 20; i++) {
+      const pending = h.dockVisibility.restoreDock("window_show");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await pending).toBe(false);
+    }
+    expect(restores).toHaveLength(20);
+    expect(await h.dockVisibility.handleMainWindowClosedToHide()).toBe(true);
+    const oldest = restores.shift()!;
+    for (const resolve of restores) resolve();
+    await Promise.resolve();
+    visible = true;
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.dockVisibility.snapshot().dockHidden).toBe(true);
+    oldest();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(visible).toBe(false);
+    visible = true;
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.dockVisibility.snapshot().dockHidden).toBe(false);
+    await h.host.stop("quit");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("[Round 5 P2] never re-hides an externally restored Dock when an earlier timed-out dock.show() settles (pure resolve, idempotent native show, or after-timeout close), while preserving late re-hide across a single poll tick", async () => {
     vi.useFakeTimers();
 
