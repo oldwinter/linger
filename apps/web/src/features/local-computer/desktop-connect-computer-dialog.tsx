@@ -85,11 +85,13 @@ export function DesktopConnectComputerDialog({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
+  const runInFlightRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      runInFlightRef.current = false;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
@@ -178,6 +180,8 @@ export function DesktopConnectComputerDialog({
   );
 
   async function run(command: DesktopTailscaleMeshCommand): Promise<boolean> {
+    if (runInFlightRef.current) return false;
+    runInFlightRef.current = true;
     setBusy(true);
     setErrorMessage(null);
     try {
@@ -197,6 +201,7 @@ export function DesktopConnectComputerDialog({
       }
       return false;
     } finally {
+      runInFlightRef.current = false;
       if (mountedRef.current) setBusy(false);
     }
   }
@@ -218,6 +223,7 @@ export function DesktopConnectComputerDialog({
   }
 
   async function handleJoinHub(): Promise<void> {
+    if (runInFlightRef.current) return;
     const trimmed = joinTarget.trim();
     if (!trimmed) {
       setErrorMessage(t(m.joinTargetRequired));
@@ -235,6 +241,7 @@ export function DesktopConnectComputerDialog({
   }
 
   async function handleLeaveToLocal(): Promise<void> {
+    if (runInFlightRef.current) return;
     setLeaving(true);
     try {
       await run({ op: "hub.leaveToLocal" });
@@ -244,6 +251,7 @@ export function DesktopConnectComputerDialog({
   }
 
   async function handleCreateInvite(): Promise<void> {
+    if (runInFlightRef.current) return;
     if (connected) {
       onResetConnected?.();
     }
@@ -427,15 +435,8 @@ export function DesktopConnectComputerDialog({
                   </div>
                   {onResetConnected ? (
                     <Button
-                      onClick={() => {
-                        onResetConnected();
-                        void run({
-                          op: "invite.create",
-                          ...(effectiveHubUrl
-                            ? { hubUrl: effectiveHubUrl }
-                            : {}),
-                        });
-                      }}
+                      disabled={busy}
+                      onClick={() => void handleCreateInvite()}
                       size="compact"
                       tone="secondary"
                     >
