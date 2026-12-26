@@ -6390,7 +6390,7 @@ Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room archive room_123 --dry-run --json
-teamhub room archive room_123 --expected-version roomv1:0123456789abcdef --json
+teamhub room archive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room archive --json
 ",
     "schema": "exit 0
@@ -6588,7 +6588,7 @@ Idempotent: restoring an active Room returns its current state.
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room unarchive room_123 --dry-run --json
-teamhub room unarchive room_123 --expected-version roomv1:0123456789abcdef --json
+teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room unarchive --json
 ",
     "schema": "exit 0
@@ -6618,7 +6618,7 @@ Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot h
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json
-teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomv1:0123456789abcdef --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomupd1:0123456789abcdef --json
 teamhub room update --name "Sprint Planning" --json
 ",
     "schema": "exit 0
@@ -12068,7 +12068,7 @@ Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot h
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json
-teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomv1:0123456789abcdef --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomupd1:0123456789abcdef --json
 teamhub room update --name "Sprint Planning" --json
 
 teamhub room archive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
@@ -12091,7 +12091,7 @@ Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room archive room_123 --dry-run --json
-teamhub room archive room_123 --expected-version roomv1:0123456789abcdef --json
+teamhub room archive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room archive --json
 
 teamhub room unarchive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
@@ -12113,7 +12113,7 @@ Idempotent: restoring an active Room returns its current state.
 Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
 teamhub room unarchive room_123 --dry-run --json
-teamhub room unarchive room_123 --expected-version roomv1:0123456789abcdef --json
+teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room unarchive --json
 
 teamhub room delete <room-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]

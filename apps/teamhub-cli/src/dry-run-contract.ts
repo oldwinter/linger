@@ -3,7 +3,7 @@ import { option } from "./command-input.js";
 import { displayText } from "./display-text.js";
 import { invalidFlag } from "./input-issues.js";
 
-/** Valid syntax for optimistic-concurrency state version tokens (`roomv1:...`, `wannov1:...`, `pwidv1:...`). */
+/** Valid syntax for optimistic-concurrency state version tokens (`roomupd1:...`, `roomarc1:...`, `roomv1:...`, `wannov1:...`, `pwidv1:...`). */
 export const EXPECTED_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
 
 /** CLI commands supporting unified Wave 3 `--dry-run` and `--expected-version` TOCTOU protection. */

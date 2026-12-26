@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -117,8 +119,8 @@ func TestAgentDryRunTierBAndTierCPlansAndZeroMutations(t *testing.T) {
 		roomUpdPlan.RequiresConfirmation || roomUpdPlan.AffectedCount != 1 {
 		t.Fatalf("unexpected room_update plan: %+v", roomUpdPlan)
 	}
-	if roomUpdPlan.ExpectedStateVersion != roomStateVersion(roomSvc.rooms["room_ctx"]) {
-		t.Fatalf("room_update version=%q want %q", roomUpdPlan.ExpectedStateVersion, roomStateVersion(roomSvc.rooms["room_ctx"]))
+	if roomUpdPlan.ExpectedStateVersion != collaboration.RoomUpdateStateVersion(roomSvc.rooms["room_ctx"]) {
+		t.Fatalf("room_update version=%q want %q", roomUpdPlan.ExpectedStateVersion, collaboration.RoomUpdateStateVersion(roomSvc.rooms["room_ctx"]))
 	}
 	if !slices.Contains(roomUpdPlan.RiskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange) {
 		t.Fatalf("expected metadata_change risk flag, got %+v", roomUpdPlan.RiskFlags)
@@ -146,6 +148,9 @@ func TestAgentDryRunTierBAndTierCPlansAndZeroMutations(t *testing.T) {
 		roomArchPlan.RequiresConfirmation || roomArchPlan.AffectedCount != 1 {
 		t.Fatalf("unexpected room_archive plan: %+v", roomArchPlan)
 	}
+	if roomArchPlan.ExpectedStateVersion != collaboration.RoomArchiveStateVersion(roomSvc.rooms["room_ctx"]) {
+		t.Fatalf("room_archive version=%q want %q", roomArchPlan.ExpectedStateVersion, collaboration.RoomArchiveStateVersion(roomSvc.rooms["room_ctx"]))
+	}
 	if !slices.Contains(roomArchPlan.RiskFlags, teamhubagentapi.AgentDryRunRiskFlagArchiveStateChange) {
 		t.Fatalf("expected archive_state_change risk flag, got %+v", roomArchPlan.RiskFlags)
 	}
@@ -171,6 +176,9 @@ func TestAgentDryRunTierBAndTierCPlansAndZeroMutations(t *testing.T) {
 	if roomDelPlan.Action != "room_delete" || roomDelPlan.Tier != teamhubagentapi.AgentDryRunTierC ||
 		!roomDelPlan.RequiresConfirmation || roomDelPlan.AffectedCount != 1 {
 		t.Fatalf("unexpected room_delete plan: %+v", roomDelPlan)
+	}
+	if roomDelPlan.ExpectedStateVersion != roomDeleteStateVersion(roomSvc.rooms["room_ctx"]) {
+		t.Fatalf("room_delete version=%q want %q", roomDelPlan.ExpectedStateVersion, roomDeleteStateVersion(roomSvc.rooms["room_ctx"]))
 	}
 	for _, wantFlag := range []teamhubagentapi.AgentDryRunRiskFlag{
 		teamhubagentapi.AgentDryRunRiskFlagDestructive,
@@ -633,5 +641,412 @@ func TestAgentExpectedStateVersionApplyAndTOCTOUConflict(t *testing.T) {
 	})
 	if err != nil || widgetExecRes.Status != "succeeded" || widgetsSvc.deleteCalls != 1 {
 		t.Fatalf("widgets_delete approval failed: status=%q outcome=%q calls=%d err=%v", widgetExecRes.Status, widgetExecRes.Outcome, widgetsSvc.deleteCalls, err)
+	}
+}
+
+func TestAgentRoomDryRunPreconditionsMatchRealApply(t *testing.T) {
+	t.Parallel()
+
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	parentID := "room_parent"
+	channel := httpapi.RoomChannel("imessage")
+	activeTrue := true
+
+	channelRoom := sampleRoom("room_channel", "tenant_1", "iMessage Channel")
+	channelRoom.Channel = &channel
+	channelRoom.DirectPeerActive = &activeTrue
+
+	sideChatRoom := sampleRoom("room_sidechat", "tenant_1", "Group Side Chat")
+	sideChatRoom.SideChatOfRoomId = &parentID
+
+	threadRoom := sampleRoom("room_thread", "tenant_1", "Thread")
+	threadRoom.Kind = httpapi.RoomKindThread
+
+	roomSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{
+			"room_nonowner": sampleRoom("room_nonowner", "tenant_1", "Shared Room"),
+			"room_channel":  channelRoom,
+			"room_sidechat": sideChatRoom,
+			"room_thread":   threadRoom,
+			"room_work":     sampleRoom("room_work", "tenant_1", "Work Item Room"),
+		},
+		nonOwnerRooms: map[string]bool{"room_nonowner": true},
+		workRooms:     map[string]bool{"room_work": true},
+	}
+	app, _ := newInboxRoomPinsTestApp(auth, nil, roomSvc, nil)
+
+	updateCases := []struct {
+		name       string
+		roomID     string
+		wantStatus int
+	}{
+		{"non_owner", "room_nonowner", http.StatusForbidden},
+		{"channel", "room_channel", http.StatusConflict},
+		{"group_side_chat", "room_sidechat", http.StatusConflict},
+		{"thread", "room_thread", http.StatusConflict},
+	}
+	for _, tc := range updateCases {
+		dryRec := invokeAgentJSON(app.updateAgentRoom, http.MethodPost, "/api/agent/v1/rooms/update", map[string]any{
+			"room_id": tc.roomID,
+			"name":    "Blocked Rename",
+			"dry_run": true,
+		})
+		applyRec := invokeAgentJSON(app.updateAgentRoom, http.MethodPost, "/api/agent/v1/rooms/update", map[string]any{
+			"room_id": tc.roomID,
+			"name":    "Blocked Rename",
+		})
+		if dryRec.Code != tc.wantStatus || applyRec.Code != tc.wantStatus {
+			t.Fatalf("room_update %s: dry=%d apply=%d want=%d dryBody=%s applyBody=%s",
+				tc.name, dryRec.Code, applyRec.Code, tc.wantStatus, dryRec.Body.String(), applyRec.Body.String())
+		}
+		var dryEnv, applyEnv teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal(dryRec.Body.Bytes(), &dryEnv); err != nil {
+			t.Fatalf("decode dry error: %v", err)
+		}
+		if err := json.Unmarshal(applyRec.Body.Bytes(), &applyEnv); err != nil {
+			t.Fatalf("decode apply error: %v", err)
+		}
+		if dryEnv.Error.Code != applyEnv.Error.Code {
+			t.Fatalf("room_update %s error code mismatch: dry=%q apply=%q", tc.name, dryEnv.Error.Code, applyEnv.Error.Code)
+		}
+	}
+
+	archiveCases := []struct {
+		name       string
+		roomID     string
+		wantStatus int
+	}{
+		{"non_owner", "room_nonowner", http.StatusForbidden},
+		{"channel", "room_channel", http.StatusConflict},
+		{"group_side_chat", "room_sidechat", http.StatusConflict},
+		{"thread", "room_thread", http.StatusConflict},
+		{"work_room", "room_work", http.StatusConflict},
+	}
+	for _, tc := range archiveCases {
+		dryRec := invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+			"room_id":  tc.roomID,
+			"archived": true,
+			"dry_run":  true,
+		})
+		applyRec := invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+			"room_id":  tc.roomID,
+			"archived": true,
+		})
+		if dryRec.Code != tc.wantStatus || applyRec.Code != tc.wantStatus {
+			t.Fatalf("room_archive %s: dry=%d apply=%d want=%d dryBody=%s applyBody=%s",
+				tc.name, dryRec.Code, applyRec.Code, tc.wantStatus, dryRec.Body.String(), applyRec.Body.String())
+		}
+		var dryEnv, applyEnv teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal(dryRec.Body.Bytes(), &dryEnv); err != nil {
+			t.Fatalf("decode dry error: %v", err)
+		}
+		if err := json.Unmarshal(applyRec.Body.Bytes(), &applyEnv); err != nil {
+			t.Fatalf("decode apply error: %v", err)
+		}
+		if dryEnv.Error.Code != applyEnv.Error.Code {
+			t.Fatalf("room_archive %s error code mismatch: dry=%q apply=%q", tc.name, dryEnv.Error.Code, applyEnv.Error.Code)
+		}
+	}
+	if roomSvc.updateCalls != 0 || roomSvc.archiveCall != 0 {
+		t.Fatalf("ineligible rooms mutated: updates=%d archives=%d", roomSvc.updateCalls, roomSvc.archiveCall)
+	}
+}
+
+func TestAgentRoomArchiveRevokedPeerDirectRoomDryRunAndApply(t *testing.T) {
+	t.Parallel()
+
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	activeFalse := false
+	archivedFalse := false
+	activeTrue := true
+
+	revokedDirect := sampleRoom("room_dm_revoked", "tenant_1", "Retired Bot DM")
+	revokedDirect.Kind = httpapi.RoomKindDirect
+	revokedDirect.DirectPeerActive = &activeFalse
+	revokedDirect.DirectPeerArchived = &archivedFalse
+
+	activeDirect := sampleRoom("room_dm_active", "tenant_1", "Live Bot DM")
+	activeDirect.Kind = httpapi.RoomKindDirect
+	activeDirect.DirectPeerActive = &activeTrue
+	activeDirect.DirectPeerArchived = &archivedFalse
+
+	roomSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{
+			"room_dm_revoked": revokedDirect,
+			"room_dm_active":  activeDirect,
+		},
+	}
+	app, _ := newInboxRoomPinsTestApp(auth, nil, roomSvc, nil)
+
+	// Inactive revoked-peer Direct Room: BOTH dry_run and real apply succeed.
+	plan := decodeDryRunPlan(t, invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":  "room_dm_revoked",
+		"archived": true,
+		"dry_run":  true,
+	}))
+	if plan.AffectedCount != 1 || !strings.HasPrefix(plan.ExpectedStateVersion, "roomarc1:") {
+		t.Fatalf("unexpected revoked-peer DM dry-run plan: %+v", plan)
+	}
+	applyRec := invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":                "room_dm_revoked",
+		"archived":               true,
+		"expected_state_version": plan.ExpectedStateVersion,
+	})
+	if applyRec.Code != http.StatusOK || roomSvc.archiveCall != 1 {
+		t.Fatalf("archiving revoked-peer DM failed: status=%d calls=%d body=%s", applyRec.Code, roomSvc.archiveCall, applyRec.Body.String())
+	}
+	var detail teamhubagentapi.AgentRoomDetail
+	if err := json.Unmarshal(applyRec.Body.Bytes(), &detail); err != nil || !detail.Archived || detail.Kind != teamhubagentapi.AgentRoomKindDirect {
+		t.Fatalf("unexpected archived revoked-peer DM detail: %+v err=%v", detail, err)
+	}
+
+	// Active-peer Direct Room still fails closed with 409 on both dry_run and apply.
+	if rec := invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":  "room_dm_active",
+		"archived": true,
+		"dry_run":  true,
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("active DM dry-run status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := invokeAgentJSON(app.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":  "room_dm_active",
+		"archived": true,
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("active DM apply status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRoomDeleteStateVersionPreWave3GoldenCompatibility(t *testing.T) {
+	t.Parallel()
+
+	// Exact pre-Wave-3 formula: sha256(id|tenant_id|name|updated_at|archived_at)[:16]
+	// with pipe delimiter and WITHOUT description, so in-flight Tier C room.delete
+	// confirmation cards minted before Wave 3 stay 100% compatible across deploys.
+	room := sampleRoom("room_golden", "tenant_1", "Legacy Room")
+	legacyPayload := strings.Join([]string{
+		"room_golden",
+		"tenant_1",
+		"Legacy Room",
+		"2026-12-14T09:00:00Z",
+		"",
+	}, "|")
+	legacySum := sha256.Sum256([]byte(legacyPayload))
+	wantLegacyToken := "roomv1:" + hex.EncodeToString(legacySum[:16])
+	const pinnedGoldenToken = "roomv1:889b961059c8d36b85a05d7f2f861b6f"
+	if wantLegacyToken != pinnedGoldenToken {
+		t.Fatalf("golden digest sanity mismatch: computed=%q pinned=%q", wantLegacyToken, pinnedGoldenToken)
+	}
+
+	gotDeleteToken := roomDeleteStateVersion(room)
+	if gotDeleteToken != pinnedGoldenToken {
+		t.Fatalf("roomDeleteStateVersion=%q want exact pre-Wave-3 token %q", gotDeleteToken, pinnedGoldenToken)
+	}
+
+	// Changing description alone changes roomupd1: while preserving pre-Wave-3 roomv1:
+	// and roomarc1: prefixes remain cleanly separated.
+	updBefore := collaboration.RoomUpdateStateVersion(room)
+	arcBefore := collaboration.RoomArchiveStateVersion(room)
+	if !strings.HasPrefix(updBefore, "roomupd1:") || !strings.HasPrefix(arcBefore, "roomarc1:") {
+		t.Fatalf("unexpected room prefixes: update=%q archive=%q", updBefore, arcBefore)
+	}
+	newDesc := "Changed description"
+	roomDescChanged := room
+	roomDescChanged.Description = &newDesc
+	if collaboration.RoomUpdateStateVersion(roomDescChanged) == updBefore {
+		t.Fatal("expected RoomUpdateStateVersion to change when Description changes")
+	}
+	if roomDeleteStateVersion(roomDescChanged) != pinnedGoldenToken {
+		t.Fatalf("roomDeleteStateVersion changed with Description: got %q want %q", roomDeleteStateVersion(roomDescChanged), pinnedGoldenToken)
+	}
+
+	// Verify an already-pending pre-Wave-3 Tier C confirmation card passes CheckTOCTOU and executes.
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	roomSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{"room_golden": room},
+	}
+	app, _ := newInboxRoomPinsTestApp(auth, nil, roomSvc, nil)
+
+	delPlan := decodeDryRunPlan(t, invokeAgentJSON(app.deleteAgentRoom, http.MethodPost, "/api/agent/v1/rooms/delete", map[string]any{
+		"room_id": "room_golden",
+		"dry_run": true,
+	}))
+	if delPlan.ExpectedStateVersion != pinnedGoldenToken {
+		t.Fatalf("room delete dry_run expected_state_version=%q want %q", delPlan.ExpectedStateVersion, pinnedGoldenToken)
+	}
+
+	paramsBytes, _ := json.Marshal(roomDeleteConfirmParams{RoomID: "room_golden", TenantID: "tenant_1"})
+	legacyCardReq := typedcard.CliActionConfirmationRequest{
+		ActionCode:           cliActionCodeRoomDelete,
+		Domain:               "room",
+		SponsorActorID:       "actor_sponsor_1",
+		SponsorAccountID:     "account_sponsor_1",
+		ExpectedStateVersion: pinnedGoldenToken,
+		Params:               paramsBytes,
+	}
+	digest, err := typedcard.ComputeCliActionDigest(legacyCardReq)
+	if err != nil {
+		t.Fatalf("ComputeCliActionDigest: %v", err)
+	}
+	legacyCardReq.ActionDigest = digest
+	reqBytes, _ := json.Marshal(legacyCardReq)
+	res, err := app.runCliActionConfirmationDecision(context.Background(), typedcard.ClaimedDecision{
+		ID:                 "dec_legacy_pre_w3",
+		TenantID:           "tenant_1",
+		RoomID:             "room_confirm",
+		Kind:               typedcard.DecisionKindCliActionConfirmation,
+		RequestedByActorID: "actor_agent_1",
+		DeciderActorID:     "actor_sponsor_1",
+		Request:            reqBytes,
+	})
+	if err != nil || res.Status != "succeeded" || roomSvc.deleteCalls != 1 {
+		t.Fatalf("pre-Wave-3 pending confirmation card failed: status=%q outcome=%q calls=%d err=%v", res.Status, res.Outcome, roomSvc.deleteCalls, err)
+	}
+}
+
+func TestAgentTierBAtomicInTxTOCTOUConflictAndNoPreRead(t *testing.T) {
+	t.Parallel()
+
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+
+	// 1. Room update: interleaved change inside service tx returns 409 without app pre-read.
+	roomSvc := &fakeAgentRoomLifecycleService{
+		rooms: map[string]httpapi.Room{"room_1": sampleRoom("room_1", "tenant_1", "Ops")},
+	}
+	roomApp, _ := newInboxRoomPinsTestApp(auth, nil, roomSvc, nil)
+	updVer := decodeDryRunPlan(t, invokeAgentJSON(roomApp.updateAgentRoom, http.MethodPost, "/api/agent/v1/rooms/update", map[string]any{
+		"room_id": "room_1",
+		"name":    "Ops v2",
+		"dry_run": true,
+	})).ExpectedStateVersion
+
+	roomSvc.getCalls = 0
+	roomSvc.beforeUpdateVersionCheckFn = func(r *httpapi.Room) {
+		r.Name = "Concurrent Rename"
+		r.UpdatedAt = r.UpdatedAt.Add(3 * time.Minute)
+	}
+	assertVersionConflict409(t, invokeAgentJSON(roomApp.updateAgentRoom, http.MethodPost, "/api/agent/v1/rooms/update", map[string]any{
+		"room_id":                "room_1",
+		"name":                   "Ops v2",
+		"expected_state_version": updVer,
+	}))
+	if roomSvc.getCalls != 0 || roomSvc.updateCalls != 0 {
+		t.Fatalf("expected zero app pre-reads and zero writes on atomic update conflict, getCalls=%d updateCalls=%d", roomSvc.getCalls, roomSvc.updateCalls)
+	}
+	roomSvc.beforeUpdateVersionCheckFn = nil
+
+	// 2. Room archive: interleaved change inside service tx returns 409 without app pre-read.
+	arcVer := decodeDryRunPlan(t, invokeAgentJSON(roomApp.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":  "room_1",
+		"archived": true,
+		"dry_run":  true,
+	})).ExpectedStateVersion
+
+	roomSvc.getCalls = 0
+	roomSvc.beforeArchiveVersionCheckFn = func(r *httpapi.Room) {
+		now := r.UpdatedAt.Add(4 * time.Minute)
+		r.ArchivedAt = &now
+		r.UpdatedAt = now
+	}
+	assertVersionConflict409(t, invokeAgentJSON(roomApp.updateAgentRoomArchive, http.MethodPost, "/api/agent/v1/rooms/archive", map[string]any{
+		"room_id":                "room_1",
+		"archived":               true,
+		"expected_state_version": arcVer,
+	}))
+	if roomSvc.getCalls != 0 || roomSvc.archiveCall != 0 {
+		t.Fatalf("expected zero app pre-reads and zero writes on atomic archive conflict, getCalls=%d archiveCalls=%d", roomSvc.getCalls, roomSvc.archiveCall)
+	}
+	roomSvc.beforeArchiveVersionCheckFn = nil
+
+	// 3. Wiki annotation update: interleaved change inside service tx returns 409 without app pre-read.
+	wikiSvc := &fakeAgentWikiPersonalService{
+		annotations: map[string]document.WikiPageAnnotation{
+			"wanno_1": sampleWikiAnnotation("wanno_1", "tenant_1"),
+		},
+	}
+	wikiApp, _ := newWikiPersonalTestApp(auth, wikiSvc, nil)
+	wikiVer := decodeDryRunPlan(t, invokeAgentJSON(wikiApp.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", map[string]any{
+		"annotation_id": "wanno_1",
+		"content":       "Updated fact",
+		"dry_run":       true,
+	})).ExpectedStateVersion
+
+	wikiSvc.getAnnotationCalls = 0
+	wikiSvc.beforeUpdateVersionCheckFn = func(item *document.WikiPageAnnotation) {
+		item.Content = "Concurrent edit"
+		item.UpdatedAt = item.UpdatedAt.Add(5 * time.Minute)
+	}
+	assertVersionConflict409(t, invokeAgentJSON(wikiApp.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", map[string]any{
+		"annotation_id":          "wanno_1",
+		"content":                "Updated fact",
+		"expected_state_version": wikiVer,
+	}))
+	if wikiSvc.getAnnotationCalls != 0 || wikiSvc.updateCalls != 0 {
+		t.Fatalf("expected zero app pre-reads and zero writes on atomic wiki update conflict, getCalls=%d updateCalls=%d", wikiSvc.getAnnotationCalls, wikiSvc.updateCalls)
+	}
+}
+
+func TestAgentWikiAnnotationUpdateDryRunValidationAndNormalization(t *testing.T) {
+	t.Parallel()
+
+	auth := newParityPolicyAuth("anotherme", agentcredential.PolicyModeDefault, "", false)
+	wikiSvc := &fakeAgentWikiPersonalService{
+		annotations: map[string]document.WikiPageAnnotation{
+			"wanno_1": sampleWikiAnnotation("wanno_1", "tenant_1"),
+		},
+	}
+	app, _ := newWikiPersonalTestApp(auth, wikiSvc, nil)
+
+	invalidPayloads := []struct {
+		name string
+		body map[string]any
+	}{
+		{"whitespace_only_content", map[string]any{"annotation_id": "wanno_1", "content": "   \n\t  "}},
+		{"control_byte_content", map[string]any{"annotation_id": "wanno_1", "content": "bad\x07control"}},
+		{"overlong_content", map[string]any{"annotation_id": "wanno_1", "content": strings.Repeat("a", document.MaxWikiAnnotationContentRunes+1)}},
+		{"newline_target_section", map[string]any{"annotation_id": "wanno_1", "target_section": "Overview\nInjected"}},
+		{"tab_target_section", map[string]any{"annotation_id": "wanno_1", "target_section": "Overview\tInjected"}},
+		{"overlong_target_section", map[string]any{"annotation_id": "wanno_1", "target_section": strings.Repeat("s", document.MaxWikiAnnotationTargetSectionRunes+1)}},
+	}
+	for _, tc := range invalidPayloads {
+		dryBody := make(map[string]any, len(tc.body)+1)
+		for k, v := range tc.body {
+			dryBody[k] = v
+		}
+		dryBody["dry_run"] = true
+
+		dryRec := invokeAgentJSON(app.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", dryBody)
+		applyRec := invokeAgentJSON(app.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", tc.body)
+		if dryRec.Code != http.StatusBadRequest || applyRec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: dry=%d apply=%d want 400 dryBody=%s applyBody=%s",
+				tc.name, dryRec.Code, applyRec.Code, dryRec.Body.String(), applyRec.Body.String())
+		}
+	}
+	if wikiSvc.updateCalls != 0 {
+		t.Fatalf("invalid updates mutated wiki service: calls=%d", wikiSvc.updateCalls)
+	}
+
+	// Leading/trailing whitespace is trimmed before diffing so frozen_diff reflects normalized values.
+	plan := decodeDryRunPlan(t, invokeAgentJSON(app.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", map[string]any{
+		"annotation_id":  "wanno_1",
+		"target_section": "  Security  ",
+		"content":        "  Enforce row lock.  ",
+		"dry_run":        true,
+	}))
+	if plan.AffectedCount != 1 || len(plan.FrozenDiff.Changes) != 2 {
+		t.Fatalf("unexpected normalized plan: %+v", plan)
+	}
+	if derefString(plan.FrozenDiff.Changes[0].After) != "Security" || derefString(plan.FrozenDiff.Changes[1].After) != "Enforce row lock." {
+		t.Fatalf("expected trimmed normalized fields in frozen_diff, got %+v", plan.FrozenDiff.Changes)
+	}
+
+	// Whitespace-padded copy of existing values is recognized as an idempotent no-op.
+	noopPlan := decodeDryRunPlan(t, invokeAgentJSON(app.updateAgentWikiAnnotation, http.MethodPost, "/api/agent/v1/wiki/annotations/update", map[string]any{
+		"annotation_id":  "wanno_1",
+		"target_section": "  Architecture  ",
+		"content":        "  Use Thin Agent API Facade.  ",
+		"dry_run":        true,
+	}))
+	if noopPlan.AffectedCount != 0 || len(noopPlan.RiskFlags) != 0 {
+		t.Fatalf("expected whitespace-normalized no-op plan, got %+v", noopPlan)
 	}
 }

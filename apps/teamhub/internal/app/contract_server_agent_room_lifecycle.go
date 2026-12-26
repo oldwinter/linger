@@ -35,11 +35,17 @@ type agentRoomReadAuthorizer interface {
 
 type agentRoomLifecycleService interface {
 	agentRoomReadAuthorizer
+	PreflightUpdateRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	UpdateRoom(ctx context.Context, accountID, roomID string, request httpapi.RoomUpdateRequest) (httpapi.Room, error)
+	UpdateRoomWithExpectedVersion(ctx context.Context, accountID, tenantID, roomID string, request httpapi.RoomUpdateRequest, expectedStateVersion string) (httpapi.Room, error)
+	PreflightSetRoomArchive(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	SetRoomArchive(ctx context.Context, accountID, roomID string, archived, keepChildSideChats bool) (httpapi.Room, error)
+	SetRoomArchiveWithExpectedVersion(ctx context.Context, accountID, tenantID, roomID string, archived, keepChildSideChats bool, expectedStateVersion string) (httpapi.Room, error)
 	PreflightDeleteRoom(ctx context.Context, accountID, tenantID, roomID string) (httpapi.Room, error)
 	DeleteRoom(ctx context.Context, accountID, roomID string) error
 }
+
+var _ agentRoomLifecycleService = (*collaboration.Service)(nil)
 
 type roomDeleteConfirmParams struct {
 	RoomID   string `json:"room_id"`
@@ -184,23 +190,15 @@ func (a *App) updateAgentRoom(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Room service is unavailable")
 		return
 	}
-	room, err := verifyAgentRoomInTenant(c.Request.Context(), svc, auth.SponsorAccountID, auth.TenantID, roomID)
-	if a.writeAgentRoomLifecycleError(c, "verify agent room tenant", err) {
-		return
-	}
-	if room.Kind == httpapi.RoomKindDirect {
-		a.writeAgentRoomLifecycleError(c, "update agent room", collaboration.ErrDirectRoomImmutable)
-		return
-	}
-	if room.Kind == httpapi.RoomKindThread {
-		a.writeAgentRoomLifecycleError(c, "update agent room", collaboration.ErrThreadImmutable)
-		return
-	}
-	currentVersion := roomStateVersion(room)
-	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Room") {
-		return
-	}
 	if derefBool(req.DryRun) {
+		room, err := svc.PreflightUpdateRoom(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, roomID)
+		if a.writeAgentRoomLifecycleError(c, "preflight update agent room", err) {
+			return
+		}
+		currentVersion := collaboration.RoomUpdateStateVersion(room)
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Room") {
+			return
+		}
 		changes := make([]teamhubagentapi.AgentDryRunDiffChange, 0, 2)
 		changed := false
 		if req.Name != nil {
@@ -240,10 +238,17 @@ func (a *App) updateAgentRoom(c *gin.Context) {
 		})
 		return
 	}
-	updated, err := svc.UpdateRoom(c.Request.Context(), auth.SponsorAccountID, roomID, httpapi.RoomUpdateRequest{
-		Name:        req.Name,
-		Description: req.Description,
-	})
+	updated, err := svc.UpdateRoomWithExpectedVersion(
+		c.Request.Context(),
+		auth.SponsorAccountID,
+		auth.TenantID,
+		roomID,
+		httpapi.RoomUpdateRequest{
+			Name:        req.Name,
+			Description: req.Description,
+		},
+		expectedVersion,
+	)
 	if a.writeAgentRoomLifecycleError(c, "update agent room", err) {
 		return
 	}
@@ -283,23 +288,15 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Room service is unavailable")
 		return
 	}
-	room, err := verifyAgentRoomInTenant(c.Request.Context(), svc, auth.SponsorAccountID, auth.TenantID, roomID)
-	if a.writeAgentRoomLifecycleError(c, "verify agent room tenant", err) {
-		return
-	}
-	if room.Kind == httpapi.RoomKindDirect {
-		a.writeAgentRoomLifecycleError(c, "update agent room archive", collaboration.ErrDirectRoomImmutable)
-		return
-	}
-	if room.Kind == httpapi.RoomKindThread {
-		a.writeAgentRoomLifecycleError(c, "update agent room archive", collaboration.ErrThreadImmutable)
-		return
-	}
-	currentVersion := roomStateVersion(room)
-	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Room") {
-		return
-	}
 	if derefBool(req.DryRun) {
+		room, err := svc.PreflightSetRoomArchive(c.Request.Context(), auth.SponsorAccountID, auth.TenantID, roomID)
+		if a.writeAgentRoomLifecycleError(c, "preflight update agent room archive", err) {
+			return
+		}
+		currentVersion := collaboration.RoomArchiveStateVersion(room)
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Room") {
+			return
+		}
 		currentlyArchived := room.ArchivedAt != nil
 		targetArchived := *req.Archived
 		stateBefore := roomArchiveStateLabel(room)
@@ -332,7 +329,15 @@ func (a *App) updateAgentRoomArchive(c *gin.Context) {
 		})
 		return
 	}
-	room, err = svc.SetRoomArchive(c.Request.Context(), auth.SponsorAccountID, roomID, *req.Archived, false)
+	room, err := svc.SetRoomArchiveWithExpectedVersion(
+		c.Request.Context(),
+		auth.SponsorAccountID,
+		auth.TenantID,
+		roomID,
+		*req.Archived,
+		false,
+		expectedVersion,
+	)
 	if a.writeAgentRoomLifecycleError(c, "update agent room archive", err) {
 		return
 	}
@@ -367,7 +372,7 @@ func (a *App) deleteAgentRoom(c *gin.Context) {
 	if a.writeAgentRoomLifecycleError(c, "preflight delete agent room", err) {
 		return
 	}
-	currentVersion := roomStateVersion(room)
+	currentVersion := roomDeleteStateVersion(room)
 	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Room") {
 		return
 	}
@@ -516,7 +521,7 @@ func roomArchiveStateLabel(room httpapi.Room) string {
 	return "active"
 }
 
-func roomStateVersion(room httpapi.Room) string {
+func roomDeleteStateVersion(room httpapi.Room) string {
 	archivedAt := ""
 	if room.ArchivedAt != nil {
 		archivedAt = room.ArchivedAt.UTC().Format(time.RFC3339Nano)
@@ -525,16 +530,11 @@ func roomStateVersion(room httpapi.Room) string {
 		room.Id,
 		room.TenantId,
 		room.Name,
-		derefString(room.Description),
 		room.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		archivedAt,
-	}, "\x00")
+	}, "|")
 	sum := sha256.Sum256([]byte(payload))
 	return "roomv1:" + hex.EncodeToString(sum[:16])
-}
-
-func roomDeleteStateVersion(room httpapi.Room) string {
-	return roomStateVersion(room)
 }
 
 func (a *App) writeAgentRoomLifecycleError(c *gin.Context, action string, err error) bool {
@@ -546,6 +546,14 @@ func (a *App) writeAgentRoomLifecycleError(c *gin.Context, action string, err er
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Room was not found")
 	case errors.Is(err, collaboration.ErrRoomOwnerRequired):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Only a Room owner can modify or delete this Room")
+	case errors.Is(err, collaboration.ErrRoomVersionConflict):
+		a.log().WarnContext(
+			c.Request.Context(),
+			"agent_api.version_conflict",
+			"request_id", requestIDOrNew(c),
+			"resource", "Room",
+		)
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Room state changed since the plan was computed; rerun with --dry-run to inspect the current state")
 	case errors.Is(err, collaboration.ErrRoomIsWorkRoom):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "A Work Room cannot be archived or deleted independently from its Work Item")
 	case errors.Is(err, collaboration.ErrDirectRoomImmutable):

@@ -247,7 +247,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     },
     examples: [
       'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json',
-      'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomv1:0123456789abcdef --json',
+      'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomupd1:0123456789abcdef --json',
       'teamhub room update --name "Sprint Planning" --json',
     ],
     notes: [
@@ -356,7 +356,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     },
     examples: [
       "teamhub room archive room_123 --dry-run --json",
-      "teamhub room archive room_123 --expected-version roomv1:0123456789abcdef --json",
+      "teamhub room archive room_123 --expected-version roomarc1:0123456789abcdef --json",
       "teamhub room archive --json",
     ],
     notes: [
@@ -430,7 +430,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     },
     examples: [
       "teamhub room unarchive room_123 --dry-run --json",
-      "teamhub room unarchive room_123 --expected-version roomv1:0123456789abcdef --json",
+      "teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json",
       "teamhub room unarchive --json",
     ],
     notes: [
