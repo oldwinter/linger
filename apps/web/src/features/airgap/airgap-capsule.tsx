@@ -66,11 +66,17 @@ export function AirgapCapsule({
   }, [open]);
 
   // Calm zero-DOM-footprint contract (matching ResourceHealthCapsule):
-  // when Air-Gapped Mode is off and no transition/error/popover is active,
-  // render nothing so the topbar and mobile header stay uncluttered.
+  // when Air-Gapped Mode is off and no transition, error, popover, unreachable
+  // warning, or organization lock is active, render nothing so the topbar and
+  // mobile header stay uncluttered.
   if (
     !airgap.available ||
-    (!airgap.enabled && !open && !airgap.busy && !airgap.error)
+    (!airgap.enabled &&
+      !open &&
+      !airgap.busy &&
+      !airgap.error &&
+      !airgap.hasUnreachableProcess &&
+      !airgap.orgPolicyLocked)
   ) {
     return null;
   }

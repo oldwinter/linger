@@ -552,7 +552,17 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
       "aria-pressed",
       "true",
     );
-    fireEvent.click(screen.getByTestId("onboarding-lx-record-shortcut"));
+    // Collapsing the customize disclosure cancels active shortcut recording so
+    // subsequent keystrokes are no longer intercepted.
+    const callsBeforeCollapse = vi.mocked(api.setQuickPanelShortcut).mock.calls
+      .length;
+    fireEvent.click(customizeDisclosure);
+    expect(customizeDisclosure).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(window, { code: "KeyK", ctrlKey: true, key: "k" });
+    expect(vi.mocked(api.setQuickPanelShortcut).mock.calls.length).toBe(
+      callsBeforeCollapse,
+    );
+    fireEvent.click(customizeDisclosure);
     expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
       "aria-pressed",
       "false",

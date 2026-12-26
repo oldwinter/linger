@@ -581,7 +581,13 @@ export function OnboardingLxModal({
                   aria-expanded={step1CustomizeOpen}
                   className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid="onboarding-lx-step1-customize"
-                  onClick={() => setStep1CustomizeOpen((prev) => !prev)}
+                  onClick={() => {
+                    const nextOpen = !step1CustomizeOpen;
+                    setStep1CustomizeOpen(nextOpen);
+                    if (!nextOpen) {
+                      setRecording(false);
+                    }
+                  }}
                   type="button"
                 >
                   <span>{t(sm.step1CustomizeDisclosure)}</span>
@@ -973,7 +979,10 @@ export function OnboardingLxModal({
             {step === 1 && isDesktop ? (
               <Button
                 data-testid="onboarding-lx-next"
-                onClick={() => setStep(2)}
+                onClick={() => {
+                  setRecording(false);
+                  setStep(2);
+                }}
                 size="compact"
                 tone="primary"
               >
