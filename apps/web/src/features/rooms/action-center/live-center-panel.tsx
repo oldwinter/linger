@@ -130,6 +130,15 @@ import {
   useDesktopComputer,
 } from "./live-center-ui";
 import {
+  buildLiveCenterUnreadsModel,
+  clearRetainedReadNotification,
+  selectUnreadNotificationItem,
+  type RetainedReadNotification,
+  type UnreadNotificationItem,
+} from "./live-center-unreads";
+import { liveCenterUnreadsMessages as um } from "./live-center-unreads.messages";
+import { LiveCenterUnreadsView } from "./live-center-unreads-view";
+import {
   LiveCenterUpNextSection,
   MAX_COMPACT_SUGGESTIONS,
   useLiveCenterUpNextData,
@@ -276,6 +285,12 @@ export function LiveCenterPanel({
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [selectedTarget, setSelectedTarget] =
     useState<ActivityPopoverTarget | null>(null);
+  const [retainedReadNotification, setRetainedReadNotification] =
+    useState<RetainedReadNotification | null>(null);
+  const [selectedUnreadId, setSelectedUnreadId] = useState<string | null>(null);
+  const [optimisticReadRoomIds, setOptimisticReadRoomIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<
     ReadonlySet<AgentSidebarGroupId>
   >(() => new Set<AgentSidebarGroupId>(["closed"]));
@@ -300,6 +315,8 @@ export function LiveCenterPanel({
     setView(next.view);
     setFilter(next.filter);
     setSelectedTarget(null);
+    setRetainedReadNotification(clearRetainedReadNotification());
+    setSelectedUnreadId(null);
   }
 
   useEffect(() => {
@@ -496,6 +513,37 @@ export function LiveCenterPanel({
   );
 
   const filterActive = isLiveCenterFilterActive(filter);
+  const unreadsModel = useMemo(
+    () =>
+      buildLiveCenterUnreadsModel({
+        model,
+        optimisticReadRoomIds,
+        query: filter.query,
+        retainedRead: view === "unreads" ? retainedReadNotification : null,
+        rooms,
+      }),
+    [
+      filter.query,
+      model,
+      optimisticReadRoomIds,
+      retainedReadNotification,
+      rooms,
+      view,
+    ],
+  );
+  const handleSelectView = useCallback((nextView: LiveCenterView) => {
+    setView(nextView);
+    if (nextView !== "unreads") {
+      setRetainedReadNotification(clearRetainedReadNotification());
+      setSelectedUnreadId(null);
+    }
+  }, []);
+  const handleRefreshFeed = useCallback(async () => {
+    setRetainedReadNotification(clearRetainedReadNotification());
+    setSelectedUnreadId(null);
+    setOptimisticReadRoomIds(new Set());
+    await actions.handleRefreshAll();
+  }, [actions]);
   const upNextAgentOptions = useMemo(() => {
     const registrationsById = new Map<string, TeamHubTenantAgent>();
     for (const registration of agentsQuery.data?.items ?? EMPTY_AGENTS) {
@@ -536,6 +584,41 @@ export function LiveCenterPanel({
       handleSelectTarget({ kind: "work_item", workItemId });
     },
     [handleSelectTarget],
+  );
+
+  const handleSelectUnreadItem = useCallback(
+    (item: UnreadNotificationItem) => {
+      const transition = selectUnreadNotificationItem(
+        retainedReadNotification,
+        item,
+      );
+      setRetainedReadNotification(transition.nextRetained);
+      setSelectedUnreadId(item.id);
+      if (item.popoverTarget && canFetch) {
+        handleSelectTarget(item.popoverTarget);
+      }
+      if (transition.shouldMarkRead && item.room) {
+        const roomToMark = item.room;
+        setOptimisticReadRoomIds((current) => {
+          const next = new Set(current);
+          next.add(roomToMark.id);
+          return next;
+        });
+        if (runtime) {
+          void actions.handleMarkRoomRead(roomToMark, {
+            onFailed: () => {
+              setOptimisticReadRoomIds((current) => {
+                if (!current.has(roomToMark.id)) return current;
+                const next = new Set(current);
+                next.delete(roomToMark.id);
+                return next;
+              });
+            },
+          });
+        }
+      }
+    },
+    [actions, canFetch, handleSelectTarget, retainedReadNotification, runtime],
   );
 
   const handleClosePopover = useCallback(
@@ -880,6 +963,15 @@ export function LiveCenterPanel({
       return collapsedGroups.has(groupId);
     };
 
+    if (view === "unreads") {
+      for (const item of unreadsModel.items) {
+        if (item.popoverTarget) {
+          push(item.popoverTarget);
+        }
+      }
+      return ordered;
+    }
+
     if (view === "schedule") {
       for (const entry of visibleAutomations) {
         push({
@@ -1030,6 +1122,7 @@ export function LiveCenterPanel({
     hideInProgressHeader,
     hideNeedsYouHeader,
     model,
+    unreadsModel.items,
     upNextData.suggestions,
     view,
     visibleAutomations,
@@ -1058,6 +1151,11 @@ export function LiveCenterPanel({
       label: t(m.viewAll),
     },
     { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
+    {
+      count: unreadsModel.badgeCount,
+      id: "unreads",
+      label: t(um.viewUnreads),
+    },
     {
       count: model.counts.live,
       id: "live",
@@ -1190,7 +1288,7 @@ export function LiveCenterPanel({
         className={cn(LIVE_CENTER_TOOLBAR_ICON_BTN, "disabled:opacity-50")}
         data-testid="live-center-refresh-button"
         disabled={actions.refreshing || inbox.isRefreshing}
-        onClick={() => void actions.handleRefreshAll()}
+        onClick={() => void handleRefreshFeed()}
         title={t(m.refreshAll)}
         type="button"
       >
@@ -1620,7 +1718,7 @@ export function LiveCenterPanel({
           </div>
 
           <LiveCenterTabBar
-            onSelectView={setView}
+            onSelectView={handleSelectView}
             tabs={tabs}
             titleId={titleId}
             view={view}
@@ -1853,6 +1951,20 @@ export function LiveCenterPanel({
                 />
               ) : null}
               {historicalFailureDistribution}
+            </div>
+          ) : view === "unreads" ? (
+            <div className="flex flex-col gap-3.5">
+              <LiveCenterUnreadsView
+                filterActive={filterActive}
+                nowMs={nowMs}
+                onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+                onJumpToRoom={handleJumpToRoom}
+                onOpenTerminal={setActiveTerminal}
+                onSelectItem={handleSelectUnreadItem}
+                selectedTargetKey={selectedTargetKey}
+                selectedUnreadId={selectedUnreadId}
+                unreads={unreadsModel}
+              />
             </div>
           ) : view === "live" ? (
             <div className="flex flex-col gap-3.5">
