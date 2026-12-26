@@ -93,7 +93,77 @@ data class ModelArtifactSpec(
     val repoIdOverride: String = "",
     val modelScopeRepoIdOverride: String = "",
     val optional: Boolean = false,
+    val remotePath: String = "",
 )
+
+/**
+ * Speculative decoding strategy passed to `LingerInferNative.loadModelV2`.
+ * Maps 1:1 to `LingerSpeculativeMode` (`NONE=0, AUTO=1, NGRAM=2, DRAFT=3, MTP=4, DFLASH2=5`).
+ */
+@Serializable
+enum class SpeculativeMode(val nativeOrdinal: Int) {
+    @SerialName("none")
+    NONE(0),
+
+    @SerialName("auto")
+    AUTO(1),
+
+    @SerialName("ngram")
+    NGRAM(2),
+
+    @SerialName("draft")
+    DRAFT(3),
+
+    @SerialName("mtp")
+    MTP(4),
+
+    @SerialName("dflash2")
+    DFLASH2(5),
+}
+
+/**
+ * Result returned by `v0.2.0` elastic expert slab parking (`linger_infer_park_expert_memory_ex`).
+ */
+@Serializable
+data class ExpertMemoryParkResult(
+    val ok: Boolean = true,
+    val freedMb: Int = 0,
+    val remainingResidentMb: Int = 0,
+    val elapsedMs: Long = 0L,
+    val evictedSlabs: Int = 0,
+    val deferredPinnedSlabs: Int = 0,
+    val error: String? = null,
+)
+
+/**
+ * Storage sequential read speed tier used to classify Flash-Streaming MoE readiness.
+ */
+@Serializable
+enum class UfsReadSpeedTier {
+    @SerialName("untested")
+    UNTESTED,
+
+    @SerialName("slow_ufs2")
+    SLOW_UFS2,
+
+    @SerialName("good_ufs3")
+    GOOD_UFS3,
+
+    @SerialName("fast_ufs4")
+    FAST_UFS4;
+
+    companion object {
+        const val UFS3_MIN_MB_PER_SEC: Double = 1200.0
+        const val UFS4_MIN_MB_PER_SEC: Double = 2500.0
+
+        fun classify(readMbPerSec: Double): UfsReadSpeedTier = when {
+            !readMbPerSec.isFinite() || readMbPerSec <= 0.0 -> UNTESTED
+            readMbPerSec >= UFS4_MIN_MB_PER_SEC -> FAST_UFS4
+            readMbPerSec >= UFS3_MIN_MB_PER_SEC -> GOOD_UFS3
+            else -> SLOW_UFS2
+        }
+    }
+}
 
 /**
  * Structured reasoning effort passed to inference engines.
@@ -219,6 +289,9 @@ data class OnDeviceModelSpec(
     val supportedVisionResolutions: List<Int> = emptyList(),
     val minRecommendedRamGb: Int = 8,
     val requiresFastUfs: Boolean = false,
+    val minRequiredFreeStorageBytes: Long = 0L,
+    val manualOptInOnly: Boolean = false,
+    val storageSaverVariantOf: String = "",
     val comingSoon: Boolean = false,
     val comingSoonNote: String = "",
 ) {
@@ -240,23 +313,29 @@ data class OnDeviceModelSpec(
             artifactFormat == ModelArtifactFormat.GGUF_SHARDED ||
             artifactFormat == ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE
 
+    val isFlashMoeBundle: Boolean
+        get() = artifactFormat == ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE
+
     fun downloadUrl(mirror: DownloadMirrorSource): String = downloadUrlForArtifact(mirror, null)
 
     fun downloadUrlForArtifact(mirror: DownloadMirrorSource, artifact: ModelArtifactSpec?): String {
-        val targetFile = artifact?.fileName?.ifBlank { fileName } ?: fileName
-        if (targetFile.isBlank()) return ""
+        val effectiveArtifact = artifact ?: resolvedArtifacts().firstOrNull()
+        val targetPath = effectiveArtifact?.remotePath?.ifBlank { effectiveArtifact.fileName }
+            ?: effectiveArtifact?.fileName?.ifBlank { fileName }
+            ?: fileName
+        if (targetPath.isBlank()) return ""
         return when (mirror) {
             DownloadMirrorSource.HUGGINGFACE -> {
-                val repo = artifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
-                if (repo.isBlank()) "" else "https://huggingface.co/$repo/resolve/main/$targetFile?download=true"
+                val repo = effectiveArtifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
+                if (repo.isBlank()) "" else "https://huggingface.co/$repo/resolve/main/$targetPath?download=true"
             }
             DownloadMirrorSource.HF_MIRROR -> {
-                val repo = artifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
-                if (repo.isBlank()) "" else "https://hf-mirror.com/$repo/resolve/main/$targetFile?download=true"
+                val repo = effectiveArtifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
+                if (repo.isBlank()) "" else "https://hf-mirror.com/$repo/resolve/main/$targetPath?download=true"
             }
             DownloadMirrorSource.MODELSCOPE -> {
-                val msRepo = artifact?.modelScopeRepoIdOverride?.ifBlank { modelScopeRepoId } ?: modelScopeRepoId
-                if (msRepo.isBlank()) "" else "https://modelscope.cn/models/$msRepo/resolve/master/$targetFile"
+                val msRepo = effectiveArtifact?.modelScopeRepoIdOverride?.ifBlank { modelScopeRepoId } ?: modelScopeRepoId
+                if (msRepo.isBlank()) "" else "https://modelscope.cn/models/$msRepo/resolve/master/$targetPath"
             }
         }
     }
@@ -286,6 +365,8 @@ data class EngineLoadOptions(
     val visionResolution: Int = 512,
     val useMmap: Boolean = true,
     val flashMoeRamBudgetMb: Int = 0,
+    val speculativeMode: SpeculativeMode = SpeculativeMode.AUTO,
+    val htpRuntimeDir: String? = null,
 ) {
     fun normalizedVisionResolution(): Int = when {
         visionResolution <= 256 -> 256
@@ -347,6 +428,13 @@ data class LiveInferenceHudSample(
     val activeBackendDetail: String = "",
     val thermalStatus: String = "nominal",
     val flashMoeCacheHitRate: Double = 0.0,
+    // v0.2.0 additive Flash-Streaming MoE, speculative decoding & elastic trim telemetry
+    val ioStallMs: Double = 0.0,
+    val residentExpertsMb: Int = 0,
+    val parkedExpertsMb: Int = 0,
+    val specAcceptRate: Double = 0.0,
+    val memoryTrimState: String = "normal",
+    val lastParkElapsedMs: Long = 0L,
 )
 
 /**
@@ -505,53 +593,182 @@ object OnDeviceModelCatalog {
             supportedVisionResolutions = listOf(256, 512, 1024),
             minRecommendedRamGb = 6,
         ),
-        // Phase 2 MoE Q4 schema placeholders (strict Q4-only quality policy; never silently downgrade to Q2).
+        // Phase 2 active MoE models (v0.2.0; strict Q4 primary, optional manual Q3_K, NEVER silent Q2).
+        // Note: MiniCPM5-15B-A2.5B is a single GGUF file (GGUF_SINGLE), and Unsloth's Qwen4-35B-A3B
+        // bundles are 2-file split GGUFs (split-2 holds IQ4_NL ggml_type=20 per_layer_token_embd.weight
+        // loaded natively by llama.cpp as a sibling SHARD, NOT passed to v0.2.0 engram_ple_path which
+        // accepts only F32/F16/Q4_0/Q8_0/BF16).
         OnDeviceModelSpec(
             id = "minicpm5-15b-a2.5b-q4",
             displayName = "MiniCPM5-15B-A2.5B Q4",
             family = "MiniCPM5 MoE",
+            repoId = "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+            modelScopeRepoId = "OpenBMB/MiniCPM5-15B-A2.5B-GGUF",
             fileName = "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-            expectedSizeBytes = 9_663_676_416L,
+            expectedSizeBytes = 9_115_883_936L,
             estimatedRamMb = 7_200,
             defaultContextTokens = 16384,
             quantization = "Q4_K_M MoE",
-            tier = ModelTierBadge.COMING_SOON,
+            tier = ModelTierBadge.FLAGSHIP_RECOMMENDED,
             supportsThinking = true,
             supportsTools = true,
             engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
-            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
             modelFamilyHint = "minicpm5_moe",
+            sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            artifacts = listOf(
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.WEIGHTS,
+                    fileName = "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                    expectedSizeBytes = 9_115_883_936L,
+                    sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+                ),
+            ),
             minRecommendedRamGb = 12,
             requiresFastUfs = true,
-            comingSoon = true,
-            comingSoonNote = "Phase 2 FlashMoE Q4 bundle (12 GB+ RAM recommended; Q4 only, no Q2 downgrade).",
+            comingSoon = false,
+            comingSoonNote = "",
         ),
         OnDeviceModelSpec(
             id = "qwen4-35b-a3b-q4",
             displayName = "Qwen4-35B-A3B Q4",
             family = "Qwen4 MoE",
-            fileName = "Qwen4-35B-A3B-Q4_K_M.gguf",
-            expectedSizeBytes = 21_474_836_480L,
+            repoId = "unsloth/Qwen4-35B-A3B-GGUF",
+            modelScopeRepoId = "unsloth/Qwen4-35B-A3B-GGUF",
+            fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            expectedSizeBytes = 35_184_587_040L,
             estimatedRamMb = 8_600,
             defaultContextTokens = 32768,
-            quantization = "Q4_K_M MoE",
-            tier = ModelTierBadge.COMING_SOON,
+            quantization = "UD-Q4_K_M 2-split",
+            tier = ModelTierBadge.FLAGSHIP_RECOMMENDED,
             supportsThinking = true,
             supportsTools = true,
             engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
-            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            artifactFormat = ModelArtifactFormat.GGUF_SHARDED,
             modelFamilyHint = "qwen4",
+            sha256 = "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+            artifacts = listOf(
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.WEIGHTS,
+                    fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                    remotePath = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                    expectedSizeBytes = 23_664_328_800L,
+                    sha256 = "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+                ),
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.SHARD,
+                    fileName = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                    remotePath = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                    expectedSizeBytes = 11_520_258_240L,
+                    sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                ),
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.DRAFT,
+                    fileName = "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+                    remotePath = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+                    expectedSizeBytes = 240_357_440L,
+                    sha256 = "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+                    optional = true,
+                ),
+            ),
             minRecommendedRamGb = 12,
             requiresFastUfs = true,
-            comingSoon = true,
-            comingSoonNote = "Phase 2 FlashMoE Q4 bundle (12 GB+ RAM & fast UFS recommended; Q4 only, temperature >= 0.4).",
+            minRequiredFreeStorageBytes = QWEN4_35B_MIN_FREE_STORAGE_BYTES,
+            comingSoon = false,
+            comingSoonNote = "",
+        ),
+        OnDeviceModelSpec(
+            id = "qwen4-35b-a3b-q3k",
+            displayName = "Qwen4-35B-A3B Q3_K (Storage Saver)",
+            family = "Qwen4 MoE",
+            repoId = "unsloth/Qwen4-35B-A3B-GGUF",
+            modelScopeRepoId = "unsloth/Qwen4-35B-A3B-GGUF",
+            fileName = "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+            expectedSizeBytes = 30_881_001_760L,
+            estimatedRamMb = 7_600,
+            defaultContextTokens = 32768,
+            quantization = "UD-Q3_K_XL 2-split",
+            tier = ModelTierBadge.LIGHTWEIGHT,
+            supportsThinking = true,
+            supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = ModelArtifactFormat.GGUF_SHARDED,
+            modelFamilyHint = "qwen4",
+            sha256 = "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
+            artifacts = listOf(
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.WEIGHTS,
+                    fileName = "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                    remotePath = "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                    expectedSizeBytes = 19_360_743_520L,
+                    sha256 = "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
+                ),
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.SHARD,
+                    fileName = "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+                    remotePath = "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+                    expectedSizeBytes = 11_520_258_240L,
+                    sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                ),
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.DRAFT,
+                    fileName = "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+                    remotePath = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+                    expectedSizeBytes = 240_357_440L,
+                    sha256 = "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+                    optional = true,
+                ),
+            ),
+            minRecommendedRamGb = 12,
+            requiresFastUfs = true,
+            minRequiredFreeStorageBytes = QWEN4_35B_MIN_FREE_STORAGE_BYTES,
+            manualOptInOnly = true,
+            storageSaverVariantOf = "qwen4-35b-a3b-q4",
+            comingSoon = false,
+            comingSoonNote = "",
         ),
     )
+
+    const val SPARK_X2_6_4B_ID: String = "spark-x2.6-4b-q4km"
+    const val MINICPM5_15B_Q4_ID: String = "minicpm5-15b-a2.5b-q4"
+    const val QWEN4_35B_Q4_ID: String = "qwen4-35b-a3b-q4"
+    const val QWEN4_35B_Q3K_STORAGE_SAVER_ID: String = "qwen4-35b-a3b-q3k"
+    const val QWEN4_35B_MIN_FREE_STORAGE_BYTES: Long = 40L * 1024L * 1024L * 1024L
+
+    private val FORBIDDEN_LOW_BIT_QUANT_REGEX = Regex("""\b(UD-)?I?Q[12](_[A-Z0-9]+)*\b""", RegexOption.IGNORE_CASE)
 
     val curatedModels: List<OnDeviceModelSpec> = curatedLiteRtModels + curatedFastGgmlModels
 
     fun findById(id: String, imported: List<OnDeviceModelSpec> = emptyList()): OnDeviceModelSpec? =
         curatedModels.firstOrNull { it.id == id } ?: imported.firstOrNull { it.id == id }
+
+    /**
+     * Returns true if a quantization tag represents a forbidden ultra-low-bit (`Q2`/`IQ2`/`Q1`/`IQ1`)
+     * quant that LingerX MUST NEVER silently downgrade to.
+     */
+    fun isForbiddenSilentDowngradeQuant(quantizationOrFileName: String): Boolean =
+        FORBIDDEN_LOW_BIT_QUANT_REGEX.containsMatchIn(quantizationOrFileName)
+
+    /**
+     * Resolves the requested curated variant without EVER performing a silent quantization downgrade.
+     * - Returns `qwen4-35b-a3b-q3k` ONLY when the user explicitly requests it or passes
+     *   `explicitQ3StorageSaverOptIn = true`.
+     * - Never silently downgrades `Q4` -> `Q3_K` or any model -> `Q2`.
+     */
+    fun resolveRequestedVariant(
+        requestedModelId: String,
+        explicitQ3StorageSaverOptIn: Boolean = false,
+        imported: List<OnDeviceModelSpec> = emptyList(),
+    ): OnDeviceModelSpec? {
+        if (requestedModelId == QWEN4_35B_Q4_ID && explicitQ3StorageSaverOptIn) {
+            return findById(QWEN4_35B_Q3K_STORAGE_SAVER_ID, imported)
+        }
+        val found = findById(requestedModelId, imported) ?: return null
+        if (!found.isImported && isForbiddenSilentDowngradeQuant(found.quantization)) {
+            return null
+        }
+        return found
+    }
 }
 
 @Serializable
@@ -605,6 +822,12 @@ data class DeviceHardwareProfile(
     val isUltraMemoryTier: Boolean
         get() = totalRamBytes >= FOURTEEN_POINT_FIVE_GB
 
+    val isLowRam8GbClass: Boolean
+        get() = totalRamBytes in 1L until TEN_POINT_FIVE_GB
+
+    val ufsReadSpeedTier: UfsReadSpeedTier
+        get() = UfsReadSpeedTier.classify(ufsSequentialReadMbPerSec)
+
     companion object {
         const val TEN_POINT_FIVE_GB: Long = 10_500L * 1024L * 1024L
         const val FOURTEEN_POINT_FIVE_GB: Long = 14_500L * 1024L * 1024L
@@ -656,6 +879,12 @@ data class LocalInferenceMetrics(
     val modelLabel: String = "",
     val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LITERT_LM,
     val aborted: Boolean = false,
+    val flashMoeCacheHitRate: Double = 0.0,
+    val ioStallMs: Double = 0.0,
+    val residentExpertsMb: Int = 0,
+    val specAcceptRate: Double = 0.0,
+    val lastParkElapsedMs: Long = 0L,
+    val lastParkFreedMb: Int = 0,
 )
 
 @Serializable
@@ -719,6 +948,7 @@ data class OnDeviceSettingsConfig(
     val wifiOnlyDownloads: Boolean = false,
     val pauseOnLowBattery: Boolean = true,
     val pauseOnThermalThrottling: Boolean = true,
+    val speculativeMode: SpeculativeMode = SpeculativeMode.AUTO,
 ) {
     /**
      * Resolves the effective structured [ThinkingEffort], automatically migrating legacy

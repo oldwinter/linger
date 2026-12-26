@@ -135,6 +135,9 @@ class OnDeviceController internal constructor(
     init {
         hydrateInitialState()
         observeNativePackStates()
+        engine.setHudTelemetryListener { sample ->
+            _state.update { it.copy(liveHud = sample) }
+        }
         ModelDownloadServiceBus.register(busId) { progress ->
             _state.update { st ->
                 val diskBytes = when (progress.phase) {
@@ -297,8 +300,26 @@ class OnDeviceController internal constructor(
         mutateSession(active.id) { it.copy(preferredSource = source) }
     }
 
-    fun selectModel(modelId: String) {
-        updateConfig { it.copy(selectedModelId = modelId) }
+    fun selectModel(modelId: String, explicitStorageSaverOptIn: Boolean = false) {
+        val resolved = OnDeviceModelCatalog.resolveRequestedVariant(
+            requestedModelId = modelId,
+            explicitQ3StorageSaverOptIn = explicitStorageSaverOptIn,
+            imported = _state.value.importedModels,
+        )
+        if (resolved == null) {
+            if (OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(modelId)) {
+                onShowToast("Silent Q2/IQ2 quantization downgrade is disabled by quality policy.", true)
+                return
+            }
+            // Preserve compatibility for custom/unlisted test IDs that are not forbidden Q2 quants.
+            updateConfig { it.copy(selectedModelId = modelId) }
+            return
+        }
+        if (resolved.manualOptInOnly && !explicitStorageSaverOptIn && modelId != resolved.id) {
+            // Never silently switch into a manual opt-in storage-saver variant.
+            return
+        }
+        updateConfig { it.copy(selectedModelId = resolved.id) }
     }
 
     fun setPreferredEngine(family: OnDeviceEngineFamily) {
@@ -465,8 +486,15 @@ class OnDeviceController internal constructor(
      * Synchronous pre-flight evaluation helper intended for background callers and tests.
      * UI callers should use [evaluateDownloadPreflightAsync].
      */
-    fun evaluateDownloadPreflight(modelId: String): Pair<DownloadPreflightResult, Boolean>? {
-        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return null
+    fun evaluateDownloadPreflight(
+        modelId: String,
+        explicitStorageSaverOptIn: Boolean = false,
+    ): Pair<DownloadPreflightResult, Boolean>? {
+        val spec = OnDeviceModelCatalog.resolveRequestedVariant(
+            requestedModelId = modelId,
+            explicitQ3StorageSaverOptIn = explicitStorageSaverOptIn,
+            imported = _state.value.importedModels,
+        ) ?: return null
         val cfg = _state.value.config
         val hw = _state.value.hardware
         val policy = DownloadPreflightPolicy(
@@ -478,15 +506,31 @@ class OnDeviceController internal constructor(
         return storage.evaluatePreflight(spec, hw, policy, isMetered) to isMetered
     }
 
-    fun startDownload(modelId: String, allowMeteredOnce: Boolean = false) {
-        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
+    fun startDownload(
+        modelId: String,
+        allowMeteredOnce: Boolean = false,
+        explicitStorageSaverOptIn: Boolean = false,
+    ) {
+        if (OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(modelId)) {
+            onShowToast("Silent Q2/IQ2 quantization downgrade is forbidden by LingerX quality policy.", true)
+            return
+        }
+        val spec = OnDeviceModelCatalog.resolveRequestedVariant(
+            requestedModelId = modelId,
+            explicitQ3StorageSaverOptIn = explicitStorageSaverOptIn,
+            imported = _state.value.importedModels,
+        ) ?: return
+        val effectiveModelId = spec.id
+        if (spec.manualOptInOnly && !explicitStorageSaverOptIn && modelId != spec.id) {
+            return
+        }
         if (spec.comingSoon) {
             onShowToast(spec.comingSoonNote.ifBlank { "${spec.displayName} is coming in Phase 2" }, false)
             return
         }
         if (spec.isImported) return
-        if (_state.value.downloads[modelId]?.phase == DownloadPhase.DOWNLOADING ||
-            ModelDownloadServiceBus.isActive(modelId)
+        if (_state.value.downloads[effectiveModelId]?.phase == DownloadPhase.DOWNLOADING ||
+            ModelDownloadServiceBus.isActive(effectiveModelId)
         ) {
             return
         }
@@ -495,7 +539,7 @@ class OnDeviceController internal constructor(
             _state.update { st ->
                 st.copy(
                     downloads = st.downloads + (
-                        modelId to storage.currentDownloadState(spec).copy(
+                        effectiveModelId to storage.currentDownloadState(spec).copy(
                             phase = DownloadPhase.FAILED,
                             errorMessage = checksumError,
                         )
@@ -519,7 +563,7 @@ class OnDeviceController internal constructor(
             _state.update { st ->
                 st.copy(
                     downloads = st.downloads + (
-                        modelId to storage.currentDownloadState(spec).copy(
+                        effectiveModelId to storage.currentDownloadState(spec).copy(
                             phase = DownloadPhase.FAILED,
                             errorMessage = reason,
                         )
@@ -539,20 +583,20 @@ class OnDeviceController internal constructor(
             errorMessage = null,
         )
         _state.update { st ->
-            st.copy(downloads = st.downloads + (modelId to initialProgress))
+            st.copy(downloads = st.downloads + (effectiveModelId to initialProgress))
         }
         try {
-            downloadDispatcher.startDownload(modelId, cfg.downloadMirror, allowMeteredOnce)
+            downloadDispatcher.startDownload(effectiveModelId, cfg.downloadMirror, allowMeteredOnce)
         } catch (t: Throwable) {
             val msg = t.message ?: "Failed to start background model download service"
             val failedProgress = storage.currentDownloadState(spec).copy(
                 phase = DownloadPhase.FAILED,
                 errorMessage = msg,
             )
-            ModelDownloadServiceBus.clear(modelId)
+            ModelDownloadServiceBus.clear(effectiveModelId)
             _state.update { st ->
                 st.copy(
-                    downloads = st.downloads + (modelId to failedProgress),
+                    downloads = st.downloads + (effectiveModelId to failedProgress),
                     totalModelsDiskBytes = storage.totalDiskUsageBytes(),
                 )
             }
@@ -711,6 +755,24 @@ class OnDeviceController internal constructor(
     }
 
     private suspend fun loadModelBundleInternal(bundle: EngineModelBundle): Boolean {
+        val hw = _state.value.hardware
+        val launchPreflight = storage.evaluateLaunchPreflight(bundle.spec, hw)
+        if (!launchPreflight.allowed) {
+            val msg = launchPreflight.blockReason
+                ?: "${bundle.spec.displayName} cannot be launched on this device."
+            _state.update {
+                it.copy(
+                    enginePhase = EngineRuntimePhase.ERROR,
+                    engineError = msg,
+                )
+            }
+            onShowToast(msg, true)
+            return false
+        }
+        if (!launchPreflight.ufsAdvisory.isNullOrBlank()) {
+            _state.update { it.copy(statusNotice = launchPreflight.ufsAdvisory) }
+        }
+
         _state.update {
             it.copy(
                 enginePhase = EngineRuntimePhase.LOADING,
@@ -719,13 +781,13 @@ class OnDeviceController internal constructor(
         }
         return try {
             val cfg = _state.value.config
-            val hw = _state.value.hardware
             val options = EngineLoadOptions(
                 accelerator = cfg.accelerator,
                 maxContextTokens = cfg.maxContextTokens,
                 cpuThreads = DeviceHardwareInspector.optimalCpuThreads(hw),
                 kvCacheQuant = cfg.kvCacheQuant,
                 visionResolution = cfg.visionResolution,
+                speculativeMode = cfg.speculativeMode,
             )
             val result = engine.loadBundle(bundle, options)
             updateConfig { it.copy(selectedModelId = bundle.spec.id) }
@@ -1088,6 +1150,18 @@ class OnDeviceController internal constructor(
 
     fun onTrimMemory(level: Int) {
         engine.handleTrimMemory(level)
+        syncEngineUnloadedStateAfterTrim()
+    }
+
+    fun onLowMemory() {
+        engine.handleLowMemory()
+        syncEngineUnloadedStateAfterTrim()
+    }
+
+    fun parkExpertMemory(targetBudgetBytes: Long = 0L): ExpertMemoryParkResult =
+        engine.parkExpertMemory(targetBudgetBytes)
+
+    private fun syncEngineUnloadedStateAfterTrim() {
         if (engine.loadedModelId == null && _state.value.loadedModelId != null) {
             _state.update {
                 it.copy(
