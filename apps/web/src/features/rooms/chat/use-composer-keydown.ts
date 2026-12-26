@@ -54,6 +54,7 @@ export function useComposerKeyDown({
     closePicker,
     mentionQuery,
     mentionTab,
+    rearviewMentions,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,
@@ -205,6 +206,11 @@ export function useComposerKeyDown({
       sendShortcutMode,
       agentWorking,
     );
+    // The open trail picker owns send shortcuts even without a selectable row.
+    if (rearviewMentions && enterAction !== "ignore") {
+      event.preventDefault();
+      return;
+    }
     if (enterAction === "ignore") {
       return;
     }

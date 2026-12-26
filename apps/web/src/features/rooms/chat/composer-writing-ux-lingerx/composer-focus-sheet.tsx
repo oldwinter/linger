@@ -23,6 +23,10 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  RearviewComposerChips,
+  type RearviewComposerChipsProps,
+} from "@/features/rearview-lingerx/rearview-composer-chips";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubMessage,
@@ -58,6 +62,7 @@ export interface ComposerFocusSheetProps {
   readonly initialSelection: FocusSheetSelection;
   readonly maxLength: number;
   readonly messageError: string | null;
+  readonly rearview?: Pick<RearviewComposerChipsProps, "entries" | "onRemove">;
   readonly onClose: (selection: FocusSheetSelection) => void;
   readonly onDismissQuoteReply: () => void;
   readonly onEditBody: (
@@ -131,6 +136,7 @@ export function ComposerFocusSheet({
   initialSelection,
   maxLength,
   messageError,
+  rearview,
   onClose,
   onDismissQuoteReply,
   onEditBody,
@@ -364,6 +370,7 @@ export function ComposerFocusSheet({
   const sendTitle = t(m.sendButtonTitle, { shortcut: sendKeyLabel });
   const isOverLimit = body.length > maxLength;
   const hasAttachmentsOrContext =
+    Boolean(rearview) ||
     documentContexts.length > 0 ||
     selectedContextMessages.length > 0 ||
     Boolean(stagedQuoteReply) ||
@@ -429,6 +436,9 @@ export function ComposerFocusSheet({
 
         {hasAttachmentsOrContext ? (
           <div className="max-h-44 shrink-0 space-y-2 overflow-y-auto border-b border-app-border/80 bg-app-surface-soft/45 px-4 py-2.5 sm:px-5">
+            {rearview ? (
+              <RearviewComposerChips {...rearview} editorRef={textareaRef} />
+            ) : null}
             {documentContexts.length > 0 ? (
               <div
                 aria-label={t(composerMessages.artifactContexts)}
