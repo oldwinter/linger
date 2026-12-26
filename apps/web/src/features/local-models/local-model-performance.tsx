@@ -74,8 +74,13 @@ export function matchStaticMetricsForModel(
   }
   const targetName = (model.display_name || model.name).trim().toLowerCase();
   if (!targetName) return undefined;
+  // Legacy rows can lack a catalog ID and a comparable Pi selector.
+  // A shared display name must not override an identity mismatch.
   return metricsView.models.find(
-    (item) => item.display_name.trim().toLowerCase() === targetName,
+    (item) =>
+      !item.catalog_id?.trim() &&
+      !(model.pi_model?.trim() && item.pi_model?.trim()) &&
+      item.display_name.trim().toLowerCase() === targetName,
   );
 }
 
