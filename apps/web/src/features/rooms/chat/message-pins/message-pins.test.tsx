@@ -217,7 +217,7 @@ describe("PinnedMessagesControl", () => {
         fireEvent.click(
           within(within(panel).getAllByRole("listitem").at(-1)!).getByRole(
             "button",
-            { name: "Go to message" },
+            { name: /^Go to message:/u },
           ),
         );
         expect(onJump).toHaveBeenCalledWith(`message-${pinCount - 1}`);
@@ -404,7 +404,7 @@ describe("PinnedMessagesControl", () => {
       expect.stringContaining("Freeze the release"),
     ]);
     fireEvent.click(
-      within(rows[0]!).getByRole("button", { name: "Go to message" }),
+      within(rows[0]!).getByRole("button", { name: "Go to message: Ship it" }),
     );
     expect(onJump).toHaveBeenCalledWith("message-2");
     expect(
@@ -473,7 +473,9 @@ describe("PinnedMessagesControl", () => {
       name: "Pinned messages",
     });
     const rows = await within(dialog).findAllByRole("listitem");
-    fireEvent.click(within(rows[0]!).getByRole("button", { name: "Unpin" }));
+    fireEvent.click(
+      within(rows[0]!).getByRole("button", { name: "Unpin: Ship it" }),
+    );
 
     await waitFor(() =>
       expect(within(dialog).queryByText("Ship it")).toBeNull(),
@@ -528,7 +530,7 @@ describe("PinnedMessagesControl", () => {
     });
     const rows = await within(dialog).findAllByRole("listitem");
     const unpinButton = within(rows[0]!).getByRole("button", {
-      name: "Unpin",
+      name: "Unpin: Ship it",
     });
     fireEvent.click(unpinButton);
 
@@ -576,7 +578,9 @@ describe("PinnedMessagesControl", () => {
       name: "Pinned messages",
     });
     const rows = await within(dialog).findAllByRole("listitem");
-    fireEvent.click(within(rows[0]!).getByRole("button", { name: "Unpin" }));
+    fireEvent.click(
+      within(rows[0]!).getByRole("button", { name: "Unpin: Ship it" }),
+    );
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       translate(chatMessages.couldNotUnpinMessage),
@@ -585,7 +589,7 @@ describe("PinnedMessagesControl", () => {
     expect(within(dialog).getByText("Ship it")).toBeInTheDocument();
     expect(
       within(within(dialog).getAllByRole("listitem")[0]!).getByRole("button", {
-        name: "Unpin",
+        name: "Unpin: Ship it",
       }),
     ).toBeEnabled();
   });
@@ -849,6 +853,13 @@ describe("PinnedMessagesControl", () => {
 
     rerender(view("room-2"));
 
+    // Switching rooms closes any expanded pinned panel and clears the filter.
+    expect(
+      screen.queryByRole("dialog", { name: "Pinned messages" }),
+    ).toBeNull();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Pinned messages" }),
+    );
     dialog = await screen.findByRole("dialog", { name: "Pinned messages" });
     expect(
       await within(dialog).findByRole("searchbox", {
@@ -904,7 +915,7 @@ describe("PinnedMessagesControl", () => {
     fireEvent.change(field, { target: { value: "ship" } });
 
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Go to message" }),
+      within(dialog).getByRole("button", { name: "Go to message: Ship it" }),
     );
     expect(onJump).toHaveBeenCalledWith("message-2");
 
@@ -917,7 +928,9 @@ describe("PinnedMessagesControl", () => {
       }),
       { target: { value: "ship" } },
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Unpin" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Unpin: Ship it" }),
+    );
 
     await waitFor(() =>
       expect(deletePin).toHaveBeenCalledWith(
@@ -1124,11 +1137,13 @@ describe("Pinned messages copy", () => {
     expect(onJump).not.toHaveBeenCalled();
     expect(within(dialog).getByText("Freeze the release")).toBeVisible();
     expect(
-      within(rows[1]!).getByRole("button", { name: "Unpin" }),
+      within(rows[1]!).getByRole("button", {
+        name: "Unpin: Freeze the release",
+      }),
     ).toBeEnabled();
 
     fireEvent.click(
-      within(rows[0]!).getByRole("button", { name: "Go to message" }),
+      within(rows[0]!).getByRole("button", { name: "Go to message: Ship it" }),
     );
     expect(onJump).toHaveBeenCalledWith("message-2");
   });
@@ -1153,7 +1168,9 @@ describe("Pinned messages copy", () => {
     // A refused copy leaves the pin and its actions alone.
     expect(within(rows[0]!).getByText("Freeze the release")).toBeVisible();
     expect(
-      within(rows[0]!).getByRole("button", { name: "Unpin" }),
+      within(rows[0]!).getByRole("button", {
+        name: "Unpin: Freeze the release",
+      }),
     ).toBeEnabled();
   });
 

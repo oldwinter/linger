@@ -1887,7 +1887,7 @@ function ConversationMessageActions({
       {copyFeedback ? (
         <span
           className={cn(
-            "ml-1 whitespace-nowrap rounded-md px-2 py-1 text-xs leading-[18px]",
+            "ml-0.5 shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-xs leading-[18px]",
             copyFeedback.status === "copied"
               ? "bg-primary text-primary-foreground"
               : "border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] text-destructive",

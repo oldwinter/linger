@@ -77,6 +77,7 @@ import {
   type SideChatContextMenuItem,
 } from "./side-chat-context-menu";
 import { sideChatMessages } from "./side-chat.messages";
+import { uxCoreChatW8bMessages as ux } from "../chat/ux-core-chat-w8b.messages";
 import {
   invalidateRoomSideChats,
   recapRoomSideChat,
@@ -682,15 +683,7 @@ export function SideChatStrip({
     },
   });
 
-  if (
-    closedStack.length === 0 &&
-    (isGroup
-      ? !canCreate &&
-        !isSideChat &&
-        activeItems.length === 0 &&
-        archivedItems.length === 0
-      : !isSideChat && activeItems.length === 0)
-  ) {
+  if (closedStack.length === 0 && !isSideChat && activeItems.length === 0) {
     return null;
   }
 
@@ -1133,7 +1126,6 @@ export function SideChatStrip({
                 aria-expanded={archivedOpen}
                 className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 data-testid="side-chat-archived-toggle"
-                data-voice-risk="never"
                 onClick={() =>
                   dispatch({ kind: "toggle-archived", roomId: currentRoom.id })
                 }
@@ -1171,6 +1163,9 @@ export function SideChatStrip({
                           {itemTitle}
                         </button>
                         <Button
+                          aria-label={t(ux.restoreArchivedSideChatTarget, {
+                            title: itemTitle,
+                          })}
                           className="!h-6 !rounded-md !px-2 text-2xs"
                           disabled={mutating}
                           onClick={() => {
@@ -1258,7 +1253,9 @@ export function SideChatStrip({
               ) : (
                 <>
                   <Button
-                    aria-label={t(sideChatMessages.renameAction)}
+                    aria-label={t(ux.renameSideChatTarget, {
+                      title: currentSideChatResolvedTitle,
+                    })}
                     className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
                     data-testid="side-chat-rename-button"
                     onClick={() =>
@@ -1297,7 +1294,9 @@ export function SideChatStrip({
                     </Button>
                   ) : (
                     <Button
-                      aria-label={t(sideChatMessages.recapAction)}
+                      aria-label={t(ux.recapSideChatTarget, {
+                        title: currentSideChatResolvedTitle,
+                      })}
                       className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
                       data-testid="side-chat-recap-button"
                       disabled={currentRoom.direct_peer_active === false}
@@ -1324,7 +1323,9 @@ export function SideChatStrip({
                   )}
                   {currentIsArchived ? (
                     <Button
-                      aria-label={t(sideChatMessages.restoreAction)}
+                      aria-label={t(ux.restoreSideChatTarget, {
+                        title: currentSideChatResolvedTitle,
+                      })}
                       className="!h-7 !rounded-lg !px-1.5 text-xs @lg:!px-2"
                       data-testid="side-chat-restore-button"
                       disabled={mutating}
@@ -1340,7 +1341,9 @@ export function SideChatStrip({
                     </Button>
                   ) : (
                     <Button
-                      aria-label={t(sideChatMessages.archiveAction)}
+                      aria-label={t(ux.archiveSideChatTarget, {
+                        title: currentSideChatResolvedTitle,
+                      })}
                       className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
                       data-testid="side-chat-archive-button"
                       data-voice-risk="never"
@@ -1666,7 +1669,6 @@ function SideChatTabPill({
         )}
         data-run-state={running ? "running" : "idle"}
         data-testid={`side-chat-tab-${item.id}`}
-        data-voice-risk={archived ? "never" : undefined}
         onAuxClick={(event) => {
           if (event.button === 1 && canClose && !closing) {
             event.preventDefault();

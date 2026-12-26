@@ -8,6 +8,9 @@ import {
   MAX_SIGNATURE_BYTES,
   ManifestVerificationError,
   buildGitHubAssetUrl,
+  cancelResponseBody,
+  fetchUpstreamWithRetry,
+  isRetryableUpstreamStatus,
   isValidReleaseTag,
   parseReleaseTagFromLocation,
   verifyAndBuildReleaseSnapshot,
@@ -41,6 +44,7 @@ export interface HomepageWorkerOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
   edgeCache?: Cache | null;
+  upstreamRetryDelayMs?: number;
 }
 
 const DEFAULT_CACHE_TTL_SECONDS = 300;
@@ -122,6 +126,7 @@ async function readBoundedBytes(
   label: string,
 ): Promise<Uint8Array> {
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new ManifestVerificationError(
       "upstream_http_error",
       `Upstream ${label} request failed with HTTP ${response.status}`,
@@ -131,6 +136,7 @@ async function readBoundedBytes(
   if (declaredLen !== null) {
     const parsedLen = Number.parseInt(declaredLen, 10);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await cancelResponseBody(response);
       throw new ManifestVerificationError(
         "payload_too_large",
         `Upstream ${label} exceeds ${maxBytes} bytes`,
@@ -230,6 +236,10 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
   const cacheTtlSeconds = options.cacheTtlSeconds ?? DEFAULT_CACHE_TTL_SECONDS;
   const fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   const now = options.now ?? (() => Date.now());
+  const upstreamRetryOptions =
+    options.upstreamRetryDelayMs !== undefined
+      ? { retryDelayMs: options.upstreamRetryDelayMs }
+      : undefined;
 
   // Isolate-level verified cache mirrors the Cloudflare Edge Cache and retains
   // the last cryptographically verified snapshot for fail-closed fallback.
@@ -238,28 +248,46 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
 
   async function resolveLatestTag(): Promise<string> {
     const latestUrl = `https://github.com/${githubRepo}/releases/latest`;
-    const response = await fetchImpl(latestUrl, {
-      method: "HEAD",
-      redirect: "manual",
-      headers: {
-        "User-Agent": "LingerX-Homepage-Worker/1.0",
-        Accept: "text/html,application/xhtml+xml",
+    const response = await fetchUpstreamWithRetry(
+      fetchImpl,
+      latestUrl,
+      {
+        method: "HEAD",
+        redirect: "manual",
+        headers: {
+          "User-Agent": "LingerX-Homepage-Worker/1.0",
+          Accept: "text/html,application/xhtml+xml",
+        },
       },
-    });
+      upstreamRetryOptions,
+    );
     const location = response.headers.get("Location");
+    await cancelResponseBody(response);
     if (response.status >= 300 && response.status < 400 && location !== null) {
       return parseReleaseTagFromLocation(location, githubRepo);
     }
+    if (isRetryableUpstreamStatus(response.status)) {
+      throw new ManifestVerificationError(
+        "latest_redirect_failed",
+        `Expected 302 redirect from releases/latest, got HTTP ${response.status}`,
+      );
+    }
     // Fallback to GET with redirect: "manual" in case a proxy rejects HEAD.
-    const getResponse = await fetchImpl(latestUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        "User-Agent": "LingerX-Homepage-Worker/1.0",
-        Accept: "text/html,application/xhtml+xml",
+    const getResponse = await fetchUpstreamWithRetry(
+      fetchImpl,
+      latestUrl,
+      {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          "User-Agent": "LingerX-Homepage-Worker/1.0",
+          Accept: "text/html,application/xhtml+xml",
+        },
       },
-    });
+      upstreamRetryOptions,
+    );
     const getLocation = getResponse.headers.get("Location");
+    await cancelResponseBody(getResponse);
     if (
       getResponse.status >= 300 &&
       getResponse.status < 400 &&
@@ -288,17 +316,70 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
       },
     };
 
-    const [manifestRes, sigRes, sumsRes] = await Promise.all([
-      fetchImpl(manifestUrl, requestInit),
-      fetchImpl(sigUrl, requestInit),
-      fetchImpl(sumsUrl, requestInit),
-    ]);
+    const fetchedResponses = new Set<Response>();
+    let fetchFailed = false;
+    const trackFetchedResponse = (fetchPromise: Promise<Response>) =>
+      fetchPromise.then(async (response) => {
+        if (fetchFailed) {
+          await cancelResponseBody(response);
+        } else {
+          fetchedResponses.add(response);
+        }
+        return response;
+      });
 
-    const [manifestBytes, sigBytes, sumsBytes] = await Promise.all([
+    let manifestRes: Response;
+    let sigRes: Response;
+    let sumsRes: Response;
+    try {
+      [manifestRes, sigRes, sumsRes] = await Promise.all([
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            manifestUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
+        ),
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            sigUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
+        ),
+        trackFetchedResponse(
+          fetchUpstreamWithRetry(
+            fetchImpl,
+            sumsUrl,
+            requestInit,
+            upstreamRetryOptions,
+          ),
+        ),
+      ]);
+    } catch (error) {
+      fetchFailed = true;
+      await Promise.all(
+        [...fetchedResponses].map((response) => cancelResponseBody(response)),
+      );
+      throw error;
+    }
+
+    const settledReads = await Promise.allSettled([
       readBoundedBytes(manifestRes, MAX_MANIFEST_BYTES, "manifest.json"),
       readBoundedBytes(sigRes, MAX_SIGNATURE_BYTES, "manifest.json.sig"),
       readBoundedBytes(sumsRes, MAX_CHECKSUMS_BYTES, "SHA256SUMS.txt"),
     ]);
+    const failedRead = settledReads.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failedRead) {
+      throw failedRead.reason;
+    }
+    const [manifestBytes, sigBytes, sumsBytes] = settledReads.map(
+      (result) => (result as PromiseFulfilledResult<Uint8Array>).value,
+    ) as [Uint8Array, Uint8Array, Uint8Array];
 
     const decoder = new TextDecoder();
     return verifyAndBuildReleaseSnapshot({

@@ -7986,4 +7986,166 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       within(card("Spark-X2.6 4B")).queryByText("Fits right now"),
     ).not.toBeInTheDocument();
   });
+
+  it("saves and restores an unloaded local model preset offline with zero extra TeamHub GET requests", async () => {
+    const idleModel = localModel({
+      context_tokens: 32768,
+      engine: "omlx",
+      fit: "unified",
+      id: "qwen3-8b:4bit",
+      memory_bytes: gb(5.6),
+      name: "Qwen3 8B",
+      pool: "unified",
+      quant: "4bit",
+      state: "idle",
+    });
+    const offlineView: LocalModelsView = {
+      available: true,
+      computer: {
+        computer_id: "computer-offline",
+        display_name: "Offline MacBook",
+        status: "offline",
+      },
+      models: [modelView(idleModel)],
+      pools: [memoryPool("unified", 24)],
+      viewer_is_owner: true,
+    };
+
+    const defaults = {
+      contextLength: 32768,
+      hotCacheMaxSize: "1GB",
+      maxTokens: 4096,
+      memoryGuardGb: 15,
+      pagedSsdCacheMaxSize: "32GB",
+      temperature: 0.7,
+    };
+    const caps = {
+      bounds: {
+        contextLengthMax: 65536,
+        contextLengthMin: 512,
+        hotCacheMaxMbMax: 10240,
+        hotCacheMaxMbMin: 128,
+        maxTokensMax: 65536,
+        maxTokensMin: 64,
+        memoryGuardGbMax: 20,
+        memoryGuardGbMin: 2,
+        pagedSsdCacheMaxGbMax: 256,
+        pagedSsdCacheMaxGbMin: 1,
+        temperatureMax: 2,
+        temperatureMin: 0,
+      },
+      engine: "omlx",
+      managed: true,
+      readOnly: false,
+      supportsCommonParams: true,
+      supportsContext: true,
+      supportsHotCache: true,
+      supportsMaxTokens: true,
+      supportsMemoryGuard: true,
+      supportsReloadApply: true,
+      supportsSsdCache: true,
+      supportsTemperature: true,
+    };
+    let saved: Record<string, unknown> | undefined;
+    const saveModelPreset = vi.fn(
+      async ({ preset }: { preset: Record<string, unknown> }) => {
+        saved = preset;
+        return {
+          data: {
+            appliedMode: "next_load" as const,
+            capabilities: caps,
+            defaults,
+            effective: { ...defaults, ...preset },
+            hasCustomPreset: true,
+            modelId: idleModel.id,
+            modelState: "idle",
+            preset,
+            restartedOmlx: false,
+          },
+          ok: true as const,
+        };
+      },
+    );
+    const deleteModelPreset = vi.fn(async () => {
+      saved = undefined;
+      return {
+        data: {
+          appliedMode: "next_load" as const,
+          capabilities: caps,
+          defaults,
+          deleted: true,
+          modelId: idleModel.id,
+          restartedOmlx: false,
+        },
+        ok: true as const,
+      };
+    });
+    (
+      window as {
+        lingerDesktop?: Record<string, unknown>;
+      }
+    ).lingerDesktop = {
+      computer: {
+        enroll: () => Promise.reject(new Error("not used")),
+        getStatus: () =>
+          Promise.resolve({
+            activeOperations: 0,
+            bridge: "connected",
+            computerId: "computer-offline",
+            runtime: "ready",
+          }),
+        onStatus: () => () => undefined,
+      },
+      localModelsUx: {
+        deleteModelPreset,
+        getModelPreset: vi.fn(async () => ({
+          data: {
+            capabilities: caps,
+            defaults,
+            effective: saved ? { ...defaults, ...saved } : defaults,
+            hasCustomPreset: Boolean(saved),
+            modelId: idleModel.id,
+            modelState: "idle",
+            ...(saved ? { preset: saved } : {}),
+          },
+          ok: true as const,
+        })),
+        saveModelPreset,
+      },
+    };
+
+    const fixture = setup([offlineView]);
+    let localModelsGetCount = 0;
+    fixture.runtime.server.on("GET", viewPath, () => {
+      localModelsGetCount += 1;
+      return Response.json(offlineView);
+    });
+
+    await renderPage(fixture);
+    await findModels();
+
+    // Expand the unloaded model row to open its runtime presets panel.
+    fireEvent.click(screen.getByRole("button", { name: "Qwen3 8B" }));
+    const memInput = await within(card("Qwen3 8B")).findByLabelText(
+      /Memory guard limit/i,
+    );
+    const getsBeforePresetOps = localModelsGetCount;
+
+    fireEvent.change(memInput, { target: { value: "12" } });
+    fireEvent.click(
+      within(card("Qwen3 8B")).getByRole("button", { name: "Save preset" }),
+    );
+    await waitFor(() => expect(saveModelPreset).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(
+      within(card("Qwen3 8B")).getByRole("button", {
+        name: /Restore defaults/i,
+      }),
+    );
+    await waitFor(() => expect(deleteModelPreset).toHaveBeenCalledTimes(1));
+
+    // Saving and restoring an unloaded local preset must trigger ZERO extra TeamHub GETs.
+    expect(localModelsGetCount).toBe(getsBeforePresetOps);
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
 });

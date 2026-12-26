@@ -281,10 +281,23 @@ func (v *Vault) PurgeAll() {
 // SweepExpired evicts every session whose idle duration exceeds SessionTTL
 // and returns the count of evicted sessions.
 func (v *Vault) SweepExpired() int {
+	if v == nil {
+		return 0
+	}
 	now := v.now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.sweepExpiredLocked(now)
+}
+
+// SessionCount returns the number of session maps currently retained in RAM.
+func (v *Vault) SessionCount() int {
+	if v == nil {
+		return 0
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return len(v.sessions)
 }
 
 // SessionStats returns secret-free metadata for sessionID.
@@ -344,6 +357,17 @@ func (v *Vault) sweepExpiredLocked(now time.Time) int {
 }
 
 func clearSession(sess *vaultSession) {
+	if sess == nil {
+		return
+	}
+	if sess.lru != nil {
+		for elem := sess.lru.Front(); elem != nil; elem = elem.Next() {
+			if entry, ok := elem.Value.(*vaultEntry); ok && entry != nil {
+				entry.raw = ""
+				entry.placeholder = ""
+			}
+		}
+	}
 	clear(sess.rawToElem)
 	clear(sess.placeholderToElem)
 	clear(sess.prefixCounters)

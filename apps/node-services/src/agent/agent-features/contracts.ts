@@ -21,7 +21,8 @@ import type {
   RuntimeStopHookDecision,
 } from "../executor/provider.js";
 import type { RuntimeStatusUpdate } from "../executor/runtime-status.js";
-import type { ShellDialect, SplitInstructions } from "../prompt/index.js";
+import type { ShellDialect } from "../prompt/environment-knowledge.js";
+import type { SplitInstructions } from "../prompt/prefix-boundary.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
 
 /** A type that may be returned directly or as a Promise. */

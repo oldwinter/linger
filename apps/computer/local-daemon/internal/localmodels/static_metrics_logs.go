@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -17,6 +18,8 @@ import (
 const (
 	staticMetricsLogTailBytes = 512 * 1024
 	staticMetricsWindow       = 50
+	staticLogCacheMaxEntries  = 128
+	staticLogCacheDefaultTTL  = 10 * time.Minute
 )
 
 var (
@@ -81,12 +84,56 @@ type cachedRawLogEntry struct {
 	mtimeUnixNano int64
 	size          int64
 	sessions      [][]parsedLogRow
+	lastAccess    time.Time
 }
 
 var (
-	staticLogCacheMu sync.Mutex
-	staticLogCache   = map[string]cachedRawLogEntry{}
+	staticLogCacheMu  sync.Mutex
+	staticLogCacheNow = time.Now
+	staticLogCache    = map[string]cachedRawLogEntry{}
 )
+
+// SweepStaticLogCacheIdle evicts cached parsed static-metrics log sessions that
+// have been idle for at least maxIdle (defaulting to 10 minutes) and returns
+// the number of evicted entries.
+func SweepStaticLogCacheIdle(maxIdle time.Duration) int {
+	if maxIdle <= 0 {
+		maxIdle = staticLogCacheDefaultTTL
+	}
+	staticLogCacheMu.Lock()
+	defer staticLogCacheMu.Unlock()
+	return sweepStaticLogCacheIdleLocked(staticLogCacheNow(), maxIdle)
+}
+
+func sweepStaticLogCacheIdleLocked(now time.Time, maxIdle time.Duration) int {
+	evicted := 0
+	for key, entry := range staticLogCache {
+		if entry.lastAccess.IsZero() || now.Sub(entry.lastAccess) >= maxIdle {
+			delete(staticLogCache, key)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+func evictOneStaticLogCacheLRULocked() {
+	if len(staticLogCache) < staticLogCacheMaxEntries {
+		return
+	}
+	var oldestKey string
+	var oldestAccess time.Time
+	first := true
+	for key, entry := range staticLogCache {
+		if first || entry.lastAccess.Before(oldestAccess) {
+			oldestKey = key
+			oldestAccess = entry.lastAccess
+			first = false
+		}
+	}
+	if !first {
+		delete(staticLogCache, oldestKey)
+	}
+}
 
 func readFileTailBounded(filePath string, maxBytes int64) (string, int64, int64, bool) {
 	info, err := os.Lstat(filePath)
@@ -136,11 +183,19 @@ func readCachedRawSessions(
 	size := info.Size()
 
 	staticLogCacheMu.Lock()
-	cached, ok := staticLogCache[cacheKey]
-	staticLogCacheMu.Unlock()
-	if ok && cached.mtimeUnixNano == mtime && cached.size == size {
-		return cached.sessions
+	now := staticLogCacheNow()
+	if cached, ok := staticLogCache[cacheKey]; ok {
+		if cached.lastAccess.IsZero() || now.Sub(cached.lastAccess) >= staticLogCacheDefaultTTL {
+			delete(staticLogCache, cacheKey)
+		} else if cached.mtimeUnixNano == mtime && cached.size == size {
+			cached.lastAccess = now
+			staticLogCache[cacheKey] = cached
+			sessions := cached.sessions
+			staticLogCacheMu.Unlock()
+			return sessions
+		}
 	}
+	staticLogCacheMu.Unlock()
 
 	text, readMtime, readSize, readOK := readFileTailBounded(filePath, staticMetricsLogTailBytes)
 	if !readOK {
@@ -149,13 +204,16 @@ func readCachedRawSessions(
 	sessions := parseFn(text)
 
 	staticLogCacheMu.Lock()
-	if len(staticLogCache) > 128 {
-		staticLogCache = map[string]cachedRawLogEntry{}
+	insertNow := staticLogCacheNow()
+	if _, exists := staticLogCache[cacheKey]; !exists && len(staticLogCache) >= staticLogCacheMaxEntries {
+		sweepStaticLogCacheIdleLocked(insertNow, staticLogCacheDefaultTTL)
+		evictOneStaticLogCacheLRULocked()
 	}
 	staticLogCache[cacheKey] = cachedRawLogEntry{
 		mtimeUnixNano: readMtime,
 		size:          readSize,
 		sessions:      sessions,
+		lastAccess:    insertNow,
 	}
 	staticLogCacheMu.Unlock()
 	return sessions

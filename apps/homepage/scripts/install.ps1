@@ -243,20 +243,21 @@ public static extern IntPtr SendMessageTimeoutW(
     }
     $curlExe = $curlCmd.Source
 
-    # 3. Fetch verified release metadata from /latest.json.
-    $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lingerx-install-" + [System.Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-
+    # 3. Fetch verified release metadata from /latest.json directly into memory (zero disk writes during dry-run).
+    $workDir = $null
     try {
-        $metadataFile = Join-Path $workDir 'latest.json'
         $metaHost = ([System.Uri]$metadataUrl).Authority
         Write-LingerInfo ("Fetching release metadata from " + $metaHost + " ...")
-        & $curlExe -fsSL --retry 3 --retry-delay 2 -o $metadataFile $metadataUrl
+        $rawMetadata = @(& $curlExe -fsSL --retry 3 --retry-delay 2 $metadataUrl)
         if ($LASTEXITCODE -ne 0) {
             throw ("curl.exe failed to fetch metadata from " + $metadataUrl + " (exit code " + $LASTEXITCODE + ").")
         }
+        $metadataJson = [string]::Join("`n", [string[]]$rawMetadata)
+        if ([string]::IsNullOrWhiteSpace($metadataJson)) {
+            throw ("Release metadata response from " + $metadataUrl + " was empty.")
+        }
 
-        $meta = Get-Content -LiteralPath $metadataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $meta = $metadataJson | ConvertFrom-Json
         $version = [string]$meta.version
         if ($version -cnotmatch '\A\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?\z') {
             throw ("Release metadata returned invalid version: " + $version)
@@ -296,7 +297,10 @@ public static extern IntPtr SendMessageTimeoutW(
             return
         }
 
-        # 5. Download LingerX portable ZIP (no UAC required) and verify SHA-256 fail-closed.
+        # 5. Create temporary staging directory only after dry-run check, then download & verify SHA-256 fail-closed.
+        $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lingerx-install-" + [System.Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
         $zipPath = Join-Path $workDir ("LingerX-" + $version + "-windows-x64-portable.zip")
         Write-LingerInfo ("Downloading LingerX v" + $version + " (windows-x86_64) from " + $downloadHost + " ...")
         & $curlExe -fSL --retry 3 --retry-delay 2 -o $zipPath $downloadUrl
@@ -473,7 +477,7 @@ public static extern IntPtr SendMessageTimeoutW(
         Write-LingerInfo ("Installed LingerX v" + $version + " to " + $installDir + " (user data in %USERPROFILE%\.lingerx preserved).")
         Write-LingerInfo "Launch LingerX from the Start Menu or run: lingerx"
     } finally {
-        if (Test-Path -LiteralPath $workDir) {
+        if ($workDir -and (Test-Path -LiteralPath $workDir)) {
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }

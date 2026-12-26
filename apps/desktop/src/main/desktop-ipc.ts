@@ -172,6 +172,7 @@ import {
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
 import { registerAtlasVideosIpc } from "./atlas-videos/gateway-reader.js";
 import { registerWorldRadioIpc } from "./world-radio/ipc.js";
+import { registerSoulGrowthIpc } from "./desktop-ipc-soul-growth-lingerx.js";
 
 export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
@@ -1918,6 +1919,11 @@ export class DesktopIpcModule implements Module {
         sendToWindow,
         rejectForbiddenKeys,
       }),
+      registerSoulGrowthIpc(
+        handleMainFrame,
+        () => app.getPath("userData"),
+        ctx,
+      ),
     );
   }
 

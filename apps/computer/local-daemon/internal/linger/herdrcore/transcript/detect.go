@@ -220,6 +220,22 @@ func (c *ClaimRegistry) Prune(liveAddresses map[string]struct{}) {
 	c.mu.Unlock()
 }
 
+// LivePaths returns a snapshot of all currently claimed transcript file paths.
+func (c *ClaimRegistry) LivePaths() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.pathByTerm))
+	for _, entry := range c.pathByTerm {
+		if entry.path != "" {
+			out = append(out, filepath.Clean(entry.path))
+		}
+	}
+	return out
+}
+
 func (c *ClaimRegistry) evictOneLRULocked() {
 	var oldestKey string
 	var oldestTime time.Time
