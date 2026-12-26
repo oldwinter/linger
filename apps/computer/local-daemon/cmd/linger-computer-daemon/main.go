@@ -1391,6 +1391,8 @@ func run(args []string) (resultErr error) {
 	}
 	defer closeControlServer()
 	storageManager.StartHistoryReclaimAutoHygiene(ctx)
+	storageManager.StartDropWatcher(ctx)
+	defer storageManager.StopDropWatcher()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {

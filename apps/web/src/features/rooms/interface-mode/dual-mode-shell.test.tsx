@@ -714,6 +714,7 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
     expect(isSearchPlaceVisibleInSimpleMode("studio")).toBe(true);
     expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("connectors")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("services")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("library")).toBe(true);
   });
 });

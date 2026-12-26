@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -8,6 +9,10 @@ import {
 } from "@testing-library/react";
 
 import type { DesktopQuickNoteShortcutState } from "@/app/desktop-shell";
+import {
+  clearSendShortcutPreference,
+  writeSendShortcutMode,
+} from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { keyboardShortcutGroups } from "./keyboard-shortcuts";
@@ -374,6 +379,35 @@ describe("Shortcuts settings page", () => {
         /\u5728 Agent \u8fd0\u884c\u4e2d\u7acb\u5373\u53d1\u9001\u8f6c\u5411\u6307\u4ee4/,
       ),
     ).toBeNull();
+  });
+
+  it("keeps the composer list and rehearsal in sync with the chosen send shortcut", () => {
+    writeSendShortcutMode("mod-enter");
+    try {
+      render(<ShortcutsSettingsPage />);
+      const stage = screen.getByRole("region", {
+        name: "Shortcut you pressed",
+      });
+      const queue = "Queue the message while an Agent is running";
+      expect(screen.queryByText(queue)).toBeNull();
+      const send = screen.getByText("Send the message").closest("div")!;
+      expect(send).toHaveTextContent("⌘↵");
+      expect(send).toHaveTextContent("Ctrl ↵");
+      for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
+        fireEvent.keyDown(window, { key: "Enter", ...modifier });
+        expect(stage).toHaveTextContent("Send the message");
+        expect(stage).not.toHaveTextContent(queue);
+      }
+      fireEvent.keyDown(window, { key: "Enter" });
+      expect(stage).toHaveTextContent("Start a new line");
+      expect(stage).not.toHaveTextContent("Send the message");
+      act(() => writeSendShortcutMode("enter"));
+      fireEvent.keyDown(window, { key: "Enter", metaKey: true });
+      expect(stage).toHaveTextContent(queue);
+      expect(stage).not.toHaveTextContent("Send the message");
+    } finally {
+      act(() => clearSendShortcutPreference());
+    }
   });
 
   it("remaps, cancels (disables), resets Quick Panel shortcut and updates Quick Ask thinking effort", async () => {

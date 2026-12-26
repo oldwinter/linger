@@ -1,4 +1,6 @@
 import type {
+  CuaHumanTakeoverCapsuleOutcome,
+  CuaHumanTakeoverHintCapsule,
   CuaHumanTakeoverPreferences,
   CuaHumanTakeoverResumeDelaySeconds,
   CuaHumanTakeoverState,
@@ -68,6 +70,100 @@ export function resolveEffectiveDelaySeconds(
   return DEFAULT_CUA_HUMAN_TAKEOVER_PREFS.resumeDelaySeconds;
 }
 
+const MAX_CAPSULE_SUMMARY_CHARS = 120;
+
+/**
+ * Collapses control whitespace and bounds the concise workaround summary
+ * defensively so the micro-hint strip stays a calm single-line prompt.
+ */
+export function sanitizeTakeoverCapsuleSummary(
+  raw: string | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/\s+/gu, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length <= MAX_CAPSULE_SUMMARY_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_CAPSULE_SUMMARY_CHARS - 1).trimEnd()}\u2026`;
+}
+
+export function isTakeoverCapsuleExpired(
+  capsule: CuaHumanTakeoverHintCapsule,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!capsule.expiresAt) return false;
+  const expiresMs = Date.parse(capsule.expiresAt);
+  if (!Number.isFinite(expiresMs)) return false;
+  return expiresMs <= nowMs;
+}
+
+/**
+ * Resolves the active post-takeover workaround capsule strictly for `roomId`
+ * (or device scope when `roomId` is omitted).
+ *
+ * Privacy redlines:
+ * - Any capsule marked `sensitiveSkipped: true` (or matching a sensitive-skipped
+ *   outcome for the same pauseId) returns `null` so sensitive windows render 0 UI.
+ * - Cross-room capsules never leak into another room.
+ * - Expired, id-less, or empty-summary capsules return `null`.
+ */
+export function resolvePendingTakeoverCapsule(
+  ht: CuaHumanTakeoverState,
+  roomId: string | undefined,
+  nowMs: number = Date.now(),
+): CuaHumanTakeoverHintCapsule | null {
+  let candidate: CuaHumanTakeoverHintCapsule | undefined;
+  let outcome: CuaHumanTakeoverCapsuleOutcome | undefined;
+
+  if (roomId) {
+    const roomState = ht.roomStates?.[roomId];
+    if (roomState) {
+      candidate = roomState.pendingCapsule;
+      outcome = roomState.lastCapsuleOutcome;
+    }
+    if (
+      !candidate &&
+      ht.pendingCapsule &&
+      ht.pendingCapsule.roomId === roomId
+    ) {
+      candidate = ht.pendingCapsule;
+    }
+    if (
+      !outcome &&
+      ht.lastCapsuleOutcome &&
+      ht.lastCapsuleOutcome.roomId === roomId
+    ) {
+      outcome = ht.lastCapsuleOutcome;
+    }
+    if (candidate?.roomId && candidate.roomId !== roomId) {
+      return null;
+    }
+  } else {
+    candidate = ht.pendingCapsule;
+    outcome = ht.lastCapsuleOutcome;
+  }
+
+  if (!candidate || candidate.sensitiveSkipped) {
+    return null;
+  }
+  if (
+    outcome?.sensitiveSkipped &&
+    candidate.pauseId &&
+    outcome.pauseId === candidate.pauseId
+  ) {
+    return null;
+  }
+  if (!candidate.capsuleId?.trim()) {
+    return null;
+  }
+  if (!sanitizeTakeoverCapsuleSummary(candidate.summary)) {
+    return null;
+  }
+  if (isTakeoverCapsuleExpired(candidate, nowMs)) {
+    return null;
+  }
+  return candidate;
+}
+
 export interface ResolvedRoomHumanTakeoverView {
   readonly status: CuaHumanTakeoverState["status"];
   readonly paused: boolean;
@@ -76,6 +172,8 @@ export interface ResolvedRoomHumanTakeoverView {
   readonly isManual: boolean;
   readonly isRunningListenerFault: boolean;
   readonly isVisible: boolean;
+  readonly hasPendingCapsule: boolean;
+  readonly pendingCapsule?: CuaHumanTakeoverHintCapsule;
   readonly pauseId?: string;
   readonly faultStopToken?: string;
   readonly remainingMs: number;
@@ -95,10 +193,15 @@ export interface ResolvedRoomHumanTakeoverView {
 export function resolveRoomHumanTakeoverView(
   ht: CuaHumanTakeoverState,
   roomId: string | undefined,
+  nowMs: number = Date.now(),
 ): ResolvedRoomHumanTakeoverView {
   const listenerFault = Boolean(
     ht.listenerHealth === "unavailable" || ht.listenerDegraded,
   );
+  const pendingCapsule = resolvePendingTakeoverCapsule(ht, roomId, nowMs);
+  const capsuleFields = pendingCapsule
+    ? { hasPendingCapsule: true, pendingCapsule }
+    : { hasPendingCapsule: false };
   if (roomId) {
     const roomState = ht.roomStates?.[roomId];
     if (roomState) {
@@ -119,6 +222,7 @@ export function resolveRoomHumanTakeoverView(
         isManual,
         isRunningListenerFault,
         isVisible: isCountdown || isManual || isRunningListenerFault,
+        ...capsuleFields,
         ...(roomState.pauseId ? { pauseId: roomState.pauseId } : {}),
         ...(isRunningListenerFault && roomState.faultStopToken
           ? { faultStopToken: roomState.faultStopToken }
@@ -165,6 +269,7 @@ export function resolveRoomHumanTakeoverView(
       isManual,
       isRunningListenerFault,
       isVisible: isCountdown || isManual || isRunningListenerFault,
+      ...capsuleFields,
       ...(roomPauseId ? { pauseId: roomPauseId } : {}),
       remainingMs: isCountdown ? ht.remainingMs : 0,
       ...(roomPaused && ht.lastInputKind
@@ -190,6 +295,7 @@ export function resolveRoomHumanTakeoverView(
     isManual,
     isRunningListenerFault,
     isVisible: isCountdown || isManual || isRunningListenerFault,
+    ...capsuleFields,
     ...(ht.paused && ht.pauseId ? { pauseId: ht.pauseId } : {}),
     ...(isRunningListenerFault && ht.faultStopToken
       ? { faultStopToken: ht.faultStopToken }
@@ -206,10 +312,10 @@ export function resolveRoomHumanTakeoverView(
 }
 
 /**
- * Determines whether the live human-takeover banner belongs to the currently
- * viewed room — either while paused for human input OR while actively running
- * in this room with input detection unavailable/degraded. Unrelated rooms and
- * snapshots lacking reliable room ownership never render cross-room controls.
+ * Determines whether the live human-takeover banner (or its post-takeover
+ * workaround hint capsule) belongs to the currently viewed room. Unrelated
+ * rooms and snapshots lacking reliable room ownership never render cross-room
+ * controls or capsules.
  */
 export function shouldShowHumanTakeoverBannerForRoom(
   snapshot: OpenKitchenSnapshot | null,
@@ -221,17 +327,19 @@ export function shouldShowHumanTakeoverBannerForRoom(
   if (!ht) return false;
 
   if (!roomId) {
-    return resolveRoomHumanTakeoverView(ht, undefined).isVisible;
+    const view = resolveRoomHumanTakeoverView(ht, undefined);
+    return view.isVisible || view.hasPendingCapsule;
   }
 
   const hasExplicitRoomOwnership = Boolean(
     ht.roomStates ||
     Array.isArray(ht.activeRoomIds) ||
-    Array.isArray(ht.pausedRoomIds),
+    Array.isArray(ht.pausedRoomIds) ||
+    ht.pendingCapsule?.roomId === roomId,
   );
   if (!hasExplicitRoomOwnership && !hasStrictMatchedRoomSession) {
     return false;
   }
   const view = resolveRoomHumanTakeoverView(ht, roomId);
-  return view.isVisible;
+  return view.isVisible || view.hasPendingCapsule;
 }

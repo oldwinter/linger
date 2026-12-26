@@ -153,6 +153,10 @@ type approvedDecisionOverride struct {
 // LocalAiController owns live volatile Privacy Airlock state and Compute Mesh
 // runtime controls inside the Local Computer Daemon.
 type LocalAiController struct {
+	// persistMu serializes disk-backed Privacy Airlock and org-policy mutations
+	// so fail-closed writes complete before committing to memory without holding
+	// mu during filesystem I/O. Lock ordering is always persistMu before mu.
+	persistMu             sync.Mutex
 	mu                    sync.RWMutex
 	computerID            string
 	stateDir              string
@@ -427,6 +431,8 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 	if c == nil {
 		return
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 	trimmed := strings.TrimSpace(stateDir)
 	c.mu.Lock()
 	c.stateDir = trimmed
@@ -484,21 +490,6 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 		c.gameMode.SetEnabled(*stored.GameModeEnabled)
 	}
 	c.mu.Unlock()
-}
-
-func (c *LocalAiController) persistAirlockConfigSnapshot(stateDir string, payload storedAirlockConfig) {
-	if strings.TrimSpace(stateDir) == "" {
-		return
-	}
-	encoded, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		slog.Warn("privacy_airlock.config_marshal_failed", "error", err)
-		return
-	}
-	encoded = append(encoded, '\n')
-	if err := privatefs.WriteFile(filepath.Join(stateDir, airlockConfigFileName), encoded, false); err != nil {
-		slog.Warn("privacy_airlock.config_persist_failed", "error", err)
-	}
 }
 
 func toPrivacyGlossaryEntries(entries []LocalAiGlossaryEntry) []privacy.GlossaryEntry {
@@ -1408,7 +1399,7 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 				return nil, errors.New("invalid set_game_mode payload")
 			}
 		}
-		return c.setGameMode(req.Enabled), nil
+		return c.setGameMode(req.Enabled)
 	case "airlock_status":
 		return c.airlockStatus(ctx), nil
 	case "update_policy":
@@ -1731,15 +1722,25 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 	}
 }
 
-func (c *LocalAiController) setGameMode(enabled bool) map[string]any {
+func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	c.mu.RLock()
+	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
+	c.mu.RUnlock()
+	enabledCopy := enabled
+	storedSnap.GameModeEnabled = &enabledCopy
+
+	if err := c.persistAirlockConfigSnapshot(stateDir, storedSnap); err != nil {
+		return nil, err
+	}
+
 	c.mu.Lock()
 	c.gameMode.SetEnabled(enabled)
 	resp := c.gameModeStatusLocked()
-	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	c.mu.Unlock()
-
-	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
-	return resp
+	return resp, nil
 }
 
 func (c *LocalAiController) gameModeStatusLocked() map[string]any {
@@ -1887,48 +1888,77 @@ func (c *LocalAiController) updatePolicyWithRegexRules(
 		sanitizedRegex = sanitizePolicyRegexRules(*regexRules)
 	}
 
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
 	if err := c.validatePersonalPolicyChangeLocked(mode, blockCats); err != nil {
 		c.mu.Unlock()
 		return nil, err
 	}
+	var mergedRegex []privacy.OrgRegexRule
+	nextRegexRules := append([]privacy.OrgRegexRule(nil), c.regexRules...)
 	if regexRules != nil {
 		if err := c.validatePersonalRegexRulesLocked(*regexRules); err != nil {
 			c.mu.Unlock()
 			return nil, err
 		}
 		orgRules := c.activeOrgRegexRulesLocked()
-		mergedRegex := mergeDaemonRegexRules(orgRules, sanitizedRegex)
+		mergedRegex = mergeDaemonRegexRules(orgRules, sanitizedRegex)
+		if _, err := privacy.CompileOrgRegexRules(mergedRegex); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		nextRegexRules = stripOrgCoveredRegexRules(orgRules, sanitizedRegex)
+	}
+	nextPolicy := c.policy
+	if c.policy.BlockCategories != nil {
+		nextPolicy.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
+	}
+	if mode != nil {
+		nextPolicy.Mode = strings.TrimSpace(*mode)
+	}
+	if blockCats != nil {
+		nextPolicy.BlockCategories = append([]string(nil), blockCats...)
+	}
+	if maxHigh != nil {
+		nextPolicy.MaxHighRiskBeforeBlock = *maxHigh
+	}
+	if classifierEngine != nil {
+		nextPolicy.ClassifierEngine = string(parsedEngine)
+		nextPolicy.LocalClassifierEnabled = parsedEngine == privacy.ClassifierEngineHotLLM
+	} else if localClassifier != nil {
+		nextPolicy.LocalClassifierEnabled = *localClassifier
+		if *localClassifier {
+			nextPolicy.ClassifierEngine = string(privacy.ClassifierEngineHotLLM)
+		} else {
+			nextPolicy.ClassifierEngine = string(privacy.ClassifierEngineL1Only)
+		}
+	}
+	engine := privacy.NormalizeClassifierEngine(nextPolicy.ClassifierEngine, nextPolicy.LocalClassifierEnabled)
+	nextPolicy.ClassifierEngine = string(engine)
+	nextPolicy.LocalClassifierEnabled = engine == privacy.ClassifierEngineHotLLM
+
+	stateDir := c.stateDir
+	storedSnap := buildAirlockConfigSnapshot(nextPolicy, c.glossary, nextRegexRules, c.gameMode.Status().Enabled)
+	c.mu.Unlock()
+
+	if err := c.persistAirlockConfigSnapshot(stateDir, storedSnap); err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if regexRules != nil {
 		if err := c.detector.SetRegexRules(mergedRegex); err != nil {
 			c.mu.Unlock()
 			return nil, err
 		}
-		c.regexRules = stripOrgCoveredRegexRules(orgRules, sanitizedRegex)
+		c.regexRules = nextRegexRules
 	}
-	if mode != nil {
-		c.policy.Mode = strings.TrimSpace(*mode)
-	}
-	if blockCats != nil {
-		c.policy.BlockCategories = append([]string(nil), blockCats...)
-	}
-	if maxHigh != nil {
-		c.policy.MaxHighRiskBeforeBlock = *maxHigh
-	}
-	if classifierEngine != nil {
-		c.policy.ClassifierEngine = string(parsedEngine)
-		c.policy.LocalClassifierEnabled = parsedEngine == privacy.ClassifierEngineHotLLM
-	} else if localClassifier != nil {
-		c.policy.LocalClassifierEnabled = *localClassifier
-		if *localClassifier {
-			c.policy.ClassifierEngine = string(privacy.ClassifierEngineHotLLM)
-		} else {
-			c.policy.ClassifierEngine = string(privacy.ClassifierEngineL1Only)
-		}
-	}
+	c.policy = nextPolicy
 	c.policyEngine.UpdateConfig(toPrivacyPolicyConfig(c.policy))
 	c.syncClassifierLocked()
 	onChange := c.onAirlockPolicyChange
-	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
 	resp := map[string]any{
 		"mode":                       c.policy.Mode,
 		"block_categories":           append([]string(nil), c.policy.BlockCategories...),
@@ -1939,28 +1969,54 @@ func (c *LocalAiController) updatePolicyWithRegexRules(
 	}
 	c.mu.Unlock()
 
-	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
 	if onChange != nil {
 		go onChange()
 	}
 	return resp, nil
 }
 
-func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) map[string]any {
+func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) (map[string]any, error) {
+	return c.updateGlossaryInternal(entries, false)
+}
+
+func (c *LocalAiController) updateGlossaryInternal(entries []LocalAiGlossaryEntry, enforceOrg bool) (map[string]any, error) {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
 	c.mu.Lock()
-	if entries == nil {
-		c.glossary = []LocalAiGlossaryEntry{}
+	var nextGlossary []LocalAiGlossaryEntry
+	if enforceOrg && c.enterprise != nil && c.enterprise.orgPolicy != nil {
+		org := c.enterprise.orgPolicy
+		proposed := toPrivacyGlossaryEntries(entries)
+		if err := privacy.ValidatePersonalGlossaryUpdate(org, proposed); err != nil {
+			var lockErr *privacy.OrgPolicyLockedError
+			if errors.As(err, &lockErr) {
+				c.enqueuePolicyViolationAuditLocked("glossary_downgrade_blocked", lockErr.Field, lockErr.Reason)
+			}
+			c.mu.Unlock()
+			return nil, err
+		}
+		nextGlossary = fromPrivacyGlossaryEntries(privacy.MergeGlossaryWithOrg(org, proposed))
+	} else if entries == nil {
+		nextGlossary = []LocalAiGlossaryEntry{}
 	} else {
-		c.glossary = append([]LocalAiGlossaryEntry(nil), entries...)
+		nextGlossary = append([]LocalAiGlossaryEntry(nil), entries...)
 	}
-	c.detector.SetGlossary(toPrivacyGlossaryEntries(c.glossary))
-	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
+	stateDir := c.stateDir
+	storedSnap := buildAirlockConfigSnapshot(c.policy, nextGlossary, c.regexRules, c.gameMode.Status().Enabled)
 	c.mu.Unlock()
 
-	c.persistAirlockConfigSnapshot(stateDir, storedSnap)
+	if err := c.persistAirlockConfigSnapshot(stateDir, storedSnap); err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	c.glossary = nextGlossary
+	c.detector.SetGlossary(toPrivacyGlossaryEntries(c.glossary))
+	c.mu.Unlock()
 	return map[string]any{
 		"entries": storedSnap.Glossary,
-	}
+	}, nil
 }
 
 func (c *LocalAiController) purgeVault(sessionID string) map[string]any {

@@ -706,10 +706,12 @@ describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace"
     );
 
     expect(
-      await screen.findByRole("button", { name: "Transcript" }),
+      await screen.findByRole("button", {
+        name: "Transcript for remote-codex",
+      }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Conversation" }),
+      screen.queryByRole("button", { name: /^Conversation/ }),
     ).not.toBeInTheDocument();
     unmount();
 
@@ -737,7 +739,9 @@ describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace"
     );
 
     expect(
-      await screen.findByRole("button", { name: "Conversation" }),
+      await screen.findByRole("button", {
+        name: "Conversation for local-codex",
+      }),
     ).toBeInTheDocument();
     localRender.unmount();
 
@@ -764,10 +768,12 @@ describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace"
     );
 
     expect(
-      await screen.findByRole("button", { name: "Transcript" }),
+      await screen.findByRole("button", {
+        name: "Transcript for remote-codex",
+      }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Conversation" }),
+      screen.queryByRole("button", { name: /^Conversation/ }),
     ).not.toBeInTheDocument();
     const actionsTrigger = await screen.findByRole("button", {
       name: "Pane actions",

@@ -8,7 +8,7 @@ import {
   Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -41,7 +41,16 @@ export interface LocalVaultSearchBoxProps {
   readonly compact?: boolean;
 }
 
-export function LocalVaultSearchBox({
+export function LocalVaultSearchBox(props: LocalVaultSearchBoxProps) {
+  return (
+    <LocalVaultSearchBoxBody
+      key={`${props.tenantId}:${props.computerId ?? "desktop"}`}
+      {...props}
+    />
+  );
+}
+
+function LocalVaultSearchBoxBody({
   tenantId,
   computerId,
   vaults,
@@ -59,6 +68,20 @@ export function LocalVaultSearchBox({
   const inputRef = useRef<HTMLInputElement>(null);
   const searchId = useRef(0);
   const searchingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchId.current += 1;
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const desktop = desktopLocalVaults();
   const safeVaults = filterLocalVaultStatuses(vaults);
@@ -87,25 +110,27 @@ export function LocalVaultSearchBox({
     const trimmed = query.trim();
     if (!trimmed || searchingRef.current || searching) return;
     searchingRef.current = true;
-    const id = ++searchId.current;
+    const requestId = ++searchId.current;
+    const capturedTenantId = tenantId;
+    const capturedComputerId = computerId;
     setSearching(true);
     setErrorText(null);
     try {
       const res = await searchMountedLocalVaults({
         client: client.api,
-        tenantId,
-        computerId,
+        tenantId: capturedTenantId,
+        computerId: capturedComputerId,
         query: trimmed,
         ...(selectedVaultId ? { vaultId: selectedVaultId } : {}),
         limit: compact ? 5 : 10,
       });
-      if (id === searchId.current) setResult(res);
+      if (!mountedRef.current || requestId !== searchId.current) return;
+      setResult(res);
     } catch (error) {
-      if (id === searchId.current) {
-        setErrorText(formatActionError(error, t));
-      }
+      if (!mountedRef.current || requestId !== searchId.current) return;
+      setErrorText(formatActionError(error, t));
     } finally {
-      if (id === searchId.current) {
+      if (mountedRef.current && requestId === searchId.current) {
         searchingRef.current = false;
         setSearching(false);
       }
@@ -306,8 +331,16 @@ export function LocalVaultSearchBox({
                             void writeClipboardText(
                               `${hit.vault_name}/${hit.rel_path}:L${String(hit.start_line)}`,
                             ).then(() => {
+                              if (!mountedRef.current) return;
                               setCopiedKey(key);
-                              setTimeout(() => setCopiedKey(null), 1500);
+                              if (copiedTimerRef.current !== null) {
+                                clearTimeout(copiedTimerRef.current);
+                              }
+                              copiedTimerRef.current = setTimeout(() => {
+                                copiedTimerRef.current = null;
+                                if (!mountedRef.current) return;
+                                setCopiedKey(null);
+                              }, 1500);
                             });
                           }}
                           size="compact"

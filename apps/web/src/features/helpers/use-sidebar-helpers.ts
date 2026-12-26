@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
 import {
@@ -190,6 +190,9 @@ export function useSidebarHelpers({
     staleTime: 0,
   });
 
+  const archiveInFlightRef = useRef(false);
+  const restoreInFlightRef = useRef(false);
+
   const archiveHelperMutation = useMutation({
     mutationFn: async (target: {
       agent: TeamHubTenantAgent;
@@ -207,6 +210,9 @@ export function useSidebarHelpers({
         roomId: target.room.id,
         tenantId,
       });
+    },
+    onSettled: () => {
+      archiveInFlightRef.current = false;
     },
     onSuccess: (_data, target) => {
       showToast({
@@ -247,6 +253,9 @@ export function useSidebarHelpers({
         });
       }
     },
+    onSettled: () => {
+      restoreInFlightRef.current = false;
+    },
     onSuccess: (_data, target) => {
       if (target.isArchivedAgent) {
         showToast({
@@ -257,6 +266,33 @@ export function useSidebarHelpers({
       setRestoreHelperTarget(null);
     },
   });
+
+  function cancelArchiveHelper() {
+    if (archiveInFlightRef.current || archiveHelperMutation.isPending) return;
+    archiveHelperMutation.reset();
+    setArchiveHelperTarget(null);
+  }
+
+  function confirmArchiveHelper(target: {
+    agent: TeamHubTenantAgent;
+    room: TeamHubRoomListItem;
+  }) {
+    if (archiveInFlightRef.current || archiveHelperMutation.isPending) return;
+    archiveInFlightRef.current = true;
+    archiveHelperMutation.mutate(target);
+  }
+
+  function cancelRestoreHelper() {
+    if (restoreInFlightRef.current || restoreHelperMutation.isPending) return;
+    restoreHelperMutation.reset();
+    setRestoreHelperTarget(null);
+  }
+
+  function confirmRestoreHelper(target: SidebarRestoreHelperTarget) {
+    if (restoreInFlightRef.current || restoreHelperMutation.isPending) return;
+    restoreInFlightRef.current = true;
+    restoreHelperMutation.mutate(target);
+  }
 
   const groupingScopeKey = `${accountId ?? "anon"}:${tenantId}`;
   const [helperGroupingState, setHelperGroupingState] = useState<{
@@ -331,7 +367,11 @@ export function useSidebarHelpers({
     archiveHelperTarget,
     archivePreviewQuery,
     archivedHelpersOpen,
+    cancelArchiveHelper,
+    cancelRestoreHelper,
     collapsedPurposeGroups,
+    confirmArchiveHelper,
+    confirmRestoreHelper,
     editEnabledRoutines,
     handleHelperGroupingChange,
     helperByActorId,

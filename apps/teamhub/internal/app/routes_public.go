@@ -664,6 +664,12 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/ops-canvas/queue-after/:ruleId", nil, session, a.cancelOpsCanvasQueueAfter),
 		route(http.MethodPut, "/v0/tenants/:tenantId/ops-canvas/layout", nil, session, a.putOpsCanvasLayout),
 		route(http.MethodGet, "/v0/tenants/:tenantId/ops-canvas/export.canvas", nil, session, a.exportOpsCanvasDocument),
+		route(http.MethodGet, "/v0/tenants/:tenantId/ops-canvas/handoff-wires", nil, session, a.listOpsCanvasHandoffWires),
+		route(http.MethodPost, "/v0/tenants/:tenantId/ops-canvas/handoff-wires", httpapi.CreateOpsCanvasHandoffWireParams{}, a.rejectJSONNUL(64<<10), session, a.createOpsCanvasHandoffWire),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/ops-canvas/handoff-wires/:wireId", nil, a.rejectJSONNUL(64<<10), session, a.updateOpsCanvasHandoffWire),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/ops-canvas/handoff-wires/:wireId", nil, session, a.deleteOpsCanvasHandoffWire),
+		route(http.MethodPost, "/v0/tenants/:tenantId/ops-canvas/handoff-wires/:wireId/approve", nil, a.rejectJSONNUL(64<<10), session, a.approveOpsCanvasHandoffWire),
+		route(http.MethodPost, "/v0/tenants/:tenantId/ops-canvas/handoff-wires/:wireId/reject", nil, a.rejectJSONNUL(64<<10), session, a.rejectOpsCanvasHandoffWire),
 		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),
