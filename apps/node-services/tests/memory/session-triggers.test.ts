@@ -997,4 +997,91 @@ describe("source-triggered Sessionly", () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(store.pending.size).toBe(0);
   });
+
+  it("serializes poll dispatch through keyLane so concurrent enqueueRecording is never overwritten or dropped by stale pending v1", async () => {
+    const v1: SessionTriggerTarget = {
+      ...target("09:50", "msg_v1"),
+      recordingId: "capture_race_v1_v2",
+      version: "v1:hash",
+    };
+    const v2: SessionTriggerTarget = {
+      ...target("10:00", "msg_v2"),
+      recordingId: "capture_race_v1_v2",
+      version: "v2:hash",
+    };
+    const key = sessionTriggerTargetKey(v1);
+    store.cursor = {
+      activatedAt: at("09:00:00").toISOString(),
+      scannedAt: at("09:55:00").toISOString(),
+    };
+    store.pending.set(key, {
+      target: v1,
+      attempts: 1,
+      nextAttemptAt: at("09:55:00").toISOString(),
+      started: false,
+    });
+
+    const saveOrder: Array<{
+      version: string;
+      attempts: number;
+      started?: boolean;
+    }> = [];
+    const originalSave = store.savePending.bind(store);
+    vi.spyOn(store, "savePending").mockImplementation(async (k, pending) => {
+      saveOrder.push({
+        version: pending.target.version,
+        attempts: pending.attempts,
+        started: pending.started,
+      });
+      await originalSave(k, pending);
+    });
+
+    let prepareEntered!: () => void;
+    const onPrepareEntered = new Promise<void>((resolve) => {
+      prepareEntered = resolve;
+    });
+    let releasePrepare!: () => void;
+    const prepareGate = new Promise<void>((resolve) => {
+      releasePrepare = resolve;
+    });
+
+    const executedVersions: string[] = [];
+    const run = vi.fn(async (_input, period) => {
+      executedVersions.push(period);
+    });
+    const monitor = new SessionTriggerMonitor(root, store, run, async () => []);
+
+    // Start enqueueRecording(v2) which enters #keyLane(key) and suspends inside prepare().
+    const enqueuePromise = monitor.enqueueRecording(
+      v2,
+      at("10:00:05"),
+      async () => {
+        prepareEntered();
+        await prepareGate;
+        return "enqueue";
+      },
+    );
+    await onPrepareEntered;
+
+    // While enqueueRecording(v2) holds #keyLane(key), poll() fires at 10:00:00 (when v1 was due, v2 is at 10:00:05).
+    const pollPromise = monitor.poll(at("10:00:00"));
+    await Promise.resolve();
+    releasePrepare();
+    await Promise.all([enqueuePromise, pollPromise]);
+    await monitor.idle();
+
+    // v1 must never have executed, overwritten v2, or deleted the key.
+    expect(executedVersions).toEqual([]);
+    expect(saveOrder).toEqual([
+      { version: "v2:hash", attempts: 0, started: undefined },
+    ]);
+    expect(store.pending.get(key)?.target.version).toBe("v2:hash");
+    expect(store.pending.get(key)?.attempts).toBe(0);
+
+    // At 10:00:05, poll() runs v2 cleanly.
+    await monitor.poll(at("10:00:05"));
+    await monitor.idle();
+    expect(executedVersions).toEqual([`${key}:v2:hash`]);
+    expect(store.pending.size).toBe(0);
+  });
 });

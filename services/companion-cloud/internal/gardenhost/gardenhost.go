@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,10 @@ const (
 
 	verifyTokenPrefix = "linger-garden-verify="
 	txtRecordPrefix   = "_linger-garden."
+
+	// MaxGardenFiles bounds the number of static files in a single garden
+	// bundle to prevent zero-byte file-count and manifest-bloat DoS.
+	MaxGardenFiles = 2000
 )
 
 var (
@@ -44,6 +49,7 @@ var (
 	ErrInvalidAssetPath     = errors.New("invalid or unsafe asset path")
 	ErrEmptyBundle          = errors.New("garden bundle contains no files")
 	ErrBundleTooLarge       = errors.New("garden bundle exceeds size limit")
+	ErrTooManyFiles         = errors.New("garden bundle exceeds maximum file count")
 	ErrInvalidCustomDomain  = errors.New("invalid custom domain")
 	ErrDomainTaken          = errors.New("custom domain is already claimed")
 	ErrDomainNotConfigured  = errors.New("custom domain is not configured on this garden")
@@ -256,6 +262,9 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	if len(req.Files) == 0 {
 		return nil, ErrEmptyBundle
 	}
+	if len(req.Files) > MaxGardenFiles {
+		return nil, ErrTooManyFiles
+	}
 	version := strings.TrimSpace(req.Version)
 	if version == "" {
 		version = fmt.Sprintf("v-%d", s.now().UTC().UnixNano())
@@ -331,14 +340,29 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		}
 	}
 
+	relID, err := randomHexID("rel_")
+	if err != nil {
+		return nil, err
+	}
+
 	manifest := make(map[string]manifestEntry, len(assets))
 	writtenKeys := make([]string, 0, len(assets))
+	newKeySet := make(map[string]struct{}, len(assets))
+	cleanupWritten := func() {
+		for _, k := range writtenKeys {
+			_ = s.blobs.Delete(ctx, k)
+		}
+	}
 	for _, a := range assets {
-		key := fmt.Sprintf("gardens/%s/%s/%s", gardenID, version, a.cleanPath)
+		// Scope every publish attempt under a unique release ID so a failed
+		// republish rollback can never overwrite or delete a live release's blobs.
+		key := fmt.Sprintf("gardens/%s/%s/%s/%s", gardenID, version, relID, a.cleanPath)
 		if err := s.blobs.Put(ctx, key, a.data); err != nil {
+			cleanupWritten()
 			return nil, fmt.Errorf("store garden asset %q: %w", a.cleanPath, err)
 		}
 		writtenKeys = append(writtenKeys, key)
+		newKeySet[key] = struct{}{}
 		manifest[a.cleanPath] = manifestEntry{
 			StorageKey:  key,
 			ContentType: a.contentType,
@@ -348,13 +372,11 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	}
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
+		cleanupWritten()
 		return nil, err
 	}
 
-	relID, err := randomHexID("rel_")
-	if err != nil {
-		return nil, err
-	}
+	var prevManifestJSON string
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
 		if quota.StorageQuotaBytes >= 0 {
@@ -372,6 +394,15 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 			if usedGardenBytes+totalBytes > quota.StorageQuotaBytes {
 				return ErrStorageQuotaExceeded
 			}
+		}
+		var existingManifest sql.NullString
+		if qErr := tx.QueryRow(ctx,
+			`SELECT manifest_json FROM garden_releases WHERE garden_id = ? AND version = ?`,
+			gardenID, version,
+		).Scan(&existingManifest); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		} else if existingManifest.Valid {
+			prevManifestJSON = existingManifest.String
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO garden_releases (id, garden_id, version, manifest_json, total_bytes, file_count, created_at)
@@ -394,10 +425,22 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return err
 	})
 	if err != nil {
-		for _, k := range writtenKeys {
-			_ = s.blobs.Delete(ctx, k)
-		}
+		cleanupWritten()
 		return nil, err
+	}
+
+	if prevManifestJSON != "" {
+		var prevManifest map[string]manifestEntry
+		if unmarshalErr := json.Unmarshal([]byte(prevManifestJSON), &prevManifest); unmarshalErr == nil {
+			for _, entry := range prevManifest {
+				if entry.StorageKey == "" {
+					continue
+				}
+				if _, stillUsed := newKeySet[entry.StorageKey]; !stillUsed {
+					_ = s.blobs.Delete(ctx, entry.StorageKey)
+				}
+			}
+		}
 	}
 
 	summary, err := s.getGardenSummary(ctx, userID, slug)
@@ -960,7 +1003,7 @@ func (s *Service) writeGardenError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusPaymentRequired, "PLAN_UPGRADE_REQUIRED", err.Error())
 	case errors.Is(err, ErrStorageQuotaExceeded):
 		httpx.WriteError(w, http.StatusPaymentRequired, "STORAGE_QUOTA_EXCEEDED", err.Error())
-	case errors.Is(err, ErrBundleTooLarge):
+	case errors.Is(err, ErrBundleTooLarge), errors.Is(err, ErrTooManyFiles):
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BUNDLE_TOO_LARGE", err.Error())
 	case errors.Is(err, ErrSlugTaken):
 		httpx.WriteError(w, http.StatusConflict, "SLUG_TAKEN", err.Error())
@@ -1207,11 +1250,29 @@ func unpackZipBundle(zipBytes []byte, maxTotal int64) ([]PublishFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
-	files := make([]PublishFile, 0, len(zr.File))
+	const maxZipEntries = MaxGardenFiles * 2
+	if len(zr.File) > maxZipEntries {
+		return nil, ErrTooManyFiles
+	}
+	capHint := len(zr.File)
+	if capHint > MaxGardenFiles {
+		capHint = MaxGardenFiles
+	}
+	files := make([]PublishFile, 0, capHint)
 	var total int64
 	for _, f := range zr.File {
+		mode := f.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: symlink entry %q is not allowed", ErrInvalidAssetPath, f.Name)
+		}
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if !mode.IsRegular() {
+			return nil, fmt.Errorf("%w: non-regular entry %q is not allowed", ErrInvalidAssetPath, f.Name)
+		}
+		if len(files) >= MaxGardenFiles {
+			return nil, ErrTooManyFiles
 		}
 		cleanPath, err := sanitizeAssetPath(f.Name)
 		if err != nil {

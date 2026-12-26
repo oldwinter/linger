@@ -138,6 +138,18 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
     await expect(openWithXdg(linkedDir, { command })).rejects.toThrow(
       /non-directory/i,
     );
+    // #2605: trailing slashes must not let POSIX lstat dereference a symlink directory.
+    await expect(openWithXdg(`${linkedDir}/`, { command })).rejects.toThrow(
+      /non-directory/i,
+    );
+    await expect(openWithXdg(`${linkedDir}///`, { command })).rejects.toThrow(
+      /non-directory/i,
+    );
+    await expect(openWithXdg(`${linkedDir}/./`, { command })).rejects.toThrow(
+      /non-directory/i,
+    );
+    expect(sanitizeXdgTarget(`${subDir}/`)).toBe(subDir);
+    expect(sanitizeXdgTarget("/")).toBe("/");
 
     const cleanEnv = sanitizeXdgEnv({
       PATH: "/usr/bin:/bin",

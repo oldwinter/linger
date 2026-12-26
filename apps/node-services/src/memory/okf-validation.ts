@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import {
   normalizeOkfMarkdown,
   validateOkfDocument,
@@ -69,7 +71,9 @@ function collectMemoryMarkdownValidation(
   fields?: Record<string, unknown>;
   issues: OkfIssue[];
 } {
-  const normalizedPath = relativePath.replaceAll("\\", "/");
+  const normalizedPath = path.posix.normalize(
+    relativePath.replaceAll("\\", "/"),
+  );
   if (!normalizedPath.endsWith(".md")) {
     return { content, issues: [] };
   }

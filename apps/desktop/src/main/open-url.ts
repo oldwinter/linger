@@ -207,7 +207,10 @@ export const sanitizeXdgTarget = (target: string): string => {
     if (!isSafePosixDirectoryTarget(target)) {
       throw new Error("Refusing unsafe local xdg-open path");
     }
-    return path.posix.normalize(target);
+    const normalized = path.posix.normalize(target);
+    return normalized.length > 1
+      ? normalized.replace(/\/+$/u, "") || "/"
+      : normalized;
   }
   const safeUrl = sanitizeExternalUrl(target);
   if (!safeUrl) {
@@ -228,11 +231,15 @@ export const openWithXdg = async (
 ): Promise<void> => {
   let safeTarget = sanitizeXdgTarget(url);
   if (safeTarget.startsWith("/")) {
-    const info = await lstat(safeTarget);
+    const statPath =
+      safeTarget.length > 1
+        ? safeTarget.replace(/\/+$/u, "") || "/"
+        : safeTarget;
+    const info = await lstat(statPath);
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error("Refusing non-directory local xdg-open target");
     }
-    const resolved = await realpath(safeTarget);
+    const resolved = await realpath(statPath);
     safeTarget = sanitizeXdgTarget(resolved);
   }
   const waitMs =

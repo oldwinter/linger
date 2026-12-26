@@ -13,6 +13,7 @@ import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  assertOptionalBooleanField,
   assertOptionalRecordModelId,
   assertSafeLedgerPaths,
   assertValidMonthYear,
@@ -916,6 +917,19 @@ export class SavingsLedger {
     ) {
       throw new Error("Token usage counts must be finite numbers");
     }
+    if (
+      entry.inputTokens < 0 ||
+      entry.outputTokens < 0 ||
+      (entry.cachedInputTokens !== undefined && entry.cachedInputTokens < 0) ||
+      (entry.cacheWriteTokens !== undefined && entry.cacheWriteTokens < 0)
+    ) {
+      throw new Error("Token usage counts must be non-negative");
+    }
+    const escalatedFromLocal =
+      assertOptionalBooleanField(
+        entry.escalatedFromLocal,
+        "escalatedFromLocal",
+      ) ?? false;
     assertOptionalRecordModelId(
       entry.referenceCloudModelId,
       "referenceCloudModelId",
@@ -984,7 +998,7 @@ export class SavingsLedger {
           counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
         } else {
           counters.cloudCalls = saturatingAddSafeInt(counters.cloudCalls, 1);
-          if (entry.escalatedFromLocal) {
+          if (escalatedFromLocal) {
             counters.escalatedCalls = saturatingAddSafeInt(
               counters.escalatedCalls,
               1,
@@ -1023,7 +1037,7 @@ export class SavingsLedger {
         output_tokens: outputTokens,
         reference_model: rate.modelId,
         equivalent_usd: equivUsd,
-        escalated: entry.escalatedFromLocal === true,
+        escalated: escalatedFromLocal,
       });
 
       return this.getSnapshot(monthKey);

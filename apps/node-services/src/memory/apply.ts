@@ -327,11 +327,11 @@ async function readOptionalTextFile(filePath: string): Promise<string | null> {
 }
 
 function normalizeMemoryPath(relativePath: string): string {
-  return path.normalize(relativePath).split(path.sep).join("/");
+  return path.posix.normalize(relativePath.replaceAll("\\", "/"));
 }
 
 function shouldSkipMemoryPath(relativePath: string): boolean {
-  const parts = path.normalize(relativePath).split(path.sep);
+  const parts = normalizeMemoryPath(relativePath).split("/");
   if (parts.length < 4 || parts[1] !== "evidence") {
     return false;
   }

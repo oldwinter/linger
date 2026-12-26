@@ -89,8 +89,19 @@ export const isSafeSubframeUrl = (rawUrl: string): boolean => {
   }
 };
 
-export const isAboutSrcdocUrl = (url: string | undefined): boolean =>
-  typeof url === "string" && url.trim().toLowerCase() === "about:srcdoc";
+export const isAboutSrcdocUrl = (url: string | undefined): boolean => {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "about:" && parsed.pathname.toLowerCase() === "srcdoc"
+    );
+  } catch {
+    return false;
+  }
+};
 
 export const isSandboxedFragmentFrame = (
   frame?: { readonly url?: string; readonly name?: string } | null,

@@ -133,17 +133,43 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
+const LOCAL_ONLY_PATH_RE = /^\/v0\/local(?:\/|$)/iu;
+const FORBIDDEN_RAW_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00)/iu;
+const FORBIDDEN_DECODED_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00|2e)/iu;
+
+function hasDotSegment(pathValue: string): boolean {
+  return pathValue
+    .split("/")
+    .some((segment) => segment === "." || segment === "..");
+}
+
 function isLocalOnlyPath(rawUrl = "/"): boolean {
   if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
     return true;
   }
+  const rawPath = rawUrl.split(/[?#]/u, 1)[0] ?? "/";
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.startsWith("//") ||
+    rawPath.includes("\\") ||
+    FORBIDDEN_RAW_PATH_ESCAPES_RE.test(rawPath) ||
+    hasDotSegment(rawPath) ||
+    LOCAL_ONLY_PATH_RE.test(posix.normalize(rawPath))
+  ) {
+    return true;
+  }
   try {
-    const decoded = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
-    if (!decoded.startsWith("/") || decoded.startsWith("//")) {
+    const decoded = decodeURIComponent(rawPath);
+    if (
+      !decoded.startsWith("/") ||
+      decoded.startsWith("//") ||
+      decoded.includes("\\") ||
+      FORBIDDEN_DECODED_PATH_ESCAPES_RE.test(decoded) ||
+      hasDotSegment(decoded)
+    ) {
       return true;
     }
-    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
-    return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
+    return LOCAL_ONLY_PATH_RE.test(posix.normalize(decoded));
   } catch {
     return true;
   }

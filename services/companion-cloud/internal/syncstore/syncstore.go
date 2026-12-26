@@ -347,7 +347,10 @@ func (s *Service) ListVaults(ctx context.Context, userID string) ([]VaultSummary
 	return out, rows.Err()
 }
 
-const missingBlobsChunkSize = 500
+const (
+	missingBlobsChunkSize = 500
+	maxCommitBlobRefs     = 2000
+)
 
 func buildMissingBlobsQuery(count int) string {
 	var b strings.Builder
@@ -591,9 +594,16 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 	if deviceID == "" {
 		deviceID = defaultDeviceID
 	}
-	blobRefs := req.BlobRefs
-	if blobRefs == nil {
-		blobRefs = []string{}
+	if len(req.BlobRefs) > maxCommitBlobRefs {
+		return nil, false, fmt.Errorf("%w: blob_refs exceeds maximum of %d", ErrInvalidIdentifier, maxCommitBlobRefs)
+	}
+	blobRefs := make([]string, 0, len(req.BlobRefs))
+	for _, rawRef := range req.BlobRefs {
+		ref := strings.TrimSpace(rawRef)
+		if !isSafeID(ref) {
+			return nil, false, fmt.Errorf("%w: blob_ref", ErrInvalidIdentifier)
+		}
+		blobRefs = append(blobRefs, ref)
 	}
 	blobRefsBytes, err := json.Marshal(blobRefs)
 	if err != nil {
@@ -609,7 +619,7 @@ func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDev
 
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339Nano)
-	commitSize := int64(len(ciphertext) + len(snapshotMetaStr))
+	commitSize := int64(len(ciphertext) + len(snapshotMetaStr) + len(blobRefsBytes))
 
 	var (
 		record     *CommitRecord
@@ -918,11 +928,16 @@ func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]
 	return out, rows.Err()
 }
 
-// GetSnapshot returns a single encrypted snapshot manifest by ID.
+// GetSnapshot returns a single non-expired encrypted snapshot manifest by ID.
 func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID string) (*SnapshotRecord, error) {
+	if !isSafeID(snapshotID) {
+		return nil, fmt.Errorf("%w: snapshot_id", ErrInvalidIdentifier)
+	}
 	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
 		return nil, err
 	}
+	now := s.now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
 	var (
 		rec          SnapshotRecord
 		expires      sql.NullString
@@ -937,8 +952,8 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
 		 FROM sync_snapshots s
 		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
-		 WHERE s.vault_id = ? AND s.snapshot_id = ?`,
-		vaultID, snapshotID,
+		 WHERE s.vault_id = ? AND s.snapshot_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)`,
+		vaultID, snapshotID, nowStr,
 	).Scan(
 		&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
 		&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
@@ -951,6 +966,9 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		return nil, err
 	}
 	if expires.Valid {
+		if expTime, parseErr := time.Parse(time.RFC3339Nano, expires.String); parseErr == nil && !expTime.After(now) {
+			return nil, ErrSnapshotNotFound
+		}
 		rec.ExpiresAt = expires.String
 	}
 	if parentID.Valid {

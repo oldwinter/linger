@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -414,5 +415,91 @@ func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
 	vaultsB := getVaults(userB.AccessToken)
 	if len(vaultsB) != 1 || vaultsB[0].VaultID != "cmpv_user_b" {
 		t.Fatalf("user B vaults = %+v, want only cmpv_user_b", vaultsB)
+	}
+}
+
+func TestAppendCommitBillsBlobRefsAndGetSnapshotEnforcesExpiry(t *testing.T) {
+	ctx := context.Background()
+	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 1024)
+	baseNow := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	syncSvc.SetClock(func() time.Time { return baseNow })
+
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "chaos-sync@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	vaultID := "vault_quota_exp_01"
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+		HeaderVersion:        1,
+		WrappedVMKPassphrase: "w",
+		WrappedVMKRecovery:   "r",
+		KeyCheck:             "k",
+	}); err != nil {
+		t.Fatalf("put header: %v", err)
+	}
+
+	// 1. Oversized/malformed blob_ref entry must be rejected (never persisted unvalidated).
+	if _, _, err := syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, vaultID, AppendCommitRequest{
+		ExpectedParentCommitID: "",
+		CommitID:               "cmt_bad_ref",
+		CiphertextCommit:       "AAAA",
+		BlobRefs:               []string{strings.Repeat("a", 1024*1024)},
+	}); !errors.Is(err, ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for 1 MiB blob_ref, got %v", err)
+	}
+
+	// 2. Valid blob_refs whose serialized blob_refs_json exceeds the 1024B quota must fail with ErrStorageQuotaExceeded.
+	largeValidRefs := make([]string, 30)
+	for i := range largeValidRefs {
+		largeValidRefs[i] = strings.Repeat("b", 60) + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+	}
+	if _, _, err := syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, vaultID, AppendCommitRequest{
+		ExpectedParentCommitID: "",
+		CommitID:               "cmt_refs_over_quota",
+		CiphertextCommit:       "AAAA",
+		BlobRefs:               largeValidRefs,
+	}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("expected ErrStorageQuotaExceeded for valid blob_refs exceeding quota, got %v", err)
+	}
+
+	// 3. Valid small commit bills blob_refs_json bytes into SizeBytes.
+	rec, _, err := syncSvc.AppendCommit(ctx, reg.User.ID, config.PlanFree, reg.Device.ID, vaultID, AppendCommitRequest{
+		ExpectedParentCommitID: "",
+		CommitID:               "cmt_small_1",
+		CiphertextCommit:       "AAAA",
+		BlobRefs:               []string{"blob_ref_0001", "blob_ref_0002"},
+	})
+	if err != nil {
+		t.Fatalf("append small commit: %v", err)
+	}
+	wantMinSize := int64(len("AAAA") + len(`["blob_ref_0001","blob_ref_0002"]`))
+	if rec.SizeBytes < wantMinSize {
+		t.Fatalf("commit SizeBytes = %d, want >= %d (must bill blob_refs_json)", rec.SizeBytes, wantMinSize)
+	}
+
+	// 4. GetSnapshot must enforce expires_at > now consistently with ListSnapshots (even before PruneExpiredSnapshots runs).
+	snap, err := syncSvc.CreateSnapshot(ctx, reg.User.ID, config.PlanFree, vaultID, CreateSnapshotRequest{
+		ServerSeq:          1,
+		CommitID:           "cmt_small_1",
+		ManifestCiphertext: "secret-manifest",
+	})
+	if err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	if got, err := syncSvc.GetSnapshot(ctx, reg.User.ID, vaultID, snap.SnapshotID); err != nil || got.ManifestCiphertext != "secret-manifest" {
+		t.Fatalf("active GetSnapshot failed: got=%+v err=%v", got, err)
+	}
+
+	// Advance clock +30 days past free plan's 7-day retention without pruning.
+	syncSvc.SetClock(func() time.Time { return baseNow.Add(30 * 24 * time.Hour) })
+	listed, err := syncSvc.ListSnapshots(ctx, reg.User.ID, vaultID)
+	if err != nil || len(listed) != 0 {
+		t.Fatalf("ListSnapshots after +30d = %d (%v), want 0", len(listed), err)
+	}
+	if got, err := syncSvc.GetSnapshot(ctx, reg.User.ID, vaultID, snap.SnapshotID); !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("expired GetSnapshot returned got=%+v err=%v, want ErrSnapshotNotFound", got, err)
 	}
 }

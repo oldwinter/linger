@@ -30,10 +30,10 @@ export function resolveMemoryOutputPath(
   dataRoot: string,
   relativePath: string,
 ): string {
-  if (path.isAbsolute(relativePath)) {
+  const normalized = relativePath.replaceAll("\\", "/");
+  if (path.isAbsolute(relativePath) || normalized.startsWith("/")) {
     throw new Error(`Memory output path must be relative: ${relativePath}`);
   }
-  const normalized = relativePath.replaceAll("\\", "/");
   const [agentId, ...segments] = normalized.split("/");
   if (
     !agentId ||

@@ -9,11 +9,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCompanionLocalAsrRelayUrl,
   COMPANION_LOCAL_ASR_PATH,
+  COMPANION_LOCAL_ASR_PREFIX,
+  COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX,
   CompanionLocalAsrUnavailableError,
   handleCompanionLocalAsrRequest,
   resolveCompanionLocalAsrEnv,
   type CompanionLocalAsrRequest,
 } from "../../src/voice/companion-asr-relay.js";
+import { normalizeLoopbackAsrEndpointUrl } from "../../src/voice/voice-hardening-lingerx.js";
 
 const tempDirs: string[] = [];
 
@@ -288,6 +291,40 @@ describe("companion-asr-relay", () => {
       await new Promise<void>((resolve) =>
         mockAsrServer.close(() => resolve()),
       );
+    }
+  });
+
+  it("blocks double-slash, percent-encoded, and raw self-recursion bypasses in ASR loopback guards (#2522)", () => {
+    expect(
+      normalizeLoopbackAsrEndpointUrl(
+        "http://127.0.0.1:48210//internal/v1/voice-companion/local-asr/tok/v1/audio/transcriptions",
+        COMPANION_LOCAL_ASR_PREFIX,
+        COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX,
+      ),
+    ).toBeNull();
+    expect(
+      normalizeLoopbackAsrEndpointUrl(
+        "http://127.0.0.1:48210/%69nternal/v1/voice-companion/local-asr/tok/v1/audio/transcriptions",
+        COMPANION_LOCAL_ASR_PREFIX,
+        COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX,
+      ),
+    ).toBeNull();
+
+    for (const selfLoopUrl of [
+      "http://127.0.0.1:48210/internal/v1/voice-companion/local-asr/tok-old/v1/audio/transcriptions",
+      "http://127.0.0.1:48210//internal/v1/voice-companion/local-asr/tok-old/v1/audio/transcriptions",
+      "http://127.0.0.1:48210/%69nternal/v1/voice-companion/local-asr/tok-old/v1/audio/transcriptions",
+    ]) {
+      expect(
+        resolveCompanionLocalAsrEnv({
+          httpUrl: "http://127.0.0.1:48210",
+          token: "tok-new",
+          environment: { VOICE_LOCAL_ASR_URL: selfLoopUrl },
+        }),
+      ).toEqual({
+        VOICE_LOCAL_ASR_URL:
+          "http://127.0.0.1:48210/internal/v1/voice-companion/local-asr/tok-new/v1/audio/transcriptions",
+      });
     }
   });
 });
