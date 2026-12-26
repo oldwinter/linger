@@ -100,6 +100,7 @@ export function ActionMenu({
   separatorClassName = "-mx-1 my-0.5 border-t border-border/60",
   trigger = <Icon icon={MoreHorizontalIcon} size={16} />,
   triggerTestId,
+  "data-voice-readonly": triggerVoiceReadonly,
   "data-voice-risk": triggerVoiceRisk,
 }: {
   /** Optional viewport coordinates (e.g. from right-click) overriding the trigger rect. */
@@ -147,6 +148,7 @@ export function ActionMenu({
   separatorClassName?: string;
   trigger?: ReactNode;
   triggerTestId?: string;
+  "data-voice-readonly"?: "";
   /** What Voice Mode risks by clicking the trigger, as `data-voice-risk`. */
   "data-voice-risk"?: "confirm" | "never";
 }) {
@@ -565,6 +567,7 @@ export function ActionMenu({
           aria-label={label}
           className={buttonClassName}
           data-testid={triggerTestId}
+          data-voice-readonly={triggerVoiceReadonly}
           data-voice-risk={triggerVoiceRisk}
           onPointerEnter={(event) => {
             if (!openOnHover || event.pointerType === "touch") return;
