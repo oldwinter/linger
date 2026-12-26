@@ -10,12 +10,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 const (
 	maxSignatureHeaderBytes  = 4096
 	maxLinearExtractedLabels = 64
+	maxPercentDecodeRounds   = 3
+	minInt64AsFloat64        = -0x1p63 // -9223372036854775808, exact in IEEE-754 float64
+	maxInt64BoundF64         = 0x1p63  // +9223372036854775808, strictly greater than math.MaxInt64
 )
 
 var (
@@ -25,6 +29,7 @@ var (
 	secretURLCredentialsPattern  = regexp.MustCompile(`(?i)://[^\s/@:]+:[^\s/@]+@[^\s/]+`)
 	secretBearerMultilinePattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])bearer[ \t\r\n]+[a-z0-9._~+/=-]{8,}`)
 	secretWebhookIDLoosePattern  = regexp.MustCompile(`(?i)(?:^|[^0-9a-f])wh_[0-9a-f]{16,32}(?:$|[^0-9a-f])`)
+	secretWebhookIDSplitPattern  = regexp.MustCompile(`(?i)(?:^|[^0-9a-f])w *h *_ *(?:[0-9a-f] *){16,32}(?:$|[^0-9a-f])`)
 )
 
 // hasOversizedSignatureHeader fails closed in O(1) before cryptographic header
@@ -69,9 +74,23 @@ func hasOversizedSignatureHeader(adapter Adapter, headers http.Header) bool {
 
 // cloneExpandedValue deep-clones nested maps and slices up to maxPayloadJSONDepth
 // so read-only dry-run expansion never aliases or mutates caller-owned summaries.
+// Beyond maxPayloadJSONDepth, composite containers are replaced with fresh
+// truncation sentinels (matching trimMap/trimValue) rather than returning an alias.
 func cloneExpandedValue(v any, depth int) any {
 	if depth > maxPayloadJSONDepth {
-		return v
+		switch v.(type) {
+		case nil, string, bool,
+			int, int8, int16, int32, int64,
+			uint, uint8, uint16, uint32, uint64,
+			float32, float64, json.Number:
+			return v
+		case map[string]any:
+			return map[string]any{"_truncated": true}
+		case []any:
+			return []any{"[truncated]"}
+		default:
+			return "[truncated]"
+		}
 	}
 	switch x := v.(type) {
 	case map[string]any:
@@ -235,9 +254,166 @@ func containsExtendedSecretPatterns(cleaned string) bool {
 		secretBearerMultilinePattern.MatchString(cleaned)
 }
 
+func fromHexByte(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// decodePercentBounded performs at most maxPercentDecodeRounds lenient
+// percent-decoding passes without failing on malformed '%' sequences. Each
+// decoded '%XX' replaces 3 bytes with at most 1 byte so output never expands.
+func decodePercentBounded(raw string) string {
+	cur := sanitizeWebhookString(raw)
+	for range maxPercentDecodeRounds {
+		if !strings.ContainsRune(cur, '%') {
+			break
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		changed := false
+		for i := 0; i < len(cur); {
+			if cur[i] == '%' && i+2 < len(cur) {
+				if hi, okHi := fromHexByte(cur[i+1]); okHi {
+					if lo, okLo := fromHexByte(cur[i+2]); okLo {
+						decoded := (hi << 4) | lo
+						if decoded != 0 {
+							b.WriteByte(decoded)
+						}
+						i += 3
+						changed = true
+						continue
+					}
+				}
+			}
+			b.WriteByte(cur[i])
+			i++
+		}
+		if !changed {
+			break
+		}
+		cur = sanitizeWebhookString(b.String())
+	}
+	return cur
+}
+
+func normalizeWhitespaceToSpace(s string) string {
+	if s == "" {
+		return ""
+	}
+	needsMap := false
+	for _, r := range s {
+		if r != ' ' && (unicode.IsSpace(r) || unicode.IsControl(r)) {
+			needsMap = true
+			break
+		}
+	}
+	if !needsMap {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func stripWhitespaceAndControls(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasStrippable := false
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			hasStrippable = true
+			break
+		}
+	}
+	if !hasStrippable {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func containsWebhookIDMaterial(raw string) bool {
 	cleaned := sanitizeWebhookString(raw)
-	return secretWebhookIDPattern.MatchString(cleaned) || secretWebhookIDLoosePattern.MatchString(cleaned)
+	if secretWebhookIDPattern.MatchString(cleaned) || secretWebhookIDLoosePattern.MatchString(cleaned) {
+		return true
+	}
+	decoded := decodePercentBounded(cleaned)
+	if decoded != cleaned && (secretWebhookIDPattern.MatchString(decoded) || secretWebhookIDLoosePattern.MatchString(decoded)) {
+		return true
+	}
+	spaced := normalizeWhitespaceToSpace(decoded)
+	return secretWebhookIDSplitPattern.MatchString(spaced)
+}
+
+func containsIngestPathMaterial(raw string) bool {
+	cleaned := sanitizeWebhookString(raw)
+	if matchIngestPathCandidate(cleaned) {
+		return true
+	}
+	decoded := decodePercentBounded(cleaned)
+	if decoded != cleaned && matchIngestPathCandidate(decoded) {
+		return true
+	}
+	compact := stripWhitespaceAndControls(decoded)
+	if compact != decoded && matchIngestPathCandidate(compact) {
+		return true
+	}
+	return false
+}
+
+func matchIngestPathCandidate(s string) bool {
+	if s == "" {
+		return false
+	}
+	if secretIngestPathPattern.MatchString(s) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "/hooks/v1/") || strings.Contains(lower, "/v0/webhooks/ingest/")
+}
+
+func containsNormalizedToken(value, secretToken string) bool {
+	cleanedToken := strings.ToLower(strings.TrimSpace(sanitizeWebhookString(secretToken)))
+	if cleanedToken == "" || value == "" {
+		return false
+	}
+	cleanedVal := sanitizeWebhookString(value)
+	if strings.Contains(strings.ToLower(cleanedVal), cleanedToken) {
+		return true
+	}
+	decodedVal := decodePercentBounded(cleanedVal)
+	if decodedVal != cleanedVal && strings.Contains(strings.ToLower(decodedVal), cleanedToken) {
+		return true
+	}
+	compactToken := stripWhitespaceAndControls(cleanedToken)
+	if compactToken == "" {
+		return false
+	}
+	compactVal := strings.ToLower(stripWhitespaceAndControls(decodedVal))
+	return strings.Contains(compactVal, compactToken)
 }
 
 func sanitizeWebhookHeadersDeterministic(headers http.Header) map[string]string {
@@ -266,7 +442,7 @@ func sanitizeWebhookHeadersDeterministic(headers http.Header) map[string]string 
 			if cleaned == "" {
 				continue
 			}
-			if containsSecretMaterial(cleaned) || containsWebhookIDMaterial(cleaned) {
+			if containsSecretMaterial(cleaned) || containsWebhookIDMaterial(cleaned) || containsIngestPathMaterial(cleaned) {
 				poisoned[lower] = true
 				delete(grouped, lower)
 				break
@@ -310,7 +486,7 @@ func sanitizeWebhookHeaderMapDeterministic(raw map[string]string) map[string]str
 		if cleanedVal == "" {
 			continue
 		}
-		if containsSecretMaterial(cleanedVal) || containsWebhookIDMaterial(cleanedVal) {
+		if containsSecretMaterial(cleanedVal) || containsWebhookIDMaterial(cleanedVal) || containsIngestPathMaterial(cleanedVal) {
 			poisoned[lower] = true
 			delete(normalized, lower)
 			continue
@@ -321,7 +497,7 @@ func sanitizeWebhookHeaderMapDeterministic(raw map[string]string) map[string]str
 		if existing, exists := normalized[lower]; exists {
 			if existing != cleanedVal {
 				combined := sanitizeHeaderValue(existing + ", " + cleanedVal)
-				if combined == "" || containsSecretMaterial(combined) || containsWebhookIDMaterial(combined) {
+				if combined == "" || containsSecretMaterial(combined) || containsWebhookIDMaterial(combined) || containsIngestPathMaterial(combined) {
 					poisoned[lower] = true
 					delete(normalized, lower)
 					continue
@@ -379,6 +555,19 @@ func asExactInt64(v any) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func int64EqualsFloat64(i int64, f float64) bool {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return false
+	}
+	if math.Trunc(f) != f {
+		return false
+	}
+	if f < minInt64AsFloat64 || f >= maxInt64BoundF64 {
+		return false
+	}
+	return int64(f) == i
 }
 
 func formatFloatScalarSafe(x float64) string {

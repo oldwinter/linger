@@ -552,7 +552,7 @@ func redactPreviewValue(v any) any {
 		cleaned := sanitizeWebhookString(x)
 		if containsSecretMaterial(cleaned) ||
 			containsWebhookIDMaterial(cleaned) ||
-			secretIngestPathPattern.MatchString(cleaned) ||
+			containsIngestPathMaterial(cleaned) ||
 			secretWebhookSecPattern.MatchString(cleaned) {
 			return RedactedPreviewValue
 		}
@@ -569,7 +569,7 @@ func containsSecretMaterial(raw string) bool {
 	}
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "whsec_") ||
-		strings.Contains(lower, "/hooks/v1/") ||
+		containsIngestPathMaterial(trimmed) ||
 		strings.Contains(lower, "github_pat_") ||
 		strings.HasPrefix(lower, "bearer ") ||
 		strings.HasPrefix(lower, "bearer-") {
@@ -652,12 +652,7 @@ func isLikelyOpaqueBasicToken(token string) bool {
 // RedactSensitiveToken replaces value with RedactedPreviewValue whenever it
 // contains the non-empty secretToken (such as a real inbound webhook ID).
 func RedactSensitiveToken(value, secretToken string) string {
-	token := strings.ToLower(strings.TrimSpace(sanitizeWebhookString(secretToken)))
-	if token == "" || value == "" {
-		return value
-	}
-	cleaned := sanitizeWebhookString(value)
-	if strings.Contains(strings.ToLower(cleaned), token) {
+	if containsNormalizedToken(value, secretToken) {
 		return RedactedPreviewValue
 	}
 	return value
@@ -673,15 +668,13 @@ func RedactAgentText(value string, extraSecretTokens ...string) string {
 	cleaned := strings.ToValidUTF8(value, "")
 	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
 	for _, token := range extraSecretTokens {
-		if tok := strings.TrimSpace(token); tok != "" {
-			if strings.Contains(strings.ToLower(cleaned), strings.ToLower(tok)) {
-				return RedactedPreviewValue
-			}
+		if containsNormalizedToken(cleaned, token) {
+			return RedactedPreviewValue
 		}
 	}
 	if containsSecretMaterial(cleaned) ||
 		containsWebhookIDMaterial(cleaned) ||
-		secretIngestPathPattern.MatchString(cleaned) ||
+		containsIngestPathMaterial(cleaned) ||
 		secretWebhookSecPattern.MatchString(cleaned) {
 		return RedactedPreviewValue
 	}
@@ -967,10 +960,22 @@ func scalarEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	if ai, aok := asExactInt64(a); aok {
-		if bi, bok := asExactInt64(b); bok {
-			return ai == bi
+	ai, aInt := asExactInt64(a)
+	bi, bInt := asExactInt64(b)
+	if aInt && bInt {
+		return ai == bi
+	}
+	if aInt {
+		if bf, bok := asFloat(b); bok {
+			return int64EqualsFloat64(ai, bf)
 		}
+		return false
+	}
+	if bInt {
+		if af, aok := asFloat(a); aok {
+			return int64EqualsFloat64(bi, af)
+		}
+		return false
 	}
 	if af, aok := asFloat(a); aok {
 		if bf, bok := asFloat(b); bok {

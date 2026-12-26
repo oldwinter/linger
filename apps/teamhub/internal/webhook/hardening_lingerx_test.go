@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -564,5 +565,370 @@ func TestHardeningLingerXHistoricalHeaderCapIndeterminacy(t *testing.T) {
 func TestHardeningLingerXSettleEndpointsIgnoresBlankOnlyHookIDs(t *testing.T) {
 	if err := SettleEndpointsTx(context.Background(), nil, nil, []string{"", "   "}, true, "canceled", "reason"); err != nil {
 		t.Fatalf("SettleEndpointsTx with blank-only hookIDs returned error: %v", err)
+	}
+}
+
+func TestHardeningLingerXR2PercentAndWhitespaceRedactionBypasses(t *testing.T) {
+	const realHookID = "wh_0123456789abcdef"
+	const customSecret = "tok_custom_99887766"
+
+	t.Run("percent-encoded webhook IDs are redacted across all entry points", func(t *testing.T) {
+		cases := map[string]string{
+			"single_encoded_underscore": "wh%5f0123456789abcdef",
+			"single_encoded_prefix":     "%77%68_0123456789abcdef",
+			"double_encoded_full":       "%2577%2568%255f0123456789abcdef",
+			"embedded_encoded_nul":      "wh%00_0123456789abcdef",
+			"mixed_in_sentence":         "endpoint %2577%2568%255f0123456789abcdef failed",
+		}
+		for name, raw := range cases {
+			if !containsWebhookIDMaterial(raw) {
+				t.Errorf("%s: containsWebhookIDMaterial(%q) = false, want true", name, raw)
+			}
+			if got := RedactAgentText(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactAgentText(%q) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			if got := redactPreviewValue(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: redactPreviewValue(%q) = %v, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			if got := RedactSensitiveToken(raw, realHookID); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactSensitiveToken(%q) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+		}
+	})
+
+	t.Run("percent-encoded and whitespace-split ingest paths are redacted", func(t *testing.T) {
+		cases := map[string]string{
+			"v0_full_encoded":       "%2fv0%2fwebhooks%2fingest%2fwh_0123456789abcdef",
+			"v0_partial_encoded":    "/v0/webhooks/%69ngest/slug_abc",
+			"v0_double_encoded":     "%252fv0%252fwebhooks%252fingest%252fslug_abc",
+			"v0_newline_split":      "/v0/webhooks/\ningest/slug_abc",
+			"v0_tab_space_split":    "/v0/webhooks/\t ingest / slug_abc",
+			"hooks_v1_encoded":      "%2fhooks%2fv1%2fslug_abc",
+			"hooks_v1_partial":      "/hooks/%761/slug_abc",
+			"hooks_v1_newline":      "/hooks/\nv1/slug_abc",
+			"hooks_v1_space_joined": "/hooks/ v1 / slug_abc",
+		}
+		for name, raw := range cases {
+			if got := RedactAgentText(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactAgentText(%q) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			if got := redactPreviewValue(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: redactPreviewValue(%q) = %v, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			safeHdr := SanitizeWebhookHeaders(http.Header{"X-Debug-Path": {raw}})
+			if leaked, ok := safeHdr["x-debug-path"]; ok {
+				t.Errorf("%s: SanitizeWebhookHeaders leaked ingest path: %q", name, leaked)
+			}
+		}
+	})
+
+	t.Run("whitespace and newline split webhook IDs are redacted", func(t *testing.T) {
+		cases := map[string]string{
+			"newline_after_prefix":    "wh_\n0123456789abcdef",
+			"spaces_between_chunks":   "wh_ 0123 4567 89ab cdef",
+			"tabs_and_crlf":           "w\th\r\n_\t0123\r\n4567 89ab\ncdef",
+			"surrounded_by_hex_words": "dead wh_ 0123456789abcdef 0123456789abcdef done",
+			"percent_plus_whitespace": "%77%68%5f\n0123%204567\t89ab%0acdef",
+		}
+		for name, raw := range cases {
+			if !containsWebhookIDMaterial(raw) {
+				t.Errorf("%s: containsWebhookIDMaterial(%q) = false, want true", name, raw)
+			}
+			if got := RedactAgentText(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactAgentText(%q) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			if got := redactPreviewValue(raw); got != RedactedPreviewValue {
+				t.Errorf("%s: redactPreviewValue(%q) = %v, want %q", name, raw, got, RedactedPreviewValue)
+			}
+		}
+	})
+
+	t.Run("extraSecretTokens obfuscated via percent encoding or whitespace are redacted", func(t *testing.T) {
+		cases := map[string]string{
+			"percent_single":      "note %74%6f%6b%5fcustom_99887766 end",
+			"percent_double":      "note %2574%256f%256b%255fcustom_99887766 end",
+			"newline_split":       "note tok_\ncustom_99887766 end",
+			"tab_and_space_split": "note tok_ custom_ \t 9988 7766 end",
+			"combined":            "note %74%6f%6b%5f\ncustom%5f%209988\t7766 end",
+		}
+		for name, raw := range cases {
+			if got := RedactAgentText(raw, customSecret); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactAgentText(%q, customSecret) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			if got := RedactSensitiveToken(raw, customSecret); got != RedactedPreviewValue {
+				t.Errorf("%s: RedactSensitiveToken(%q, customSecret) = %q, want %q", name, raw, got, RedactedPreviewValue)
+			}
+			redactedMap := RedactSensitiveTokenInMap(map[string]any{"msg": raw}, customSecret)
+			if got := redactedMap["msg"]; got != RedactedPreviewValue {
+				t.Errorf("%s: RedactSensitiveTokenInMap(%q) = %v, want %q", name, raw, got, RedactedPreviewValue)
+			}
+		}
+	})
+
+	t.Run("benign prose with percents underscores and non-ASCII text is not over-redacted", func(t *testing.T) {
+		benign := []string{
+			"50% done",
+			"100% ready, 25% remaining",
+			"what_if we ship today?",
+			"trailing percent % and malformed %ZZ %2",
+			"Normal English prose mentioning webhooks and ingest separately",
+			"\u4f60\u597d\u4e16\u754c 50% done, what_if test",
+		}
+		for _, text := range benign {
+			if got := RedactAgentText(text, customSecret); got != text {
+				t.Errorf("RedactAgentText over-redacted benign prose %q -> %q", text, got)
+			}
+			if got := redactPreviewValue(text); got != text {
+				t.Errorf("redactPreviewValue over-redacted benign prose %q -> %v", text, got)
+			}
+			if got := RedactSensitiveToken(text, customSecret); got != text {
+				t.Errorf("RedactSensitiveToken over-redacted benign prose %q -> %q", text, got)
+			}
+		}
+	})
+}
+
+func TestHardeningLingerXR2CloneExpandedValueDepthCapNoAlias(t *testing.T) {
+	// Build a 70-level nested map and a 70-level nested slice (> maxPayloadJSONDepth = 64).
+	const depth = 70
+	leafMap := map[string]any{"leaf": "orig"}
+	curMap := leafMap
+	for range depth {
+		curMap = map[string]any{"next": curMap}
+	}
+
+	leafSlice := []any{"orig"}
+	curSlice := leafSlice
+	for range depth {
+		curSlice = []any{curSlice}
+	}
+
+	summary := map[string]any{
+		"deep_map":   curMap,
+		"deep_slice": curSlice,
+	}
+
+	expanded := ExpandPickedSummary(summary)
+
+	// Mutate every reachable map level in expanded["deep_map"].
+	node := expanded["deep_map"]
+	for i := 0; i <= depth+2; i++ {
+		m, ok := node.(map[string]any)
+		if !ok {
+			break
+		}
+		m["mutated"] = true
+		if _, hasLeaf := m["leaf"]; hasLeaf {
+			m["leaf"] = "corrupted"
+		}
+		node = m["next"]
+	}
+
+	// Mutate every reachable slice level in expanded["deep_slice"].
+	snode := expanded["deep_slice"]
+	for i := 0; i <= depth+2; i++ {
+		arr, ok := snode.([]any)
+		if !ok || len(arr) == 0 {
+			break
+		}
+		next := arr[0]
+		arr[0] = "corrupted"
+		snode = next
+	}
+
+	// Verify caller's original deep_map is completely intact at every depth.
+	checkMap := summary["deep_map"]
+	for i := range depth {
+		m, ok := checkMap.(map[string]any)
+		if !ok {
+			t.Fatalf("original deep_map corrupted at depth %d: %T", i, checkMap)
+		}
+		if _, leaked := m["mutated"]; leaked {
+			t.Fatalf("ExpandPickedSummary leaked map alias at depth %d", i)
+		}
+		checkMap = m["next"]
+	}
+	if leaf, ok := checkMap.(map[string]any); !ok || leaf["leaf"] != "orig" {
+		t.Fatalf("original deep_map leaf mutated via alias: %+v", checkMap)
+	}
+
+	// Verify caller's original deep_slice is completely intact at every depth.
+	checkSlice := summary["deep_slice"]
+	for i := range depth {
+		arr, ok := checkSlice.([]any)
+		if !ok || len(arr) != 1 {
+			t.Fatalf("original deep_slice corrupted at depth %d: %+v", i, checkSlice)
+		}
+		checkSlice = arr[0]
+	}
+	if leaf, ok := checkSlice.([]any); !ok || len(leaf) != 1 || leaf[0] != "orig" {
+		t.Fatalf("original deep_slice leaf mutated via alias: %+v", checkSlice)
+	}
+
+	// Concurrent reads of original summary + mutations of returned deep clones must be race-free.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				cur := summary["deep_map"]
+				for range depth {
+					cur = cur.(map[string]any)["next"]
+				}
+				if cur.(map[string]any)["leaf"] != "orig" {
+					t.Errorf("concurrent read saw mutated leaf: %+v", cur)
+				}
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				ex := ExpandPickedSummary(summary)
+				cur := ex["deep_map"]
+				for {
+					m, ok := cur.(map[string]any)
+					if !ok {
+						break
+					}
+					m["race_write"] = 1
+					cur = m["next"]
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestHardeningLingerXR2ScalarEqualInt64Float64Exact(t *testing.T) {
+	cases := []struct {
+		name string
+		a    any
+		b    any
+		want bool
+	}{
+		{
+			name: "above_2_53_plus_1_not_equal_float64",
+			a:    int64(1<<53) + 1,
+			b:    float64(1 << 53),
+			want: false,
+		},
+		{
+			name: "below_neg_2_53_minus_1_not_equal_float64",
+			a:    int64(-(1 << 53)) - 1,
+			b:    float64(-(1 << 53)),
+			want: false,
+		},
+		{
+			name: "max_int64_not_equal_float64_max_int64_rounded_to_2_63",
+			a:    int64(math.MaxInt64),
+			b:    float64(math.MaxInt64),
+			want: false,
+		},
+		{
+			name: "json_number_max_int64_not_equal_float64_max_int64",
+			a:    json.Number("9223372036854775807"),
+			b:    float64(math.MaxInt64),
+			want: false,
+		},
+		{
+			name: "min_int64_equals_exact_float64_neg_2_63",
+			a:    int64(math.MinInt64),
+			b:    float64(math.MinInt64),
+			want: true,
+		},
+		{
+			name: "exact_2_53_equals_float64",
+			a:    int64(1 << 53),
+			b:    float64(1 << 53),
+			want: true,
+		},
+		{
+			name: "int64_not_equal_fractional_float64",
+			a:    int64(42),
+			b:    float64(42.5),
+			want: false,
+		},
+		{
+			name: "int64_not_equal_tiny_epsilon_float64",
+			a:    int64(42),
+			b:    float64(42) + 1e-10,
+			want: false,
+		},
+		{
+			name: "int64_equals_exact_float64",
+			a:    int64(42),
+			b:    float64(42.0),
+			want: true,
+		},
+		{
+			name: "int64_not_equal_nan",
+			a:    int64(0),
+			b:    math.NaN(),
+			want: false,
+		},
+		{
+			name: "int64_not_equal_pos_inf",
+			a:    int64(0),
+			b:    math.Inf(1),
+			want: false,
+		},
+		{
+			name: "int64_not_equal_neg_inf",
+			a:    int64(0),
+			b:    math.Inf(-1),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		if got := scalarEqual(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: scalarEqual(%T(%v), %T(%v)) = %v, want %v", tc.name, tc.a, tc.a, tc.b, tc.b, got, tc.want)
+		}
+		if got := scalarEqual(tc.b, tc.a); got != tc.want {
+			t.Errorf("%s (swapped): scalarEqual(%T(%v), %T(%v)) = %v, want %v", tc.name, tc.b, tc.b, tc.a, tc.a, got, tc.want)
+		}
+	}
+
+	// Direct int64EqualsFloat64 boundary checks (including NaN/Inf and max representable float64 < 2^63).
+	if int64EqualsFloat64(0, math.NaN()) || int64EqualsFloat64(0, math.Inf(1)) || int64EqualsFloat64(0, math.Inf(-1)) {
+		t.Fatal("int64EqualsFloat64 must reject NaN and Inf")
+	}
+	const maxExactF64Int64 int64 = 9223372036854774784 // 2^63 - 1024
+	if !int64EqualsFloat64(maxExactF64Int64, float64(maxExactF64Int64)) {
+		t.Fatal("int64EqualsFloat64 failed on 2^63 - 1024")
+	}
+	if int64EqualsFloat64(maxExactF64Int64+1, float64(maxExactF64Int64)) {
+		t.Fatal("int64EqualsFloat64 falsely equated 2^63 - 1023 with float64(2^63 - 1024)")
+	}
+	if int64EqualsFloat64(math.MinInt64, math.Nextafter(float64(math.MinInt64), math.Inf(-1))) {
+		t.Fatal("int64EqualsFloat64 must reject float64 strictly below math.MinInt64")
+	}
+}
+
+func TestHardeningLingerXR2CanonicalizeHeadersDeterministic(t *testing.T) {
+	input := http.Header{
+		"x-github-event": {"push"},
+		"X-GitHub-Event": {"pull_request"},
+		" X-Custom ":     {"alpha"},
+		"x-custom":       {"beta"},
+		"X-CUSTOM":       {"gamma"},
+	}
+
+	first := canonicalizeHeaders(input)
+	wantEvent := first["X-Github-Event"]
+	wantCustom := first["X-Custom"]
+
+	for i := range 100 {
+		got := canonicalizeHeaders(input)
+		if !slices.Equal(got["X-Github-Event"], wantEvent) {
+			t.Fatalf("iteration %d: X-Github-Event drifted: got %v, first %v", i, got["X-Github-Event"], wantEvent)
+		}
+		if !slices.Equal(got["X-Custom"], wantCustom) {
+			t.Fatalf("iteration %d: X-Custom drifted: got %v, first %v", i, got["X-Custom"], wantCustom)
+		}
 	}
 }

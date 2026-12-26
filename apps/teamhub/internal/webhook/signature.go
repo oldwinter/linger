@@ -3,6 +3,7 @@ package webhook
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,13 +59,18 @@ func canonicalizeHeaders(headers http.Header) http.Header {
 	if len(headers) == 0 {
 		return nil
 	}
-	out := make(http.Header, len(headers))
-	for name, values := range headers {
-		trimmedName := strings.TrimSpace(name)
-		if trimmedName == "" {
+	keys := make([]string, 0, len(headers))
+	for name := range headers {
+		if strings.TrimSpace(name) == "" {
 			continue
 		}
-		for _, v := range values {
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+	out := make(http.Header, len(keys))
+	for _, name := range keys {
+		trimmedName := strings.TrimSpace(name)
+		for _, v := range headers[name] {
 			out.Add(trimmedName, v)
 		}
 	}
