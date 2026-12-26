@@ -4,8 +4,7 @@ import type { ReactNode } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import {
-  focusRovingElement,
-  resolveNextRovingIndex,
+  handleRovingKeyDown,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
 import {
@@ -215,23 +214,14 @@ export function CompanionSegmentedTabs<T extends string>({
               onChange(item.id);
             }}
             onKeyDown={(event) => {
-              const nextIndex = resolveNextRovingIndex(
+              handleRovingKeyDown(event, {
+                containerSelector: '[role="tablist"]',
+                currentIndex: index,
+                isDisabled: isItemDisabled,
+                itemSelector: '[role="tab"]',
                 items,
-                index,
-                event.key,
-                isItemDisabled,
-              );
-              if (nextIndex === null) return;
-              event.preventDefault();
-              const nextItem = items[nextIndex];
-              if (!nextItem) return;
-              onChange(nextItem.id);
-              focusRovingElement(
-                event,
-                '[role="tablist"]',
-                '[role="tab"]',
-                nextIndex,
-              );
+                onSelect: (nextItem) => onChange(nextItem.id),
+              });
             }}
             role="tab"
             tabIndex={index === tabStopIndex ? 0 : -1}

@@ -19,8 +19,7 @@ import { desktopPinnedCards } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import {
-  focusRovingElement,
-  resolveNextRovingIndex,
+  handleRovingKeyDown,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -278,22 +277,13 @@ export function LivePanelSpecView({
                   key={tabId}
                   onClick={() => setActiveTab(tabId)}
                   onKeyDown={(event) => {
-                    const nextIndex = resolveNextRovingIndex(
-                      tabValues,
-                      index,
-                      event.key,
-                    );
-                    if (nextIndex === null) return;
-                    event.preventDefault();
-                    const nextTab = tabValues[nextIndex];
-                    if (!nextTab) return;
-                    setActiveTab(nextTab);
-                    focusRovingElement(
-                      event,
-                      '[role="tablist"]',
-                      '[role="tab"]',
-                      nextIndex,
-                    );
+                    handleRovingKeyDown(event, {
+                      containerSelector: '[role="tablist"]',
+                      currentIndex: index,
+                      itemSelector: '[role="tab"]',
+                      items: tabValues,
+                      onSelect: (nextTab) => setActiveTab(nextTab),
+                    });
                   }}
                   role="tab"
                   tabIndex={index === tabStopIndex ? 0 : -1}
@@ -939,22 +929,13 @@ export function LivePanelCard({
                   key={tabId}
                   onClick={() => setActiveTab(tabId)}
                   onKeyDown={(event) => {
-                    const nextIndex = resolveNextRovingIndex(
-                      tabValues,
-                      index,
-                      event.key,
-                    );
-                    if (nextIndex === null) return;
-                    event.preventDefault();
-                    const nextTab = tabValues[nextIndex];
-                    if (!nextTab) return;
-                    setActiveTab(nextTab);
-                    focusRovingElement(
-                      event,
-                      '[role="tablist"]',
-                      '[role="tab"]',
-                      nextIndex,
-                    );
+                    handleRovingKeyDown(event, {
+                      containerSelector: '[role="tablist"]',
+                      currentIndex: index,
+                      itemSelector: '[role="tab"]',
+                      items: tabValues,
+                      onSelect: (nextTab) => setActiveTab(nextTab),
+                    });
                   }}
                   role="tab"
                   tabIndex={index === tabStopIndex ? 0 : -1}

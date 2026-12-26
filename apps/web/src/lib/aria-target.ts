@@ -1,19 +1,25 @@
+import { sliceUnicodeCodePoints, truncateUnicode } from "./unicode-slice";
+
 /**
  * Normalizes a target entity label for use inside a target-scoped `aria-label`,
- * collapsing whitespace and truncating safely by Unicode code points so
- * surrogate pairs (emoji) are never split and blank values return `""`.
+ * collapsing whitespace, stripping lone UTF-16 surrogates, and truncating
+ * safely by Unicode grapheme clusters so emoji and ZWJ sequences are never
+ * split and blank or non-positive limits return `""`.
  */
 export function compactAriaTarget(
   raw: string | null | undefined,
-  maxCodePoints = 80,
+  maxLength = 80,
 ): string {
-  if (typeof raw !== "string") return "";
-  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (typeof raw !== "string" || Number.isNaN(maxLength)) return "";
+  const limit = Math.floor(maxLength);
+  if (limit <= 0) return "";
+  const normalized = sliceUnicodeCodePoints(raw, Number.POSITIVE_INFINITY)
+    .replace(/\s+/g, " ")
+    .trim();
   if (!normalized) return "";
-  const chars = Array.from(normalized);
-  if (chars.length <= maxCodePoints) return normalized;
-  return `${chars
-    .slice(0, Math.max(1, maxCodePoints - 1))
-    .join("")
-    .trimEnd()}\u2026`;
+  if (limit === 1) return sliceUnicodeCodePoints(normalized, 1);
+  if (sliceUnicodeCodePoints(normalized, limit) === normalized) {
+    return normalized;
+  }
+  return truncateUnicode(normalized, limit - 1, "\u2026", { trimEnd: true });
 }
