@@ -405,6 +405,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.agentDir = agentDir
 	proc.compactionSettings = piLoadCompactionSettings(agentDir)
 	proc.modelsDigest, _ = piFileFingerprint(filepath.Join(agentDir, "models.json"))
+	proc.providerEndpoints = piLoadProviderEndpoints(agentDir)
 
 	proc.shape, proc.lock, proc.mcp, proc.front, proc.releaseTemp = plan.shape, lock, mcp, front, releaseTemp
 	proc.canSyncMCP = plan.canSyncMCP
