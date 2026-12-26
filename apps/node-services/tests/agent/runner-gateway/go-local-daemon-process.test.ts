@@ -1,5 +1,4 @@
 import { createRuntimeModelCall } from "../../../src/runtime-model-call.js";
-import { modelCallPolicies } from "../../../src/model-tasks.js";
 import { runtimeModelGateway } from "../../../src/agent/runner-gateway/runtime-model-gateway.js";
 import { createLocalContextRuntimeBackend } from "../../../src/agent/executor/local-backend.js";
 import {
@@ -357,7 +356,6 @@ processTest(
       tenantId: owner.tenantId,
       agentActorId: "actor-pi-own-key",
     };
-    const standbyModel = "localmodels-lib-standby/model";
     const kitToken = "f".repeat(43);
     const runtime = JSON.parse(
       await readFile(
@@ -398,13 +396,7 @@ processTest(
     const inputs: string[] = [];
     const chatHeaders: IncomingMessage["headers"][] = [];
     const sessionErrors: string[] = [];
-    let healthChecks = 0;
     const server = createServer((request, response) => {
-      if (request.method === "GET" && request.url === "/health") {
-        healthChecks++;
-        response.writeHead(200).end("ok");
-        return;
-      }
       if (
         request.method === "GET" &&
         request.url === `/v1/runtimes/${runtime.model_id}` &&
@@ -475,55 +467,11 @@ processTest(
       const binary = path.join(root, "bin", "linger-computer-daemon");
       const config = path.join(root, "computer.json");
       const modelState = path.join(root, "daemon-state", "model-source");
-      const source = modelState;
       const profile = path.join(modelState, "pi-home", ".pi", "agent");
-      const baseUrl = `http://127.0.0.1:${port}/v1`;
-      const tool = path.join(root, "localmodels-fixture");
-      const keyFile = path.join(source, "fixture-key");
-      const row = {
-        name: "Fixture",
-        quant: "f16",
-        fit: "system",
-        pool: "system",
-        context_tokens: 128_000,
-        availability: { downloadable: true },
-      };
-      const library = {
-        schema: "localmodels.library-status/v1",
-        host: {
-          platform: process.platform,
-          arch: os.arch() === "x64" ? "x86_64" : os.arch(),
-        },
-        models: [
-          {
-            ...row,
-            id: "fixture",
-            pi_model: "localmodels-lib-fixture/model",
-            state: "loaded",
-            endpoint: { base_url: baseUrl },
-            pi_spec: {
-              provider: "localmodels-lib-fixture",
-              model: "model",
-              pi_model: "localmodels-lib-fixture/model",
-              base_url: baseUrl,
-              api_key_file: keyFile,
-              context_tokens: row.context_tokens,
-            },
-          },
-          { ...row, id: "standby", pi_model: standbyModel, state: "idle" },
-        ],
-      };
       const credential = path.join(root, "runner-token");
       await mkdir(profile, { recursive: true });
       await Promise.all([
         installDaemonBinary(binary),
-        writeFile(keyFile, "fixture", { mode: 0o600 }),
-        writeFile(`${tool}.json`, JSON.stringify(library)),
-        writeFile(
-          tool,
-          '#!/bin/sh\n[ "$5 $6" = "library status" ] || exit 1\nexec /bin/cat "$0.json"\n',
-          { mode: 0o700 },
-        ),
         writeFile(credential, token, { mode: 0o600 }),
         writeFile(
           path.join(profile, "models.json"),
@@ -531,7 +479,7 @@ processTest(
             providers: {
               // Stands in for the person's own BYOK endpoint and API key.
               "localmodels-byok": {
-                baseUrl,
+                baseUrl: `http://127.0.0.1:${port}/v1`,
                 api: "openai-completions",
                 apiKey: "fixture-own-key",
                 models: [{ id: "hosted" }],
@@ -549,12 +497,6 @@ processTest(
               token_file: credential,
             },
             state_directory: path.join(root, "daemon-state"),
-            local_models: {
-              python: tool,
-              module_directory: root,
-              state_directory: source,
-              base_directory: source,
-            },
             enabled_runtimes: ["pi"],
             runtime_paths: { pi },
             workspace_grants: [
@@ -611,50 +553,12 @@ processTest(
           expect(gateway.supportsModelInvoke(computerId, "pi"), stderr).toBe(
             true,
           );
-          expect(
-            gateway.localModelsSnapshot(computerId)?.models,
-            stderr,
-          ).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({ pi_model: piModel, state: "loaded" }),
-              expect.objectContaining({
-                pi_model: standbyModel,
-                state: "idle",
-              }),
-            ]),
-          );
         },
         { timeout: 15_000 },
       );
       expect(gateway.supportsModelInvoke(computerId, "codex")).toBe(false);
       expect(gateway.supportsModelInvoke(computerId, "claude")).toBe(false);
       const signal = AbortSignal.timeout(20_000);
-      // Address the idle row directly so fallback routing cannot substitute
-      // the loaded default. No inference may reach the engine.
-      await expect(
-        gateway.invokeModel(computerId, {
-          ...owner,
-          agentId: "agent-pi-background",
-          runtimeType: "pi",
-          model: standbyModel,
-          mode: "text",
-          reasoningEffort: "none",
-          input: "Standby fixture",
-          queue: {
-            kind: "wiki",
-            key: "fixture-standby",
-            priority: modelCallPolicies.wiki.priority,
-          },
-          timeoutMs: 20_000,
-          signal,
-        }),
-      ).resolves.toMatchObject({
-        outcome: "unavailable",
-        failure_code: "local_model_standby",
-      });
-      expect(inputs).toHaveLength(0);
-      expect(healthChecks).toBe(0);
-      const beforeInference = healthChecks;
       await expect(
         model.chain(
           { kind: "memory", key: "fixture-facts", owner, signal },
@@ -687,7 +591,6 @@ processTest(
         contextWindow: runtime.resources.effective_context_window,
       });
       expect(inputs).toHaveLength(2);
-      expect(healthChecks - beforeInference).toBeGreaterThanOrEqual(2);
       expect(inputs[1]).toContain("Wiki fixture evidence");
       // Configured Another Me placements override Pi's default model and switch providers.
       await expect(

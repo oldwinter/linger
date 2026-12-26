@@ -355,6 +355,14 @@ func (l *Library) CanWakeModel(piModel string) bool {
 	if l.closed {
 		return false
 	}
+	if IsRemoteKitModel(trimmed) {
+		norm := NormalizeLocalPiModel(trimmed)
+		if l.remote[norm] != nil {
+			return true
+		}
+		_, err := readRemoteConnection(l.stateDirectory, norm)
+		return err == nil
+	}
 	if row := l.rowByPiModelLocked(trimmed); row != nil {
 		if row.State == "loaded" {
 			return true
@@ -463,7 +471,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			continue
 		}
-		if l.current != nil {
+		if !IsRemoteKitModel(id) && l.current != nil {
 			if !l.current.Available {
 				continue
 			}
@@ -563,6 +571,11 @@ func (l *Library) IsModelLoadedReady(piModelOrID string) bool {
 	if l.closed {
 		l.mu.Unlock()
 		return false
+	}
+	if IsRemoteKitModel(trimmed) {
+		ready := l.remote[NormalizeLocalPiModel(trimmed)] != nil
+		l.mu.Unlock()
+		return ready
 	}
 	if l.current != nil {
 		if !l.current.Available {
