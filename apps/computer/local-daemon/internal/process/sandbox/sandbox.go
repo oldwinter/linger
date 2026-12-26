@@ -324,7 +324,7 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 	}
 	if xdgDir, ok := sanitizeSensitiveBaseDir(rawXDG); ok {
 		for _, rel := range []string{
-			filepath.Join("magpie"),
+			"magpie",
 			filepath.Join("git", "credentials"),
 			filepath.Join("gh", "hosts.yml"),
 		} {

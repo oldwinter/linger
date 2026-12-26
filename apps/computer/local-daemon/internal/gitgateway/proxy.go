@@ -360,6 +360,7 @@ func createLeaseFiles(token string) (leaseDir, globalConfig, authHeader string, 
 		_ = os.RemoveAll(leaseDir)
 		return "", "", "", e
 	}
+	//nolint:gosec // G302: owner-only directory requires execute bit (0o700) to traverse.
 	if err := os.Chmod(leaseDir, 0o700); err != nil {
 		return cleanup(err)
 	}
