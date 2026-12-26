@@ -232,15 +232,18 @@ func lookupLinuxWindowsForBlockCheckOS(ctx context.Context) ([]linuxWindowInfo, 
 	if err != nil {
 		return nil, err
 	}
+	activeDesktop, hasActiveDesktop := queryLinuxActiveDesktopXprop(queryCtx, xpropPath)
 	wids := parseXpropWindowIDList(string(rootOut))
 	windows := make([]linuxWindowInfo, 0, len(wids))
 	for idx, wid := range wids {
-		winOut, winErr := runRunningAppsCmd(queryCtx, 32*1024, xpropPath, "-id", fmt.Sprintf("0x%x", wid), "WM_CLASS", "_NET_WM_PID", "_NET_WM_STATE")
+		winOut, winErr := runRunningAppsCmd(queryCtx, 32*1024, xpropPath, "-id", fmt.Sprintf("0x%x", wid), "WM_CLASS", "_NET_WM_PID", "_NET_WM_STATE", "_NET_WM_DESKTOP")
 		if winErr != nil {
 			continue
 		}
 		var resName, resClass string
 		var pid int
+		var winDesktop int64
+		hasWinDesktop := false
 		hidden := false
 		for line := range strings.SplitSeq(string(winOut), "\n") {
 			switch {
@@ -254,6 +257,11 @@ func lookupLinuxWindowsForBlockCheckOS(ctx context.Context) ([]linuxWindowInfo, 
 				if strings.Contains(line, "_NET_WM_STATE_HIDDEN") {
 					hidden = true
 				}
+			case strings.HasPrefix(line, "_NET_WM_DESKTOP"):
+				if d, ok := parseXpropCardinal(line); ok {
+					winDesktop = d
+					hasWinDesktop = true
+				}
 			}
 		}
 		wmClass := formatLinuxWMClass(resName, resClass)
@@ -265,18 +273,46 @@ func lookupLinuxWindowsForBlockCheckOS(ctx context.Context) ([]linuxWindowInfo, 
 			appName = resName
 		}
 		isActive := activeWID > 0 && wid == activeWID
+		onCurrentDesktop := true
+		if hasActiveDesktop && hasWinDesktop && winDesktop != -1 && winDesktop != 0xffffffff && winDesktop != activeDesktop {
+			onCurrentDesktop = false
+		}
 		windows = append(windows, linuxWindowInfo{
 			WindowID:   wid,
 			PID:        pid,
 			AppName:    appName,
 			Class:      appName,
 			WMClass:    wmClass,
-			IsOnScreen: !hidden,
+			IsOnScreen: !hidden && (onCurrentDesktop || isActive),
 			Active:     isActive,
 			ZIndex:     idx + 1,
 		})
 	}
 	return windows, nil
+}
+
+func queryLinuxActiveDesktopXprop(ctx context.Context, xpropPath string) (int64, bool) {
+	out, err := runRunningAppsCmd(ctx, 16*1024, xpropPath, "-root", "_NET_CURRENT_DESKTOP")
+	if err != nil {
+		return 0, false
+	}
+	return parseXpropCardinal(string(out))
+}
+
+func parseXpropCardinal(raw string) (int64, bool) {
+	_, after, ok := strings.Cut(raw, "=")
+	if !ok {
+		return 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(after))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(fields[0], 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func queryLinuxActiveWindowIDOS(ctx context.Context) int64 {

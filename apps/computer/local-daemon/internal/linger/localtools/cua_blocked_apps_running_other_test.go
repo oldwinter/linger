@@ -290,6 +290,115 @@ func TestLinuxEmptyDisplayFailsClosedForBlockChecks(t *testing.T) {
 	}
 }
 
+func TestLinuxXpropFallbackFiltersOtherDesktopAndHandlesStickyOrMissingProps(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only xprop fallback test")
+	}
+	origLookup := lookupLinuxWindowsForBlockCheck
+	origRun := runRunningAppsCmd
+	origLook := lookPathRunningApps
+	origEnv := runningAppsGetenv
+	t.Cleanup(func() {
+		lookupLinuxWindowsForBlockCheck = origLookup
+		runRunningAppsCmd = origRun
+		lookPathRunningApps = origLook
+		runningAppsGetenv = origEnv
+	})
+
+	lookupLinuxWindowsForBlockCheck = nil
+	runningAppsGetenv = func(k string) string {
+		if k == "DISPLAY" {
+			return ":99"
+		}
+		return ""
+	}
+	// Force xprop fallback by making wmctrl unavailable.
+	lookPathRunningApps = func(name string) (string, error) {
+		if name == "xprop" {
+			return "/usr/bin/xprop", nil
+		}
+		return "", errors.New("not found: " + name)
+	}
+
+	store := permission.NewCuaBlockedAppsStore("")
+	if _, err := store.Save([]permission.CuaBlockedAppEntry{
+		{ID: "kp", Label: "KeePassXC", MatchKind: permission.CuaMatchKindWMClass, Pattern: "org.keepassxc.KeePassXC", Source: permission.CuaBlockedSourcePicker},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	mgr := &Manager{goos: "linux", cuaBlockedApps: store}
+	op := &operation{manager: mgr}
+
+	// 1. Other-desktop blocked window (desktop 1 vs active 0) is marked IsOnScreen=false -> does NOT over-block.
+	runRunningAppsCmd = func(_ context.Context, _ int64, _ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "-root _NET_ACTIVE_WINDOW":
+			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-root _NET_CLIENT_LIST":
+			return []byte("_NET_CLIENT_LIST(WINDOW): window id # 0x100001, 0x100002\n"), nil
+		case "-root _NET_CURRENT_DESKTOP":
+			return []byte("_NET_CURRENT_DESKTOP(CARDINAL) = 0\n"), nil
+		case "-id 0x100001 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"gnome-terminal\", \"org.gnome.Terminal\"\n_NET_WM_PID(CARDINAL) = 501\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP(CARDINAL) = 0\n"), nil
+		case "-id 0x100002 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"keepassxc\", \"org.keepassxc.KeePassXC\"\n_NET_WM_PID(CARDINAL) = 502\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP(CARDINAL) = 1\n"), nil
+		default:
+			return nil, errors.New("unexpected xprop args: " + joined)
+		}
+	}
+	if mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("xprop fallback must skip blocked window on another desktop")
+	}
+	if err := op.checkLinuxWholeScreenBlockedOS(context.Background()); err != nil {
+		t.Fatalf("xprop fallback should allow when blocked window is on another desktop, got %v", err)
+	}
+
+	// 2. Sticky window (0xFFFFFFFF = 4294967295) IS visible on current desktop -> MUST block.
+	runRunningAppsCmd = func(_ context.Context, _ int64, _ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "-root _NET_ACTIVE_WINDOW":
+			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-root _NET_CLIENT_LIST":
+			return []byte("_NET_CLIENT_LIST(WINDOW): window id # 0x100001, 0x100002\n"), nil
+		case "-root _NET_CURRENT_DESKTOP":
+			return []byte("_NET_CURRENT_DESKTOP(CARDINAL) = 0\n"), nil
+		case "-id 0x100001 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"gnome-terminal\", \"org.gnome.Terminal\"\n_NET_WM_PID(CARDINAL) = 501\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP(CARDINAL) = 0\n"), nil
+		case "-id 0x100002 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"keepassxc\", \"org.keepassxc.KeePassXC\"\n_NET_WM_PID(CARDINAL) = 502\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP(CARDINAL) = 4294967295\n"), nil
+		default:
+			return nil, errors.New("unexpected xprop args: " + joined)
+		}
+	}
+	if !mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("xprop fallback must block sticky (0xFFFFFFFF) visible blocked window")
+	}
+
+	// 3. Absent desktop properties fail closed -> MUST block.
+	runRunningAppsCmd = func(_ context.Context, _ int64, _ string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "-root _NET_ACTIVE_WINDOW":
+			return []byte("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x100001\n"), nil
+		case "-root _NET_CLIENT_LIST":
+			return []byte("_NET_CLIENT_LIST(WINDOW): window id # 0x100001, 0x100002\n"), nil
+		case "-root _NET_CURRENT_DESKTOP":
+			return []byte("_NET_CURRENT_DESKTOP:  not found.\n"), nil
+		case "-id 0x100001 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"gnome-terminal\", \"org.gnome.Terminal\"\n_NET_WM_PID(CARDINAL) = 501\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP:  not found.\n"), nil
+		case "-id 0x100002 WM_CLASS _NET_WM_PID _NET_WM_STATE _NET_WM_DESKTOP":
+			return []byte("WM_CLASS(STRING) = \"keepassxc\", \"org.keepassxc.KeePassXC\"\n_NET_WM_PID(CARDINAL) = 502\n_NET_WM_STATE(ATOM) = \n_NET_WM_DESKTOP:  not found.\n"), nil
+		default:
+			return nil, errors.New("unexpected xprop args: " + joined)
+		}
+	}
+	if !mgr.isForegroundWindowBlocked(context.Background()) {
+		t.Fatal("xprop fallback must fail closed when desktop properties are absent")
+	}
+}
+
 func TestLocalLinuxPyListX11WindowsEmitsWMClass(t *testing.T) {
 	pythonBin, err := exec.LookPath("python3")
 	if err != nil {

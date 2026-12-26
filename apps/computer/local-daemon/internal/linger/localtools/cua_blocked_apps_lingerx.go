@@ -191,26 +191,41 @@ func (op *operation) checkBlockedComputerCall(ctx context.Context, tool string, 
 }
 
 // protectedMacAppNameAliases maps normalized macOS protected system app names
-// and display titles to their canonical protected bundle ID so zero-rule fast
-// checks block name/app/title/script references without spawning OS lookups.
+// strictly to the 4-entry permission.ProtectedMacAppBundleIDs baseline so
+// zero-rule fast checks block app-targeting references without OS lookups.
+// Localized CJK aliases use ASCII Unicode escapes to respect the English-only
+// source policy while matching real localized macOS app names at runtime.
 var protectedMacAppNameAliases = map[string]struct {
 	bundleID string
 	label    string
 }{
-	"system settings":          {bundleID: "com.apple.systempreferences", label: "System Settings"},
-	"systemsettings":           {bundleID: "com.apple.systempreferences", label: "System Settings"},
-	"system preferences":       {bundleID: "com.apple.systempreferences", label: "System Preferences"},
-	"systempreferences":        {bundleID: "com.apple.systempreferences", label: "System Preferences"},
-	"passwords":                {bundleID: "com.apple.systempreferences", label: "Passwords"},
-	"apple passwords":          {bundleID: "com.apple.systempreferences", label: "Passwords"},
-	"com.apple.passwords":      {bundleID: "com.apple.systempreferences", label: "Passwords"},
-	"keychain access":          {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
-	"keychainaccess":           {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
-	"security agent":           {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
-	"securityagent":            {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
-	"notification center":      {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
-	"user notification center": {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
-	"usernotificationcenter":   {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"system settings":                      {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"systemsettings":                       {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"system preferences":                   {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"systempreferences":                    {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"\u7cfb\u7edf\u8bbe\u7f6e":             {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"\u7cfb\u7edf\u504f\u597d\u8bbe\u7f6e": {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"\u7cfb\u7d71\u8a2d\u5b9a":             {bundleID: "com.apple.systempreferences", label: "System Settings"},
+	"\u7cfb\u7d71\u504f\u597d\u8a2d\u5b9a": {bundleID: "com.apple.systempreferences", label: "System Preferences"},
+	"keychain access":                      {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"keychainaccess":                       {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"\u94a5\u5319\u4e32\u8bbf\u95ee":       {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"\u9470\u5319\u5708\u5b58\u53d6":       {bundleID: "com.apple.keychainaccess", label: "Keychain Access"},
+	"security agent":                       {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
+	"securityagent":                        {bundleID: "com.apple.SecurityAgent", label: "SecurityAgent"},
+	"notification center":                  {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"user notification center":             {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"usernotificationcenter":               {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+	"\u901a\u77e5\u4e2d\u5fc3":             {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
+}
+
+func isProtectedMacAppTargetingTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "launch_app", "open_application", "focus_window", "bring_to_front", "activate_app", "quit_app", "close_app":
+		return true
+	default:
+		return false
+	}
 }
 
 func matchProtectedMacAppRef(raw string) (bundleID, label string, matched bool) {
@@ -233,7 +248,7 @@ func matchProtectedMacAppRef(raw string) (bundleID, label string, matched bool) 
 	return "", "", false
 }
 
-var protectedMacScriptAppLiteral = regexp.MustCompile(`(?i)(?:getApp|Application)\s*\(\s*["']([^"']+)["']\s*\)|application\s+["']([^"']+)["']`)
+var protectedMacScriptAppLiteral = regexp.MustCompile(`(?i)(?:getApp|Application)\s*\(\s*["']([^"']+)["']\s*\)|tell\s+(?:application|process)\s+["']([^"']+)["']`)
 
 func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string, args json.RawMessage) error {
 	if len(args) == 0 {
@@ -244,11 +259,11 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 	if payload == nil {
 		return nil
 	}
-	checkMap := func(m map[string]any) error {
+	checkMap := func(actionTool string, m map[string]any) error {
 		if m == nil {
 			return nil
 		}
-		for _, key := range []string{"bundle_id", "bundleId", "name", "app", "app_name", "application", "title", "path", "launch_path"} {
+		for _, key := range []string{"bundle_id", "bundleId"} {
 			if raw, ok := m[key].(string); ok {
 				if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
 					return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
@@ -281,6 +296,7 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 				pid = ownerPID
 			}
 		}
+		resolvedAllowedTarget := false
 		if pid > 0 {
 			if bundleID, appName, ok := pidAppIdentity(ctx, pid); ok {
 				if permission.IsProtectedMacApp(bundleID) {
@@ -289,27 +305,52 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 				if pBundle, pLabel, matched := matchProtectedMacAppRef(appName); matched {
 					return op.blockedTargetError(&permission.Desktop{BundleID: pBundle, App: pLabel})
 				}
+				resolvedAllowedTarget = true
+			}
+		}
+		// Never treat accessibility element labels (name/title/path on click,
+		// type_text, scroll, etc.) or actions targeting an already-resolved
+		// allowed pid/window as protected macOS application names.
+		if resolvedAllowedTarget {
+			return nil
+		}
+		if isProtectedMacAppTargetingTool(actionTool) {
+			for _, key := range []string{"name", "app", "app_name", "application", "title", "path", "launch_path"} {
+				if raw, ok := m[key].(string); ok {
+					if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
+						return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
+					}
+				}
+			}
+		} else if strings.EqualFold(strings.TrimSpace(actionTool), "run_script") {
+			for _, key := range []string{"app", "app_name", "application"} {
+				if raw, ok := m[key].(string); ok {
+					if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
+						return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
+					}
+				}
 			}
 		}
 		return nil
 	}
-	if err := checkMap(payload); err != nil {
+	if err := checkMap(tool, payload); err != nil {
 		return err
 	}
 	if nested, ok := payload["args"].(map[string]any); ok {
-		if err := checkMap(nested); err != nil {
+		if err := checkMap(tool, nested); err != nil {
 			return err
 		}
 	}
 	if readStep, ok := payload["read"].(map[string]any); ok {
-		if err := checkMap(readStep); err != nil {
+		if err := checkMap("get_window_state", readStep); err != nil {
 			return err
 		}
 	}
 	if actions, ok := payload["actions"].([]any); ok {
 		for _, item := range actions {
 			step, _ := item.(map[string]any)
-			if err := checkMap(step); err != nil {
+			stepTool := firstStringField(step, "tool", "action", "type")
+			if err := checkMap(stepTool, step); err != nil {
 				return err
 			}
 		}

@@ -865,6 +865,8 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 			return "com.apple.keychainaccess", "Keychain Access", true
 		case 778:
 			return "com.apple.Safari", "Safari", true
+		case 779:
+			return "com.apple.systempreferences", "System Settings", true
 		default:
 			return "", "", false
 		}
@@ -880,20 +882,24 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 	op := &operation{manager: &Manager{goos: "darwin", cuaBlockedApps: emptyStore}}
 	op.reads.observe(json.RawMessage(`{"content":[{"type":"text","text":"window_id=888 pid=777\n- [1] Button \"Reveal\""}],"structuredContent":{"snapshot_id":"s1"}}`))
 
-	// 1. Name/app/title/path/script references to macOS protected apps are hard-denied with ZERO OS probes.
+	// 1. App-targeting tools & run_script targeting the 4-entry macOS protected baseline are hard-denied with ZERO OS probes.
 	zeroProbeBlockedCases := []struct {
 		tool string
 		args string
 	}{
 		{tool: "launch_app", args: `{"name":"System Settings"}`},
 		{tool: "launch_app", args: `{"name":"System Preferences"}`},
+		{tool: "launch_app", args: "{\"name\":\"\u7cfb\u7edf\u8bbe\u7f6e\"}"},
 		{tool: "launch_app", args: `{"app":"Keychain Access"}`},
-		{tool: "launch_app", args: `{"name":"Passwords"}`},
-		{tool: "launch_app", args: `{"path":"/System/Applications/Passwords.app"}`},
+		{tool: "launch_app", args: "{\"app\":\"\u94a5\u5319\u4e32\u8bbf\u95ee\"}"},
+		{tool: "launch_app", args: `{"path":"/System/Applications/System Settings.app"}`},
 		{tool: "bring_to_front", args: `{"title":"SecurityAgent"}`},
+		{tool: "focus_window", args: `{"name":"Notification Center"}`},
 		{tool: "run_actions", args: `{"actions":[{"tool":"launch_app","name":"Keychain Access"}]}`},
 		{tool: "run_script", args: `{"script":"const app = getApp('Keychain Access'); app.activate();"}`},
 		{tool: "run_script", args: `{"script":"Application('System Settings').activate();"}`},
+		{tool: "run_script", args: `{"script":"tell application \"Keychain Access\" to activate"}`},
+		{tool: "run_script", args: `{"script":"tell process \"SecurityAgent\" to get windows"}`},
 	}
 	for _, tc := range zeroProbeBlockedCases {
 		err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args))
@@ -905,20 +911,43 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 		t.Fatalf("name/script protected-app checks must not probe OS, got appPath=%d front=%d pid=%d", appPathCalls, frontCalls, pidCalls)
 	}
 
-	// 2. Unblocked name-only call still triggers ZERO OS probes.
-	if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"name":"GhostApp"}`)); err != nil {
-		t.Fatalf("expected GhostApp to pass with zero user rules, got %v", err)
+	// 2. Unblocked name-only launch calls (and non-baseline apps like Passwords) trigger ZERO OS probes.
+	for _, rawArgs := range []string{`{"name":"GhostApp"}`, `{"name":"Passwords"}`} {
+		if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(rawArgs)); err != nil {
+			t.Fatalf("expected launch_app(%s) to pass with zero user rules, got %v", rawArgs, err)
+		}
 	}
 	if appPathCalls != 0 || frontCalls != 0 || pidCalls != 0 {
-		t.Fatalf("unblocked GhostApp must skip OS probes, got appPath=%d front=%d pid=%d", appPathCalls, frontCalls, pidCalls)
+		t.Fatalf("unblocked launch_app must skip OS probes, got appPath=%d front=%d pid=%d", appPathCalls, frontCalls, pidCalls)
 	}
 
-	// 3. Explicit pid, window_id, and element_token targeting a protected macOS app are hard-denied.
+	// 3. Element-interaction actions inside an allowed app (e.g. Safari buttons labeled
+	//    "Passwords", "System Settings", or "Keychain Access") MUST NOT false-positive block!
+	allowedElementCases := []struct {
+		tool string
+		args string
+	}{
+		{tool: "click", args: `{"pid":778,"role":"button","name":"Passwords"}`},
+		{tool: "click", args: `{"pid":778,"role":"button","name":"System Settings"}`},
+		{tool: "double_click", args: `{"pid":778,"role":"button","name":"Keychain Access"}`},
+		{tool: "type_text", args: `{"pid":778,"name":"Notification Center","text":"hello"}`},
+		{tool: "run_actions", args: `{"actions":[{"action":"click","pid":778,"role":"button","name":"Keychain Access"}]}`},
+		{tool: "run_actions", args: `{"actions":[{"tool":"click","pid":778,"role":"button","name":"System Settings"}]}`},
+		{tool: "bring_to_front", args: `{"pid":778,"title":"System Settings"}`},
+	}
+	for _, tc := range allowedElementCases {
+		if err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args)); err != nil {
+			t.Fatalf("allowed element interaction %s(%s) falsely blocked: %v", tc.tool, tc.args, err)
+		}
+	}
+
+	// 4. Explicit pid, window_id, and element_token targeting a protected macOS app are hard-denied.
 	for _, tc := range []struct {
 		tool string
 		args string
 	}{
 		{tool: "get_window_state", args: `{"pid":777}`},
+		{tool: "get_window_state", args: `{"pid":779}`},
 		{tool: "get_window_state", args: `{"window_id":888}`},
 		{tool: "click", args: `{"element_token":"s1:1"}`},
 	} {
@@ -928,7 +957,7 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 		}
 	}
 
-	// 4. Explicit unblocked pid is allowed.
+	// 5. Explicit unblocked pid is allowed.
 	if err := op.checkBlockedComputerCall(context.Background(), "get_window_state", json.RawMessage(`{"pid":778}`)); err != nil {
 		t.Fatalf("expected unblocked Safari pid=778 to pass, got %v", err)
 	}
