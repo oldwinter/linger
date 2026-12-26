@@ -19,8 +19,8 @@ import { cn } from "@/lib/cn";
 
 import {
   actionReceiptMessages as m,
-  receiptNetworkMessages as network,
   receiptOutcomeMessages as outcomes,
+  receiptNetworkMessages as network,
 } from "./action-receipt.messages";
 import {
   collapseReceiptSamples,

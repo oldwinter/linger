@@ -1,4 +1,14 @@
 {
+  "receiptOutcomes": {
+    "declined": "{count} 项被拒绝",
+    "failed": "{count} 项失败",
+    "noExclusions": "暂无可确认的未涉及范围",
+    "readAttempts": "尝试读取",
+    "results": "步骤结果",
+    "succeeded": "{count} 项成功",
+    "unconfirmed": "{count} 项未确认",
+    "writeAttempts": "尝试写入或发送"
+  },
   "receiptNetwork": {
     "confirmed": "已确认外发 {traffic}",
     "hosts": "通信对象：{hosts}",
@@ -11,15 +21,5 @@
     "received": "接收 {traffic}",
     "receivedUnknown": "接收 {traffic} · 去向未确认",
     "unknown": "无法确认最终去向。"
-  },
-  "receiptOutcomes": {
-    "declined": "{count} 项被拒绝",
-    "failed": "{count} 项失败",
-    "noExclusions": "暂无可确认的未涉及范围",
-    "readAttempts": "尝试读取",
-    "results": "步骤结果",
-    "succeeded": "{count} 项成功",
-    "unconfirmed": "{count} 项未确认",
-    "writeAttempts": "尝试写入或发送"
   }
 }
