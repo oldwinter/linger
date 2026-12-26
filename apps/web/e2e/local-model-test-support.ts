@@ -92,6 +92,9 @@ export async function installComputerProbes(page: Page, tenantId: string) {
 const ENTERPRISE_STATUS_OR_POLICY_RE =
   /^\/v0\/tenants\/[^/]+\/enterprise\/(status|security-policy)$/;
 
+const ROUTE_LIFECYCLE_TERMINATION_RE =
+  /(?:Target page, context or browser has been closed|Target closed|Browser has been closed|Context closed|Page closed|Request context disposed|Execution context was destroyed|Route is already handled|Cannot find context with specified id|Navigation interrupted|net::ERR_ABORTED|(?:The )?request (?:was )?aborted)/i;
+
 export interface ParsedErrorCode {
   code: string;
   detail?: string;
@@ -102,6 +105,22 @@ interface ObservedRejection {
   detail?: string;
   expected: string;
   url: string;
+}
+
+export function isRouteLifecycleTerminationError(
+  error: unknown,
+  page?: Pick<Page, "isClosed">,
+): boolean {
+  if (typeof page?.isClosed === "function" && page.isClosed()) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return ROUTE_LIFECYCLE_TERMINATION_RE.test(message);
 }
 
 export function parseErrorCodeFromBody(bodyText: string): ParsedErrorCode {
@@ -194,7 +213,10 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     const path = new URL(url).pathname;
     const method = request.method();
     if (settled || method !== "GET" || (path === "/v0/session" && !login)) {
-      await route.fallback();
+      await route.fallback().catch((error: unknown) => {
+        if (settled || isRouteLifecycleTerminationError(error, page)) return;
+        throw error;
+      });
       return;
     }
 
@@ -204,34 +226,42 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
       try {
         response = await route.fetch();
       } catch (error) {
-        if (!settled) {
-          const expected =
-            path === "/v0/session"
-              ? "UNAUTHENTICATED"
-              : "ENTERPRISE_MODE_DISABLED";
-          rejections.push(
-            Promise.resolve({
-              url,
-              expected,
-              code: "fetch_failed",
-              detail: error instanceof Error ? error.message : String(error),
-            }),
-          );
+        if (settled || isRouteLifecycleTerminationError(error, page)) {
           await route.abort().catch(() => undefined);
+          return;
         }
+        const expected =
+          path === "/v0/session"
+            ? "UNAUTHENTICATED"
+            : "ENTERPRISE_MODE_DISABLED";
+        rejections.push(
+          Promise.resolve({
+            url,
+            expected,
+            code: "fetch_failed",
+            detail: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        await route.abort().catch(() => undefined);
         return;
       }
 
       const status = response.status();
       const expected = classifyExpected(method, path, status, response.ok());
       if (expected !== undefined) {
-        const parsed = await response
-          .text()
-          .then(parseErrorCodeFromBody)
-          .catch((error: unknown) => ({
+        let parsed: ParsedErrorCode;
+        try {
+          parsed = parseErrorCodeFromBody(await response.text());
+        } catch (error) {
+          if (settled || isRouteLifecycleTerminationError(error, page)) {
+            await route.abort().catch(() => undefined);
+            return;
+          }
+          parsed = {
             code: "unreadable",
             detail: error instanceof Error ? error.message : String(error),
-          }));
+          };
+        }
         // Record before fulfilling so Chromium cannot emit a matching 401/404
         // console error ahead of the rejection entry.
         rejections.push(Promise.resolve({ url, expected, ...parsed }));

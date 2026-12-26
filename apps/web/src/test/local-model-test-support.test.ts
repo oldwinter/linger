@@ -9,6 +9,7 @@ import type {
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  isRouteLifecycleTerminationError,
   observeModelErrors,
   parseErrorCodeFromBody,
 } from "../../e2e/local-model-test-support";
@@ -28,10 +29,12 @@ interface FakePageHarness {
   }) => void;
   dispatchRoute: (options: {
     bodyText: string;
+    fallbackError?: Error;
     fetchError?: Error;
     fulfillError?: Error;
     method?: string;
     status: number;
+    textError?: Error;
     url: string;
   }) => Promise<{
     aborted: boolean;
@@ -40,6 +43,7 @@ interface FakePageHarness {
     request: Request;
   }>;
   page: Page;
+  setClosed: (closed: boolean) => void;
 }
 
 function createFakePage(): FakePageHarness {
@@ -47,8 +51,10 @@ function createFakePage(): FakePageHarness {
   const responseListeners = new Set<(response: Response) => void>();
   const routes: Array<{ handler: RouteHandler; predicate: RoutePredicate }> =
     [];
+  let closed = false;
 
   const page = {
+    isClosed: vi.fn(() => closed),
     on: vi.fn((event: string, listener: (...args: never[]) => void) => {
       if (event === "console") {
         consoleListeners.add(listener as (message: ConsoleMessage) => void);
@@ -133,17 +139,21 @@ function createFakePage(): FakePageHarness {
 
   const dispatchRoute = async ({
     bodyText,
+    fallbackError,
     fetchError,
     fulfillError,
     method = "GET",
     status,
+    textError,
     url,
   }: {
     bodyText: string;
+    fallbackError?: Error;
     fetchError?: Error;
     fulfillError?: Error;
     method?: string;
     status: number;
+    textError?: Error;
     url: string;
   }) => {
     const request = {
@@ -157,7 +167,10 @@ function createFakePage(): FakePageHarness {
     const apiResponse = {
       ok: () => status >= 200 && status < 300,
       status: () => status,
-      text: async () => bodyText,
+      text: async () => {
+        if (textError) throw textError;
+        return bodyText;
+      },
       url: () => url,
     } as unknown as APIResponse;
 
@@ -166,6 +179,7 @@ function createFakePage(): FakePageHarness {
         aborted = true;
       },
       fallback: async () => {
+        if (fallbackError) throw fallbackError;
         fellBack = true;
       },
       fetch: async () => {
@@ -190,7 +204,15 @@ function createFakePage(): FakePageHarness {
     return { aborted, fellBack, fulfilled, request };
   };
 
-  return { dispatchRoute, emitConsoleError, emitResponse, page };
+  return {
+    dispatchRoute,
+    emitConsoleError,
+    emitResponse,
+    page,
+    setClosed: (next: boolean) => {
+      closed = next;
+    },
+  };
 }
 
 const POLICY_URL =
@@ -353,5 +375,140 @@ describe("observeModelErrors", () => {
     await expect(checkConsole()).rejects.toThrow(
       /Expected a manual drift rollback rejection/,
     );
+  });
+
+  it("ignores Playwright lifecycle closure errors during route.fetch without false-positive fetch_failed", async () => {
+    for (const message of [
+      "Target page, context or browser has been closed",
+      "Request context disposed",
+      "Navigation interrupted: net::ERR_ABORTED",
+    ]) {
+      const harness = createFakePage();
+      const checkConsole = await observeModelErrors(harness.page);
+
+      const result = await harness.dispatchRoute({
+        bodyText: "",
+        fetchError: new Error(message),
+        status: 0,
+        url: POLICY_URL,
+      });
+      expect(result.aborted).toBe(true);
+      await expect(checkConsole()).resolves.toBeUndefined();
+    }
+  });
+
+  it("ignores route.fetch errors once page.isClosed() is true", async () => {
+    const harness = createFakePage();
+    const checkConsole = await observeModelErrors(harness.page);
+
+    harness.setClosed(true);
+    const result = await harness.dispatchRoute({
+      bodyText: "",
+      fetchError: new Error("stream closed during teardown"),
+      status: 0,
+      url: POLICY_URL,
+    });
+    expect(result.aborted).toBe(true);
+    await expect(checkConsole()).resolves.toBeUndefined();
+  });
+
+  it("ignores lifecycle closure errors on route.fallback and expected-404 response.text without unhandled rejections", async () => {
+    const harness = createFakePage();
+    const checkConsole = await observeModelErrors(harness.page);
+
+    await harness.dispatchRoute({
+      bodyText: "",
+      fallbackError: new Error(
+        "Target page, context or browser has been closed",
+      ),
+      method: "PUT",
+      status: 200,
+      url: POLICY_URL,
+    });
+
+    const textAborted = await harness.dispatchRoute({
+      bodyText: "",
+      status: 404,
+      textError: new Error("Request context disposed"),
+      url: POLICY_URL,
+    });
+    expect(textAborted.aborted).toBe(true);
+    await expect(checkConsole()).resolves.toBeUndefined();
+  });
+
+  it("strictly fails with fetch_failed when route.fetch hits a real transport error on an open page", async () => {
+    for (const message of [
+      "connect ECONNREFUSED 127.0.0.1:8080",
+      "socket hang up",
+      "read ECONNRESET",
+    ]) {
+      const harness = createFakePage();
+      const checkConsole = await observeModelErrors(harness.page);
+
+      const result = await harness.dispatchRoute({
+        bodyText: "",
+        fetchError: new Error(message),
+        status: 0,
+        url: POLICY_URL,
+      });
+      expect(result.aborted).toBe(true);
+      await expect(checkConsole()).rejects.toThrow(/fetch_failed/);
+    }
+  });
+
+  it("strictly fails on HTTP 500 even if response.text hits a lifecycle error after headers arrive", async () => {
+    const harness = createFakePage();
+    const checkConsole = await observeModelErrors(harness.page);
+
+    await harness.dispatchRoute({
+      bodyText: "",
+      status: 500,
+      textError: new Error("Request context disposed"),
+      url: POLICY_URL,
+    });
+
+    await expect(checkConsole()).rejects.toThrow(/HTTP_500:unreadable/);
+  });
+});
+
+describe("isRouteLifecycleTerminationError", () => {
+  it("distinguishes Playwright lifecycle closures from real backend transport errors", () => {
+    const openPage = { isClosed: () => false };
+    const closedPage = { isClosed: () => true };
+
+    expect(
+      isRouteLifecycleTerminationError(
+        new Error("Target page, context or browser has been closed"),
+        openPage,
+      ),
+    ).toBe(true);
+    expect(
+      isRouteLifecycleTerminationError(
+        new Error("Request context disposed"),
+        openPage,
+      ),
+    ).toBe(true);
+    expect(
+      isRouteLifecycleTerminationError(
+        new Error("connect ECONNREFUSED 127.0.0.1:8080"),
+        closedPage,
+      ),
+    ).toBe(true);
+
+    expect(
+      isRouteLifecycleTerminationError(
+        new Error("connect ECONNREFUSED 127.0.0.1:8080"),
+        openPage,
+      ),
+    ).toBe(false);
+    expect(
+      isRouteLifecycleTerminationError(new Error("socket hang up"), openPage),
+    ).toBe(false);
+    expect(
+      isRouteLifecycleTerminationError(new Error("read ECONNRESET"), openPage),
+    ).toBe(false);
+    expect(
+      isRouteLifecycleTerminationError(new Error("ETIMEDOUT"), openPage),
+    ).toBe(false);
   });
 });
