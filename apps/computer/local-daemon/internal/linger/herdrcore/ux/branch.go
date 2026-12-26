@@ -23,6 +23,13 @@ const (
 	BranchModeBefore BranchMode = "before"
 )
 
+var (
+	// ErrInvalidBranchRequest indicates missing or invalid branch request parameters.
+	ErrInvalidBranchRequest = errors.New("invalid branch request")
+	// ErrBranchAnchorNotFound indicates the requested message_id was not found in the conversation.
+	ErrBranchAnchorNotFound = errors.New("branch anchor not found in conversation")
+)
+
 // Valid reports whether m is "after" or "before".
 func (m BranchMode) Valid() bool {
 	return m == BranchModeAfter || m == BranchModeBefore
@@ -72,16 +79,16 @@ func BuildBranchPlan(req BranchRequest, now time.Time) (BranchPlan, error) {
 	addr := strings.TrimSpace(req.Address)
 	msgID := strings.TrimSpace(req.MessageID)
 	if addr == "" || msgID == "" {
-		return BranchPlan{}, errors.New("address and message_id are required")
+		return BranchPlan{}, fmt.Errorf("%w: address and message_id are required", ErrInvalidBranchRequest)
 	}
 	if !req.Mode.Valid() {
-		return BranchPlan{}, errors.New("mode must be after or before")
+		return BranchPlan{}, fmt.Errorf("%w: mode must be after or before", ErrInvalidBranchRequest)
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 
-	cutoff := len(req.Items)
+	cutoff := -1
 	for i, item := range req.Items {
 		if item.ID == msgID {
 			if req.Mode == BranchModeBefore {
@@ -91,6 +98,9 @@ func BuildBranchPlan(req BranchRequest, now time.Time) (BranchPlan, error) {
 			}
 			break
 		}
+	}
+	if cutoff < 0 {
+		return BranchPlan{}, ErrBranchAnchorNotFound
 	}
 	seed := req.Items[:cutoff]
 

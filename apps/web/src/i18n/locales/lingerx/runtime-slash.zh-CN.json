@@ -92,6 +92,20 @@
     "layer3Integrations": "可在 LingerX 设置中的“技能、助手与权限”页面配置 /{command}。",
     "layer3UsageQuota": "可在 LingerX 内直接查看 /{command} — 请点击上下文圆环或前往“设置 › 模型”。",
     "layer3Help": "这里不支持 /{command} 指令 — 请输入 / 浏览可用指令，或前往“设置 › 关于”查看帮助。",
-    "layer3OpenSettingsAction": "打开设置"
+    "layer3OpenSettingsAction": "打开设置",
+    "goalStatusActive": "目标执行中",
+    "goalStatusWrappingUp": "正在收尾…",
+    "goalStatusCompleted": "目标已完成",
+    "goalStatusCancelled": "目标已停止",
+    "goalStopAction": "停止目标",
+    "goalStopAriaLabel": "停止当前目标",
+    "goalForceStopAction": "强制终止",
+    "goalForceStopAriaLabel": "强制终止当前目标",
+    "goalDismissAriaLabel": "关闭目标状态提示",
+    "goalElapsedAriaLabel": "已运行时间：{duration}",
+    "goalSoftCancelInstruction": "请收尾并停止当前目标。",
+    "goalSoftCancelFailed": "暂时无法通知助手停止目标，可重试或强制终止。",
+    "goalForceStopFailed": "暂时无法强制终止当前目标，请稍后再试。",
+    "goalErrorDismissAriaLabel": "关闭目标错误提示"
   }
 }

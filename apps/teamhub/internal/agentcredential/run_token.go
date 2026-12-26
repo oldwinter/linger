@@ -692,15 +692,20 @@ func AuthenticateRunTokenInTx(ctx context.Context, tx pgx.Tx, token string, sign
 
 func revalidateRunTokenInTx(ctx context.Context, tx interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, principal Principal) error {
+}, principal Principal) (Principal, error) {
 	var (
-		runID       string
-		contextKind string
-		storedRev   int64
-		regRev      int64
+		runID             string
+		contextKind       string
+		contextID         string
+		participantTaskID string
+		policyMode        string
+		taintRaw          []byte
+		storedRev         int64
+		regRev            int64
 	)
 	now := runTokenNow(ctx, nil)
-	err := tx.QueryRow(ctx, `SELECT rt.run_id, rt.context_kind, rt.assignment_revision, reg.assignment_revision
+	err := tx.QueryRow(ctx, `SELECT rt.run_id, rt.context_kind, rt.context_id, rt.participant_task_id,
+ rt.policy_mode, rt.external_taint, rt.assignment_revision, reg.assignment_revision
  FROM agent_run_tokens rt
  JOIN agent_registrations reg
    ON reg.actor_id = rt.agent_actor_id
@@ -716,20 +721,59 @@ func revalidateRunTokenInTx(ctx context.Context, tx interface {
    AND `+activeEnterpriseMembershipSQL("reg")+`
  FOR SHARE OF rt, reg`,
 		principal.CredentialID, principal.TenantID, principal.AgentActorID, principal.AgentID, now,
-	).Scan(&runID, &contextKind, &storedRev, &regRev)
+	).Scan(&runID, &contextKind, &contextID, &participantTaskID, &policyMode, &taintRaw, &storedRev, &regRev)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrInvalid
+		return Principal{}, ErrInvalid
 	}
 	if err != nil {
-		return err
+		return Principal{}, err
 	}
 	if storedRev != regRev {
-		return ErrInvalid
+		return Principal{}, ErrInvalid
 	}
-	if principal.RunToken != nil && principal.RunToken.AssignmentRevision != regRev {
-		return ErrInvalid
+	taint := ParseExternalTaintJSON(taintRaw)
+	if principal.RunToken != nil {
+		if principal.RunToken.JTI != principal.CredentialID ||
+			principal.RunToken.TenantID != principal.TenantID ||
+			principal.RunToken.AgentActorID != principal.AgentActorID ||
+			principal.RunToken.AgentID != principal.AgentID ||
+			principal.RunToken.RunID != runID ||
+			principal.RunToken.ContextKind != contextKind ||
+			principal.RunToken.ContextID != contextID ||
+			principal.RunToken.ParticipantTaskID != participantTaskID ||
+			principal.RunToken.PolicyMode != policyMode ||
+			principal.RunToken.AssignmentRevision != regRev ||
+			(principal.RunToken.EXP > 0 && now.UTC().Unix() >= principal.RunToken.EXP) ||
+			(taint.Tainted && !principal.RunToken.ExternalNonOwner) {
+			return Principal{}, ErrInvalid
+		}
 	}
-	return verifyRunLivenessInTx(ctx, tx, principal.TenantID, principal.AgentActorID, runID, contextKind)
+	if err := verifyRunLivenessInTx(ctx, tx, principal.TenantID, principal.AgentActorID, runID, contextKind); err != nil {
+		return Principal{}, err
+	}
+	verified := principal
+	verified.PlacementBound = true
+	if principal.RunToken != nil {
+		claimsCopy := *principal.RunToken
+		verified.RunToken = &claimsCopy
+	} else {
+		verified.RunToken = &RunTokenClaims{
+			JTI:                principal.CredentialID,
+			TenantID:           principal.TenantID,
+			AgentActorID:       principal.AgentActorID,
+			AgentID:            principal.AgentID,
+			RunID:              runID,
+			ContextKind:        contextKind,
+			ContextID:          contextID,
+			ParticipantTaskID:  participantTaskID,
+			PolicyMode:         policyMode,
+			ExternalNonOwner:   taint.Tainted,
+			AskerDisplayName:   strings.TrimSpace(taint.AskerDisplayName),
+			AgentDisplayName:   strings.TrimSpace(taint.AgentDisplayName),
+			AssignmentRevision: regRev,
+		}
+	}
+	return verified, nil
 }
 
 func verifyRunLivenessInTx(ctx context.Context, tx interface {

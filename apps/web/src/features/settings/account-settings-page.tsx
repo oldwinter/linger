@@ -50,6 +50,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { isLanguage, LANGUAGES, setLanguage } from "@/i18n/language";
 import { InterfaceLayoutSwitcher } from "@/features/rooms/interface-mode/interface-layout-switcher";
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
@@ -293,12 +294,20 @@ export function AccountSettingsPage() {
           <Skeleton className="mt-5 h-40 w-full" />
         </div>
       ) : accountQuery.error ? (
-        <p
-          className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
-          role="alert"
-        >
-          {accountQuery.error.message}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text)">
+          <p className="min-w-0 flex-1 [overflow-wrap:anywhere]" role="alert">
+            {accountQuery.error.message}
+          </p>
+          <Button
+            loading={accountQuery.isFetching}
+            onClick={() => void accountQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.tryAgain)}
+          </Button>
+        </div>
       ) : (
         <AccountProfileHero
           account={accountQuery.data}

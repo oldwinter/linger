@@ -13,7 +13,11 @@ import {
   AirgapCloudBlockedCard,
   isAirgapCloudModelBlockedFailure,
 } from "./airgap-cloud-blocked-card";
-import { AirgapProvider, type AirgapRuntimeState } from "./airgap-context";
+import {
+  AirgapProvider,
+  type AirgapEnforcementSnapshot,
+  type AirgapRuntimeState,
+} from "./airgap-context";
 
 function renderWithAirgap(
   ui: React.ReactElement,
@@ -346,5 +350,26 @@ describe("Air-Gapped Mode Web UI", () => {
         value: prevHeight,
       });
     }
+  });
+
+  it("normalizes null or partially invalid initialState enforcement in AirgapProvider without throwing", async () => {
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: true,
+      blockedCount: 2,
+      enforcement: null as unknown as AirgapEnforcementSnapshot,
+    });
+
+    const trigger = screen.getByTestId("airgap-capsule-trigger");
+    expect(trigger).toHaveAttribute("data-airgap-active", "true");
+
+    fireEvent.click(trigger);
+
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("airgap-unreachable-warning"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("TeamHub")).toBeInTheDocument();
+    expect(screen.getByText("Node Services")).toBeInTheDocument();
   });
 });

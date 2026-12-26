@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -18,8 +18,12 @@ export function useMessagePinToggle(input: {
   roomId: string;
 }) {
   const { client, queryClient, roomId, tenantId } = input;
+  const inFlightMessageIdsRef = useRef<Set<string>>(new Set());
   return useCallback(
     async (message: TeamHubMessage, pinned: boolean) => {
+      const lockKey = `${tenantId}:${roomId}:${message.id}`;
+      if (inFlightMessageIdsRef.current.has(lockKey)) return;
+      inFlightMessageIdsRef.current.add(lockKey);
       const params = { path: { roomId, messageId: message.id } };
       try {
         if (pinned)
@@ -35,11 +39,15 @@ export function useMessagePinToggle(input: {
             }),
           );
       } finally {
-        // A failed write still rereads the authoritative list, so the action
-        // and the Pinned panel never disagree with TeamHub.
-        await queryClient.invalidateQueries({
-          queryKey: roomPinsQueryKey(tenantId, roomId),
-        });
+        try {
+          // A failed write still rereads the authoritative list, so the action
+          // and the Pinned panel never disagree with TeamHub.
+          await queryClient.invalidateQueries({
+            queryKey: roomPinsQueryKey(tenantId, roomId),
+          });
+        } finally {
+          inFlightMessageIdsRef.current.delete(lockKey);
+        }
       }
     },
     [client, queryClient, roomId, tenantId],

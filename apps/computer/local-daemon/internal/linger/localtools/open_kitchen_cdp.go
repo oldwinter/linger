@@ -627,6 +627,47 @@ func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain str
 	return errors.Join(errs...)
 }
 
+// setOpenKitchenCookiesViaCDP injects validated single-domain cookies into a
+// running managed browser via CDP Storage.setCookies without logging values.
+func setOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, cookies []parsedBrowserCookie) error {
+	if len(cookies) == 0 {
+		return nil
+	}
+	targets, err := listOpenKitchenCDPTargets(ctx, browserEndpoint)
+	if err != nil {
+		return err
+	}
+	wsURL, cookieMethod, err := openKitchenStorageTarget(ctx, browserEndpoint, targets)
+	if err != nil {
+		return err
+	}
+	wireCookies := make([]map[string]any, 0, len(cookies))
+	for _, c := range cookies {
+		entry := map[string]any{
+			"name":     c.Name,
+			"value":    c.Value,
+			"url":      cookieSetURL(c),
+			"domain":   c.Domain,
+			"path":     c.Path,
+			"secure":   c.Secure,
+			"httpOnly": c.HTTPOnly,
+		}
+		if c.SameSite != "" {
+			entry["sameSite"] = c.SameSite
+		}
+		if c.Expires > 0 {
+			entry["expires"] = c.Expires
+		}
+		wireCookies = append(wireCookies, entry)
+	}
+	setMethod := "Storage.setCookies"
+	if cookieMethod == "Network.getAllCookies" {
+		setMethod = "Network.setCookies"
+	}
+	_, err = openKitchenCDPCall(ctx, wsURL, setMethod, map[string]any{"cookies": wireCookies})
+	return err
+}
+
 // isLoopbackOrLocalBrowserURL reports whether rawURL stays strictly on loopback
 // or about:blank and therefore does not cross onto external networks under
 // Flight Mode. Schemes like data: and blob: are explicitly forbidden because

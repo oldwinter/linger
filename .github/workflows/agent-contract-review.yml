@@ -1,6 +1,8 @@
 name: Agent contract review
 
 # Metadata only. Never check out the PR, import its code or install dependencies.
+# Same-repo `runs-on` guard is defense-in-depth alongside repository
+# `approval_policy = all_external_contributors` (see docs/agent-verification.md).
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -11,7 +13,7 @@ permissions:
 
 jobs:
   review:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7

@@ -74,6 +74,7 @@ import {
 import { AwayRecapCard, type AwayRecapCatchUp } from "./away-recap-card";
 import { beginCatchUp, readCatchUpWalk } from "./catch-up";
 import type {
+  TeamHubNeedsYouDecisionItem,
   TeamHubRoomListItem,
   TeamHubSideChatSummary,
   TeamHubTenant,
@@ -219,6 +220,13 @@ import {
 } from "./sidebar-organization/sidebar-organization";
 import { resolveCollapsedRowSignal } from "./sidebar-stream-lingerx/collapsed-row-signal";
 import {
+  pickNextFolderPendingTarget,
+  summarizeCustomFolderNeedsYou,
+  type CustomFolderNeedsYouSummary,
+} from "./sidebar-stream-lingerx/folder-needs-you";
+import { FolderNeedsYouBadge } from "./sidebar-stream-lingerx/folder-needs-you-badge";
+import { createSourceJumpState } from "./source-jump";
+import {
   useSidebarStreamPreferences,
   type BuiltinVisibilitySectionId,
 } from "./sidebar-stream-lingerx/sidebar-stream-storage";
@@ -276,9 +284,11 @@ const CustomizeSidebarSectionsPopover = lazy(async () => ({
 
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_SIDE_CHATS: readonly TeamHubSideChatSummary[] = [];
+const EMPTY_NEEDS_YOU_DECISIONS: readonly TeamHubNeedsYouDecisionItem[] = [];
 
 export function RoomSecondaryNavigation({
   accountId,
+  activeNeedsYouDecisions = EMPTY_NEEDS_YOU_DECISIONS,
   activeRoomId,
   activityHealthy = true,
   actorId,
@@ -303,6 +313,8 @@ export function RoomSecondaryNavigation({
 }: {
   /** Scopes the away recap's dismissal to this Account in this Tenant. */
   accountId?: string;
+  /** Active unsnoozed pending decisions used for custom folder direct-jump badges. */
+  activeNeedsYouDecisions?: readonly TeamHubNeedsYouDecisionItem[];
   activeRoomId?: string;
   /** False when the latest room-activity refresh errored or paused. */
   activityHealthy?: boolean;
@@ -1120,6 +1132,35 @@ export function RoomSecondaryNavigation({
     () => new Map(shownChats.map((room) => [room.id, room])),
     [shownChats],
   );
+  const allRoomsById = useMemo(
+    () => new Map(rooms.map((room) => [room.id, room])),
+    [rooms],
+  );
+  const folderNeedsYouBySectionId = useMemo(() => {
+    const summaries = new Map<string, CustomFolderNeedsYouSummary>();
+    for (const section of sections) {
+      if (section.kind !== "custom") continue;
+      const summary = summarizeCustomFolderNeedsYou({
+        activeDecisions: activeNeedsYouDecisions,
+        allRoomsById,
+        parentBySideChatId: sideChatIndex.parentBySideChatId,
+        runningTasksByRoom: effectiveRunningTasksByRoom,
+        section,
+        tenantId: tenant.id,
+      });
+      if (summary && summary.pendingCount > 0) {
+        summaries.set(section.id, summary);
+      }
+    }
+    return summaries;
+  }, [
+    activeNeedsYouDecisions,
+    allRoomsById,
+    effectiveRunningTasksByRoom,
+    sections,
+    sideChatIndex.parentBySideChatId,
+    tenant.id,
+  ]);
   const canPinOnServer = typeof client.api?.PUT === "function";
 
   const handleSortModeChange = useCallback(
@@ -1371,6 +1412,20 @@ export function RoomSecondaryNavigation({
   useNavReorderFlip(listRef, reorderKey);
   const location = useLocation();
   const navigate = useNavigate();
+  const handleFolderNeedsYouJump = useCallback(
+    (summary: CustomFolderNeedsYouSummary) => {
+      const target = pickNextFolderPendingTarget({
+        accountId,
+        folderId: summary.folderId,
+        targets: summary.targets,
+        tenantId: tenant.id,
+      });
+      if (!target) return;
+      onCloseMobile();
+      void navigate(target.href, { state: createSourceJumpState() });
+    },
+    [accountId, navigate, onCloseMobile, tenant.id],
+  );
   const mountedRef = useRef(true);
   const activeRoomIdRef = useRef(activeRoomId);
   const currentPathnameRef = useRef(location.pathname);
@@ -2909,6 +2964,18 @@ export function RoomSecondaryNavigation({
                           {showSectionHeader ? (
                             <SidebarSectionHeader
                               dropActive={sectionDropActive}
+                              needsYouBadge={(() => {
+                                const folderSummary =
+                                  folderNeedsYouBySectionId.get(section.id);
+                                return folderSummary ? (
+                                  <FolderNeedsYouBadge
+                                    onJumpToNext={() =>
+                                      handleFolderNeedsYouJump(folderSummary)
+                                    }
+                                    summary={folderSummary}
+                                  />
+                                ) : undefined;
+                              })()}
                               onDelete={
                                 customRecord
                                   ? () =>
