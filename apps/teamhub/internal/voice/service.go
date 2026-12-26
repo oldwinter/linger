@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
@@ -54,6 +55,9 @@ type Deps struct {
 	// QuickNotes writes a finished recording's quick notes; nil when no model
 	// is configured.
 	QuickNotes voicequicknotes.Writer
+	// MeetingWorkspace supplies owner-private memo fusion, summary templates,
+	// and auto_summarize_meetings preferences when configured.
+	MeetingWorkspace *meetingworkspace.Service
 	// VoiceMedia is nil when no voice media provider is configured.
 	VoiceMedia voicemedia.Plane
 	// MaxRunningTasks overrides the per-Agent cap on concurrent delegated Tasks
@@ -86,6 +90,7 @@ type Service struct {
 	localComputers     roomagent.LocalComputerManagement
 	answerer           voicecaptureqa.Answerer
 	quickNotes         voicequicknotes.Writer
+	meetingWorkspace   *meetingworkspace.Service
 	voiceMedia         voicemedia.Plane
 	maxRunningTasks    int64
 	logger             *slog.Logger
@@ -196,7 +201,7 @@ func New(deps Deps) *Service {
 		pool: deps.Pool, queries: store.New(deps.Pool), artifacts: deps.Artifacts,
 		documents: deps.Documents, documentComments: deps.DocumentComments, collaboration: deps.Collaboration, canvas: deps.Canvas,
 		agentConnectedApps: deps.AgentConnectedApps, agents: deps.Agents, reminders: deps.Reminders, workItems: deps.WorkItems, typedCards: deps.TypedCards,
-		memory: deps.Memory, localComputers: deps.LocalComputers, answerer: deps.Answerer, quickNotes: deps.QuickNotes, voiceMedia: deps.VoiceMedia,
+		memory: deps.Memory, localComputers: deps.LocalComputers, answerer: deps.Answerer, quickNotes: deps.QuickNotes, meetingWorkspace: deps.MeetingWorkspace, voiceMedia: deps.VoiceMedia,
 		maxRunningTasks: limit, logger: deps.Logger,
 		baseCtx: baseCtx, baseCancel: baseCancel,
 	}

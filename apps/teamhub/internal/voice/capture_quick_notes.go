@@ -38,6 +38,9 @@ func (s *Service) startRecoveryQuickNotes(ctx context.Context, row store.GetPend
 	if s.quickNotes == nil || !row.AccountID.Valid {
 		return nil
 	}
+	if !s.shouldAutoSummarize(ctx, row.TenantID, row.CreatedByActorID) {
+		return nil
+	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
 		peer, err := q.GetVoiceNotifyDirectPeerForAccountRoom(ctx, store.GetVoiceNotifyDirectPeerForAccountRoomParams{
@@ -163,7 +166,54 @@ func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.Ca
 	if err != nil {
 		return voicequicknotes.Notes{}, err
 	}
-	return s.quickNotes.Write(ctx, roomagent.ModelCallOwner{TenantID: session.TenantID, OwnerActorID: session.CreatedByActorID}, session.ID, transcript, outputLanguage)
+	owner := roomagent.ModelCallOwner{TenantID: session.TenantID, OwnerActorID: session.CreatedByActorID}
+	if fused, ok := s.quickNotes.(voicequicknotes.FusedWriter); ok && s.meetingWorkspace != nil {
+		wsCtx, ctxErr := s.meetingWorkspace.ResolveQuickNotesContext(ctx, session.TenantID, session.CreatedByActorID, session.ID)
+		if ctxErr == nil {
+			effectiveTranscript := transcript
+			if strings.TrimSpace(wsCtx.EffectiveTranscript) != "" {
+				effectiveTranscript = wsCtx.EffectiveTranscript
+			}
+			return fused.WriteFused(ctx, owner, session.ID, voicequicknotes.WriteOptions{
+				Transcript:             effectiveTranscript,
+				OutputLanguage:         outputLanguage,
+				MemoMarkdown:           wsCtx.MemoMarkdown,
+				Template:               wsCtx.Template,
+				AutoFormatInstructions: wsCtx.AutoFormatInstructions,
+				AutoFormatVariables:    wsCtx.AutoFormatVariables,
+				LengthMode:             wsCtx.LengthMode,
+				MeetingDate:            session.CreatedAt.Time.UTC().Format(time.DateOnly),
+				Attendees:              wsCtx.Attendees,
+			})
+		}
+	}
+	return s.quickNotes.Write(ctx, owner, session.ID, transcript, outputLanguage)
+}
+
+func (s *Service) shouldAutoSummarize(ctx context.Context, tenantID, ownerActorID string) bool {
+	if s.meetingWorkspace == nil {
+		return true
+	}
+	enabled, err := s.meetingWorkspace.ShouldAutoSummarize(ctx, tenantID, ownerActorID)
+	if err != nil {
+		return true
+	}
+	return enabled
+}
+
+// TriggerManualQuickNotes queues quick-notes generation for a finalized capture
+// even when auto_summarize_meetings is disabled or a prior run settled.
+func (s *Service) TriggerManualQuickNotes(ctx context.Context, captureID string) error {
+	if s.quickNotes == nil {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if _, err := q.ForceMarkCaptureQuickNotesPending(ctx, captureID); err != nil {
+			return err
+		}
+		return jobs.InsertTx(ctx, tx, CaptureQuickNotesArgs{CaptureSessionID: captureID}, nil)
+	})
 }
 
 func (s *Service) quickNotesTranscript(ctx context.Context, session store.CaptureSession) (string, error) {

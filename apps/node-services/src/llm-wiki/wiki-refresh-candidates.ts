@@ -27,6 +27,10 @@ import { writeWikiLog } from "./log.js";
 import { finalizeEntityChangeLog } from "./wiki-page-template.js";
 import { generateWikiCandidate } from "./wiki-initialization.js";
 import {
+  renderFusedMeetingEvidenceBlocks,
+  type MeetingSummaryPromptOptions,
+} from "./meeting-prompt-isolation.js";
+import {
   renderSessionSource,
   type WikiSessionDescriptor,
 } from "./wiki-session-source.js";
@@ -211,9 +215,36 @@ export class WikiRefreshCandidateService {
     input: Parameters<GenerateMeetingSummary>[0],
   ): Promise<string> {
     return this.#run(async (signal) => {
+      const meetingOptions: MeetingSummaryPromptOptions | undefined =
+        input.ownerMemoMarkdown ||
+        input.summaryTemplateId ||
+        input.summaryLengthMode ||
+        input.autoFormatInstructions
+          ? {
+              ...(input.ownerMemoMarkdown
+                ? { ownerMemoMarkdown: input.ownerMemoMarkdown }
+                : {}),
+              ...(input.summaryTemplateId
+                ? { summaryTemplateId: input.summaryTemplateId }
+                : {}),
+              ...(input.summaryLengthMode
+                ? { summaryLengthMode: input.summaryLengthMode }
+                : {}),
+              ...(input.autoFormatInstructions
+                ? { autoFormatInstructions: input.autoFormatInstructions }
+                : {}),
+              ...(input.autoFormatVariables
+                ? { autoFormatVariables: input.autoFormatVariables }
+                : {}),
+            }
+          : undefined;
+      const fusedBlocks = renderFusedMeetingEvidenceBlocks(meetingOptions);
+      const fusedTranscript = fusedBlocks
+        ? `${fusedBlocks}\n\n${input.transcript}`
+        : input.transcript;
       const { markdown, routing } = renderSessionSource(
         input.title,
-        input.transcript,
+        fusedTranscript,
         { ...input, kind: "recording" },
       );
       if (
@@ -241,6 +272,7 @@ export class WikiRefreshCandidateService {
           );
         const result = await this.#runtime.generate({
           summaryOnly: true,
+          ...(meetingOptions ? { meetingOptions } : {}),
           mode: input.previous ? "update" : "initialize",
           generator: input.generator,
           outputLanguage: input.outputLanguage,

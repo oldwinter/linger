@@ -7694,6 +7694,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated Human's meeting workspace preferences. */
+    get: operations["getMeetingWorkspacePreferences"];
+    /** Update auto_summarize_meetings, default template/length, custom Auto format, or self speaker profile. */
+    put: operations["updateMeetingWorkspacePreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List the 6 bilingual built-in summary templates, user custom templates, and recurring series defaults. */
+    get: operations["listMeetingSummaryTemplates"];
+    put?: never;
+    /** Create a user-owned custom meeting summary template with strict variable allowlist validation. */
+    post: operations["createMeetingSummaryTemplate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a user-owned custom summary template (built-in templates are immutable and return 403). */
+    delete: operations["deleteMeetingSummaryTemplate"];
+    options?: never;
+    head?: never;
+    /** Update a user-owned custom summary template (built-in templates are immutable and return 403). */
+    patch: operations["updateMeetingSummaryTemplate"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Pin or unpin any built-in or custom meeting summary template as a favorite. */
+    put: operations["setMeetingSummaryTemplateFavorite"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the default summary template and length mode for a recurring calendar series. */
+    put: operations["putMeetingSeriesTemplateDefault"];
+    post?: never;
+    /** Remove the default summary template override for a recurring calendar series. */
+    delete: operations["deleteMeetingSeriesTemplateDefault"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}": {
     parameters: {
       query?: never;
@@ -7717,6 +7819,121 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the authenticated Human's private memo for one meeting capture.
+     * @description Returns the caller's private memo_markdown and optimistic-locking version. Returns 404 when the capture does not exist or the caller has no access.
+     */
+    get: operations["getMeetingMemo"];
+    /**
+     * Save or autosave the authenticated Human's private memo with optimistic locking.
+     * @description Persists memo_markdown using expected_version CAS; stale writes return HTTP 409 MEETING_MEMO_CONFLICT.
+     */
+    put: operations["putMeetingMemo"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export or publish a meeting summary to a Room with hard private-memo isolation.
+     * @description By default (include_memo omitted or false), outputs ONLY the AI summary and never leaks memo_markdown. Only appends memo_markdown when include_memo is explicitly true.
+     */
+    post: operations["shareMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read effective revised transcript, immutable original ASR segments, and resolved speaker bindings. */
+    get: operations["getMeetingTranscript"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Apply an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset on a meeting transcript.
+     * @description Preserves immutable original ASR segments while storing owner-scoped transcript revisions with CAS version checking.
+     */
+    post: operations["applyMeetingTranscriptEdit"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Rename a speaker across the meeting, optionally link a Personal Wiki contact, or mark "This is me". */
+    put: operations["upsertMeetingSpeaker"];
+    post?: never;
+    /** Remove a custom speaker binding for one meeting so it reverts to its fallback speaker label. */
+    delete: operations["deleteMeetingSpeaker"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate": {
     parameters: {
       query?: never;
@@ -7730,8 +7947,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Queue regeneration of an unavailable meeting summary for the authenticated Human.
-     * @description Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+     * Queue generation or regeneration of a meeting summary for the authenticated Human.
+     * @description Resets the durable summary trigger and any summary-less checkpoint (or forces regeneration when force is true) with optional template_id, length_mode, and calendar_series_id. Idempotent when already pending or ready without force.
      */
     post: operations["regenerateMeetingSummary"];
     delete?: never;
@@ -25346,9 +25563,235 @@ export interface components {
     CommitmentPreviewResponse: {
       suggestions: components["schemas"]["CommitmentSuggestion"][];
     };
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    MeetingAutoFormatPreference: {
+      instructions: string;
+      variables: string[];
+    };
+    MeetingSelfSpeakerProfile: {
+      display_name?: string;
+      default_speaker_id?: string;
+      wiki_contact_id?: string;
+    };
+    MeetingWorkspacePreferences: {
+      auto_summarize_meetings: boolean;
+      default_template_id: string;
+      default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      auto_format_preference: components["schemas"]["MeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+      allowed_template_variables: string[];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdateMeetingWorkspacePreferencesRequest: {
+      auto_summarize_meetings?: boolean;
+      default_template_id?: string;
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      auto_format_preference?: components["schemas"]["MeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+    };
+    MeetingLocalizedText: {
+      en: string;
+      zh_cn: string;
+    };
+    MeetingSummaryTemplateSection: {
+      key: string;
+      heading_en: string;
+      heading_zh_cn?: string;
+      guidance?: string;
+    };
+    MeetingSummaryTemplate: {
+      id: string;
+      slug: string;
+      is_builtin: boolean;
+      is_favorite: boolean;
+      name: components["schemas"]["MeetingLocalizedText"];
+      description: components["schemas"]["MeetingLocalizedText"];
+      sections: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions: string;
+      allowed_variables: string[];
+      default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      created_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    MeetingSeriesTemplateDefault: {
+      calendar_series_id: string;
+      template_id: string;
+      length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    MeetingSummaryTemplateListResponse: {
+      items: components["schemas"]["MeetingSummaryTemplate"][];
+      series_defaults: components["schemas"]["MeetingSeriesTemplateDefault"][];
+      allowed_template_variables: string[];
+    };
+    CreateMeetingSummaryTemplateRequest: {
+      slug: string;
+      name_en: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+    };
+    UpdateMeetingSummaryTemplateRequest: {
+      name_en?: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+    };
+    SetMeetingSummaryTemplateFavoriteRequest: {
+      is_favorite: boolean;
+    };
+    PutMeetingSeriesTemplateDefaultRequest: {
+      template_id: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+    };
+    MeetingMemo: {
+      capture_session_id: components["schemas"]["Id"];
+      /** @description Owner-private Markdown memo for this meeting, isolated from shared exports by default. */
+      memo_markdown: string;
+      /** @description Monotonic optimistic-locking version (0 when no memo has been saved yet). */
+      version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdateMeetingMemoRequest: {
+      memo_markdown: string;
+      /** @description Expected current version for optimistic locking; mismatches return HTTP 409. */
+      expected_version: number;
+      /** @description Optional RFC 3339 timestamp secondary CAS check. */
+      expected_updated_at?: string;
+    };
+    /** @enum {string} */
+    MeetingShareFormat: "markdown" | "json";
+    MeetingShareRequest: {
+      format?: components["schemas"]["MeetingShareFormat"];
+      /**
+       * @description Must be explicitly true to include owner memo_markdown; defaults to false (zero memo leakage).
+       * @default false
+       */
+      include_memo: boolean;
+      /** @description Optional authorized Room ID to publish the formatted summary message into. */
+      target_room_id?: components["schemas"]["Id"];
+      /** @description Optional AI summary Markdown when supplied directly; otherwise TeamHub loads the meeting summary. */
+      summary_markdown?: string;
+      title?: string;
+    };
+    MeetingShareResult: {
+      capture_session_id: components["schemas"]["Id"];
+      title: string;
+      summary_markdown: string;
+      memo_included: boolean;
+      exported_markdown: string;
+      format: components["schemas"]["MeetingShareFormat"];
+      shared_message_id?: components["schemas"]["Id"];
+    };
+    MeetingTranscriptSegment: {
+      id: string;
+      source_segment_ids: string[];
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      speaker_name?: string;
+      speaker_is_self: boolean;
+      wiki_contact_id?: string;
+      contact_document_id?: string;
+      text: string;
+      edited: boolean;
+      split_from_id?: string;
+      merged_from_ids?: string[];
+    };
+    MeetingOriginalTranscriptSegment: {
+      id: string;
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      text: string;
+    };
+    MeetingSpeakerBinding: {
+      speaker_id: string;
+      fallback_label: string;
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: string;
+      is_self: boolean;
+      segment_count: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    MeetingTranscriptWorkspace: {
+      capture_session_id: components["schemas"]["Id"];
+      revision_version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      base_offset_ms: number;
+      has_edits: boolean;
+      segments: components["schemas"]["MeetingTranscriptSegment"][];
+      original_segments: components["schemas"]["MeetingOriginalTranscriptSegment"][];
+      speakers: components["schemas"]["MeetingSpeakerBinding"][];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+      rendered_markdown: string;
+      original_markdown: string;
+    };
+    /** @enum {string} */
+    MeetingTranscriptEditOperation:
+      | "edit_text"
+      | "split_segment"
+      | "merge_segments"
+      | "assign_segment_speaker"
+      | "reset_to_original";
+    MeetingTranscriptEditRequest: {
+      operation: components["schemas"]["MeetingTranscriptEditOperation"];
+      expected_version: number;
+      segment_id?: string;
+      segment_ids?: string[];
+      text?: string;
+      /** Format: int64 */
+      split_offset_ms?: number;
+      first_text?: string;
+      second_text?: string;
+      speaker_id?: string;
+      first_speaker_id?: string;
+      second_speaker_id?: string;
+    };
+    UpsertMeetingSpeakerRequest: {
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: string;
+      is_self?: boolean;
+      /** @description When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile. */
+      save_as_self_profile?: boolean;
+    };
+    UpsertMeetingSpeakerResponse: {
+      speaker: components["schemas"]["MeetingSpeakerBinding"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+    };
+    MeetingSummaryRegenerateOptionsRequest: {
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      calendar_series_id?: string;
+      force?: boolean;
+    };
     MeetingSummaryRegenerateResult: {
       capture_id: string;
       summary_status: components["schemas"]["MeetingSummaryStatus"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      memo_fused?: boolean;
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -45370,6 +45813,251 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  getMeetingWorkspacePreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current meeting workspace preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingWorkspacePreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateMeetingWorkspacePreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingWorkspacePreferencesRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated meeting workspace preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingWorkspacePreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listMeetingSummaryTemplates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Meeting summary templates and recurring series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplateListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateMeetingSummaryTemplateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created custom summary template. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Custom summary template deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingSummaryTemplateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated custom summary template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setMeetingSummaryTemplateFavorite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetMeetingSummaryTemplateFavoriteRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated template with new favorite state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putMeetingSeriesTemplateDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PutMeetingSeriesTemplateDefaultRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved recurring series template default. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesTemplateDefault"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteMeetingSeriesTemplateDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Recurring series default deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   hideMeeting: {
     parameters: {
       query?: never;
@@ -45393,6 +46081,203 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  getMeetingMemo: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-private meeting memo. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingMemo"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putMeetingMemo: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingMemoRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved private meeting memo with incremented version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingMemo"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  shareMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["MeetingShareRequest"];
+      };
+    };
+    responses: {
+      /** @description Formatted meeting share payload and optional published Room message ID. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingShareResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getMeetingTranscript: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Meeting transcript workspace state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingTranscriptWorkspace"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  applyMeetingTranscriptEdit: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["MeetingTranscriptEditRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated meeting transcript workspace state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingTranscriptWorkspace"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  upsertMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertMeetingSpeakerRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved speaker binding and optional updated self speaker profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UpsertMeetingSpeakerResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Speaker binding deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   regenerateMeetingSummary: {
     parameters: {
       query?: never;
@@ -45403,7 +46288,11 @@ export interface operations {
       };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["MeetingSummaryRegenerateOptionsRequest"];
+      };
+    };
     responses: {
       /** @description Updated summary lifecycle state for this meeting. */
       200: {

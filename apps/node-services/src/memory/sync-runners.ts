@@ -263,6 +263,21 @@ export async function stageSessionRawForWiki(
         transcriptDocumentId: recording.documentId,
         transcriptDocumentVersionId: recording.documentVersionId,
         outputLanguage: recording.outputLanguage,
+        ...(recording.ownerMemoMarkdown
+          ? { ownerMemoMarkdown: recording.ownerMemoMarkdown }
+          : {}),
+        ...(recording.summaryTemplateId
+          ? { summaryTemplateId: recording.summaryTemplateId }
+          : {}),
+        ...(recording.summaryLengthMode
+          ? { summaryLengthMode: recording.summaryLengthMode }
+          : {}),
+        ...(recording.autoFormatInstructions
+          ? { autoFormatInstructions: recording.autoFormatInstructions }
+          : {}),
+        ...(recording.autoFormatVariables
+          ? { autoFormatVariables: recording.autoFormatVariables }
+          : {}),
       });
       summary = { markdown, rawSha256 };
     }

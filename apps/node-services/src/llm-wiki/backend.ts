@@ -1,5 +1,6 @@
 import type { operations } from "@linger/wire-contracts/node-services-internal/types";
 import type { AnotherMeActor, ModelRunBudget } from "../runtime-model-call.js";
+import type { MeetingSummaryPromptOptions } from "./meeting-prompt-isolation.js";
 
 export interface WikiInputSnapshot {
   assetKey: string;
@@ -49,6 +50,7 @@ export interface LlmWikiGenerateRequest {
   /** Human-authored pinned facts, corrections, and archive exclusions. */
   annotations?: readonly WikiPageAnnotation[];
   summaryOnly?: boolean;
+  meetingOptions?: MeetingSummaryPromptOptions;
   outputLanguage?: NonNullable<
     operations["generateWikiRefreshCandidates"]["parameters"]["header"]
   >["X-Linger-Output-Language"];

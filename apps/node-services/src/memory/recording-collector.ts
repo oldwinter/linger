@@ -166,12 +166,19 @@ export async function queryRecordingCandidates(
       private_questions: RecordingPrivateRows["questions"] | null;
       title?: string | null;
       output_language: RecordingSessionSource["outputLanguage"] | null;
+      owner_memo_markdown?: string | null;
+      summary_template_id?: string | null;
+      summary_length_mode?: RecordingSessionSource["summaryLengthMode"] | null;
+      auto_format_instructions?: string | null;
+      auto_format_variables?: string[] | null;
     }[]
   >`
     SELECT capture_id AS id, tenant_id, room_id, room_name, document_id,
       version_id, sha256, size_bytes, started_at, ready_at, source_date_at,
       duration_ms, creator_id, creator_name, agent_is_member, human_is_member,
-      recording_start_offset_ms, private_questions, title, output_language
+      recording_start_offset_ms, private_questions, title, output_language,
+      owner_memo_markdown, summary_template_id, summary_length_mode,
+      auto_format_instructions, auto_format_variables
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
@@ -203,6 +210,22 @@ export async function queryRecordingCandidates(
       humanIsMember: row.human_is_member,
       ...(title ? { title } : {}),
       ...(row.output_language ? { outputLanguage: row.output_language } : {}),
+      ...(row.owner_memo_markdown?.trim()
+        ? { ownerMemoMarkdown: row.owner_memo_markdown.trim() }
+        : {}),
+      ...(row.summary_template_id?.trim()
+        ? { summaryTemplateId: row.summary_template_id.trim() }
+        : {}),
+      ...(row.summary_length_mode
+        ? { summaryLengthMode: row.summary_length_mode }
+        : {}),
+      ...(row.auto_format_instructions?.trim()
+        ? { autoFormatInstructions: row.auto_format_instructions.trim() }
+        : {}),
+      ...(Array.isArray(row.auto_format_variables) &&
+      row.auto_format_variables.length > 0
+        ? { autoFormatVariables: row.auto_format_variables }
+        : {}),
       ...privateContextField(row),
     };
   });
@@ -464,6 +487,21 @@ export function recordingCollection(
       readyAt,
       ...(normalizedTitle ? { title: normalizedTitle } : {}),
       outputLanguage: candidate.outputLanguage,
+      ...(candidate.ownerMemoMarkdown
+        ? { ownerMemoMarkdown: candidate.ownerMemoMarkdown }
+        : {}),
+      ...(candidate.summaryTemplateId
+        ? { summaryTemplateId: candidate.summaryTemplateId }
+        : {}),
+      ...(candidate.summaryLengthMode
+        ? { summaryLengthMode: candidate.summaryLengthMode }
+        : {}),
+      ...(candidate.autoFormatInstructions
+        ? { autoFormatInstructions: candidate.autoFormatInstructions }
+        : {}),
+      ...(candidate.autoFormatVariables
+        ? { autoFormatVariables: candidate.autoFormatVariables }
+        : {}),
       sourceVersion: recordingSourceVersion(candidate),
     },
     rooms: [

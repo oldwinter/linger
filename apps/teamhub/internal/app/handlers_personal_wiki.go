@@ -184,7 +184,8 @@ func (a *App) hideMeeting(c *gin.Context) {
 }
 
 // regenerateMeetingSummary asks Memory to queue a fresh summary generation for
-// one unavailable meeting belonging to the authenticated Human.
+// one meeting belonging to the authenticated Human, optionally specifying a
+// summary template, length_mode, calendar_series_id, or force flag.
 func (a *App) regenerateMeetingSummary(c *gin.Context) {
 	captureSessionID := c.Param("captureSessionId")
 	wiki, err := a.currentPersonalWiki(c)
@@ -195,11 +196,70 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture ID is invalid")
 		return
 	}
+	var optsReq httpapi.MeetingSummaryRegenerateOptionsRequest
+	if c.Request.Body != nil {
+		if decodeErr := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10), &optsReq, "invalid regenerate meeting summary request"); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting summary regenerate request is invalid")
+			return
+		}
+	}
+	var (
+		templateID       string
+		lengthMode       string
+		calendarSeriesID string
+		force            bool
+		memoFused        *bool
+	)
+	if optsReq.TemplateId != nil {
+		templateID = strings.TrimSpace(*optsReq.TemplateId)
+	}
+	if optsReq.LengthMode != nil {
+		lengthMode = strings.TrimSpace(string(*optsReq.LengthMode))
+	}
+	if optsReq.CalendarSeriesId != nil {
+		calendarSeriesID = strings.TrimSpace(*optsReq.CalendarSeriesId)
+	}
+	if optsReq.Force != nil {
+		force = *optsReq.Force
+	}
+	if a.meetingWorkspace != nil {
+		prepared, prepErr := a.meetingWorkspace.PrepareManualSummaryGeneration(
+			c.Request.Context(),
+			wiki.TenantID,
+			wiki.OwnerActorID,
+			captureSessionID,
+			templateID,
+			lengthMode,
+			calendarSeriesID,
+		)
+		if a.writeMeetingWorkspaceError(c, "prepare meeting summary generation", prepErr) {
+			return
+		}
+		templateID = prepared.TemplateID
+		lengthMode = string(prepared.LengthMode)
+		fused := prepared.MemoFused
+		memoFused = &fused
+	}
 	if a.memory == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
 	}
-	result, err := a.memory.RegenerateMeetingSummary(c.Request.Context(), wiki.TenantID, wiki.OwnerActorID, captureSessionID)
+	if a.voice != nil && a.voiceQuickNotes != nil && force {
+		if qnErr := a.voice.TriggerManualQuickNotes(c.Request.Context(), captureSessionID); qnErr != nil && a.logger != nil {
+			a.logger.Warn("trigger manual quick notes", "capture_session_id", captureSessionID, "error", qnErr)
+		}
+	}
+	result, err := a.memory.RegenerateMeetingSummaryWithOptions(
+		c.Request.Context(),
+		wiki.TenantID,
+		wiki.OwnerActorID,
+		captureSessionID,
+		memoryclient.MeetingSummaryRegenerateOptions{
+			TemplateID: templateID,
+			LengthMode: lengthMode,
+			Force:      force,
+		},
+	)
 	switch {
 	case errors.Is(err, memoryclient.ErrInvalidMeetingRequest):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture ID is invalid")
@@ -218,10 +278,20 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.MeetingSummaryRegenerateResult{
+	resp := httpapi.MeetingSummaryRegenerateResult{
 		CaptureId:     result.CaptureId,
 		SummaryStatus: httpapi.MeetingSummaryStatus(result.SummaryStatus),
-	})
+		MemoFused:     memoFused,
+	}
+	if templateID != "" {
+		v := templateID
+		resp.TemplateId = &v
+	}
+	if lengthMode != "" {
+		v := httpapi.MeetingSummaryLengthMode(lengthMode)
+		resp.LengthMode = &v
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) getPersonalMemoryEntry(c *gin.Context) {

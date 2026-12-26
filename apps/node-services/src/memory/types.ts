@@ -100,6 +100,16 @@ export interface RecordingSessionSource {
   title?: string;
   /** Transcript version and the recorder's private context only. */
   sourceVersion?: string;
+  /** Owner-private meeting memo used as priority skeleton for summary fusion. */
+  ownerMemoMarkdown?: string;
+  /** Selected built-in or custom summary template ID. */
+  summaryTemplateId?: string;
+  /** Selected summary length density mode. */
+  summaryLengthMode?: "concise" | "standard" | "detailed";
+  /** Custom Auto natural-language format preference. */
+  autoFormatInstructions?: string;
+  /** Allowlisted template placeholders declared on Auto format preference. */
+  autoFormatVariables?: string[];
 }
 
 export interface SessionlyMessageCursor {

@@ -1,0 +1,626 @@
+components:
+  schemas:
+    MeetingSummaryLengthMode:
+      type: string
+      enum: [concise, standard, detailed]
+      x-enum-varnames:
+        [
+          MeetingSummaryLengthModeConcise,
+          MeetingSummaryLengthModeStandard,
+          MeetingSummaryLengthModeDetailed,
+        ]
+      description: Output detail density for generated meeting summaries and quick notes.
+
+    MeetingShareFormat:
+      type: string
+      enum: [markdown, json]
+      x-enum-varnames: [MeetingShareFormatMarkdown, MeetingShareFormatJson]
+
+    MeetingTranscriptEditOperation:
+      type: string
+      enum:
+        [
+          edit_text,
+          split_segment,
+          merge_segments,
+          assign_segment_speaker,
+          reset_to_original,
+        ]
+      x-enum-varnames:
+        [
+          MeetingTranscriptEditOperationEditText,
+          MeetingTranscriptEditOperationSplitSegment,
+          MeetingTranscriptEditOperationMergeSegments,
+          MeetingTranscriptEditOperationAssignSegmentSpeaker,
+          MeetingTranscriptEditOperationResetToOriginal,
+        ]
+
+    MeetingMemo:
+      type: object
+      additionalProperties: false
+      required: [capture_session_id, memo_markdown, version]
+      properties:
+        capture_session_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        memo_markdown:
+          type: string
+          maxLength: 100000
+          description: Owner-private Markdown memo for this meeting, isolated from shared exports by default.
+        version:
+          type: integer
+          minimum: 0
+          description: Monotonic optimistic-locking version (0 when no memo has been saved yet).
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    UpdateMeetingMemoRequest:
+      type: object
+      additionalProperties: false
+      required: [memo_markdown, expected_version]
+      properties:
+        memo_markdown:
+          type: string
+          maxLength: 100000
+        expected_version:
+          type: integer
+          minimum: 0
+          description: Expected current version for optimistic locking; mismatches return HTTP 409.
+        expected_updated_at:
+          type: string
+          description: Optional RFC 3339 timestamp secondary CAS check.
+
+    MeetingShareRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        format:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingShareFormat"
+        include_memo:
+          type: boolean
+          default: false
+          description: Must be explicitly true to include owner memo_markdown; defaults to false (zero memo leakage).
+        target_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional authorized Room ID to publish the formatted summary message into.
+        summary_markdown:
+          type: string
+          maxLength: 200000
+          description: Optional AI summary Markdown when supplied directly; otherwise TeamHub loads the meeting summary.
+        title:
+          type: string
+          maxLength: 240
+
+    MeetingShareResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          capture_session_id,
+          title,
+          summary_markdown,
+          memo_included,
+          exported_markdown,
+          format,
+        ]
+      properties:
+        capture_session_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 240
+        summary_markdown:
+          type: string
+          maxLength: 200000
+        memo_included:
+          type: boolean
+        exported_markdown:
+          type: string
+          maxLength: 320000
+        format:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingShareFormat"
+        shared_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    MeetingOriginalTranscriptSegment:
+      type: object
+      additionalProperties: false
+      required: [id, start_offset_ms, end_offset_ms, text]
+      properties:
+        id:
+          type: string
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        speaker_id:
+          type: string
+        text:
+          type: string
+
+    MeetingTranscriptSegment:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          source_segment_ids,
+          start_offset_ms,
+          end_offset_ms,
+          text,
+          edited,
+          speaker_is_self,
+        ]
+      properties:
+        id:
+          type: string
+        source_segment_ids:
+          type: array
+          items:
+            type: string
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        speaker_id:
+          type: string
+        speaker_name:
+          type: string
+        speaker_is_self:
+          type: boolean
+        wiki_contact_id:
+          type: string
+        contact_document_id:
+          type: string
+        text:
+          type: string
+        edited:
+          type: boolean
+        split_from_id:
+          type: string
+        merged_from_ids:
+          type: array
+          items:
+            type: string
+
+    MeetingSpeakerBinding:
+      type: object
+      additionalProperties: false
+      required:
+        [speaker_id, fallback_label, display_name, is_self, segment_count]
+      properties:
+        speaker_id:
+          type: string
+        fallback_label:
+          type: string
+        display_name:
+          type: string
+        wiki_contact_id:
+          type: string
+        contact_document_id:
+          type: string
+        is_self:
+          type: boolean
+        segment_count:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSelfSpeakerProfile:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          maxLength: 120
+        default_speaker_id:
+          type: string
+          maxLength: 64
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+
+    MeetingTranscriptWorkspace:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          capture_session_id,
+          revision_version,
+          base_offset_ms,
+          has_edits,
+          segments,
+          original_segments,
+          speakers,
+          rendered_markdown,
+          original_markdown,
+        ]
+      properties:
+        capture_session_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision_version:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        base_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        has_edits:
+          type: boolean
+        segments:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptSegment"
+        original_segments:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingOriginalTranscriptSegment"
+        speakers:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSpeakerBinding"
+        self_speaker_profile:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSelfSpeakerProfile"
+        rendered_markdown:
+          type: string
+        original_markdown:
+          type: string
+
+    MeetingTranscriptEditRequest:
+      type: object
+      additionalProperties: false
+      required: [operation, expected_version]
+      properties:
+        operation:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptEditOperation"
+        expected_version:
+          type: integer
+          minimum: 0
+        segment_id:
+          type: string
+        segment_ids:
+          type: array
+          items:
+            type: string
+        text:
+          type: string
+          maxLength: 20000
+        split_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        first_text:
+          type: string
+          maxLength: 20000
+        second_text:
+          type: string
+          maxLength: 20000
+        speaker_id:
+          type: string
+          maxLength: 64
+        first_speaker_id:
+          type: string
+          maxLength: 64
+        second_speaker_id:
+          type: string
+          maxLength: 64
+
+    UpsertMeetingSpeakerRequest:
+      type: object
+      additionalProperties: false
+      required: [display_name]
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+        contact_document_id:
+          type: string
+          maxLength: 128
+        is_self:
+          type: boolean
+        save_as_self_profile:
+          type: boolean
+          description: When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
+
+    UpsertMeetingSpeakerResponse:
+      type: object
+      additionalProperties: false
+      required: [speaker]
+      properties:
+        speaker:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSpeakerBinding"
+        self_speaker_profile:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSelfSpeakerProfile"
+
+    MeetingLocalizedText:
+      type: object
+      additionalProperties: false
+      required: [en, zh_cn]
+      properties:
+        en:
+          type: string
+        zh_cn:
+          type: string
+
+    MeetingSummaryTemplateSection:
+      type: object
+      additionalProperties: false
+      required: [key, heading_en]
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        heading_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        heading_zh_cn:
+          type: string
+          maxLength: 120
+        guidance:
+          type: string
+          maxLength: 500
+
+    MeetingSummaryTemplate:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          slug,
+          is_builtin,
+          is_favorite,
+          name,
+          description,
+          sections,
+          prompt_instructions,
+          allowed_variables,
+          default_length_mode,
+        ]
+      properties:
+        id:
+          type: string
+        slug:
+          type: string
+        is_builtin:
+          type: boolean
+        is_favorite:
+          type: boolean
+        name:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingLocalizedText"
+        description:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingLocalizedText"
+        sections:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          items:
+            type: string
+        default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSeriesTemplateDefault:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id, template_id, length_mode, updated_at]
+      properties:
+        calendar_series_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSummaryTemplateListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, series_defaults, allowed_template_variables]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplate"
+        series_defaults:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesTemplateDefault"
+        allowed_template_variables:
+          type: array
+          items:
+            type: string
+
+    CreateMeetingSummaryTemplateRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name_en]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        name_zh_cn:
+          type: string
+          maxLength: 120
+        description_en:
+          type: string
+          maxLength: 500
+        description_zh_cn:
+          type: string
+          maxLength: 500
+        sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          items:
+            type: string
+        default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        is_favorite:
+          type: boolean
+
+    UpdateMeetingSummaryTemplateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        name_zh_cn:
+          type: string
+          maxLength: 120
+        description_en:
+          type: string
+          maxLength: 500
+        description_zh_cn:
+          type: string
+          maxLength: 500
+        sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplateSection"
+        prompt_instructions:
+          type: string
+          maxLength: 4000
+        allowed_variables:
+          type: array
+          items:
+            type: string
+        default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        is_favorite:
+          type: boolean
+
+    SetMeetingSummaryTemplateFavoriteRequest:
+      type: object
+      additionalProperties: false
+      required: [is_favorite]
+      properties:
+        is_favorite:
+          type: boolean
+
+    PutMeetingSeriesTemplateDefaultRequest:
+      type: object
+      additionalProperties: false
+      required: [template_id]
+      properties:
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+
+    MeetingAutoFormatPreference:
+      type: object
+      additionalProperties: false
+      required: [instructions, variables]
+      properties:
+        instructions:
+          type: string
+          maxLength: 2000
+        variables:
+          type: array
+          items:
+            type: string
+
+    MeetingWorkspacePreferences:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          auto_summarize_meetings,
+          default_template_id,
+          default_length_mode,
+          auto_format_preference,
+          allowed_template_variables,
+        ]
+      properties:
+        auto_summarize_meetings:
+          type: boolean
+        default_template_id:
+          type: string
+        default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        auto_format_preference:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAutoFormatPreference"
+        self_speaker_profile:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSelfSpeakerProfile"
+        allowed_template_variables:
+          type: array
+          items:
+            type: string
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    UpdateMeetingWorkspacePreferencesRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        auto_summarize_meetings:
+          type: boolean
+        default_template_id:
+          type: string
+          maxLength: 128
+        default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        auto_format_preference:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAutoFormatPreference"
+        self_speaker_profile:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSelfSpeakerProfile"
+
+    MeetingSummaryRegenerateOptionsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        template_id:
+          type: string
+          maxLength: 128
+        length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        force:
+          type: boolean

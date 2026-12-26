@@ -1,3 +1,4 @@
+import type { MeetingSummaryPromptOptions } from "./llm-wiki/meeting-prompt-isolation.js";
 import type { AnotherMeActor } from "./runtime-model-call.js";
 
 /** The exact recording and Human a Session page belongs to. */
@@ -12,13 +13,14 @@ export interface MeetingSource {
 }
 
 export type GenerateMeetingSummary = (
-  input: MeetingSource & {
-    representedHumanDisplayName: string;
-    title: string;
-    transcript: string;
-    outputLanguage?: "en" | "zh-CN";
-    previous?: string;
-  },
+  input: MeetingSource &
+    MeetingSummaryPromptOptions & {
+      representedHumanDisplayName: string;
+      title: string;
+      transcript: string;
+      outputLanguage?: "en" | "zh-CN";
+      previous?: string;
+    },
 ) => Promise<string>;
 
 export type ReadMeetingSummary = (
