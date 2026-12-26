@@ -16,7 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,6 +25,12 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
+
+// CodeRedirectLimitExceeded is the structured error code returned when an
+// upstream media host exceeds the maximum permitted same-origin redirects.
+const CodeRedirectLimitExceeded = "atlas_video_redirect_limit_exceeded"
+
+var errAtlasRedirectLimitExceeded = errors.New("atlas videos upstream exceeded redirect limit")
 
 func validateManifestHardening(m *Manifest) error {
 	if strings.TrimSpace(m.DefaultBaseURL) != "" {
@@ -110,13 +116,7 @@ func canonicalOriginKey(u *url.URL) (string, bool) {
 	return scheme + "://" + host + ":" + port, true
 }
 
-func (g *Gateway) checkUpstreamRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxUpstreamRedirects {
-		return errors.New("too many redirects")
-	}
-	if g.IsAirGapped() {
-		return airgap.ErrBlocked
-	}
+func (g *Gateway) validateUpstreamTargetURL(req *http.Request) error {
 	if req == nil || req.URL == nil || g.baseURL == nil {
 		return errAtlasSSRFBlocked
 	}
@@ -148,8 +148,69 @@ func (g *Gateway) checkUpstreamRedirect(req *http.Request, via []*http.Request) 
 	return nil
 }
 
+func (g *Gateway) checkUpstreamRedirect(req *http.Request, via []*http.Request) error {
+	if g.IsAirGapped() {
+		return airgap.ErrBlocked
+	}
+	if err := g.validateUpstreamTargetURL(req); err != nil {
+		return err
+	}
+	if len(via) >= maxUpstreamRedirects {
+		return errAtlasRedirectLimitExceeded
+	}
+	return nil
+}
+
+type guardedRoundTripper struct {
+	gw   *Gateway
+	base http.RoundTripper
+}
+
+func (rt *guardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.gw.IsAirGapped() {
+		return nil, airgap.ErrBlocked
+	}
+	if err := rt.gw.validateUpstreamTargetURL(req); err != nil {
+		return nil, err
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func (g *Gateway) newSafeDefaultTransport() *http.Transport {
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok && baseTransport != nil {
+		tr = baseTransport.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = nil
+	tr.ResponseHeaderTimeout = defaultHeaderTimeout
+	tr.MaxIdleConnsPerHost = 4
+	tr.DialContext = g.dialContext()
+	return tr
+}
+
 func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) *http.Client {
 	cloned := *client
+	var baseRT http.RoundTripper
+	switch tr := cloned.Transport.(type) {
+	case nil:
+		baseRT = g.newSafeDefaultTransport()
+	case *http.Transport:
+		trCopy := tr.Clone()
+		if trCopy.DialContext == nil && trCopy.DialTLSContext == nil {
+			trCopy.Proxy = nil
+			trCopy.DialContext = g.dialContext()
+		}
+		baseRT = trCopy
+	default:
+		baseRT = tr
+	}
+	cloned.Transport = &guardedRoundTripper{
+		gw:   g,
+		base: baseRT,
+	}
 	origCheck := cloned.CheckRedirect
 	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if err := g.checkUpstreamRedirect(req, via); err != nil {
@@ -227,6 +288,184 @@ func openSafeCacheRoot(cacheDir string) (*os.Root, error) {
 		return nil, errors.New("cache directory is a symlink or non-directory")
 	}
 	return os.OpenRoot(cacheDir)
+}
+
+func ensureRootSubdir(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("cache subdirectory %q is a symlink or non-directory", name)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if mkErr := root.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		return mkErr
+	}
+	info, err = root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("cache subdirectory %q is a symlink or non-directory", name)
+	}
+	return nil
+}
+
+func createRootTempFile(root *os.Root, version string) (string, *os.File, error) {
+	for i := 0; i < 16; i++ {
+		suffix, err := randomHexToken(12)
+		if err != nil {
+			return "", nil, err
+		}
+		relTmpPath := tempSubdirName + "/" + version + "-" + suffix + ".tmp"
+		file, err := root.OpenFile(relTmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return relTmpPath, file, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, errors.New("failed to allocate unique cache temp file")
+}
+
+func (g *Gateway) writeStreamToCacheRoot(
+	ctx context.Context,
+	version string,
+	objectKey string,
+	body io.Reader,
+	contentLength int64,
+	expectedSize int64,
+	expectedSHA string,
+	maxBytes int64,
+) (int64, error) {
+	versionDir, relFinalPath, err := cacheRelPath(version, objectKey)
+	if err != nil {
+		return 0, err
+	}
+	if err := ensureSafeDir(g.cacheDirectory); err != nil {
+		return 0, err
+	}
+	root, err := openSafeCacheRoot(g.cacheDirectory)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := ensureRootSubdir(root, versionDir); err != nil {
+		return 0, err
+	}
+	if err := ensureRootSubdir(root, tempSubdirName); err != nil {
+		return 0, err
+	}
+
+	relTmpPath, tmpFile, err := createRootTempFile(root, version)
+	if err != nil {
+		return 0, err
+	}
+	g.trackActiveTmpPath(relTmpPath)
+	defer g.untrackActiveTmpPath(relTmpPath)
+
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = root.Remove(relTmpPath)
+	}
+
+	hasher := sha256.New()
+	limited := io.LimitReader(body, maxBytes+1)
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
+	if copyErr != nil {
+		cleanupTmp()
+		if g.IsAirGapped() {
+			return written, &downloadError{
+				status:  http.StatusForbidden,
+				code:    CodeAirGappedUncached,
+				message: "Air-Gapped Mode aborted the in-flight upstream media download.",
+			}
+		}
+		if ctx.Err() != nil {
+			return written, ctx.Err()
+		}
+		return written, &downloadError{
+			status:  http.StatusBadGateway,
+			code:    CodeUpstreamFailed,
+			message: "Interrupted while downloading release media.",
+		}
+	}
+	if ctx.Err() != nil {
+		cleanupTmp()
+		if g.IsAirGapped() {
+			return written, &downloadError{
+				status:  http.StatusForbidden,
+				code:    CodeAirGappedUncached,
+				message: "Air-Gapped Mode aborted the in-flight upstream media download.",
+			}
+		}
+		return written, ctx.Err()
+	}
+	if written <= 0 {
+		cleanupTmp()
+		return 0, &downloadError{
+			status:  http.StatusBadGateway,
+			code:    CodeUpstreamFailed,
+			message: "Upstream release media body was empty.",
+		}
+	}
+	if written > maxBytes {
+		cleanupTmp()
+		return written, &downloadError{
+			status:  http.StatusBadGateway,
+			code:    CodeTooLarge,
+			message: "Upstream release media exceeded maximum allowed size.",
+		}
+	}
+	if (contentLength >= 0 && written != contentLength) || (expectedSize > 0 && written != expectedSize) {
+		cleanupTmp()
+		return written, &downloadError{
+			status:  http.StatusBadGateway,
+			code:    CodeIntegrityMismatch,
+			message: "Downloaded release media size did not match expected length.",
+		}
+	}
+
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA != "" && subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
+		cleanupTmp()
+		return written, &downloadError{
+			status:  http.StatusBadGateway,
+			code:    CodeIntegrityMismatch,
+			message: "Downloaded release media failed SHA-256 verification.",
+		}
+	}
+
+	if err := tmpFile.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		cleanupTmp()
+		return written, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanupTmp()
+		return written, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = root.Remove(relTmpPath)
+		return written, err
+	}
+	if dirInfo, lstatErr := root.Lstat(versionDir); lstatErr != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		_ = root.Remove(relTmpPath)
+		return written, errors.New("refusing to commit into symlinked cache version directory")
+	}
+	if info, lstatErr := root.Lstat(relFinalPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		_ = root.Remove(relTmpPath)
+		return written, errors.New("refusing to overwrite symlinked cache target")
+	}
+	if err := root.Rename(relTmpPath, relFinalPath); err != nil {
+		_ = root.Remove(relTmpPath)
+		return written, err
+	}
+	return written, nil
 }
 
 func verifyOpenedFileIntegrity(file *os.File, expectedSize int64, expectedSHA string) (os.FileInfo, bool) {
@@ -368,8 +607,12 @@ func (g *Gateway) sweepOrphanedTempFiles() {
 	if err != nil || tmpInfo.Mode()&os.ModeSymlink != 0 || !tmpInfo.IsDir() {
 		return
 	}
-	tmpDirPath := filepath.Join(g.cacheDirectory, tempSubdirName)
-	entries, err := os.ReadDir(tmpDirPath)
+	tmpDirFile, err := root.Open(tempSubdirName)
+	if err != nil {
+		return
+	}
+	entries, err := tmpDirFile.ReadDir(-1)
+	_ = tmpDirFile.Close()
 	if err != nil {
 		return
 	}
@@ -385,11 +628,10 @@ func (g *Gateway) sweepOrphanedTempFiles() {
 		if !strings.HasSuffix(name, ".tmp") {
 			continue
 		}
-		fullPath := filepath.Join(tmpDirPath, name)
-		if _, inUse := active[fullPath]; inUse {
+		rel := tempSubdirName + "/" + name
+		if _, inUse := active[rel]; inUse {
 			continue
 		}
-		rel := tempSubdirName + "/" + name
 		info, statErr := root.Lstat(rel)
 		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
@@ -398,18 +640,18 @@ func (g *Gateway) sweepOrphanedTempFiles() {
 	}
 }
 
-func (g *Gateway) trackActiveTmpPath(tmpPath string) {
+func (g *Gateway) trackActiveTmpPath(relTmpPath string) {
 	g.mu.Lock()
 	if g.activeTmpPaths == nil {
 		g.activeTmpPaths = make(map[string]struct{})
 	}
-	g.activeTmpPaths[tmpPath] = struct{}{}
+	g.activeTmpPaths[relTmpPath] = struct{}{}
 	g.mu.Unlock()
 }
 
-func (g *Gateway) untrackActiveTmpPath(tmpPath string) {
+func (g *Gateway) untrackActiveTmpPath(relTmpPath string) {
 	g.mu.Lock()
-	delete(g.activeTmpPaths, tmpPath)
+	delete(g.activeTmpPaths, relTmpPath)
 	g.mu.Unlock()
 }
 
@@ -448,8 +690,11 @@ func validateUpstreamContentType(rawCT string, kind AssetKind) error {
 	return nil
 }
 
-func (g *Gateway) newDownloadContext() (context.Context, func()) {
-	ctx, cancel := context.WithTimeout(context.Background(), g.downloadTimeout)
+func (g *Gateway) newDownloadContext(parent context.Context) (context.Context, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, g.downloadTimeout)
 	g.mu.Lock()
 	if g.closed || g.IsAirGapped() {
 		g.mu.Unlock()
@@ -485,41 +730,61 @@ func (g *Gateway) cancelActiveDownloads() {
 	}
 }
 
-func (g *flightGroup) doContext(ctx context.Context, key string, fn func() (string, error)) (string, error) {
+func (g *flightGroup) doContext(ctx context.Context, key string, fn func(downloadCtx context.Context) (string, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*flightCall)
 	}
-	if existing, ok := g.calls[key]; ok {
+	call, ok := g.calls[key]
+	if ok {
+		call.waiters++
 		g.mu.Unlock()
-		select {
-		case <-existing.done:
-			return existing.path, existing.err
-		case <-ctx.Done():
-			return "", ctx.Err()
+	} else {
+		sharedCtx, cancel := context.WithCancel(context.Background())
+		call = &flightCall{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
 		}
-	}
-	call := &flightCall{done: make(chan struct{})}
-	g.calls[key] = call
-	g.mu.Unlock()
+		g.calls[key] = call
+		g.mu.Unlock()
 
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				call.err = fmt.Errorf("singleflight panic: %v", r)
-			}
-			close(call.done)
-			g.mu.Lock()
-			delete(g.calls, key)
-			g.mu.Unlock()
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					call.err = fmt.Errorf("singleflight panic: %v", r)
+				}
+				cancel()
+				g.mu.Lock()
+				if g.calls[key] == call {
+					delete(g.calls, key)
+				}
+				g.mu.Unlock()
+				close(call.done)
+			}()
+			call.path, call.err = fn(sharedCtx)
 		}()
-		call.path, call.err = fn()
-	}()
+	}
 
 	select {
 	case <-call.done:
+		g.mu.Lock()
+		call.waiters--
+		g.mu.Unlock()
 		return call.path, call.err
 	case <-ctx.Done():
+		g.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			if g.calls[key] == call {
+				delete(g.calls, key)
+			}
+			call.cancel()
+		}
+		g.mu.Unlock()
 		return "", ctx.Err()
 	}
 }
@@ -532,98 +797,80 @@ const (
 	rangeUnsatisfiable
 )
 
-func evaluateByteRangeHeader(rawHeader string, size int64) byteRangeDisposition {
+func evaluateByteRangeHeader(rawHeader string, size int64) (byteRangeDisposition, string) {
 	trimmed := strings.TrimSpace(rawHeader)
 	if trimmed == "" {
-		return rangeServeFull
+		return rangeServeFull, ""
 	}
-	eqIdx := strings.IndexByte(trimmed, '=')
-	if eqIdx <= 0 {
-		return rangeUnsatisfiable
+	// RFC 9110 §14.1.2: ranges-specifier = range-unit "=" range-set with no
+	// whitespace between range-unit and "=". Any header that does not begin
+	// with exact "bytes=" is treated as an unsupported range unit and degrades
+	// to a full 200 OK representation.
+	if !strings.HasPrefix(trimmed, "bytes=") {
+		return rangeServeFull, ""
 	}
-	unit := strings.ToLower(strings.TrimSpace(trimmed[:eqIdx]))
-	if unit != "bytes" {
-		// RFC 9110 §14.1.2: unrecognized range units are ignored and full 200 OK served.
-		return rangeServeFull
-	}
-	specList := strings.TrimSpace(trimmed[eqIdx+1:])
+	specList := strings.TrimSpace(strings.TrimPrefix(trimmed, "bytes="))
 	if specList == "" {
-		return rangeUnsatisfiable
+		return rangeUnsatisfiable, ""
 	}
 	parts := strings.Split(specList, ",")
-	if len(parts) == 1 {
-		if parseStrictByteRangeSpec(parts[0], size) {
-			return rangeServeSingle
-		}
-		return rangeUnsatisfiable
+	if len(parts) > 1 {
+		// Multi-range degrades cleanly to 200 OK (RFC 9110 §14.2) to avoid
+		// multipart/byteranges amplification.
+		return rangeServeFull, ""
 	}
-	// Multi-range: reject malformed specs with 416; degrade valid multi-range to
-	// 200 OK (RFC 9110 §14.2) to avoid multipart/byteranges amplification.
-	anySatisfiable := false
-	for _, part := range parts {
-		validSyntax, satisfiable := classifyByteRangeSpec(part, size)
-		if !validSyntax {
-			return rangeUnsatisfiable
-		}
-		if satisfiable {
-			anySatisfiable = true
-		}
+	canonicalSpec, ok := parseStrictSingleByteRange(parts[0], size)
+	if !ok {
+		return rangeUnsatisfiable, ""
 	}
-	if !anySatisfiable {
-		return rangeUnsatisfiable
-	}
-	return rangeServeFull
+	return rangeServeSingle, "bytes=" + canonicalSpec
 }
 
-func parseStrictByteRangeSpec(raw string, size int64) bool {
-	validSyntax, satisfiable := classifyByteRangeSpec(raw, size)
-	return validSyntax && satisfiable
-}
-
-func classifyByteRangeSpec(raw string, size int64) (validSyntax bool, satisfiable bool) {
+func parseStrictSingleByteRange(raw string, size int64) (string, bool) {
 	spec := strings.TrimSpace(raw)
 	if spec == "" {
-		return false, false
+		return "", false
 	}
 	dash := strings.IndexByte(spec, '-')
 	if dash < 0 || strings.Contains(spec[dash+1:], "-") {
-		return false, false
+		return "", false
 	}
-	startStr := strings.TrimSpace(spec[:dash])
-	endStr := strings.TrimSpace(spec[dash+1:])
+	// No whitespace allowed around '-' in RFC 9110 int-range / suffix-range.
+	startStr := spec[:dash]
+	endStr := spec[dash+1:]
 	if startStr == "" && endStr == "" {
-		return false, false
+		return "", false
 	}
 	if startStr == "" {
 		// Suffix range: bytes=-N
 		if !isASCIIDigits(endStr) {
-			return false, false
+			return "", false
 		}
 		suffix, err := strconv.ParseInt(endStr, 10, 64)
-		if err != nil {
-			return false, false
+		if err != nil || suffix <= 0 || size <= 0 {
+			return "", false
 		}
-		return true, suffix > 0 && size > 0
+		return "-" + endStr, true
 	}
 	if !isASCIIDigits(startStr) {
-		return false, false
+		return "", false
 	}
 	start, err := strconv.ParseInt(startStr, 10, 64)
-	if err != nil || start < 0 {
-		return false, false
+	if err != nil || start < 0 || start >= size {
+		return "", false
 	}
 	if endStr == "" {
 		// Open-ended range: bytes=start-
-		return true, start < size
+		return startStr + "-", true
 	}
 	if !isASCIIDigits(endStr) {
-		return false, false
+		return "", false
 	}
 	end, err := strconv.ParseInt(endStr, 10, 64)
 	if err != nil || end < start {
-		return false, false
+		return "", false
 	}
-	return true, start < size
+	return startStr + "-" + endStr, true
 }
 
 func isASCIIDigits(s string) bool {
@@ -648,7 +895,7 @@ func serveValidatedContent(
 	contentType string,
 	cacheState string,
 ) {
-	disposition := evaluateByteRangeHeader(r.Header.Get("Range"), size)
+	disposition, canonicalRange := evaluateByteRangeHeader(r.Header.Get("Range"), size)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Atlas-Video-Cache", cacheState)
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -668,6 +915,10 @@ func serveValidatedContent(
 	if disposition == rangeServeFull && r.Header.Get("Range") != "" {
 		cloned := r.Clone(r.Context())
 		cloned.Header.Del("Range")
+		reqToServe = cloned
+	} else if disposition == rangeServeSingle && canonicalRange != r.Header.Get("Range") {
+		cloned := r.Clone(r.Context())
+		cloned.Header.Set("Range", canonicalRange)
 		reqToServe = cloned
 	}
 

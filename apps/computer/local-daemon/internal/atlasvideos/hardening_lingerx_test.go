@@ -499,7 +499,7 @@ func TestHardeningMidDownloadAirGapAndCloseCancelImmediately(t *testing.T) {
 func TestHardeningCloseCancelsInFlightDownloadAndSingleflightHandlesPanicAndCallerCancel(t *testing.T) {
 	// 1) Panic inside flightGroup.Do must not crash or permanently deadlock future callers.
 	var fg flightGroup
-	_, panicErr := fg.Do(context.Background(), "k1", func() (string, error) {
+	_, panicErr := fg.Do(context.Background(), "k1", func(context.Context) (string, error) {
 		panic("simulated panic")
 	})
 	if panicErr == nil || !strings.Contains(panicErr.Error(), "singleflight panic") {
@@ -508,7 +508,7 @@ func TestHardeningCloseCancelsInFlightDownloadAndSingleflightHandlesPanicAndCall
 
 	recovered := make(chan string, 1)
 	go func() {
-		p, _ := fg.Do(context.Background(), "k1", func() (string, error) {
+		p, _ := fg.Do(context.Background(), "k1", func(context.Context) (string, error) {
 			return "ok-after-panic", nil
 		})
 		recovered <- p
@@ -923,5 +923,535 @@ func TestHardeningCacheDeleteSweepsOrphanedTempFiles(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(orphan); !os.IsNotExist(statErr) {
 		t.Fatalf("expected orphaned temp file to be swept on full cache delete, statErr=%v", statErr)
+	}
+}
+
+type stubRoundTripper struct {
+	calls atomic.Int32
+	fn    func(*http.Request) (*http.Response, error)
+}
+
+func (s *stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.calls.Add(1)
+	if s.fn != nil {
+		return s.fn(req)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"video/mp4"}},
+		Body:       io.NopCloser(strings.NewReader("stub-video-bytes")),
+		Request:    req,
+	}, nil
+}
+
+func TestHardeningSingleflightAllWaitersCancelAbortsUpstream(t *testing.T) {
+	started := make(chan struct{}, 2)
+	aborted := make(chan struct{}, 2)
+	var hits atomic.Int32
+	var allowComplete atomic.Bool
+
+	payload := bytes.Repeat([]byte("FRESH-AFTER-CANCEL-"), 16)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		if allowComplete.Load() {
+			_, _ = w.Write(payload)
+			return
+		}
+		_, _ = w.Write([]byte("partial-stream-"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case aborted <- struct{}{}:
+		default:
+		}
+	}))
+	defer upstream.Close()
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory:  cacheDir,
+		BearerToken:     "all-cancel-token",
+		BaseURL:         upstream.URL,
+		Manifest:        testManifestWithHashes(payload, []byte("poster")),
+		DownloadTimeout: 10 * time.Second,
+		Recorder:        &networkactivity.Ledger{},
+		Getenv:          func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = gw.Close(ctx)
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel1()
+	defer cancel2()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, c := range []context.Context{ctx1, ctx2} {
+		go func(reqCtx context.Context) {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, gw.BaseURL()+"/v0/atlas-videos/media/v0.9.0/video?token=all-cancel-token", nil)
+			resp, reqErr := http.DefaultClient.Do(req)
+			if reqErr == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		}(c)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream did not start streaming")
+	}
+
+	// Give second waiter a moment to join the same singleflight call.
+	time.Sleep(30 * time.Millisecond)
+
+	// Canceling only waiter 1 must NOT abort the upstream download.
+	cancel1()
+	select {
+	case <-aborted:
+		t.Fatal("upstream aborted prematurely while waiter 2 was still active")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Canceling the last remaining waiter (waiter 2) MUST abort upstream within 200ms.
+	cancelAt := time.Now()
+	cancel2()
+	select {
+	case <-aborted:
+		if elapsed := time.Since(cancelAt); elapsed > 200*time.Millisecond {
+			t.Fatalf("upstream abort took %v, want <200ms", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("upstream download did not abort when all singleflight waiters canceled")
+	}
+	wg.Wait()
+
+	if _, cached := gw.cachedFileSize("v0.9.0", "v0.9.0/lingerx-v0.9.0-atlas.mp4"); cached {
+		t.Fatal("canceled download must not persist partial cache")
+	}
+
+	// Subsequent fresh non-canceled caller must succeed cleanly.
+	allowComplete.Store(true)
+	resp, err := http.Get(gw.BaseURL() + "/v0/atlas-videos/media/v0.9.0/video?token=all-cancel-token")
+	if err != nil {
+		t.Fatalf("fresh caller after cancel failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+		t.Fatalf("fresh caller expected 200 valid payload, got status=%d len=%d", resp.StatusCode, len(body))
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 total upstream hits (1 aborted + 1 fresh), got %d", hits.Load())
+	}
+}
+
+func TestHardeningWriteCacheRootRejectsSymlinkVersionDirTmpAndTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+
+	payload := []byte("NO-ESCAPE-WRITE-PAYLOAD")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	t.Run("symlinked_version_dir", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatalf("mkdir cacheDir: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(cacheDir, "v0.8.0")); err != nil {
+			t.Fatalf("symlink versionDir: %v", err)
+		}
+
+		gw, err := NewGateway(GatewayOptions{
+			CacheDirectory: cacheDir,
+			BearerToken:    "write-sym-token",
+			BaseURL:        upstream.URL,
+			Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+			Recorder:       &networkactivity.Ledger{},
+			Getenv:         func(string) string { return "" },
+		})
+		if err != nil {
+			t.Fatalf("NewGateway failed: %v", err)
+		}
+		srv := httptest.NewServer(gw.Handler())
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.8.0/video?token=write-sym-token")
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on symlinked version dir, got %d", resp.StatusCode)
+		}
+		entries, err := os.ReadDir(outsideDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("write escaped symlinked version dir into outsideDir: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("symlinked_tmp_dir", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatalf("mkdir cacheDir: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(cacheDir, tempSubdirName)); err != nil {
+			t.Fatalf("symlink tmpDir: %v", err)
+		}
+
+		gw, err := NewGateway(GatewayOptions{
+			CacheDirectory: cacheDir,
+			BearerToken:    "write-tmp-token",
+			BaseURL:        upstream.URL,
+			Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+			Recorder:       &networkactivity.Ledger{},
+			Getenv:         func(string) string { return "" },
+		})
+		if err != nil {
+			t.Fatalf("NewGateway failed: %v", err)
+		}
+		srv := httptest.NewServer(gw.Handler())
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.8.0/video?token=write-tmp-token")
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on symlinked .tmp dir, got %d", resp.StatusCode)
+		}
+		entries, err := os.ReadDir(outsideDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("write escaped symlinked .tmp dir into outsideDir: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("symlinked_target_file", func(t *testing.T) {
+		outsideFile := filepath.Join(t.TempDir(), "outside-target.mp4")
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		versionDir := filepath.Join(cacheDir, "v0.8.0")
+		if err := os.MkdirAll(versionDir, 0o700); err != nil {
+			t.Fatalf("mkdir versionDir: %v", err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(versionDir, "lingerx-v0.8.0-atlas.mp4")); err != nil {
+			t.Fatalf("symlink target: %v", err)
+		}
+
+		gw, err := NewGateway(GatewayOptions{
+			CacheDirectory: cacheDir,
+			BearerToken:    "write-target-token",
+			BaseURL:        upstream.URL,
+			Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+			Recorder:       &networkactivity.Ledger{},
+			Getenv:         func(string) string { return "" },
+		})
+		if err != nil {
+			t.Fatalf("NewGateway failed: %v", err)
+		}
+		srv := httptest.NewServer(gw.Handler())
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.8.0/video?token=write-target-token")
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on symlinked cache target, got %d", resp.StatusCode)
+		}
+		if _, statErr := os.Stat(outsideFile); !os.IsNotExist(statErr) {
+			t.Fatalf("write escaped symlinked target file: statErr=%v", statErr)
+		}
+	})
+}
+
+func TestHardeningInjectedHTTPClientEnforcesAirGapOriginAndSafeTransportWithoutMutation(t *testing.T) {
+	// 1) Custom RoundTripper: transport layer must enforce Air-Gap and same-origin
+	//    with zero invocations on violation and zero mutation of caller's http.Client.
+	rt := &stubRoundTripper{}
+	origClient := &http.Client{
+		Transport: rt,
+		Timeout:   5 * time.Second,
+	}
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "rt-guard-token",
+		BaseURL:        "https://pub-demo.r2.dev",
+		Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+		HTTPClient:     origClient,
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	if origClient.Transport != rt || origClient.CheckRedirect != nil {
+		t.Fatal("NewGateway mutated caller-provided *http.Client")
+	}
+
+	// Off-origin request directly through gw.httpClient must fail at transport layer before calling rt.
+	offReq, _ := http.NewRequest(http.MethodGet, "https://attacker.example.com/v0.8.0/lingerx-v0.8.0-atlas.mp4", nil)
+	if _, doErr := gw.httpClient.Do(offReq); !errors.Is(doErr, errAtlasSSRFBlocked) {
+		t.Fatalf("expected errAtlasSSRFBlocked from transport guard, got %v", doErr)
+	}
+	if rt.calls.Load() != 0 {
+		t.Fatalf("custom RoundTripper was invoked %d times for off-origin URL, want 0", rt.calls.Load())
+	}
+
+	// Air-Gapped Mode active must block at transport layer before calling rt.
+	gw.SetAirGapped(true)
+	sameReq, _ := http.NewRequest(http.MethodGet, "https://pub-demo.r2.dev/v0.8.0/lingerx-v0.8.0-atlas.mp4", nil)
+	if _, doErr := gw.httpClient.Do(sameReq); doErr == nil {
+		t.Fatal("expected Air-Gap error from transport guard, got nil")
+	}
+	if rt.calls.Load() != 0 {
+		t.Fatalf("custom RoundTripper was invoked %d times under Air-Gap, want 0", rt.calls.Load())
+	}
+
+	// 2) Standard *http.Transport with nil DialContext/DialTLSContext must be cloned
+	//    (caller's *http.Transport unmutated) and fitted with safe socket dial guard.
+	origTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+	}
+	origStdClient := &http.Client{
+		Transport: origTransport,
+		Timeout:   5 * time.Second,
+	}
+	gwStd, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "std-tr-token",
+		BaseURL:        "https://pub-demo.r2.dev",
+		Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+		HTTPClient:     origStdClient,
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway std transport failed: %v", err)
+	}
+	if origTransport.DialContext != nil || origTransport.Proxy == nil {
+		t.Fatal("NewGateway mutated caller-provided *http.Transport")
+	}
+	guarded, ok := gwStd.httpClient.Transport.(*guardedRoundTripper)
+	if !ok {
+		t.Fatalf("expected wrapped *guardedRoundTripper, got %T", gwStd.httpClient.Transport)
+	}
+	clonedTr, ok := guarded.base.(*http.Transport)
+	if !ok || clonedTr == origTransport {
+		t.Fatalf("expected cloned *http.Transport, got %T (same=%v)", guarded.base, clonedTr == origTransport)
+	}
+	if clonedTr.DialContext == nil {
+		t.Fatal("expected safe DialContext installed on cloned *http.Transport")
+	}
+	for _, blockedAddr := range []string{"127.0.0.1:443", "10.0.0.1:443", "169.254.169.254:443", "[::ffff:127.0.0.1]:443"} {
+		if _, dialErr := clonedTr.DialContext(context.Background(), "tcp", blockedAddr); !errors.Is(dialErr, errAtlasSSRFBlocked) {
+			t.Fatalf("cloned transport DialContext(%q) got %v, want errAtlasSSRFBlocked", blockedAddr, dialErr)
+		}
+	}
+}
+
+func TestHardeningRedirectDistinguishesSSRFAndRedirectLimitExceeded(t *testing.T) {
+	// 1) Same-origin redirect loop exceeding maxUpstreamRedirects -> 502 + redirect_limit_exceeded.
+	var loopSrv *httptest.Server
+	loopSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, loopSrv.URL+"/v0.8.0/lingerx-v0.8.0-atlas.mp4?hop=next", http.StatusFound)
+	}))
+	defer loopSrv.Close()
+
+	ledger := &networkactivity.Ledger{}
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "loop-token",
+		BaseURL:        loopSrv.URL,
+		Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+		Recorder:       ledger,
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.8.0/video?token=loop-token")
+	if err != nil {
+		t.Fatalf("loop request failed: %v", err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway || body["code"] != CodeRedirectLimitExceeded {
+		t.Fatalf("expected 502 %s on same-origin redirect loop, got status=%d body=%+v", CodeRedirectLimitExceeded, resp.StatusCode, body)
+	}
+	if _, cached := gw.cachedFileSize("v0.8.0", "v0.8.0/lingerx-v0.8.0-atlas.mp4"); cached {
+		t.Fatal("redirect loop must not persist cache")
+	}
+	events := ledger.Snapshot("")
+	if len(events) == 0 || events[len(events)-1].State != "blocked" || events[len(events)-1].Reason != "redirect_limit_exceeded" {
+		t.Fatalf("expected redirect_limit_exceeded network activity event, got %+v", events)
+	}
+
+	// 2) Cross-origin redirect on final hop must still classify as 403 ssrf_blocked, not redirect limit.
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("other"))
+	}))
+	defer otherSrv.Close()
+
+	var hopCount atomic.Int32
+	var chainSrv *httptest.Server
+	chainSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hopCount.Add(1)
+		if n < maxUpstreamRedirects {
+			http.Redirect(w, r, chainSrv.URL+"/v0.8.0/lingerx-v0.8.0-atlas.mp4?hop=same", http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, otherSrv.URL+"/v0.8.0/lingerx-v0.8.0-atlas.mp4", http.StatusFound)
+	}))
+	defer chainSrv.Close()
+
+	chainLedger := &networkactivity.Ledger{}
+	chainGw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "chain-token",
+		BaseURL:        chainSrv.URL,
+		Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+		Recorder:       chainLedger,
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway chain failed: %v", err)
+	}
+	chainHTTP := httptest.NewServer(chainGw.Handler())
+	defer chainHTTP.Close()
+
+	cResp, err := http.Get(chainHTTP.URL + "/v0/atlas-videos/media/v0.8.0/video?token=chain-token")
+	if err != nil {
+		t.Fatalf("chain request failed: %v", err)
+	}
+	var cBody map[string]any
+	_ = json.NewDecoder(cResp.Body).Decode(&cBody)
+	_ = cResp.Body.Close()
+
+	if cResp.StatusCode != http.StatusForbidden || cBody["code"] != CodeSSRFBlocked {
+		t.Fatalf("expected 403 %s on final-hop cross-origin redirect, got status=%d body=%+v", CodeSSRFBlocked, cResp.StatusCode, cBody)
+	}
+	chainEvents := chainLedger.Snapshot("")
+	if len(chainEvents) == 0 || chainEvents[len(chainEvents)-1].Reason != "ssrf_blocked" {
+		t.Fatalf("expected ssrf_blocked event on final-hop cross-origin redirect, got %+v", chainEvents)
+	}
+}
+
+func TestHardeningRangeWhitespaceAndGuaranteedContentRangeOn416(t *testing.T) {
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: cacheDir,
+		BearerToken:    "ws-range-token",
+		Manifest:       testManifestWithHashes(payload, []byte("poster")),
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	cachePath := filepath.Join(cacheDir, "v0.9.0", "lingerx-v0.9.0-atlas.mp4")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(cachePath, payload, 0o600); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	// 1) Non-"bytes=" prefix (including whitespace before '=') and multi-range degrade to 200 OK full payload.
+	degradeCases := []string{
+		"bytes = 0-5",
+		"bytes =0-5",
+		"items=0-5",
+		"bytes=0-3, 4-7",
+	}
+	for _, rng := range degradeCases {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/media/v0.9.0/video?token=ws-range-token", nil)
+		req.Header.Set("Range", rng)
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("range %q failed: %v", rng, reqErr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+			t.Fatalf("range %q: got status=%d len=%d content-range=%q, want 200 full payload", rng, resp.StatusCode, len(body), resp.Header.Get("Content-Range"))
+		}
+	}
+
+	// 2) "bytes= 0-5" (OWS after '=' before valid single spec) serves 206 Partial Content.
+	owsReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/media/v0.9.0/video?token=ws-range-token", nil)
+	owsReq.Header.Set("Range", "bytes= 0-5")
+	owsResp, err := http.DefaultClient.Do(owsReq)
+	if err != nil {
+		t.Fatalf("range 'bytes= 0-5' failed: %v", err)
+	}
+	owsBody, _ := io.ReadAll(owsResp.Body)
+	_ = owsResp.Body.Close()
+	if owsResp.StatusCode != http.StatusPartialContent || string(owsBody) != "012345" || owsResp.Header.Get("Content-Range") != "bytes 0-5/36" {
+		t.Fatalf("range 'bytes= 0-5': got status=%d body=%q cr=%q", owsResp.StatusCode, string(owsBody), owsResp.Header.Get("Content-Range"))
+	}
+
+	// 3) Invalid / unsatisfiable "bytes=" ranges (including spaces around '-') MUST return
+	//    416 with Content-Range: bytes */36 and Cache-Control: no-store.
+	invalidBytesRanges := []string{
+		"bytes=0 - 5",
+		"bytes=36-",
+		"bytes=10-5",
+		"bytes=-0",
+	}
+	for _, rng := range invalidBytesRanges {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v0/atlas-videos/media/v0.9.0/video?token=ws-range-token", nil)
+		req.Header.Set("Range", rng)
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("range %q failed: %v", rng, reqErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+			t.Fatalf("range %q: got status %d, want 416", rng, resp.StatusCode)
+		}
+		if gotCR := resp.Header.Get("Content-Range"); gotCR != "bytes */36" {
+			t.Fatalf("range %q: missing or wrong Content-Range %q, want %q", rng, gotCR, "bytes */36")
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("range %q: got Cache-Control %q, want no-store", rng, cc)
+		}
 	}
 }
