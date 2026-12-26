@@ -53,6 +53,7 @@ import type {
   OpaqueObject,
   ProviderPrepareRunContext,
   RuntimeConfig,
+  RuntimeDirectives as WireRuntimeDirectives,
   SessionOptions,
 } from "@linger/wire-contracts/runner-gateway/types";
 
@@ -151,6 +152,23 @@ export interface RemoteRuntimeProviderOptions {
    */
   readonly beforePresencePrepare?: (signal: AbortSignal) => Promise<void>;
 }
+
+const toWireRuntimeDirectives = (
+  directives: AgentInput["runtimeDirectives"],
+): WireRuntimeDirectives | undefined => {
+  if (!directives || directives.commands.length === 0) return undefined;
+  const commands = directives.commands.slice(
+    0,
+    8,
+  ) as WireRuntimeDirectives["commands"];
+  return {
+    ...(directives.runtime ? { runtime: directives.runtime } : {}),
+    commands,
+    ...(directives.prompt_body !== undefined && directives.prompt_body !== ""
+      ? { prompt_body: directives.prompt_body }
+      : {}),
+  };
+};
 
 export interface RemoteContextRunResourceResolver {
   /** Keep offered file snapshots alive until input admission and its receipt settle. */
@@ -556,7 +574,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
     agentInput: AgentInput,
     spec: ExecutionSpec,
   ): Promise<AgentRun> {
-    const { cliRunContext, ...input } = agentInput;
+    const { cliRunContext, runtimeDirectives, ...input } = agentInput;
     const mutableSession = requireOpaqueObject(session, "session");
     let operation: RunnerOperation;
     let iterator: AsyncIterator<RunnerOperationEvent>;
@@ -602,6 +620,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
                 }
               : {}),
             input,
+            ...(() => {
+              const wireDirectives = toWireRuntimeDirectives(runtimeDirectives);
+              return wireDirectives
+                ? { runtime_directives: wireDirectives }
+                : {};
+            })(),
             ...runStartContext,
             ...(cliRunContext ? { cli_run_context: cliRunContext } : {}),
           },
@@ -876,7 +900,12 @@ export class RemoteRuntimeProvider implements AgentProvider {
         "AgentRun was not created by this Remote Runtime provider",
       );
     }
-    return run.input(options.input, options.signal);
+    const {
+      cliRunContext: _cliRunContext,
+      runtimeDirectives: _runtimeDirectives,
+      ...wireInput
+    } = options.input;
+    return run.input(wireInput, options.signal);
   }
 
   close(): Promise<void> {

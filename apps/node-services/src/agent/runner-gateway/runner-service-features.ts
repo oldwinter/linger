@@ -14,6 +14,7 @@ export interface WelcomeFeatureGate {
 export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] =
   [
     "runtime_health",
+    "runtime_commands",
     "local_model_unavailable",
     "model_gateway_unavailable",
     "byok_authentication_failed",

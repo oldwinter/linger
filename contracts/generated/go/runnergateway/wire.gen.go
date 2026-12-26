@@ -330,6 +330,30 @@ func (RuntimeHealth) RequiredFields() []string {
 	return []string{"overall_state", "trigger", "model", "communication", "execution", "files", "permissions"}
 }
 
+// RuntimeCommandInput mirrors the RuntimeCommandInput schema shape.
+type RuntimeCommandInput struct {
+	Hint string `json:"hint,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RuntimeCommandInput.
+func (RuntimeCommandInput) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RuntimeCommandInput must carry.
+func (RuntimeCommandInput) RequiredFields() []string { return nil }
+
+// RuntimeCommand mirrors the RuntimeCommand schema shape.
+type RuntimeCommand struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description,omitempty"`
+	Input       *RuntimeCommandInput `json:"input,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RuntimeCommand.
+func (RuntimeCommand) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RuntimeCommand must carry.
+func (RuntimeCommand) RequiredFields() []string { return []string{"name"} }
+
 // RuntimeDiagnostic mirrors the RuntimeDiagnostic schema shape.
 type RuntimeDiagnostic struct {
 	Type                     string                  `json:"type"`
@@ -347,6 +371,7 @@ type RuntimeDiagnostic struct {
 	Error                    *RuntimeDiagnosticError `json:"error,omitempty"`
 	ManagedServices          []ManagedService        `json:"managed_services,omitempty"`
 	Health                   *RuntimeHealth          `json:"health,omitempty"`
+	AvailableCommands        []RuntimeCommand        `json:"available_commands,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeDiagnostic.
@@ -356,6 +381,19 @@ func (RuntimeDiagnostic) FixedFields() map[string]string { return nil }
 func (RuntimeDiagnostic) RequiredFields() []string {
 	return []string{"type", "status", "protocol", "checked_at", "models"}
 }
+
+// RuntimeDirectives mirrors the RuntimeDirectives schema shape.
+type RuntimeDirectives struct {
+	Runtime    string   `json:"runtime,omitempty"`
+	Commands   []string `json:"commands"`
+	PromptBody string   `json:"prompt_body,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RuntimeDirectives.
+func (RuntimeDirectives) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RuntimeDirectives must carry.
+func (RuntimeDirectives) RequiredFields() []string { return []string{"commands"} }
 
 // HostMemoryPressurePolicy mirrors the HostMemoryPressurePolicy schema shape.
 type HostMemoryPressurePolicy struct {
@@ -4980,16 +5018,17 @@ func (PreviousRuntimeSession) RequiredFields() []string {
 
 // ContextRunStartRequest mirrors the ContextRunStartRequest schema shape.
 type ContextRunStartRequest struct {
-	Kind            string                  `json:"kind"`
-	Runtime         RuntimeConfig           `json:"runtime"`
-	SessionOptions  SessionOptions          `json:"session_options"`
-	Session         json.RawMessage         `json:"session"`
-	PreviousSession *PreviousRuntimeSession `json:"previous_session,omitempty"`
-	Input           AgentInput              `json:"input"`
-	RunContext      ContextRunContext       `json:"run_context"`
-	CLIRunContext   *CliRunContext          `json:"cli_run_context,omitempty"`
-	RunResources    LocalRunResources       `json:"run_resources"`
-	QueueWaitMs     *uint64                 `json:"queue_wait_ms,omitempty"`
+	Kind              string                  `json:"kind"`
+	Runtime           RuntimeConfig           `json:"runtime"`
+	SessionOptions    SessionOptions          `json:"session_options"`
+	Session           json.RawMessage         `json:"session"`
+	PreviousSession   *PreviousRuntimeSession `json:"previous_session,omitempty"`
+	Input             AgentInput              `json:"input"`
+	RuntimeDirectives *RuntimeDirectives      `json:"runtime_directives,omitempty"`
+	RunContext        ContextRunContext       `json:"run_context"`
+	CLIRunContext     *CliRunContext          `json:"cli_run_context,omitempty"`
+	RunResources      LocalRunResources       `json:"run_resources"`
+	QueueWaitMs       *uint64                 `json:"queue_wait_ms,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ContextRunStartRequest.

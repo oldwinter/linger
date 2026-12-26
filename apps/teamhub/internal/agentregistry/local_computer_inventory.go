@@ -59,9 +59,10 @@ type storedRuntimeDiagnostic struct {
 		ContextWindow          int64    `json:"context_window"`
 		Link                   string   `json:"link"`
 	} `json:"models"`
-	ModelCatalogError json.RawMessage      `json:"model_catalog_error"`
-	Preferred         bool                 `json:"preferred"`
-	Health            *storedRuntimeHealth `json:"health"`
+	ModelCatalogError json.RawMessage                    `json:"model_catalog_error"`
+	Preferred         bool                               `json:"preferred"`
+	Health            *storedRuntimeHealth               `json:"health"`
+	AvailableCommands []agentruntimestate.RuntimeCommand `json:"available_commands"`
 }
 
 type storedRuntimeHealth struct {
@@ -232,6 +233,9 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 		if diagnostic.Health != nil {
 			runtime.Health = projectStoredRuntimeHealth(diagnostic.Health)
 		}
+		if commands := projectStoredRuntimeCommands(diagnostic.AvailableCommands); len(commands) > 0 {
+			runtime.AvailableCommands = &commands
+		}
 		if diagnostic.Error != nil {
 			code := httpapi.LocalRuntimeDiagnosticErrorCode(diagnostic.Error.Code)
 			if code.Valid() {
@@ -247,6 +251,29 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 		return strings.Compare(string(left.Type), string(right.Type))
 	})
 	return runtimes, nil
+}
+
+func projectStoredRuntimeCommands(raw []agentruntimestate.RuntimeCommand) []httpapi.RuntimeCommand {
+	normalized := agentruntimestate.NormalizeRuntimeCommands(raw)
+	if len(normalized) == 0 {
+		return nil
+	}
+	result := make([]httpapi.RuntimeCommand, 0, len(normalized))
+	for _, cmd := range normalized {
+		item := httpapi.RuntimeCommand{
+			Name: cmd.Name,
+		}
+		if cmd.Description != "" {
+			desc := cmd.Description
+			item.Description = &desc
+		}
+		if cmd.Input != nil && cmd.Input.Hint != "" {
+			hint := cmd.Input.Hint
+			item.Input = &httpapi.RuntimeCommandInput{Hint: &hint}
+		}
+		result = append(result, item)
+	}
+	return result
 }
 
 func projectStoredRuntimeHealth(value *storedRuntimeHealth) *httpapi.LocalRuntimeHealth {
