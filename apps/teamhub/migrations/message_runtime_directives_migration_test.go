@@ -9,17 +9,17 @@ import (
 func TestMessageRuntimeDirectivesMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01044_message_runtime_directives.sql")
+	raw, err := os.ReadFile("01046_message_runtime_directives.sql")
 	if err != nil {
-		t.Fatalf("read 01044_message_runtime_directives.sql: %v", err)
+		t.Fatalf("read 01046_message_runtime_directives.sql: %v", err)
 	}
 	content := string(raw)
 	upPart, downPart, ok := strings.Cut(content, "-- +goose Down")
 	if !ok {
-		t.Fatal("01044_message_runtime_directives.sql missing -- +goose Down section")
+		t.Fatal("01046_message_runtime_directives.sql missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("01044_message_runtime_directives.sql missing -- +goose Up header")
+		t.Fatal("01046_message_runtime_directives.sql missing -- +goose Up header")
 	}
 
 	for _, needle := range []string{

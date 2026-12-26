@@ -731,7 +731,14 @@ export class RunLoop {
     expectedSourceInboxId?: string,
   ): Promise<void> {
     const intent = this.#activeRunIntent;
-    const steerAllowed = allowsSteerDelivery(messages);
+    // Provider steering carries text only. A command needs a new run.start
+    // so its structured arguments and goal lifecycle survive delivery.
+    const steerAllowed =
+      allowsSteerDelivery(messages) &&
+      !runtimeDirectivesApplyToRuntime(
+        selectBatchRuntimeDirectives(messages),
+        this.#runtimeType,
+      );
     // A chat with explicit steer does not wait for a Meta Run that has not
     // reached its Runtime, first or after a yield: the Run goes back to the
     // queue and the chat is claimed first. A queued conversation message never
@@ -761,13 +768,15 @@ export class RunLoop {
       );
     }
     const apply = () =>
-      this.#applySteer(
-        groupId,
-        messages,
-        stopSignal,
-        expectedSourceInboxId,
-        preempt,
-      );
+      steerAllowed
+        ? this.#applySteer(
+            groupId,
+            messages,
+            stopSignal,
+            expectedSourceInboxId,
+            preempt,
+          )
+        : this.#enqueueSteer(groupId, messages);
     const operation =
       expectedSourceInboxId === undefined
         ? apply()
@@ -3318,10 +3327,6 @@ export class RunLoop {
     },
   ): Promise<void> {
     const intent = preempt?.intent ?? this.#activeRunIntent;
-    if (!allowsSteerDelivery(messages)) {
-      await this.#enqueueSteer(groupId, messages);
-      return;
-    }
     if (!intent) {
       await this.#enqueueSteer(groupId, messages);
       return;

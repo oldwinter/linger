@@ -640,6 +640,95 @@ describe("runtime_directives extraction, passthrough, watchdog, and goal_state",
     state.close();
   });
 
+  it("queues a slash steer for exactly one new run.start with its arguments intact", async () => {
+    const ref = { kind: "meta", agentId: "agent-1", roomId: "room-1" } as const;
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref,
+    });
+    const first = new InteractiveTestRun();
+    const second = new InteractiveTestRun();
+    const startRun = vi
+      .fn<AgentProvider["startRun"]>()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second);
+    const steer = vi
+      .fn<AgentProvider["steer"]>()
+      .mockResolvedValue({ turnId: "turn-1" });
+    const loop = new RunLoop({
+      logger: createAgentLogger({ component: "slash-steer-test" }),
+      provider: {
+        startRun,
+        steer,
+        createSession: async () => ({}),
+        resumeSession: async (session) => session,
+        close: async () => {},
+      },
+      state,
+      prepareInput: (value) => value,
+      onRunEvent: () => [],
+      runtimeName: "antigravity",
+      runtimeSession: { threadId: "thread-1" },
+      executionContextRef: ref,
+    });
+    const directives = {
+      runtime: "antigravity",
+      commands: ["goal"],
+      prompt_body: "Ship\nwith tests",
+    };
+    const followUp = acceptedNotificationInput({
+      messageId: "in-steer-goal",
+      rawMessage: "/goal Ship\nwith tests",
+      segments: [{ type: "text", content: "/goal Ship\nwith tests" }],
+      sourceInboxIds: ["room:room-1"],
+      acceptedNotification: {
+        inboxId: "room:room-1",
+        after: "1",
+        through: "2",
+        messages: [
+          {
+            id: "msg-steer-goal",
+            body: "/goal Ship\nwith tests",
+            author: "Owner",
+            authorType: "user",
+            mentioned: true,
+            deliveryMode: "steer",
+            runtimeDirectives: directives,
+          },
+        ],
+      },
+    });
+    try {
+      state.enqueueTrustedTurn([
+        {
+          messageId: "msg-first",
+          rawMessage: "First",
+          segments: [{ type: "text", content: "First" }],
+          sourceInboxIds: ["room:room-1"],
+        },
+      ]);
+      loop.start();
+      await vi.waitFor(() => expect(startRun).toHaveBeenCalledTimes(1));
+      const group = state.openSteerGroup([followUp]);
+      await loop.steer(
+        group.groupId,
+        group.messages,
+        new AbortController().signal,
+        "room:room-1",
+      );
+      expect(steer).not.toHaveBeenCalled();
+      first.succeed("Done");
+      await vi.waitFor(() => expect(startRun).toHaveBeenCalledTimes(2));
+      expect(startRun.mock.calls[1]?.[1].runtimeDirectives).toEqual(directives);
+    } finally {
+      first.succeed("Done");
+      second.succeed("Done");
+      await loop.drain({ cancelActive: false });
+      state.close();
+    }
+    expect(startRun).toHaveBeenCalledTimes(2);
+  });
+
   it("transitions goal_state to cancelled on soft-cancel steer and keeps cancelled when steered run settles", async () => {
     const { publisher, published } = createRecordingStatusPublisher();
     const state = new TestContextRuntimeState({

@@ -112,6 +112,7 @@ export type ServiceFeature =
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
   | "runtime_health"
+  | "runtime_commands"
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
