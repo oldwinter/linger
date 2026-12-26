@@ -5686,6 +5686,13 @@ describe("LocalServerModule install location", () => {
 });
 
 describe("LocalServerModule after a restart", () => {
+  afterEach(() => {
+    // A timeout can leave a test waiting on a deferred promise. Restore spies
+    // before retries capture them as originals. Late finally blocks must only
+    // restore their own spies, never those of a new attempt.
+    vi.restoreAllMocks();
+  });
+
   // This computer connected to the installed server, so setup finished.
   const enrolled = {
     serverUrl: "http://localhost:3000",
@@ -10095,7 +10102,7 @@ describe("LocalServerModule after a restart", () => {
       expect(existsSync(v3Dir)).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      if (nativeProcess.foldersInUse === foldersSpy) foldersSpy.mockRestore();
     }
   });
 
@@ -10176,7 +10183,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      if (nativeProcess.foldersInUse === foldersSpy) foldersSpy.mockRestore();
     }
   });
 
@@ -10256,7 +10263,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(false);
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
+      if (fsRetry.removeRetrying === removeSpy) removeSpy.mockRestore();
     }
   });
 
@@ -10736,8 +10743,8 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
-      info.mockRestore();
+      if (fsRetry.removeRetrying === removeSpy) removeSpy.mockRestore();
+      if (silentLog.info === info) info.mockRestore();
     }
   });
 
