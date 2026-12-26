@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseACPAvailableCommands(t *testing.T) {
+	t.Parallel()
 	t.Run("valid_agy_payload_with_hints_normalization_and_dedup", func(t *testing.T) {
 		raw := json.RawMessage(`[
 			{"name": " goal ", "description": "  Run until done.  ", "input": {"hint": "  objective  "}},
@@ -245,6 +246,7 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 }
 
 func TestBYORACPProbePopulatesAvailableCommands(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

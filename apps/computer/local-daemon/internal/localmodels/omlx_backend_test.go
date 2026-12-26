@@ -18,6 +18,7 @@ import (
 )
 
 func TestOMLXConfigValidationAnd24GBServeArgs(t *testing.T) {
+	t.Parallel()
 	// Reject non-loopback host to prevent interactive prompt hang / exposure.
 	badHost := OMLXConfig{Host: "0.0.0.0", Port: 8000}
 	if err := badHost.Validate(); err == nil {
@@ -80,6 +81,7 @@ func TestOMLXConfigValidationAnd24GBServeArgs(t *testing.T) {
 }
 
 func TestOMLXBackendSnapshotMicroProbeWarmupAndLibraryIntegration(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var recordedRequests []struct {
 		Path          string
@@ -245,6 +247,7 @@ func TestOMLXBackendSnapshotMicroProbeWarmupAndLibraryIntegration(t *testing.T) 
 }
 
 func TestOMLXBackendCoexistsWithLegacyTool(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -272,7 +275,7 @@ func TestOMLXBackendCoexistsWithLegacyTool(t *testing.T) {
 	library := New(Options{
 		Tool:             &fake.tool,
 		Backends:         []LocalModelBackend{backend},
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		ProgressInterval: time.Second,
 	})
@@ -292,6 +295,7 @@ func TestOMLXBackendCoexistsWithLegacyTool(t *testing.T) {
 }
 
 func TestMapStatusPreservesOMLXAndMLXEngines(t *testing.T) {
+	t.Parallel()
 	omlxRow := model("qwen35-9b:oq4e", "loaded")
 	omlxRow["engine"] = "omlx"
 	omlxRow["engine_display_name"] = "oMLX"
@@ -320,6 +324,7 @@ func TestMapStatusPreservesOMLXAndMLXEngines(t *testing.T) {
 }
 
 func TestOMLXSecurityHardening(t *testing.T) {
+	t.Parallel()
 	badConfigs := []struct {
 		name string
 		cfg  OMLXConfig
@@ -367,6 +372,7 @@ func TestOMLXSecurityHardening(t *testing.T) {
 }
 
 func TestMergeBackendSnapshotsMergesUnifiedPoolAndRespectsWireCaps(t *testing.T) {
+	t.Parallel()
 	// Base snapshot has an existing unified pool with 0 used bytes and a full
 	// 1024-model catalog from a decoupled localmodels release.
 	baseModels := make([]wire.LocalModel, 0, maxLocalModelsSnapshotModels)
@@ -422,6 +428,7 @@ func TestMergeBackendSnapshotsMergesUnifiedPoolAndRespectsWireCaps(t *testing.T)
 }
 
 func TestOMLXBackendHandlesDowngradedEmptyEngineAndRejectsOversizedModelsList(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
@@ -483,6 +490,7 @@ func TestOMLXBackendHandlesDowngradedEmptyEngineAndRejectsOversizedModelsList(t 
 }
 
 func TestOMLXBackend24GBRedlineAndDecoupledLibraryLifecycle(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	modelsLoaded := map[string]bool{
 		"mlx-community/Qwen3.5-9B-oQ4e": true,
@@ -642,6 +650,7 @@ func TestOMLXBackend24GBRedlineAndDecoupledLibraryLifecycle(t *testing.T) {
 }
 
 func TestRuntimeIndexAndWireEnginePreserveOMLXWithoutClobberingToLlamaCpp(t *testing.T) {
+	t.Parallel()
 	if got := canonicalWireEngine("omlx-server"); got != EngineOMLX {
 		t.Fatalf("canonicalWireEngine(omlx-server) = %q, want %q", got, EngineOMLX)
 	}

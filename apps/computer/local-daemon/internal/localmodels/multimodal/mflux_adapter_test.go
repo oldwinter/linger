@@ -175,6 +175,7 @@ func runMockMFluxHelperProcess(args []string) {
 }
 
 func TestMFluxConfigRejectsNonLoopbackAndInjection(t *testing.T) {
+	t.Parallel()
 	badConfigs := []struct {
 		name string
 		cfg  MFluxConfig
@@ -198,6 +199,7 @@ func TestMFluxConfigRejectsNonLoopbackAndInjection(t *testing.T) {
 }
 
 func TestMFluxMissingBinaryReturnsActionableHintWithoutUnloadingLLM(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},
@@ -474,6 +476,7 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 }
 
 func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -534,6 +537,7 @@ func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
 }
 
 func TestMFluxAttachedMockServerAndValidation(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -742,6 +746,7 @@ func TestMFluxSecurityHardening(t *testing.T) {
 }
 
 func TestMFluxLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	t.Parallel()
 	prompts := []struct {
 		name           string
 		prompt         string

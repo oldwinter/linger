@@ -290,6 +290,7 @@ func TestClaudeCredentialsWithoutAnExpiryFollowTheHost(t *testing.T) {
 }
 
 func TestWritePrivateRuntimeFileAtomicAndHardensLegacyPermissions(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "nested", ".claude")
 	path := filepath.Join(dir, ".credentials.json")
 	if err := writePrivateRuntimeFile(path, []byte(`{"v":1}`)); err != nil {

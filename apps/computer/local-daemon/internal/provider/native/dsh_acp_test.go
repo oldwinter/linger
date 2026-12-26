@@ -378,6 +378,7 @@ type dshFakeRPCRecord struct {
 }
 
 func TestDSHACPHelperProcess(t *testing.T) {
+	t.Parallel()
 	mode := os.Getenv("LINGER_DSH_FAKE_MODE")
 	if mode == "" {
 		return
@@ -876,6 +877,7 @@ func makeDSHTestWrapper(t *testing.T) string {
 }
 
 func TestDSHACPResumeReasoningEffortAndPermissionLookup(t *testing.T) {
+	t.Parallel()
 	wrapper := makeDSHTestWrapper(t)
 
 	t.Run("prefers_session_resume_and_sets_model_and_reasoning_effort", func(t *testing.T) {

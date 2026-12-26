@@ -37,6 +37,7 @@ func TestRuntimeMonitorAntigravityWrapperChange(t *testing.T) {
 		{name: "timeout", revision: "timeout", replaceAt: 131, probes: []int{1, 2, 3, 5, 9, 17, 33, 65, 131}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			testWrapperChange(t, fake, scenario)
 		})
 	}
@@ -61,7 +62,7 @@ if [ "$1" = "--version" ]; then echo "agy 1.6.4"; exit 0; fi
 	case "broken":
 		script += "if [ ! -f \"$LAUNCH_LOG.ready\" ]; then export NATIVE_AGY_FAKE=load-and-new-error; fi\n"
 	case "timeout":
-		script += "exec /bin/sleep 60\n"
+		script += "exec /bin/sleep 10\n"
 	case "account":
 		// Only the isolated CLI home receives B. The host grant remains A.
 		grant := testAntigravityOAuthPayload(t, "second@example.com", "second", "second-refresh")
@@ -264,7 +265,7 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 				failing := elapsed < time.Duration(scenario.replaceAt)*time.Minute &&
 					(scenario.recoverAt == 0 || elapsed < time.Duration(scenario.recoverAt)*time.Minute)
 				if failing && scenario.revision == "timeout" {
-					opts.Timeout = time.Second
+					opts.Timeout = 150 * time.Millisecond
 				}
 				if elapsed == time.Duration(scenario.replaceAt)*time.Minute && opts.AuthProbeAttempts["antigravity"] != 1 {
 					t.Errorf("replacement inherited the failed script's attempts at %v", elapsed)
@@ -368,6 +369,7 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 }
 
 func TestRuntimeMonitorAntigravityNativeUpgradeKeepsTransientProtection(t *testing.T) {
+	t.Parallel()
 	// The executable is only statted. A shell script here would exercise the
 	// verified wrapper path instead of a same-version native replacement.
 	path := filepath.Join(t.TempDir(), "agy")
@@ -407,6 +409,7 @@ func TestRuntimeMonitorAntigravityNativeUpgradeKeepsTransientProtection(t *testi
 }
 
 func TestRetainReadyAntigravityWrapperInconclusiveIdentity(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "agy")
 	observation := func(revision string) RuntimeDiagnostic {
 		installMonitorWrapper(t, path, revision)

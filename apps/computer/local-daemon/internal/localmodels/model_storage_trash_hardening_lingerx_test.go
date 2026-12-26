@@ -146,6 +146,7 @@ func TestTrashDeleteRefusesSharedOrMissingWeightFiles(t *testing.T) {
 }
 
 func TestTrashDeleteNonDedicatedMovesExclusiveFilesWithoutPermanentRemove(t *testing.T) {
+	// Calls helper with t.Setenv; keep non-parallel.
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX Trash layout test")
 	}

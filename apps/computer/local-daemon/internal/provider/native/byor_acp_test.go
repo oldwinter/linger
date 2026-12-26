@@ -370,6 +370,7 @@ func runBYORFake(mode string) int {
 // TestBYORACPHelperProcess acts as a cross-platform fake ACP CLI binary when
 // invoked with GO_WANT_BYOR_ACP_HELPER=1 in unit tests.
 func TestBYORACPHelperProcess(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("GO_WANT_BYOR_ACP_HELPER") != "1" {
 		return
 	}
@@ -1099,6 +1100,7 @@ func byorHelperInvocation(t *testing.T, extraEnv map[string]string) Invocation {
 }
 
 func TestBYORLaunchArgsAndVersionPolicy(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	cases := []struct {
 		kind        string
@@ -1153,6 +1155,7 @@ func TestBYORLaunchArgsAndVersionPolicy(t *testing.T) {
 }
 
 func TestProbeBYORACPAuthAndCatalog(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1198,6 +1201,7 @@ func TestProbeBYORACPAuthAndCatalog(t *testing.T) {
 }
 
 func TestBYORACPRuntimeTurnExecution(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1282,6 +1286,7 @@ func byorFakeRuntime(t *testing.T, kind, mode string, extraEnv map[string]string
 }
 
 func TestBYORACPEmitCloseRaceNoPanic(t *testing.T) {
+	t.Parallel()
 	for range 200 {
 		runCtx, cancel := context.WithCancel(context.Background())
 		turn := &byorACPTurn{
@@ -1401,6 +1406,7 @@ func TestBYORACPStreamingCancelRaceNoPanic(t *testing.T) {
 }
 
 func TestBYORACPStartupRPCNoTurnProcRace(t *testing.T) {
+	t.Parallel()
 	for i := range 5 {
 		rt := byorFakeRuntime(t, "opencode", "startup-rpc", nil, nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1439,6 +1445,7 @@ func TestBYORACPStartupRPCNoTurnProcRace(t *testing.T) {
 }
 
 func TestBYORACPStopWaitsForConnClosed(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("resolve test executable: %v", err)
@@ -1566,6 +1573,7 @@ func TestBYORACPStopUnconfirmedPreservesOwnershipAndTemp(t *testing.T) {
 }
 
 func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1659,6 +1667,7 @@ func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {
 }
 
 func TestBYORACPMaxTokensTruncation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1766,6 +1775,7 @@ func TestBYORACPMaxTokensTruncation(t *testing.T) {
 }
 
 func TestAntigravityMaxTokensRequiresPostToolProseAndZeroOpenTools(t *testing.T) {
+	t.Parallel()
 	newTurn := func() *antigravityTurn {
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)

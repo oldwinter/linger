@@ -16,6 +16,7 @@ import (
 )
 
 func TestNormalizeReasoningEffort(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		requested     string
@@ -219,6 +220,7 @@ func TestNormalizeReasoningEffort(t *testing.T) {
 }
 
 func TestPiCatalogByokDefaultsToLowestAllowedEffort(t *testing.T) {
+	t.Parallel()
 	state := piCatalogState{
 		Model:         piCatalogModel{Provider: "localmodels-lib-other", ID: "other"},
 		ThinkingLevel: "low",
@@ -243,6 +245,7 @@ func TestPiCatalogByokDefaultsToLowestAllowedEffort(t *testing.T) {
 }
 
 func TestPiCatalogBifrostRealisticThinkingLevelMaps(t *testing.T) {
+	t.Parallel()
 	// Realistic localmodels bifrost_models.py outputs omit "off" from
 	// thinkingLevelMap so Pi keeps "off" -> "none" alongside mapped levels.
 	state := piCatalogState{
@@ -372,6 +375,7 @@ func TestPiCatalogBifrostRealisticThinkingLevelMaps(t *testing.T) {
 }
 
 func TestPiRuntimeClampsRegularTurnViaGetState(t *testing.T) {
+	t.Parallel()
 	t.Run("clamps empty spec effort via set_thinking_level on fresh startup", func(t *testing.T) {
 		commandsFile := filepath.Join(t.TempDir(), "commands")
 		h := piNewHarness(t, "clamp-state", map[string]string{piFakeLogEnv: commandsFile})
@@ -413,6 +417,7 @@ func TestPiRuntimeClampsRegularTurnViaGetState(t *testing.T) {
 }
 
 func TestInvokePiModelClampsViaRPCState(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -609,6 +614,7 @@ func TestInvokePiModelExitConfirmationAndTempLease(t *testing.T) {
 }
 
 func TestInvokePiModelWithExtensionInjectsManagedNodePath(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

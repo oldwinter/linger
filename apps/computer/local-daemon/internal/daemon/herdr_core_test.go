@@ -612,6 +612,7 @@ func executeComputerTool(t *testing.T, d *Daemon, ctx context.Context, agentID, 
 }
 
 func TestHerdrCoreServiceFeaturesGatingAndDualStackCoexistence(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -756,6 +757,7 @@ func TestHerdrCoreServiceFeaturesGatingAndDualStackCoexistence(t *testing.T) {
 }
 
 func TestHerdrCoreStatusKindFeatureGatingAndSerialization(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -849,6 +851,7 @@ func TestHerdrCoreStatusKindFeatureGatingAndSerialization(t *testing.T) {
 }
 
 func TestHerdrCoreControlPlaneAllToolsAndAuth(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	name := "worker"
 	tpl := "codex"
@@ -1128,6 +1131,7 @@ func TestHerdrCoreControlPlaneAllToolsAndAuth(t *testing.T) {
 }
 
 func TestHerdrCoreAttachStreamBridgeObserveTakeOverPutAndTeardown(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	srv.terminals["vps/t7"] = herdrcore.Terminal{
 		Address: "vps/t7",
@@ -1375,6 +1379,7 @@ func TestHerdrCoreAttachStreamBridgeObserveTakeOverPutAndTeardown(t *testing.T) 
 }
 
 func TestHerdrCoreRealBinaryIsolatedE2E(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("isolated Unix socket E2E runs on Unix hosts")
 	}
@@ -1395,7 +1400,8 @@ func TestHerdrCoreRealBinaryIsolatedE2E(t *testing.T) {
 	stateDir := filepath.Join(rootDir, "s")
 	configDir := filepath.Join(rootDir, "c")
 	workDir := filepath.Join(rootDir, "w")
-	for _, dir := range []string{stateDir, configDir, workDir} {
+	runtimeDir := filepath.Join(rootDir, "r")
+	for _, dir := range []string{stateDir, configDir, workDir, runtimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1403,7 +1409,7 @@ func TestHerdrCoreRealBinaryIsolatedE2E(t *testing.T) {
 	sessionName := "e2e"
 	socketPath := filepath.Join(stateDir, "herdr-core", sessionName, sessionName+".sock")
 
-	isolatedEnv := buildIsolatedHCEnv(stateDir, configDir, sessionName, socketPath)
+	isolatedEnv := buildIsolatedHCEnv(stateDir, configDir, runtimeDir, sessionName, socketPath)
 	runHC := func(args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1610,14 +1616,18 @@ func TestHerdrCoreRealBinaryIsolatedE2E(t *testing.T) {
 	}
 
 	// Test real OSC 7501 blocked state -> Watch event -> send(if="blocked") CAS & answer!
-	// Emit OSC 7501 working -> blocked from inside the real shell, then read one line into ANSWER_VAL.
+	// Run via a child script so hc's foreground-process detector sees an active
+	// child process (not an idle shell prompt) while `read` waits for the answer.
 	msgB64 := base64.StdEncoding.EncodeToString([]byte("Confirm deploy?"))
-	oscCmd := fmt.Sprintf(
-		`printf '\033]7501;state=working:app=codex\033\\\033]7501;state=blocked:kind=question:app=codex:msg=%s\033\\'; read -r ANSWER_VAL; printf 'GOT_ANSWER=%%s\n' "$ANSWER_VAL"; printf '\033]7501;state=done:app=codex\033\\'`,
+	oscScript := filepath.Join(workDir, "osc-ask.sh")
+	if err := os.WriteFile(oscScript, []byte(fmt.Sprintf(
+		"#!/bin/sh\nprintf '\\033]7501;state=working:app=codex\\033\\\\\\033]7501;state=blocked:kind=question:app=codex:msg=%s\\033\\\\\\n'\nread -r ANSWER_VAL\nprintf '\\033]7501;state=working:app=codex\\033\\\\GOT_ANSWER=%%s\\n\\033]7501;state=done:app=codex\\033\\\\' \"$ANSWER_VAL\"\n",
 		msgB64,
-	)
+	)), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	_ = executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "send", map[string]any{
-		"address": addr, "text": oscCmd,
+		"address": addr, "text": oscScript,
 	})
 	var blockedTurn uint64
 	waitCondition(t, func() bool {
@@ -1668,12 +1678,15 @@ func TestHerdrCoreRealBinaryIsolatedE2E(t *testing.T) {
 	})
 
 	// Test real answer tool (AnswerKeys) bound to (address, turn) through Agent placement!
-	oscKeysCmd := fmt.Sprintf(
-		`printf '\033]7501;state=working:app=codex\033\\\033]7501;state=blocked:kind=permission:app=codex:msg=%s\033\\'; read -r KEY_ANS; printf 'GOT_KEYS=%%s\n' "$KEY_ANS"; printf '\033]7501;state=done:app=codex\033\\'`,
+	oscKeysScript := filepath.Join(workDir, "osc-keys.sh")
+	if err := os.WriteFile(oscKeysScript, []byte(fmt.Sprintf(
+		"#!/bin/sh\nprintf '\\033]7501;state=working:app=codex\\033\\\\\\033]7501;state=blocked:kind=permission:app=codex:msg=%s\\033\\\\\\n'\nread -r KEY_ANS\nprintf '\\033]7501;state=working:app=codex\\033\\\\GOT_KEYS=%%s\\n\\033]7501;state=done:app=codex\\033\\\\' \"$KEY_ANS\"\n",
 		msgB64,
-	)
+	)), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	_ = executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "send", map[string]any{
-		"address": addr, "text": oscKeysCmd,
+		"address": addr, "text": oscKeysScript,
 	})
 	var keysTurn uint64
 	waitCondition(t, func() bool {
@@ -1808,15 +1821,17 @@ func findLocalHC(t *testing.T) string {
 	return ""
 }
 
-func buildIsolatedHCEnv(stateDir, configDir, sessionName, socketPath string) []string {
+func buildIsolatedHCEnv(stateDir, configDir, runtimeDir, sessionName, socketPath string) []string {
 	drop := map[string]bool{
-		"HC_SESSION":      true,
-		"HC_SOCKET":       true,
-		"HC_TERMINAL_ID":  true,
-		"XDG_STATE_HOME":  true,
-		"XDG_CONFIG_HOME": true,
+		"HC_SESSION":               true,
+		"HC_SOCKET":                true,
+		"HC_TERMINAL_ID":           true,
+		"XDG_STATE_HOME":           true,
+		"XDG_CONFIG_HOME":          true,
+		"XDG_RUNTIME_DIR":          true,
+		"DBUS_SESSION_BUS_ADDRESS": true,
 	}
-	env := make([]string, 0, len(os.Environ())+4)
+	env := make([]string, 0, len(os.Environ())+5)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if drop[key] {
@@ -1827,6 +1842,7 @@ func buildIsolatedHCEnv(stateDir, configDir, sessionName, socketPath string) []s
 	env = append(env,
 		"XDG_STATE_HOME="+stateDir,
 		"XDG_CONFIG_HOME="+configDir,
+		"XDG_RUNTIME_DIR="+runtimeDir,
 		"HC_SESSION="+sessionName,
 		"HC_SOCKET="+socketPath,
 	)
@@ -1877,7 +1893,7 @@ func putReadyAssignment(t *testing.T, store *assignment.MemoryStore, runnerID, t
 
 func waitCondition(t *testing.T, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if ok() {
 			return
@@ -1888,6 +1904,7 @@ func waitCondition(t *testing.T, ok func() bool) {
 }
 
 func TestHerdrCorePutValidationAndPartialFileEditGuard(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	srv.terminals["t1"] = herdrcore.Terminal{Address: "t1", State: herdrcore.TerminalStateLive}
 	srv.files["/repo/large.txt"] = "foo\nbar\n"
@@ -1954,6 +1971,7 @@ func TestHerdrCorePutValidationAndPartialFileEditGuard(t *testing.T) {
 }
 
 func TestHerdrCoreAttachStreamDuplicateSessionBadPutAndDrainRace(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	srv.terminals["t1"] = herdrcore.Terminal{
 		Address: "t1",

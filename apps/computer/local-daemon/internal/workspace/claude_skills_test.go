@@ -39,6 +39,7 @@ func equalStrings(left, right []string) bool {
 }
 
 func TestDiscoverClaudeSkillsReadsPersonalAndInstalledPluginTrees(t *testing.T) {
+	t.Parallel()
 	configHome := t.TempDir()
 	writeSkill(t, filepath.Join(configHome, "skills", "impeccable"), "impeccable", "Personal Skill")
 	// An account-synced tree sits one level deeper and must not be inherited:
@@ -78,6 +79,7 @@ func TestDiscoverClaudeSkillsReadsPersonalAndInstalledPluginTrees(t *testing.T) 
 }
 
 func TestDiscoverClaudeSkillsSkipsUnusableFrontmatter(t *testing.T) {
+	t.Parallel()
 	configHome := t.TempDir()
 	root := filepath.Join(configHome, "skills")
 	writeSkill(t, filepath.Join(root, "good"), "good", "Has both fields")
@@ -109,6 +111,7 @@ func TestDiscoverClaudeSkillsSkipsUnusableFrontmatter(t *testing.T) {
 }
 
 func TestSyncClaudeSkillsLinksUnderTheInvocableName(t *testing.T) {
+	t.Parallel()
 	configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
 	source := writeSkill(t, filepath.Join(configHome, "skills", "directory-name"), "frontmatter-name", "Names differ")
 
@@ -132,6 +135,7 @@ func TestSyncClaudeSkillsLinksUnderTheInvocableName(t *testing.T) {
 }
 
 func TestSyncClaudeSkillsYieldsToTheAuthorizedSnapshot(t *testing.T) {
+	t.Parallel()
 	configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
 	writeSkill(t, filepath.Join(configHome, "skills", "shared-name"), "shared-name", "Computer copy")
 	writeSkill(t, filepath.Join(configHome, "skills", "only-local"), "only-local", "Computer only")
@@ -152,6 +156,7 @@ func TestSyncClaudeSkillsYieldsToTheAuthorizedSnapshot(t *testing.T) {
 }
 
 func TestSyncClaudeSkillsRemovesEntriesThatNoLongerExist(t *testing.T) {
+	t.Parallel()
 	configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
 	writeSkill(t, filepath.Join(configHome, "skills", "kept"), "kept", "Still installed")
 	root := filepath.Join(configRoot, "skills")

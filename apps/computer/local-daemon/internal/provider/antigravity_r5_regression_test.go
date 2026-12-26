@@ -9,6 +9,7 @@ import (
 )
 
 func TestQuotaCooldownTrackerHasConflictingObservedAccountCoversConfirmedIdentities(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 4, 0, 0, 0, time.UTC)
 	tracker := NewQuotaCooldownTracker(func() time.Time { return now })
 
@@ -64,6 +65,7 @@ func TestQuotaCooldownTrackerHasConflictingObservedAccountCoversConfirmedIdentit
 }
 
 func TestMonitorRuntimeDiagnosticsFreshRevertAfterFailedConfirmPublishInvalidatesConfirmedB(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -220,6 +222,7 @@ func TestMonitorRuntimeDiagnosticsFreshRevertAfterFailedConfirmPublishInvalidate
 }
 
 func TestMonitorRuntimeDiagnosticsDeferredCredNotificationReconcilesOnFirstFreshUnchangedProbe(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

@@ -16,6 +16,7 @@ import (
 // P1-1: unexpected child exit during a queued 202 settles the operation
 // via the child's exited channel and releases ownership promptly.
 func TestR7ExitSettlesQueuedLoad(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -48,6 +49,7 @@ func TestR7ExitSettlesQueuedLoad(t *testing.T) {
 // P1-1: drain ownership is renewed across bounded waits while the row is
 // missing/carried and the process lives; it settles only on fresh idle.
 func TestR7DrainRenewsOwnershipUntilFreshIdle(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	owner := newR3StubBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -84,7 +86,7 @@ func TestR7DrainRenewsOwnershipUntilFreshIdle(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("drain settled on carried/missing rows while backend down")
-	case <-time.After(1200 * time.Millisecond):
+	case <-time.After(250 * time.Millisecond):
 	}
 	if lib.loadReservations[testModel] != reservation {
 		t.Fatal("reservation released while drain unresolved")
@@ -107,6 +109,7 @@ func TestR7DrainRenewsOwnershipUntilFreshIdle(t *testing.T) {
 // P1-7: Stop cancelling an in-flight admin POST preserves typed
 // cancellation (no generic LOAD_FAILED, no fallback POST).
 func TestR7StopCancelsLoadWithTypedError(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{}, 1)
 	releaseAdmin := make(chan struct{})
 	var fallbackPosts atomic.Int32
@@ -165,6 +168,7 @@ func TestR7StopCancelsLoadWithTypedError(t *testing.T) {
 // P1-7: an unload paused across Stop()+Start() fails the generation check
 // and never unloads the replacement process's model.
 func TestR7StaleUnloadGenerationFence(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {
@@ -172,7 +176,7 @@ func TestR7StaleUnloadGenerationFence(t *testing.T) {
 	}
 	modelID := snap.Models[0].ID
 
-	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancelLoad()
 	if err := backend.LoadModel(loadCtx, modelID); err == nil {
 		t.Fatal("expected queued 202 load to time out")

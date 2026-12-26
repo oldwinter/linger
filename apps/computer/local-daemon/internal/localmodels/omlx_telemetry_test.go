@@ -12,6 +12,7 @@ import (
 )
 
 func TestOMLXTelemetryRejectsNonLoopback(t *testing.T) {
+	t.Parallel()
 	if _, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{BaseURL: "http://192.168.1.50:8000"}); err == nil {
 		t.Fatal("expected error for non-loopback telemetry URL")
 	}
@@ -21,6 +22,7 @@ func TestOMLXTelemetryRejectsNonLoopback(t *testing.T) {
 }
 
 func TestOMLXTelemetryStatsAndRedaction(t *testing.T) {
+	t.Parallel()
 	const secretKey = "sk-super-secret-omlx-key-999"
 	const rawLeakMarker = "RAW_ADMIN_SECRET_DO_NOT_LEAK"
 
@@ -102,6 +104,7 @@ func TestOMLXTelemetryStatsAndRedaction(t *testing.T) {
 }
 
 func TestOMLXSecondaryActivityStallDetection(t *testing.T) {
+	t.Parallel()
 	var generatedTokens atomic.Uint64
 	var activeCount atomic.Int32
 	activeCount.Store(1)
@@ -172,6 +175,7 @@ func TestOMLXSecondaryActivityStallDetection(t *testing.T) {
 }
 
 func TestOMLXHealthGracefullyAllowsMissingAdminActivityEndpoint(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
 			w.WriteHeader(http.StatusOK)
@@ -192,6 +196,7 @@ func TestOMLXHealthGracefullyAllowsMissingAdminActivityEndpoint(t *testing.T) {
 }
 
 func TestOMLXTelemetryRejectsNullAndOversizedResponses(t *testing.T) {
+	t.Parallel()
 	if _, err := decodeOMLXStats([]byte("null"), time.Now().UTC()); err == nil {
 		t.Fatal("expected decodeOMLXStats to reject null JSON")
 	}
@@ -225,6 +230,7 @@ func TestOMLXTelemetryRejectsNullAndOversizedResponses(t *testing.T) {
 }
 
 func TestOMLXTelemetryNestedV085ActivityAndAPIStatusEnrichment(t *testing.T) {
+	t.Parallel()
 	nestedHealthy := `{
 		"active_models": {
 			"models": [

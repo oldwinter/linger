@@ -17,6 +17,7 @@ import (
 // A missing thread provider is local to one session. A model refusal would
 // instead evict the model from the Computer's catalog for all Contexts.
 func TestCodexResumePreservesModelCatalog(t *testing.T) {
+	t.Parallel()
 	f := newJoinProviderFixture(t, "codex")
 	d := f.daemon
 	d.runtimeFailureDetail.Store(true)

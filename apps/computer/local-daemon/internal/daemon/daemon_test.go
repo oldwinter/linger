@@ -31,6 +31,7 @@ import (
 type fakeStore struct{ value transport.Identity }
 
 func TestWelcomeDoesNotConfirmReconciliation(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +56,7 @@ func TestWelcomeDoesNotConfirmReconciliation(t *testing.T) {
 func (s fakeStore) LoadOrCreate(context.Context) (transport.Identity, error) { return s.value, nil }
 
 func TestReconciliationReceiptIsFencedAndReset(t *testing.T) {
+	t.Parallel()
 	for _, epoch := range []uint64{1, 2} {
 		t.Run(fmt.Sprint(epoch), func(t *testing.T) {
 			device, err := transport.GenerateIdentity()
@@ -292,6 +294,7 @@ type shutdownBackend struct {
 }
 
 func TestDaemonEnforcesOneOperationPerContext(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	started := make(chan struct{}, 2)
 	d, err := newTestDaemon(t, Options{
@@ -343,6 +346,7 @@ func TestDaemonEnforcesOneOperationPerContext(t *testing.T) {
 }
 
 func TestDaemonAllowsSameAgentAcrossContexts(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	started := make(chan struct{}, 2)
 	d, err := newTestDaemon(t, Options{
@@ -370,6 +374,7 @@ func TestDaemonAllowsSameAgentAcrossContexts(t *testing.T) {
 }
 
 func TestDaemonDoesNotFenceNextAdmissionAfterPriorTerminalCommit(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
 	d, err := newTestDaemon(t, Options{
@@ -396,14 +401,17 @@ func TestDaemonDoesNotFenceNextAdmissionAfterPriorTerminalCommit(t *testing.T) {
 }
 
 func TestDaemonDrainWaitsForProviderCleanupAndTerminalPersistence(t *testing.T) {
+	t.Parallel()
 	testDaemonDrainCleanup(t, false)
 }
 
 func TestDaemonDoesNotReportCancelledWhenProviderCleanupIsUnconfirmed(t *testing.T) {
+	t.Parallel()
 	testDaemonDrainCleanup(t, true)
 }
 
 func TestPiOperationCancelCause(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"user_stop", schedulerYield, "cancelled"} {
 		t.Run(reason, func(t *testing.T) {
 			start := daemonOperationStart("stop-pi", "agent-1")
@@ -456,6 +464,7 @@ func TestPiOperationCancelCause(t *testing.T) {
 }
 
 func TestSchedulerYieldRequiresConfirmedCleanup(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, runtime, requestReason string
 		result                       provider.Result
@@ -605,6 +614,7 @@ func testDaemonDrainCleanup(t *testing.T, cleanupUnconfirmed bool) {
 }
 
 func TestAgentRunnerRemoveWaitsForActiveOperationTerminal(t *testing.T) {
+	t.Parallel()
 	cancelled := make(chan struct{})
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
@@ -674,6 +684,7 @@ func TestAgentRunnerRemoveWaitsForActiveOperationTerminal(t *testing.T) {
 }
 
 func TestAgentRunnerRemoveSerializesWithOperationAdmission(t *testing.T) {
+	t.Parallel()
 	resolverStarted := make(chan struct{})
 	resolverRelease := make(chan struct{})
 	providerCancelled := make(chan struct{})
@@ -770,6 +781,7 @@ func TestAgentRunnerRemoveSerializesWithOperationAdmission(t *testing.T) {
 }
 
 func TestTerminalLedgerFailureDrainsDaemonAndRetainsAdmissionFence(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event)
 	results := make(chan native.Outcome, 1)
 	close(messages)
@@ -862,6 +874,7 @@ func (b steerBackend) Start(context.Context, string, native.RunSpec) (*native.Ru
 }
 
 func TestDaemonExecutesOperationAndEmitsTerminal(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -927,6 +940,7 @@ func TestDaemonExecutesOperationAndEmitsTerminal(t *testing.T) {
 }
 
 func TestDaemonProxiesLocalMCPAfterOperationAcceptance(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1021,6 +1035,7 @@ func TestDaemonProxiesLocalMCPAfterOperationAcceptance(t *testing.T) {
 }
 
 func TestDaemonPreStartFailureUsesGatewayErrorShape(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1062,6 +1077,7 @@ func TestDaemonPreStartFailureUsesGatewayErrorShape(t *testing.T) {
 // A start this Computer refuses names why, so the Agent Service can tell the
 // Room the Computer cannot run the Agent instead of a generic failure.
 func TestDaemonRefusedStartNamesTheComputerCondition(t *testing.T) {
+	t.Parallel()
 	for name, test := range map[string]struct {
 		setup func(*Daemon)
 		code  string
@@ -1107,6 +1123,7 @@ func TestDaemonRefusedStartNamesTheComputerCondition(t *testing.T) {
 }
 
 func TestTerminalPayloadUsesProviderCompatibleSessionShapes(t *testing.T) {
+	t.Parallel()
 	decode := func(spec provider.OperationSpec, result provider.Result) map[string]any {
 		t.Helper()
 		var value map[string]any
@@ -1128,6 +1145,7 @@ func TestTerminalPayloadUsesProviderCompatibleSessionShapes(t *testing.T) {
 }
 
 func TestDaemonCancelsRunningOperationAfterProviderCleanup(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1177,6 +1195,7 @@ func TestDaemonCancelsRunningOperationAfterProviderCleanup(t *testing.T) {
 }
 
 func TestDaemonAppliesOperationInputAndRecordsAcknowledgement(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1242,6 +1261,7 @@ func TestDaemonAppliesOperationInputAndRecordsAcknowledgement(t *testing.T) {
 }
 
 func TestDaemonReplaysOperationInputOutcomeWithoutSteeringTwice(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1302,6 +1322,7 @@ func TestDaemonReplaysOperationInputOutcomeWithoutSteeringTwice(t *testing.T) {
 }
 
 func TestDaemonRejectsOperationInputWithUnknownContextViewBeforeProvider(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1353,6 +1374,7 @@ func TestDaemonRejectsOperationInputWithUnknownContextViewBeforeProvider(t *test
 }
 
 func TestDaemonAcceptsRetainedOperationInputAfterConnectionEpochChanges(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1409,6 +1431,7 @@ func TestDaemonAcceptsRetainedOperationInputAfterConnectionEpochChanges(t *testi
 }
 
 func TestDaemonReplaysOnlyEventsAfterLastAckOnWelcome(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1453,6 +1476,7 @@ func TestDaemonReplaysOnlyEventsAfterLastAckOnWelcome(t *testing.T) {
 }
 
 func TestDaemonReconnectsAfterTransientDisconnect(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1484,6 +1508,7 @@ func TestDaemonReconnectsAfterTransientDisconnect(t *testing.T) {
 }
 
 func TestDefaultRetryDelayJittersWithinExponentialWindow(t *testing.T) {
+	t.Parallel()
 	delay := defaultRetryDelay(nil)
 	for attempt, ceiling := range []time.Duration{
 		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
@@ -1504,6 +1529,7 @@ func TestDefaultRetryDelayJittersWithinExponentialWindow(t *testing.T) {
 }
 
 func TestDaemonRestartsBackoffOnlyAfterStableConnection(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		stable time.Duration
@@ -1552,6 +1578,7 @@ func TestDaemonRestartsBackoffOnlyAfterStableConnection(t *testing.T) {
 }
 
 func TestDaemonRedialsQuicklyAfterGatewayRestart(t *testing.T) {
+	t.Parallel()
 	restart := &websocket.CloseError{Code: websocket.CloseGoingAway, Text: "Agent Service shutting down"}
 	welcome := protocol.Command{Type: "runner.welcome", ConnectionEpoch: 1}
 	for _, test := range []struct {
@@ -1616,6 +1643,7 @@ func TestDaemonRedialsQuicklyAfterGatewayRestart(t *testing.T) {
 }
 
 func TestDaemonResumesBackoffAfterGatewayRestartWindow(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1657,6 +1685,7 @@ func TestDaemonResumesBackoffAfterGatewayRestartWindow(t *testing.T) {
 }
 
 func TestDaemonPublishesMonotonicRuntimeDiagnosticUpdates(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1693,6 +1722,7 @@ func TestDaemonPublishesMonotonicRuntimeDiagnosticUpdates(t *testing.T) {
 }
 
 func TestDaemonKeepsDiagnosticsRevisionAboveSeededAndSnapshotObservations(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1849,6 +1879,7 @@ func TestDaemonKeepsDiagnosticsRevisionAboveSeededAndSnapshotObservations(t *tes
 }
 
 func TestDaemonDoesNotRetryAuthenticationFailure(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1876,6 +1907,7 @@ func TestDaemonDoesNotRetryAuthenticationFailure(t *testing.T) {
 }
 
 func TestDaemonRetainsUpgradeRequiredStatus(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1900,6 +1932,7 @@ func TestDaemonRetainsUpgradeRequiredStatus(t *testing.T) {
 }
 
 func TestDaemonRetainsIdentityConflictStatusWithoutRedialing(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1931,6 +1964,7 @@ func TestDaemonRetainsIdentityConflictStatusWithoutRedialing(t *testing.T) {
 }
 
 func TestDaemonDisconnectDoesNotCancelRunningOperation(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -1984,6 +2018,7 @@ func TestDaemonDisconnectDoesNotCancelRunningOperation(t *testing.T) {
 }
 
 func TestDaemonReconnectReplaysRunningStartAndDeliversCompletionOnNewStream(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -2045,6 +2080,7 @@ func TestDaemonReconnectReplaysRunningStartAndDeliversCompletionOnNewStream(t *t
 }
 
 func TestDaemonPersistsAndAcknowledgesAgentRunnerLifecycle(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -2083,6 +2119,7 @@ func TestDaemonPersistsAndAcknowledgesAgentRunnerLifecycle(t *testing.T) {
 }
 
 func TestDaemonInspectsCodexHistoryThroughTheCurrentContextView(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -2383,6 +2420,7 @@ func (s *fakeStream) snapshotEvents() []protocol.Event {
 }
 
 func TestStartFromBeforeThisProcessIsReportedInterruptedNotExecuted(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -2411,6 +2449,7 @@ func TestStartFromBeforeThisProcessIsReportedInterruptedNotExecuted(t *testing.T
 }
 
 func TestTerminalPayloadFailureDiagnostics(t *testing.T) {
+	t.Parallel()
 	spec := provider.OperationSpec{Provider: "codex", OperationKind: "run.start"}
 	result := provider.Result{Status: "failed"}
 	if err := json.Unmarshal([]byte(`{"code":"httpConnectionFailed","statusCode":429,"exitCode":3,"signal":"SIGSEGV"}`), &result.Diagnostics); err != nil {
@@ -2459,6 +2498,7 @@ func TestTerminalPayloadFailureDiagnostics(t *testing.T) {
 }
 
 func TestTerminalPayloadCarriesAModelServiceRejection(t *testing.T) {
+	t.Parallel()
 	// Pi reports a provider's refusal as its assistant error text; the person
 	// needs those words to know what to change.
 	rejected := "400 Model grok-4.20-0309-reasoning does not support parameter reasoningEffort."
@@ -2474,6 +2514,7 @@ func TestTerminalPayloadCarriesAModelServiceRejection(t *testing.T) {
 }
 
 func TestTerminalPayloadExternalCodexSignal(t *testing.T) {
+	t.Parallel()
 	spec := provider.OperationSpec{Provider: "codex", OperationKind: "run.start"}
 	result := provider.Result{Status: "failed", Error: "codex process exited: private stderr"}
 	result.Diagnostics.Signal = "SIGTERM"
@@ -2504,6 +2545,7 @@ func TestTerminalPayloadExternalCodexSignal(t *testing.T) {
 }
 
 func TestTerminalPayloadFailureDetailOptIn(t *testing.T) {
+	t.Parallel()
 	spec := provider.OperationSpec{Provider: "antigravity", CodexVersion: "1.5.16", OperationKind: "run.start"}
 	result := provider.Result{
 		Status:       "failed",
@@ -2542,6 +2584,7 @@ func TestTerminalPayloadFailureDetailOptIn(t *testing.T) {
 }
 
 func TestDaemonFlushesRuntimeInventoryUpdatedBeforeWelcome(t *testing.T) {
+	t.Parallel()
 	initialDiag := json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-09-01T00:00:00Z"}]`)
 	backfillDiag := json.RawMessage(`[{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-09-01T00:00:05Z"},{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-09-01T00:00:00Z"}]`)
 	laterDiag := json.RawMessage(`[{"type":"codex","status":"authentication_required","protocol":"app-server","checked_at":"2026-09-01T00:00:10Z"},{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-09-01T00:00:00Z"}]`)

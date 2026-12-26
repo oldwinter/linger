@@ -48,6 +48,7 @@ func testLoginQuota(now *time.Time) (*QuotaCooldownTracker, string, QuotaLimitEv
 }
 
 func TestAntigravityQuotaRequiresCompleteEvidence(t *testing.T) {
+	t.Parallel()
 	limited := time.Unix(1800000000, 0)
 	at := limited.Add(10 * time.Minute)
 	original := quotaList(at, quotaPair)
@@ -107,6 +108,7 @@ func TestAntigravityQuotaRequiresCompleteEvidence(t *testing.T) {
 }
 
 func TestAntigravityQuotaResetAndOutOfOrderReads(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1800000000, 0)
 	q, key, _ := testLoginQuota(&now)
 	now = now.Add(time.Minute)
@@ -141,6 +143,7 @@ func TestAntigravityQuotaResetAndOutOfOrderReads(t *testing.T) {
 }
 
 func TestAntigravityQuotaReadFencedByConcurrentLimit(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"same deadline", "new entry", "generation"} {
 		t.Run(change, func(t *testing.T) {
 			now := time.Unix(1800000000, 0)
@@ -184,6 +187,7 @@ func TestAntigravityQuotaReadFencedByConcurrentLimit(t *testing.T) {
 }
 
 func TestAntigravityQuotaProbeCoalescingAndBackoff(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1800000000, 0)
 	q, key, _ := testLoginQuota(&now)
 	now = now.Add(time.Minute)
@@ -229,6 +233,7 @@ func TestAntigravityQuotaProbeCoalescingAndBackoff(t *testing.T) {
 }
 
 func TestAntigravityQuotaGlobalLimitStillBlocksRecoveredBucket(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1800000000, 0)
 	q, key, event := testLoginQuota(&now)
 	now = now.Add(time.Minute)
@@ -253,6 +258,7 @@ func TestAntigravityQuotaGlobalLimitStillBlocksRecoveredBucket(t *testing.T) {
 }
 
 func TestAntigravityQuotaProtectedLogins(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"wrapper", "unknown", "opaque", "api key", "different login", "global"} {
 		t.Run(name, func(t *testing.T) {
 			now := time.Unix(1800000000, 0)
@@ -326,6 +332,7 @@ func fakeOfficialAgyBinary(t *testing.T) string {
 }
 
 func TestParseAntigravityCLIUsageStrictValidation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 30, 0, 0, time.UTC)
 	reset := now.Add(2 * time.Hour).Format(time.RFC3339)
 	valid := cliUsageJSON(0.74, 0.47, 1.0, 0.31, reset, now.Add(36*time.Hour).Format(time.RFC3339))
@@ -372,6 +379,7 @@ func TestParseAntigravityCLIUsageStrictValidation(t *testing.T) {
 }
 
 func TestAntigravityQuotaProactiveCLIRefreshFromStaleOrcaAndBurstFloor(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
 	q, key, _ := testLoginQuota(&now)
 	staleOrcaAt := now.Add(-2 * time.Hour)
@@ -452,6 +460,7 @@ func TestAntigravityQuotaProactiveCLIRefreshFromStaleOrcaAndBurstFloor(t *testin
 }
 
 func TestAntigravityQuotaCLIGenuineExhaustionSuppressionAndBackoff(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
 	q, key, _ := testLoginQuota(&now)
 	exe := fakeOfficialAgyBinary(t)
@@ -534,6 +543,7 @@ func TestAntigravityQuotaCLIGenuineExhaustionSuppressionAndBackoff(t *testing.T)
 }
 
 func TestAntigravityQuotaCLISingleflightConcurrentRecovery(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
 	q, _, _ := testLoginQuota(&now)
 	now = now.Add(time.Minute)
@@ -593,6 +603,7 @@ func TestAntigravityQuotaCLISingleflightConcurrentRecovery(t *testing.T) {
 }
 
 func TestAntigravityQuotaCLIFencedByConcurrentLimitAndCredentialSwitch(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"concurrent_429", "credential_switch"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
@@ -775,6 +786,7 @@ func cliUsageJSONWithExtraGeminiBucket(extraBucketJSON string, reset5h, resetWee
 }
 
 func TestAntigravityQuotaCLIAdditionalAndUnmodeledWindows(t *testing.T) {
+	t.Parallel()
 	exe := fakeOfficialAgyBinary(t)
 	newExecutor := func(now *time.Time, payload string, cliCalls *atomic.Int32) (*QuotaCooldownTracker, string, QuotaLimitEvent, Executor, OperationSpec, pinnedOperationIdentity) {
 		q, key, event := testLoginQuota(now)
@@ -914,6 +926,7 @@ func TestAntigravityQuotaCLIAdditionalAndUnmodeledWindows(t *testing.T) {
 }
 
 func TestAntigravityQuotaSingleflightSurvivesFirstCallerCancel(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
 	q, key, _ := testLoginQuota(&now)
 	t.Cleanup(q.Close)
@@ -1007,6 +1020,7 @@ func TestAntigravityQuotaSingleflightSurvivesFirstCallerCancel(t *testing.T) {
 }
 
 func TestAntigravityQuotaDetachedProbeShutdownCleanup(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 21, 0, 0, 0, time.UTC)
 	q, key, _ := testLoginQuota(&now)
 	now = now.Add(time.Minute)

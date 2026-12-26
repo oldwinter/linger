@@ -226,7 +226,6 @@ func TestDSHReadOnlySweepExecutorSealsBridgeAndSuppressesUserExtensions(t *testi
 }
 
 func TestDSHNativeExecuteFailsClosedInReadOnlySweepWithoutBridgeMarkers(t *testing.T) {
-	t.Parallel()
 
 	rt, err := native.Open("dsh", native.Profile{
 		Program: "/bin/dsh",
@@ -247,7 +246,6 @@ func TestDSHNativeExecuteFailsClosedInReadOnlySweepWithoutBridgeMarkers(t *testi
 }
 
 func TestDSHNormalRunActivatesManagedProfileAndBridge(t *testing.T) {
-	t.Parallel()
 
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "host-home")
@@ -336,7 +334,6 @@ func TestDSHNormalRunActivatesManagedProfileAndBridge(t *testing.T) {
 }
 
 func TestDSHProbeOverlayNeverLeaksNonceToChildEnv(t *testing.T) {
-	t.Parallel()
 
 	overlay, err := native.PrepareDSHProbeOverlay(t.TempDir(), map[string]string{
 		"HOME":                              t.TempDir(),

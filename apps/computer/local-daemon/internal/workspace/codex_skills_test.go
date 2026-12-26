@@ -16,6 +16,7 @@ import (
 
 // Opt-in native protocol proof: no thread or model request is created.
 func TestNativeCodexListsInheritedSkill(t *testing.T) {
+	t.Parallel()
 	binary := os.Getenv("LINGER_CODEX_SKILL_PROBE")
 	if binary == "" {
 		t.Skip("set LINGER_CODEX_SKILL_PROBE to an installed Codex executable")
@@ -92,6 +93,7 @@ func TestNativeCodexListsInheritedSkill(t *testing.T) {
 }
 
 func TestCodexInheritedSkillsRespectDisabledAndRefresh(t *testing.T) {
+	t.Parallel()
 	user := t.TempDir()
 	shared := filepath.Join(user, "custom-codex")
 	target := filepath.Join(user, "context")
@@ -154,6 +156,7 @@ func TestCodexInheritedSkillsRespectDisabledAndRefresh(t *testing.T) {
 }
 
 func TestCodexHomeInheritsSkillsWithoutSharingSessions(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared := filepath.Join(root, ".codex")
 	skill := filepath.Join(shared, "skills", "personal")
@@ -189,6 +192,7 @@ func TestCodexHomeInheritsSkillsWithoutSharingSessions(t *testing.T) {
 // The projection digests change only with what the Daemon delivers: files
 // Codex writes into its home leave them alone.
 func TestCodexProjectionDigestsFollowDeliveredInputs(t *testing.T) {
+	t.Parallel()
 	user := t.TempDir()
 	shared := filepath.Join(user, ".codex")
 	target := filepath.Join(user, "context")
@@ -261,6 +265,7 @@ func TestCodexProjectionDigestsFollowDeliveredInputs(t *testing.T) {
 }
 
 func TestCodexProjectionResolvesActiveModelProvider(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		config string

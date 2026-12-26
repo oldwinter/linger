@@ -912,8 +912,19 @@ func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) e
 func isInsideGitRepository(dir string) bool {
 	cur := filepath.Clean(dir)
 	for {
-		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
-			return true
+		dotGit := filepath.Join(cur, ".git")
+		if info, err := os.Stat(dotGit); err == nil {
+			if info.IsDir() {
+				// Match real git discovery: an empty `.git` directory without HEAD is
+				// not a repository and would let `git diff` fall back to --no-index.
+				if headInfo, headErr := os.Stat(filepath.Join(dotGit, "HEAD")); headErr == nil && headInfo.Mode().IsRegular() {
+					return true
+				}
+			} else if info.Mode().IsRegular() {
+				if raw, readErr := os.ReadFile(dotGit); readErr == nil && strings.HasPrefix(strings.TrimSpace(string(raw)), "gitdir:") {
+					return true
+				}
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

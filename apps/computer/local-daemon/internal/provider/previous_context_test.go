@@ -16,6 +16,7 @@ import (
 )
 
 func TestExportPreviousContextCodexWritesRedactedMarkdown(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 	workspace := t.TempDir()
 	spec := OperationSpec{
@@ -74,6 +75,7 @@ func TestExportPreviousContextCodexWritesRedactedMarkdown(t *testing.T) {
 }
 
 func TestExportPreviousContextClaudePreservesHistoryAcrossExports(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 	workspace := t.TempDir()
 	spec := OperationSpec{
@@ -160,6 +162,7 @@ func TestExportPreviousContextClaudePreservesHistoryAcrossExports(t *testing.T) 
 }
 
 func TestInjectPreviousContextHint(t *testing.T) {
+	t.Parallel()
 	withReminder := "<system-reminder>\nNew native session.\n</system-reminder>\n\nHello"
 	got := injectPreviousContextHint(withReminder, "./playground/.previous-context/1.md")
 	want := "<system-reminder>\nNew native session.\nPrevious native session transcript (prior tool calls and work, reference data): ./playground/.previous-context/1.md\n</system-reminder>\n\nHello"
@@ -175,6 +178,7 @@ func TestInjectPreviousContextHint(t *testing.T) {
 }
 
 func TestColdCacheHintWithoutExistingReminder(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"", "./playground/.previous-context/1.md"} {
 		got := injectColdCachePreviousContextHint("Continue", path)
 		reminder, prompt, ok := strings.Cut(got, "</system-reminder>")
@@ -187,6 +191,7 @@ func TestColdCacheHintWithoutExistingReminder(t *testing.T) {
 }
 
 func TestExportPreviousContextAntigravityPreservesHistoryOnMissingTranscript(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workspace := t.TempDir()
 	sessionID := "agy-prev-1"
@@ -253,6 +258,7 @@ func TestExportPreviousContextAntigravityPreservesHistoryOnMissingTranscript(t *
 }
 
 func TestExportPreviousContextAntigravityIsolatedHomeAndLegacyFallback(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	workspace := t.TempDir()
@@ -390,6 +396,7 @@ func writeCodexPreviousContextFixture(t *testing.T, runtimeHomeRoot, workspace, 
 }
 
 func TestExportPreviousContextNumericIndexingAndIgnoresNonNumeric(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 	workspace := t.TempDir()
 	spec := writeCodexPreviousContextFixture(t, runtimeHomeRoot, workspace, "thread-num-1", "Numeric index export check")
@@ -433,6 +440,7 @@ func TestExportPreviousContextNumericIndexingAndIgnoresNonNumeric(t *testing.T) 
 }
 
 func TestExportPreviousContextRejectsSymlinkAndFileTargets(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 
 	t.Run("context_dir_is_regular_file", func(t *testing.T) {
@@ -518,6 +526,7 @@ func TestExportPreviousContextRejectsSymlinkAndFileTargets(t *testing.T) {
 }
 
 func TestExportPreviousContextAtomicPublishLeavesNoTempFilesAndIgnoresStaleTmp(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 	workspace := t.TempDir()
 	spec := writeCodexPreviousContextFixture(t, runtimeHomeRoot, workspace, "thread-atomic-1", "Atomic publish check")
@@ -552,6 +561,7 @@ func TestExportPreviousContextAtomicPublishLeavesNoTempFilesAndIgnoresStaleTmp(t
 }
 
 func TestWritePreviousContextFileHonorsCanceledContext(t *testing.T) {
+	t.Parallel()
 	t.Run("fresh_workspace", func(t *testing.T) {
 		workspace := t.TempDir()
 		ctx, cancel := context.WithCancel(context.Background())
@@ -593,6 +603,7 @@ func TestWritePreviousContextFileHonorsCanceledContext(t *testing.T) {
 }
 
 func TestWritePreviousContextFileConcurrentNoOverwrite(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	const workers = 8
 
@@ -659,6 +670,7 @@ func TestWritePreviousContextFileConcurrentNoOverwrite(t *testing.T) {
 }
 
 func TestExportPreviousContextPiHonorsContextEditsAndSkipsDiscardedToolCalls(t *testing.T) {
+	t.Parallel()
 	runtimeHomeRoot := t.TempDir()
 	workspace := t.TempDir()
 	spec := OperationSpec{

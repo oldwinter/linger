@@ -178,11 +178,12 @@ func TestAntigravityAccountInspectorFallsBackToNativeSingleWhenOrcaUnavailable(t
 
 func TestDefaultResolveOrcaExecutableSkipsBareOrcaOnLinux(t *testing.T) {
 	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
 	bareOrca := filepath.Join(binDir, "orca")
 	if err := os.WriteFile(bareOrca, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"PATH": binDir}
+	env := map[string]string{"PATH": binDir, "HOME": t.TempDir()}
 	if got := defaultResolveOrcaExecutable("linux", env); got != "" {
 		t.Fatalf("linux resolved bare orca %q; must only look up orca-ide", got)
 	}

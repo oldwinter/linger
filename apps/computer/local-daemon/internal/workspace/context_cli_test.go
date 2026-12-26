@@ -9,6 +9,7 @@ import (
 )
 
 func TestCodexContextCLIArgsExposePersistentProfileWithoutBusinessCredential(t *testing.T) {
+	t.Parallel()
 	env := map[string]string{"TEAMHUB_CONFIG": "/private/runtime/teamhub/config.json", "TEAMHUB_PROFILE": "runtime", "PATH": "/trusted/cli:/bin", "UPSTREAM_TOKEN": "private-service-token", "TEAMHUB_TOKEN": "business"}
 	args := CodexContextCLIArgs(env)
 	want := []string{
@@ -25,6 +26,7 @@ func TestCodexContextCLIArgsExposePersistentProfileWithoutBusinessCredential(t *
 }
 
 func TestCodexContextCLIArgsOmitWithoutProfile(t *testing.T) {
+	t.Parallel()
 	for _, env := range []map[string]string{nil, {"PATH": "/bin", "TEAMHUB_PROFILE": "runtime"}} {
 		if args := CodexContextCLIArgs(env); args != nil {
 			t.Fatalf("args = %q, want none", args)
@@ -33,6 +35,7 @@ func TestCodexContextCLIArgsOmitWithoutProfile(t *testing.T) {
 }
 
 func TestCodexContextCLIArgsEscapeSpecialCharacters(t *testing.T) {
+	t.Parallel()
 	value := "/p ath/\"quoted\"=a\\b\nline\t'single' é"
 	args := CodexContextCLIArgs(map[string]string{"TEAMHUB_CONFIG": value})
 	if len(args) != 2 || strings.ContainsAny(args[1], "\n\t") {
@@ -49,6 +52,7 @@ func TestCodexContextCLIArgsEscapeSpecialCharacters(t *testing.T) {
 }
 
 func TestCodexContextCLIArgsForwardCLINodePathWhenSet(t *testing.T) {
+	t.Parallel()
 	withNode := CodexContextCLIArgs(map[string]string{
 		"TEAMHUB_CONFIG":       "/private/runtime/teamhub/config.json",
 		"TEAMHUB_PROFILE":      "runtime",
@@ -78,6 +82,7 @@ func TestCodexContextCLIArgsForwardCLINodePathWhenSet(t *testing.T) {
 }
 
 func TestCodexContextCLIArgsForwardWSLENVWhenSet(t *testing.T) {
+	t.Parallel()
 	withWSLENV := CodexContextCLIArgs(map[string]string{
 		"TEAMHUB_CONFIG":  `C:\work\.teamhub\cli\config.json`,
 		"TEAMHUB_PROFILE": "runtime",
@@ -103,6 +108,7 @@ func TestCodexContextCLIArgsForwardWSLENVWhenSet(t *testing.T) {
 }
 
 func TestCodexContextCLIArgsForwardWebAccessConfigWhenSet(t *testing.T) {
+	t.Parallel()
 	withConfig := CodexContextCLIArgs(map[string]string{
 		"TEAMHUB_CONFIG":           "/private/runtime/teamhub/config.json",
 		"TEAMHUB_PROFILE":          "runtime",

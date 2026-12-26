@@ -25,6 +25,7 @@ func claudePrivateRoot(t *testing.T) string {
 }
 
 func TestClaudeAssignedSessionBecomesResumeAndRefreshesInstructions(t *testing.T) {
+	t.Parallel()
 	root := claudePrivateRoot(t)
 	result := `{"type":"result","result":"ok","terminal_reason":"completed","session_id":"` + claudeTestSession + `"}`
 	var sessions []string
@@ -65,6 +66,7 @@ func TestClaudeAssignedSessionBecomesResumeAndRefreshesInstructions(t *testing.T
 }
 
 func TestClaudeMarkerWrites(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "sessions")
 	if _, err := claudeReadMarker(root, claudeTestSession); err != nil {
 		t.Fatalf("missing root: %v", err)
@@ -113,6 +115,7 @@ func TestClaudeMarkerWrites(t *testing.T) {
 }
 
 func TestClaudeInvalidMarkersStayUntouched(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string][]byte{
 		"malformed": []byte(`{`), "null": []byte(`null`), "empty object": []byte(`{}`),
 		"wrong id":    []byte(`{"session_id":"87654321-4321-4321-8321-210987654321"}`),
@@ -140,6 +143,7 @@ func TestClaudeInvalidMarkersStayUntouched(t *testing.T) {
 }
 
 func TestClaudeUnsafeMarkerPaths(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("mode and symlink cases are POSIX")
 	}
@@ -197,6 +201,7 @@ func TestClaudeUnsafeMarkerPaths(t *testing.T) {
 }
 
 func TestClaudeConcurrentMarkerWriters(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "sessions")
 	var wg sync.WaitGroup
 	prompts := []string{"one", "two", "three"}

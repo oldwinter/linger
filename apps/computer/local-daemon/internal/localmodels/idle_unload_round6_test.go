@@ -8,6 +8,7 @@ import (
 )
 
 func TestAcquireUseCheckedRejectsIdleModelRow(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	record := &recorder{}
@@ -26,6 +27,7 @@ func TestAcquireUseCheckedRejectsIdleModelRow(t *testing.T) {
 }
 
 func TestLegacyToolNonForceActionUnloadAndUnloadFirstRespectActiveLeases(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
@@ -81,6 +83,7 @@ func TestLegacyToolNonForceActionUnloadAndUnloadFirstRespectActiveLeases(t *test
 }
 
 func TestForceActionUnloadAllowedWhileLeased(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))

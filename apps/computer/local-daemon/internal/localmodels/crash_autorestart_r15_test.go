@@ -18,6 +18,7 @@ import (
 // retains ownership under the tracker: unload refuses, duplicate
 // admission is forbidden, and terminal confirmation releases cleanly.
 func TestR15MidPostAmbiguousRetainsOwnership(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"admin", "fallback401", "fallback404", "clientTimeout", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(context.Background(), 6*time.Second)
@@ -136,6 +137,7 @@ func TestR15MidPostAmbiguousRetainsOwnership(t *testing.T) {
 // sends zero load POSTs and releases the admission cleanly: no polls,
 // no retained ownership, and a fresh retry succeeds immediately.
 func TestR15BeforeSendReleasesCleanly(t *testing.T) {
+	t.Parallel()
 	ctx, stop := context.WithTimeout(context.Background(), 4*time.Second)
 	defer stop()
 	var posts, reads atomic.Int32
@@ -178,6 +180,7 @@ func TestR15BeforeSendReleasesCleanly(t *testing.T) {
 // POST is dispatched) releases cleanly with zero polls and zero load
 // POSTs; a fresh retry succeeds immediately.
 func TestR15CancelDuringPrefillReleasesCleanly(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		t.Skip("Apple Silicon only")
 	}

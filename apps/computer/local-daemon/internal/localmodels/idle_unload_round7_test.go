@@ -74,6 +74,7 @@ func (b *round7BlockingUnloadBackend) UnloadModel(ctx context.Context, modelID s
 }
 
 func TestConcurrentDoubleUnloadSingleFlightAndRefCountBarrier(t *testing.T) {
+	t.Parallel()
 	const modelA = "qwen3-r7-double"
 	const piModelA = "localmodels-lib-" + modelA + "/" + modelA
 
@@ -167,6 +168,7 @@ func holdUnloadTestGate(t *testing.T, fake *fakeTool, name string) func() {
 }
 
 func TestLoadWithUnloadFirstAtomicallyReservesAndBlocksConcurrentLeases(t *testing.T) {
+	t.Parallel()
 	const modelB = "qwen3-r7-target-b:Q4_K_M"
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded"), model(modelB, "idle")))
@@ -227,6 +229,7 @@ func TestLoadWithUnloadFirstAtomicallyReservesAndBlocksConcurrentLeases(t *testi
 }
 
 func TestSubscriptionSwitchUnloadProtectsActiveLease(t *testing.T) {
+	t.Parallel()
 	const modelA = "qwen3-r7-sub"
 	const piModelA = "localmodels-lib-" + modelA + "/" + modelA
 
@@ -293,6 +296,7 @@ func TestSubscriptionSwitchUnloadProtectsActiveLease(t *testing.T) {
 }
 
 func TestHealthCheckFailedResetBeforeLoadRespectsActiveLeaseAndReservesUnload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	failedRow := model(testModel, "failed")
 	failedRow["error"] = map[string]any{

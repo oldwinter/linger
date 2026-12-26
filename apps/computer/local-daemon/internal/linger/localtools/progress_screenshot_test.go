@@ -57,6 +57,7 @@ func writeTempAgentToken(t *testing.T, token string) string {
 }
 
 func TestParseProgressScreenshotScope(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		scope    string
 		wantKind string
@@ -80,6 +81,7 @@ func TestParseProgressScreenshotScope(t *testing.T) {
 }
 
 func TestSanitizeProgressSummary(t *testing.T) {
+	t.Parallel()
 	if got := sanitizeProgressSummary("  Checking   PR #42\nrelease   checks  "); got != "Checking PR #42 release checks" {
 		t.Fatalf("whitespace normalize = %q", got)
 	}
@@ -112,6 +114,7 @@ func TestSanitizeProgressSummary(t *testing.T) {
 }
 
 func TestProgressScreenshotPublisherAdaptiveCadenceMetadataAndCap(t *testing.T) {
+	t.Parallel()
 	const testToken = "th_agent_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 	var (
 		mu       sync.Mutex
@@ -283,6 +286,7 @@ func TestProgressScreenshotPublisherAdaptiveCadenceMetadataAndCap(t *testing.T) 
 }
 
 func TestProgressScreenshotPublisherBackoffAttemptCapAndPermanentDisable(t *testing.T) {
+	t.Parallel()
 	const testToken = "th_agent_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 	var redirectHits atomic.Int32
 	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +375,7 @@ func TestProgressScreenshotPublisherBackoffAttemptCapAndPermanentDisable(t *test
 }
 
 func TestProgressScreenshotPublisherDisablesOn401And403And404(t *testing.T) {
+	t.Parallel()
 	const testToken = "th_agent_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

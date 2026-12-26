@@ -15,6 +15,7 @@ import (
 )
 
 func TestCodexRunToolsOnlyAcceptExplicitBoundActions(t *testing.T) {
+	t.Parallel()
 	if len(runToolSpecs()) != 4 {
 		t.Fatal("wrong native tool count")
 	}
@@ -64,6 +65,7 @@ func (review *runCommunicationReviewer) Request(_ string, _ map[string]any, resp
 func (*runCommunicationReviewer) Forget(string) {}
 
 func TestCodexRunToolUsesLiveReviewedOperationOnly(t *testing.T) {
+	t.Parallel()
 	var deliveries atomic.Int32
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deliveries.Add(1)
@@ -189,6 +191,7 @@ func TestCodexRunToolUsesLiveReviewedOperationOnly(t *testing.T) {
 }
 
 func TestCodexRunToolNeedsApprovalPreservesMessageWithoutPoisoningWrites(t *testing.T) {
+	t.Parallel()
 	var deliveries atomic.Int32
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		deliveries.Add(1)

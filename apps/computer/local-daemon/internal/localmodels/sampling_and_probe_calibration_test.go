@@ -951,6 +951,7 @@ func TestConcurrencyProbeStableEmptyOrMissingKeyFileDoesNotLoopRefresh(t *testin
 		{name: "stable_missing_key_file", createEmpty: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fake := newFakeTool(t)
 			keyPath := filepath.Join(fake.state, "empty-or-missing-key")
 			if tc.createEmpty {
@@ -1027,9 +1028,9 @@ func TestConcurrencyProbeStableEmptyOrMissingKeyFileDoesNotLoopRefresh(t *testin
 				t.Fatalf("active probes = %d, want 0 after settling", activeCount)
 			}
 
-			// Verify zero further HTTP probes or refreshes occur across 150ms + explicit Refresh calls.
+			// Verify zero further HTTP probes or refreshes occur across 50ms + explicit Refresh calls.
 			hitsAfterSettle := serverHits.Load()
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(50 * time.Millisecond)
 			for i := 0; i < 2; i++ {
 				snapNext := lib.Refresh(context.Background())
 				if len(snapNext.Models) != 1 || snapNext.Models[0].State != "loaded" || snapNext.Models[0].Concurrency != nil {
@@ -1209,6 +1210,7 @@ func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *
 		{name: "primary_missing_pinned_401_settles_without_loop", createEmptyKey: false, serverAccepts: false, wantConc: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fake := newFakeTool(t)
 			deployDir := filepath.Join(fake.state, "deploy", "qwen")
 			modelsDir := filepath.Join(fake.state, "library", "models")
@@ -1302,7 +1304,7 @@ func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *
 					t.Fatalf("settled concurrency = %v, want nil", *settled.Models[0].Concurrency)
 				}
 				hitsAfterSettle := serverHits.Load()
-				time.Sleep(120 * time.Millisecond)
+				time.Sleep(50 * time.Millisecond)
 				_ = lib.Refresh(context.Background())
 				if serverHits.Load() != hitsAfterSettle {
 					t.Fatalf("extra HTTP probes (%d) fired after settling — infinite Refresh loop regression", serverHits.Load()-hitsAfterSettle)

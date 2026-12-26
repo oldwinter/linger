@@ -14,6 +14,7 @@ import (
 // produces a structured crash row, schedules bounded recovery, and the
 // recovery attempt restarts the process and restores the model.
 func TestCrashAutoRestartRealOMLXMixedProcessExitRecovers(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -73,6 +74,7 @@ func TestCrashAutoRestartRealOMLXMixedProcessExitRecovers(t *testing.T) {
 // P1-7 exclusions: attached servers (HTTP 503 blip) and deliberate stops
 // never produce a crash row.
 func TestCrashAutoRestartOMLXAttachedAndDeliberateStopExcluded(t *testing.T) {
+	t.Parallel()
 	t.Run("attached_503_blip", func(t *testing.T) {
 		var healthyMu sync.Mutex
 		healthy := true
@@ -127,6 +129,7 @@ func TestCrashAutoRestartOMLXAttachedAndDeliberateStopExcluded(t *testing.T) {
 // must be race-free (consistent cfg snapshot) and the tuning restart fences
 // pending crash auto-restart through the Library hook.
 func TestCrashAutoRestartTuningRaceAndFence(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()

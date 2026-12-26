@@ -12,6 +12,7 @@ import (
 )
 
 func TestResidentMCPShape(t *testing.T) {
+	t.Parallel()
 	shape, targets, eligible := residentMCPShape(nil)
 	if empty, _, _ := residentMCPShape(json.RawMessage(`{"mcpServers":{}}`)); !eligible || shape != empty || len(targets) != 0 {
 		t.Fatal("no config must be the empty set")
@@ -41,6 +42,7 @@ func TestResidentMCPShape(t *testing.T) {
 }
 
 func TestMCPFrontRoutesBoundTargets(t *testing.T) {
+	t.Parallel()
 	type seen struct{ path, query, host, method string }
 	hits := make(chan seen, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +126,7 @@ func TestMCPFrontRoutesBoundTargets(t *testing.T) {
 }
 
 func TestMCPFrontStreamsEvents(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

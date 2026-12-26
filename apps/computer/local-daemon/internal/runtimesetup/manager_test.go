@@ -766,6 +766,9 @@ func TestManagerLoginHonorsCallerCancellationDuringStartup(t *testing.T) {
 }
 
 func TestManagerAntigravityPollingUsesLightweightProbe(t *testing.T) {
+	prevPoll := antigravityPollEvery
+	antigravityPollEvery = 20 * time.Millisecond
+	t.Cleanup(func() { antigravityPollEvery = prevPoll })
 	dir := t.TempDir()
 	agyBin := filepath.Join(dir, "agy")
 	if err := os.WriteFile(agyBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {

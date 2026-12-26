@@ -20,6 +20,7 @@ import (
 // snapshot and live inspection, NEITHER terminate_tree NOR reap_orphans may
 // signal 610.
 func TestRound10ResourceManagerRefusesUnknownEnvTargetsInTerminateTreeAndReapOrphans(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		rootPID   = 601

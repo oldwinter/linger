@@ -11,6 +11,7 @@ import (
 )
 
 func TestBoundToolOutput(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		output    string
@@ -19,9 +20,10 @@ func TestBoundToolOutput(t *testing.T) {
 		{"incident output remains intact", strings.Repeat("x", 311_431), false},
 		{"large escaped output remains intact", strings.Repeat("€✓🙂\"\\\n<", 100_000), false},
 		{"envelope counts toward limit", strings.Repeat("x", MaxFrameBytes), true},
-		{"UTF-8 and JSON escaping count toward limit", strings.Repeat("€✓🙂\"\\\n<", 500_000), true},
+		{"UTF-8 and JSON escaping count toward limit", strings.Repeat("€✓🙂\"\\\n<", 320_000), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			original := toolOutputEvent(t, tc.output)
 			originalPayload := bytes.Clone(original.Payload)
 			bounded, err := BoundToolOutput(original)
@@ -70,6 +72,7 @@ func TestBoundToolOutput(t *testing.T) {
 }
 
 func TestBoundToolOutputLeavesOtherPayloadsUntouched(t *testing.T) {
+	t.Parallel()
 	for _, payload := range []string{
 		`{"type":"tool.called","call_id":"call-1","tool_name":"exec_command","input":"hello"}`,
 		`{"type":"tool.returned","call_id":"call-1","tool_name":"exec_command","output":{"text":"hello"},"is_error":false}`,
@@ -85,6 +88,7 @@ func TestBoundToolOutputLeavesOtherPayloadsUntouched(t *testing.T) {
 }
 
 func TestBoundToolOutputRejectsUnsendableMetadata(t *testing.T) {
+	t.Parallel()
 	event := toolOutputEvent(t, "hello")
 	event.ExecutionContextKey = strings.Repeat("x", MaxFrameBytes)
 	if _, err := BoundToolOutput(event); err == nil {
@@ -112,6 +116,7 @@ func toolOutputEvent(t *testing.T, output string) protocol.Event {
 }
 
 func TestBoundToolCallAtWireBoundary(t *testing.T) {
+	t.Parallel()
 	event := toolOutputEvent(t, "")
 	event.Sequence = 173
 	// Include control escapes, HTML escaping and an astral character; measuring
@@ -167,6 +172,7 @@ func TestBoundToolCallAtWireBoundary(t *testing.T) {
 }
 
 func TestBoundStructuredToolResult(t *testing.T) {
+	t.Parallel()
 	event := toolOutputEvent(t, "")
 	chunk := `{"private":"` + strings.Repeat("🙂", 220_000) + `"}`
 	raw := `[` + strings.Repeat(chunk+",", 4) + chunk + `]`

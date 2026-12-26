@@ -14,7 +14,7 @@ import (
 )
 
 func setupEnv() map[string]string {
-	return map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}
+	return map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}
 }
 
 func setupReport() map[string]any {
@@ -42,6 +42,7 @@ func setupReport() map[string]any {
 }
 
 func TestInspectSetupUsesOnePythonForkWhenIncludeModelsReturnsLibrary(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	report := setupReport()
 	report["library"] = status(model(testModel, "absent"))
@@ -69,6 +70,7 @@ func TestInspectSetupUsesOnePythonForkWhenIncludeModelsReturnsLibrary(t *testing
 }
 
 func TestInspectSetupFallsBackWhenIncludeModelsIsRejected(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("setup-inspect-reject-include", map[string]any{"reject": true})
 	fake.write("setup-inspect.json", setupReport())
@@ -95,6 +97,7 @@ func TestInspectSetupFallsBackWhenIncludeModelsIsRejected(t *testing.T) {
 }
 
 func TestCheckSetupModelRejectsInvalidIDWithoutForking(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	doc, err := CheckSetupModel(context.Background(), fake.tool, setupEnv(), "../not a model", true)
 	if err == nil || doc.Code != "MODEL_UNKNOWN" || doc.Fits {
@@ -106,6 +109,7 @@ func TestCheckSetupModelRejectsInvalidIDWithoutForking(t *testing.T) {
 }
 
 func TestCheckSetupModelPassesRefusalAndDiskShortfall(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	if err := os.WriteFile(filepath.Join(fake.state, "stack-plan-exit"), []byte("2"), 0o600); err != nil {
 		t.Fatal(err)
@@ -131,6 +135,7 @@ func TestCheckSetupModelPassesRefusalAndDiskShortfall(t *testing.T) {
 }
 
 func TestCheckSetupModelUsesLibraryStatusWithoutStackPlan(t *testing.T) {
+	t.Parallel()
 	const gib = int64(1 << 30)
 	fake := newFakeTool(t)
 	// Write a failing stack-plan exit so any accidental fallback fails loudly.
@@ -205,6 +210,7 @@ func TestCheckSetupModelUsesLibraryStatusWithoutStackPlan(t *testing.T) {
 }
 
 func TestCheckSetupModelFallsBackToStackPlanWhenLibraryOmitsFitsNow(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("testdata", "library-status-dev38.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -271,6 +277,7 @@ func TestCheckSetupModelFallsBackToStackPlanWhenLibraryOmitsFitsNow(t *testing.T
 }
 
 func TestPrepareStreamsProgressAndNeverCreatesOperationSQLite(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	fake.script("download", fakeScript{Lines: []fakeLine{
@@ -294,6 +301,7 @@ func TestPrepareStreamsProgressAndNeverCreatesOperationSQLite(t *testing.T) {
 }
 
 func TestPrepareCancellationAndRedaction(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	if err := os.WriteFile(filepath.Join(fake.state, "release-download"), []byte("hold"), 0o600); err != nil {
@@ -393,6 +401,7 @@ func TestPrepareCancellationAndRedaction(t *testing.T) {
 }
 
 func TestPrepareFencesLiveDaemonAndHoldsLifecycleLock(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	var out bytes.Buffer
 	err := Prepare(context.Background(), fake.tool, setupEnv(), testModel, PrepareOptions{Fenced: true}, &out)
@@ -424,6 +433,7 @@ func TestPrepareFencesLiveDaemonAndHoldsLifecycleLock(t *testing.T) {
 }
 
 func TestPrepareTreatsChildCrashAsFailureAndRedactsSignedURLs(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	fake.script("download", fakeScript{Exit: 1, Lines: []fakeLine{{Line: json.RawMessage(`"traceback: boom"`)}}})
@@ -458,6 +468,7 @@ func TestPrepareTreatsChildCrashAsFailureAndRedactsSignedURLs(t *testing.T) {
 }
 
 func TestPrepareCreatesMissingStateDirBeforeLock(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	tool := fake.tool
 	tool.StateDirectory = filepath.Join(t.TempDir(), "missing-state")
@@ -479,6 +490,7 @@ func TestPrepareCreatesMissingStateDirBeforeLock(t *testing.T) {
 }
 
 func TestPrepareBoundsOversizedLinesAndPreservesTerminalEventOverTrailingProgress(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "absent")))
 	oversizedNoise := json.RawMessage(`"` + strings.Repeat("x", maxPrepareLineBytes+4096) + `"`)
@@ -515,6 +527,7 @@ func TestPrepareBoundsOversizedLinesAndPreservesTerminalEventOverTrailingProgres
 }
 
 func TestCheckSetupModelAndPrepareReportCancellation(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -546,6 +559,7 @@ func TestCheckSetupModelAndPrepareReportCancellation(t *testing.T) {
 }
 
 func TestPrepareSerializesConcurrentInvocations(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	fake.script("load", fakeScript{

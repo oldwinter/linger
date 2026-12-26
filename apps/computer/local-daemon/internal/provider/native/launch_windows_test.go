@@ -12,6 +12,7 @@ import (
 )
 
 func TestOwnedCommandResolvesNpmShimToNode(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "Exécution dossier with spaces")
 	npm := filepath.Join(root, "npm")
 	script := filepath.Join(npm, "node_modules", "@openai", "codex", "bin", "codex.js")

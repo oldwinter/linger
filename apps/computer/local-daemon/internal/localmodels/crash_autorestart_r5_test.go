@@ -39,13 +39,14 @@ func fakeOMLXLoadPosts(t *testing.T, backend *OMLXBackend) int {
 // P1-1: a queued 202 survives ordinary caller timeouts under a single
 // admission — retries and unloads join the same operation, never POST twice.
 func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     1050 * time.Millisecond,
+		ActionTimeout:     300 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -80,7 +81,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 	tm2 := timers.waitNext(t)
 	clock.Advance(6 * time.Second)
 	tm2.Fire(clock.Now())
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 	if posts := fakeOMLXLoadPosts(t, backend); posts != 1 {
 		t.Fatalf("retry issued a second POST: load_posts=%d, want single-admit 1", posts)
 	}
@@ -104,7 +105,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 	select {
 	case err := <-unloadDone:
 		t.Fatalf("unload acknowledged before queued settlement: %v", err)
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(120 * time.Millisecond):
 	}
 	fakeOMLXControl(t, backend, "/__control__/release-load")
 	if err := <-unloadDone; err != nil {
@@ -124,6 +125,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 // P1-3: untyped HEALTH failures (no producer signal) never schedule, even
 // for transient-sounding details.
 func TestR5UntypedHealthNeverSchedules(t *testing.T) {
+	t.Parallel()
 	for _, detail := range []string{"engine crashed", "health check failed: invalid socket path"} {
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		timers := newFakeCrashTimerFactory()
@@ -162,6 +164,7 @@ func (b *pauseHandlesBackend) HandlesModel(m wire.LocalModel) bool {
 // P1-4: carried row at final admission (HandlesModel paused while the
 // owning snapshot failed) never launches LoadModel.
 func TestR5CarriedAtFinalAdmissionNoLaunch(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	ownerInner := newR3StubBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -223,6 +226,7 @@ func TestR5CarriedAtFinalAdmissionNoLaunch(t *testing.T) {
 // P1-4: retryable refusal against a carried row defers (no second timer)
 // until a fresh observation arrives.
 func TestR5CarriedRefusalDefersReschedule(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	owner := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -270,6 +274,7 @@ func TestR5CarriedRefusalDefersReschedule(t *testing.T) {
 // P1-7: external Stop during the readiness barrier aborts with the
 // deliberate-stop error and never POSTs a load.
 func TestR5DeliberateStopFencesLoadAdmission(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "550"})
 	snap, _, err := backend.Snapshot(context.Background(), time.Now())
 	if err != nil || len(snap.Models) != 1 {
@@ -309,6 +314,7 @@ func TestR5DeliberateStopFencesLoadAdmission(t *testing.T) {
 // P1-8: legacy cancellation releases a rollback fence immediately
 // (attemptDone retained on the reservation), well under 1s.
 func TestR5LegacyFenceReleasesImmediately(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{

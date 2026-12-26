@@ -157,6 +157,7 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 }
 
 func TestAntigravityLeavesPromptUnchangedWithoutHooks(t *testing.T) {
+	t.Parallel()
 	previous := antigravityHookEndpointFunc
 	t.Cleanup(func() { antigravityHookEndpointFunc = previous })
 	antigravityHookEndpointFunc = func() (*AntigravityHookEndpoint, error) {
@@ -177,6 +178,7 @@ func TestAntigravityLeavesPromptUnchangedWithoutHooks(t *testing.T) {
 }
 
 func TestAntigravityResumesWithSessionLoadAndDropsTheReplay(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", nil)
 	run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session"})
 	if err != nil {
@@ -198,6 +200,7 @@ func TestAntigravityResumesWithSessionLoadAndDropsTheReplay(t *testing.T) {
 }
 
 func TestAntigravityAnswersPermissionRequestsWithoutReview(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "permission", nil)
 	run, err := h.runtime.Start(t.Context(), "list files", RunSpec{Dir: h.dir})
 	if err != nil {
@@ -227,6 +230,7 @@ func (r agyDenyingRequester) Request(id string, _ map[string]any, respond func(j
 func (agyDenyingRequester) Forget(string) {}
 
 func TestAntigravityAnswersADeniedPermissionReview(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ mode, outcome, option string }{
 		{mode: "permission", outcome: "selected", option: "deny"},
 		{mode: "permission-no-reject", outcome: "cancelled"},
@@ -258,6 +262,7 @@ func TestAntigravityAnswersADeniedPermissionReview(t *testing.T) {
 }
 
 func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"unknown-session", "load-error"} {
 		t.Run(mode, func(t *testing.T) {
 			var logBuf bytes.Buffer
@@ -305,6 +310,7 @@ func TestAntigravitySelfHealsUnknownOrUnreadableRetainedSession(t *testing.T) {
 }
 
 func TestAntigravityPreservesRealAuthAndPermissionErrorsOnSessionResume(t *testing.T) {
+	t.Parallel()
 	t.Run("load_permission_error_not_swallowed", func(t *testing.T) {
 		h := newAgyHarness(t, "load-permission-error", nil)
 		run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "existing-session"})
@@ -343,6 +349,7 @@ func TestAntigravityPreservesRealAuthAndPermissionErrorsOnSessionResume(t *testi
 }
 
 func TestAntigravityReportsStructuredFailures(t *testing.T) {
+	t.Parallel()
 	signedOut := newAgyHarness(t, "signed-out", nil)
 	run, err := signedOut.runtime.Start(t.Context(), "hi", RunSpec{Dir: signedOut.dir})
 	if err != nil {
@@ -385,6 +392,7 @@ func TestAntigravityReportsStructuredFailures(t *testing.T) {
 }
 
 func TestAntigravityUsesAGeminiAPIKeyOnlyWhenSignedOut(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "signed-out", map[string]string{"GEMINI_API_KEY": "fixture-key"})
 	run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
 	if err != nil {
@@ -400,6 +408,7 @@ func TestAntigravityUsesAGeminiAPIKeyOnlyWhenSignedOut(t *testing.T) {
 }
 
 func TestAntigravityTimeoutStopsTheProcess(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "hang", nil)
 	run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir, Budget: 500 * time.Millisecond})
 	if err != nil {
@@ -415,6 +424,7 @@ func TestAntigravityTimeoutStopsTheProcess(t *testing.T) {
 }
 
 func TestAntigravityProbeListsModelFamiliesWithTheirLevels(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", nil)
 	probe, err := ProbeAntigravity(t.Context(), h.inv, "")
 	if err != nil {
@@ -441,6 +451,7 @@ func TestAntigravityProbeListsModelFamiliesWithTheirLevels(t *testing.T) {
 }
 
 func TestAntigravityProbeIsolatesStateAndSeedsCredentials(t *testing.T) {
+	t.Parallel()
 	metaFile := filepath.Join(t.TempDir(), "probe-meta.json")
 	h := newAgyHarness(t, "token-file", map[string]string{agyFakeMetaEnv: metaFile})
 	userAppData := filepath.Join(h.dir, ".gemini", "antigravity-cli")
@@ -514,6 +525,7 @@ func TestAntigravityProbeIsolatesStateAndSeedsCredentials(t *testing.T) {
 }
 
 func TestAntigravityProbeHandlesMissingUserGeminiDir(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "token-file", nil)
 	probe, err := ProbeAntigravity(t.Context(), h.inv, "")
 	if err != nil {
@@ -528,6 +540,7 @@ func TestAntigravityProbeHandlesMissingUserGeminiDir(t *testing.T) {
 }
 
 func TestAntigravityProbeUsesTempBaseAndCleansUp(t *testing.T) {
+	t.Parallel()
 	if _, _, err := PrepareAntigravityProtocolProbe("relative-temp-base"); !errors.Is(err, ErrAntigravityProbePrepare) {
 		t.Fatalf("PrepareAntigravityProtocolProbe(relative) err = %v, want ErrAntigravityProbePrepare", err)
 	}
@@ -636,6 +649,7 @@ func TestAntigravityProbeUsesTempBaseAndCleansUp(t *testing.T) {
 }
 
 func TestAntigravityTurnKeepsDefaultGeminiDir(t *testing.T) {
+	t.Parallel()
 	metaFile := filepath.Join(t.TempDir(), "turn-meta.json")
 	h := newAgyHarness(t, "turn", map[string]string{agyFakeMetaEnv: metaFile})
 	run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
@@ -668,6 +682,7 @@ func TestAntigravityTurnKeepsDefaultGeminiDir(t *testing.T) {
 }
 
 func TestAntigravityRefusesWhatItCannotRun(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", nil)
 	for name, spec := range map[string]RunSpec{
 		"prepare":   {Dir: h.dir, PrepareOnly: true},
@@ -684,6 +699,7 @@ func TestAntigravityRefusesWhatItCannotRun(t *testing.T) {
 }
 
 func TestAntigravityReportsTheSessionItStartsAsTheTurnCheckpoint(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", nil)
 	run, err := h.runtime.Start(t.Context(), "first", RunSpec{Dir: h.dir, ExposeTurnStarted: true})
 	if err != nil {
@@ -702,6 +718,7 @@ func TestAntigravityReportsTheSessionItStartsAsTheTurnCheckpoint(t *testing.T) {
 }
 
 func TestAntigravityRunCommandMapsToSharedCommandShape(t *testing.T) {
+	t.Parallel()
 	input := antigravityInput(json.RawMessage(`{"CommandLine":"teamhub message send --content hi","WaitMsBeforeAsync":5000}`))
 	if input["command"] != "teamhub message send --content hi" {
 		t.Fatalf("input = %#v", input)
@@ -728,6 +745,7 @@ func TestAntigravityRunCommandMapsToSharedCommandShape(t *testing.T) {
 }
 
 func TestAntigravityNormalizesInputsActivityKindsAndTerminalUpdates(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want map[string]string
@@ -823,6 +841,7 @@ func TestAntigravityNormalizesInputsActivityKindsAndTerminalUpdates(t *testing.T
 }
 
 func TestAntigravityChunksRetryTurnLinkOnlyWhenTranscriptSizeChanges(t *testing.T) {
+	t.Parallel()
 	appDataDir := t.TempDir()
 	const sessionID = "session-chunks"
 	logsDir := filepath.Join(appDataDir, "brain", sessionID, ".system_generated", "logs")
@@ -871,6 +890,7 @@ func TestAntigravityChunksRetryTurnLinkOnlyWhenTranscriptSizeChanges(t *testing.
 }
 
 func TestAntigravityForcesTurnLinkAtUnchangedTranscriptSize(t *testing.T) {
+	t.Parallel()
 	appDataDir := t.TempDir()
 	const sessionID = "session-force"
 	logsDir := filepath.Join(appDataDir, "brain", sessionID, ".system_generated", "logs")
@@ -896,6 +916,7 @@ func TestAntigravityForcesTurnLinkAtUnchangedTranscriptSize(t *testing.T) {
 }
 
 func TestAntigravityPublishesRedactedToolProgressForOpenCalls(t *testing.T) {
+	t.Parallel()
 	turn := &antigravityTurn{
 		runCtx:    t.Context(),
 		events:    make(chan Event, 16),
@@ -950,6 +971,7 @@ func TestAntigravityPublishesRedactedToolProgressForOpenCalls(t *testing.T) {
 }
 
 func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
+	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
 	h := newAgyHarness(t, "load-hang", nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -970,6 +992,7 @@ func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCle
 }
 
 func TestAntigravityDroppedStaleSessionReportsNewIDOnRunStartedAndCancel(t *testing.T) {
+	t.Parallel()
 	gate := filepath.Join(t.TempDir(), "prompt.gate")
 	var logBuf bytes.Buffer
 	var logMu sync.Mutex
@@ -1031,6 +1054,7 @@ func TestAntigravityDroppedStaleSessionReportsNewIDOnRunStartedAndCancel(t *test
 }
 
 func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "unknown-session", nil)
 	run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "moved-session", ExposeTurnStarted: true})
 	if err != nil {
@@ -1046,6 +1070,7 @@ func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
 }
 
 func TestAntigravityWaitsForACommandItMovedToTheBackground(t *testing.T) {
+	t.Parallel()
 	quiet := antigravityQuietWindow
 	antigravityQuietWindow = 300 * time.Millisecond
 	t.Cleanup(func() { antigravityQuietWindow = quiet })
@@ -1070,6 +1095,7 @@ func TestAntigravityWaitsForACommandItMovedToTheBackground(t *testing.T) {
 }
 
 func TestAntigravityEndsTheBackgroundWaitWhenAgyExits(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "background-exit", nil)
 	run, err := h.runtime.Start(t.Context(), "list files", RunSpec{Dir: h.dir})
 	if err != nil {
@@ -1082,6 +1108,7 @@ func TestAntigravityEndsTheBackgroundWaitWhenAgyExits(t *testing.T) {
 }
 
 func TestAntigravityBoundsTheBackgroundWait(t *testing.T) {
+	t.Parallel()
 	limit := antigravityBackgroundLimit
 	antigravityBackgroundLimit = 300 * time.Millisecond
 	t.Cleanup(func() { antigravityBackgroundLimit = limit })
@@ -1322,7 +1349,7 @@ func TestAntigravitySteerRefusalsAndCancellation(t *testing.T) {
 func TestAntigravityEmptyWakeDoesNotWedgeTurn(t *testing.T) {
 	t.Run("finishes_after_withdrawn_steer", func(t *testing.T) {
 		quiet := antigravityQuietWindow
-		antigravityQuietWindow = 600 * time.Millisecond
+		antigravityQuietWindow = 150 * time.Millisecond
 		t.Cleanup(func() { antigravityQuietWindow = quiet })
 		t.Cleanup(func() { antigravityBeforeWakePrompt = nil })
 
@@ -1866,6 +1893,7 @@ func TestAntigravityPreToolUseShellTextHook(t *testing.T) {
 }
 
 func TestAntigravityStartPassesRuntimeHomeGeminiDirAndLogFile(t *testing.T) {
+	t.Parallel()
 	metaFile := filepath.Join(t.TempDir(), "runtime-home-meta.json")
 	runtimeHome := filepath.Join(t.TempDir(), "isolated-home")
 	if err := os.MkdirAll(filepath.Join(runtimeHome, "gemini", "antigravity-cli"), 0o700); err != nil {
@@ -1903,10 +1931,11 @@ func TestAntigravityStartPassesRuntimeHomeGeminiDirAndLogFile(t *testing.T) {
 }
 
 func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
-	shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
-	shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageWait, 50*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageSettle, 10*time.Millisecond)
 
 	t.Run("distinct_deduplicated_and_failed_models", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeExtraModelsEnv: "gemini-same,gemini-broken,gemini-small",
 			agyFakeFailModelEnv:   "gemini-broken",
@@ -1941,6 +1970,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("ignores_invalid_usage_sizes", func(t *testing.T) {
+		t.Parallel()
 		for name, rawSize := range map[string]string{
 			"zero":     `0`,
 			"negative": `-1024`,
@@ -1949,6 +1979,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 			"float":    `1048576.5`,
 		} {
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				h := newAgyHarness(t, "turn", map[string]string{
 					agyFakeUsageWindowsEnv: `{"gemini-pro": ` + rawSize + `}`,
 				})
@@ -1969,6 +2000,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("no_usage_update_skips_model_switching", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", nil)
 		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
 		if err != nil {
@@ -1985,6 +2017,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("silent_switch_timeout_leaves_window_unknown", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeExtraModelsEnv: "gemini-silent,gemini-small",
 			agyFakeSilentModelEnv: "gemini-silent",
@@ -2014,12 +2047,14 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("invalid_usage_size_on_switched_model_does_not_inherit_previous", func(t *testing.T) {
+		t.Parallel()
 		for name, rawInvalid := range map[string]string{
 			"zero":     `0`,
 			"overflow": `100000001`,
 			"string":   `"bad"`,
 		} {
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				h := newAgyHarness(t, "turn", map[string]string{
 					agyFakeExtraModelsEnv: "gemini-invalid,gemini-after-invalid,gemini-valid",
 					agyFakeUsageWindowsEnv: `{
@@ -2053,6 +2088,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("silent_switch_timeout_invalidates_carry_forward_baseline", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeExtraModelsEnv: "gemini-silent,gemini-after-silent,gemini-small",
 			agyFakeSilentModelEnv: "gemini-silent",
@@ -2088,10 +2124,10 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("initial_usage_update_after_settle_window_is_still_captured", func(t *testing.T) {
-		shortenForTest(t, &antigravityProbeUsageWait, 300*time.Millisecond)
-		shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+		shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
+		shortenForTest(t, &antigravityProbeUsageSettle, 10*time.Millisecond)
 		h := newAgyHarness(t, "turn", map[string]string{
-			agyFakeInitialUsageDelayEnv: "60",
+			agyFakeInitialUsageDelayEnv: "25",
 			agyFakeUsageWindowsEnv: `{
 				"gemini-pro": 1048576,
 				"gemini-flash": 200000
@@ -2116,11 +2152,11 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 
 	t.Run("delayed_usage_update_does_not_misattribute_or_poison_next_model", func(t *testing.T) {
 		t.Run("delayed_flash", func(t *testing.T) {
-			shortenForTest(t, &antigravityProbeUsageWait, 1200*time.Millisecond)
-			shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+			shortenForTest(t, &antigravityProbeUsageWait, 150*time.Millisecond)
+			shortenForTest(t, &antigravityProbeUsageSettle, 10*time.Millisecond)
 			h := newAgyHarness(t, "turn", map[string]string{
 				agyFakeExtraModelsEnv:  "gemini-small,gemini-same-as-pro",
-				agyFakeDelayedUsageEnv: "gemini-flash:120",
+				agyFakeDelayedUsageEnv: "gemini-flash:50",
 				agyFakeUsageWindowsEnv: `{
 					"gemini-pro": 1048576,
 					"gemini-flash": 200000,
@@ -2148,11 +2184,11 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 		})
 
 		t.Run("late_frame_during_next_switch", func(t *testing.T) {
-			shortenForTest(t, &antigravityProbeUsageWait, 1200*time.Millisecond)
-			shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+			shortenForTest(t, &antigravityProbeUsageWait, 150*time.Millisecond)
+			shortenForTest(t, &antigravityProbeUsageSettle, 10*time.Millisecond)
 			h := newAgyHarness(t, "turn", map[string]string{
 				agyFakeExtraModelsEnv:  "gemini-small,gemini-same-as-pro",
-				agyFakeDelayedUsageEnv: "gemini-flash:100,gemini-small:180,gemini-same-as-pro:120",
+				agyFakeDelayedUsageEnv: "gemini-flash:40,gemini-small:80,gemini-same-as-pro:50",
 				agyFakeUsageWindowsEnv: `{
 					"gemini-pro": 1048576,
 					"gemini-flash": 200000,
@@ -2181,6 +2217,7 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 
 	t.Run("identical_windows_without_alternate_anchor_stay_unknown", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeUsageWindowsEnv: `{
 				"gemini-pro": 1048576,
@@ -2206,15 +2243,16 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 }
 
 func TestAntigravityProbeCatalogDeadline(t *testing.T) {
+	shortenForTest(t, &antigravityProbeCatalogWait, 100*time.Millisecond)
 	for _, tc := range []struct {
 		stage   string
 		timeout time.Duration
 	}{
-		{"catalog", 750 * time.Millisecond},
-		{"catalog_retry", 1750 * time.Millisecond},
+		{"catalog", 70 * time.Millisecond},
+		{"catalog_retry", 180 * time.Millisecond},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
-			shortenForTest(t, &antigravityProbeCatalogWait, time.Second)
+			t.Parallel()
 			h := newAgyHarness(t, "turn", map[string]string{agyFakeEmptySessionsEnv: "2"})
 			ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
 			defer cancel()
@@ -2227,11 +2265,12 @@ func TestAntigravityProbeCatalogDeadline(t *testing.T) {
 }
 
 func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
-	shortenForTest(t, &antigravityProbeCatalogWait, 150*time.Millisecond)
-	shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
-	shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+	shortenForTest(t, &antigravityProbeCatalogWait, 60*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageWait, 50*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageSettle, 10*time.Millisecond)
 
 	t.Run("recovers_from_config_option_update", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeEmptySessionsEnv:     "1",
 			agyFakeConfigUpdateDelayEnv: "25",
@@ -2266,6 +2305,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("preserves_config_option_update_models_when_retry_still_empty", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeEmptySessionsEnv:     "2",
 			agyFakeConfigUpdateDelayEnv: "25",
@@ -2283,6 +2323,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("auth_only_skips_catalog_retry", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{agyFakeEmptySessionsEnv: "2"})
 		probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{SkipModelCatalog: true})
 		if err != nil || probe.AuthenticationRequired || len(h.requests(t)["session/new"]) != 1 {
@@ -2292,6 +2333,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 
 	for _, mode := range []string{"late-catalog", "retry-catalog", "late-catalog-retry-error"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			h := newAgyHarness(t, mode, map[string]string{agyFakeEmptySessionsEnv: "2"})
 			probe, err := ProbeAntigravity(t.Context(), h.inv, "")
 			if err != nil || len(probe.Models.Models) != 2 || len(h.requests(t)["session/new"]) != 2 {
@@ -2301,6 +2343,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	}
 
 	t.Run("failed_retry_without_catalog_is_a_probe_failure", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "retry-error", map[string]string{agyFakeEmptySessionsEnv: "1"})
 		if _, err := ProbeAntigravity(t.Context(), h.inv, ""); err == nil {
 			t.Fatal("lost session/new retry error")
@@ -2308,6 +2351,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("recovers_via_single_session_retry", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeEmptySessionsEnv: "1",
 		})
@@ -2324,6 +2368,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("retry_auth_required_propagates_authentication_required", func(t *testing.T) {
+		t.Parallel()
 		// A retry can require sign-in with or without a first-session catalog.
 		for _, delay := range []string{"", "0"} {
 			h := newAgyHarness(t, "signed-out-on-retry", map[string]string{
@@ -2351,6 +2396,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("discover_models_rejects_persistent_empty_catalog", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeEmptySessionsEnv: "9",
 		})
@@ -2367,6 +2413,7 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("skip_context_windows_omits_model_switching", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeUsageWindowsEnv: `{
 				"gemini-pro": 1048576,
@@ -2449,6 +2496,7 @@ func TestAntigravityProbeCatalogRetryBudgetAndLateRecovery(t *testing.T) {
 }
 
 func TestAntigravityCatalogDiscoversNoneEffort(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", map[string]string{
 		agyFakeExtraModelsEnv: "gemini-lite",
 		agyFakeExtraPairsEnv:  "gemini-lite-none,gemini-lite-low",
@@ -2479,6 +2527,7 @@ func TestAntigravityCatalogDiscoversNoneEffort(t *testing.T) {
 }
 
 func TestAntigravityOutcomeCompactionCount(t *testing.T) {
+	t.Parallel()
 	t.Run("zero_when_no_checkpoints", func(t *testing.T) {
 		runtimeHome := t.TempDir()
 		h := newAgyHarness(t, "turn", nil)
@@ -2588,6 +2637,7 @@ func TestAntigravityOutcomeCompactionCount(t *testing.T) {
 }
 
 func TestAntigravityACPErrorFailureClassificationAndPropagation(t *testing.T) {
+	t.Parallel()
 	t.Run("acpErrorFailure_parses_structured_fields_only", func(t *testing.T) {
 		code, diag := acpErrorFailure(&acpError{Code: acpAuthRequired, Message: "sign in"})
 		if code != "authentication_required" || !diag.empty() {
@@ -2803,6 +2853,7 @@ func (w agyCancelOnWrite) Write(_ []byte) (int, error) {
 }
 
 func TestAntigravityTokensCountPreservesUncachedWhenCacheDominates(t *testing.T) {
+	t.Parallel()
 	got := (antigravityTokens{
 		InputTokens:       500,
 		OutputTokens:      80,
@@ -3329,6 +3380,7 @@ func agySelfHealCancelFakeMain() int {
 }
 
 func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -3404,6 +3456,7 @@ func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *te
 }
 
 func TestAntigravityDetectsMidTurnInlineExecutorErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("midturn_quota_429_after_tool_call_fails_with_rate_limited", func(t *testing.T) {
 		h := newAgyHarness(t, "midturn-quota-429", nil)
 		runtimeHome := t.TempDir()
@@ -3570,6 +3623,7 @@ func TestAntigravityDetectsMidTurnInlineExecutorErrors(t *testing.T) {
 }
 
 func TestAntigravityRespondingUsesOnlyVisibleSessionChunks(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	turn := newAntigravityTurn(ctx, cancel, Profile{}, RunSpec{}, &acpProcess{}, false, false, releaseFence{}, nil)
@@ -3788,6 +3842,7 @@ func TestAntigravityPromptQueuePreservesErrorBeforeCloseAndWireOrder(t *testing.
 }
 
 func TestAntigravityFirstTurnSkipsRedundantModelAndEffortConfigOptions(t *testing.T) {
+	t.Parallel()
 	t.Run("same_default_model_skips_model_and_applies_non_default_effort", func(t *testing.T) {
 		h := newAgyHarness(t, "turn", nil)
 		// Fake defaults are model=gemini-pro, thought_level=low.

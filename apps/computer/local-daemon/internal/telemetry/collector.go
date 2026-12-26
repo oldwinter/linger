@@ -151,6 +151,7 @@ type Collector struct {
 	ownsHTTPClient                 bool
 	apiKeys                        *loopbackAPIKeyCache
 	host                           *hostSampler
+	sampleHost                     func(ctx context.Context, diskPath string, now time.Time) rawHostSample
 	sampleCacheTTL                 time.Duration
 
 	mu                    sync.Mutex
@@ -376,6 +377,32 @@ func matchesLocalModelForRollup(m wire.LocalModel, rawNeedle, normalizedKey stri
 	return false
 }
 
+// SetSyntheticUnifiedHost replaces the live host hardware probe with a
+// deterministic unified-memory host sample. Used by tests that verify UMA
+// retrieval accounting independently of host GPUs (e.g. discrete NVIDIA Linux).
+func (c *Collector) SetSyntheticUnifiedHost(ramTotalBytes uint64) {
+	if c == nil {
+		return
+	}
+	if ramTotalBytes == 0 {
+		ramTotalBytes = 24 << 30
+	}
+	c.mu.Lock()
+	c.sampleHost = func(context.Context, string, time.Time) rawHostSample {
+		return rawHostSample{
+			Architecture:            "unified",
+			Platform:                "darwin",
+			Arch:                    "arm64",
+			SystemRAMTotalBytes:     ramTotalBytes,
+			SystemRAMAvailableBytes: ramTotalBytes / 2,
+			OSWiredBytes:            ramTotalBytes / 8,
+			ActiveAppsBytes:         ramTotalBytes / 4,
+			MemoryPressure:          "normal",
+		}
+	}
+	c.mu.Unlock()
+}
+
 // Tracker returns the Collector's privacy-safe inference request tracker.
 func (c *Collector) Tracker() *Tracker {
 	if c == nil {
@@ -404,6 +431,7 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 		ms := uint64(now.Sub(c.lastSampleAt).Milliseconds())
 		sampleIntervalMs = &ms
 	}
+	sampleHostFn := c.sampleHost
 	c.mu.Unlock()
 
 	var library *wire.LocalModelsSnapshot
@@ -423,7 +451,11 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	sampleWG.Add(1)
 	go func() {
 		defer sampleWG.Done()
-		rawHost = c.host.sample(ctx, c.effectiveDiskPath(), now)
+		if sampleHostFn != nil {
+			rawHost = sampleHostFn(ctx, c.effectiveDiskPath(), now)
+		} else {
+			rawHost = c.host.sample(ctx, c.effectiveDiskPath(), now)
+		}
 	}()
 	modelCacheBytes = c.modelCacheBytes(now)
 	switch {

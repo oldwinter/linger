@@ -11,6 +11,7 @@ import (
 )
 
 func TestRemoveTaskTempDirKeepsSymlinkTargets(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs elevated rights on Windows")
 	}
@@ -53,6 +54,7 @@ func TestRemoveTaskTempDirKeepsSymlinkTargets(t *testing.T) {
 }
 
 func TestLockTaskTempDirRejectsPublishedMarker(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, envRootLockFile), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -70,6 +72,7 @@ func TestLockTaskTempDirRejectsPublishedMarker(t *testing.T) {
 // never exceeds the actual bytes present and ENOENT from the owner deleting
 // first is never falsely credited as removed/freed.
 func TestPruneTaskTempDirsDetailedNoDoubleCreditUnderConcurrentClose(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	const payloadSize = 4_096
 	const iterations = 25
@@ -132,6 +135,7 @@ func TestPruneTaskTempDirsDetailedNoDoubleCreditUnderConcurrentClose(t *testing.
 // when claiming or removing a stale operation temp directory fails, the error
 // is returned in report.Errors and report.Failed rather than silently logged.
 func TestPruneTaskTempDirsDetailedSurfacesRemovalFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("POSIX non-root directory permission enforcement required")
 	}
@@ -171,6 +175,7 @@ func TestPruneTaskTempDirsDetailedSurfacesRemovalFailure(t *testing.T) {
 // if a concurrent PruneTaskTempDirsDetailed claims/renames an Operation temp
 // dir away right before or during RemoveTaskTempDir, Close() succeeds without error.
 func TestRemoveTaskTempDirIdempotentOnConcurrentClaimENOENT(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	opTemp, err := PrepareOperationTemp(base)
 	if err != nil {

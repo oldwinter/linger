@@ -512,6 +512,7 @@ func TestCollectorPinnedRetrievalDistinguishesDisabledVsIndependentResident(t *t
 					return tc.snap, tc.err
 				},
 			})
+			c.SetSyntheticUnifiedHost(24 << 30)
 			snap, err := c.Sample(context.Background())
 			if err != nil {
 				t.Fatalf("Sample: %v", err)

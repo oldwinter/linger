@@ -13,6 +13,7 @@ import (
 )
 
 func TestModelStreamStopsReadingOversizedLineBeforeNewline(t *testing.T) {
+	t.Parallel()
 	for _, limit := range []int{10, 30, 32} {
 		r, w := io.Pipe()
 		// Keep the producer open after the first excess byte.
@@ -31,6 +32,7 @@ func TestModelStreamStopsReadingOversizedLineBeforeNewline(t *testing.T) {
 }
 
 func TestModelStreamFrameBoundary(t *testing.T) {
+	t.Parallel()
 	for _, limit := range []int{10, 30, 32} {
 		for _, frame := range []string{strings.Repeat("x", limit), strings.Repeat("x", limit-1) + "\n", strings.Repeat("x", limit) + "\n"} {
 			line, oversized, err := readModelStreamLine(bufio.NewReaderSize(strings.NewReader(frame), 16), limit)
@@ -42,6 +44,7 @@ func TestModelStreamFrameBoundary(t *testing.T) {
 }
 
 func TestSessionCancelWatcherDisarmAndConcurrentRace(t *testing.T) {
+	t.Parallel()
 	t.Run("disarm_before_cancel_prevents_callback", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var ran atomic.Bool
@@ -132,6 +135,7 @@ func (f *fakePooledSession) stop() {
 }
 
 func TestModelSessionPoolCancelAtTurnEndDoesNotKillNextTurn(t *testing.T) {
+	t.Parallel()
 	var pool modelSessionPool[*fakePooledSession]
 	var nextID atomic.Int32
 	cfg := modelSessionPoolConfig[*fakePooledSession]{
@@ -186,6 +190,7 @@ func TestModelSessionPoolCancelAtTurnEndDoesNotKillNextTurn(t *testing.T) {
 }
 
 func TestModelSessionPoolLRUEvictionMismatchAndCloseRace(t *testing.T) {
+	t.Parallel()
 	var pool modelSessionPool[*fakePooledSession]
 	var nextID atomic.Int32
 	cfg := modelSessionPoolConfig[*fakePooledSession]{
@@ -274,6 +279,7 @@ func TestModelSessionPoolLRUEvictionMismatchAndCloseRace(t *testing.T) {
 }
 
 func TestOutputLimitTrackerCapsAndBlankRun(t *testing.T) {
+	t.Parallel()
 	// Byte cap truncates cleanly on a UTF-8 boundary and triggers overflow.
 	tracker := newOutputLimitTracker(5, 0, 10)
 	if tracker.observe("ab") {
@@ -323,6 +329,7 @@ func TestOutputLimitTrackerCapsAndBlankRun(t *testing.T) {
 }
 
 func TestModelSessionPoolIdleTimerSurvivesActiveSiblingTurn(t *testing.T) {
+	t.Parallel()
 	var pool modelSessionPool[*fakePooledSession]
 	var nextID atomic.Int32
 	cfg := modelSessionPoolConfig[*fakePooledSession]{
@@ -383,6 +390,7 @@ func TestModelSessionPoolIdleTimerSurvivesActiveSiblingTurn(t *testing.T) {
 }
 
 func TestAntigravityModelSessionPoolRetiresOnlyOldCredentialWhileBusy(t *testing.T) {
+	t.Parallel()
 	var pool modelSessionPool[*fakePooledSession]
 	cfg := modelSessionPoolConfig[*fakePooledSession]{maxProcs: 4, stop: func(s *fakePooledSession) { s.stop() }}
 	defer pool.close(cfg.stop)

@@ -14,6 +14,7 @@ import (
 // P1-5 (backend): a manual load held in flight reserves the model; refreshing
 // the old failed row and firing the old timer cannot start a second load.
 func TestCrashAutoRestartManualBackendLoadBlocksAutomaticOverlap(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -78,6 +79,7 @@ func TestCrashAutoRestartManualBackendLoadBlocksAutomaticOverlap(t *testing.T) {
 // P1-5 (legacy): a manual child blocked before first output reserves the
 // model; the old timer cannot spawn a concurrent load.
 func TestCrashAutoRestartManualLegacyLoadBlocksAutomaticOverlap(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	fake.script("unload", fakeScript{
@@ -151,6 +153,7 @@ func TestCrashAutoRestartManualLegacyLoadBlocksAutomaticOverlap(t *testing.T) {
 // P1-6: a manual load whose settled refresh publishes "failed" must not
 // reset the breaker (reset only on confirmed settled loaded).
 func TestCrashAutoRestartManualSuccessPublishingFailedDoesNotResetBreaker(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -195,6 +198,7 @@ func TestCrashAutoRestartManualSuccessPublishingFailedDoesNotResetBreaker(t *tes
 // P1-6 + P2-1: an automatic ensure success does not reset an open circuit,
 // but continued stability probes close it after the stability window.
 func TestCrashAutoRestartEnsureDoesNotResetBreakerButStabilityDoes(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -249,6 +253,7 @@ func TestCrashAutoRestartEnsureDoesNotResetBreakerButStabilityDoes(t *testing.T)
 // P1-9: an injected clock a day behind/ahead must not expire real I/O
 // deadlines (attempt 1 succeeds on both paths).
 func TestCrashAutoRestartInjectedClockOffsetDoesNotExpireIO(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		base time.Time

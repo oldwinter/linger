@@ -15,6 +15,7 @@ import (
 )
 
 func TestAntigravityMultiStepUsesTranscriptForLastUsageAndPreservesCumulativeBilling(t *testing.T) {
+	t.Parallel()
 	sessionID := "sess-agy-multistep"
 	transcriptLines := strings.Join([]string{
 		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T15:15:13Z","model":"gemini-4-neon","input_tokens":29066,"cache_read_tokens":0,"output_tokens":911}`,
@@ -105,6 +106,7 @@ func TestAntigravityMultiStepUsesTranscriptForLastUsageAndPreservesCumulativeBil
 }
 
 func TestAntigravityMultiStepFallsBackToUsageUpdateUsedOrOmitsOverWindowLast(t *testing.T) {
+	t.Parallel()
 	t.Run("uses_usage_update_used_when_transcript_unavailable", func(t *testing.T) {
 		turn := &antigravityTurn{
 			runCtx:   context.Background(),
@@ -231,6 +233,7 @@ func TestAntigravityMultiStepFallsBackToUsageUpdateUsedOrOmitsOverWindowLast(t *
 }
 
 func TestAntigravityTurnStreamTracksLastStepSeparatelyFromCumulative(t *testing.T) {
+	t.Parallel()
 	stream := strings.Join([]string{
 		`{"event":"init","init":{"model":"gemini-4-neon"}}`,
 		`{"event":"step_update","step_update":{"step_index":1,"usage":{"input_tokens":10000,"cache_read_tokens":0,"output_tokens":400,"thinking_tokens":100}}}`,
@@ -256,6 +259,7 @@ func TestAntigravityTurnStreamTracksLastStepSeparatelyFromCumulative(t *testing.
 }
 
 func TestCodexTurnCompletedDoesNotClobberStreamedLastUsage(t *testing.T) {
+	t.Parallel()
 	proc := &codexProcess{threadID: "thread-1", model: "gpt-5.4"}
 	op := newCodexOperation(proc, Profile{}, RunSpec{Model: "gpt-5.4"}, "", 0, false, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	op.startStream(context.Background())
@@ -293,6 +297,7 @@ func TestCodexTurnCompletedDoesNotClobberStreamedLastUsage(t *testing.T) {
 }
 
 func TestAntigravityMultiToolUnderWindowWithoutTranscriptOrUsedEmitsNoModelResponse(t *testing.T) {
+	t.Parallel()
 	turn := &antigravityTurn{
 		runCtx:   context.Background(),
 		events:   make(chan Event, 8),
@@ -334,6 +339,7 @@ func TestAntigravityMultiToolUnderWindowWithoutTranscriptOrUsedEmitsNoModelRespo
 }
 
 func TestAntigravityCompactionPrefersFreshUsedOverPreCompactionStepsAndPartialTail(t *testing.T) {
+	t.Parallel()
 	t.Run("prefers_fresh_post_compaction_used_and_preserves_partial_line_cursor", func(t *testing.T) {
 		sessionID := "sess-agy-compact-partial"
 		completePrefix := strings.Join([]string{
@@ -463,6 +469,7 @@ func TestAntigravityCompactionPrefersFreshUsedOverPreCompactionStepsAndPartialTa
 }
 
 func TestAntigravityTranscriptFiltersMixedAndNormalizedModels(t *testing.T) {
+	t.Parallel()
 	sessionID := "sess-agy-mixed-models"
 	transcriptLines := strings.Join([]string{
 		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"models/gemini-4-neon","input_tokens":20000,"cache_read_tokens":130000,"output_tokens":1200}`,
@@ -576,6 +583,7 @@ func TestAntigravityTranscriptFiltersMixedAndNormalizedModels(t *testing.T) {
 }
 
 func TestScanAntigravityTurnTranscriptCursorSafety(t *testing.T) {
+	t.Parallel()
 	storeRoot := t.TempDir()
 	sessionID := "sess-agy-cursor-safety"
 	transcriptPath := filepath.Join(storeRoot, "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
@@ -643,6 +651,7 @@ func TestScanAntigravityTurnTranscriptCursorSafety(t *testing.T) {
 }
 
 func TestAntigravitySupersededGenerationOnlyRecordsBillingUsage(t *testing.T) {
+	t.Parallel()
 	total := map[string]TokenCount{}
 	last := map[string]TokenCount{
 		"gemini-4-neon": {Input: 50_000, CacheRead: 100_000, Output: 500},
@@ -664,6 +673,7 @@ func TestAntigravitySupersededGenerationOnlyRecordsBillingUsage(t *testing.T) {
 }
 
 func TestCodexCompactionAllowsDecreasedTotalAndRejectsZeroRolloutLast(t *testing.T) {
+	t.Parallel()
 	proc := &codexProcess{threadID: "thread-compact", model: "gpt-5.4"}
 	op := newCodexOperation(proc, Profile{}, RunSpec{Model: "gpt-5.4"}, "", 0, false, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	op.startStream(context.Background())
@@ -741,6 +751,7 @@ func TestCodexCompactionAllowsDecreasedTotalAndRejectsZeroRolloutLast(t *testing
 }
 
 func TestAntigravityEmptyAndZeroPromptUsageClearsStaleLastAndSkipsZeroResponse(t *testing.T) {
+	t.Parallel()
 	storeRoot := t.TempDir()
 	sessionID := "sess-agy-empty-usage"
 	transcriptPath := filepath.Join(storeRoot, "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
@@ -804,6 +815,7 @@ func TestAntigravityEmptyAndZeroPromptUsageClearsStaleLastAndSkipsZeroResponse(t
 }
 
 func TestAntigravityCrossGenerationCursorSkipsSupersededStepsWithoutDroppingActiveGen(t *testing.T) {
+	t.Parallel()
 	storeRoot := t.TempDir()
 	sessionID := "sess-agy-cross-gen"
 	transcriptPath := filepath.Join(storeRoot, "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
@@ -911,6 +923,7 @@ func TestAntigravityCrossGenerationCursorSkipsSupersededStepsWithoutDroppingActi
 }
 
 func TestCodexCompactionDeduplicatesRepeatedTotalAndRejectsStaleRollout(t *testing.T) {
+	t.Parallel()
 	t.Run("live_compaction_dedups_repeated_pre_compaction_total_and_accepts_post_compaction_drop", func(t *testing.T) {
 		proc := &codexProcess{threadID: "thread-dedup", model: "gpt-5.4"}
 		op := newCodexOperation(proc, Profile{}, RunSpec{Model: "gpt-5.4"}, "", 0, false, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -1096,6 +1109,7 @@ func TestCodexCompactionDeduplicatesRepeatedTotalAndRejectsStaleRollout(t *testi
 }
 
 func TestAntigravityTurnStreamSparseUsageFrames(t *testing.T) {
+	t.Parallel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	t.Run("merges_sparse_partial_frames_within_same_step_without_clobbering_prompt", func(t *testing.T) {

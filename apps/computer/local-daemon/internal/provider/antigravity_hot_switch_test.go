@@ -17,6 +17,7 @@ import (
 )
 
 func TestMonitorRuntimeDiagnosticsHotSwitchViaCheckCredentialsRecoversDegradedCatalog(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -167,6 +168,7 @@ func TestMonitorRuntimeDiagnosticsHotSwitchViaCheckCredentialsRecoversDegradedCa
 }
 
 func TestMonitorRuntimeDiagnosticsHotSwitchWhileSiblingRuntimeBusy(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -283,6 +285,7 @@ func TestMonitorRuntimeDiagnosticsHotSwitchWhileSiblingRuntimeBusy(t *testing.T)
 }
 
 func TestStartAntigravityCredentialWatcherDetectsTokenAndOrcaSwitchChanges(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -338,6 +341,7 @@ func TestStartAntigravityCredentialWatcherDetectsTokenAndOrcaSwitchChanges(t *te
 }
 
 func TestExecutorImmediatePostSwitchBypassesCooldownBeforeCatalogRefreshes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -446,6 +450,7 @@ func TestExecutorImmediatePostSwitchBypassesCooldownBeforeCatalogRefreshes(t *te
 }
 
 func TestExecutorFileModeSwitchStaleDiscoveryAttributesFirstB429ToAccountB(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -542,6 +547,7 @@ func TestExecutorFileModeSwitchStaleDiscoveryAttributesFirstB429ToAccountB(t *te
 }
 
 func TestExecutorPreservesAdoptedWrapperBTokenAcrossTurnsAndSelfHealsOnExecutableChange(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -656,6 +662,7 @@ func TestExecutorPreservesAdoptedWrapperBTokenAcrossTurnsAndSelfHealsOnExecutabl
 }
 
 func TestMonitorBusyUrgentRecoveryIsolatesAntigravityPreservesFreshWindowAndInconclusiveIdentity(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -810,6 +817,7 @@ func TestMonitorBusyUrgentRecoveryIsolatesAntigravityPreservesFreshWindowAndInco
 }
 
 func TestRejectedModelsInconclusivePreservationAndStaleSnapshotFiltering(t *testing.T) {
+	t.Parallel()
 	rejected := NewRejectedModels(nil)
 	fp := "fp-account-a"
 	inconclusive := false
@@ -879,6 +887,7 @@ func TestObserveReadyCatalogsSkipsInconclusiveIdentity(t *testing.T) {
 }
 
 func TestExecutorProtectsAdoptedWrapperTokenAcrossHostAuthChangeAndKeychainFilelessMode(t *testing.T) {
+	t.Parallel()
 	t.Run("switch", func(t *testing.T) { testWrapperOwnership(t, false) })
 	t.Run("already_discovered", func(t *testing.T) { testWrapperOwnership(t, true) })
 }
@@ -1017,6 +1026,7 @@ func testWrapperOwnership(t *testing.T, alreadyDiscovered bool) {
 }
 
 func TestLaggedCredentialSwitchPreservesAccountBCooldownAndInFlightB429(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	tracker := NewQuotaCooldownTracker(func() time.Time { return now })
 
@@ -1101,6 +1111,7 @@ func TestAuthProbeFlightKeyIncludesAntigravityCustomWrapperSignal(t *testing.T) 
 }
 
 func TestRejectedModelsSlowAntigravityFingerprintDoesNotBlockCodex(t *testing.T) {
+	t.Parallel()
 	rejected := NewRejectedModels(nil)
 	agyEntered := make(chan struct{})
 	releaseAgy := make(chan struct{})
@@ -1161,6 +1172,7 @@ func TestRejectedModelsSlowAntigravityFingerprintDoesNotBlockCodex(t *testing.T)
 }
 
 func TestAntigravityMonitorSwitchFollowedByInconclusiveThenConfirmedDoesNotInvalidateTwice(t *testing.T) {
+	t.Parallel()
 	diag := func(hash string) []RuntimeDiagnostic {
 		return []RuntimeDiagnostic{{Type: "antigravity", Status: "ready", AccountKeyHash: hash, AccountIdentityKnown: true}}
 	}

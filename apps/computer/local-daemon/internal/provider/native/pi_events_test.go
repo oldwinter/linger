@@ -70,6 +70,7 @@ func piMessageEndFrame(t *testing.T, role string) piEventFrame {
 }
 
 func TestPiEventsThinkingOrdersAndBoundaries(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 
 	t.Run("anthropic_order", func(t *testing.T) {
@@ -227,6 +228,7 @@ func piCompactionEndFrame(t *testing.T, eventType string, result any, aborted, w
 }
 
 func TestPiEventsCompactionAndFailureClassification(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 
 	t.Run("compaction_end_and_auto_compaction_end_increment_count", func(t *testing.T) {
@@ -588,6 +590,7 @@ func TestPiEventsCompactionAndFailureClassification(t *testing.T) {
 }
 
 func TestPiMessageDiagnosticsExtractionAndTurnPropagation(t *testing.T) {
+	t.Parallel()
 	status := func(code int) *int { return &code }
 	parseMessage := func(t *testing.T, payload map[string]any) piWireMessage {
 		t.Helper()
@@ -963,6 +966,7 @@ func TestPiMessageDiagnosticsExtractionAndTurnPropagation(t *testing.T) {
 }
 
 func TestPiCompactionFailureStatusHandoff(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 
 	t.Run("answerDialog_dispatches_compaction_failure_status_for_threshold_abort", func(t *testing.T) {
@@ -1163,6 +1167,7 @@ func TestPiCompactionFailureStatusHandoff(t *testing.T) {
 }
 
 func TestPiTurnCapturesAndClampsReasoningTokens(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	turn := newTestPiTurn(t)
 
@@ -1200,6 +1205,7 @@ func TestPiTurnCapturesAndClampsReasoningTokens(t *testing.T) {
 }
 
 func TestPiTurnQualifiesModelKeysConsistently(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
 		name     string
@@ -1239,6 +1245,7 @@ func TestPiTurnQualifiesModelKeysConsistently(t *testing.T) {
 }
 
 func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
 		name           string
@@ -1351,6 +1358,7 @@ func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T
 }
 
 func TestPiEventsLengthTruncationPreservesVisibleTextAndSetsReason(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	turn := newTestPiTurn(t)
 	turn.contextWindow = 131072
@@ -1405,6 +1413,7 @@ func TestPiEventsLengthTruncationPreservesVisibleTextAndSetsReason(t *testing.T)
 }
 
 func TestPiLengthTruncationRejectsUnsafeControlAndThinkingMarkup(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
 		name         string
@@ -1499,6 +1508,7 @@ func TestPiLengthTruncationRejectsUnsafeControlAndThinkingMarkup(t *testing.T) {
 }
 
 func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLeak(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
 		name   string
@@ -1578,6 +1588,7 @@ func TestPiLengthTruncationRejectsEnvelopesAndPrivateChannelsWithoutStreamingLea
 }
 
 func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	cases := []struct {
 		name       string
@@ -1639,6 +1650,7 @@ func TestPiLengthTruncationPreservesClosedBlockPublicProse(t *testing.T) {
 }
 
 func TestPiIncompleteResponseRetryVerdictAlwaysSerializesExhausted(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		verdict piIncompleteResponseRetryVerdict
 		want    string
@@ -1664,6 +1676,7 @@ func TestPiIncompleteResponseRetryVerdictAlwaysSerializesExhausted(t *testing.T)
 }
 
 func TestPiTurnRetriesInvalidToolCall(t *testing.T) {
+	t.Parallel()
 	t.Run("recovers on targeted retry", func(t *testing.T) {
 		h := piNewHarness(t, "invalid-tool-call-recover", nil)
 		_, outcome := piCollect(t, h.start(t.Context(), "call a tool", RunSpec{AssignSessionID: "itc-recover"}))
@@ -1688,6 +1701,7 @@ func TestPiTurnRetriesInvalidToolCall(t *testing.T) {
 }
 
 func TestPiEventsToolSearchIsQuietActivity(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	turn := newTestPiTurn(t)
 	turn.apply(piEventFrame{
@@ -1712,6 +1726,7 @@ func TestPiEventsToolSearchIsQuietActivity(t *testing.T) {
 }
 
 func TestPiEventsPermissionDenialNormalizesToolOutputToDeclined(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	turn := newTestPiTurn(t)
 	turn.apply(piEventFrame{Type: "tool_execution_start", ToolCallID: "call-denied-legacy", ToolName: "bash"}, now)
@@ -1845,6 +1860,7 @@ func TestPiPromptDispositionWatchdog(t *testing.T) {
 }
 
 func TestPiToolCompositionAndExecution(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	now := time.Now()
 	start := func() {
@@ -1893,6 +1909,7 @@ func TestPiToolCompositionAndExecution(t *testing.T) {
 }
 
 func TestPiMessageEndBindsUniqueAnonymousComposition(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	end := piEventFrame{Type: "message_end", Message: json.RawMessage(`{"role":"assistant","stopReason":"toolUse","content":[{"type":"text"},{"type":"toolCall","name":"read","id":"r"}]}`)}
 	for _, tc := range []struct {
@@ -1941,6 +1958,7 @@ func TestPiMessageEndBindsUniqueAnonymousComposition(t *testing.T) {
 }
 
 func TestPiCompositionAbandonment(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		label   string
 		frame   piEventFrame
@@ -1972,6 +1990,7 @@ func TestPiCompositionAbandonment(t *testing.T) {
 
 // TestPiToolProgressUsesOnlyPublicLabels checks output privacy and per-execution throttling.
 func TestPiToolProgressUsesOnlyPublicLabels(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	now := time.Now()
 	var update piEventFrame
@@ -2016,6 +2035,7 @@ func TestPiToolProgressUsesOnlyPublicLabels(t *testing.T) {
 
 // TestPiModelTimingAcrossToolExecution checks the input and output boundaries of the next request.
 func TestPiModelTimingAcrossToolExecution(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	start := time.Now()
 	turn.apply(piAssistantEndFrameWithUsage(t, "toolUse", "", nil, 10, 2, 0, 0), start)
@@ -2043,6 +2063,7 @@ func TestPiModelTimingAcrossToolExecution(t *testing.T) {
 
 // TestPiModelResponseStopOutcome checks the outcome and usage reported for each assistant stop.
 func TestPiModelResponseStopOutcome(t *testing.T) {
+	t.Parallel()
 	for reason, status := range map[string]string{"stop": "", "error": "failed", "aborted": "canceled"} {
 		turn := newTestPiTurn(t)
 		turn.apply(piAssistantEndFrameWithUsage(t, reason, "", nil, 10, 2, 0, 0), time.Now())
@@ -2056,6 +2077,7 @@ func TestPiModelResponseStopOutcome(t *testing.T) {
 
 // TestPiFailedRetryReportsModelUsage checks that a failed retry still contributes usage.
 func TestPiFailedRetryReportsModelUsage(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	now := time.Now()
 	turn.apply(piEventFrame{Type: "auto_retry_start"}, now)
@@ -2070,6 +2092,7 @@ func TestPiFailedRetryReportsModelUsage(t *testing.T) {
 }
 
 func TestPiSteerAndRecoveryThroughSettlement(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	turn.proc.turn = turn
 	now := time.Now()
@@ -2094,6 +2117,7 @@ func TestPiSteerAndRecoveryThroughSettlement(t *testing.T) {
 }
 
 func TestPiAmbiguousDenialLeavesBothExecutionsFailed(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	for _, id := range []string{"a", "b"} {
 		turn.apply(piEventFrame{Type: "tool_execution_start", ToolName: "bash", ToolCallID: id}, time.Now())
@@ -2109,6 +2133,7 @@ func TestPiAmbiguousDenialLeavesBothExecutionsFailed(t *testing.T) {
 }
 
 func TestPiPrefillProgressStatusLifecycle(t *testing.T) {
+	t.Parallel()
 	turn := newTestPiTurn(t)
 	turn.proc.turn = turn
 	turn.localEngine = "polystrata"
@@ -2247,6 +2272,7 @@ func TestPiPrefillProgressStatusLifecycle(t *testing.T) {
 }
 
 func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 
 	t.Run("diagnostics_overflow_and_output_cap_precedence_match_extension", func(t *testing.T) {
@@ -2684,6 +2710,7 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 }
 
 func TestPiEventsFirstItemSkipsStartAndCalibratesKVCacheBeforeModelResponse(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 
 	t.Run("assistant_message_start_does_not_lock_first_item_ms_before_prefill", func(t *testing.T) {

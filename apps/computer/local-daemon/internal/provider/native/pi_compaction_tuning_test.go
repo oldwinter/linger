@@ -9,6 +9,7 @@ import (
 )
 
 func TestMatrixC_PiCompactionTuningOverrideSurvivesSyncAndReverts(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(ClearAllPiCompactionTuningOverrides)
 	stateDir := t.TempDir()
 	agentDir := filepath.Join(stateDir, "pi-home", ".pi", "agent")

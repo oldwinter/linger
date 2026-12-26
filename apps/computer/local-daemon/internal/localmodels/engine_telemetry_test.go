@@ -19,6 +19,7 @@ const telemetryNextTokenSecret = "SECRET_NEXT_TOKEN_SHOULD_NOT_LEAK"
 const telemetryAPIKey = "telemetry-secret-key"
 
 func TestScrapeEngineTelemetryStripsPromptsAndParsesMetrics(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	var authHits atomic.Int32
 	var missingAuth atomic.Int32
@@ -124,6 +125,7 @@ llamacpp:n_busy_slots_per_decode 1
 }
 
 func TestScrapeEngineTelemetryFailClosedAndFailOpen(t *testing.T) {
+	t.Parallel()
 	t.Run("non_loopback", func(t *testing.T) {
 		fake := newFakeTool(t)
 		writeRuntimeIndex(t, fake.state, map[string]any{
@@ -214,6 +216,7 @@ func TestScrapeEngineTelemetryFailClosedAndFailOpen(t *testing.T) {
 }
 
 func TestScrapeEngineTelemetryLibraryFallbackDerivesLlama(t *testing.T) {
+	t.Parallel()
 	var slotsHits atomic.Int32
 	var metricsHits atomic.Int32
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -266,6 +269,7 @@ func TestScrapeEngineTelemetryLibraryFallbackDerivesLlama(t *testing.T) {
 }
 
 func TestScrapeEngineTelemetryKeyFileSendsAuthWhenRequiredFlagIsFalse(t *testing.T) {
+	t.Parallel()
 	var auth atomic.Bool
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth.Store(r.Header.Get("Authorization") == "Bearer "+telemetryAPIKey)
@@ -295,6 +299,7 @@ func TestScrapeEngineTelemetryKeyFileSendsAuthWhenRequiredFlagIsFalse(t *testing
 }
 
 func TestScrapeEngineTelemetryHostMismatchAndInvalidSlots(t *testing.T) {
+	t.Parallel()
 	t.Run("host_mismatch", func(t *testing.T) {
 		var hits atomic.Int32
 		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -381,6 +386,7 @@ func assertFloat(t *testing.T, got *float64, want float64) {
 }
 
 func TestEngineNormalizationDistinguishesOMLXFromMLX(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		raw  string
 		want string
@@ -423,6 +429,7 @@ func TestEngineNormalizationDistinguishesOMLXFromMLX(t *testing.T) {
 }
 
 func TestScrapeEngineTelemetryOMLXRuntimeIndexDerivesAdminEndpointsAndStripsSecrets(t *testing.T) {
+	t.Parallel()
 	var activityHits, statsHits, cacheOffHits atomic.Int32
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(OMLXCacheStoreHeader) == OMLXCacheStoreOff {
@@ -527,6 +534,7 @@ func TestScrapeEngineTelemetryOMLXRuntimeIndexDerivesAdminEndpointsAndStripsSecr
 }
 
 func TestScrapeEngineTelemetryDecoupledOMLXBackendAnd24GBMemoryMetadata(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(OMLXCacheStoreHeader) != OMLXCacheStoreOff {
 			t.Errorf("missing %s: off on %s", OMLXCacheStoreHeader, r.URL.Path)
@@ -593,6 +601,7 @@ func TestScrapeEngineTelemetryDecoupledOMLXBackendAnd24GBMemoryMetadata(t *testi
 }
 
 func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
+	t.Parallel()
 	t.Run("unreachable_fast_fail", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

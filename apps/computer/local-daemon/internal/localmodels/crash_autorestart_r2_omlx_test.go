@@ -65,6 +65,7 @@ func killManagedProcess(t *testing.T, backend *OMLXBackend) {
 // unload cannot undo it: the worker drains to terminal settlement and
 // corrective-unloads before teardown is acknowledged.
 func TestR2ManagedLate202(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -112,7 +113,7 @@ func TestR2ManagedLate202(t *testing.T) {
 	select {
 	case err := <-unloadDone:
 		t.Fatalf("unload acknowledged before async load settled: %v", err)
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(120 * time.Millisecond):
 	}
 	// Release the server-side load: it lands loaded, then reconciliation
 	// must corrective-unload before the unload acknowledges.
@@ -133,6 +134,7 @@ func TestR2ManagedLate202(t *testing.T) {
 // between) route into bounded recovery; a subsequent confirmed exit keeps
 // the desired model tracked until the process is restored.
 func TestR2ManagedOMLX(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -209,10 +211,14 @@ func TestR2ManagedOMLX(t *testing.T) {
 // P1-7: one shared restart/readiness barrier across models with a slow
 // cold boot: no per-model attempts are burned before readiness.
 func TestR2ManagedSlowReady(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{
 		"LINGER_FAKE_OMLX_TWO_MODELS":      "1",
-		"LINGER_FAKE_OMLX_HEALTH_DELAY_MS": "6000",
+		"LINGER_FAKE_OMLX_HEALTH_DELAY_MS": "200",
 	})
+	backend.mu.Lock()
+	backend.readyPollInterval = 25 * time.Millisecond
+	backend.mu.Unlock()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	lib := newOMLXCrashLibrary(t, backend, clock, timers)
@@ -272,6 +278,7 @@ func TestR2ManagedSlowReady(t *testing.T) {
 // P1-8 (tuning hook): observation is blocked while a tuning restart is
 // held (inside StartFn), and the outermost release reconciles.
 func TestR2TuningFenceBlocksObserveDuringStart(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackend(t)
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()

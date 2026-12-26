@@ -131,7 +131,7 @@ func newCrashTestLibrary(t *testing.T, fake *fakeTool, clock *testClock, timers 
 	record := &recorder{}
 	library := New(Options{
 		Tool:              &fake.tool,
-		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -361,6 +361,7 @@ func newBackendCrashLibrary(t *testing.T, backend *fakeCrashBackend, clock *test
 }
 
 func TestCrashAutoRestartBackoffScheduleAndBoundedJitter(t *testing.T) {
+	t.Parallel()
 	mgr := newCrashAutoRestartManager()
 	mgr.policy.MaxJitter = 0
 	if got := mgr.computeBackoff(1); got != 2*time.Second {
@@ -390,6 +391,7 @@ func TestCrashAutoRestartBackoffScheduleAndBoundedJitter(t *testing.T) {
 }
 
 func TestCrashAutoRestartRecoversOnAttempt1AndAttempt2WithBackoff(t *testing.T) {
+	t.Parallel()
 	t.Run("recovers_on_attempt_1_after_2s_backoff", func(t *testing.T) {
 		fake := newFakeTool(t)
 		fake.write("status.json", status(model(testModel, "loaded")))
@@ -607,6 +609,7 @@ func TestCrashAutoRestartCircuitBreakerTripsAfterThreeAttemptsAndResetsOnManualR
 }
 
 func TestCrashAutoRestartStabilityWindowAndSlidingWindowResetCounter(t *testing.T) {
+	t.Parallel()
 	t.Run("stability_window_60s_resets_retry_counter", func(t *testing.T) {
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		timers := newFakeCrashTimerFactory()
@@ -682,6 +685,7 @@ func TestCrashAutoRestartStabilityWindowAndSlidingWindowResetCounter(t *testing.
 }
 
 func TestCrashAutoRestartEpochFencingCancelsPendingAndPreventsGhostResurrection(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		fence func(t *testing.T, lib *Library, fake *fakeTool)
@@ -860,6 +864,7 @@ func TestCrashAutoRestartEpochFencingCancelsPendingAndPreventsGhostResurrection(
 }
 
 func TestCrashAutoRestartManualLoadCancelsPendingBackoffAndFencesInFlightReset(t *testing.T) {
+	t.Parallel()
 	t.Run("concurrent_manual_load_cancels_pending_backoff_timer", func(t *testing.T) {
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		timers := newFakeCrashTimerFactory()
@@ -938,6 +943,7 @@ func TestCrashAutoRestartManualLoadCancelsPendingBackoffAndFencesInFlightReset(t
 }
 
 func TestCrashAutoRestartNeverFightsIdleTTLOrIdleEviction(t *testing.T) {
+	t.Parallel()
 	t.Run("idle_ttl_unload_does_not_trigger_restart", func(t *testing.T) {
 		fake := newFakeTool(t)
 		fake.write("status.json", status(model(testModel, "loaded")))
@@ -1000,6 +1006,7 @@ func TestCrashAutoRestartNeverFightsIdleTTLOrIdleEviction(t *testing.T) {
 }
 
 func TestCrashAutoRestartSkipsNonRetryableFailuresAndInitialLoadFailures(t *testing.T) {
+	t.Parallel()
 	nonRetryableCases := []struct {
 		name   string
 		code   string
@@ -1117,6 +1124,7 @@ func TestCrashAutoRestartSkipsNonRetryableFailuresAndInitialLoadFailures(t *test
 }
 
 func TestCrashAutoRestartSingleFlightAndProactiveHealthDetection(t *testing.T) {
+	t.Parallel()
 	t.Run("repeated_health_ticks_coalesce_into_single_retry", func(t *testing.T) {
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		timers := newFakeCrashTimerFactory()
@@ -1175,6 +1183,7 @@ func TestCrashAutoRestartSingleFlightAndProactiveHealthDetection(t *testing.T) {
 }
 
 func TestCrashAutoRestartWaitsForActiveLeaseDrainBeforeReloading(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -1306,6 +1315,7 @@ func TestCrashAutoRestartConcurrentStressZeroRacesZeroLeaks(t *testing.T) {
 }
 
 func TestCrashAutoRestartSuppressesActiveEngineUpgradeAndIsolatesSiblingModels(t *testing.T) {
+	t.Parallel()
 	t.Run("active_engine_upgrade_and_rollback_notice_suppress_autorestart", func(t *testing.T) {
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		timers := newFakeCrashTimerFactory()

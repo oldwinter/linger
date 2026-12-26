@@ -128,6 +128,7 @@ func makeDaemonTestWAV() []byte {
 }
 
 func TestDaemonWorldRadioWiringAndHotLLMAuth(t *testing.T) {
+	t.Parallel()
 	var llmAuthHeader atomic.Value
 	var llmCacheStore atomic.Value
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +319,7 @@ func TestDaemonWorldRadioWiringAndHotLLMAuth(t *testing.T) {
 }
 
 func TestDaemonWorldRadioTTSUnavailableMapsTo503(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	d, err := newTestDaemon(t, Options{
 		ControlPlane:      transport.GatewayControlPlane{URL: "ws://127.0.0.1:4100/ws", BearerToken: "gw-tok"},

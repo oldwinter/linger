@@ -10,6 +10,7 @@ import (
 )
 
 func TestClaudeCatalog(t *testing.T) {
+	t.Parallel()
 	list, err := DiscoverModels(context.Background(), "claude", fixtureInvocation(t, "claude-catalog", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +35,7 @@ func TestClaudeCatalog(t *testing.T) {
 // model mappings, gateway model discovery), so the list would name models a
 // turn never runs.
 func TestClaudeCatalogReadsTheSettingsATurnUses(t *testing.T) {
+	t.Parallel()
 	if slices.Contains(claudeCatalogArgs, "--bare") {
 		t.Fatalf("catalog argv %q skips the user settings a turn reads", claudeCatalogArgs)
 	}
@@ -43,6 +45,7 @@ func TestClaudeCatalogReadsTheSettingsATurnUses(t *testing.T) {
 }
 
 func TestClaudeCatalogRejection(t *testing.T) {
+	t.Parallel()
 	list, err := DiscoverModels(context.Background(), "claude", fixtureInvocation(t, "claude-catalog", map[string]string{"FIXTURE_MODE": "reject"}))
 	if err == nil || !strings.Contains(err.Error(), "Claude rejected catalog initialization") || len(list.Models) != 0 {
 		t.Fatalf("list = %+v, err = %v", list, err)
@@ -50,6 +53,7 @@ func TestClaudeCatalogRejection(t *testing.T) {
 }
 
 func TestDiscoveryWithCancelledContextFailsFast(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, kind := range []string{"claude", "codex"} {
@@ -67,6 +71,7 @@ func TestDiscoveryWithCancelledContextFailsFast(t *testing.T) {
 }
 
 func TestCatalogExchangeLimits(t *testing.T) {
+	t.Parallel()
 	large := strings.Repeat("x", catalogBootstrapLimit)
 	err := exchangeCatalog(context.Background(), fixtureInvocation(t, "block", nil), nil, []any{large}, nil)
 	if err == nil || err.Error() != "catalog request exceeds bootstrap limit" {
@@ -85,6 +90,7 @@ func TestCatalogExchangeLimits(t *testing.T) {
 }
 
 func TestCatalogTokenAndEffortRules(t *testing.T) {
+	t.Parallel()
 	for token, valid := range map[string]bool{"gpt-5": true, "": false, "a b": false, "a\x7f": false, strings.Repeat("m", 160): true, strings.Repeat("m", 161): false} {
 		if validCatalogToken(token) != valid {
 			t.Fatalf("validCatalogToken(%q) != %v", token, valid)
@@ -98,6 +104,7 @@ func TestCatalogTokenAndEffortRules(t *testing.T) {
 }
 
 func TestClaudeCatalogPreservesNativeChoicesAndVersions(t *testing.T) {
+	t.Parallel()
 	list, err := DiscoverModels(context.Background(), "claude", fixtureInvocation(t, "claude-catalog", map[string]string{
 		"FIXTURE_MODELS": `[
    {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.5) · pricing"},
@@ -150,6 +157,7 @@ func TestClaudeCatalogPreservesNativeChoicesAndVersions(t *testing.T) {
 }
 
 func TestClaudeCatalogFormatsStructuredLabelsAndDisambiguatesDuplicates(t *testing.T) {
+	t.Parallel()
 	list, err := DiscoverModels(context.Background(), "claude", fixtureInvocation(t, "claude-catalog", map[string]string{
 		"FIXTURE_MODELS": `[
    {"value":"auto/deepseek[1m]","resolvedModel":"auto/deepseek[1m]","displayName":"DeepSeek Flash · routing group","description":"via gateway"},

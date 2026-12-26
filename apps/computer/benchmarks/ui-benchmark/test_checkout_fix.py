@@ -125,7 +125,9 @@ class CheckoutFixReverifyTest(unittest.TestCase):
                 ("127.0.0.1", 0), chk.make_checkout_handler(data, workspace, events_mem, journal)
             )
             origin = f"http://127.0.0.1:{server.server_address[1]}"
-            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            )
             t.start()
             try:
                 status, set_cookie, html = _http_req(origin + "/checkout")
@@ -164,7 +166,9 @@ class CheckoutFixReverifyTest(unittest.TestCase):
                 ("127.0.0.1", 0), chk.make_checkout_handler(data2, workspace2, events_mem2, journal2)
             )
             origin2 = f"http://127.0.0.1:{server2.server_address[1]}"
-            t2 = threading.Thread(target=server2.serve_forever, daemon=True)
+            t2 = threading.Thread(
+                target=server2.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            )
             t2.start()
             try:
                 _, set_cookie2, _ = _http_req(origin2 + "/checkout")

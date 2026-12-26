@@ -49,6 +49,7 @@ func (s *stubArbiterLLM) UnloadModel(_ context.Context, modelID string) error {
 }
 
 func TestAudioProviderSnapshotMergeAndPlatformNotes(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: stateDir,
@@ -704,6 +705,7 @@ echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
 }
 
 func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResidentMLX(t *testing.T) {
+	t.Parallel()
 	var unloadCalls atomic.Int32
 	var workerStops atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -811,6 +813,7 @@ func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResid
 }
 
 func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(t *testing.T) {
+	t.Parallel()
 	firstChunkSent := make(chan struct{})
 	releaseSecondChunk := make(chan struct{})
 	var workerStops atomic.Int32
@@ -846,6 +849,9 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 		}
 	}))
 	defer srv.Close()
+	var releaseOnce sync.Once
+	releaseSecond := func() { releaseOnce.Do(func() { close(releaseSecondChunk) }) }
+	defer releaseSecond()
 
 	prov, err := NewAudioProvider(AudioProviderConfig{
 		StateDirectory: t.TempDir(),
@@ -898,7 +904,7 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 		t.Fatalf("expected active shared Sherpa worker NOT stopped during TTS stream, stops=%d", workerStops.Load())
 	}
 
-	close(releaseSecondChunk)
+	releaseSecond()
 	if sErr := <-streamDone; sErr != nil {
 		t.Fatalf("expected TTS stream to finish cleanly without unexpected EOF, got %v", sErr)
 	}
@@ -908,6 +914,7 @@ func TestP1_5_UnloadSpeechNeverInterruptsActiveTtsStreamAndRemoveValidatesFirst(
 }
 
 func TestP1_6_ColdStartRechecksHardwareAccelGenAndDiscardsStaleWorker(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	if _, err := SetHardwareAccel(stateDir, true); err != nil {
 		t.Fatal(err)
@@ -1416,6 +1423,7 @@ echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines
 }
 
 func TestRound2_P1_3_MLXInterruptedSwitchAfterUnloadSpeechStillEvictedByVideoExclusiveLease(t *testing.T) {
+	t.Parallel()
 	for _, healthAvailable := range []bool{true, false} {
 		name := "with_health"
 		if !healthAvailable {
@@ -1552,6 +1560,7 @@ func TestRound2_P1_3_MLXInterruptedSwitchAfterUnloadSpeechStillEvictedByVideoExc
 }
 
 func TestRound2_P1_4_AtomicHardwareAccelSamplingPreventsStaleGenMismatch(t *testing.T) {
+	t.Parallel()
 	prevProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prevProcs)
 

@@ -25,6 +25,7 @@ func (f r12RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { r
 // canceled legacy request) and publishes loaded; the joiner consumes
 // that published result instead of racing its own poll outcome.
 func TestR12LegacyJoinConsistent(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	var posts, canceled atomic.Int32
@@ -98,6 +99,7 @@ func TestR12LegacyJoinConsistent(t *testing.T) {
 // result is published to callers while ownership stays retained, so
 // unload refuses success until a terminal signal or child exit.
 func TestR12QueuedLegacyNeverUndoesUnload(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"catalog", "explicit_false", "absent"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -169,6 +171,7 @@ func TestR12QueuedLegacyNeverUndoesUnload(t *testing.T) {
 // identity (gen, exited, done) is fixed at admission, so the joiner's
 // slot captures the live exit channel before any response arrives.
 func TestR12ChildExitSyncNeverAcknowledged(t *testing.T) {
+	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"GORACE": "atexit_sleep_ms=0"})
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -233,6 +236,7 @@ func TestR12ChildExitSyncNeverAcknowledged(t *testing.T) {
 // finishing while both status reads are held must surface typed
 // cancellation, never errOMLXStatusUnsupported.
 func TestR12StopDuringUnsupportedIsTypedCancellation(t *testing.T) {
+	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"GORACE": "atexit_sleep_ms=0", "LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -285,6 +289,7 @@ func TestR12StopDuringUnsupportedIsTypedCancellation(t *testing.T) {
 // replacement's settlement (no model-ID re-lookup before the stale
 // check).
 func TestR12StaleRetentionReleasesOnOriginalDone(t *testing.T) {
+	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2", "GORACE": "atexit_sleep_ms=0"})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -297,7 +302,7 @@ func TestR12StaleRetentionReleasesOnOriginalDone(t *testing.T) {
 
 	// Original (gen 2 after the snapshot-time start) queued load.
 	slot := &asyncLoadBindingSlot{}
-	loadCtx, loadCancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	loadCtx, loadCancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer loadCancel()
 	ownerDone := make(chan error, 1)
 	go func() { ownerDone <- b.LoadModel(context.WithValue(loadCtx, asyncBindingCtxKey{}, slot), id) }()
@@ -337,7 +342,7 @@ func TestR12StaleRetentionReleasesOnOriginalDone(t *testing.T) {
 	}
 	waitFor(t, "replacement ready", func() bool { return b.Healthy(ctx) })
 	repl := make(chan error, 1)
-	replCtx, replCancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	replCtx, replCancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer replCancel()
 	go func() { repl <- b.LoadModel(replCtx, id) }()
 	waitFor(t, "replacement load pending", func() bool {

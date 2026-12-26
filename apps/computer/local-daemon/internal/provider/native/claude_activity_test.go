@@ -15,6 +15,7 @@ func claudeDrain(turn *claudeTurn) []Event {
 }
 
 func TestClaudeToolActivityKinds(t *testing.T) {
+	t.Parallel()
 	for name, want := range map[string]string{
 		"Read": ActivityRead, "Edit": ActivityFileChange, "Write": ActivityFileChange,
 		"MultiEdit": ActivityFileChange, "NotebookEdit": ActivityFileChange,
@@ -35,6 +36,7 @@ func TestClaudeToolActivityKinds(t *testing.T) {
 }
 
 func TestClaudeTodoWriteBecomesPlan(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, `{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[`+
 		`{"content":"Find flights","status":"completed"},{"content":"Compare fares","status":"in_progress"},`+
@@ -60,6 +62,7 @@ func TestClaudeTodoWriteBecomesPlan(t *testing.T) {
 }
 
 func TestClaudeThinkingRedactedAndServerToolUseBlocks(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn,
 		`{"type":"assistant","message":{"id":"m1","content":[`+

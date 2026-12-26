@@ -14,6 +14,7 @@ import (
 )
 
 func TestClaudeOneShotUsesSystemPromptFileOutsideWorkspace(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -120,6 +121,7 @@ func TestClaudeOneShotUsesSystemPromptFileOutsideWorkspace(t *testing.T) {
 }
 
 func TestModelInvokerClaudeResidentSession(t *testing.T) {
+	t.Parallel()
 	fakeBin := buildAntigravityFakeBinary(t)
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")

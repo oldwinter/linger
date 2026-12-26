@@ -11,6 +11,7 @@ import (
 )
 
 func TestFinishOperationClassifiesByokAuthenticationFailures(t *testing.T) {
+	t.Parallel()
 	statusCode := func(code int) *int { return &code }
 	const raw401Detail = `401: {"type":"authentication_error","message":"missing or wrong API key"}`
 
@@ -242,6 +243,7 @@ func TestFinishOperationClassifiesByokAuthenticationFailures(t *testing.T) {
 }
 
 func TestFinishOperationDowngradesByokAuthFailureOnDeliveryAndReplay(t *testing.T) {
+	t.Parallel()
 	const raw401Detail = `401: {"type":"authentication_error","message":"missing or wrong API key"}`
 	olderStream := &fakeStream{}
 	d, err := newTestDaemon(t, Options{

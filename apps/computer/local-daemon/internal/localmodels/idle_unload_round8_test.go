@@ -11,6 +11,7 @@ import (
 // memory safety limits and MUST NEVER bypass active inference use leases for
 // either Action.UnloadFirst or HEALTH_CHECK_FAILED pre-load reset unloads.
 func TestForceActionLoadNeverBypassesActiveLeases(t *testing.T) {
+	t.Parallel()
 	const (
 		modelA = testModel
 		modelB = "qwen3-8b:Q4_K_M"

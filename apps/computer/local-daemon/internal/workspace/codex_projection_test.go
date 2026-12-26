@@ -49,6 +49,7 @@ func preparedSettings(t *testing.T, home string, opts CodexHomeOptions) map[stri
 	return settings
 }
 func TestProjectionUsesConfigTreeAndRetainsOnlyLocalSessionState(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	original := `model='fixture-model'
 features={multi_agent=true, other=true}
@@ -84,6 +85,7 @@ enabled=false
 	}
 }
 func TestProjectionRefreshesReferencesAndInvalidatesOnlyUnboundCache(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	catalog := filepath.Join(t.TempDir(), "catalog.json")
 	projectionWrite(t, catalog, `{"models":[]}`)
@@ -107,6 +109,7 @@ func TestProjectionRefreshesReferencesAndInvalidatesOnlyUnboundCache(t *testing.
 	}
 }
 func TestProjectionCopiesRelativeReferencesAndRetiresThem(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	projectionWrite(t, filepath.Join(opts.SharedHome, "config.toml"), "model_catalog_json='nested/catalog.json'\n")
 	projectionWrite(t, filepath.Join(opts.SharedHome, "nested", "catalog.json"), `{"models":[]}`)
@@ -125,6 +128,7 @@ func TestProjectionCopiesRelativeReferencesAndRetiresThem(t *testing.T) {
 	}
 }
 func TestProjectionCopiesAbsoluteAndTildeModelCatalogAndRetiresThem(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	absCatalog := filepath.Join(opts.SharedHome, "magpie-models.json")
 	tildeCatalog := filepath.Join(opts.UserHome, "custom-models.json")
@@ -165,6 +169,7 @@ func TestProjectionCopiesAbsoluteAndTildeModelCatalogAndRetiresThem(t *testing.T
 	}
 }
 func TestProjectionFailsBeforeLaunchOnInvalidConfiguration(t *testing.T) {
+	t.Parallel()
 	for _, config := range []string{"broken=[", "model_catalog_json='../outside'", "model_catalog_json='missing'"} {
 		t.Run(config, func(t *testing.T) {
 			home, opts := projectionFixture(t)
@@ -177,6 +182,7 @@ func TestProjectionFailsBeforeLaunchOnInvalidConfiguration(t *testing.T) {
 	}
 }
 func TestProjectionDoesNotWriteThroughHomeOrDestinationLinks(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	elsewhere := t.TempDir()
 	projectionWrite(t, filepath.Join(elsewhere, "config.toml"), "untouched")
@@ -210,6 +216,7 @@ func TestProjectionDoesNotWriteThroughHomeOrDestinationLinks(t *testing.T) {
 	}
 }
 func TestProjectionRemovesMissingAuthentication(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	auth := filepath.Join(opts.SharedHome, "auth.json")
 	projectionWrite(t, auth, `{"synthetic":"credential"}`)
@@ -227,6 +234,7 @@ func TestProjectionRemovesMissingAuthentication(t *testing.T) {
 }
 
 func TestCodexAuthRequiredForCustomProviders(t *testing.T) {
+	t.Parallel()
 	custom := func(entry map[string]any) map[string]any {
 		return map[string]any{
 			"model_provider":  "ccswitch",
@@ -265,6 +273,7 @@ func TestCodexAuthRequiredForCustomProviders(t *testing.T) {
 }
 
 func TestProjectionSkipsAuthenticationForCustomNoAuthProvider(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	auth := filepath.Join(opts.SharedHome, "auth.json")
 	projectionWrite(t, auth, `{"synthetic":"credential"}`)
@@ -302,6 +311,7 @@ requires_openai_auth = true
 }
 
 func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	sourceAuth := filepath.Join(opts.SharedHome, "auth.json")
 	want := `{"auth_mode":"chatgpt","tokens":{"account_id":"acct-1"}}`
@@ -375,6 +385,7 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 }
 
 func TestProjectAuthenticationCopySkipsUnchangedRewriteAndRepairsMode(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	sourceAuth := filepath.Join(opts.SharedHome, "auth.json")
 	projectionWrite(t, sourceAuth, `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`)

@@ -24,7 +24,7 @@ import (
 )
 
 func fakeSpeechEnv() map[string]string {
-	return map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}
+	return map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}
 }
 
 func TestLocalmodelsVersionAtLeast(t *testing.T) {
@@ -568,7 +568,7 @@ func TestSpeechActAnswersBeforeDeadlineWhenRefreshMuContended(t *testing.T) {
 
 	// Hold refreshMu across Act's deadline to simulate a slow background Refresh.
 	lib.refreshMu.Lock()
-	deadline := time.Now().Add(2300 * time.Millisecond)
+	deadline := time.Now().Add(450 * time.Millisecond)
 	refusal, answered := lib.Act(context.Background(), SpeechAction{Name: SpeechActionUnload}, deadline)
 	returnedAt := time.Now()
 	if refusal != nil || !answered {

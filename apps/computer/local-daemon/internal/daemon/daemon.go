@@ -206,6 +206,8 @@ type Options struct {
 	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
 	// HostRAMBytes returns host total RAM in bytes as a fallback for warm-up gating.
 	HostRAMBytes func() uint64
+	// SampleHostMemory overrides host RAM/swap memory pressure sampling (defaults to telemetry.SampleHostMemoryFast).
+	SampleHostMemory func() telemetry.HostMemorySnapshot
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
 	LocalVaults *localVaultService
 	// AudioProvider optionally injects the Phase 3 Sherpa-ONNX / MLX Audio provider.
@@ -815,6 +817,7 @@ func New(options Options) (*Daemon, error) {
 		warmupRoomPrefix:               options.WarmupRoomPrefix,
 		probeRoomWarmupCaps:            options.ProbeRoomWarmupCapabilities,
 		hostRAMBytesFn:                 options.HostRAMBytes,
+		sampleHostMemory:               options.SampleHostMemory,
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,

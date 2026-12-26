@@ -61,6 +61,7 @@ func mapSpeechDoc(t *testing.T, doc map[string]any) wire.LocalSpeechSnapshot {
 }
 
 func TestMapSpeechStatusCopiesRuntimeErrorOntoTheConfiguredModel(t *testing.T) {
+	t.Parallel()
 	detail := "sensevoice-small worker crashed 2 times in a row with exit status 3221225477: " +
 		"The requested API version [28] is not available"
 	snap := mapSpeechDoc(t, speechStatusWithRuntime(speechRuntime("error", map[string]any{
@@ -76,6 +77,7 @@ func TestMapSpeechStatusCopiesRuntimeErrorOntoTheConfiguredModel(t *testing.T) {
 }
 
 func TestMapSpeechStatusNamesARuntimeErrorWithoutDetail(t *testing.T) {
+	t.Parallel()
 	snap := mapSpeechDoc(t, speechStatusWithRuntime(speechRuntime("error", nil), "idle"))
 	if snap.Models[0].Error == nil || snap.Models[0].Error.Code != "RUNTIME_ERROR" || snap.Models[0].Error.Message == "" {
 		t.Fatalf("model error = %+v, want a RUNTIME_ERROR from an older kit's bare error state", snap.Models[0].Error)
@@ -83,6 +85,7 @@ func TestMapSpeechStatusNamesARuntimeErrorWithoutDetail(t *testing.T) {
 }
 
 func TestMapSpeechStatusLeavesModelsAloneWhileTheRuntimeIsHealthy(t *testing.T) {
+	t.Parallel()
 	snap := mapSpeechDoc(t, speechStatusWithRuntime(speechRuntime("standby", nil), "idle"))
 	if snap.Models[0].Error != nil {
 		t.Fatalf("model error = %+v, want none", snap.Models[0].Error)
@@ -93,6 +96,7 @@ func TestMapSpeechStatusLeavesModelsAloneWhileTheRuntimeIsHealthy(t *testing.T) 
 // on screen: the first failure publishes a fresh one, and the next success
 // publishes the recovery.
 func TestTranscribeFailurePublishesAFreshSnapshotOncePerStreak(t *testing.T) {
+	t.Parallel()
 	keyFile := filepath.Join(t.TempDir(), "speech.key")
 	if err := os.WriteFile(keyFile, []byte("token\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -172,6 +176,7 @@ func TestTranscribeFailurePublishesAFreshSnapshotOncePerStreak(t *testing.T) {
 }
 
 func TestMapSpeechStatusReplacesTheKitsBareRuntimeErrorButKeepsItsOwnFailures(t *testing.T) {
+	t.Parallel()
 	runtime := speechRuntime("error", map[string]any{
 		"active_model": "sensevoice-small",
 		"error":        map[string]any{"code": "RUNTIME_ERROR", "message": "worker exited with status 3221225477"},
@@ -193,6 +198,7 @@ func TestMapSpeechStatusReplacesTheKitsBareRuntimeErrorButKeepsItsOwnFailures(t 
 // start or host probe) keeps downloading; its snapshots must still be
 // published so Web sees the download instead of a model that never moved.
 func TestSpeechDownloadPastTheDeadlineStillPublishesSnapshots(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status())
 	fake.write("speech-status.json", speechStatusWithRuntime(speechRuntime("standby", nil), "absent"))

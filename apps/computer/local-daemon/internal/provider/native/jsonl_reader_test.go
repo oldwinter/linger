@@ -42,6 +42,7 @@ func BenchmarkAntigravityCheckpointScan(b *testing.B) {
 }
 
 func TestForEachBoundedJSONLLineSkipsOversizedLinesCleanly(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	buf.WriteString(`{"type":"CHECKPOINT","step_index":1}` + "\n")
 	// Oversized line well above the 512-byte test cap containing a misleading JSON tail.
@@ -70,6 +71,7 @@ func TestForEachBoundedJSONLLineSkipsOversizedLinesCleanly(t *testing.T) {
 }
 
 func TestInspectAntigravityCheckpointsHandlesUnicodeEscapeAndOversizedSkip(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	var buf bytes.Buffer
 	buf.WriteString(`{"type":"CHECKPOINT","step_index":3}` + "\n")
@@ -86,6 +88,7 @@ func TestInspectAntigravityCheckpointsHandlesUnicodeEscapeAndOversizedSkip(t *te
 }
 
 func TestPiCompactCheckPrecomputedTokensMatchWithContextEdits(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	largeText := strings.Repeat("alpha beta gamma delta ", 4000)
 	var buf bytes.Buffer

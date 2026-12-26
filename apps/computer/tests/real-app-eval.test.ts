@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -12,10 +14,23 @@ const SUITE_TEST_PATH = path.resolve(
 );
 
 it("passes the real-app-eval self-test suite", async () => {
-  const { stdout } = await execFileAsync(
-    process.execPath,
-    ["--test", SUITE_TEST_PATH],
-    { timeout: 30_000 },
+  const evalOutDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "linger-real-app-eval-test-"),
   );
-  expect(stdout).toContain("fail 0");
+  try {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--test", SUITE_TEST_PATH],
+      {
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          LINGER_EVAL_OUT_DIR: evalOutDir,
+        },
+      },
+    );
+    expect(stdout).toContain("fail 0");
+  } finally {
+    fs.rmSync(evalOutDir, { recursive: true, force: true });
+  }
 }, 30_000);

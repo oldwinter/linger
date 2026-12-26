@@ -40,6 +40,7 @@ func createTestCookiesDB(t *testing.T, dbPath string, hosts []string) {
 }
 
 func TestOpenKitchenHTTPRejectsDoubleEscapedAndTraversalSessionIDs(t *testing.T) {
+	t.Parallel()
 	m, err := New(Options{StateDirectory: t.TempDir()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -64,6 +65,7 @@ func TestOpenKitchenHTTPRejectsDoubleEscapedAndTraversalSessionIDs(t *testing.T)
 }
 
 func TestOpenKitchenCDPSkipsInternalChromePagesAndEnforcesReadLimit(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var (
 		mu             sync.Mutex
@@ -149,6 +151,7 @@ func TestOpenKitchenCDPSkipsInternalChromePagesAndEnforcesReadLimit(t *testing.T
 }
 
 func TestOpenKitchenDetectorUTF8RuneSafeTruncation(t *testing.T) {
+	t.Parallel()
 	longCJKTitle := strings.Repeat("\u4e2d\u6587\u6807\u9898", 40)
 	_, title := extractPageURLAndTitle("- Page URL: https://example.com\n- Page Title: " + longCJKTitle)
 	if !utf8.ValidString(title) {
@@ -175,6 +178,7 @@ func TestOpenKitchenDetectorUTF8RuneSafeTruncation(t *testing.T) {
 }
 
 func TestOpenKitchenSingleSiteSignOutBlocksWildcardsAndClearsOfflineSPAStorage(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	m, err := New(Options{
@@ -264,6 +268,7 @@ func TestOpenKitchenSingleSiteSignOutBlocksWildcardsAndClearsOfflineSPAStorage(t
 }
 
 func TestOpenKitchenOfflineSharedStorageRequiresLiveSignOut(t *testing.T) {
+	t.Parallel()
 	for _, store := range []string{
 		"Local Storage/leveldb/000003.ldb", "Local Storage/leveldb/000004.sst", "Local Storage/leveldb/000005.log",
 		"Session Storage/000003.log", "Service Worker/Database/000001.ldb",
@@ -305,6 +310,7 @@ func TestOpenKitchenOfflineSharedStorageRequiresLiveSignOut(t *testing.T) {
 }
 
 func TestOpenKitchenSignOutWithOnlyNewTab(t *testing.T) {
+	t.Parallel()
 	profile := t.TempDir()
 	for name, data := range map[string]string{
 		"Local Storage/leveldb/0001.ldb":    "_https://app.example.com\x00key\x00https://notexample.com",
@@ -428,6 +434,7 @@ func TestOpenKitchenSignOutWithOnlyNewTab(t *testing.T) {
 }
 
 func TestOpenKitchenCDPClearsSubdomainStorageOrigins(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var (
 		mu             sync.Mutex
@@ -516,6 +523,7 @@ func TestOpenKitchenCDPClearsSubdomainStorageOrigins(t *testing.T) {
 }
 
 func TestOpenKitchenSnapProfileRootIncludedInListAndClear(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	m, err := New(Options{

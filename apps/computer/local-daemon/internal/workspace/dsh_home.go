@@ -247,7 +247,7 @@ func readDSHManagedActivePointer(stateDir string) (generationID string, hasPoint
 	// to observe stat.Nlink == 0 (mapped to fs.ErrNotExist) on the superseded
 	// inode even though ptrPath exists at the new inode. Retry whenever Lstat
 	// confirms ptrPath is still present.
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := 0; attempt < 32; attempt++ {
 		raw, readErr = privatefs.ReadFile(ptrPath, 16*1024)
 		if readErr == nil {
 			break
@@ -257,6 +257,9 @@ func readDSHManagedActivePointer(stateDir string) (generationID string, hasPoint
 		}
 		if _, lErr := os.Lstat(ptrPath); errors.Is(lErr, os.ErrNotExist) {
 			return "", false, nil
+		}
+		if attempt >= 3 {
+			time.Sleep(time.Millisecond)
 		}
 	}
 	if readErr != nil {

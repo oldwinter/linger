@@ -26,6 +26,30 @@ var (
 	antigravityProbeCatalogRetryWait = 4800 * time.Millisecond
 )
 
+// OverrideAntigravityProbeTimingsForTest overrides the Antigravity probe
+// catalog and usage wait durations and returns a restore callback.
+func OverrideAntigravityProbeTimingsForTest(catalogWait, catalogRetryWait, usageWait, usageSettle time.Duration) func() {
+	prevCatalog, prevRetry, prevUsage, prevSettle := antigravityProbeCatalogWait, antigravityProbeCatalogRetryWait, antigravityProbeUsageWait, antigravityProbeUsageSettle
+	if catalogWait > 0 {
+		antigravityProbeCatalogWait = catalogWait
+	}
+	if catalogRetryWait > 0 {
+		antigravityProbeCatalogRetryWait = catalogRetryWait
+	}
+	if usageWait > 0 {
+		antigravityProbeUsageWait = usageWait
+	}
+	if usageSettle > 0 {
+		antigravityProbeUsageSettle = usageSettle
+	}
+	return func() {
+		antigravityProbeCatalogWait = prevCatalog
+		antigravityProbeCatalogRetryWait = prevRetry
+		antigravityProbeUsageWait = prevUsage
+		antigravityProbeUsageSettle = prevSettle
+	}
+}
+
 // ErrAntigravityProbePrepare marks failures preparing the isolated local
 // temporary environment for an Antigravity probe before launching `agy acp`.
 var ErrAntigravityProbePrepare = errors.New("Antigravity diagnostic environment could not be prepared")

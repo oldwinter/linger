@@ -44,6 +44,7 @@ func propAnyStringSlice(raw any) ([]string, bool) {
 
 // Regression property test for commit f2202d0d6 (daemon-claude-read-only-sweep-policy).
 func TestPropertyClaudeReadOnlySweepPolicy_f2202d0d6(t *testing.T) {
+	t.Parallel()
 	wsDir := t.TempDir()
 
 	rapid.Check(t, func(rt *rapid.T) {
@@ -168,6 +169,7 @@ func TestPropertyClaudeReadOnlySweepPolicy_f2202d0d6(t *testing.T) {
 
 // Regression property test for commit bdee29b37 (claude-read-only-sweep-policy-and-argv).
 func TestPropertyClaudeReadOnlySweepArgvAndPolicy_bdee29b37(t *testing.T) {
+	t.Parallel()
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	wsDir := t.TempDir()
 
@@ -283,6 +285,7 @@ func TestPropertyClaudeReadOnlySweepArgvAndPolicy_bdee29b37(t *testing.T) {
 
 // Regression property test for commit 3a97db9d0 (claude-readonly-sweep-managed-settings-deny-rules).
 func TestPropertyClaudeManagedSettingsDenyRules_3a97db9d0(t *testing.T) {
+	t.Parallel()
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	wsDir := t.TempDir()
 
@@ -369,6 +372,7 @@ func TestPropertyClaudeManagedSettingsDenyRules_3a97db9d0(t *testing.T) {
 
 // Regression property test for commit cc1ab2a01 (acp-permission-option-selection).
 func TestPropertyACPPermissionOptionSelection_cc1ab2a01(t *testing.T) {
+	t.Parallel()
 	kinds := []string{"allow_once", "allow_always", "reject_once", "reject_always", "ask", "", "other"}
 	optIDs := []string{"", "opt-a", "opt-b", "opt-c", "opt-d"}
 
@@ -449,6 +453,7 @@ func TestPropertyACPPermissionOptionSelection_cc1ab2a01(t *testing.T) {
 
 // Regression property test for commit cc1ab2a01 (acp-transcript-buffer-bounds-and-order).
 func TestPropertyACPTranscriptBufferBoundsAndOrder_cc1ab2a01(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		var buf acpTranscriptBuffer
 		var refEntries []permission.TranscriptEntry
@@ -556,6 +561,7 @@ func TestPropertyACPTranscriptBufferBoundsAndOrder_cc1ab2a01(t *testing.T) {
 
 // Regression property test for commit cc1ab2a01 (acp-tool-classification-and-input-normalization).
 func TestPropertyACPToolClassificationAndInputNormalization_cc1ab2a01(t *testing.T) {
+	t.Parallel()
 	t.Run("is_acp_command_call_and_file_mutation", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			kind := rapid.SampledFrom([]string{
@@ -744,6 +750,7 @@ func TestPropertyACPToolClassificationAndInputNormalization_cc1ab2a01(t *testing
 
 // Regression property test for commit cc1ab2a01 (workspace-dir-and-pi-file-mutation-confinement).
 func TestPropertyWorkspaceDirAndPiFileMutationConfinement_cc1ab2a01(t *testing.T) {
+	t.Parallel()
 	baseDir := t.TempDir()
 
 	rapid.Check(t, func(rt *rapid.T) {
@@ -871,6 +878,7 @@ func TestPropertyWorkspaceDirAndPiFileMutationConfinement_cc1ab2a01(t *testing.T
 
 // Regression property test for commit cc1ab2a01 (native-prepare-tool-review-cwd-and-policy-guard).
 func TestPropertyPrepareToolReviewCwdAndPolicyGuard_cc1ab2a01(t *testing.T) {
+	t.Parallel()
 	wsDir := t.TempDir()
 	outsideDir := t.TempDir()
 	subDir := filepath.Join(wsDir, "sub")
@@ -992,6 +1000,7 @@ func TestPropertyPrepareToolReviewCwdAndPolicyGuard_cc1ab2a01(t *testing.T) {
 
 // Regression property test for commit 3a97db9d0 (native-review-guard-protected-workspace-paths).
 func TestPropertyReviewGuardProtectedWorkspacePaths_3a97db9d0(t *testing.T) {
+	t.Parallel()
 	baseDir := t.TempDir()
 
 	protectedEntries := []string{

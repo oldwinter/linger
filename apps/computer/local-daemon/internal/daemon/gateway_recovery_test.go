@@ -21,6 +21,7 @@ import (
 )
 
 func TestDaemonReconnectsAndReplaysRecordedEventAfterBackgroundWriteTimeout(t *testing.T) {
+	t.Parallel()
 	ledger := NewMemoryLedger()
 	operation := OperationIdentity{
 		TenantID: "tenant-1", RunnerID: "computer-1", RegistrationID: "reg-1", AssignmentRevision: 1,
@@ -227,6 +228,7 @@ func (p *cleanupRecoveryControlPlane) Connect(_ context.Context, _ transport.Hel
 }
 
 func TestDaemonClosesConnectionBeforeCleaningUpBlockedDelivery(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

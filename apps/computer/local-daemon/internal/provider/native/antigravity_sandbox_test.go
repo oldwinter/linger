@@ -182,6 +182,7 @@ func (f *agyFakeProcess) promptReadOnlySweepProbe(id json.RawMessage, sessionID 
 }
 
 func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("OS Seatbelt/Landlock read_only_sweep enforcement test runs on Unix")
 	}
@@ -383,6 +384,7 @@ func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
 }
 
 func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "workspace")
 	hookDir := filepath.Join(root, "hooks")
@@ -455,6 +457,7 @@ func TestBuildAntigravityReadOnlySweepPolicyDarwinAndLinux(t *testing.T) {
 }
 
 func TestAntigravitySweepUnifiedRuntimeHome(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	source := localworkspace.AntigravityAppDataDir(home)
 	if err := os.MkdirAll(source, 0o700); err != nil {
@@ -486,6 +489,7 @@ func TestAntigravitySweepUnifiedRuntimeHome(t *testing.T) {
 }
 
 func TestAntigravitySweepExplicitFileStoreSurvivesKeychainOutage(t *testing.T) {
+	t.Parallel()
 	for _, label := range []string{"old-context", "fresh-context"} {
 		t.Run(label, func(t *testing.T) {
 			home := t.TempDir()
@@ -522,6 +526,7 @@ func TestAntigravitySweepExplicitFileStoreSurvivesKeychainOutage(t *testing.T) {
 }
 
 func TestAntigravitySweepCanceledContextDoesNotProbe(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := stageAntigravitySweepHome(ctx, t.TempDir(), "", Profile{})
@@ -584,6 +589,7 @@ func TestAntigravitySweepExplicitStorageModeSkipsKeychainProbe(t *testing.T) {
 }
 
 func TestAntigravitySweepRejectsGeminiDirectorySymlink(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink fixture")
 	}
@@ -614,6 +620,7 @@ func TestAntigravitySweepRejectsGeminiDirectorySymlink(t *testing.T) {
 }
 
 func TestAntigravitySweepRejectsUnsafeCacheDirectory(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink fixture")
 	}
@@ -649,6 +656,7 @@ func TestAntigravitySweepRejectsUnsafeCacheDirectory(t *testing.T) {
 }
 
 func TestAntigravitySweepRejectsUnsafeOAuthFiles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ kind, name string }{
 		{"symlink", "antigravity-oauth-token-unified"},
 		{"directory", "antigravity-oauth-token-unified-session"},
@@ -689,6 +697,7 @@ func TestAntigravitySweepRejectsUnsafeOAuthFiles(t *testing.T) {
 }
 
 func TestAntigravitySweepOAuthReadOnlyPaths(t *testing.T) {
+	t.Parallel()
 	source, sweep := t.TempDir(), t.TempDir()
 	env := map[string]string{"ANTIGRAVITY_APP_DATA_DIR": source}
 	sweepOAuthFiles := localworkspace.AntigravityOAuthFilesAndMarkers()
@@ -808,6 +817,7 @@ func TestAntigravitySweepWithoutHomeUsesActiveStore(t *testing.T) {
 }
 
 func TestAntigravitySweepStagingRejectsBootstrapSymlink(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink fixture")
 	}
@@ -980,6 +990,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 }
 
 func TestSanitizeAntigravityStderrRedactsSecretsAndBoundsLength(t *testing.T) {
+	t.Parallel()
 	raw := "err\x07 code=PERMISSION_DENIED state=aBcDeFgHiJkLmNoPqRsT12345 code_verifier=ver123 " +
 		"https://accounts.google.com/o/oauth2/auth?code=4/0SecretAuthCode12345 " +
 		"token=ya29.a0AfH6SMabcdef123456 " + strings.Repeat("x", 800)
@@ -1001,6 +1012,7 @@ func TestSanitizeAntigravityStderrRedactsSecretsAndBoundsLength(t *testing.T) {
 }
 
 func TestACPPublicErrorMessageDistinguishesSocketBindFromFileAccess(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  *acpError
@@ -1050,6 +1062,7 @@ func TestACPPublicErrorMessageDistinguishesSocketBindFromFileAccess(t *testing.T
 }
 
 func TestP0AntigravityToolStatusStructuredErrors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		update acpUpdate

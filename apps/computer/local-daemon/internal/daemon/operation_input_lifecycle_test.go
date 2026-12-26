@@ -60,6 +60,7 @@ func (ledger *pausedInputLedger) Complete(ctx context.Context, identity Operatio
 }
 
 func TestOperationInputLedgerWriteDoesNotBlockLocalStop(t *testing.T) {
+	t.Parallel()
 	for _, write := range []string{"begin", "reject", "terminal"} {
 		t.Run(write, func(t *testing.T) {
 			d, _, start, input, backend := delayedInputFixture(t)
@@ -112,6 +113,7 @@ func TestOperationInputLedgerWriteDoesNotBlockLocalStop(t *testing.T) {
 }
 
 func TestOperationInputRecordFailureStopsTheDaemonWithoutATerminal(t *testing.T) {
+	t.Parallel()
 	d, _, start, input, backend := delayedInputFixture(t)
 	backend.complete = make(chan struct{})
 	d.ledger = inputOutcomeFailureLedger{d.ledger}
@@ -182,6 +184,7 @@ func (backend *delayedInputBackend) Start(ctx context.Context, _ string, _ nativ
 }
 
 func TestOperationInputOutcomePrecedesImmediateTerminal(t *testing.T) {
+	t.Parallel()
 	d, _, start, input, backend := delayedInputFixture(t)
 	backend.complete = make(chan struct{})
 	stream := &fakeStream{}
@@ -257,6 +260,7 @@ func waitInputStarted(t *testing.T, backend *delayedInputBackend) {
 }
 
 func TestOperationInputWaitDoesNotBlockGatewayCancel(t *testing.T) {
+	t.Parallel()
 	d, device, start, input, backend := delayedInputFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -297,6 +301,7 @@ func TestOperationInputWaitDoesNotBlockGatewayCancel(t *testing.T) {
 }
 
 func TestOperationInputPendingReplayJoinsOriginalSubmission(t *testing.T) {
+	t.Parallel()
 	d, device, start, input, backend := delayedInputFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -334,6 +339,7 @@ func TestOperationInputPendingReplayJoinsOriginalSubmission(t *testing.T) {
 }
 
 func TestOperationInputConcurrentCommandIsRejectedWithoutDisconnect(t *testing.T) {
+	t.Parallel()
 	d, device, start, input, backend := delayedInputFixture(t)
 	first := &fakeStream{commands: []protocol.Command{{Type: "runner.welcome", ConnectionEpoch: 7}, start, input}, wait: backend.started}
 	first.beforeCommand = gateInputUntilStarted(d)
@@ -387,6 +393,7 @@ func (stream *pausedRejectionStream) Send(ctx context.Context, event protocol.Ev
 }
 
 func TestOperationInputBusyReceiptPrecedesConcurrentOutput(t *testing.T) {
+	t.Parallel()
 	d, _, start, input, backend := delayedInputFixture(t)
 	backend.complete = make(chan struct{})
 	backend.messages = make(chan native.Event)
@@ -441,6 +448,7 @@ func TestOperationInputBusyReceiptPrecedesConcurrentOutput(t *testing.T) {
 // model request. An answer to a Runtime question meanwhile is a different
 // input that the steer may itself wait for, so it is never refused as busy.
 func TestOperationInputRuntimeResponseIsNotBusyBehindASteer(t *testing.T) {
+	t.Parallel()
 	d, _, start, input, backend := delayedInputFixture(t)
 	backend.complete = make(chan struct{})
 	stream := &fakeStream{}

@@ -556,6 +556,7 @@ func piModelSessionFixture(args []string) int {
 }
 
 func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1228,6 +1229,7 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 }
 
 func TestIsRecoverableWarmupOutcomeRequiresRecoverableReasonKind(t *testing.T) {
+	t.Parallel()
 	if isRecoverableWarmupOutcome(&PiModelFailureError{ReasonKind: "unsettled", StopReason: "length"}, "") {
 		t.Fatal("unsettled crash after stopReason=length must not be recoverable")
 	}

@@ -13,6 +13,7 @@ import (
 )
 
 func TestRequireVersion(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		kind, version string
 		accepted      bool
@@ -60,6 +61,7 @@ func TestRequireVersion(t *testing.T) {
 }
 
 func TestVersionTokens(t *testing.T) {
+	t.Parallel()
 	if token, _, err := versionToken("0.155.1-beta"); err != nil || token == "0.155.1-beta" || token != "0.155.1" {
 		t.Fatalf("token = %q, %v", token, err)
 	}
@@ -93,6 +95,7 @@ func TestVersionTokens(t *testing.T) {
 }
 
 func TestProbeVersionWithFixture(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	version, err := ProbeVersion(ctx, fixtureInvocation(t, "print", map[string]string{"FIXTURE_STDOUT": "setup banner\ncodex-cli 0.151.2\n"}))
 	if err != nil || version != "codex-cli 0.151.2" {
@@ -116,12 +119,14 @@ func TestProbeVersionWithFixture(t *testing.T) {
 }
 
 func TestProbeVersionMissingExecutable(t *testing.T) {
+	t.Parallel()
 	if _, err := ProbeVersion(context.Background(), NewInvocation(filepath.Join(t.TempDir(), "missing"), nil)); err == nil {
 		t.Fatal("missing executable accepted")
 	}
 }
 
 func TestExplainExecError(t *testing.T) {
+	t.Parallel()
 	if ExplainExecError(nil) != nil {
 		t.Fatal("nil must stay nil")
 	}
@@ -141,6 +146,7 @@ func TestExplainExecError(t *testing.T) {
 }
 
 func TestCompareVersionsAndVersionNewer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		left, right string
 		wantCmp     int

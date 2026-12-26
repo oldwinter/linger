@@ -55,6 +55,7 @@ func withAntigravityKeychainHooks(
 }
 
 func TestParseAntigravityKeychainMetadataAndFingerprint(t *testing.T) {
+	t.Parallel()
 	sampleV1 := `keychain: "/Users/alice/Library/Keychains/login.keychain-db"
 version: 512
 class: "genp"
@@ -310,6 +311,7 @@ func TestAntigravityCredentialRevisionTracksMacOSKeychainAndFileFallback(t *test
 }
 
 func TestAntigravityUserAppDataDirHonorsAppDataDirAndAntigravityHome(t *testing.T) {
+	t.Parallel()
 	home := filepath.Join(t.TempDir(), "user-home")
 	agyHomeDirect := filepath.Join(t.TempDir(), "agy-profile-direct")
 	agyHomeNested := filepath.Join(t.TempDir(), "agy-profile-nested")
@@ -363,6 +365,7 @@ func TestAntigravityUserAppDataDirHonorsAppDataDirAndAntigravityHome(t *testing.
 }
 
 func TestAntigravityRuntimeHomeSyncsKeyringUnavailableMarker(t *testing.T) {
+	t.Parallel()
 	t.Run("isolated_profile_home_materializes_keyring_unavailable", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "runtime-homes")
 		userHome := t.TempDir()
@@ -521,6 +524,7 @@ func TestAntigravityRuntimeHomeSyncsKeyringUnavailableMarker(t *testing.T) {
 }
 
 func TestParseAntigravityPublicIdentityReadsIDTokenEmail(t *testing.T) {
+	t.Parallel()
 	v1 := []byte(`{"access_token":"tok-1","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T11:00:00Z"}`)
 	v2 := []byte(`{"access_token":"tok-2","refresh_token":"ref-1","id_token_email":"alice@example.com","expiry":"2026-12-09T12:00:00Z"}`)
 	other := []byte(`{"access_token":"tok-3","refresh_token":"ref-2","id_token_email":"bob@example.com","expiry":"2026-12-09T12:00:00Z"}`)
@@ -642,6 +646,7 @@ func TestAntigravityAccountIdentityFingerprintIgnoresRoutineTokenRefresh(t *test
 }
 
 func TestAntigravityAuthFingerprintStabilizesRoutineRefreshAndRecyclesOnIdentityOrLogoutChanges(t *testing.T) {
+	t.Parallel()
 	userHome := t.TempDir()
 	env := map[string]string{
 		"HOME":                             userHome,

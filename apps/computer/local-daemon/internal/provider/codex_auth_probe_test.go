@@ -17,9 +17,9 @@ import (
 // takes coldStart, more than a third of the scaled cap, and still finishes
 // about twice under it; three sequential cold starts exceed one stage budget.
 const (
-	scaledAuthProbeCap         = 1500 * time.Millisecond
-	scaledDiscoveryStageBudget = 2 * time.Second
-	scaledColdStart            = 800 * time.Millisecond
+	scaledAuthProbeCap         = 700 * time.Millisecond
+	scaledDiscoveryStageBudget = 900 * time.Millisecond
+	scaledColdStart            = 350 * time.Millisecond
 )
 
 // scaleProbeBudgets lowers the package-level probe budgets for one test. Its
@@ -61,7 +61,7 @@ func TestCodexAuthenticationColdStartWithinLinuxBudget(t *testing.T) {
 		t.Skip("Linux authentication budget regression")
 	}
 	scaleProbeBudgets(t)
-	executable, environment := codexAuthProbeFixture(t, `/bin/sleep 0.8
+	executable, environment := codexAuthProbeFixture(t, `/bin/sleep 0.35
 echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}'`)
 	current := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "ready", ExecutablePath: executable}}}
 	started := time.Now()
@@ -104,7 +104,7 @@ func TestDiscoverCodexColdInitializeWithinLinuxBudget(t *testing.T) {
 if [ "$1" = "--version" ]; then echo 'codex-cli 0.171.0'; exit 0; fi
 read initialize
 echo initialize >> "$LAUNCH_TRACE"
-/bin/sleep 0.8
+/bin/sleep 0.35
 echo '{"id":1,"result":{"userAgent":"test"}}'
 if read initialized && read account; then
   case "$account" in
@@ -201,6 +201,7 @@ func TestCodexAuthenticationFailureDiagnostics(t *testing.T) {
 }
 
 func TestCodexAuthenticationStartFailureAndCancellation(t *testing.T) {
+	t.Parallel()
 	for _, canceled := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(t.Context())
 		if canceled {
@@ -330,6 +331,7 @@ printf '{"id":2,"result":%s}\n' "$ACCOUNT_RESULT"
 }
 
 func TestNativeCodexAuthenticationWithoutAuthFile(t *testing.T) {
+	t.Parallel()
 	executable := os.Getenv("LINGER_CODEX_COMPAT_EXECUTABLE")
 	if executable == "" {
 		t.Skip("requires an explicitly selected native Codex executable")
@@ -359,6 +361,7 @@ func TestNativeCodexAuthenticationWithoutAuthFile(t *testing.T) {
 }
 
 func TestNativeClaudeAuthenticationDoesNotCallModel(t *testing.T) {
+	t.Parallel()
 	executable := os.Getenv("LINGER_CLAUDE_COMPAT_EXECUTABLE")
 	if executable == "" {
 		t.Skip("requires an explicitly selected native Claude executable")

@@ -18,6 +18,7 @@ import (
 // the SAME lineageRegistry.mu hold so concurrent op-B activation + re-registration
 // of an untagged orphan (610, tokenB) cannot slip between check and signal.
 func TestResourceManagerAtomicCheckAndSignalNoUnlockWindow(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		instID    = "daemon-500-rm-r9-atomic"

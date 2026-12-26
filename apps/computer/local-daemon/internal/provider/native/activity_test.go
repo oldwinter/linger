@@ -3,6 +3,7 @@ package native
 import "testing"
 
 func TestActivityForNamedTool(t *testing.T) {
+	t.Parallel()
 	table := map[string]string{"Read": ActivityRead}
 	for name, want := range map[string]string{
 		"mcp__browser__navigate":     ActivityBrowse,

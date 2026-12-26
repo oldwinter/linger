@@ -10,6 +10,7 @@ import (
 
 // Scripts Agents ran in Rooms, named the same for every Runtime's shell tool.
 func TestShellScriptsAreNamedByTheirSteps(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		command, kind string
 		steps         []string
@@ -90,6 +91,7 @@ func TestShellScriptsAreNamedByTheirSteps(t *testing.T) {
 }
 
 func TestPowerShellToolActivityAndTaskCreation(t *testing.T) {
+	t.Parallel()
 	for _, command := range []string{
 		"@'\r\nCan't wait; check a | b\r\n'@ | teamhub.cmd message send --file -",
 		"@'\nHello\n'@ | `\nteamhub message send --file -",
@@ -146,6 +148,7 @@ func TestPowerShellToolActivityAndTaskCreation(t *testing.T) {
 }
 
 func TestShellWrappersAreUnwrapped(t *testing.T) {
+	t.Parallel()
 	_, input, status := activityPresentation(native.Event{ActivityKind: native.ActivityCommand, Input: map[string]any{"command": "/bin/zsh -lc 'python3 compare_fares.py'"}})
 	if input["command"] != "python3 compare_fares.py" || !slices.Equal(status.steps, []string{"Running a script"}) {
 		t.Fatalf("got %v %v", input, status)
@@ -173,6 +176,7 @@ func TestShellWrappersAreUnwrapped(t *testing.T) {
 }
 
 func TestToolCallsAreNamedByWhatTheyWorkOn(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, tool, kind string
 		input            map[string]any
@@ -211,6 +215,7 @@ func TestToolCallsAreNamedByWhatTheyWorkOn(t *testing.T) {
 }
 
 func TestRuntimeDescriptionsHeadTheirCalls(t *testing.T) {
+	t.Parallel()
 	kind, _, status := activityPresentation(native.Event{ToolName: "Bash", ActivityKind: native.ActivityCommand, ActivityTitle: "Fetch Reddit search results", Input: map[string]any{"command": "curl -s https://www.reddit.com/search.json; python3 parse.py"}})
 	if kind != native.ActivityCommand || status.title != "Fetch Reddit search results" || status.steps != nil {
 		t.Fatalf("a described command was split into steps: %q %+v", kind, status)
@@ -222,6 +227,7 @@ func TestRuntimeDescriptionsHeadTheirCalls(t *testing.T) {
 }
 
 func TestActivityStatusActions(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		command string
 		actions []statusAction
@@ -262,6 +268,7 @@ func TestActivityStatusActions(t *testing.T) {
 }
 
 func TestThinkingWithoutTitlesIsTitledFromItsText(t *testing.T) {
+	t.Parallel()
 	// Pi streams its thinking; the title is the first line.
 	projection := eventProjection{operationID: "operation"}
 	first := projection.project(native.Event{Kind: native.EventReasoning, Body: "Checking"})
@@ -310,6 +317,7 @@ func TestThinkingWithoutTitlesIsTitledFromItsText(t *testing.T) {
 }
 
 func TestThinkingCompletionAndToolCallStart(t *testing.T) {
+	t.Parallel()
 	// Complete: true flushes a single line with no newline.
 	projection := eventProjection{operationID: "operation"}
 	first := projection.project(native.Event{Kind: native.EventReasoning, Body: "Check"})
@@ -380,6 +388,7 @@ func TestThinkingCompletionAndToolCallStart(t *testing.T) {
 }
 
 func TestThinkingIdleFlush(t *testing.T) {
+	t.Parallel()
 	// Pending single-line thinking flushes once with redaction and does not repeat on EventToolCall.
 	projection := eventProjection{operationID: "operation"}
 	projection.project(native.Event{Kind: native.EventReasoning, Body: "Use Bearer fixture-token here"})

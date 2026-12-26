@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	antigravityExitWait  = 3 * time.Second
 	antigravityTermWait  = time.Second
 	antigravityGroupWait = 3 * time.Second
 	antigravityPipeDrain = time.Second
 )
+
+var antigravityExitWait = 3 * time.Second
 
 var errAntigravityProcessBusy = errors.New("Antigravity process is not idle")
 

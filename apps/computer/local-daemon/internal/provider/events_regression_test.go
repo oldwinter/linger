@@ -12,6 +12,7 @@ import (
 )
 
 func TestFailedToolRemainsFailed(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"failed", "error"} {
 		event := normalizeMessage(native.Event{Kind: native.EventToolOutput, InvocationID: "call-1", ToolName: "write_file", Status: status, Output: "permission denied"}, "operation-1").(map[string]any)
 		if event["is_error"] != true {
@@ -21,6 +22,7 @@ func TestFailedToolRemainsFailed(t *testing.T) {
 }
 
 func TestToolNameFitsTheGatewayLimit(t *testing.T) {
+	t.Parallel()
 	name := strings.Repeat("\u00e9", 211)
 	for _, kind := range []native.EventKind{native.EventToolCall, native.EventToolOutput} {
 		event := normalizeMessage(native.Event{Kind: kind, InvocationID: "call-1", ToolName: name}, "operation-1").(map[string]any)
@@ -31,6 +33,7 @@ func TestToolNameFitsTheGatewayLimit(t *testing.T) {
 }
 
 func TestThinkingTitleFitsTheGatewayLimit(t *testing.T) {
+	t.Parallel()
 	unicodeTitle := strings.Repeat("\u00e9", native.MaxReasoningTitleRunes+25)
 	expandedSecretTitle := strings.Repeat("x", native.MaxReasoningTitleRunes-5) + " password=a"
 	for _, raw := range []string{unicodeTitle, expandedSecretTitle} {
@@ -86,6 +89,7 @@ func TestThinkingTitleFitsTheGatewayLimit(t *testing.T) {
 }
 
 func TestFirstTurnPublishesNativeSessionBeforeExecution(t *testing.T) {
+	t.Parallel()
 	event := normalizeMessage(native.Event{Kind: native.EventStatus, TurnID: "turn-first", SessionID: "thread-created"}, "operation-first").(map[string]any)
 	session, ok := event["session"].(map[string]any)
 	if !ok || session["threadId"] != "thread-created" || event["type"] != "run.started" {
@@ -94,6 +98,7 @@ func TestFirstTurnPublishesNativeSessionBeforeExecution(t *testing.T) {
 }
 
 func TestEventProjectionPreservesToolIdentityAndActivityOutcome(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	started := projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "tool-1", ToolName: "write_file"})
 	finished := projection.project(native.Event{Kind: native.EventToolOutput, InvocationID: "tool-1", Status: "failed", Output: "permission denied"})
@@ -108,6 +113,7 @@ func TestEventProjectionPreservesToolIdentityAndActivityOutcome(t *testing.T) {
 // Codex ends a refused patch and a command whose approval was declined as
 // "declined", with the patch summary or no output.
 func TestDeclinedActivityEndsDeclined(t *testing.T) {
+	t.Parallel()
 	for _, step := range []struct{ tool, kind, output string }{
 		{"patch_apply", native.ActivityFileChange, "declined: 1 file changes"},
 		{"exec_command", native.ActivityCommand, ""},
@@ -122,6 +128,7 @@ func TestDeclinedActivityEndsDeclined(t *testing.T) {
 }
 
 func TestFailedActivityPublishesItsRedactedError(t *testing.T) {
+	t.Parallel()
 	finish := func(status, output string) map[string]any {
 		projection := eventProjection{operationID: "operation"}
 		projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "tool-1", ToolName: "mcp__computer__press_key"})
@@ -151,6 +158,7 @@ func TestFailedActivityPublishesItsRedactedError(t *testing.T) {
 }
 
 func TestTaskCreationPublishesItsReceipt(t *testing.T) {
+	t.Parallel()
 	finish := func(command, output string) map[string]any {
 		projection := eventProjection{operationID: "operation"}
 		projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "tool-1", ToolName: "Bash", ActivityKind: native.ActivityCommand, Input: map[string]any{"command": command}})
@@ -171,6 +179,7 @@ func TestTaskCreationPublishesItsReceipt(t *testing.T) {
 }
 
 func TestTaskReceiptKeepsOtherOutputPrivate(t *testing.T) {
+	t.Parallel()
 	finish := func(command, output string) any {
 		projection := eventProjection{operationID: "operation"}
 		projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "tool-1", ToolName: "Bash", ActivityKind: native.ActivityCommand, Input: map[string]any{"command": command}})
@@ -200,6 +209,7 @@ func TestTaskReceiptKeepsOtherOutputPrivate(t *testing.T) {
 }
 
 func TestEventProjectionSplitsLongUnicodeRepliesWithoutLosingContent(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	content := strings.Repeat("\u4e2d", 100_000)
 	events := projection.project(native.Event{Kind: native.EventText, Body: content})
@@ -217,6 +227,7 @@ func TestEventProjectionSplitsLongUnicodeRepliesWithoutLosingContent(t *testing.
 }
 
 func TestEventProjectionOnlyUpdatesActiveToolActivity(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	progress := native.Event{Kind: native.EventToolProgress, InvocationID: "tool-1", Body: "Still running"}
 	if events := projection.project(progress); len(events) != 0 {
@@ -238,6 +249,7 @@ func TestEventProjectionOnlyUpdatesActiveToolActivity(t *testing.T) {
 }
 
 func TestEventProjectionPublishesThinkingTitlesLikeCloud(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	// Codex titles its summaries itself; its raw reasoning carries no text.
 	thinking := func(title string) []any {
@@ -275,6 +287,7 @@ func TestEventProjectionPublishesThinkingTitlesLikeCloud(t *testing.T) {
 }
 
 func TestRunStartedReportsProcessReuseOnlyWhenReported(t *testing.T) {
+	t.Parallel()
 	for _, reused := range []bool{false, true} {
 		event := normalizeMessage(native.Event{Kind: native.EventStatus, TurnID: "turn-1", ProcessReused: &reused}, "operation-1").(map[string]any)
 		if got, ok := event["process_reused"].(bool); !ok || got != reused {
@@ -288,6 +301,7 @@ func TestRunStartedReportsProcessReuseOnlyWhenReported(t *testing.T) {
 }
 
 func TestProviderTimesAreReportedOnlyWhenKnown(t *testing.T) {
+	t.Parallel()
 	at := time.UnixMilli(1_700_000_000_123)
 	started := normalizeMessage(native.Event{Kind: native.EventStatus, TurnID: "turn-1", SentAt: at}, "operation-1").(map[string]any)
 	if started["dispatched_at_unix_ms"] != at.UnixMilli() {
@@ -322,6 +336,7 @@ func TestProviderTimesAreReportedOnlyWhenKnown(t *testing.T) {
 }
 
 func TestEventProjectionPublishesAdapterActivityKinds(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	started := projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "read-1", ToolName: "Read", ActivityKind: native.ActivityRead, Input: map[string]any{"file_path": "/work/notes.md"}})
 	if activity := started[1].(map[string]any); activity["kind"] != "read" || activity["title"] != "Read" {
@@ -338,6 +353,7 @@ func TestEventProjectionPublishesAdapterActivityKinds(t *testing.T) {
 }
 
 func TestEventProjectionKeepsQuietToolCallsOutOfActivities(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	called := projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "todo-1", ToolName: "TodoWrite", ActivityKind: native.ActivityNone})
 	if len(called) != 1 || called[0].(map[string]any)["type"] != "tool.called" {
@@ -353,6 +369,7 @@ func TestEventProjectionKeepsQuietToolCallsOutOfActivities(t *testing.T) {
 }
 
 func TestEventProjectionReportsModelRequestsAndToolResultTimes(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	projection.project(native.Event{Kind: native.EventReasoning, Title: "Planning"})
 	started := time.UnixMilli(1_000)
@@ -389,6 +406,7 @@ func TestEventProjectionReportsModelRequestsAndToolResultTimes(t *testing.T) {
 }
 
 func TestEventProjectionBackgroundWaitEventsFollowFeatureGate(t *testing.T) {
+	t.Parallel()
 	at := time.UnixMilli(5_000)
 	waitEvent := native.Event{
 		Kind:       native.EventBackgroundWaiting,
@@ -438,6 +456,7 @@ func TestEventProjectionBackgroundWaitEventsFollowFeatureGate(t *testing.T) {
 }
 
 func TestEventProjectionRetryLifecycleThrottlesRedactsAndCloses(t *testing.T) {
+	t.Parallel()
 	baseTime := time.UnixMilli(10_000)
 	projection := eventProjection{operationID: "op-retry", requireRunStarted: true}
 
@@ -575,6 +594,7 @@ func TestEventProjectionRetryLifecycleThrottlesRedactsAndCloses(t *testing.T) {
 }
 
 func TestCanceledActivityEndsCanceledWithoutErrorBlock(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status string
 		kind   string
@@ -601,6 +621,7 @@ func TestCanceledActivityEndsCanceledWithoutErrorBlock(t *testing.T) {
 }
 
 func TestWebSearchPublishesDeferredQueryAndURLOnFinish(t *testing.T) {
+	t.Parallel()
 	// Codex starts a web search before reporting its query, then sends the query on completion.
 	projection := eventProjection{operationID: "operation"}
 	projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "ws-1", ToolName: "web_search", ActivityKind: native.ActivitySearch, Input: map[string]any{}})
@@ -634,6 +655,7 @@ func TestWebSearchPublishesDeferredQueryAndURLOnFinish(t *testing.T) {
 }
 
 func TestWebSearchWithMissingInputKeepsResultsOutOfActivity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, tool, output string }{
 		{"Claude", "WebSearch", `[{"type":"text","text":"Private search results"}]`},
 		{"Antigravity", "search_web", "https://example.com/private-result"},
@@ -654,6 +676,7 @@ func TestWebSearchWithMissingInputKeepsResultsOutOfActivity(t *testing.T) {
 }
 
 func TestPiObjectShapedToolErrorExtractsCleanText(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "pi-1", ToolName: "bash", ActivityKind: native.ActivityCommand})
 	events := projection.project(native.Event{
@@ -671,6 +694,7 @@ func TestPiObjectShapedToolErrorExtractsCleanText(t *testing.T) {
 }
 
 func TestUntitledReasoningPublishesThinkingStatusWithoutTitle(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	events := projection.project(native.Event{Kind: native.EventReasoning})
 	if len(events) != 1 {
@@ -683,6 +707,7 @@ func TestUntitledReasoningPublishesThinkingStatusWithoutTitle(t *testing.T) {
 }
 
 func TestArrayCommandTaskCreationPublishesReceipt(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	projection.project(native.Event{
 		Kind:         native.EventToolCall,
@@ -701,6 +726,7 @@ func TestArrayCommandTaskCreationPublishesReceipt(t *testing.T) {
 }
 
 func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
+	t.Parallel()
 	started := time.UnixMilli(10_000)
 	hitRatio := 0.18
 	cumRatio := 0.61
@@ -798,6 +824,7 @@ func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
 }
 
 func TestEventProjectionGatesModelResponseTruncatedReason(t *testing.T) {
+	t.Parallel()
 	started := time.UnixMilli(20_000)
 	response := native.ModelResponse{
 		Model:           "localmodels-lib-qwen/Qwen3-14B",

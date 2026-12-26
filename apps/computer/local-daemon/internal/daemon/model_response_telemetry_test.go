@@ -31,6 +31,7 @@ func (s *telemetryCaptureStream) Close() error {
 }
 
 func TestDeliverRecordedOperationEventDowngradesTelemetryAfterReconnectToLegacyGateway(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{}
 	stream := &telemetryCaptureStream{}
 	d.operationStream = stream
@@ -87,6 +88,7 @@ func TestDeliverRecordedOperationEventDowngradesTelemetryAfterReconnectToLegacyG
 }
 
 func TestDeliverRecordedOperationEventDowngradesTruncationReasonAfterReconnect(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{}
 	stream := &telemetryCaptureStream{}
 	d.operationStream = stream

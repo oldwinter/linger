@@ -91,6 +91,7 @@ func (b *round7HealthRefreshBackend) LoadModel(context.Context, string) error {
 }
 
 func TestEnsureAndAcquireLocalModelUsePositiveReadinessOnHealthFailureAndMissingOrUnavailableRefresh(t *testing.T) {
+	t.Parallel()
 	t.Run("missing_row_after_failed_health_check_fails_closed_and_releases_lease", func(t *testing.T) {
 		backend := &round7HealthRefreshBackend{
 			healthy:     true,

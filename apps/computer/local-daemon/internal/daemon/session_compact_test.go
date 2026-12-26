@@ -151,6 +151,7 @@ func waitForSessionCompacted(t *testing.T, stream *fakeStream, compactID string)
 }
 
 func TestSessionCompactWithoutParkedProcessAnswersNoProcess(t *testing.T) {
+	t.Parallel()
 	d, stream, takes := sessionCompactFixture(t, nil, nil)
 	if err := d.handleSessionCompact(context.Background(), stream, sessionCompactCommand("compact-none")); err != nil {
 		t.Fatal(err)
@@ -162,6 +163,7 @@ func TestSessionCompactWithoutParkedProcessAnswersNoProcess(t *testing.T) {
 }
 
 func TestSessionCompactRefusedWithoutTakingTheProcess(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(*Daemon){
 		"draining":        func(d *Daemon) { d.draining = true },
 		"locally stopped": func(d *Daemon) { d.locallyStopped["agent-1"] = true },
@@ -187,6 +189,7 @@ func TestSessionCompactRefusedWithoutTakingTheProcess(t *testing.T) {
 }
 
 func TestSessionCompactReportsCompactedAndBusyForASecondCompaction(t *testing.T) {
+	t.Parallel()
 	preTokens := int64(44445)
 	session := newFakeParkedSession(native.CompactResult{Outcome: "compacted", PreTokens: &preTokens})
 	d, stream, takes := sessionCompactFixture(t, session, nil)
@@ -216,6 +219,7 @@ func TestSessionCompactReportsCompactedAndBusyForASecondCompaction(t *testing.T)
 }
 
 func TestSessionCompactRunStartWaitsForInterruptedCompaction(t *testing.T) {
+	t.Parallel()
 	session := newFakeParkedSession(native.CompactResult{Outcome: "compacted"})
 	backend := &compactionOrderBackend{compaction: session, afterIt: make(chan bool, 1)}
 	d, stream, _ := sessionCompactFixture(t, session, backend)
@@ -244,6 +248,7 @@ func TestSessionCompactRunStartWaitsForInterruptedCompaction(t *testing.T) {
 }
 
 func TestSessionCompactStopsForProviderPrepareContextReleaseAgentStopAndDrain(t *testing.T) {
+	t.Parallel()
 	for name, stop := range map[string]func(*Daemon){
 		"provider prepare": func(d *Daemon) { d.interruptSessionCompact(context.Background(), "context-1", "provider_prepare") },
 		"context release": func(d *Daemon) {
@@ -277,6 +282,7 @@ func TestSessionCompactStopsForProviderPrepareContextReleaseAgentStopAndDrain(t 
 }
 
 func TestSessionCompactedReceiptBoundsReasonAndPreTokens(t *testing.T) {
+	t.Parallel()
 	d, stream, _ := sessionCompactFixture(t, nil, nil)
 	command := sessionCompactCommand("compact-receipt")
 	negative := int64(-1)
@@ -314,6 +320,7 @@ func TestSessionCompactedReceiptBoundsReasonAndPreTokens(t *testing.T) {
 }
 
 func TestSessionCompactedUsageAndModelFeatureGate(t *testing.T) {
+	t.Parallel()
 	d, stream, _ := sessionCompactFixture(t, nil, nil)
 	command := sessionCompactCommand("compact-usage")
 	result := native.CompactResult{
@@ -416,6 +423,7 @@ func piSessionCompactCommand(compactID string) protocol.Command {
 }
 
 func TestSessionCompactPiEnsuresModelGatewayAndLocalModel(t *testing.T) {
+	t.Parallel()
 	t.Run("ensures gateway and local model before compacting", func(t *testing.T) {
 		preTokens := int64(32100)
 		session := newFakeParkedSession(native.CompactResult{Outcome: "compacted", PreTokens: &preTokens})
@@ -597,6 +605,7 @@ func TestSessionCompactPiEnsuresModelGatewayAndLocalModel(t *testing.T) {
 }
 
 func TestSessionCompactCodexAndClaudeSkipModelReadiness(t *testing.T) {
+	t.Parallel()
 	for _, runtimeType := range []string{"codex", "claude"} {
 		t.Run(runtimeType, func(t *testing.T) {
 			session := newFakeParkedSession(native.CompactResult{Outcome: "compacted"})
@@ -633,6 +642,7 @@ func TestSessionCompactCodexAndClaudeSkipModelReadiness(t *testing.T) {
 }
 
 func TestInvalidateAntigravityResidentsCancelsOnlyAntigravityCompaction(t *testing.T) {
+	t.Parallel()
 	agySession := newFakeParkedSession(native.CompactResult{Outcome: "compacted"})
 	codexSession := newFakeParkedSession(native.CompactResult{Outcome: "compacted"})
 	d, stream, _ := sessionCompactFixture(t, nil, nil)

@@ -355,6 +355,7 @@ func agentRunnerDispatchCommand(commandType, agentID string, revision uint64) pr
 }
 
 func TestContextOfOneAgentDoesNotBlockAnotherContext(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.start()
@@ -370,6 +371,7 @@ func TestContextOfOneAgentDoesNotBlockAnotherContext(t *testing.T) {
 }
 
 func TestCommandsOfOneContextKeepTheirOrder(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.start()
@@ -386,6 +388,7 @@ func TestCommandsOfOneContextKeepTheirOrder(t *testing.T) {
 }
 
 func TestAgentRunnerRemoveWaitsForAgentsInFlightContextView(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.start()
@@ -409,6 +412,7 @@ func TestAgentRunnerRemoveWaitsForAgentsInFlightContextView(t *testing.T) {
 }
 
 func TestOperationCancelIsNotBlockedBySlowInputView(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	cleaned := make(chan struct{})
@@ -449,6 +453,7 @@ func (s *sendHookStream) Send(ctx context.Context, event protocol.Event) error {
 }
 
 func TestOperationCancelOnAcceptedSendCancelsRegisteredOperation(t *testing.T) {
+	t.Parallel()
 	d, err := newTestDaemon(t, Options{
 		ComputerID:        "computer-1",
 		ControlPlane:      fakeControlPlane{stream: &fakeStream{}},
@@ -524,6 +529,7 @@ func TestOperationCancelOnAcceptedSendCancelsRegisteredOperation(t *testing.T) {
 }
 
 func TestOperationCancelDuringBlockedViewIsAppliedAfterStart(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.backend = cancellationBackend{cleaned: make(chan struct{})}
@@ -579,6 +585,7 @@ func TestConnectionLossCancelsBlockedDownloadAndDropsQueuedCommands(t *testing.T
 }
 
 func TestDrainCancelsBlockedDispatchAndWaitForOperationsReturns(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.start()
@@ -600,6 +607,7 @@ func TestDrainCancelsBlockedDispatchAndWaitForOperationsReturns(t *testing.T) {
 }
 
 func TestContextConcurrencyLimitCapsDownloadsInFlight(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 2)
 	fx.start()
@@ -627,6 +635,7 @@ func TestContextConcurrencyLimitCapsDownloadsInFlight(t *testing.T) {
 }
 
 func TestContextViewFailureIsNotConnectionFatal(t *testing.T) {
+	t.Parallel()
 	gate := newGatedDownloads(t)
 	fx := newDispatchFixture(t, gate, 0)
 	fx.start()
@@ -642,6 +651,7 @@ func TestContextViewFailureIsNotConnectionFatal(t *testing.T) {
 }
 
 func TestDefaultContextDispatchLimitIs40(t *testing.T) {
+	t.Parallel()
 	dispatcher := newCommandDispatcher(t.Context(), nil, 0)
 	defer dispatcher.cancel()
 	if got := cap(dispatcher.slots); got != 40 {

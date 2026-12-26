@@ -78,6 +78,7 @@ func claudeFramesProfile(t *testing.T, mode string, frames []string, extra map[s
 }
 
 func TestClaudeTerminalContract(t *testing.T) {
+	t.Parallel()
 	text := `{"type":"assistant","message":{"id":"a1","role":"assistant","content":[{"type":"text","text":"independent answer"}]}}`
 	empty := `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"","session_id":"s"}`
 	for _, test := range []struct {
@@ -116,6 +117,7 @@ func TestClaudeTerminalContract(t *testing.T) {
 }
 
 func TestClaudeBurstDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	result := `{"type":"result","subtype":"success","result":"ready","terminal_reason":"completed"}`
 	run := claudeStart(t, claudeFramesProfile(t, "burst", []string{result}, nil), strings.Repeat("p", 640<<10), RunSpec{})
 	events, outcome := claudeFinish(t, run, 20*time.Second)
@@ -131,6 +133,7 @@ func TestClaudeBurstDoesNotDeadlock(t *testing.T) {
 }
 
 func TestClaudeEarlyExitAndRejectedInit(t *testing.T) {
+	t.Parallel()
 	run := claudeStart(t, claudeFakeProfile(t, "early-exit", nil), "hello", RunSpec{})
 	_, outcome := claudeFinish(t, run, 10*time.Second)
 	if outcome.Status != statusFailed || !strings.Contains(outcome.Error, claudeSubmitFailed) || strings.Contains(outcome.Error, "fake-secret-value") {
@@ -145,6 +148,7 @@ func TestClaudeEarlyExitAndRejectedInit(t *testing.T) {
 
 // The frame sequences below are what Claude Code 2.1.309 printed.
 func TestClaudeFailureCodeComesFromTheAssistantAPIError(t *testing.T) {
+	t.Parallel()
 	const init = `{"type":"system","subtype":"init","session_id":"87654321-4321-4321-8321-210987654321"}`
 	apiError := func(code, text string) string {
 		return `{"type":"assistant","error":"` + code + `","is_api_error_message":true,"session_id":"87654321-4321-4321-8321-210987654321","message":{"id":"m","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"` + text + `"}]}}`
@@ -179,6 +183,7 @@ func TestClaudeFailureCodeComesFromTheAssistantAPIError(t *testing.T) {
 }
 
 func TestClaudeResumeRefusalIsStructural(t *testing.T) {
+	t.Parallel()
 	const id = "12345678-1234-4234-8234-123456789012"
 	// Structural refusal before init (without the missing-session self-heal text)
 	// still surfaces ResumeRefused + FailureCode=session_not_found.
@@ -204,6 +209,7 @@ func TestClaudeResumeRefusalIsStructural(t *testing.T) {
 }
 
 func TestClaudeSelfHealsNoConversationFoundOnResume(t *testing.T) {
+	t.Parallel()
 	const staleID = "774cea04-2c61-4e4d-8b55-49c5a94d5b0f"
 
 	for _, tc := range []struct {
@@ -375,6 +381,7 @@ func TestClaudeSelfHealsNoConversationFoundOnResume(t *testing.T) {
 }
 
 func TestClaudeStrictResumeRejectsDifferentSession(t *testing.T) {
+	t.Parallel()
 	const x = "12345678-1234-4234-8234-123456789012"
 	result := `{"type":"result","subtype":"success","result":"ok","terminal_reason":"completed","session_id":"87654321-4321-4321-8321-210987654321"}`
 	run := claudeStart(t, claudeFramesProfile(t, "frames", []string{result}, nil), "hello", RunSpec{ResumeID: x, ResumeRequired: true})
@@ -385,6 +392,7 @@ func TestClaudeStrictResumeRejectsDifferentSession(t *testing.T) {
 }
 
 func TestClaudeUsageTotals(t *testing.T) {
+	t.Parallel()
 	frames := []string{
 		`{"type":"assistant","message":{"id":"a","model":"fixture","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":100}}}`,
 		`{"type":"result","result":"ok","terminal_reason":"completed","modelUsage":{"fixture":{"inputTokens":21,"outputTokens":7,"cacheReadInputTokens":13,"cacheCreationInputTokens":5},"auxiliary":{"inputTokens":3},"":{"inputTokens":9},"zero":{}}}`,
@@ -400,6 +408,7 @@ func TestClaudeUsageTotals(t *testing.T) {
 }
 
 func TestClaudeUnsupportedEffortNeverSpawns(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	backend, _ := Open("claude", claudeFakeProfile(t, "frames", map[string]string{"CLAUDE_FAKE_DIR": dir}))
 	for _, invalid := range []string{"-low", "bad effort", "too_long_effort_token"} {
@@ -429,6 +438,7 @@ func TestClaudeUnsupportedEffortNeverSpawns(t *testing.T) {
 }
 
 func TestClaudeDynamicReasoningEffortTokens(t *testing.T) {
+	t.Parallel()
 	logger := claudeQuietLogger()
 	for _, effort := range []string{"", "none", "minimal", "ultra", "custom_2"} {
 		if err := claudeCheckEffort(effort); err != nil {
@@ -533,6 +543,7 @@ func TestClaudeArgv(t *testing.T) {
 }
 
 func TestClaudeSettingsFollowContextWindow(t *testing.T) {
+	t.Parallel()
 	settingsFor := func(window int) (map[string]any, map[string]any) {
 		t.Helper()
 		var settings map[string]any
@@ -565,6 +576,7 @@ func TestClaudeSettingsFollowContextWindow(t *testing.T) {
 }
 
 func TestClaudeInitializeFrameUsesCompactSkillsIndexByDefault(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeSkill := func(name, desc string) {
 		t.Helper()
@@ -645,6 +657,7 @@ func TestClaudeInitializeFrameUsesCompactSkillsIndexByDefault(t *testing.T) {
 }
 
 func TestClaudeSettingsShapedArgvFollowsContextWindow(t *testing.T) {
+	t.Parallel()
 	// The settings are part of the argv a parked process keeps, so another
 	// window starts a new process.
 	shaped, _ := claudeBuildArgv(claudeQuietLogger(), claudeSpec(RunSpec{Model: "local", ContextWindow: 64896}))
@@ -654,6 +667,7 @@ func TestClaudeSettingsShapedArgvFollowsContextWindow(t *testing.T) {
 }
 
 func TestClaudeLaunchWritesManagedMCPConfig(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	result := `{"type":"result","result":"ok","terminal_reason":"completed"}`
 	profile := claudeFramesProfile(t, "frames", []string{result}, map[string]string{"CLAUDE_FAKE_DIR": dir})
@@ -676,6 +690,7 @@ func TestClaudeLaunchWritesManagedMCPConfig(t *testing.T) {
 }
 
 func TestClaudeRemoveMCPConfigKeepsForeignLayout(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	foreign := filepath.Join(dir, "config.json")
 	sibling := filepath.Join(dir, "keep")
@@ -702,6 +717,7 @@ func TestClaudeRemoveMCPConfigKeepsForeignLayout(t *testing.T) {
 }
 
 func TestClaudeWriteMCPConfigUsesOperationTempBaseAndCleansUp(t *testing.T) {
+	t.Parallel()
 	opTempBase := filepath.Join(t.TempDir(), "daemon-state", "operation-tmp")
 	path, cleanup, err := claudeWriteMCPConfig(opTempBase, []byte(`{"mcpServers":{}}`))
 	if err != nil {
@@ -728,6 +744,7 @@ func TestClaudeWriteMCPConfigUsesOperationTempBaseAndCleansUp(t *testing.T) {
 }
 
 func TestClaudeReadOnlySweepArgvAndManagedSettings(t *testing.T) {
+	t.Parallel()
 	logger := claudeQuietLogger()
 	policy := &ClaudeToolPolicy{
 		ReadOnlySweep:     true,
@@ -945,6 +962,7 @@ func claudeReadSpawnArgvs(t *testing.T, spawnDir string) [][]string {
 }
 
 func TestClaudeSelfHealsSessionNotFoundWithFreshSession(t *testing.T) {
+	t.Parallel()
 	const staleID = "774cea04-2c61-4e4d-8b55-49c5a94d5b0f"
 
 	for _, mode := range []string{"stderr-session-not-found", "json-and-stderr-session-not-found"} {

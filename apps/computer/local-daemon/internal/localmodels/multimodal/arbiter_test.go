@@ -69,6 +69,7 @@ func (f *fakeLLMController) unloadedIDs() []string {
 }
 
 func TestMemoryArbiterCoexist9BAndZImageTurbo(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "qwen3.5-9b-oq4e", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(7.5), State: "loaded"},
@@ -116,6 +117,7 @@ func TestMemoryArbiterCoexist9BAndZImageTurbo(t *testing.T) {
 }
 
 func TestMemoryArbiterSoftYield20BAndFlux2KleinWithOMLXBackend(t *testing.T) {
+	t.Parallel()
 	var unloadCalls atomic.Int32
 	var sawCacheStoreOff atomic.Bool
 	var unloadedPath atomic.Value
@@ -213,6 +215,7 @@ func TestMemoryArbiterSoftYield20BAndFlux2KleinWithOMLXBackend(t *testing.T) {
 }
 
 func TestMemoryArbiterExclusiveLeaseAndOverBudgetRejection(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "qwen3.5-9b-oq4e", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(7.5), State: "loaded"},
@@ -255,6 +258,7 @@ func TestMemoryArbiterExclusiveLeaseAndOverBudgetRejection(t *testing.T) {
 }
 
 func TestMemoryArbiterConcurrentQueueCancellationAndPanicSafety(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{}
 	arbiter := NewMemoryArbiter(ArbiterConfig{
 		HostTotalMemoryBytes: 24 * giB,
@@ -378,6 +382,7 @@ func TestMemoryArbiterConcurrentQueueCancellationAndPanicSafety(t *testing.T) {
 }
 
 func TestMemoryArbiterUnloadErrorReleasesSlot(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},

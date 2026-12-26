@@ -237,6 +237,14 @@ func TestLaunchWindowsAgentBrowserIsolatedFallbackAndFirefoxProfile(t *testing.T
 	pause := agentChromePause
 	agentChromePause = func() time.Duration { return 0 }
 	t.Cleanup(func() { agentChromePause = pause })
+	origSettle := everydayChromeSettle
+	origPoll := windowsAgentBrowserPoll
+	everydayChromeSettle = 15 * time.Millisecond
+	windowsAgentBrowserPoll = 5 * time.Millisecond
+	t.Cleanup(func() {
+		everydayChromeSettle = origSettle
+		windowsAgentBrowserPoll = origPoll
+	})
 
 	root := t.TempDir()
 	localApp := filepath.Join(root, "Local")

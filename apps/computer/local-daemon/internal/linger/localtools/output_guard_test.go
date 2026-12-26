@@ -17,6 +17,7 @@ import (
 )
 
 func TestToolOutputGuardMasksOversizedAndSpillsAcrossAllRuntimes(t *testing.T) {
+	t.Parallel()
 	for _, runtimeType := range []string{"claude", "codex", "antigravity", "pi"} {
 		t.Run(runtimeType, func(t *testing.T) {
 			workspace := t.TempDir()
@@ -109,6 +110,7 @@ func TestToolOutputGuardMasksOversizedAndSpillsAcrossAllRuntimes(t *testing.T) {
 }
 
 func TestToolOutputGuardCumulativeBudgetTighteningAndServerWiring(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	spec := provider.OperationSpec{
 		Provider:         "claude",
@@ -184,6 +186,7 @@ func TestToolOutputGuardCumulativeBudgetTighteningAndServerWiring(t *testing.T) 
 }
 
 func TestToolOutputGuardMultiKeyStructuredBudgetAndDeterministicSpill(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	spec := provider.OperationSpec{
 		Provider:         "claude",
@@ -268,6 +271,7 @@ func TestToolOutputGuardMultiKeyStructuredBudgetAndDeterministicSpill(t *testing
 }
 
 func TestToolOutputGuardMultiContentItemsBudgetAndShortItemPreservation(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	spec := provider.OperationSpec{
 		Provider:         "codex",
@@ -327,6 +331,7 @@ func TestToolOutputGuardMultiContentItemsBudgetAndShortItemPreservation(t *testi
 }
 
 func TestToolOutputGuardCleansUpOrphanSpillOnFallbackPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("marshal_error_removes_spill_file", func(t *testing.T) {
 		workspace := t.TempDir()
 		spec := provider.OperationSpec{

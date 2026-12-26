@@ -14,6 +14,7 @@ import (
 // so a Refresh whose read started before it (capturing a later "loaded"
 // state for a never-tracked model) can never arm crash recovery.
 func TestR2StaleEpoch(t *testing.T) {
+	t.Parallel()
 	for _, bulk := range []string{"UnloadAllLoaded", "CancelAll"} {
 		t.Run(bulk, func(t *testing.T) {
 			fake := newFakeTool(t)
@@ -70,6 +71,7 @@ func TestR2StaleEpoch(t *testing.T) {
 
 // P1-3: substring prose matching is gone; wrapped fatals never schedule.
 func TestR2BackendFatalWrapped(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, detail string }{
 		{name: "worker_exited_oom", detail: "worker exited: OOM"},
 		{name: "unchanged_configuration", detail: "unchanged configuration"},
@@ -93,6 +95,7 @@ func TestR2BackendFatalWrapped(t *testing.T) {
 }
 
 func TestR2LegacyFatal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, detail string }{
 		{name: "worker_exited_oom", detail: "worker exited: OOM"},
 		{name: "unchanged_configuration", detail: "unchanged configuration"},
@@ -118,6 +121,7 @@ func TestR2LegacyFatal(t *testing.T) {
 // P1-4: a backend LoadModel refusal veto is preserved even when the
 // snapshot still shows the original transient crash row.
 func TestR2BackendRefusalOOM(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -149,6 +153,7 @@ func TestR2BackendRefusalOOM(t *testing.T) {
 // P1-4: losing error metadata or switching to an unknown code during
 // backoff vetoes the pending launch.
 func TestR2BackendSuppressAndVeto(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*Library, *fakeCrashBackend, *fakeCrashTimerFactory, *fakeCrashTimer, *testClock) {
 		t.Helper()
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -194,6 +199,7 @@ func TestR2BackendSuppressAndVeto(t *testing.T) {
 // reconciliation; a manual load queues behind its completion and the
 // stale worker's corrective unload can never wipe the manual load.
 func TestR2AutoFirstThenManual(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -304,6 +310,7 @@ func TestR2AutoFirstThenManual(t *testing.T) {
 // P1-6: a provisional loaded row during an active reservation never
 // promotes everLoaded/desiredLoaded; only the settled refresh counts.
 func TestR2BackendFirstLoad(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T, loadFn func(id string) error) (*Library, *fakeCrashBackend, *fakeCrashTimerFactory, chan struct{}, chan struct{}) {
 		t.Helper()
 		clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
@@ -414,6 +421,7 @@ func TestR2BackendFirstLoad(t *testing.T) {
 // P1-8: nested fence refcount blocks observation/scheduling/launch until
 // the outermost release, which reconciles from a fresh snapshot.
 func TestR2TuneAndRollbackFence(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))

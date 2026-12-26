@@ -255,6 +255,7 @@ func newTestModelSessions(fake *modelSessionFake) *CodexModelSessions {
 }
 
 func TestCodexModelSessionsKeepOneThreadPerSession(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -299,6 +300,7 @@ func TestCodexModelSessionsKeepOneThreadPerSession(t *testing.T) {
 }
 
 func TestCodexModelSessionsReportABusyThread(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -322,6 +324,7 @@ func TestCodexModelSessionsReportABusyThread(t *testing.T) {
 }
 
 func TestCodexModelSessionsRetireLargeAndFailedThreads(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	sessions.MaxInputTokens = 5000
@@ -349,6 +352,7 @@ func TestCodexModelSessionsRetireLargeAndFailedThreads(t *testing.T) {
 }
 
 func TestCodexModelSessionsRestartAfterIdleAndExit(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	sessions.Idle = 20 * time.Millisecond
@@ -395,6 +399,7 @@ func TestCodexModelSessionsRestartAfterIdleAndExit(t *testing.T) {
 }
 
 func TestCodexModelSessionsDeclineServerRequestsAndInterruptOnCancel(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -479,6 +484,7 @@ func TestCodexModelSessionsLogARetryingAndUnfinishedTurn(t *testing.T) {
 }
 
 func TestCodexModelSessionsInterruptAReplyPastItsOutputLimit(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -509,6 +515,7 @@ func TestCodexModelSessionsInterruptAReplyPastItsOutputLimit(t *testing.T) {
 // can stream whitespace until its output limit; with no cap it is stopped
 // after a run of codexModelBlankRun.
 func TestCodexModelSessionsInterruptAReplyStuckOnWhitespace(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -530,6 +537,7 @@ func TestCodexModelSessionsInterruptAReplyStuckOnWhitespace(t *testing.T) {
 // Whitespace between content resets the run, so a reply with shorter runs
 // finishes.
 func TestCodexModelSessionsKeepAReplyWithShortWhitespaceRuns(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -544,6 +552,7 @@ func TestCodexModelSessionsKeepAReplyWithShortWhitespaceRuns(t *testing.T) {
 }
 
 func TestCodexModelSessionsReturnWhatATimedOutTurnStreamed(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -561,6 +570,7 @@ func TestCodexModelSessionsReturnWhatATimedOutTurnStreamed(t *testing.T) {
 }
 
 func TestTruncateBytesKeepsWholeRunes(t *testing.T) {
+	t.Parallel()
 	if got := truncateBytes("abあい", 4); got != "ab" {
 		t.Fatalf("truncateBytes %q", got)
 	}
@@ -570,6 +580,7 @@ func TestTruncateBytesKeepsWholeRunes(t *testing.T) {
 }
 
 func TestCodexModelSessionsPreserveUsageAcrossFailuresAndFallbacks(t *testing.T) {
+	t.Parallel()
 	liveCamelUsage := map[string]any{
 		"inputTokens":           int64(1200),
 		"cachedInputTokens":     int64(800),
@@ -757,6 +768,7 @@ func TestCodexModelSessionsPreserveUsageAcrossFailuresAndFallbacks(t *testing.T)
 // descendant holds stdout open past leader exit it must SIGKILL the process
 // tree, close stdout so readLoop exits, and still release process ownership.
 func TestCodexModelServerReleasesProcessOwnershipAndKillsLingeringStdout(t *testing.T) {
+	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -831,6 +843,7 @@ func TestCodexModelServerReleasesProcessOwnershipAndKillsLingeringStdout(t *test
 // Regression test for DN-05 (3): slow app-server startup must not hold s.mu,
 // allowing concurrent callers to cancel promptly and Close() to abort startup.
 func TestCodexModelSessionsSlowStartHonorsConcurrentCancelAndClose(t *testing.T) {
+	t.Parallel()
 	t.Run("concurrent waiter cancels immediately while starter succeeds", func(t *testing.T) {
 		fake := newModelSessionFake()
 		startEntered := make(chan struct{}, 1)
@@ -952,6 +965,7 @@ func TestCodexModelSessionsSlowStartHonorsConcurrentCancelAndClose(t *testing.T)
 // Regression test for DN-05 (4): s.threads must be bounded by MaxThreads (LRU
 // eviction) and per-thread idle TTL, asynchronously unsubscribing evicted threads.
 func TestCodexModelSessionsEvictThreadsByLRUAndTTL(t *testing.T) {
+	t.Parallel()
 	t.Run("LRU eviction caps resident threads and unsubscribes victim", func(t *testing.T) {
 		fake := newModelSessionFake()
 		sessions := newTestModelSessions(fake)
@@ -1051,6 +1065,7 @@ func TestCodexModelSessionsEvictThreadsByLRUAndTTL(t *testing.T) {
 }
 
 func TestCodexModelSessionsCancelAtTurnEndRetiresThread(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -1086,6 +1101,7 @@ func TestCodexModelSessionsCancelAtTurnEndRetiresThread(t *testing.T) {
 }
 
 func TestCodexModelSessionsBlockedOnDeltaDoesNotDeadlockReadLoopOrInterrupt(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -1175,6 +1191,7 @@ func TestCodexModelSessionsBlockedOnDeltaDoesNotDeadlockReadLoopOrInterrupt(t *t
 }
 
 func TestCodexModelSessionsCoalescesDeltasUnderBackpressureWithoutGaps(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -1276,6 +1293,7 @@ func TestCodexModelSessionsCoalescesDeltasUnderBackpressureWithoutGaps(t *testin
 }
 
 func TestCodexModelTurnTakePendingDeltaSlicesUTF8BoundariesAndAbortsOnOverflow(t *testing.T) {
+	t.Parallel()
 	turn := &codexModelTurn{
 		done:        make(chan struct{}),
 		overflow:    make(chan struct{}),
@@ -1328,6 +1346,7 @@ func TestCodexModelTurnTakePendingDeltaSlicesUTF8BoundariesAndAbortsOnOverflow(t
 }
 
 func TestCodexModelSessionsCancelJoinsDeltaSenderBeforeReturn(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -1406,6 +1425,7 @@ func TestCodexModelSessionsCancelJoinsDeltaSenderBeforeReturn(t *testing.T) {
 }
 
 func TestCodexModelSessionsRetireReplyOverMaxBuffer(t *testing.T) {
+	t.Parallel()
 	fake := newModelSessionFake()
 	sessions := newTestModelSessions(fake)
 	defer sessions.Close()
@@ -1436,6 +1456,7 @@ func TestCodexModelSessionsRetireReplyOverMaxBuffer(t *testing.T) {
 }
 
 func TestCodexModelServerRunTurnPreservesCompletedTurnOnImmediateEOF(t *testing.T) {
+	t.Parallel()
 	for i := range 50 {
 		fake := newModelSessionFake()
 		fake.script(modelSessionTurn{

@@ -17,6 +17,7 @@ import (
 )
 
 func TestRunContextBudget(t *testing.T) {
+	t.Parallel()
 	parent, cancelParent := context.WithCancel(context.Background())
 	unbounded, cancelUnbounded := budgetContext(parent, 0)
 	defer cancelUnbounded()
@@ -65,6 +66,7 @@ func scanAll(reader io.Reader) ([]string, error) {
 }
 
 func TestFrameScannerRoundTripsFrameSizes(t *testing.T) {
+	t.Parallel()
 	for _, size := range []int{0, 1, 65535, 65536, 65537, 12 << 20} {
 		body := strings.Repeat("a", size)
 		frames, err := scanAll(strings.NewReader(body + "\r\nfinal"))
@@ -81,6 +83,7 @@ func TestFrameScannerRoundTripsFrameSizes(t *testing.T) {
 }
 
 func TestFrameScannerRejectsOversizedFrameForGood(t *testing.T) {
+	t.Parallel()
 	input := io.MultiReader(strings.NewReader(strings.Repeat("x", frameLimit)), strings.NewReader("!\nnext\n"))
 	scanner := newFrameScanner(input)
 	if scanner.Scan() {
@@ -114,6 +117,7 @@ func (r *brokenReader) Read(p []byte) (int, error) {
 }
 
 func TestFrameScannerHidesPartialFrameOnReadError(t *testing.T) {
+	t.Parallel()
 	broken := errors.New("pipe broke")
 	scanner := newFrameScanner(&brokenReader{data: []byte("partial"), err: broken})
 	if scanner.Scan() {
@@ -146,6 +150,7 @@ func debugLogger(out io.Writer) *slog.Logger {
 }
 
 func TestDiagnosticLogRedactsAcrossWrites(t *testing.T) {
+	t.Parallel()
 	secret := "sk-" + strings.Repeat("Q", 30)
 	input := "fixture failure api_key=" + secret + "\n"
 	for split := 0; split <= len(input); split++ {
@@ -164,6 +169,7 @@ func TestDiagnosticLogRedactsAcrossWrites(t *testing.T) {
 }
 
 func TestDiagnosticLogDropsOverlongLine(t *testing.T) {
+	t.Parallel()
 	var out syncBuffer
 	writer := newDiagnosticLog(debugLogger(&out), claudeStderrPrefix)
 	_, _ = writer.Write(bytes.Repeat([]byte("Z"), diagnosticLineLimit))
@@ -181,6 +187,7 @@ func TestDiagnosticLogDropsOverlongLine(t *testing.T) {
 }
 
 func TestStderrTailKeepsLastBytes(t *testing.T) {
+	t.Parallel()
 	var forwarded bytes.Buffer
 	tail := newErrorTail(&forwarded, 17)
 	var all []byte
@@ -221,6 +228,7 @@ type shortWriter struct{ n int }
 func (w shortWriter) Write([]byte) (int, error) { return w.n, nil }
 
 func TestStderrTailRecordsOnlyAcceptedBytes(t *testing.T) {
+	t.Parallel()
 	tail := newErrorTail(shortWriter{n: 2}, 8)
 	if n, err := tail.Write([]byte("abcd")); n != 2 || !errors.Is(err, io.ErrShortWrite) || tail.Tail() != "ab" {
 		t.Fatalf("short write = %d, %v, %q", n, err, tail.Tail())
@@ -235,6 +243,7 @@ func TestStderrTailRecordsOnlyAcceptedBytes(t *testing.T) {
 }
 
 func TestStderrSuffix(t *testing.T) {
+	t.Parallel()
 	if got := withStderr("boom", "codex", "  "); got != "boom" {
 		t.Fatalf("empty tail = %q", got)
 	}
@@ -263,6 +272,7 @@ func (h *blockingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *blockingHandler) WithGroup(string) slog.Handler      { return h }
 
 func TestTimingQueueNeverBlocks(t *testing.T) {
+	t.Parallel()
 	handler := &blockingHandler{entered: make(chan string, 1), release: make(chan struct{})}
 	defer close(handler.release)
 	queue := newTimingQueue(1)
@@ -296,6 +306,7 @@ func (h *collectHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *collectHandler) WithGroup(string) slog.Handler      { return h }
 
 func TestTimingQueueFlushHandlesQueuedRecords(t *testing.T) {
+	t.Parallel()
 	queue := newTimingQueue(8)
 	// A flush with nothing queued returns.
 	queue.flush()
@@ -329,6 +340,7 @@ func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
 
 func TestTimingRecordShape(t *testing.T) {
+	t.Parallel()
 	handler := &captureHandler{records: make(chan slog.Record, 1)}
 	at := time.UnixMilli(1_700_000_000_123)
 	recordTiming(slog.New(handler), at, timingCodexTurnCompleted, "turn_id", "t1")
@@ -349,6 +361,7 @@ func TestTimingRecordShape(t *testing.T) {
 }
 
 func TestFailureDiagnosticsSanitized(t *testing.T) {
+	t.Parallel()
 	original := RuntimeFailureDiagnostics{Code: "private text", StatusCode: intPointer(429), Signal: "invalid", ExitCode: intPointer(3)}
 	sanitized := original.Sanitized()
 	if sanitized == nil || sanitized.Code != "" || sanitized.Signal != "" || *sanitized.StatusCode != 429 || *sanitized.ExitCode != 3 {
@@ -370,6 +383,7 @@ func TestFailureDiagnosticsSanitized(t *testing.T) {
 }
 
 func TestCodexErrorDiagnostics(t *testing.T) {
+	t.Parallel()
 	cases := map[string]RuntimeFailureDiagnostics{
 		`"usageLimitExceeded"`:                              {Code: "usageLimitExceeded"},
 		`{"httpConnectionFailed":{"httpStatusCode":429}}`:   {Code: "httpConnectionFailed", StatusCode: intPointer(429)},

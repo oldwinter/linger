@@ -17,6 +17,7 @@ import (
 )
 
 func TestBrowserSocketDirectoryFitsUnixLimitAndFollowsOperation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix socket path limit")
 	}
@@ -77,6 +78,7 @@ func TestBrowserSocketDirectoryFitsUnixLimitAndFollowsOperation(t *testing.T) {
 }
 
 func TestBrowserSocketDirectoryRetainedForUnknownChildCleanup(t *testing.T) {
+	t.Parallel()
 	for _, catalog := range []bool{false, true} {
 		t.Run(map[bool]string{false: "active", true: "catalog"}[catalog], func(t *testing.T) {
 			directory, err := os.MkdirTemp("", "linger-pw-retain-")
@@ -127,6 +129,7 @@ func TestBrowserSocketDirectoryRetainedForUnknownChildCleanup(t *testing.T) {
 }
 
 func TestBrowserSocketDirectoryRetainsFailedInitializationOwner(t *testing.T) {
+	t.Parallel()
 	// Every file exists, so installation checks pass, but the Node path cannot
 	// be executed: the discovery child fails after its owner was created.
 	tools := t.TempDir()
@@ -166,6 +169,7 @@ func TestBrowserSocketDirectoryRetainsFailedInitializationOwner(t *testing.T) {
 }
 
 func TestBrowserInitializationCleanFailureCanRetry(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +192,7 @@ func TestBrowserInitializationCleanFailureCanRetry(t *testing.T) {
 }
 
 func TestBrowserActiveInitializationFailureFollowsCleanupReceipt(t *testing.T) {
+	t.Parallel()
 	for _, unknown := range []bool{false, true} {
 		t.Run(map[bool]string{false: "confirmed", true: "unknown"}[unknown], func(t *testing.T) {
 			executable, err := os.Executable()
@@ -244,6 +249,7 @@ func browserPrivateTestDir(t *testing.T) string {
 }
 
 func TestAgentBrowserSessionCloseClearsUnknownAndRetryCloseEvictsPool(t *testing.T) {
+	t.Parallel()
 	proxy, err := openNativeCDPProxy("http://127.0.0.1:1")
 	if err != nil {
 		t.Fatal(err)

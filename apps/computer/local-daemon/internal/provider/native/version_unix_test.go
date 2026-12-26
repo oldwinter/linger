@@ -47,9 +47,9 @@ func TestProbeVersionWithDescendants(t *testing.T) {
 		// The delayed answer arrives after the leader exits, inside the pipe budget.
 		{"delayed answer", `(sleep 0.05; echo "fixture-cli 2.3.4") & echo "$$ $!" > "$RECEIPT"` + "\n", 0, 0, "2.3.4", false},
 		// A descendant holds the pipe open until the pipe budget expires.
-		{"answer, open pipe", `echo "fixture-cli 2.3.4"; ` + startPipeHolder + "\n", 0, 200 * time.Millisecond, "2.3.4", false},
-		{"banner, open pipe", `echo "starting plugins"; ` + startPipeHolder + "\n", 0, 200 * time.Millisecond, "", true},
-		{"no answer", startPipeHolder + " wait" + "\n", 150 * time.Millisecond, 0, "", false},
+		{"answer, open pipe", `echo "fixture-cli 2.3.4"; ` + startPipeHolder + "\n", 0, 80 * time.Millisecond, "2.3.4", false},
+		{"banner, open pipe", `echo "starting plugins"; ` + startPipeHolder + "\n", 0, 80 * time.Millisecond, "", true},
+		{"no answer", startPipeHolder + " wait" + "\n", 80 * time.Millisecond, 0, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

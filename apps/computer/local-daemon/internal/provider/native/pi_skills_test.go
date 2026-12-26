@@ -26,6 +26,7 @@ func piSkillHintForDescription(t *testing.T, content string) string {
 }
 
 func TestPiMinimalSkillIndexSharesHintBudget(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeSkill := func(name, description string) {
 		t.Helper()
@@ -79,6 +80,7 @@ func TestPiMinimalSkillIndexSharesHintBudget(t *testing.T) {
 }
 
 func TestPiSkillHintKeepsFirstSentenceRouting(t *testing.T) {
+	t.Parallel()
 	description := "Draft content that will be sent to a recipient, such as an email body or message, before it is shared. Use for writing outbound text."
 	hint := piSkillHintForDescription(t, "---\nname: canvas\ndescription: "+description+"\n---\n")
 	want := "Draft content that will be sent to a recipient, such as an email body or message, before it is shared"
@@ -88,6 +90,7 @@ func TestPiSkillHintKeepsFirstSentenceRouting(t *testing.T) {
 }
 
 func TestPiSkillHintCapsLongSentenceAtWordBoundary(t *testing.T) {
+	t.Parallel()
 	description := strings.TrimSpace(strings.Repeat("alpha ", 60))
 	hint := piSkillHintForDescription(t, "---\nname: long\ndescription: "+description+"\n---\n")
 	if want := strings.TrimSpace(strings.Repeat("alpha ", 26)); hint != want {
@@ -96,6 +99,7 @@ func TestPiSkillHintCapsLongSentenceAtWordBoundary(t *testing.T) {
 }
 
 func TestPiSkillHintKeepsUnspacedCJKAfterPrefix(t *testing.T) {
+	t.Parallel()
 	description := "PDF " + strings.Repeat("\u6587", 170)
 	hint := piSkillHintForDescription(t, "---\ndescription: "+description+"\n---\n")
 	if want := "PDF " + strings.Repeat("\u6587", 156); hint != want {
@@ -104,6 +108,7 @@ func TestPiSkillHintKeepsUnspacedCJKAfterPrefix(t *testing.T) {
 }
 
 func TestPiSkillHintKeepsWordEndingAtRuneLimit(t *testing.T) {
+	t.Parallel()
 	want := strings.Repeat("alpha ", 26) + "beta"
 	hint := piSkillHintForDescription(t, "---\ndescription: "+want+" gamma\n---\n")
 	if hint != want {
@@ -112,6 +117,7 @@ func TestPiSkillHintKeepsWordEndingAtRuneLimit(t *testing.T) {
 }
 
 func TestPiSkillHintHardCutsUnbrokenToken(t *testing.T) {
+	t.Parallel()
 	description := strings.Repeat("x", piSkillHintMaxRunes+40)
 	hint := piSkillHintForDescription(t, "---\nname: token\ndescription: "+description+"\n---\n")
 	if hint != description[:piSkillHintMaxRunes] {
@@ -120,6 +126,7 @@ func TestPiSkillHintHardCutsUnbrokenToken(t *testing.T) {
 }
 
 func TestPiSkillHintCJKPunctuation(t *testing.T) {
+	t.Parallel()
 	for description, want := range map[string]string{
 		"\u6574\u7406\u6587\u6863。\u5bfc\u51fa": "\u6574\u7406\u6587\u6863",
 		"Export \u6587\u6863！then share":        "Export \u6587\u6863",
@@ -134,6 +141,7 @@ func TestPiSkillHintCJKPunctuation(t *testing.T) {
 }
 
 func TestPiSkillHintCapsUnspacedCJKAt160Runes(t *testing.T) {
+	t.Parallel()
 	description := strings.Repeat("\u6587", 200) + "。\u5bfc\u51fa"
 	hint := piSkillHintForDescription(t, "---\ndescription: "+description+"\n---\n")
 	if want := strings.Repeat("\u6587", 160); hint != want {
@@ -142,6 +150,7 @@ func TestPiSkillHintCapsUnspacedCJKAt160Runes(t *testing.T) {
 }
 
 func TestPiSkillHintEmptyOrInvalidFrontmatterIsEmpty(t *testing.T) {
+	t.Parallel()
 	for name, content := range map[string]string{
 		"missing frontmatter":  "# Just a heading\n",
 		"empty description":    "---\nname: empty\ndescription: \"   \"\n---\n",
@@ -156,6 +165,7 @@ func TestPiSkillHintEmptyOrInvalidFrontmatterIsEmpty(t *testing.T) {
 }
 
 func TestPiSkillHintKeepsAbbreviationInsideSentence(t *testing.T) {
+	t.Parallel()
 	description := "Use for X, e.g. docs. Other."
 	hint := piSkillHintForDescription(t, "---\nname: abbrev\ndescription: "+description+"\n---\n")
 	want := "Use for X, e.g. docs"
@@ -165,6 +175,7 @@ func TestPiSkillHintKeepsAbbreviationInsideSentence(t *testing.T) {
 }
 
 func TestPiFirstSentenceEndRules(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"First one. Second one.":       "First one.",
 		"Use for X, e.g. docs. Other.": "Use for X, e.g. docs.",

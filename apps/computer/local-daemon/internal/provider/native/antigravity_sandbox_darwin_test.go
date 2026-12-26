@@ -15,6 +15,7 @@ import (
 )
 
 func TestAntigravityReadOnlySweepSeatbeltProfileOrdering(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "workspace")
 	hookDir := filepath.Join(root, "hooks")

@@ -29,6 +29,7 @@ console.log(JSON.stringify({result, log}));
 `
 
 func TestScriptGuardRefusesForbiddenInputInAJSEngine(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -80,6 +81,7 @@ func TestScriptGuardRefusesForbiddenInputInAJSEngine(t *testing.T) {
 // A paced script waits before each input and stops at its input limit, and
 // the inputs past it never reach the driver.
 func TestScriptGuardPacesInputsForTheComputersChrome(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -108,6 +110,7 @@ func TestScriptGuardPacesInputsForTheComputersChrome(t *testing.T) {
 // makes during that pause, beside an input it did not await, shows the page
 // before the input and is not returned; a read after the input is.
 func TestScriptGuardDropsAReadThatAnInputOverlaps(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -139,6 +142,7 @@ func TestScriptGuardDropsAReadThatAnInputOverlaps(t *testing.T) {
 // characters unless it names one, and one fixed wait lasts at most
 // scriptSleepLimit: pages are waited for with app.waitFor.
 func TestScriptGuardSpeedsTypingAndCapsWaits(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -168,6 +172,7 @@ func TestScriptGuardSpeedsTypingAndCapsWaits(t *testing.T) {
 // No script opens an app or URL, paced or not: launch_app's site checks hold,
 // and the key rule knows every app the script reaches.
 func TestScriptGuardRefusesLaunchApp(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -202,6 +207,7 @@ func TestScriptGuardRefusesLaunchApp(t *testing.T) {
 // In the user's everyday Chrome a script sends no shortcut, typed text or
 // unbound key; a plain key bound to an element and other input still go.
 func TestScriptGuardRefusesKeysForTheEverydayChrome(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -250,6 +256,7 @@ func TestScriptGuardRefusesKeysForTheEverydayChrome(t *testing.T) {
 }
 
 func TestScriptGuardEnforcesApprovedAppsAndBlocksReroutesInAJSEngine(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")

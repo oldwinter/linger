@@ -52,6 +52,7 @@ func (s *captureEventStream) Receive(_ context.Context) (protocol.Command, error
 func (s *captureEventStream) Close() error { return nil }
 
 func TestLocalSpeechFeatureGateAndHandlers(t *testing.T) {
+	t.Parallel()
 	stream := &captureEventStream{}
 	fake := &fakeLocalSpeechLibrary{
 		actAnswered: true,
@@ -157,6 +158,7 @@ func TestLocalSpeechFeatureGateAndHandlers(t *testing.T) {
 }
 
 func TestPublishLocalSpeechGatesForwardCompatEnginesAndRatings(t *testing.T) {
+	t.Parallel()
 	snapshot := wire.LocalSpeechSnapshot{
 		Available:  true,
 		ObservedAt: "2026-12-05T00:00:00Z",

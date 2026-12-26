@@ -11,6 +11,7 @@ import (
 )
 
 func TestPrepareBYORRuntimeHomeIsolatesAllFourRuntimesAndBlocksAmbientMCP(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	hostHome := t.TempDir()
 
@@ -151,6 +152,7 @@ func TestPrepareBYORRuntimeHomeIsolatesAllFourRuntimesAndBlocksAmbientMCP(t *tes
 }
 
 func TestApplyIsolatedVarsDeduplicatesCaseVariants(t *testing.T) {
+	t.Parallel()
 	base := map[string]string{
 		"Home":        "/host/home",
 		"UserProfile": "/host/profile",
@@ -172,6 +174,7 @@ func TestApplyIsolatedVarsDeduplicatesCaseVariants(t *testing.T) {
 }
 
 func TestBuildOpenCodeManagedConfigJSON(t *testing.T) {
+	t.Parallel()
 	t.Run("nil gateway preserves base lockdown without provider allowlist", func(t *testing.T) {
 		raw, err := BuildOpenCodeManagedConfigJSON(nil)
 		if err != nil {
@@ -232,6 +235,7 @@ func TestBuildOpenCodeManagedConfigJSON(t *testing.T) {
 }
 
 func TestPrepareBYORRuntimeHomeOpenCodeGatewaySkipsAndPurgesNativeAuth(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	hostHome := t.TempDir()
 
@@ -381,6 +385,7 @@ func TestPrepareBYORRuntimeHomeOpenCodeGatewaySkipsAndPurgesNativeAuth(t *testin
 }
 
 func TestPrepareBYORRuntimeHomeOpenCodeFailClosedAuthSuppressionVariants(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts BYORHomeOptions

@@ -73,6 +73,7 @@ func downloadSourceCommand(t *testing.T, action, preference string, expires time
 }
 
 func TestDownloadSourceCommandIgnoresAnExpiredRequest(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "runtime", "localmodels", "state")
 	regionPath := localmodels.InstallerRegionFile(stateDir)
@@ -92,6 +93,7 @@ func TestDownloadSourceCommandIgnoresAnExpiredRequest(t *testing.T) {
 }
 
 func TestDownloadSourceMutationsDoNotOverlap(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "runtime", "localmodels", "state")
 	regionPath := localmodels.InstallerRegionFile(stateDir)
@@ -138,6 +140,7 @@ func TestDownloadSourceMutationsDoNotOverlap(t *testing.T) {
 }
 
 func TestDownloadSourceCommandRejectsUnauthorizedCaller(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		runnerID     string

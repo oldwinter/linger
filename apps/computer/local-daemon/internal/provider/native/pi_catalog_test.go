@@ -8,6 +8,7 @@ import (
 )
 
 func TestProbePiProtocolAndModelsPreservesExitErrorAndStderr(t *testing.T) {
+	t.Parallel()
 	t.Run("exit_code_and_stderr", func(t *testing.T) {
 		inv := fixtureInvocation(t, "print", map[string]string{
 			"FIXTURE_STDERR": "error: unexpected argument; api_key=sk-secret-value\n",

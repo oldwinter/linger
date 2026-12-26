@@ -30,6 +30,7 @@ func (f *fakeComputerPermissions) ComputerPermission(ctx context.Context, action
 }
 
 func TestComputerPermissionCommandEchoesIdentityAndOutcome(t *testing.T) {
+	t.Parallel()
 	permissions := &fakeComputerPermissions{}
 	d := &Daemon{computerID: "computer", computerPermissions: permissions, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	expires := time.Now().Add(time.Minute).UTC().Truncate(time.Second)
@@ -117,6 +118,7 @@ func TestComputerPermissionCommandEchoesIdentityAndOutcome(t *testing.T) {
 }
 
 func TestComputerPermissionsCapabilityIsAlwaysAdvertised(t *testing.T) {
+	t.Parallel()
 	if got := (&Daemon{}).capabilities(); len(got) != 1 || got[0] != "computer_permissions" {
 		t.Fatalf("capabilities = %v", got)
 	}

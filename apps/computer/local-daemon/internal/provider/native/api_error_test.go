@@ -6,6 +6,7 @@ import (
 )
 
 func TestParseStructuredAPIErrorVariants(t *testing.T) {
+	t.Parallel()
 	statusEqual := func(a, b *int) bool {
 		if a == nil || b == nil {
 			return a == b
@@ -151,6 +152,7 @@ func TestParseStructuredAPIErrorVariants(t *testing.T) {
 }
 
 func TestClassifyStructuredAPIErrorMappings(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		apiErr   StructuredAPIError
@@ -285,6 +287,7 @@ func TestClassifyStructuredAPIErrorMappings(t *testing.T) {
 }
 
 func TestDecodeAPIErrorData(t *testing.T) {
+	t.Parallel()
 	statusEqual := func(a, b *int) bool {
 		if a == nil || b == nil {
 			return a == b

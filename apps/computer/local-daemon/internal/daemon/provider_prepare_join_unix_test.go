@@ -54,7 +54,49 @@ func (r joinProviderResolver) Resolve(context.Context, protocol.Command, json.Ra
 // joinClaudeSession is the conversation a Claude prepare creates.
 const joinClaudeSession = "12345678-1234-4234-8234-123456789012"
 
+var (
+	joinScriptsOnce  sync.Once
+	joinScriptsDir   string
+	joinScriptsPaths map[string]string
+	joinScriptsErr   error
+)
+
+func cachedJoinScript(t *testing.T, runtime string) string {
+	t.Helper()
+	joinScriptsOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "linger-daemon-join-scripts-*")
+		if err != nil {
+			joinScriptsErr = err
+			return
+		}
+		joinScriptsDir = dir
+		daemonTestCleanups = append(daemonTestCleanups, func() { _ = os.RemoveAll(dir) })
+		joinScriptsPaths = make(map[string]string, 4)
+		for name, body := range map[string]string{
+			"codex":       joinCodexScript,
+			"claude":      joinClaudeScript,
+			"pi":          joinPiScript,
+			"antigravity": joinAntigravityScript,
+		} {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+				joinScriptsErr = err
+				return
+			}
+			joinScriptsPaths[name] = p
+		}
+	})
+	if joinScriptsErr != nil {
+		t.Fatal(joinScriptsErr)
+	}
+	return joinScriptsPaths[runtime]
+}
+
 func newJoinProviderFixture(t *testing.T, runtime string) joinProviderFixture {
+	return newJoinProviderFixtureWithContext(t, runtime, "context-1")
+}
+
+func newJoinProviderFixtureWithContext(t *testing.T, runtime, contextKey string) joinProviderFixture {
 	t.Helper()
 	root := t.TempDir()
 	sed, err := exec.LookPath("sed")
@@ -66,19 +108,7 @@ func newJoinProviderFixture(t *testing.T, runtime string) joinProviderFixture {
 		t.Fatal(err)
 	}
 	fixture := joinProviderFixture{launchLog: filepath.Join(root, "launches"), release: filepath.Join(root, "release"), pidFile: filepath.Join(root, "pid")}
-	script := filepath.Join(root, runtime)
-	fake := joinCodexScript
-	switch runtime {
-	case "claude":
-		fake = joinClaudeScript
-	case "pi":
-		fake = joinPiScript
-	case "antigravity":
-		fake = joinAntigravityScript
-	}
-	if err := os.WriteFile(script, []byte(fake), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script := cachedJoinScript(t, runtime)
 	environment := map[string]string{
 		"HOME": root, "CODEX_HOME": filepath.Join(root, ".codex"), "PI_CODING_AGENT_DIR": filepath.Join(root, "pi-agent"), "PATH": "/usr/bin:/bin",
 		"LAUNCH_LOG": fixture.launchLog, "RELEASE_GATE": fixture.release, "PID_FILE": fixture.pidFile,
@@ -87,7 +117,7 @@ func newJoinProviderFixture(t *testing.T, runtime string) joinProviderFixture {
 	spec := provider.OperationSpec{
 		OperationKind: "run.start", Provider: runtime, ExecutablePath: script, WorkingDirectory: root,
 		CodexVersion: "0.0.0-test", Environment: environment,
-		TenantID: "tenant-1", OwnerActorID: "owner-1", AgentID: "agent-1", ScopeID: "context-1",
+		TenantID: "tenant-1", OwnerActorID: "owner-1", AgentID: "agent-1", ScopeID: contextKey,
 		Timeout: 30 * time.Second,
 	}
 	switch runtime {
@@ -112,7 +142,7 @@ func newJoinProviderFixture(t *testing.T, runtime string) joinProviderFixture {
 		_ = os.WriteFile(fixture.release, nil, 0o600)
 		d.cancelProviderPrepares(providerPrepareAll, "test_cleanup")
 		// A run leaves its process parked in the process-wide table, which later tests would see.
-		_, _ = native.StopParkedResidentsForContext("context-1")
+		_, _ = native.StopParkedResidentsForContext(contextKey)
 		d.WaitForOperations()
 		// The Codex stop path queues its last diagnostics record into the
 		// Runtime home asynchronously; it must land before TempDir removal.
@@ -136,7 +166,7 @@ while read -r line; do
  thread/start|thread/resume)
    # An empty gate withholds the reply but keeps reading so EOF stops the server.
    [ -n "$RELEASE_GATE" ] || continue
-   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.05; done
+   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.01; done
    result='{"thread":{"id":"thread-1"}}' ;;
  turn/start)
    printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
@@ -183,7 +213,7 @@ while IFS= read -r line; do
  rid=$(printf '%s' "$line" | "$LINGER_TEST_SED" -n 's/.*"id":"\([^"]*\)".*/\1/p')
  case "$line" in
  *'"type":"get_state"'*)
-   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.05; done
+   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.01; done
    printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","isStreaming":false,"isCompacting":false,"pendingMessageCount":0,"model":{"provider":"localmodels-byok","id":"pi-test"}}}\n' "$rid" "$session_id" ;;
  *'"type":"prompt"'*)
    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$session_id" "$PWD" > "$session_dir/fixture_${session_id}.jsonl"
@@ -210,7 +240,7 @@ while IFS= read -r line; do
  initialize)
    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}\n' "$id" ;;
  session/list)
-   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.05; done
+   while [ ! -f "$RELEASE_GATE" ]; do "$LINGER_TEST_SLEEP" 0.01; done
    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[]}}\n' "$id" ;;
  session/new|session/resume)
    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-session-1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-pro"},{"id":"thought_level","category":"thought_level","currentValue":"low"}]}}\n' "$id" ;;
@@ -427,7 +457,9 @@ func TestProviderPrepareJoinedStartCancelWhileJoiningEmitsOneTerminal(t *testing
 func TestProviderPrepareRepeatedHintsReuseTheParkedProcess(t *testing.T) {
 	for _, runtime := range []string{"codex", "claude", "pi", "antigravity"} {
 		t.Run(runtime, func(t *testing.T) {
-			fixture := newJoinProviderFixture(t, runtime)
+			t.Parallel()
+			contextKey := "context-hints-" + runtime
+			fixture := newJoinProviderFixtureWithContext(t, runtime, contextKey)
 			d := fixture.daemon
 			var resolveMu sync.Mutex
 			resolveCalls := 0
@@ -437,6 +469,7 @@ func TestProviderPrepareRepeatedHintsReuseTheParkedProcess(t *testing.T) {
 			}
 			prepare := func(prepareID string) string {
 				command := providerPrepareCommand(prepareID)
+				command.ExecutionContextKey = contextKey
 				command.RuntimeType = runtime
 				if runtime == "antigravity" {
 					command.Payload = mustJSON(map[string]any{
@@ -487,13 +520,16 @@ func TestProviderPrepareRepeatedHintsReuseTheParkedProcess(t *testing.T) {
 func TestProviderPrepareRepeatedPresenceHeartbeatsRenewPrestartIdle(t *testing.T) {
 	for _, runtime := range []string{"codex", "antigravity"} {
 		t.Run(runtime, func(t *testing.T) {
-			fixture := newJoinProviderFixture(t, runtime)
+			t.Parallel()
+			contextKey := "context-heartbeat-" + runtime
+			fixture := newJoinProviderFixtureWithContext(t, runtime, contextKey)
 			d := fixture.daemon
 			if err := os.WriteFile(fixture.release, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			prepare := func(prepareID string) string {
 				command := providerPrepareCommand(prepareID)
+				command.ExecutionContextKey = contextKey
 				command.RuntimeType = runtime
 				if runtime == "antigravity" {
 					command.Payload = mustJSON(map[string]any{
@@ -512,10 +548,10 @@ func TestProviderPrepareRepeatedPresenceHeartbeatsRenewPrestartIdle(t *testing.T
 			if outcome := prepare("prepare-initial"); outcome != "ready" {
 				t.Fatalf("initial prepare = %s, want ready", outcome)
 			}
-			if !native.ContextHasParkedResident("context-1") {
+			if !native.ContextHasParkedResident(contextKey) {
 				t.Fatal("initial prepare did not park a resident")
 			}
-			seq1 := native.PrestartIdleSeqForContext("context-1")
+			seq1 := native.PrestartIdleSeqForContext(contextKey)
 			if seq1 != 1 {
 				t.Fatalf("initial prestart idle seq = %d, want 1", seq1)
 			}
@@ -525,17 +561,17 @@ func TestProviderPrepareRepeatedPresenceHeartbeatsRenewPrestartIdle(t *testing.T
 			}
 
 			// Read-only ContextHasParkedResident must not mutate the idle generation.
-			if !native.ContextHasParkedResident("context-1") {
+			if !native.ContextHasParkedResident(contextKey) {
 				t.Fatal("parked prestart disappeared")
 			}
-			if got := native.PrestartIdleSeqForContext("context-1"); got != seq1 {
+			if got := native.PrestartIdleSeqForContext(contextKey); got != seq1 {
 				t.Fatalf("read-only ContextHasParkedResident changed idle seq from %d to %d", seq1, got)
 			}
 
 			if outcome := prepare("prepare-heartbeat-1"); outcome != "already_ready" {
 				t.Fatalf("heartbeat 1 = %s, want already_ready", outcome)
 			}
-			seq2 := native.PrestartIdleSeqForContext("context-1")
+			seq2 := native.PrestartIdleSeqForContext(contextKey)
 			if seq2 <= seq1 {
 				t.Fatalf("heartbeat 1 idle seq = %d, want > %d", seq2, seq1)
 			}
@@ -543,7 +579,7 @@ func TestProviderPrepareRepeatedPresenceHeartbeatsRenewPrestartIdle(t *testing.T
 			if outcome := prepare("prepare-heartbeat-2"); outcome != "already_ready" {
 				t.Fatalf("heartbeat 2 = %s, want already_ready", outcome)
 			}
-			seq3 := native.PrestartIdleSeqForContext("context-1")
+			seq3 := native.PrestartIdleSeqForContext(contextKey)
 			if seq3 <= seq2 {
 				t.Fatalf("heartbeat 2 idle seq = %d, want > %d", seq3, seq2)
 			}
@@ -678,7 +714,7 @@ func TestProviderPrepareAdoptedByRunWithoutMCPProxies(t *testing.T) {
 // parked: no Web heartbeat decides its lifetime.
 func TestProviderPreparedProcessOutlivesPresence(t *testing.T) {
 	fixture := newJoinProviderFixture(t, "codex")
-	spawns, resumes := joinPrepareThenRun(t, fixture, 300*time.Millisecond)
+	spawns, resumes := joinPrepareThenRun(t, fixture, 80*time.Millisecond)
 	if spawns != 1 || resumes != 1 {
 		t.Fatalf("spawns=%d resumes=%d, want the prepared process adopted", spawns, resumes)
 	}
@@ -872,14 +908,8 @@ func newCrossRuntimeJoinFixture(t *testing.T, contextKey, codexRelease string) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	codexScript := filepath.Join(root, "codex")
-	agyScript := filepath.Join(root, "antigravity")
-	if err := os.WriteFile(codexScript, []byte(joinCodexScript), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(agyScript, []byte(joinAntigravityScript), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	codexScript := cachedJoinScript(t, "codex")
+	agyScript := cachedJoinScript(t, "antigravity")
 	codexLaunchLog = filepath.Join(root, "codex-launches")
 	agyLaunchLog = filepath.Join(root, "agy-launches")
 	agyRelease = filepath.Join(root, "agy-release")
@@ -976,6 +1006,7 @@ func TestProviderPrepareCrossRuntimeSwitchReplacesParkedAndInFlightResidents(t *
 	}
 
 	t.Run("parked_codex_replaced_by_antigravity_and_same_runtime_renews_idle", func(t *testing.T) {
+		t.Parallel()
 		const contextKey = "context-cross-parked"
 		codexRelease := filepath.Join(t.TempDir(), "codex-release")
 		d, stream, codexLog, agyLog, agyRelease, codexPIDFile := newCrossRuntimeJoinFixture(t, contextKey, codexRelease)
@@ -1038,6 +1069,7 @@ func TestProviderPrepareCrossRuntimeSwitchReplacesParkedAndInFlightResidents(t *
 	})
 
 	t.Run("inflight_codex_prepare_canceled_by_antigravity_prepare", func(t *testing.T) {
+		t.Parallel()
 		const contextKey = "context-cross-inflight"
 		d, stream, codexLog, agyLog, agyRelease, codexPIDFile := newCrossRuntimeJoinFixture(t, contextKey, "")
 		if err := os.WriteFile(agyRelease, nil, 0o600); err != nil {

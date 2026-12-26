@@ -36,6 +36,7 @@ func fixedHostMemory(pressure string, totalGB, availGB, swapGB int64) func() hos
 }
 
 func TestHealthNeverScansProcessTable(t *testing.T) {
+	t.Parallel()
 	var scanCalls atomic.Int32
 	svc := NewService(Dependencies{
 		StateDirectory:   t.TempDir(),
@@ -74,6 +75,7 @@ func TestHealthNeverScansProcessTable(t *testing.T) {
 }
 
 func TestFourTierAttributionAndStrictIsolation(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	worktreeDir := filepath.Join(stateDir, "task-workspaces", "repo-a", "workitem_42", "wt")
 	if err := os.MkdirAll(worktreeDir, 0o755); err != nil {
@@ -224,6 +226,7 @@ func TestFourTierAttributionAndStrictIsolation(t *testing.T) {
 }
 
 func TestForeignLiveDaemonProtected(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_200, 0)
 	startNS := now.Add(-30 * time.Second).UnixNano()
 	rawProcs := []rawOSProcess{
@@ -268,6 +271,7 @@ func TestForeignLiveDaemonProtected(t *testing.T) {
 }
 
 func TestActionSecurityWhitelistAndBirthTimeLock(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_300, 0)
 	startNS := now.Add(-15 * time.Second).UnixNano()
 	var signaledMu sync.Mutex
@@ -351,6 +355,7 @@ func TestActionSecurityWhitelistAndBirthTimeLock(t *testing.T) {
 }
 
 func TestPolicyPersistenceAndLiveHooks(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var (
 		guardMode      string
@@ -417,6 +422,7 @@ func TestPolicyPersistenceAndLiveHooks(t *testing.T) {
 }
 
 func TestOneClickReliefRespectsActiveOperations(t *testing.T) {
+	t.Parallel()
 	var unloadCalls atomic.Int32
 	var evictCalls atomic.Int32
 	active := true
@@ -481,6 +487,7 @@ func flattenNodes(roots []ProcessNode) map[int]*ProcessNode {
 }
 
 func TestReusedResidentProtectedAcrossSnapshotReapReliefAndStaleStop(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_001_000, 0)
 	startNS := now.Add(-60 * time.Second).UnixNano()
 
@@ -590,6 +597,7 @@ func TestReusedResidentProtectedAcrossSnapshotReapReliefAndStaleStop(t *testing.
 }
 
 func TestPathCorrelationAndPGIDHintNeverKillableOrReaped(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	wtDir := filepath.Join(stateDir, "task-workspaces", "repo-x", "workitem_77", "wt")
 	if err := os.MkdirAll(wtDir, 0o755); err != nil {
@@ -664,6 +672,7 @@ func TestPathCorrelationAndPGIDHintNeverKillableOrReaped(t *testing.T) {
 }
 
 func TestCommandSummaryTokenAwareRedaction(t *testing.T) {
+	t.Parallel()
 	svc := NewService(Dependencies{StateDirectory: t.TempDir(), DaemonPID: 500})
 	svc.homeDir = "/Users/alice"
 
@@ -709,6 +718,7 @@ func TestCommandSummaryTokenAwareRedaction(t *testing.T) {
 }
 
 func TestForeignDaemonProtectedWhenMissingFromSingleScan(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_003_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 
@@ -762,6 +772,7 @@ func TestForeignDaemonProtectedWhenMissingFromSingleScan(t *testing.T) {
 }
 
 func TestStartTimeNSSerializesAsExactDecimalStringBeyondMaxSafeInt(t *testing.T) {
+	t.Parallel()
 	const realStartNS int64 = 1797331200123456789 // > JS Number.MAX_SAFE_INTEGER
 	now := time.Unix(0, realStartNS).Add(10 * time.Second)
 	signaled := map[int]bool{}
@@ -821,6 +832,7 @@ func TestStartTimeNSSerializesAsExactDecimalStringBeyondMaxSafeInt(t *testing.T)
 }
 
 func TestFailedAndPartialActionsReportTruthfulCountsAndPreserveOrphanCache(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_004_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	exited := map[int]bool{}
@@ -870,6 +882,7 @@ func TestFailedAndPartialActionsReportTruthfulCountsAndPreserveOrphanCache(t *te
 }
 
 func TestPolicyValidationRoundsBeforeWarnCritComparison(t *testing.T) {
+	t.Parallel()
 	bad := DefaultPolicy()
 	bad.SwapWarningGB = 4.01
 	bad.SwapCriticalGB = 4.04
@@ -887,6 +900,7 @@ func TestPolicyValidationRoundsBeforeWarnCritComparison(t *testing.T) {
 }
 
 func TestHealthTracksAndPrunesOrphansWithoutFullHostScan(t *testing.T) {
+	t.Parallel()
 	var scanCalls atomic.Int32
 	alive := true
 	const startNS int64 = 1797331200000000001
@@ -919,6 +933,7 @@ func TestHealthTracksAndPrunesOrphansWithoutFullHostScan(t *testing.T) {
 }
 
 func TestSnapshotExtraPIDMetricsAndMissingPolicyPreservesEnvDefault(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_005_000, 0)
 	startNS := now.Add(-10 * time.Second).UnixNano()
 	var childGuardCalls []string
@@ -978,6 +993,7 @@ func TestSnapshotExtraPIDMetricsAndMissingPolicyPreservesEnvDefault(t *testing.T
 }
 
 func TestParkedResidentSubtreeForbiddenFromTreeKillAndOnlyEvictedViaTable(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_006_000, 0)
 	startNS := now.Add(-30 * time.Second).UnixNano()
 	var signaled []int
@@ -1072,6 +1088,7 @@ func TestParkedResidentSubtreeForbiddenFromTreeKillAndOnlyEvictedViaTable(t *tes
 }
 
 func TestCommandSummaryRedactsSensitiveURLAssignmentsAndInlineScripts(t *testing.T) {
+	t.Parallel()
 	svc := NewService(Dependencies{StateDirectory: t.TempDir(), DaemonPID: 500})
 	svc.homeDir = "/Users/alice"
 
@@ -1153,6 +1170,7 @@ func TestCommandSummaryRedactsSensitiveURLAssignmentsAndInlineScripts(t *testing
 }
 
 func TestAllAliveStopOrphanReapAndEvictNeverReportFalseConfirmedOrReclaimed(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_007_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 
@@ -1223,6 +1241,7 @@ func TestAllAliveStopOrphanReapAndEvictNeverReportFalseConfirmedOrReclaimed(t *t
 }
 
 func TestMissingOwnerPIDSkippedAndRescanDropsNewlyProtectedOrphan(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_008_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	scanCount := 0
@@ -1287,6 +1306,7 @@ func TestMissingOwnerPIDSkippedAndRescanDropsNewlyProtectedOrphan(t *testing.T) 
 }
 
 func TestOrphanCacheVerifiesStartTokenAndSurvivesGracePeriodSnapshot(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_009_000, 0)
 	startNS := now.Add(-15 * time.Second).UnixNano()
 	const validToken = "1700008985.000123"
@@ -1359,6 +1379,7 @@ func TestOrphanCacheVerifiesStartTokenAndSurvivesGracePeriodSnapshot(t *testing.
 }
 
 func TestExtraPIDMetricsAggregatesVerifiedSupervisorServiceTree(t *testing.T) {
+	t.Parallel()
 	t0 := time.Unix(1_700_010_000, 0)
 	curNow := t0
 	startNS := t0.Add(-60 * time.Second).UnixNano()
@@ -1421,6 +1442,7 @@ func TestExtraPIDMetricsAggregatesVerifiedSupervisorServiceTree(t *testing.T) {
 }
 
 func TestCustomThresholdsGovernNonNativeHostMemoryPressure(t *testing.T) {
+	t.Parallel()
 	const gib int64 = 1 << 30
 	// Linux/Windows fast memory snapshot without native kernel pressure:
 	// 7% available RAM (7 GiB / 100 GiB), 0 swap.
@@ -1460,6 +1482,7 @@ func TestCustomThresholdsGovernNonNativeHostMemoryPressure(t *testing.T) {
 }
 
 func TestBinaryNameExtractionAndRedaction(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_500, 0)
 	baseStartNS := now.Add(-5 * time.Second).UnixNano()
 	svc := NewService(Dependencies{

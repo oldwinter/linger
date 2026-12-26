@@ -27,6 +27,7 @@ func (r preAdmissionFailingResolver) Resolve(context.Context, protocol.Command, 
 }
 
 func TestPreAdmissionRuntimeExecutableReasons(t *testing.T) {
+	t.Parallel()
 	for err, want := range map[error]string{
 		provider.ErrRuntimeExecutableChanged:                     "runtime_executable_changed",
 		provider.ErrRuntimeExecutableUnavailable:                 "runtime_executable_unavailable",
@@ -39,6 +40,7 @@ func TestPreAdmissionRuntimeExecutableReasons(t *testing.T) {
 }
 
 func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *testing.T) {
+	t.Parallel()
 	for _, optIn := range []bool{false, true} {
 		name := "without_runtime_failure_detail"
 		if optIn {
@@ -123,6 +125,7 @@ func TestFinishFailurePopulatesStructuredFailureOnlyWhenOptedInAndApplicable(t *
 }
 
 func TestFinishFailureKeepsDedicatedAdmissionCodesWithoutStructuredExecutionFailure(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{operationCodeRunnerStopped, operationCodeRuntimeNotEnabled, cleanupUnconfirmedCode} {
 		t.Run(code, func(t *testing.T) {
 			stream := &fakeStream{}
@@ -166,6 +169,7 @@ func TestFinishFailureKeepsDedicatedAdmissionCodesWithoutStructuredExecutionFail
 }
 
 func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		optIn          bool
@@ -275,6 +279,7 @@ func TestFinishContextViewFailureStructuredFailureAndRetryableGuard(t *testing.T
 }
 
 func TestReplayRetainedEventsDowngradesFailureDetailForOlderServiceAndRetainsForNewer(t *testing.T) {
+	t.Parallel()
 	streamA := &fakeStream{}
 	d, err := newTestDaemon(t, Options{
 		ComputerID:    "computer-1",
@@ -396,6 +401,7 @@ func TestReplayRetainedEventsDowngradesFailureDetailForOlderServiceAndRetainsFor
 }
 
 func TestLedgerRetainsCanonicalFailureWhenRecordedDisconnectedOrOnOlderConnection(t *testing.T) {
+	t.Parallel()
 	oldStream := &fakeStream{}
 	d, err := newTestDaemon(t, Options{
 		ComputerID:    "computer-1",
@@ -556,6 +562,7 @@ func TestLedgerRetainsCanonicalFailureWhenRecordedDisconnectedOrOnOlderConnectio
 }
 
 func TestPreAdmissionOperationFailedMessageBoundsMatchEnvelopeSchema(t *testing.T) {
+	t.Parallel()
 	schemaBytes, err := os.ReadFile(runnerGatewayEnvelopeSchemaPath)
 	if err != nil {
 		t.Fatalf("read envelope schema: %v", err)
