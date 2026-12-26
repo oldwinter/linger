@@ -28522,12 +28522,101 @@ export interface components {
       seed: number;
       recommendedPalette: components["schemas"]["WrappedPaletteId"];
     };
+    WrappedDailyActivity: {
+      /** @description Local calendar date (YYYY-MM-DD). */
+      day: string;
+      totalEvents: number;
+      userMessages: number;
+      agentEvents: number;
+    };
+    WrappedFamilyShareBucket: {
+      /** @description Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period). */
+      start: string;
+      totalRuns: number;
+      /** Format: double */
+      local: number;
+      /** Format: double */
+      claude: number;
+      /** Format: double */
+      openai: number;
+      /** Format: double */
+      gemini: number;
+      /** Format: double */
+      other: number;
+    };
+    /**
+     * @description Canonical model family grouping for Story Deck charts.
+     * @enum {string}
+     */
+    WrappedModelFamily: "local" | "claude" | "openai" | "gemini" | "other";
+    WrappedMainModelDay: {
+      day: string;
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+    };
+    WrappedMainModelRank: {
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+      isLocal: boolean;
+      days: number;
+      runs: number;
+      /** Format: int64 */
+      tokens: number;
+    };
+    /**
+     * @description Hardware form factor for connected user devices.
+     * @enum {string}
+     */
+    WrappedDeviceKind: "laptop" | "desktop" | "server" | "mobile";
+    WrappedDevice: {
+      id: string;
+      label: string;
+      kind: components["schemas"]["WrappedDeviceKind"];
+      status: string;
+    };
+    WrappedAgentFlow: {
+      fromName: string;
+      toName: string;
+      count: number;
+    };
+    WrappedHighlightRoomDay: {
+      day: string;
+      count: number;
+    };
+    WrappedPeakWorkdaySegment: {
+      label: string;
+      /** Format: double */
+      hours: number;
+      count: number;
+    };
+    WrappedPeakWorkday: {
+      day: string;
+      /** Format: double */
+      agentHours: number;
+      totalEvents: number;
+      segments: components["schemas"]["WrappedPeakWorkdaySegment"][];
+    };
+    WrappedStoryData: {
+      dailyActivity: components["schemas"]["WrappedDailyActivity"][];
+      familyTimeline: components["schemas"]["WrappedFamilyShareBucket"][];
+      mainModelDays: components["schemas"]["WrappedMainModelDay"][];
+      mainModelRanking: components["schemas"]["WrappedMainModelRank"][];
+      devices: components["schemas"]["WrappedDevice"][];
+      agentFlows: components["schemas"]["WrappedAgentFlow"][];
+      highlightRoomDaily: components["schemas"]["WrappedHighlightRoomDay"][];
+      peakWorkday?: components["schemas"]["WrappedPeakWorkday"];
+      /** Format: int64 */
+      totalTokens: number;
+      /** Format: double */
+      estimatedCostUsd: number;
+    };
     WrappedSummaryResponse: {
       meta: components["schemas"]["WrappedMeta"];
       rhythm: components["schemas"]["WrappedRhythm"];
       crew: components["schemas"]["WrappedCrew"];
       localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
       fingerprint: components["schemas"]["WrappedFingerprint"];
+      story?: components["schemas"]["WrappedStoryData"];
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";

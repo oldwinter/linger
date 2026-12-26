@@ -15,6 +15,17 @@ const (
 	MinTZOffsetMinutes = -840
 	MaxTZOffsetMinutes = 840
 	MaxTimeZoneNameLen = 64
+
+	ModelFamilyLocal  = "local"
+	ModelFamilyClaude = "claude"
+	ModelFamilyOpenAI = "openai"
+	ModelFamilyGemini = "gemini"
+	ModelFamilyOther  = "other"
+
+	DeviceKindLaptop  = "laptop"
+	DeviceKindDesktop = "desktop"
+	DeviceKindServer  = "server"
+	DeviceKindMobile  = "mobile"
 )
 
 var (
@@ -129,14 +140,39 @@ type AutomationSummaryFact struct {
 	Count       int
 }
 
-// ModelUsageFact summarizes runs and tokens for a (provider, model) pair.
+// ModelUsageFact summarizes runs and tokens for a (bucket_day, provider, model) tuple.
+// BucketDay is optional (empty in unit tests that supply pre-aggregated totals).
 type ModelUsageFact struct {
-	Provider    string
-	Model       string
-	RunCount    int
-	LocalTokens int64
-	CloudTokens int64
-	TotalTokens int64
+	BucketDay             string // YYYY-MM-DD (optional)
+	Provider              string
+	Model                 string
+	RunCount              int
+	LocalTokens           int64
+	CloudTokens           int64
+	TotalTokens           int64
+	EstimatedCostMicroUSD int64
+}
+
+// DeviceFact records an enrolled computer or paired phone owned by the caller.
+type DeviceFact struct {
+	ID     string
+	Label  string
+	Kind   string // "laptop" | "desktop" | "server" | "mobile"
+	Status string // "online" | "offline"
+}
+
+// RoomDailyCountFact holds per-day message totals for the highlight conversation.
+type RoomDailyCountFact struct {
+	LocalDate string // YYYY-MM-DD
+	Count     int
+}
+
+// RunDurationFact holds aggregated agent run hours for a (local_date, label) slice.
+type RunDurationFact struct {
+	LocalDate string // YYYY-MM-DD
+	Label     string
+	Hours     float64
+	Count     int
 }
 
 // KnowledgeGrowthFacts captures new period-scoped knowledge records in the window.
@@ -174,6 +210,9 @@ type RawSnapshot struct {
 	Knowledge          KnowledgeGrowthFacts
 	EnabledSkillsCount int // Current point-in-time workspace config; excluded from historical period totals
 	Channels           []ChannelFact
+	Devices            []DeviceFact
+	HighlightRoomDaily []RoomDailyCountFact
+	RunDurations       []RunDurationFact
 }
 
 // Reader loads tenant-scoped raw facts from persistent storage.
@@ -334,6 +373,93 @@ type Fingerprint struct {
 	RecommendedPalette string
 }
 
+// DailyActivity records per-day event counts in local calendar dates.
+type DailyActivity struct {
+	Day          string
+	TotalEvents  int
+	UserMessages int
+	AgentEvents  int
+}
+
+// FamilyShareBucket records normalized model family shares for one period bucket.
+type FamilyShareBucket struct {
+	Start     string
+	TotalRuns int
+	Local     float64
+	Claude    float64
+	OpenAI    float64
+	Gemini    float64
+	Other     float64
+}
+
+// MainModelDay records the leading model on one local calendar day.
+type MainModelDay struct {
+	Day    string
+	Model  string
+	Family string
+}
+
+// MainModelRank summarizes one model's dominance across active days and runs.
+type MainModelRank struct {
+	Model   string
+	Family  string
+	IsLocal bool
+	Days    int
+	Runs    int
+	Tokens  int64
+}
+
+// Device identifies an enrolled computer or paired phone.
+type Device struct {
+	ID     string
+	Label  string
+	Kind   string
+	Status string
+}
+
+// AgentFlow records weighted collaboration flow between two agents.
+type AgentFlow struct {
+	FromName string
+	ToName   string
+	Count    int
+}
+
+// HighlightRoomDay records daily message volume for the highlight conversation.
+type HighlightRoomDay struct {
+	Day   string
+	Count int
+}
+
+// PeakWorkdaySegment records one thread/agent contribution on the peak day.
+type PeakWorkdaySegment struct {
+	Label string
+	Hours float64
+	Count int
+}
+
+// PeakWorkday captures the busiest day of autonomous agent execution.
+type PeakWorkday struct {
+	Day         string
+	AgentHours  float64
+	TotalEvents int
+	Segments    []PeakWorkdaySegment
+}
+
+// StoryData holds additive timeline, model-family, hardware, and flow series
+// powering Style 2 (Horizon Story) alongside Style 1 (5-Act Theater).
+type StoryData struct {
+	DailyActivity      []DailyActivity
+	FamilyTimeline     []FamilyShareBucket
+	MainModelDays      []MainModelDay
+	MainModelRanking   []MainModelRank
+	Devices            []Device
+	AgentFlows         []AgentFlow
+	HighlightRoomDaily []HighlightRoomDay
+	PeakWorkday        *PeakWorkday
+	TotalTokens        int64
+	EstimatedCostUsd   float64
+}
+
 // Summary is the complete domain response returned by Service.GetSummary.
 type Summary struct {
 	Meta          Meta
@@ -341,4 +467,5 @@ type Summary struct {
 	Crew          Crew
 	LocalAutonomy LocalAutonomy
 	Fingerprint   Fingerprint
+	Story         *StoryData
 }
