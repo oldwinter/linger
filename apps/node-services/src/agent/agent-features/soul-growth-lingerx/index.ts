@@ -1,6 +1,10 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
 
 export {
+  createSoulGrowthAuthorizationResolver,
+  type CreateSoulGrowthAuthorizationResolverOptions,
+} from "./authorization-resolver.js";
+export {
   SOUL_GROWTH_FEATURE_ID,
   canonicalSoulGrowthAgentId,
   createSoulGrowthFeature,
@@ -36,9 +40,11 @@ export {
   type SoulGrowthDueCheck,
   type SoulGrowthDueSkipReason,
   type SoulGrowthRegisteredAgent,
+  type SoulGrowthResolvedAgentMetadata,
   type SoulGrowthRunNowOutcome,
   type SoulGrowthRunNowResult,
   type SoulGrowthScopeOwnershipCheck,
+  type SoulGrowthScopeOwnershipDecision,
   type SoulGrowthServiceOptions,
   type SoulGrowthTickResult,
 } from "./service.js";
@@ -65,6 +71,7 @@ export {
   type SoulGrowthStateFile,
   type SoulGrowthStatusSnapshot,
   type SoulGrowthStoreOptions,
+  type UpsertRegisteredAgentOptions,
 } from "./store.js";
 export {
   EVOLVED_TRAITS_HEADING,

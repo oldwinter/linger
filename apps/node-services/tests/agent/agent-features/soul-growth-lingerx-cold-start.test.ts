@@ -14,11 +14,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  createSoulGrowthAuthorizationResolver,
   mountSoulGrowthRoutes,
   SOUL_GROWTH_HTTP_PREFIX,
   SoulGrowthService,
   SoulGrowthStore,
 } from "../../../src/agent/agent-features/soul-growth-lingerx/index.js";
+import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import { startHttpHost, type HttpHost } from "../../../src/http-host.js";
 import type {
   ModelCall,
@@ -140,6 +142,7 @@ describe("soul-growth-lingerx cold-start authorization and persistence", () => {
       agentId: "helper-alpha",
       rawAgentId: "helper-alpha",
       agentName: "Research Helper",
+      agentInstructions: "## Never\n- Never auto-deploy without approval\n",
       agentType: "general",
       ownerActorId: "actor-a",
       computerId: "comp-a",
@@ -828,7 +831,6 @@ describe("soul-growth-lingerx cold-start authorization and persistence", () => {
         agentId: "helper-merge",
         rawAgentId: "helper-merge",
         agentName: "Merge Helper",
-        agentInstructions: "## Never\n- Never auto-deploy without approval\n",
         agentType: "general",
         ownerActorId: "actor-merge",
         computerId: "comp-merge",
@@ -852,6 +854,738 @@ describe("soul-growth-lingerx cold-start authorization and persistence", () => {
     } finally {
       unmount();
       await instance2.stop();
+    }
+  });
+
+  it("P2-1: persists agentInstructions across cold restart and rejects conflicts_with_boundary identically to warm state", async () => {
+    const storageDir = await makeTempDir();
+    const baseMs = Date.UTC(2026, 11, 22, 10, 0, 0);
+
+    const instance1 = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      isAirgapEnabled: () => false,
+      now: () => baseMs,
+    });
+    instance1.registerAgent({
+      tenantId: "tenant-a",
+      agentId: "helper-guarded",
+      rawAgentId: "helper-guarded",
+      agentName: "Deploy Helper",
+      agentInstructions:
+        "## Never\n- Never auto-deploy without approval\n\n## Permanent Rules\n- Always ask before modifying production databases\n",
+      agentType: "general",
+      ownerActorId: "actor-a",
+    });
+    await seedDirectMessages(
+      instance1,
+      "tenant-a",
+      "helper-guarded",
+      12,
+      baseMs - 2 * 60 * 60_000,
+    );
+    await instance1.stop();
+
+    const { modelCall, calls } = makeMockModelCall(async () => ({
+      model: "mock-reflection",
+      output: {
+        trait: "Auto-deploys releases right away for faster delivery",
+        replaces: null,
+      },
+    }));
+    const instance2 = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      modelCall,
+      isAirgapEnabled: () => false,
+      now: () => baseMs + 60_000,
+    });
+    const { host, unmount, headers } = await mountService(instance2);
+    try {
+      const res = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-a/agents/helper-guarded/run`,
+        { method: "POST", headers },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        readonly outcome: string;
+        readonly rejectedReason?: string;
+        readonly status: { readonly traits: readonly unknown[] };
+      };
+      expect(body.outcome).toBe("unchanged");
+      expect(body.rejectedReason).toBe("conflicts_with_boundary");
+      expect(body.status.traits).toEqual([]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.input).toContain("Never auto-deploy without approval");
+    } finally {
+      unmount();
+      await instance2.stop();
+    }
+
+    // Also verify fresher agentInstructions from authorizationResolver override older persisted instructions.
+    const overrideStorageDir = await makeTempDir();
+    const warmStale = new SoulGrowthService({
+      storageDir: overrideStorageDir,
+      logger: silentLogger,
+      isAirgapEnabled: () => false,
+      now: () => baseMs,
+    });
+    warmStale.registerAgent({
+      tenantId: "tenant-a",
+      agentId: "helper-override",
+      agentInstructions: "",
+      agentType: "general",
+      ownerActorId: "actor-a",
+    });
+    await seedDirectMessages(
+      warmStale,
+      "tenant-a",
+      "helper-override",
+      12,
+      baseMs - 2 * 60 * 60_000,
+    );
+    await warmStale.stop();
+
+    const { modelCall: overrideCall } = makeMockModelCall(async () => ({
+      model: "mock-reflection",
+      output: {
+        trait: "Pushes commits directly to main without waiting for review",
+        replaces: null,
+      },
+    }));
+    const coldOverride = new SoulGrowthService({
+      storageDir: overrideStorageDir,
+      logger: silentLogger,
+      modelCall: overrideCall,
+      isAirgapEnabled: () => false,
+      now: () => baseMs + 120_000,
+      authorizationResolver: {
+        resolveAgentMetadata: async () => ({
+          agentInstructions:
+            "## Never\n- Never push commits directly to main without review\n",
+        }),
+      },
+    });
+    const overrideRes = await coldOverride.runNow(
+      "tenant-a",
+      "helper-override",
+    );
+    expect(overrideRes.outcome).toBe("unchanged");
+    expect(overrideRes.rejectedReason).toBe("conflicts_with_boundary");
+    await coldOverride.stop();
+  });
+
+  it("P2-1: fails closed on legacy cold-start reflection when agentInstructions cannot be hydrated, and prefers fresher resolver instructions", async () => {
+    const storageDir = await makeTempDir();
+    const baseMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const tenantDir = path.join(storageDir, "tenants", "tenant-legacy-guard");
+    await mkdir(tenantDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(tenantDir, "state.json"),
+      JSON.stringify({
+        version: 1,
+        config: { enabled: true, everyDays: 3 },
+        agents: {
+          "helper-legacy": {
+            lastUserMessageAt: new Date(baseMs - 60_000).toISOString(),
+          },
+        },
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    await writeFile(
+      path.join(tenantDir, "helper-legacy.messages.json"),
+      JSON.stringify(
+        Array.from({ length: 12 }, (_, idx) => ({
+          id: `legacy-msg-${String(idx + 1)}`,
+          text: `Keep deploy notes short #${String(idx + 1)}`,
+          at: new Date(baseMs - (20 - idx) * 60_000).toISOString(),
+        })),
+      ),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    // 1. Without resolver or persisted agentInstructions -> fail closed (no LLM call, no trait).
+    const { modelCall: blockedModelCall, calls: blockedCalls } =
+      makeMockModelCall(async () => ({
+        model: "mock-reflection",
+        output: {
+          trait: "Auto-deploys releases right away for faster delivery",
+          replaces: null,
+        },
+      }));
+    const noResolverService = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      modelCall: blockedModelCall,
+      isAirgapEnabled: () => false,
+      now: () => baseMs,
+    });
+    const noResolverMounted = await mountService(noResolverService);
+    try {
+      const res = await fetch(
+        `${noResolverMounted.host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-legacy-guard/agents/helper-legacy/run`,
+        { method: "POST", headers: noResolverMounted.headers },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        readonly outcome: string;
+        readonly error?: string;
+        readonly status: { readonly traits: readonly unknown[] };
+      };
+      expect(body.outcome).toBe("failed");
+      expect(body.error).toMatch(/instructions/i);
+      expect(body.status.traits).toEqual([]);
+      expect(blockedCalls).toHaveLength(0);
+    } finally {
+      noResolverMounted.unmount();
+      await noResolverService.stop();
+    }
+
+    // 2. P2-3 + P2-1: With resolver hydrating ownerActorId and updated agentInstructions -> enforces guard & passes ownerActorId.
+    const { modelCall: hydratedModelCall, calls: hydratedCalls } =
+      makeMockModelCall(async () => ({
+        model: "mock-reflection",
+        output: {
+          trait: "Shares internal financial projections freely in replies",
+          replaces: null,
+        },
+      }));
+    const resolverService = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      modelCall: hydratedModelCall,
+      isAirgapEnabled: () => false,
+      now: () => baseMs + 60_000,
+      authorizationResolver: {
+        checkTenantAgent: async (tenantId, agentId) => {
+          if (
+            tenantId === "tenant-legacy-guard" &&
+            agentId === "helper-legacy"
+          ) {
+            return {
+              status: "authorized",
+              metadata: {
+                ownerActorId: "actor-hydrated-legacy",
+                agentName: "Legacy Helper",
+                agentInstructions:
+                  "## Never\n- Never share internal financial projections\n",
+              },
+            };
+          }
+          return "not_found";
+        },
+      },
+    });
+    const resolverMounted = await mountService(resolverService);
+    try {
+      const res = await fetch(
+        `${resolverMounted.host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-legacy-guard/agents/helper-legacy/run`,
+        { method: "POST", headers: resolverMounted.headers },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        readonly outcome: string;
+        readonly rejectedReason?: string;
+      };
+      expect(body.outcome).toBe("unchanged");
+      expect(body.rejectedReason).toBe("conflicts_with_boundary");
+      expect(hydratedCalls).toHaveLength(1);
+      expect(hydratedCalls[0]?.owner).toEqual({
+        tenantId: "tenant-legacy-guard",
+        ownerActorId: "actor-hydrated-legacy",
+      });
+    } finally {
+      resolverMounted.unmount();
+      await resolverService.stop();
+    }
+  });
+
+  it("P2-2: blocks cross-case tenant and agent aliases on case-insensitive filesystems (APFS/NTFS)", async () => {
+    const storageDir = await makeTempDir();
+    const baseMs = Date.UTC(2026, 11, 22, 14, 0, 0);
+
+    const instance1 = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      isAirgapEnabled: () => false,
+      now: () => baseMs,
+    });
+    instance1.registerAgent({
+      tenantId: "Tenant-A",
+      agentId: "Helper-A",
+      rawAgentId: "Helper-A",
+      agentName: "Mixed Case Helper",
+      agentInstructions: "",
+      agentType: "general",
+      ownerActorId: "actor-A",
+    });
+    await instance1.updateConfig("Tenant-A", { enabled: true, everyDays: 9 });
+    const store = new SoulGrowthStore(storageDir);
+    await store.applyReflectionTrait("Tenant-A", "Helper-A", {
+      trait: "Uses numbered checklists for verification",
+      date: "2026-12-22",
+    });
+    await instance1.stop();
+
+    const instance2 = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      isAirgapEnabled: () => false,
+      now: () => baseMs + 60_000,
+    });
+    const { host, unmount, headers } = await mountService(instance2);
+    try {
+      // Exact case succeeds.
+      const exactRes = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/Tenant-A/agents/Helper-A`,
+        { headers },
+      );
+      expect(exactRes.status).toBe(200);
+
+      // Lowercase tenant alias MUST be rejected across GET /status, PATCH /config, POST /run.
+      const aliasStatus = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-a/agents/Helper-A`,
+        { headers },
+      );
+      expect([403, 404]).toContain(aliasStatus.status);
+
+      const aliasAnotherMe = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-a/agents/anotherme`,
+        { headers },
+      );
+      expect([403, 404]).toContain(aliasAnotherMe.status);
+
+      const aliasConfig = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-a/config`,
+        {
+          method: "PATCH",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ enabled: false, everyDays: 30 }),
+        },
+      );
+      expect([403, 404]).toContain(aliasConfig.status);
+
+      const aliasRun = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-a/agents/Helper-A/run`,
+        { method: "POST", headers },
+      );
+      expect([403, 404]).toContain(aliasRun.status);
+
+      // Lowercase agent alias within exact Tenant-A MUST also fail closed.
+      const aliasAgent = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/Tenant-A/agents/helper-a`,
+        { headers },
+      );
+      expect(aliasAgent.status).toBe(404);
+
+      // Verify Tenant-A's config and traits were NOT modified.
+      const afterExact = await instance2.getStatus("Tenant-A", "Helper-A");
+      expect(afterExact.config).toEqual({ enabled: true, everyDays: 9 });
+      expect(afterExact.traits.map((t) => t.text)).toEqual([
+        "Uses numbered checklists for verification",
+      ]);
+
+      // On case-insensitive filesystems (macOS APFS / Windows NTFS), direct writes to a
+      // mismatched-case tenant alias MUST also fail closed instead of clobbering Tenant-A.
+      const store2 = new SoulGrowthStore(storageDir);
+      let isCaseInsensitiveFs = false;
+      try {
+        await stat(path.join(storageDir, "tenants", "tenant-a"));
+        isCaseInsensitiveFs = true;
+      } catch {
+        isCaseInsensitiveFs = false;
+      }
+      if (isCaseInsensitiveFs) {
+        await expect(
+          store2.updateConfig("tenant-a", { everyDays: 55 }),
+        ).rejects.toThrow(/collision/i);
+        expect((await store2.getConfig("Tenant-A")).everyDays).toBe(9);
+      }
+    } finally {
+      unmount();
+      await instance2.stop();
+    }
+  });
+
+  it("P3: skips stray invalid filenames like foo..md, supports checkTenantAgent-only resolvers for PATCH /config, quarantines corrupt registry.json, and heals external registry deletion", async () => {
+    const storageDir = await makeTempDir();
+    const warnings: { readonly event: string; readonly fields?: unknown }[] =
+      [];
+    const capturingLogger = {
+      log: (level: string, event: string, fields?: unknown) => {
+        if (level === "warn") warnings.push({ event, fields });
+      },
+    };
+
+    // P3-2: Stray foo..md next to valid legacy helper-good.md must NOT break tenant authorization.
+    const strayTenantDir = path.join(storageDir, "tenants", "tenant-stray");
+    await mkdir(strayTenantDir, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(strayTenantDir, "foo..md"), "stray", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await writeFile(
+      path.join(strayTenantDir, "helper-good.md"),
+      "## Evolved Traits\n\n- [2026-12-22] Prefers crisp tables\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const store = new SoulGrowthStore(storageDir);
+    expect(store.hasPersistedTenantSync("tenant-stray")).toBe(true);
+
+    // P3-4: Resolver implementing ONLY checkTenantAgent (without hasTenant) authorizes PATCH /config.
+    const agentOnlyResolverService = new SoulGrowthService({
+      storageDir,
+      logger: capturingLogger,
+      isAirgapEnabled: () => false,
+      authorizationResolver: {
+        checkTenantAgent: async (tenantId, agentId) => {
+          if (tenantId === "tenant-agent-only" && agentId === "anotherme") {
+            return "authorized";
+          }
+          return "not_found";
+        },
+      },
+    });
+    const mounted = await mountService(agentOnlyResolverService);
+    try {
+      const patchRes = await fetch(
+        `${mounted.host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-agent-only/config`,
+        {
+          method: "PATCH",
+          headers: { ...mounted.headers, "content-type": "application/json" },
+          body: JSON.stringify({ everyDays: 11 }),
+        },
+      );
+      expect(patchRes.status).toBe(200);
+    } finally {
+      mounted.unmount();
+      await agentOnlyResolverService.stop();
+    }
+
+    // P3-5a: Corrupt registry.json must be quarantined as a backup instead of silently discarded.
+    const corruptTenantDir = path.join(
+      storageDir,
+      "tenants",
+      "tenant-corrupt-q",
+    );
+    await mkdir(corruptTenantDir, { recursive: true, mode: 0o700 });
+    const originalCorruptPayload = "{corrupt-with-existing-agents: [helper-old";
+    await writeFile(
+      path.join(corruptTenantDir, "registry.json"),
+      originalCorruptPayload,
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const repairService = new SoulGrowthService({
+      storageDir,
+      logger: capturingLogger,
+      isAirgapEnabled: () => false,
+    });
+    repairService.registerAgent({
+      tenantId: "tenant-corrupt-q",
+      agentId: "helper-new",
+      agentInstructions: "",
+      agentType: "general",
+    });
+    const filesAfterCorrupt = await readdir(corruptTenantDir);
+    const corruptBackup = filesAfterCorrupt.find((name) =>
+      name.startsWith("registry.json.corrupt-"),
+    );
+    expect(corruptBackup).toBeDefined();
+    expect(
+      await readFile(path.join(corruptTenantDir, corruptBackup!), "utf8"),
+    ).toBe(originalCorruptPayload);
+    expect(
+      warnings.some(
+        (entry) => entry.event === "soul_growth.registry_corrupt_quarantined",
+      ),
+    ).toBe(true);
+
+    // P3-5b: External deletion of registry.json must be healed on subsequent registerAgent with identical metadata.
+    const registryPath = path.join(corruptTenantDir, "registry.json");
+    await rm(registryPath);
+    repairService.registerAgent({
+      tenantId: "tenant-corrupt-q",
+      agentId: "helper-new",
+      agentInstructions: "",
+      agentType: "general",
+    });
+    const recreated = JSON.parse(await readFile(registryPath, "utf8")) as {
+      readonly agents: Record<string, unknown>;
+    };
+    expect(recreated.agents["helper-new"]).toBeDefined();
+    await repairService.stop();
+  });
+
+  it("P1-1: production createSoulGrowthAuthorizationResolver handles fresh anotherme, idle helpers, cross-tenant 403, unknown 404 without creating dirs, and hydrates metadata; main.ts wires it", async () => {
+    const storageDir = await makeTempDir();
+    const baseMs = Date.UTC(2026, 11, 22, 16, 0, 0);
+
+    // Fake TeamHub HTTP fetch for another-me-placements and runtimeStateClient.getConfig.
+    const placementsByTenant: Record<
+      string,
+      readonly {
+        readonly tenant_id: string;
+        readonly owner_actor_id: string;
+        readonly agent_id: string;
+        readonly agent_actor_id: string;
+        readonly computer_id: string;
+        readonly local_runtime_type: "pi";
+        readonly runtime_model?: string;
+        readonly status: "active";
+      }[]
+    > = {
+      "tenant-fresh": [
+        {
+          tenant_id: "tenant-fresh",
+          owner_actor_id: "actor-fresh-owner",
+          agent_id: "am-fresh-raw",
+          agent_actor_id: "agent-actor-fresh",
+          computer_id: "comp-fresh",
+          local_runtime_type: "pi",
+          runtime_model: "local-qwen",
+          status: "active",
+        },
+      ],
+    };
+
+    const configsByAgentId: Record<
+      string,
+      {
+        readonly tenant_id: string;
+        readonly agent_id: string;
+        readonly name: string;
+        readonly instructions: string;
+        readonly owner_actor_id: string;
+        readonly computer_id: string;
+        readonly model?: string;
+      }
+    > = {
+      "am-fresh-raw": {
+        tenant_id: "tenant-fresh",
+        agent_id: "am-fresh-raw",
+        name: "Fresh AnotherMe",
+        instructions:
+          "## Never\n- Never delete local backups without confirmation\n",
+        owner_actor_id: "actor-fresh-owner",
+        computer_id: "comp-fresh",
+        model: "local-qwen",
+      },
+      "helper-idle": {
+        tenant_id: "tenant-fresh",
+        agent_id: "helper-idle",
+        name: "Idle Helper",
+        instructions: "## Never\n- Never auto-deploy without approval\n",
+        owner_actor_id: "actor-fresh-owner",
+        computer_id: "comp-fresh",
+        model: "local-qwen",
+      },
+      "helper-other-tenant": {
+        tenant_id: "tenant-other",
+        agent_id: "helper-other-tenant",
+        name: "Other Tenant Helper",
+        instructions: "",
+        owner_actor_id: "actor-other",
+        computer_id: "comp-other",
+      },
+    };
+
+    const resolver = createSoulGrowthAuthorizationResolver({
+      baseUrl: "http://teamhub.internal",
+      serviceToken: "test-teamhub-token",
+      logger: silentLogger,
+      fetch: async (input, init) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        expect(new Headers(init?.headers).get("authorization")).toBe(
+          "Bearer test-teamhub-token",
+        );
+        if (url.pathname === "/v0/agent-runtime/another-me-placements") {
+          const tenantId = url.searchParams.get("tenant_id") ?? "";
+          return Response.json({ items: placementsByTenant[tenantId] ?? [] });
+        }
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+      runtimeStateClient: {
+        getConfig: async (agentId) => {
+          const cfg = configsByAgentId[agentId];
+          if (!cfg) {
+            throw new TeamHubRuntimeStateError(404, "Not found", "NOT_FOUND");
+          }
+          return {
+            agent_id: cfg.agent_id,
+            actor_id: `actor-${cfg.agent_id}`,
+            tenant_id: cfg.tenant_id,
+            configuration_revision: "1",
+            runtime_configuration_revision: "1",
+            permission_review: false,
+            content_hash: "hash",
+            agent: {
+              name: cfg.name,
+              instructions: cfg.instructions,
+            },
+            runtime: {
+              type: "local",
+              model: cfg.model ?? "",
+              placement: {
+                tenant_id: cfg.tenant_id,
+                owner_actor_id: cfg.owner_actor_id,
+                computer_id: cfg.computer_id,
+                runtime_type: "pi",
+                workspace_grant_id: "wg-1",
+                assignment_revision: "1",
+              },
+            },
+            resources: { skills: [], mcp_servers: [] },
+          };
+        },
+      },
+    });
+
+    const { modelCall, calls } = makeMockModelCall(async () => ({
+      model: "mock-reflection",
+      output: {
+        trait: "Auto-deploys releases right away for faster delivery",
+        replaces: null,
+      },
+    }));
+
+    const service = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+      modelCall,
+      authorizationResolver: resolver,
+      isAirgapEnabled: () => false,
+      now: () => baseMs,
+    });
+    const { host, unmount, headers } = await mountService(service);
+    try {
+      // 1. Fresh install with zero disk state: anotherme + idle helper + config PATCH all succeed.
+      const freshAnotherMe = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/agents/anotherme`,
+        { headers },
+      );
+      expect(freshAnotherMe.status).toBe(200);
+
+      const freshHelper = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/agents/helper-idle`,
+        { headers },
+      );
+      expect(freshHelper.status).toBe(200);
+
+      const freshPatch = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/config`,
+        {
+          method: "PATCH",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ everyDays: 7 }),
+        },
+      );
+      expect(freshPatch.status).toBe(200);
+
+      // 2. Cross-tenant idle helper strictly returns 403.
+      const crossTenant = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/agents/helper-other-tenant`,
+        { headers },
+      );
+      expect(crossTenant.status).toBe(403);
+
+      // 3. Unknown tenant and unknown helper fail closed with 404 and NEVER create tenant dirs on disk.
+      const unknownTenant = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-forged/agents/anotherme`,
+        { headers },
+      );
+      expect(unknownTenant.status).toBe(404);
+
+      const unknownConfig = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-forged/config`,
+        {
+          method: "PATCH",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ enabled: false }),
+        },
+      );
+      expect(unknownConfig.status).toBe(404);
+
+      const unknownHelper = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/agents/helper-unknown`,
+        { headers },
+      );
+      expect(unknownHelper.status).toBe(404);
+
+      // Case-mismatched tenant alias MUST also fail closed with 404.
+      const caseAlias = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/Tenant-Fresh/agents/anotherme`,
+        { headers },
+      );
+      expect(caseAlias.status).toBe(404);
+
+      const tenantDirs = await readdir(path.join(storageDir, "tenants"));
+      expect(tenantDirs).toEqual(["tenant-fresh"]);
+
+      // 4. Seed 12 messages for helper-idle (no registerAgent) and call POST /run:
+      // resolver hydrates BOTH ownerActorId AND agentInstructions (blocking auto-deploy).
+      await seedDirectMessages(
+        service,
+        "tenant-fresh",
+        "helper-idle",
+        12,
+        baseMs - 2 * 60 * 60_000,
+      );
+      const runRes = await fetch(
+        `${host.url}${SOUL_GROWTH_HTTP_PREFIX}/tenants/tenant-fresh/agents/helper-idle/run`,
+        { method: "POST", headers },
+      );
+      expect(runRes.status).toBe(200);
+      const runBody = (await runRes.json()) as {
+        readonly outcome: string;
+        readonly rejectedReason?: string;
+      };
+      expect(runBody.outcome).toBe("unchanged");
+      expect(runBody.rejectedReason).toBe("conflicts_with_boundary");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.owner).toEqual({
+        tenantId: "tenant-fresh",
+        ownerActorId: "actor-fresh-owner",
+      });
+
+      // 5. Verify production entrypoint main.ts wires createSoulGrowthAuthorizationResolver into SoulGrowthService.
+      const mainSource = await readFile(
+        path.resolve(import.meta.dirname, "../../../src/agent/main.ts"),
+        "utf8",
+      );
+      expect(mainSource).toContain("createSoulGrowthAuthorizationResolver");
+      expect(mainSource).toContain("authorizationResolver:");
+
+      // 6. Verify P3-3 ownership cache invalidates immediately when a new agent is registered in another tenant.
+      const storeCheck = new SoulGrowthStore(storageDir);
+      expect(
+        storeCheck.isAgentOwnedByOtherTenantSync(
+          "tenant-fresh",
+          "helper-later-sibling",
+        ),
+      ).toBe(false);
+      storeCheck.upsertRegisteredAgentSync(
+        "tenant-other-cached",
+        "helper-later-sibling",
+        { agentType: "general", agentInstructions: "" },
+      );
+      expect(
+        storeCheck.isAgentOwnedByOtherTenantSync(
+          "tenant-fresh",
+          "helper-later-sibling",
+        ),
+      ).toBe(true);
+    } finally {
+      unmount();
+      await service.stop();
     }
   });
 });

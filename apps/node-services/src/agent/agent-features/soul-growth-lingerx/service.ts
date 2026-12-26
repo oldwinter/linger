@@ -66,17 +66,53 @@ export type SoulGrowthScopeOwnershipCheck =
   | "forbidden"
   | "not_found";
 
+export interface SoulGrowthResolvedAgentMetadata {
+  readonly rawAgentId?: string;
+  readonly agentName?: string;
+  readonly agentInstructions?: string;
+  readonly agentType?: "anotherme" | "general";
+  readonly ownerActorId?: string;
+  readonly computerId?: string;
+  readonly localModel?: string;
+}
+
+export type SoulGrowthScopeOwnershipDecision =
+  | SoulGrowthScopeOwnershipCheck
+  | {
+      readonly status: "authorized";
+      readonly metadata?: SoulGrowthResolvedAgentMetadata;
+    }
+  | {
+      readonly status: "forbidden" | "not_found";
+    };
+
 export interface SoulGrowthAuthorizationResolver {
   /** Returns true when `tenantId` is a known tenant on this host. */
   readonly hasTenant?: (tenantId: string) => boolean | Promise<boolean>;
   /**
    * Read-only ownership check for `(tenantId, agentId)` when no local disk
-   * state or live execution registration exists yet (e.g. first-run reads).
+   * state or live execution registration exists yet (e.g. first-run reads),
+   * optionally returning fresh agent metadata (`ownerActorId`,
+   * `agentInstructions`, routing fields).
    */
   readonly checkTenantAgent?: (
     tenantId: string,
     agentId: string,
-  ) => SoulGrowthScopeOwnershipCheck | Promise<SoulGrowthScopeOwnershipCheck>;
+  ) =>
+    | SoulGrowthScopeOwnershipDecision
+    | Promise<SoulGrowthScopeOwnershipDecision>;
+  /**
+   * Optional read-only metadata lookup used to hydrate or refresh
+   * `ownerActorId` and `agentInstructions` before cold-start reflection.
+   * When omitted, falls back to `checkTenantAgent` when it returns metadata.
+   */
+  readonly resolveAgentMetadata?: (
+    tenantId: string,
+    agentId: string,
+  ) =>
+    | SoulGrowthResolvedAgentMetadata
+    | undefined
+    | Promise<SoulGrowthResolvedAgentMetadata | undefined>;
 }
 
 export type SoulGrowthDueSkipReason =
@@ -161,11 +197,30 @@ function registrationFingerprint(meta: SoulGrowthRegisteredAgent): string {
   return JSON.stringify([
     meta.rawAgentId ?? null,
     meta.agentName ?? null,
+    meta.agentInstructions ?? null,
     meta.agentType ?? null,
     meta.ownerActorId ?? null,
     meta.computerId ?? null,
     meta.localModel ?? null,
   ]);
+}
+
+function normalizeOwnershipDecision(
+  decision: SoulGrowthScopeOwnershipDecision,
+): {
+  readonly status: SoulGrowthScopeOwnershipCheck;
+  readonly metadata?: SoulGrowthResolvedAgentMetadata;
+} {
+  if (typeof decision === "string") {
+    return { status: decision };
+  }
+  if (decision.status === "authorized") {
+    return {
+      status: "authorized",
+      ...(decision.metadata ? { metadata: decision.metadata } : {}),
+    };
+  }
+  return { status: decision.status };
 }
 
 function mergeRegisteredAgent(
@@ -295,6 +350,9 @@ export class SoulGrowthService {
         agentId,
         ...(persisted.rawAgentId ? { rawAgentId: persisted.rawAgentId } : {}),
         ...(persisted.agentName ? { agentName: persisted.agentName } : {}),
+        ...(persisted.agentInstructions !== undefined
+          ? { agentInstructions: persisted.agentInstructions }
+          : {}),
         ...(persisted.agentType ? { agentType: persisted.agentType } : {}),
         ...(persisted.ownerActorId
           ? { ownerActorId: persisted.ownerActorId }
@@ -322,8 +380,26 @@ export class SoulGrowthService {
     metadata: SoulGrowthRegisteredAgent,
   ): void {
     const fingerprint = registrationFingerprint(metadata);
-    if (this.#persistedRegistryFingerprints.get(key) === fingerprint) {
+    const hasRegistryOnDisk = (() => {
+      try {
+        return this.#store.hasRegistryFileSync(metadata.tenantId);
+      } catch {
+        return false;
+      }
+    })();
+    if (
+      hasRegistryOnDisk &&
+      this.#persistedRegistryFingerprints.get(key) === fingerprint
+    ) {
       return;
+    }
+    if (!hasRegistryOnDisk) {
+      const prefix = `${metadata.tenantId}\0`;
+      for (const cachedKey of this.#persistedRegistryFingerprints.keys()) {
+        if (cachedKey.startsWith(prefix)) {
+          this.#persistedRegistryFingerprints.delete(cachedKey);
+        }
+      }
     }
     try {
       this.#store.upsertRegisteredAgentSync(
@@ -332,6 +408,9 @@ export class SoulGrowthService {
         {
           ...(metadata.rawAgentId ? { rawAgentId: metadata.rawAgentId } : {}),
           ...(metadata.agentName ? { agentName: metadata.agentName } : {}),
+          ...(metadata.agentInstructions !== undefined
+            ? { agentInstructions: metadata.agentInstructions }
+            : {}),
           ...(metadata.agentType ? { agentType: metadata.agentType } : {}),
           ...(metadata.ownerActorId
             ? { ownerActorId: metadata.ownerActorId }
@@ -340,6 +419,19 @@ export class SoulGrowthService {
           ...(metadata.localModel ? { localModel: metadata.localModel } : {}),
         },
         new Date(this.#now()).toISOString(),
+        {
+          onCorruptQuarantined: (backupFilename) => {
+            this.#logger.log(
+              "warn",
+              "soul_growth.registry_corrupt_quarantined",
+              {
+                tenant_id: metadata.tenantId,
+                agent_id: metadata.agentId,
+                backup_filename: backupFilename,
+              },
+            );
+          },
+        },
       );
       this.#persistedRegistryFingerprints.set(key, fingerprint);
     } catch (error) {
@@ -470,10 +562,24 @@ export class SoulGrowthService {
         message: "Tenant is not registered for soul-growth",
       };
     }
-    if (this.#authorizationResolver?.hasTenant) {
+    if (this.#authorizationResolver) {
       try {
-        if ((await this.#authorizationResolver.hasTenant(tenantId)) === true) {
-          return { authorized: true };
+        if (this.#authorizationResolver.hasTenant) {
+          if (
+            (await this.#authorizationResolver.hasTenant(tenantId)) === true
+          ) {
+            return { authorized: true };
+          }
+        } else if (this.#authorizationResolver.checkTenantAgent) {
+          const decision = normalizeOwnershipDecision(
+            await this.#authorizationResolver.checkTenantAgent(
+              tenantId,
+              "anotherme",
+            ),
+          );
+          if (decision.status === "authorized") {
+            return { authorized: true };
+          }
         }
       } catch (error) {
         this.#logger.log("warn", "soul_growth.authorization_resolver_failed", {
@@ -569,14 +675,16 @@ export class SoulGrowthService {
     if (this.#authorizationResolver) {
       try {
         if (this.#authorizationResolver.checkTenantAgent) {
-          const decision = await this.#authorizationResolver.checkTenantAgent(
-            tenantId,
-            agentId,
+          const decision = normalizeOwnershipDecision(
+            await this.#authorizationResolver.checkTenantAgent(
+              tenantId,
+              agentId,
+            ),
           );
-          if (decision === "authorized") {
+          if (decision.status === "authorized") {
             return { authorized: true };
           }
-          if (decision === "forbidden") {
+          if (decision.status === "forbidden") {
             return {
               authorized: false,
               status: 403,
@@ -1025,12 +1133,67 @@ export class SoulGrowthService {
     return isLocalPiModelWakeableStandby(snapshot, meta.localModel);
   }
 
+  async #hydrateAgentMetadataForReflection(
+    tenantId: string,
+    agentId: string,
+    airgap: boolean,
+  ): Promise<SoulGrowthRegisteredAgent | undefined> {
+    const existing = this.#getAgentMetadata(tenantId, agentId);
+    if (airgap || !this.#authorizationResolver) {
+      return existing;
+    }
+
+    let resolved: SoulGrowthResolvedAgentMetadata | undefined;
+    try {
+      if (this.#authorizationResolver.resolveAgentMetadata) {
+        resolved = await this.#authorizationResolver.resolveAgentMetadata(
+          tenantId,
+          agentId,
+        );
+      } else if (this.#authorizationResolver.checkTenantAgent) {
+        const decision = normalizeOwnershipDecision(
+          await this.#authorizationResolver.checkTenantAgent(tenantId, agentId),
+        );
+        if (decision.status === "authorized") {
+          resolved = decision.metadata;
+        }
+      }
+    } catch (error) {
+      this.#logger.log("warn", "soul_growth.metadata_hydration_failed", {
+        tenant_id: tenantId,
+        agent_id: agentId,
+        error,
+      });
+      return existing;
+    }
+
+    if (!resolved) {
+      return existing;
+    }
+
+    const key = scopeKey(tenantId, agentId);
+    const merged = mergeRegisteredAgent(
+      existing,
+      {
+        tenantId,
+        agentId,
+        ...resolved,
+      },
+      tenantId,
+      agentId,
+    );
+    this.#registeredAgents.set(key, merged);
+    this.#persistRegisteredAgentSync(key, merged);
+    return merged;
+  }
+
   #buildModelTarget(
     tenantId: string,
     agentId: string,
     airgap: boolean,
+    metaOverride?: SoulGrowthRegisteredAgent,
   ): ModelTarget {
-    const meta = this.#getAgentMetadata(tenantId, agentId);
+    const meta = metaOverride ?? this.#getAgentMetadata(tenantId, agentId);
     const owner = meta?.ownerActorId
       ? { tenantId, ownerActorId: meta.ownerActorId }
       : undefined;
@@ -1126,16 +1289,40 @@ export class SoulGrowthService {
 
     const beforeDoc = await this.#store.readTraitsDocument(tenantId, agentId);
     const beforeHash = beforeDoc.contentHash;
-    const meta = this.#getAgentMetadata(tenantId, agentId);
+    const meta = await this.#hydrateAgentMetadataForReflection(
+      tenantId,
+      agentId,
+      airgap,
+    );
+    if (typeof meta?.agentInstructions !== "string") {
+      const errorMessage =
+        "Agent instructions are unavailable; refusing reflection without boundary guardrails";
+      await this.#store.updateAgentState(tenantId, agentId, {
+        lastRunAt: nowIso,
+        outcome: "failed",
+        error: errorMessage,
+      });
+      this.#logger.log("warn", "soul_growth.missing_guardrail_instructions", {
+        tenant_id: tenantId,
+        agent_id: agentId,
+        mode,
+      });
+      return {
+        outcome: "failed",
+        error: errorMessage,
+        status: await this.getStatus(tenantId, agentId),
+      };
+    }
+
     const prompt = buildReflectionPrompt({
-      agentName: meta?.agentName,
-      agentInstructions: meta?.agentInstructions,
+      agentName: meta.agentName,
+      agentInstructions: meta.agentInstructions,
       existingTraits: beforeDoc.traits,
       recentMessages: unread.messages,
     });
 
     try {
-      const target = this.#buildModelTarget(tenantId, agentId, airgap);
+      const target = this.#buildModelTarget(tenantId, agentId, airgap, meta);
       const response = await this.#modelCall.call({
         ...target,
         kind: "insight",

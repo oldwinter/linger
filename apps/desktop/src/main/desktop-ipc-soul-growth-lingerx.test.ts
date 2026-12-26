@@ -550,41 +550,41 @@ process.once("SIGINT", () => void shutdown());
     },
   );
 
-  let stderrBuf = "";
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderrBuf += chunk.toString("utf8");
-  });
-
-  const port = await new Promise<number>((resolve, reject) => {
-    let stdoutBuf = "";
-    const timer = setTimeout(() => {
-      reject(new Error(`Cold-start server timed out: ${stderrBuf}`));
-    }, 15_000);
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf8");
-      const newlineIdx = stdoutBuf.indexOf("\n");
-      if (newlineIdx !== -1) {
-        clearTimeout(timer);
-        const line = stdoutBuf.slice(0, newlineIdx);
-        try {
-          const parsed = JSON.parse(line) as { readonly port: number };
-          resolve(parsed.port);
-        } catch (err) {
-          reject(err);
-        }
-      }
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(
-        new Error(
-          `Cold-start server exited early (${String(code)}): ${stderrBuf}`,
-        ),
-      );
-    });
-  });
-
   try {
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    const port = await new Promise<number>((resolve, reject) => {
+      let stdoutBuf = "";
+      const timer = setTimeout(() => {
+        reject(new Error(`Cold-start server timed out: ${stderrBuf}`));
+      }, 15_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const newlineIdx = stdoutBuf.indexOf("\n");
+        if (newlineIdx !== -1) {
+          clearTimeout(timer);
+          const line = stdoutBuf.slice(0, newlineIdx);
+          try {
+            const parsed = JSON.parse(line) as { readonly port: number };
+            resolve(parsed.port);
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Cold-start server exited early (${String(code)}): ${stderrBuf}`,
+          ),
+        );
+      });
+    });
+
     const localHost = {
       ownsWindow: async () => true,
       servesWindow: async () => true,
@@ -653,16 +653,18 @@ process.once("SIGINT", () => void shutdown());
       code: "ENOENT",
     });
   } finally {
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 3_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
-    });
+    }
   }
 });
