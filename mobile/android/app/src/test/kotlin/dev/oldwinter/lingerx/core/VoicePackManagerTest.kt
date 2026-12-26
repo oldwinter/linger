@@ -1160,4 +1160,150 @@ class VoicePackManagerTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `requireInstalledHostIdentity and verifySplitArchiveIdentity fail closed on missing or mismatched certs`() {
+        val certA = "a".repeat(64)
+        val certB = "b".repeat(64)
+        val pkg = "dev.oldwinter.lingerx.mobile"
+
+        fun assertRejected(expected: VoicePackErrorCode, block: () -> Unit) {
+            try {
+                block()
+                fail("Expected VoicePackException($expected)")
+            } catch (err: VoicePackException) {
+                assertEquals(expected, err.code)
+            }
+        }
+
+        // Valid host identity normalizes SHA-256 digests.
+        val host = VoicePackCatalog.requireInstalledHostIdentity(1_000_900L, setOf(certA.uppercase()))
+        assertEquals(1_000_900L, host.versionCode)
+        assertEquals(setOf(certA), host.signingCertDigests)
+
+        // Missing versionCode or empty/malformed host certs fail closed.
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.requireInstalledHostIdentity(null, setOf(certA))
+        }
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.requireInstalledHostIdentity(0L, setOf(certA))
+        }
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.requireInstalledHostIdentity(1_000_900L, emptySet())
+        }
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.requireInstalledHostIdentity(1_000_900L, setOf("not-a-sha256"))
+        }
+
+        // Valid split archive matches package, versionCode, and cert.
+        VoicePackCatalog.verifySplitArchiveIdentity(
+            archivePackageName = pkg,
+            archiveVersionCode = 1_000_900L,
+            archiveCertDigests = setOf(certA),
+            expectedPackageName = pkg,
+            expectedVersionCode = 1_000_900L,
+            installedCertDigests = setOf(certA),
+        )
+
+        // Unsigned split archive (empty archive certs) fails closed.
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = pkg,
+                archiveVersionCode = 1_000_900L,
+                archiveCertDigests = emptySet(),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = setOf(certA),
+            )
+        }
+
+        // Missing installed host certs fail closed.
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = pkg,
+                archiveVersionCode = 1_000_900L,
+                archiveCertDigests = setOf(certA),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = emptySet(),
+            )
+        }
+
+        // Mismatched cert, multi-signer subset, package mismatch, and version mismatch fail closed.
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = pkg,
+                archiveVersionCode = 1_000_900L,
+                archiveCertDigests = setOf(certB),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = setOf(certA),
+            )
+        }
+        assertRejected(VoicePackErrorCode.SIGNATURE_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = pkg,
+                archiveVersionCode = 1_000_900L,
+                archiveCertDigests = setOf(certA),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = setOf(certA, certB),
+                requireAllSignersMatch = true,
+            )
+        }
+        assertRejected(VoicePackErrorCode.PACKAGE_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = "com.example.other",
+                archiveVersionCode = 1_000_900L,
+                archiveCertDigests = setOf(certA),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = setOf(certA),
+            )
+        }
+        assertRejected(VoicePackErrorCode.VERSION_MISMATCH) {
+            VoicePackCatalog.verifySplitArchiveIdentity(
+                archivePackageName = pkg,
+                archiveVersionCode = 1_000_901L,
+                archiveCertDigests = setOf(certA),
+                expectedPackageName = pkg,
+                expectedVersionCode = 1_000_900L,
+                installedCertDigests = setOf(certA),
+            )
+        }
+    }
+
+    @Test
+    fun `verifyStagedApkDigest detects tampered or missing staged voice pack prior to install`() {
+        val tmpDir = Files.createTempDirectory("voice-pack-staged-verify-test").toFile()
+        try {
+            val payload = ByteArray(16 * 1024) { idx -> ((idx * 17 + 3) and 0xff).toByte() }
+            val expectedSha = VoicePackCatalog.sha256Hex(payload)
+            val staged = File(tmpDir, "voice-pack.apk").apply { writeBytes(payload) }
+
+            // Intact staged APK passes digest verification.
+            VoicePackCatalog.verifyStagedApkDigest(staged, expectedSha)
+
+            // Tampering a single byte in the staged cache file before commit fails closed.
+            payload[42] = (payload[42].toInt() xor 0x01).toByte()
+            staged.writeBytes(payload)
+            try {
+                VoicePackCatalog.verifyStagedApkDigest(staged, expectedSha)
+                fail("Expected CHECKSUM_MISMATCH for tampered staged APK")
+            } catch (err: VoicePackException) {
+                assertEquals(VoicePackErrorCode.CHECKSUM_MISMATCH, err.code)
+            }
+
+            // Deleted staged file fails closed.
+            staged.delete()
+            try {
+                VoicePackCatalog.verifyStagedApkDigest(staged, expectedSha)
+                fail("Expected CHECKSUM_MISMATCH for missing staged APK")
+            } catch (err: VoicePackException) {
+                assertEquals(VoicePackErrorCode.CHECKSUM_MISMATCH, err.code)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }
