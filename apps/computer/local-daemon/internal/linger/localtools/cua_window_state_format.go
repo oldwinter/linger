@@ -407,6 +407,13 @@ func (c *cuaSession) verifySetValueReadback(check setValueCheck, pid, window any
 		}
 	}
 	if sawMismatch {
+		if strings.Contains(check.written, "\n") {
+			normJoined := strings.ReplaceAll(joined, "\r\n", "\n")
+			normWritten := strings.TrimSpace(strings.ReplaceAll(check.written, "\r\n", "\n"))
+			if normWritten != "" && strings.Contains(normJoined, normWritten) {
+				return ""
+			}
+		}
 		return setValueReadbackMismatchNote
 	}
 	return ""

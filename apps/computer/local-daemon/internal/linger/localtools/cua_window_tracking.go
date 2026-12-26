@@ -1119,7 +1119,115 @@ func (c *cuaSession) invalidateSnapshotsAfterPause() {
 	}
 	c.mu.Lock()
 	clear(c.panelCache)
+	clear(c.sheetHostActive)
 	c.mu.Unlock()
+}
+
+func (c *cuaSession) markSheetHost(pid, window any) {
+	if c == nil {
+		return
+	}
+	pVal, okP := asFloat64(pid)
+	wVal, okW := asFloat64(window)
+	if !okP || !okW || pVal <= 0 || wVal <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.sheetHostActive == nil {
+		c.sheetHostActive = map[uint32]int{}
+	}
+	c.sheetHostActive[uint32(wVal)] = int(pVal)
+	c.mu.Unlock()
+}
+
+func (c *cuaSession) clearSheetHost(window any) {
+	if c == nil {
+		return
+	}
+	wVal, okW := asFloat64(window)
+	if !okW || wVal <= 0 {
+		return
+	}
+	c.mu.Lock()
+	delete(c.sheetHostActive, uint32(wVal))
+	c.mu.Unlock()
+}
+
+func (c *cuaSession) isSheetHost(pid, window any) bool {
+	if c == nil {
+		return false
+	}
+	pVal, okP := asFloat64(pid)
+	wVal, okW := asFloat64(window)
+	if !okP || !okW || pVal <= 0 || wVal <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sheetHostActive[uint32(wVal)] == int(pVal)
+}
+
+func isMacFileSheetHotkey(toolName string, arguments map[string]any) bool {
+	if toolName != "hotkey" {
+		return false
+	}
+	rawKeys, ok := arguments["keys"].([]any)
+	if !ok || len(rawKeys) < 2 || len(rawKeys) > 3 {
+		return false
+	}
+	hasCmd := false
+	hasShift := false
+	mainKey := ""
+	for _, k := range rawKeys {
+		s, ok := k.(string)
+		if !ok {
+			return false
+		}
+		low := strings.ToLower(strings.TrimSpace(s))
+		switch low {
+		case "cmd", "command", "super", "meta":
+			hasCmd = true
+		case "shift":
+			hasShift = true
+		default:
+			if mainKey != "" {
+				return false
+			}
+			mainKey = low
+		}
+	}
+	if !hasCmd {
+		return false
+	}
+	if !hasShift {
+		return mainKey == "s" || mainKey == "o" || mainKey == "p"
+	}
+	return mainKey == "s" || mainKey == "g"
+}
+
+func isMacNewWindowHotkey(toolName string, arguments map[string]any) bool {
+	if toolName != "hotkey" {
+		return false
+	}
+	rawKeys, ok := arguments["keys"].([]any)
+	if !ok || len(rawKeys) < 2 || len(rawKeys) > 3 {
+		return false
+	}
+	hasCmd := false
+	hasN := false
+	for _, k := range rawKeys {
+		s, ok := k.(string)
+		if !ok {
+			return false
+		}
+		low := strings.ToLower(strings.TrimSpace(s))
+		if low == "cmd" || low == "command" || low == "super" || low == "meta" {
+			hasCmd = true
+		} else if low == "n" {
+			hasN = true
+		}
+	}
+	return hasCmd && hasN
 }
 
 func (c *cuaSession) notifyPiPActivity(name string, arguments map[string]any) {

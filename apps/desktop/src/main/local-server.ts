@@ -6,6 +6,7 @@ import {
   createReadStream,
   existsSync,
   openSync,
+  readdirSync,
   readFileSync,
 } from "node:fs";
 import {
@@ -1947,17 +1948,32 @@ export class LocalServerModule implements Module {
       waitMsOverride !== undefined
         ? waitMsOverride
         : (this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS);
+    const platform = this.#options.platform ?? process.platform;
+    const quitStopRuntime = resolveQuitStopRuntime({
+      platform,
+      homes: allHomes,
+      preferredNodeVersion: NODE_RUNTIME_VERSION,
+      fallbackExecPath: process.execPath,
+    });
+    const quitStopAppDir = windowsQuitStopAppDir(platform, process.execPath);
     const startedAt = Date.now();
     let child: ReturnType<typeof spawn>;
     try {
       const daemonEnv = await this.#daemonEnv();
+      const stopEnv: Record<string, string | undefined> = { ...daemonEnv };
+      if (quitStopRuntime.useElectronRunAsNode) {
+        stopEnv.ELECTRON_RUN_AS_NODE = "1";
+      } else {
+        delete stopEnv.ELECTRON_RUN_AS_NODE;
+      }
       const launch = await this.#installerInvocation(
-        process.execPath,
+        quitStopRuntime.executable,
         [
           this.#installerScript(),
           "--home",
           this.#options.home,
           ...extraHomes.flatMap((extraHome) => ["--extra-home", extraHome]),
+          ...(quitStopAppDir ? ["--app-dir", quitStopAppDir] : []),
           ...(validRequestedAt !== undefined
             ? ["--requested-at", String(validRequestedAt)]
             : []),
@@ -1976,7 +1992,7 @@ export class LocalServerModule implements Module {
         // directory handle open if a later update renames the install folder.
         cwd: directory,
         stdio: ["ignore", output, output],
-        env: { ...daemonEnv, ELECTRON_RUN_AS_NODE: "1" },
+        env: stopEnv,
       });
     } catch (error) {
       this.#ctx?.log.warn("local_server.quit_stop_failed", {
@@ -1994,6 +2010,7 @@ export class LocalServerModule implements Module {
       instance: LOCAL_INSTANCE,
       skip_localmodels: skipLocalModels,
       strict,
+      using_shared_node: !quitStopRuntime.useElectronRunAsNode,
     });
     const terminateTimedOutChild = async (): Promise<void> => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -4158,12 +4175,24 @@ export class LocalServerModule implements Module {
   }
 
   /**
-   * Returns true when this computer has a local Linger installation record
-   * (`desktop/local-server.json`). Thin Client installations pointing at a
-   * remote server return false so V2 local bundle seeds/updates are skipped.
+   * Returns true when this computer has an active local Linger installation
+   * record (`desktop/local-server.json`) and is not pointed at a remote server.
+   * Thin Client installations (or installs switched to a remote `serverUrl`)
+   * return false so V2 local bundle seeds/updates and stale local store reads
+   * are skipped.
    */
-  async hasLocalInstance(): Promise<boolean> {
-    return (await this.#readRecord()) !== undefined;
+  async hasLocalInstance(configOverride?: {
+    readonly serverUrl?: string;
+    readonly localServer?: boolean;
+  }): Promise<boolean> {
+    const record = await this.#readRecord();
+    if (!record) return false;
+    const cfg = configOverride ?? this.#ctx?.config.get();
+    if (cfg?.localServer === false) return false;
+    if (cfg?.serverUrl && !sameOrigin(cfg.serverUrl, record.origin)) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -8575,4 +8604,84 @@ interface BundledRuntime {
     sha256: string;
     bytes?: number;
   };
+}
+
+export interface QuitStopRuntime {
+  readonly executable: string;
+  readonly useElectronRunAsNode: boolean;
+}
+
+// On Windows, prefer the shared Node.js binary already staged under Linger Home
+// (`<home>/desktop/node/v*/node.exe`) so a detached `--stop` child that outlives
+// QUIT_STOP_WAIT_MS never holds an open image handle inside the install folder.
+export function resolveQuitStopRuntime(options: {
+  readonly platform: NodeJS.Platform;
+  readonly homes: readonly string[];
+  readonly preferredNodeVersion: string;
+  readonly fallbackExecPath: string;
+  readonly exists?: (filePath: string) => boolean;
+  readonly readdir?: (dirPath: string) => string[];
+}): QuitStopRuntime {
+  if (options.platform !== "win32") {
+    return {
+      executable: options.fallbackExecPath,
+      useElectronRunAsNode: true,
+    };
+  }
+  const exists = options.exists ?? existsSync;
+  const listDir =
+    options.readdir ??
+    ((dirPath: string) => {
+      try {
+        return readdirSync(dirPath);
+      } catch {
+        return [];
+      }
+    });
+  const candidates: string[] = [];
+  for (const home of options.homes) {
+    const nodeRoot = path.join(home, "desktop", "node");
+    const preferredDir = path.join(
+      nodeRoot,
+      `v${options.preferredNodeVersion}`,
+    );
+    candidates.push(
+      path.join(preferredDir, "node.exe"),
+      path.join(preferredDir, "bin", "node.exe"),
+    );
+    const versionDirs = [...listDir(nodeRoot)].sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true }),
+    );
+    for (const versionDir of versionDirs) {
+      candidates.push(
+        path.join(nodeRoot, versionDir, "node.exe"),
+        path.join(nodeRoot, versionDir, "bin", "node.exe"),
+      );
+    }
+  }
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return { executable: candidate, useElectronRunAsNode: false };
+    }
+  }
+  return {
+    executable: options.fallbackExecPath,
+    useElectronRunAsNode: true,
+  };
+}
+
+/**
+ * Returns the Windows Desktop install directory (`dirname(LingerX.exe)`) so
+ * `--stop` launched via shared `node.exe` still cleans up orphaned
+ * `cua-driver.exe` processes under `<appDir>\resources\cli\...`.
+ */
+export function windowsQuitStopAppDir(
+  platform: NodeJS.Platform,
+  execPath = process.execPath,
+): string | undefined {
+  if (platform !== "win32") return undefined;
+  const base = path.win32.basename(execPath).toLowerCase();
+  return base === "lingerx.exe" || base === "linger.exe"
+    ? path.win32.dirname(execPath)
+    : undefined;
 }

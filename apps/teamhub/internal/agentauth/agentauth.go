@@ -472,10 +472,10 @@ func businessAction(action string) bool {
 }
 
 // Knowledge actions read or mutate the Agent owner's personal knowledge,
-// Personal Wiki, Personal Memory, and tracking items.
+// meetings, Personal Wiki, Personal Memory, and tracking items.
 func knowledgeAction(action string) bool {
 	switch action {
-	case "search_knowledge", "read_knowledge", "list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item",
+	case "search_knowledge", "read_knowledge", "list_meetings", "regenerate_meeting_summary", "list_tracking_items", "add_tracking_item", "update_tracking_item", "complete_tracking_item",
 		"wiki_sync_export", "wiki_sync_pull", "wiki_garden_export", "wiki_propose",
 		"wiki_status", "wiki_refresh", "wiki_preview", "wiki_graph", "wiki_related",
 		"wiki_annotations_list", "wiki_annotations_add", "wiki_annotations_update", "wiki_annotations_delete",

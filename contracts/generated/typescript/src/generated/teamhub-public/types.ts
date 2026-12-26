@@ -7699,6 +7699,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Queue regeneration of an unavailable meeting summary for the authenticated Human.
+     * @description Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+     */
+    post: operations["regenerateMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-profile": {
     parameters: {
       query?: never;
@@ -22878,6 +22901,8 @@ export interface components {
     };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
+    /** @enum {string} */
+    MeetingSummaryStatus: "ready" | "pending" | "unavailable";
     MeetingFiles: {
       capture_id: string;
       /** Format: date-time */
@@ -22888,6 +22913,10 @@ export interface components {
       transcript_document_id: string;
       transcript_version_id: string;
       summary_ready: boolean;
+      /** @description Lifecycle state of the personal meeting summary: ready once readable, pending while Memory still expects to write it, or unavailable when no active work will produce it. */
+      summary_status?: components["schemas"]["MeetingSummaryStatus"];
+      /** @description True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary. */
+      can_regenerate?: boolean;
       /** @description Reader-facing Markdown path under timeline/meetings in the personal memory tree. */
       summary_path?: string;
       /** @description Generated meeting title from ready quick notes when available. */
@@ -25280,6 +25309,10 @@ export interface components {
     };
     CommitmentPreviewResponse: {
       suggestions: components["schemas"]["CommitmentSuggestion"][];
+    };
+    MeetingSummaryRegenerateResult: {
+      capture_id: string;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -45184,6 +45217,34 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  regenerateMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated summary lifecycle state for this meeting. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryRegenerateResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalProfile: {
