@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AgentRunnerEnsure,
@@ -18,11 +18,13 @@ import {
   type RunnerGatewayPeer,
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { AgentRunnerDesiredState } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
+import { AgentRunnerLifecycle } from "../../../src/agent/runner-gateway/agent-runner-lifecycle.js";
 import { RemoteCodexProvider } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
 import {
   LocalRuntimeAdmissionUnavailableError,
   LocalRuntimeAuthenticationRequiredError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { setAgentLogOptions } from "../../../src/agent/observability/agent-log.js";
 import {
   createTestRunnerGateway,
   testRegistrationId,
@@ -41,6 +43,12 @@ type AgentRunnerOutcome = Extract<
   { readonly connection_epoch: number; readonly runner_revision: number }
 >;
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+  setAgentLogOptions();
+  vi.restoreAllMocks();
+});
+
 class RecordingPeer implements RunnerGatewayPeer {
   readonly sent: AgentToDaemonEnvelope[] = [];
   readonly allSent: AgentToDaemonEnvelope[] = [];
@@ -58,6 +66,18 @@ class RecordingPeer implements RunnerGatewayPeer {
     this.closed.push({ code, reason });
   }
 }
+
+const loggedWarningEvents = (output: {
+  readonly mock: { readonly calls: readonly unknown[][] };
+}): string[] =>
+  output.mock.calls.flatMap(([line]) => {
+    try {
+      const entry = JSON.parse(String(line)) as { event?: unknown };
+      return typeof entry.event === "string" ? [entry.event] : [];
+    } catch {
+      return [];
+    }
+  });
 
 const principal = () => ({
   runnerId: "computer-local",
@@ -391,6 +411,11 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
   });
 
   it("holds placements during the initial diagnostics backfill and resumes queued readiness", async () => {
+    vi.stubEnv("AGENT_LOG_LEVEL", "info");
+    setAgentLogOptions({ format: "json" });
+    const warningOutput = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
     placeAgent(gateway, placement({ runtime: { type: "antigravity" } }));
     const peer = new RecordingPeer();
@@ -429,6 +454,21 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     );
 
     await connection.receive({
+      type: "runner.local_models",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:03.000Z",
+      revision: 1,
+      local_models: {
+        available: true,
+        observed_at: "2026-07-30T00:00:03.000Z",
+        tool_version: "test",
+        pools: [],
+        models: [],
+      },
+    });
+
+    await connection.receive({
       type: "runner.runtime_diagnostics",
       protocol_version: "2",
       runner_id: "computer-local",
@@ -455,9 +495,17 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     expect(registrationSnapshotIndex).toBeLessThan(ensureIndex);
     await acknowledgeReady(connection, ensure);
     await expect(readiness).resolves.toBe(1);
+    expect(loggedWarningEvents(warningOutput)).not.toContain(
+      "runner.placement.unavailable",
+    );
   });
 
   it("releases the diagnostics barrier on timeout and reports the real missing placement", async () => {
+    vi.stubEnv("AGENT_LOG_LEVEL", "info");
+    setAgentLogOptions({ format: "json" });
+    const warningOutput = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
     const gateway = createTestRunnerGateway({
       heartbeatIntervalMs: 1_000,
       initialRuntimeDiagnosticsSyncTimeoutMs: 20,
@@ -481,6 +529,11 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       ),
     ).rejects.toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
     expect(peer.closed).toHaveLength(0);
+    const warningEvents = loggedWarningEvents(warningOutput);
+    expect(warningEvents).toContain(
+      "runner.connection.runtime_diagnostics_sync_timeout",
+    );
+    expect(warningEvents).toContain("runner.placement.unavailable");
     connection.disconnect();
   });
 
@@ -572,6 +625,120 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       requireCommand(peer, "agent_runner.ensure"),
     );
     await acknowledgeReady(connection, ensure);
+    connection.disconnect();
+  });
+
+  it("waits for both diagnostics and DSH barriers while merging reported runners", async () => {
+    const refreshPlacements = vi.spyOn(
+      AgentRunnerLifecycle.prototype,
+      "refreshComputerPlacements",
+    );
+    const dshModel = "deepseek-official/deepseek-chat";
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      postWelcomeDshSyncTimeoutMs: 1_000,
+    });
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-dsh-dual-barrier",
+        runtime: { type: "dsh", model: dshModel },
+      }),
+    );
+    const reportedRunner = (agentId: string, runnerRevision: number) => ({
+      runner_id: "computer-local",
+      tenant_id: "tenant-acme",
+      agent_id: agentId,
+      runner_revision: runnerRevision,
+      registration_id: testRegistrationId("dsh"),
+      assignment_revision: 1,
+      workspace_grant_id: "grant-repo",
+      runtime: { type: "dsh" as const, model: dshModel },
+      state: "ready" as const,
+      runner_pid: 400 + runnerRevision,
+    });
+    const dshDiagnostics = [
+      ...runtimeDiagnostics({ ready: ["codex"] }),
+      {
+        type: "dsh" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        version: "0.3.0-rc.4",
+        checked_at: "2026-07-30T00:00:05.000Z",
+        models: [
+          {
+            id: dshModel,
+            label: "DeepSeek Chat",
+            is_default: true,
+            allowed_reasoning_effort: ["low", "high"],
+          },
+        ],
+      },
+    ] as RunnerHello["runtime_diagnostics"];
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+    const readiness = gateway.ensureReadyLocalAgentRunner({
+      agentId: "agent-dsh-dual-barrier",
+      modelId: dshModel,
+      placement: {
+        type: "local",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "computer-local",
+        runtimeType: "dsh",
+        workspaceGrantId: "grant-repo",
+        assignmentRevision: 1,
+      },
+    });
+
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:01.000Z",
+      revision: 1,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      runtime_diagnostics_pending: true,
+      agent_runners: [reportedRunner("agent-window-orphan", 4)],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
+      false,
+    );
+    expect(peer.sent.some(({ type }) => type === "agent_runner.remove")).toBe(
+      false,
+    );
+
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:05.000Z",
+      revision: 2,
+      runtime_diagnostics: dshDiagnostics,
+      runtime_diagnostics_pending: false,
+      agent_runners: [reportedRunner("agent-frame-orphan", 5)],
+    });
+    const ensure = await vi.waitFor(() =>
+      requireCommand(peer, "agent_runner.ensure"),
+    );
+    const refreshedAgentIds = refreshPlacements.mock.calls.flatMap(
+      ([, snapshots]) => snapshots?.map((snapshot) => snapshot.agent_id) ?? [],
+    );
+    expect(refreshedAgentIds).toEqual(
+      expect.arrayContaining(["agent-window-orphan", "agent-frame-orphan"]),
+    );
+    await acknowledgeReady(connection, ensure);
+    await expect(readiness).resolves.toBe(1);
     connection.disconnect();
   });
 

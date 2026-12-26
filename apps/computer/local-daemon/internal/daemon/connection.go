@@ -154,7 +154,7 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	// from runner.hello and republished right after welcome when supported.
 	helloRuntimes := filterGatewayRuntimes(runtimes, false)
 	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false, false, false)
-	if len(helloDiagnostics) == 0 && len(runtimeDiagnostics) > 0 {
+	if diagnosticsPayloadEmpty(helloDiagnostics) && !diagnosticsPayloadEmpty(runtimeDiagnostics) {
 		// RuntimeDiagnostics has minItems: 1 on the wire; when a Computer only
 		// has dsh diagnostics, send a schema-valid legacy not_installed entry
 		// (matching helloRuntimes=[]) until runner.welcome negotiates dsh_runtime.

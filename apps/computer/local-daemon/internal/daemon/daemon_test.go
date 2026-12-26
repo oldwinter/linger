@@ -2575,6 +2575,87 @@ func TestEmptyDiagnosticsPayload(t *testing.T) {
 	}
 }
 
+func TestConnectionHelloEmptyDiagnosticsDoesNotSynthesizeFallback(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []json.RawMessage{[]byte("[]"), []byte("null"), []byte(" \n [] \t")} {
+		t.Run(string(raw), func(t *testing.T) {
+			d, err := newTestDaemon(t, Options{
+				ComputerID:         "computer-empty",
+				ControlPlane:       fakeControlPlane{stream: &fakeStream{}},
+				IdentityStore:      fakeStore{value: device},
+				OperationResolver:  fakeOperationResolver{},
+				Runtimes:           []string{"codex"},
+				RuntimeDiagnostics: raw,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hello, _, err := d.connectionHello(t.Context(), device)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !diagnosticsPayloadEmpty(hello.RuntimeDiagnostics) {
+				t.Fatalf("hello diagnostics = %q, want empty payload derived from %q", hello.RuntimeDiagnostics, raw)
+			}
+			if bytes.Contains(hello.RuntimeDiagnostics, []byte(`"status":"not_installed"`)) {
+				t.Fatalf("empty diagnostics synthesized a fallback entry: %s", hello.RuntimeDiagnostics)
+			}
+		})
+	}
+}
+
+func TestEmptyDiagnosticsSuppressesWelcomeAndInventoryFrames(t *testing.T) {
+	for _, raw := range []json.RawMessage{[]byte("[]"), []byte("null")} {
+		t.Run(string(raw), func(t *testing.T) {
+			device, err := transport.GenerateIdentity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := &fakeStream{}
+			d, err := newTestDaemon(t, Options{
+				ComputerID:             "computer-empty",
+				ControlPlane:           fakeControlPlane{stream: stream},
+				IdentityStore:          fakeStore{value: device},
+				OperationResolver:      fakeOperationResolver{},
+				Runtimes:               []string{"codex"},
+				RuntimeDiagnostics:     raw,
+				StartupBackfillPending: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.acceptRunnerWelcome(
+				t.Context(),
+				t.Context(),
+				stream,
+				protocol.Command{
+					Type:            protocol.CommandRunnerWelcome,
+					ConnectionEpoch: 1,
+					ServiceFeatures: []string{serviceFeatureRuntimeDiagnosticsPending},
+				},
+				0,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.UpdateRuntimeInventory(t.Context(), []string{"codex"}, raw, nil); err != nil {
+				t.Fatal(err)
+			}
+			var diagnosticsFrames int
+			for _, event := range stream.snapshotEvents() {
+				if event.Type == protocol.EventRuntimeDiagnostics {
+					diagnosticsFrames++
+				}
+			}
+			if diagnosticsFrames != 0 {
+				t.Fatalf("empty diagnostics emitted %d runtime_diagnostics frames: %+v", diagnosticsFrames, stream.snapshotEvents())
+			}
+		})
+	}
+}
+
 func TestRuntimeDiagnosticsPendingWelcomeNegotiation(t *testing.T) {
 	diagnostics := json.RawMessage(`[{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-26T00:00:00Z","models":[]}]`)
 	newDaemon := func(t *testing.T, features []string) (*Daemon, *fakeStream) {
