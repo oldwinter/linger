@@ -459,7 +459,8 @@ func EvaluateFilterCheckWithContext(
 }
 
 // RedactSubjectKey redacts a dry-run subject_key whenever any source path
-// targets a sensitive key segment or the value itself carries secret material.
+// targets a sensitive key segment or the value itself carries secret or
+// webhook ID material.
 func RedactSubjectKey(subject string, subjectFromPaths ...string) string {
 	if strings.TrimSpace(subject) == "" {
 		return ""
@@ -469,7 +470,7 @@ func RedactSubjectKey(subject string, subjectFromPaths ...string) string {
 			return RedactedPreviewValue
 		}
 	}
-	if containsSecretMaterial(subject) {
+	if containsSecretMaterial(subject) || containsWebhookIDMaterial(subject) {
 		return RedactedPreviewValue
 	}
 	return subject
@@ -567,6 +568,14 @@ func containsSecretMaterial(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
+	if containsSecretMaterialCandidate(trimmed) {
+		return true
+	}
+	normalized := strings.TrimSpace(normalizeObfuscatedMaterial(trimmed))
+	return normalized != "" && normalized != trimmed && containsSecretMaterialCandidate(normalized)
+}
+
+func containsSecretMaterialCandidate(trimmed string) bool {
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "whsec_") ||
 		containsIngestPathMaterial(trimmed) ||
@@ -960,28 +969,8 @@ func scalarEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	ai, aInt := asExactInt64(a)
-	bi, bInt := asExactInt64(b)
-	if aInt && bInt {
-		return ai == bi
-	}
-	if aInt {
-		if bf, bok := asFloat(b); bok {
-			return int64EqualsFloat64(ai, bf)
-		}
-		return false
-	}
-	if bInt {
-		if af, aok := asFloat(a); aok {
-			return int64EqualsFloat64(bi, af)
-		}
-		return false
-	}
-	if af, aok := asFloat(a); aok {
-		if bf, bok := asFloat(b); bok {
-			return math.Abs(af-bf) < 1e-9
-		}
-		return false
+	if equal, handled := scalarEqualNumeric(a, b); handled {
+		return equal
 	}
 	if ab, aok := a.(bool); aok {
 		bb, bok := b.(bool)
@@ -1176,7 +1165,7 @@ func decodeWebhookObject(raw []byte) (map[string]any, error) {
 		return nil, ErrPayloadInvalid
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
+	if err := decodeJSONWithUseNumber(trimmed, &doc); err != nil || doc == nil {
 		return nil, ErrPayloadInvalid
 	}
 	return sanitizeWebhookJSONMap(doc), nil
