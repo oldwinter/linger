@@ -21,6 +21,7 @@ import {
   hasAsciiControlChars,
   isDangerousKey,
   resolveHybridTaskKind,
+  sanitizeLogIdentifier,
   sanitizeRouterErrorMessage,
   type HybridReasoningEffort,
   type HybridTaskKind,
@@ -225,8 +226,16 @@ export class HybridRouterRuntimeBridge {
         : DEFAULT_MAX_PENDING_RECORDS;
     this.#onAvailabilityChange = options.onAvailabilityChange;
 
-    this.#localModelAvailable = options.localModelAvailable ?? true;
-    this.#privacyAirlockEnabled = options.privacyAirlockEnabled ?? true;
+    this.#localModelAvailable =
+      assertOptionalBooleanField(
+        options.localModelAvailable,
+        "localModelAvailable",
+      ) ?? true;
+    this.#privacyAirlockEnabled =
+      assertOptionalBooleanField(
+        options.privacyAirlockEnabled,
+        "privacyAirlockEnabled",
+      ) ?? true;
     this.#updatedAt = new Date(this.#now()).toISOString();
   }
 
@@ -308,7 +317,9 @@ export class HybridRouterRuntimeBridge {
       memory_arbiter_yielded: snapshot.memoryArbiterYielded,
       effective_local_available: snapshot.effectiveLocalAvailable,
       privacy_airlock_enabled: snapshot.privacyAirlockEnabled,
-      active_local_model_id: snapshot.activeLocalModelId,
+      active_local_model_id: snapshot.activeLocalModelId
+        ? sanitizeLogIdentifier(snapshot.activeLocalModelId)
+        : null,
       active_local_model_bytes: snapshot.activeLocalModelBytes,
     });
     try {

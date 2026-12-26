@@ -97,7 +97,8 @@ function parseQueueEndpoint(
     isDangerousKey(computerId) ||
     !supportedRuntimeTypes.has(runtimeType) ||
     (model !== undefined &&
-      (model.length > MAX_MODEL_ID_LENGTH ||
+      (model.length === 0 ||
+        model.length > MAX_MODEL_ID_LENGTH ||
         hasAsciiControlChars(model) ||
         isDangerousKey(model)))
   ) {
@@ -302,26 +303,34 @@ export function createHybridRouterApp(
       }
     }
 
-    const snapshot = services.runtimeBridge.updateAvailability({
-      ...(typeof body.localModelAvailable === "boolean"
-        ? { localModelAvailable: body.localModelAvailable }
-        : {}),
-      ...(typeof body.memoryArbiterYielded === "boolean"
-        ? { memoryArbiterYielded: body.memoryArbiterYielded }
-        : {}),
-      ...(typeof body.privacyAirlockEnabled === "boolean"
-        ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
-        : {}),
-      ...(body.activeLocalModelId === null ||
-      typeof body.activeLocalModelId === "string"
-        ? { activeLocalModelId: body.activeLocalModelId }
-        : {}),
-      ...(body.activeLocalModelBytes === null ||
-      typeof body.activeLocalModelBytes === "number"
-        ? { activeLocalModelBytes: body.activeLocalModelBytes }
-        : {}),
-    });
-    return context.json(snapshot, 200);
+    try {
+      const snapshot = services.runtimeBridge.updateAvailability({
+        ...(typeof body.localModelAvailable === "boolean"
+          ? { localModelAvailable: body.localModelAvailable }
+          : {}),
+        ...(typeof body.memoryArbiterYielded === "boolean"
+          ? { memoryArbiterYielded: body.memoryArbiterYielded }
+          : {}),
+        ...(typeof body.privacyAirlockEnabled === "boolean"
+          ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
+          : {}),
+        ...(body.activeLocalModelId === null ||
+        typeof body.activeLocalModelId === "string"
+          ? { activeLocalModelId: body.activeLocalModelId }
+          : {}),
+        ...(body.activeLocalModelBytes === null ||
+        typeof body.activeLocalModelBytes === "number"
+          ? { activeLocalModelBytes: body.activeLocalModelBytes }
+          : {}),
+      });
+      return context.json(snapshot, 200);
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeRouterErrorMessage(error),
+      );
+    }
   });
 
   app.get(`${prefix}/companion-health`, (context) => {

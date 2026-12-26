@@ -13,7 +13,8 @@ import {
   OMLX_CACHE_STORE_HEADER,
 } from "../local-arena/types.js";
 import {
-  isUnavailableModelStatus,
+  isHealthyTopLevelApiStatus,
+  isReadyModelStatus,
   raceWithAbortSignal,
   readBoundedStreamBytes,
 } from "./hardening-lingerx.js";
@@ -202,18 +203,14 @@ function decodeCatalogEntry(
     .toLowerCase();
 
   let loaded = defaultLoaded;
-  if (typeof raw.loaded === "boolean") {
+  if (statusLower.length > 0 && !isReadyModelStatus(statusLower)) {
+    loaded = false;
+  } else if (typeof raw.loaded === "boolean") {
     loaded = raw.loaded;
   } else if (typeof raw.is_loaded === "boolean") {
     loaded = raw.is_loaded;
-  } else if (
-    statusLower === "loaded" ||
-    statusLower === "ready" ||
-    statusLower === "running"
-  ) {
+  } else if (statusLower.length > 0) {
     loaded = true;
-  } else if (isUnavailableModelStatus(statusLower)) {
-    loaded = false;
   }
 
   const memoryBytes =
@@ -319,20 +316,39 @@ function decodeModelsStatusPayload(payload: unknown): {
 
 function decodeApiStatusPayload(payload: unknown): {
   readonly ok: boolean;
+  readonly serverUnhealthy: boolean;
   readonly loadedModels: readonly DecodedStatusModel[];
   readonly loadedCountHint?: number;
   readonly poolUsedBytes: number;
 } {
   if (!isRecord(payload)) {
-    return { ok: false, loadedModels: [], poolUsedBytes: 0 };
+    return {
+      ok: false,
+      serverUnhealthy: false,
+      loadedModels: [],
+      poolUsedBytes: 0,
+    };
   }
   const poolUsedBytes = extractTopLevelMemoryBytes(payload);
+  const topStatus =
+    typeof payload.status === "string"
+      ? payload.status.trim().toLowerCase()
+      : "";
+  if (topStatus.length > 0 && !isHealthyTopLevelApiStatus(topStatus)) {
+    return {
+      ok: true,
+      serverUnhealthy: true,
+      loadedModels: [],
+      poolUsedBytes,
+    };
+  }
   const loadedModels: DecodedStatusModel[] = [];
 
   const appendModelsList = (rawList: unknown, defaultLoaded: boolean): void => {
     if (!Array.isArray(rawList)) return;
     for (const item of rawList) {
       if (typeof item === "string") {
+        if (!defaultLoaded) continue;
         const id = sanitizeModelId(item);
         if (id) {
           loadedModels.push({
@@ -381,6 +397,7 @@ function decodeApiStatusPayload(payload: unknown): {
 
   return {
     ok: recognized,
+    serverUnhealthy: false,
     loadedModels,
     ...(loadedCountHint !== undefined ? { loadedCountHint } : {}),
     poolUsedBytes,
@@ -562,7 +579,11 @@ export async function probeLoopbackOmlxAvailability(options: {
         });
         if (apiStatusRes.outcome === "ok") {
           const apiDecoded = decodeApiStatusPayload(apiStatusRes.payload);
-          if (apiDecoded.ok && apiDecoded.poolUsedBytes > 0) {
+          if (
+            apiDecoded.ok &&
+            !apiDecoded.serverUnhealthy &&
+            apiDecoded.poolUsedBytes > 0
+          ) {
             activeBytes = apiDecoded.poolUsedBytes;
           }
         }
@@ -600,8 +621,14 @@ export async function probeLoopbackOmlxAvailability(options: {
   if (apiRes.outcome === "ok") {
     const decoded = decodeApiStatusPayload(apiRes.payload);
     if (decoded.ok) {
+      if (decoded.serverUnhealthy) {
+        return offline;
+      }
       apiStatusMemoryBytes = decoded.poolUsedBytes;
       apiStatusLoadedHint = decoded.loadedCountHint;
+      if (apiStatusLoadedHint === 0) {
+        return offline;
+      }
       const selected = selectPreferredLoadedModel(
         decoded.loadedModels,
         options.descriptorChatModel,
@@ -616,9 +643,6 @@ export async function probeLoopbackOmlxAvailability(options: {
           activeLocalModelId: selected.id,
           activeLocalModelBytes: Math.max(apiStatusMemoryBytes, sumBytes),
         };
-      }
-      if (apiStatusLoadedHint === 0) {
-        return offline;
       }
     }
   } else if (apiRes.outcome === "unreachable") {

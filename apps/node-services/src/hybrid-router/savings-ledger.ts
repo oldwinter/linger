@@ -13,6 +13,7 @@ import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  assertOptionalRecordModelId,
   assertSafeLedgerPaths,
   assertValidMonthYear,
   clampSafeIntCounter,
@@ -650,7 +651,7 @@ export function computeTokenCostUsd(
     (cachedInput / ONE_MILLION) * cachedRate +
     (cacheWriteInput / ONE_MILLION) * cacheWriteRate +
     (safeOutput / ONE_MILLION) * outputRate;
-  return Number.isFinite(usd) ? roundUsd(usd) : 0;
+  return roundUsd(usd);
 }
 
 /** Formats a timestamp (epoch ms) into a UTC YYYY-MM month key. */
@@ -896,6 +897,9 @@ export class SavingsLedger {
 
   /** Records one completed local or cloud model call and persists atomically. */
   async record(entry: TokenUsageRecord): Promise<SavingsCockpitSnapshot> {
+    if (!isRecord(entry)) {
+      throw new Error("Savings ledger entry must be an object");
+    }
     if (!isHybridTaskKind(entry.taskKind)) {
       throw new Error("Unsupported taskKind for savings ledger entry");
     }
@@ -912,12 +916,45 @@ export class SavingsLedger {
     ) {
       throw new Error("Token usage counts must be finite numbers");
     }
+    assertOptionalRecordModelId(
+      entry.referenceCloudModelId,
+      "referenceCloudModelId",
+      MAX_MODEL_ID_LENGTH,
+    );
+    assertOptionalRecordModelId(
+      entry.localModelId,
+      "localModelId",
+      MAX_MODEL_ID_LENGTH,
+    );
 
     const ts = entry.timestamp ?? this.#now();
     const monthKey = monthKeyFromTimestamp(ts);
     const isoNow = new Date(ts).toISOString();
 
+    const inputTokens = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      Math.max(0, Math.floor(entry.inputTokens)),
+    );
+    const outputTokens = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      Math.max(0, Math.floor(entry.outputTokens)),
+    );
+    const cachedInputTokens = Math.min(
+      inputTokens,
+      Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
+    );
+    const cacheWriteTokens = Math.min(
+      Math.max(0, inputTokens - cachedInputTokens),
+      Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
+    );
+
     return this.#enqueueOperation(async () => {
+      const rate = this.#resolveRate(entry.referenceCloudModelId);
+      const equivUsd = computeTokenCostUsd(
+        { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens },
+        rate,
+      );
+
       const priorMonths = new Map(this.#months);
       const existingBucket = this.#months.get(monthKey);
       const priorUpdatedAt = existingBucket?.updatedAt;
@@ -925,69 +962,46 @@ export class SavingsLedger {
         ? { ...existingBucket.tasks[entry.taskKind] }
         : undefined;
 
-      let bucket = existingBucket;
-      if (!bucket) {
-        bucket = emptyMonthlyBucket(isoNow);
-        this.#months.set(monthKey, bucket);
-        this.#pruneOldMonths();
-      }
-
-      const counters = bucket.tasks[entry.taskKind];
-      const inputTokens = Math.min(
-        Number.MAX_SAFE_INTEGER,
-        Math.max(0, Math.floor(entry.inputTokens)),
-      );
-      const outputTokens = Math.min(
-        Number.MAX_SAFE_INTEGER,
-        Math.max(0, Math.floor(entry.outputTokens)),
-      );
-      const cachedInputTokens = Math.min(
-        inputTokens,
-        Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
-      );
-      const cacheWriteTokens = Math.min(
-        Math.max(0, inputTokens - cachedInputTokens),
-        Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
-      );
-
-      const rate = this.#resolveRate(entry.referenceCloudModelId);
-      const equivUsd = computeTokenCostUsd(
-        { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens },
-        rate,
-      );
-
-      if (entry.executedOn === "local") {
-        counters.localCalls = saturatingAddSafeInt(counters.localCalls, 1);
-        counters.localInputTokens = saturatingAddSafeInt(
-          counters.localInputTokens,
-          inputTokens,
-        );
-        counters.localOutputTokens = saturatingAddSafeInt(
-          counters.localOutputTokens,
-          outputTokens,
-        );
-        counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
-      } else {
-        counters.cloudCalls = saturatingAddSafeInt(counters.cloudCalls, 1);
-        if (entry.escalatedFromLocal) {
-          counters.escalatedCalls = saturatingAddSafeInt(
-            counters.escalatedCalls,
-            1,
-          );
-        }
-        counters.cloudInputTokens = saturatingAddSafeInt(
-          counters.cloudInputTokens,
-          inputTokens,
-        );
-        counters.cloudOutputTokens = saturatingAddSafeInt(
-          counters.cloudOutputTokens,
-          outputTokens,
-        );
-        counters.cloudSpentUsd = roundUsd(counters.cloudSpentUsd + equivUsd);
-      }
-      bucket.updatedAt = isoNow;
-
       try {
+        let bucket = existingBucket;
+        if (!bucket) {
+          bucket = emptyMonthlyBucket(isoNow);
+          this.#months.set(monthKey, bucket);
+          this.#pruneOldMonths();
+        }
+
+        const counters = bucket.tasks[entry.taskKind];
+        if (entry.executedOn === "local") {
+          counters.localCalls = saturatingAddSafeInt(counters.localCalls, 1);
+          counters.localInputTokens = saturatingAddSafeInt(
+            counters.localInputTokens,
+            inputTokens,
+          );
+          counters.localOutputTokens = saturatingAddSafeInt(
+            counters.localOutputTokens,
+            outputTokens,
+          );
+          counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
+        } else {
+          counters.cloudCalls = saturatingAddSafeInt(counters.cloudCalls, 1);
+          if (entry.escalatedFromLocal) {
+            counters.escalatedCalls = saturatingAddSafeInt(
+              counters.escalatedCalls,
+              1,
+            );
+          }
+          counters.cloudInputTokens = saturatingAddSafeInt(
+            counters.cloudInputTokens,
+            inputTokens,
+          );
+          counters.cloudOutputTokens = saturatingAddSafeInt(
+            counters.cloudOutputTokens,
+            outputTokens,
+          );
+          counters.cloudSpentUsd = roundUsd(counters.cloudSpentUsd + equivUsd);
+        }
+        bucket.updatedAt = isoNow;
+
         await this.#persistStateNow();
       } catch (error) {
         this.#months.clear();
@@ -1222,7 +1236,11 @@ export class SavingsLedger {
       `.${path.basename(targetPath)}.${randomUUID()}.tmp`,
     );
     try {
-      await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      await writeFile(tmpPath, payload, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
       await rename(tmpPath, targetPath);
     } catch (error) {
       await unlink(tmpPath).catch(() => undefined);

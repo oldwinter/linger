@@ -14,6 +14,11 @@ import path from "node:path";
 import { createJsonLogger } from "@linger/service-kit/node";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { UsageLocalRuntimeType } from "../usage-totals.js";
+import {
+  MAX_SAFE_LEDGER_USD,
+  readBoundedStreamBytes,
+} from "./hardening-lingerx.js";
 import {
   classifyExecutionTarget,
   computeTokenCostUsd,
@@ -88,6 +93,61 @@ describe("hybrid-router hardening (types & HTTP body / error sanitization)", () 
     expect(parsed).toEqual({ model_id: "gpt-5" });
   });
 
+  it("retains owned bytes on default-buffered (HWM=1) ReadableStream with reused backing buffer (P1-1)", async () => {
+    const sharedBuffer = new Uint8Array(64);
+    const parts = [
+      Buffer.from('{"model_id":', "utf8"),
+      Buffer.from('"gpt-5"}', "utf8"),
+    ];
+    let step = 0;
+
+    // Default queueing strategy (highWaterMark = 1, no custom strategy override).
+    const defaultHwmStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (step >= parts.length) {
+          controller.close();
+          return;
+        }
+        const chunk = parts[step]!;
+        step += 1;
+        sharedBuffer.fill(0);
+        sharedBuffer.set(chunk, 0);
+        controller.enqueue(sharedBuffer.subarray(0, chunk.byteLength));
+      },
+    });
+
+    const request = new Request("http://127.0.0.1/test-default-hwm", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: defaultHwmStream,
+      duplex: "half",
+    } as RequestInit);
+
+    const parsed = await readBoundedRouterJson(request);
+    expect(parsed).toEqual({ model_id: "gpt-5" });
+
+    // Also verify readBoundedStreamBytes directly with an active AbortSignal on default HWM.
+    let step2 = 0;
+    const controller = new AbortController();
+    const defaultHwmStream2 = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (step2 >= parts.length) {
+          ctrl.close();
+          return;
+        }
+        const chunk = parts[step2]!;
+        step2 += 1;
+        sharedBuffer.fill(0);
+        sharedBuffer.set(chunk, 0);
+        ctrl.enqueue(sharedBuffer.subarray(0, chunk.byteLength));
+      },
+    });
+    const raw = await readBoundedStreamBytes(defaultHwmStream2, 1024, {
+      signal: controller.signal,
+    });
+    expect(raw.toString("utf8")).toBe('{"model_id":"gpt-5"}');
+  });
+
   it("strips POSIX/Windows host paths, internal stack frames, and secrets from sanitizeRouterErrorMessage", () => {
     const rawError = new Error(
       [
@@ -103,6 +163,47 @@ describe("hybrid-router hardening (types & HTTP body / error sanitization)", () 
     expect(sanitized).not.toContain("secret-token-987654321");
     expect(sanitized).not.toContain("at persistLedger");
     expect(sanitized).not.toContain("savings-ledger.ts:1160");
+  });
+
+  it("redacts Windows forward-slash paths, /usr, UNC paths, paths with spaces, sensitive query keys, and logged model IDs (P2-3)", () => {
+    const msg = sanitizeRouterErrorMessage(
+      new Error(
+        [
+          "open C:/Users/Jane Doe/AppData/Local/Linger/key.json",
+          "usr=/usr/local/share/linger/config.json",
+          "unc1=//fileserver/shared docs/vault.json",
+          "unc2=\\\\fileserver\\shared\\vault.json",
+          "mac='/Users/Jane Doe/Library/Application Support/Linger/ledger.json'",
+          "url=https://api.example.com/v1?apikey=val111&x-api-key=val222&session_token=val333&sig=val444",
+        ].join(" "),
+      ),
+    );
+    expect(msg).not.toContain("C:/Users");
+    expect(msg).not.toContain("Jane Doe");
+    expect(msg).not.toContain("/usr/local");
+    expect(msg).not.toContain("//fileserver");
+    expect(msg).not.toContain("\\\\fileserver");
+    expect(msg).not.toContain("Application Support");
+    expect(msg).not.toContain("val111");
+    expect(msg).not.toContain("val222");
+    expect(msg).not.toContain("val333");
+    expect(msg).not.toContain("val444");
+
+    // Verify runtime-bridge sanitizes active_local_model_id when logging availability updates.
+    const logLines: string[] = [];
+    const logger = createJsonLogger({
+      service: "test",
+      level: "info",
+      write: (line) => logLines.push(line),
+    });
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    const bridge = createHybridRouterRuntimeBridge({ ledger, logger });
+    bridge.updateAvailability({
+      activeLocalModelId: "/Users/alice/models/sk-secretvalue1234567890",
+    });
+    const joined = logLines.join("\n");
+    expect(joined).not.toContain("/Users/alice");
+    expect(joined).not.toContain("sk-secretvalue1234567890");
   });
 });
 
@@ -131,6 +232,86 @@ describe("hybrid-router hardening (runtime-bridge privacy & usage integrity)", (
     expect(classifyExecutionTarget("pi", "local:localmodels-byok/gpt-5")).toBe(
       "cloud",
     );
+
+    // P2-1: Legitimate local inference engines must classify as local.
+    expect(classifyExecutionTarget("pi", "ollama/qwen3:8b")).toBe("local");
+    expect(classifyExecutionTarget("pi", "lmstudio/qwen3-8b-4bit")).toBe(
+      "local",
+    );
+    expect(classifyExecutionTarget("pi", "lm-studio/gemma3-12b")).toBe("local");
+    expect(classifyExecutionTarget("pi", "llamacpp/llama-3.1-8b.gguf")).toBe(
+      "local",
+    );
+    expect(classifyExecutionTarget("pi", "llama.cpp/qwen3.gguf")).toBe("local");
+    expect(
+      classifyExecutionTarget("pi", "mlx/mlx-community/Qwen3-8B-4bit"),
+    ).toBe("local");
+    expect(classifyExecutionTarget("pi", "vllm/Qwen/Qwen3-8B")).toBe("local");
+    expect(classifyExecutionTarget("pi", "localmodels-llm/qwen3-8b")).toBe(
+      "local",
+    );
+    expect(
+      classifyExecutionTarget("pi", "localmodels-library/qwen3-coder-30b"),
+    ).toBe("local");
+    expect(
+      classifyExecutionTarget("pi", "omlx/mlx-community/Qwen3-14B-4bit"),
+    ).toBe("local");
+
+    // P2-1: Nested cloud prefixes, double local prefixes, bare local engine prefixes, and unknown runtimes fail closed as cloud.
+    expect(classifyExecutionTarget("pi", "local/openai/gpt-5")).toBe("cloud");
+    expect(
+      classifyExecutionTarget("pi", "omlx/anthropic/claude-sonnet-4-6"),
+    ).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "ollama/openrouter/gpt-5")).toBe(
+      "cloud",
+    );
+    expect(classifyExecutionTarget("pi", "local/google/gemini-2.5-pro")).toBe(
+      "cloud",
+    );
+    expect(classifyExecutionTarget("pi", "local/local/qwen3-8b")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "omlx/omlx/qwen3-8b")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "ollama/")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "lmstudio:")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "vllm/")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "llamacpp/")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "mlx/")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "localmodels-llm/")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "localmodels-lib-")).toBe("cloud");
+    expect(classifyExecutionTarget("pi", "localmodels-lib-qwen/")).toBe(
+      "cloud",
+    );
+    expect(
+      classifyExecutionTarget(
+        "unknown-runtime" as unknown as UsageLocalRuntimeType,
+        "omlx/qwen3-8b",
+      ),
+    ).toBe("cloud");
+    expect(
+      classifyExecutionTarget(
+        "" as unknown as UsageLocalRuntimeType,
+        "ollama/qwen3:8b",
+      ),
+    ).toBe("cloud");
+  });
+
+  it("rejects non-boolean privacyAirlockEnabled and localModelAvailable in constructor (P2-4)", () => {
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    for (const badVal of ["false", 0, null, {}] as unknown[]) {
+      expect(() =>
+        createHybridRouterRuntimeBridge({
+          ledger,
+          logger: silentLogger(),
+          privacyAirlockEnabled: badVal as boolean,
+        }),
+      ).toThrow(/privacyAirlockEnabled/i);
+      expect(() =>
+        createHybridRouterRuntimeBridge({
+          ledger,
+          logger: silentLogger(),
+          localModelAvailable: badVal as boolean,
+        }),
+      ).toThrow(/localModelAvailable/i);
+    }
   });
 
   it("rejects non-boolean privacy/availability flags atomically in updateAvailability", () => {
@@ -273,6 +454,141 @@ describe("hybrid-router hardening (omlx-availability-sync timeouts & status stat
       activeLocalModelBytes: 0,
     });
   });
+
+  it("rejects aborted streams even after partial or complete-payload-then-stall chunks (P2-2)", async () => {
+    // 1. Stream delivers complete valid JSON chunk then stalls before EOF; abort MUST reject (never resolve payload).
+    const ac1 = new AbortController();
+    const stalledCompleteStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          Buffer.from(
+            JSON.stringify({
+              models: [{ id: "mlx-community/Qwen3-8B", loaded: true }],
+            }),
+            "utf8",
+          ),
+        );
+        // Never closes; abort fires shortly after chunk delivery.
+        setTimeout(() => ac1.abort(new Error("timed out waiting for EOF")), 30);
+      },
+    });
+    await expect(
+      readBoundedStreamBytes(stalledCompleteStream, 64 * 1024, {
+        signal: ac1.signal,
+      }),
+    ).rejects.toThrow(/timed out|aborted/i);
+
+    // 2. End-to-end probeLoopbackOmlxAvailability must degrade to offline (NOT available) when complete JSON chunk stalls before EOF.
+    const stalledFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              Buffer.from(
+                JSON.stringify({
+                  models: [{ id: "mlx-community/Qwen3-8B", loaded: true }],
+                }),
+                "utf8",
+              ),
+            );
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const probed = await probeLoopbackOmlxAvailability({
+      baseRootUrl: "http://127.0.0.1:8000",
+      probeTimeoutMs: 120,
+      fetchImpl: stalledFetch,
+    });
+    expect(probed).toEqual({
+      localModelAvailable: false,
+      activeLocalModelId: null,
+      activeLocalModelBytes: 0,
+    });
+  });
+
+  it("fails closed on unknown model statuses, loaded:true+error conflict, string models catalog, and errored /api/status (P2-6)", async () => {
+    const toUrl = (input: URL | RequestInfo): string =>
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    // 1. Unknown non-ready statuses on /v1/models fail closed.
+    const unknownStatusProbe = await probeLoopbackOmlxAvailability({
+      baseRootUrl: "http://127.0.0.1:8000",
+      fetchImpl: async (input) => {
+        const url = toUrl(input);
+        if (url.endsWith("/v1/models/status") || url.endsWith("/api/status")) {
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json({
+          data: [
+            { id: "mlx-community/Qwen3-8B", status: "paused" },
+            { id: "mlx-community/Qwen3-14B", status: "degraded" },
+            { id: "mlx-community/Qwen3-32B", status: "crashed" },
+          ],
+        });
+      },
+    });
+    expect(unknownStatusProbe.localModelAvailable).toBe(false);
+
+    // 2. Explicit error status overrides loaded:true on /v1/models/status.
+    const conflictProbe = await probeLoopbackOmlxAvailability({
+      baseRootUrl: "http://127.0.0.1:8000",
+      fetchImpl: async () =>
+        Response.json({
+          models: [
+            { id: "mlx-community/Qwen3-8B", loaded: true, status: "error" },
+          ],
+        }),
+    });
+    expect(conflictProbe.localModelAvailable).toBe(false);
+
+    // 3. Bare string entries under /api/status `models` (catalog, defaultLoaded=false) must not be treated as loaded.
+    const stringCatalogProbe = await probeLoopbackOmlxAvailability({
+      baseRootUrl: "http://127.0.0.1:8000",
+      fetchImpl: async (input) => {
+        const url = toUrl(input);
+        if (url.endsWith("/v1/models/status")) {
+          return new Response("not found", { status: 404 });
+        }
+        if (url.endsWith("/api/status")) {
+          return Response.json({
+            status: "ok",
+            models_loaded: 0,
+            models: ["mlx-community/Qwen3-8B"],
+          });
+        }
+        return Response.json({ data: [{ id: "mlx-community/Qwen3-8B" }] });
+      },
+    });
+    expect(stringCatalogProbe.localModelAvailable).toBe(false);
+
+    // 4. Top-level /api/status reporting status:"error" must fail closed without falling through to /v1/models.
+    let legacyCalled = false;
+    const erroredApiStatus = await probeLoopbackOmlxAvailability({
+      baseRootUrl: "http://127.0.0.1:8000",
+      fetchImpl: async (input) => {
+        const url = toUrl(input);
+        if (url.endsWith("/v1/models/status")) {
+          return new Response("not found", { status: 404 });
+        }
+        if (url.endsWith("/api/status")) {
+          return Response.json({
+            status: "error",
+            models_loaded: 1,
+            loaded_models: ["mlx-community/Qwen3-8B"],
+          });
+        }
+        legacyCalled = true;
+        return Response.json({ data: [{ id: "mlx-community/Qwen3-8B" }] });
+      },
+    });
+    expect(erroredApiStatus.localModelAvailable).toBe(false);
+    expect(legacyCalled).toBe(false);
+  });
 });
 
 describe("hybrid-router hardening (savings-ledger atomicity, symlinks, overflow & quarantine)", () => {
@@ -400,6 +716,105 @@ describe("hybrid-router hardening (savings-ledger atomicity, symlinks, overflow 
         outputTokens: 50,
       }),
     ).rejects.toThrow(/regular file/i);
+
+    // P2-5: Ancestor symlink 2+ levels above stateFilePath must also be rejected.
+    const nestedOutside = path.join(outsideDir, "nested", "deep");
+    await mkdir(nestedOutside, { recursive: true });
+    const deepEscapedPath = path.join(
+      symlinkDir,
+      "nested",
+      "deep",
+      "savings-ledger.json",
+    );
+    const deepEscapedLedger = createSavingsLedger({
+      stateFilePath: deepEscapedPath,
+      logger: silentLogger(),
+    });
+    await expect(
+      deepEscapedLedger.record({
+        taskKind: "interactive_chat",
+        executedOn: "local",
+        inputTokens: 100,
+        outputTokens: 50,
+      }),
+    ).rejects.toThrow(/symlink/i);
+
+    // P2-5: On macOS, canonical OS root symlink (/tmp -> /private/tmp) must NOT cause false rejection.
+    if (process.platform === "darwin") {
+      const macTmpDir = await mkdtemp("/tmp/linger-hr-mactmp-");
+      tempDirs.push(macTmpDir);
+      const macTmpLedgerPath = path.join(macTmpDir, "savings-ledger.json");
+      const macTmpLedger = createSavingsLedger({
+        stateFilePath: macTmpLedgerPath,
+        now: () => Date.UTC(2026, 11, 10),
+        logger: silentLogger(),
+      });
+      await macTmpLedger.record({
+        taskKind: "interactive_chat",
+        executedOn: "local",
+        inputTokens: 500,
+        outputTokens: 100,
+      });
+      const macReloaded = createSavingsLedger({
+        stateFilePath: macTmpLedgerPath,
+        now: () => Date.UTC(2026, 11, 10),
+        logger: silentLogger(),
+      });
+      await macReloaded.load();
+      expect(macReloaded.getSnapshot("2026-12").total_saved_tokens).toBe(600);
+    }
+  });
+
+  it("validates record() inputs before pruning months and clamps computeTokenCostUsd overflow to MAX_SAFE_LEDGER_USD (P2-7 & P3)", async () => {
+    const dir = await makeTempDir();
+    const stateFilePath = path.join(dir, "pre-validate.json");
+    const ledger = createSavingsLedger({
+      stateFilePath,
+      maxRetainedMonths: 2,
+      logger: silentLogger(),
+    });
+
+    await ledger.record({
+      taskKind: "interactive_chat",
+      executedOn: "local",
+      inputTokens: 100,
+      outputTokens: 50,
+      timestamp: Date.UTC(2026, 0, 15),
+    });
+    await ledger.record({
+      taskKind: "interactive_chat",
+      executedOn: "local",
+      inputTokens: 200,
+      outputTokens: 50,
+      timestamp: Date.UTC(2026, 1, 15),
+    });
+
+    // Invalid referenceCloudModelId on month 3 must reject WITHOUT pruning month 1 (2026-01).
+    await expect(
+      ledger.record({
+        taskKind: "interactive_chat",
+        executedOn: "local",
+        inputTokens: 300,
+        outputTokens: 50,
+        referenceCloudModelId: "__proto__",
+        timestamp: Date.UTC(2026, 2, 15),
+      }),
+    ).rejects.toThrow(/referenceCloudModelId/i);
+    expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(150);
+    expect(ledger.getSnapshot("2026-02").total_saved_tokens).toBe(250);
+    expect(ledger.getSnapshot("2026-03").total_saved_tokens).toBe(0);
+
+    // P3: Finite multiplication overflowing to +Infinity must clamp to MAX_SAFE_LEDGER_USD (not 0 or Infinity).
+    const overflowCost = computeTokenCostUsd(
+      { inputTokens: 1e15, outputTokens: 0 },
+      {
+        modelId: "overflow-test",
+        displayName: "Overflow Test",
+        inputUsdPerMillion: 1e305,
+        outputUsdPerMillion: 0,
+      },
+    );
+    expect(overflowCost).toBe(MAX_SAFE_LEDGER_USD);
   });
 
   it("prevents Infinity/NaN overflow, validates persisted updatedAt, and rejects out-of-range years in monthKeyFromTimestamp", async () => {
@@ -585,7 +1000,7 @@ describe("hybrid-router hardening (HTTP routes security, headers & status codes)
       },
     });
 
-    // Non-string model must be rejected (400) rather than silently pausing the entire runtime.
+    // Non-string or whitespace-only model must be rejected (400) rather than silently pausing the entire runtime.
     const badModelPause = await app.request(
       "/internal/v1/hybrid-router/companion-health/queue/pause",
       {
@@ -599,6 +1014,22 @@ describe("hybrid-router hardening (HTTP routes security, headers & status codes)
       },
     );
     expect(badModelPause.status).toBe(400);
+    expect(pauseCalled).toBe(false);
+
+    const blankModelPause = await app.request(
+      "/internal/v1/hybrid-router/companion-health/queue/pause",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          computer_id: "comp-1",
+          runtime_type: "codex",
+          model: "   ",
+        }),
+      },
+    );
+    expect(blankModelPause.status).toBe(400);
+    expect(blankModelPause.headers.get("cache-control")).toBe("no-store");
     expect(pauseCalled).toBe(false);
 
     // Prototype pollution key on queue cancel must be rejected (400).
