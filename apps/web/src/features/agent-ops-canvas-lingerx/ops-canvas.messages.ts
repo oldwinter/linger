@@ -242,6 +242,12 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   handoffReasonDispatcherUnavailable:
     "Handoff delivery service is temporarily unavailable.",
   handoffReasonDispatchFailed: "Handoff delivery failed.",
+  handoffReasonFallbackAwaitingApproval:
+    "Waiting for your approval before sending.",
+  handoffReasonFallbackQueued: "Queued for handoff delivery.",
+  handoffReasonFallbackDispatched: "Handoff dispatched.",
+  handoffReasonFallbackCancelled: "Handoff cancelled.",
+  handoffReasonFallbackDefault: "Handoff status updated.",
   errWireCycleDetected: "This handoff wire would create a cycle.",
   errWireCycleDetectedWithDetail:
     "This handoff wire would create a cycle: {detail}",

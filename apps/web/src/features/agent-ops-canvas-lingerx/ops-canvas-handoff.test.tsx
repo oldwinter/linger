@@ -1400,4 +1400,369 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
       resolveExportGet?.();
     });
   });
+
+  it("survives chaos snapshots and { wire: null } mutation payloads across cut, toggle, create, and approve (Gate P1-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let patchCalls = 0;
+    let createCalls = 0;
+    let approveCalls = 0;
+    let deleteCalls = 0;
+
+    const approvalWire = makeWire({
+      pendingRuns: [
+        {
+          approvalRequestId: "hwapr_chaos_1",
+          hopCount: 1,
+          operationId: "hwop_chaos_1",
+          reasonCode: "cross_trust_domain",
+          status: "awaiting_approval",
+          updatedAt: "2026-12-26T10:03:00Z",
+        },
+      ],
+      wireId: "hwire_chaos_primary",
+    });
+    const missingPendingWire = {
+      ...makeWire({
+        source: { id: "side-1", kind: "room" },
+        target: { id: "agent-2", kind: "agent" },
+        wireId: "hwire_missing_pending",
+      }),
+      pendingRuns: undefined as unknown as OpsCanvasHandoffWire["pendingRuns"],
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        const base = makeHandoffSnapshot();
+        return {
+          ...base,
+          edges: [
+            ...base.edges,
+            null as unknown as OpsCanvasSnapshotResponse["edges"][number],
+          ],
+          handoffWires: [
+            null as unknown as OpsCanvasHandoffWire,
+            missingPendingWire,
+            approvalWire,
+          ],
+          nodes: [
+            null as unknown as OpsCanvasNode,
+            ...base.nodes.map((node, index) =>
+              index === 0
+                ? {
+                    ...node,
+                    blockedBy:
+                      undefined as unknown as OpsCanvasNode["blockedBy"],
+                  }
+                : node,
+            ),
+            {
+              agentId: "agent-1",
+              approvalId: "hwapr_chaos_1",
+              blockedBy: undefined as unknown as OpsCanvasNode["blockedBy"],
+              id: "approval:hwapr_chaos_1",
+              kind: "approval",
+              roomId: "room-1",
+              status: "needs_you",
+              summary: "Awaiting owner approval",
+              title: "Chaos approval",
+              triggers: [],
+              updatedAt: "2026-12-26T10:03:00Z",
+            },
+          ],
+        };
+      },
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      () => {
+        patchCalls += 1;
+        return Response.json({
+          cancelledPendingCount: 1,
+          untouchedRunningDownstreamCount: 0,
+          wire: null,
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires",
+      () => {
+        createCalls += 1;
+        return Response.json(
+          { idempotentReplay: false, wire: null },
+          { status: 201 },
+        );
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve",
+      () => {
+        approveCalls += 1;
+        return Response.json({
+          idempotentReplay: false,
+          receipt: {
+            hopCount: 1,
+            operationId: "hwop_chaos_1",
+            status: "dispatched",
+            updatedAt: "2026-12-26T10:04:00Z",
+          },
+          wire: null,
+        });
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ params }) => {
+        deleteCalls += 1;
+        return {
+          cancelledPendingCount: 1,
+          deleted: true,
+          untouchedRunningDownstreamCount: 1,
+          wireId: params.wireId ?? "hwire_chaos_primary",
+        };
+      },
+    );
+
+    renderStrictCanvas({ runtime });
+    const stage = await screen.findByTestId("ops-canvas-stage");
+
+    // 1. Toggle on chaos snapshot with { wire: null } response
+    fireEvent.click(
+      await screen.findByTestId(
+        "ops-canvas-handoff-pill-body-hwire_chaos_primary",
+      ),
+    );
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-handoff-toggle-enabled"),
+    );
+    await waitFor(() => {
+      expect(patchCalls).toBe(1);
+    });
+
+    // 2. Approve on chaos snapshot with { wire: null } response
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handoff-inspector-review-hwop_chaos_1"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-handoff-approve-btn"),
+    );
+    await waitFor(() => {
+      expect(approveCalls).toBe(1);
+    });
+
+    // 3. Create wire with { wire: null } response
+    dragWire(stage, "task:wi-1", "agent:agent-2", 21);
+    fireEvent.change(
+      await screen.findByTestId("ops-canvas-handoff-prompt-input"),
+      { target: { value: "Chaos create check" } },
+    );
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-config-submit"));
+    await waitFor(() => {
+      expect(createCalls).toBe(1);
+    });
+
+    // 4. Cut & delete executes optimistic removeWireFromSnapshot over null nodes/wires and missing pendingRuns/blockedBy
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-handoff-pill-body-hwire_missing_pending"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-handoff-inspector-cut"),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Cut & delete" }),
+    );
+    await waitFor(() => {
+      expect(deleteCalls).toBe(1);
+    });
+  });
+
+  it("never misreports unknown/undefined reasonCode and prioritizes pendingApproval reason over stale lastRunReceipt (Gate P1-2)", async () => {
+    const ownerApprovalLabel = formatHandoffReasonCode(
+      "owner_approval_required",
+      translate,
+    );
+    expect(formatHandoffReasonCode(undefined, translate)).not.toBe(
+      ownerApprovalLabel,
+    );
+    expect(formatHandoffReasonCode("future_policy_gate", translate)).not.toBe(
+      ownerApprovalLabel,
+    );
+    expect(formatHandoffReasonCode(undefined, translate, "dispatched")).toBe(
+      "Handoff dispatched.",
+    );
+    expect(
+      formatHandoffReasonCode(
+        "future_policy_gate",
+        translate,
+        "awaiting_approval",
+      ),
+    ).toBe("Waiting for your approval before sending.");
+
+    const wireWithBoth = makeWire({
+      lastRunReceipt: {
+        chainId: "hchain_prev_1",
+        hopCount: 1,
+        operationId: "hwop_prev_1",
+        reasonCode: "owner_approved",
+        status: "dispatched",
+        updatedAt: "2026-12-26T09:58:00Z",
+      },
+      pendingRuns: [
+        {
+          approvalRequestId: "hwapr_prio_1",
+          hopCount: 2,
+          operationId: "hwop_prio_1",
+          reasonCode: "cross_trust_domain",
+          status: "awaiting_approval",
+          updatedAt: "2026-12-26T10:03:00Z",
+        },
+      ],
+      wireId: "hwire_prio_1",
+    });
+
+    // 1. Desktop inspector shows pendingApproval risk reason prominently
+    const desktopRuntime = createTestTeamHubRuntime();
+    desktopRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => makeHandoffSnapshot({ handoffWires: [wireWithBoth] }),
+    );
+    const desktop = renderStrictCanvas({ runtime: desktopRuntime });
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-handoff-pill-body-hwire_prio_1"),
+    );
+    const pendingBox = await screen.findByTestId(
+      "ops-canvas-handoff-inspector-pending-approval",
+    );
+    expect(pendingBox).toHaveTextContent(
+      "Crosses a privacy or trust boundary between workspaces, computers, or rooms.",
+    );
+    expect(pendingBox).not.toHaveTextContent("Approved by owner and sent.");
+    desktop.view.unmount();
+
+    // 2. Mobile outline card displays pendingApproval reason instead of stale lastRunReceipt
+    mockMediaQueries({ mobile: true, reducedMotion: false });
+    const mobileRuntime = createTestTeamHubRuntime();
+    mobileRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => makeHandoffSnapshot({ handoffWires: [wireWithBoth] }),
+    );
+    renderStrictCanvas({ runtime: mobileRuntime });
+    const mobileReason = await screen.findByTestId(
+      "ops-canvas-mobile-handoff-reason-hwire_prio_1",
+    );
+    expect(mobileReason).toHaveTextContent(
+      "Crosses a privacy or trust boundary between workspaces, computers, or rooms.",
+    );
+    expect(mobileReason).not.toHaveTextContent("Approved by owner and sent.");
+  });
+
+  it("preserves unsaved prompt draft across updatedAt/pause refreshes and wraps full Cut-to-Cancel notice without truncation (Gate P2-1 & P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentWire = makeWire({
+      handoffPromptTemplate: "Initial saved prompt.",
+      updatedAt: "2026-12-26T10:00:00Z",
+      wireId: "hwire_draft_preserve",
+    });
+    let savedPrompts: string[] = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeHandoffSnapshot({ handoffWires: [currentWire] }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ body }) => {
+        const req = body as {
+          enabled?: boolean;
+          handoffPromptTemplate?: string;
+        };
+        if (typeof req.handoffPromptTemplate === "string") {
+          savedPrompts = [...savedPrompts, req.handoffPromptTemplate];
+        }
+        currentWire = {
+          ...currentWire,
+          enabled: req.enabled ?? currentWire.enabled,
+          handoffPromptTemplate:
+            req.handoffPromptTemplate ?? currentWire.handoffPromptTemplate,
+          updatedAt:
+            req.enabled === false
+              ? "2026-12-26T10:15:00Z"
+              : "2026-12-26T10:20:00Z",
+        };
+        return {
+          cancelledPendingCount: req.enabled === false ? 2 : 0,
+          untouchedRunningDownstreamCount: req.enabled === false ? 1 : 0,
+          wire: currentWire,
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}",
+      ({ params }) => ({
+        cancelledPendingCount: 2,
+        deleted: true,
+        untouchedRunningDownstreamCount: 1,
+        wireId: params.wireId ?? "hwire_draft_preserve",
+      }),
+    );
+
+    renderStrictCanvas({ runtime });
+    fireEvent.click(
+      await screen.findByTestId(
+        "ops-canvas-handoff-pill-body-hwire_draft_preserve",
+      ),
+    );
+
+    const promptInput = await screen.findByTestId(
+      "ops-canvas-handoff-inspector-prompt",
+    );
+    fireEvent.change(promptInput, {
+      target: { value: "Unsaved operator draft must survive pause toggle." },
+    });
+
+    // Toggle pause -> updates wire.enabled and wire.updatedAt + triggers snapshot refetch
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-toggle-enabled"));
+    const pauseNotice = await screen.findByTestId("ops-canvas-status-notice");
+    expect(pauseNotice).toHaveTextContent(
+      "Wire paused: 2 pending handoff cancelled; 1 running downstream untouched.",
+    );
+    expect(pauseNotice.className).not.toContain("truncate");
+    const noticeTextEl = pauseNotice.querySelector("span");
+    expect(noticeTextEl?.className ?? "").not.toContain("truncate");
+    expect(noticeTextEl?.className ?? "").toContain("whitespace-normal");
+
+    // Unsaved draft MUST remain intact after wire.updatedAt changed
+    expect(
+      screen.getByTestId("ops-canvas-handoff-inspector-prompt"),
+    ).toHaveValue("Unsaved operator draft must survive pause toggle.");
+
+    // Saving persists the unsaved draft
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-inspector-save"));
+    await waitFor(() => {
+      expect(savedPrompts).toEqual([
+        "Unsaved operator draft must survive pause toggle.",
+      ]);
+    });
+
+    // Cut & delete also renders full unclipped notice ending with "untouched."
+    fireEvent.click(screen.getByTestId("ops-canvas-handoff-inspector-cut"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Cut & delete" }),
+    );
+    const cutNotice = await screen.findByTestId("ops-canvas-status-notice");
+    await waitFor(() => {
+      expect(cutNotice).toHaveTextContent(
+        "Wire cut: 2 pending handoff cancelled; 1 running downstream untouched.",
+      );
+    });
+    expect(cutNotice.className).not.toContain("truncate");
+  });
 });

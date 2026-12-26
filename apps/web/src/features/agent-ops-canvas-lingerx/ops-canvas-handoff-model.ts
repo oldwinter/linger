@@ -6,6 +6,7 @@ import type {
   OpsCanvasActionError,
   OpsCanvasConflictReasonKind,
   OpsCanvasHandoffRunReceipt,
+  OpsCanvasHandoffRunStatus,
   OpsCanvasHandoffSource,
   OpsCanvasHandoffTarget,
   OpsCanvasHandoffWire,
@@ -450,12 +451,26 @@ export function computeHandoffWireGeometry(
   };
 }
 
+/** Returns valid pending run entries even when a wire payload omits `pendingRuns`. */
+export function safeWirePendingRuns(
+  wire: OpsCanvasHandoffWire | null | undefined,
+): OpsCanvasHandoffRunReceipt[] {
+  if (!wire || typeof wire !== "object" || !Array.isArray(wire.pendingRuns)) {
+    return [];
+  }
+  return wire.pendingRuns.filter((run): run is OpsCanvasHandoffRunReceipt =>
+    Boolean(run && typeof run === "object"),
+  );
+}
+
 /** Derives the semantic visual state of a handoff wire for SVG and pill styling. */
 export function deriveHandoffWireVisualState(
   wire: OpsCanvasHandoffWire,
 ): HandoffWireVisualState {
   if (!wire.enabled) return "paused";
-  if (wire.pendingRuns.some((run) => run.status === "awaiting_approval")) {
+  if (
+    safeWirePendingRuns(wire).some((run) => run.status === "awaiting_approval")
+  ) {
     return "awaiting_approval";
   }
   const receiptStatus = wire.lastRunReceipt?.status;
@@ -482,7 +497,7 @@ export function findPendingHandoffByApprovalId(
   const trimmed = approvalId?.trim();
   if (!trimmed) return null;
   for (const wire of wires) {
-    for (const run of wire.pendingRuns) {
+    for (const run of safeWirePendingRuns(wire)) {
       if (
         run.status === "awaiting_approval" &&
         run.approvalRequestId === trimmed
@@ -526,7 +541,7 @@ export function findPendingHandoffForNode(
   if (target) {
     for (const wire of wires) {
       if (wire.target.kind === target.kind && wire.target.id === target.id) {
-        const pending = wire.pendingRuns.find(
+        const pending = safeWirePendingRuns(wire).find(
           (run) =>
             run.status === "awaiting_approval" &&
             Boolean(run.approvalRequestId),
@@ -699,10 +714,11 @@ export function formatConflictReason(
   }
 }
 
-/** Localizes all Track B2 `reasonCode` values without matching English prose. */
+/** Localizes all Track B2 `reasonCode` values with status-accurate neutral fallback. */
 export function formatHandoffReasonCode(
   reasonCode: string | undefined,
   t: OpsCanvasTranslator,
+  status?: OpsCanvasHandoffRunStatus,
 ): string {
   switch (reasonCode) {
     case "owner_approval_required":
@@ -738,6 +754,23 @@ export function formatHandoffReasonCode(
     case "dispatch_failed":
       return t(m.handoffReasonDispatchFailed);
     default:
-      return t(m.handoffReasonOwnerApprovalRequired);
+      switch (status) {
+        case "awaiting_approval":
+          return t(m.handoffReasonFallbackAwaitingApproval);
+        case "queued":
+          return t(m.handoffReasonFallbackQueued);
+        case "dispatched":
+          return t(m.handoffReasonFallbackDispatched);
+        case "cancelled":
+          return t(m.handoffReasonFallbackCancelled);
+        case "blocked_max_hops":
+          return t(m.handoffReasonMaxHopsExceeded);
+        case "blocked_cycle":
+          return t(m.handoffReasonRuntimeCycleDetected);
+        case "failed":
+          return t(m.handoffReasonDispatchFailed);
+        default:
+          return t(m.handoffReasonFallbackDefault);
+      }
   }
 }

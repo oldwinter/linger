@@ -1334,7 +1334,11 @@ function OpsCanvasWorkspace({
   );
 
   const handleSaveHandoffWire = useCallback(
-    (wireId: string, patch: UpdateOpsCanvasHandoffWireRequest) => {
+    (
+      wireId: string,
+      patch: UpdateOpsCanvasHandoffWireRequest,
+      onSaved?: () => void,
+    ) => {
       if (readOnly || saveWireInFlightRef.current.has(wireId)) return;
       saveWireInFlightRef.current.add(wireId);
       const requestedTenantId = tenantId;
@@ -1359,6 +1363,7 @@ function OpsCanvasWorkspace({
           },
           onSuccess: () => {
             if (!isStillCurrent()) return;
+            onSaved?.();
             setStatusNotice(t(m.handoffNoticeUpdated));
           },
         },
@@ -1778,12 +1783,14 @@ function OpsCanvasWorkspace({
 
       {statusNotice ? (
         <div
-          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-md -translate-x-1/2 items-center gap-2 rounded-full border border-(--app-status-success-border) bg-app-status-success-surface px-3.5 py-1.5 text-xs font-medium text-app-status-success-text shadow-md"
+          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex max-w-2xl max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-3.5 py-1.5 text-xs font-medium text-app-status-success-text shadow-md"
           data-testid="ops-canvas-status-notice"
           role="status"
         >
           <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
-          <span className="truncate">{statusNotice}</span>
+          <span className="whitespace-normal break-words text-center">
+            {statusNotice}
+          </span>
           <button
             aria-label={t(m.dismissNotice)}
             className="inline-flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-app-hover"
@@ -1954,7 +1961,7 @@ function OpsCanvasWorkspace({
 
           {inspectingWire && !handoffApprovalSession && !approvalTarget ? (
             <OpsCanvasHandoffInspector
-              key={`${inspectingWire.wireId}:${inspectingWire.updatedAt}`}
+              key={inspectingWire.wireId}
               nodes={nodes}
               onClearServerError={() =>
                 dispatchOverlay({ error: null, type: "set_inspector_error" })

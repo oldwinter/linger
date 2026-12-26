@@ -18,17 +18,51 @@ import type {
   UpdateOpsCanvasHandoffWireRequest,
 } from "./ops-canvas-types";
 
+function safePendingRuns(
+  wire: OpsCanvasHandoffWire | null | undefined,
+): OpsCanvasHandoffWire["pendingRuns"] {
+  if (!wire || typeof wire !== "object" || !Array.isArray(wire.pendingRuns)) {
+    return [];
+  }
+  return wire.pendingRuns.filter((run) =>
+    Boolean(run && typeof run === "object"),
+  );
+}
+
+function safeValidWires(
+  wires: OpsCanvasSnapshotResponse["handoffWires"],
+): OpsCanvasHandoffWire[] {
+  if (!Array.isArray(wires)) return [];
+  return wires.filter((item): item is OpsCanvasHandoffWire =>
+    Boolean(
+      item && typeof item === "object" && typeof item.wireId === "string",
+    ),
+  );
+}
+
+function safeValidEdges(
+  edges: OpsCanvasSnapshotResponse["edges"],
+): OpsCanvasSnapshotResponse["edges"] {
+  if (!Array.isArray(edges)) return [];
+  return edges.filter((edge) => Boolean(edge && typeof edge === "object"));
+}
+
 function pruneApprovalNodes(
   nodes: OpsCanvasSnapshotResponse["nodes"],
   removedApprovalIds: ReadonlySet<string>,
 ): OpsCanvasSnapshotResponse["nodes"] {
+  if (!Array.isArray(nodes)) return [];
   const next: OpsCanvasSnapshotResponse["nodes"] = [];
   for (const node of nodes) {
+    if (!node || typeof node !== "object" || typeof node.id !== "string") {
+      continue;
+    }
     if (removedApprovalIds.has(node.id)) continue;
-    if (node.blockedBy.some((id) => removedApprovalIds.has(id))) {
+    const blockedBy = Array.isArray(node.blockedBy) ? node.blockedBy : [];
+    if (blockedBy.some((id) => removedApprovalIds.has(id))) {
       next.push({
         ...node,
-        blockedBy: node.blockedBy.filter((id) => !removedApprovalIds.has(id)),
+        blockedBy: blockedBy.filter((id) => !removedApprovalIds.has(id)),
       });
     } else {
       next.push(node);
@@ -41,25 +75,31 @@ function upsertWireInSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   wire: OpsCanvasHandoffWire | null | undefined,
 ): OpsCanvasSnapshotResponse {
-  if (!wire || typeof wire !== "object" || typeof wire.wireId !== "string") {
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    !wire ||
+    typeof wire !== "object" ||
+    typeof wire.wireId !== "string"
+  ) {
     return snapshot;
   }
-  const existing = Array.isArray(snapshot.handoffWires)
-    ? snapshot.handoffWires.filter((item): item is OpsCanvasHandoffWire =>
-        Boolean(
-          item && typeof item === "object" && typeof item.wireId === "string",
-        ),
-      )
-    : [];
-  const index = existing.findIndex((item) => item.wireId === wire.wireId);
+  const normalizedWire: OpsCanvasHandoffWire = {
+    ...wire,
+    pendingRuns: safePendingRuns(wire),
+  };
+  const existing = safeValidWires(snapshot.handoffWires);
+  const index = existing.findIndex(
+    (item) => item.wireId === normalizedWire.wireId,
+  );
   const nextWires =
     index >= 0
-      ? existing.map((item, idx) => (idx === index ? wire : item))
-      : [...existing, wire];
+      ? existing.map((item, idx) => (idx === index ? normalizedWire : item))
+      : [...existing, normalizedWire];
 
   const activeApprovalIds = new Set<string>();
   for (const w of nextWires) {
-    for (const run of w.pendingRuns) {
+    for (const run of safePendingRuns(w)) {
       if (run.status === "awaiting_approval" && run.approvalRequestId) {
         activeApprovalIds.add(`approval:${run.approvalRequestId}`);
       }
@@ -69,7 +109,7 @@ function upsertWireInSnapshot(
   const prevWire = index >= 0 ? existing[index] : undefined;
   const staleApprovalIds = new Set<string>();
   if (prevWire) {
-    for (const run of prevWire.pendingRuns) {
+    for (const run of safePendingRuns(prevWire)) {
       if (run.approvalRequestId) {
         const nodeId = `approval:${run.approvalRequestId}`;
         if (!activeApprovalIds.has(nodeId)) {
@@ -85,7 +125,7 @@ function upsertWireInSnapshot(
 
   return {
     ...snapshot,
-    edges: snapshot.edges.filter(
+    edges: safeValidEdges(snapshot.edges).filter(
       (edge) =>
         !staleApprovalIds.has(edge.fromNodeId) &&
         !staleApprovalIds.has(edge.toNodeId),
@@ -99,13 +139,14 @@ function removeWireFromSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   wireId: string,
 ): OpsCanvasSnapshotResponse {
-  const existing = Array.isArray(snapshot.handoffWires)
-    ? snapshot.handoffWires
-    : [];
+  if (!snapshot || typeof snapshot !== "object") {
+    return snapshot;
+  }
+  const existing = safeValidWires(snapshot.handoffWires);
   const target = existing.find((item) => item.wireId === wireId);
   const removedApprovalNodeIds = new Set<string>();
   if (target) {
-    for (const run of target.pendingRuns) {
+    for (const run of safePendingRuns(target)) {
       if (run.approvalRequestId) {
         removedApprovalNodeIds.add(`approval:${run.approvalRequestId}`);
       }
@@ -114,7 +155,7 @@ function removeWireFromSnapshot(
   const wireEdgeId = `edge:handoff_wire:${wireId}`;
   return {
     ...snapshot,
-    edges: snapshot.edges.filter(
+    edges: safeValidEdges(snapshot.edges).filter(
       (edge) =>
         !(edge.kind === "handoff_wire" && edge.id === wireEdgeId) &&
         !removedApprovalNodeIds.has(edge.fromNodeId) &&
@@ -176,7 +217,9 @@ export function useCreateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current ? upsertWireInSnapshot(current, res.wire) : current,
+          current && res && typeof res === "object"
+            ? upsertWireInSnapshot(current, res.wire)
+            : current,
       );
     },
   });
@@ -229,7 +272,9 @@ export function useUpdateOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current ? upsertWireInSnapshot(current, res.wire) : current,
+          current && res && typeof res === "object"
+            ? upsertWireInSnapshot(current, res.wire)
+            : current,
       );
     },
   });
@@ -356,7 +401,9 @@ export function useApproveOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current ? upsertWireInSnapshot(current, res.wire) : current,
+          current && res && typeof res === "object"
+            ? upsertWireInSnapshot(current, res.wire)
+            : current,
       );
     },
   });
@@ -408,7 +455,9 @@ export function useRejectOpsCanvasHandoffWire(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current ? upsertWireInSnapshot(current, res.wire) : current,
+          current && res && typeof res === "object"
+            ? upsertWireInSnapshot(current, res.wire)
+            : current,
       );
     },
   });

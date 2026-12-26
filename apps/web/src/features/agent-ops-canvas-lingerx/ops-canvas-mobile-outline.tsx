@@ -22,6 +22,7 @@ import {
   formatHandoffReasonCode,
   formatOpsCanvasError,
   resolveWireEndpointNodeId,
+  safeWirePendingRuns,
   type HandoffWireVisualState,
 } from "./ops-canvas-handoff-model";
 import {
@@ -167,7 +168,7 @@ function MobileAutoHandoffsSection({
               16,
             );
             const visualState = deriveHandoffWireVisualState(wire);
-            const pendingApproval = wire.pendingRuns.find(
+            const pendingApproval = safeWirePendingRuns(wire).find(
               (run) =>
                 run.status === "awaiting_approval" &&
                 Boolean(run.approvalRequestId),
@@ -194,9 +195,27 @@ function MobileAutoHandoffsSection({
                   </StatusPill>
                 </div>
 
-                {wire.lastRunReceipt ? (
-                  <p className="line-clamp-2 text-app-muted">
-                    {formatHandoffReasonCode(wire.lastRunReceipt.reasonCode, t)}
+                {pendingApproval ? (
+                  <p
+                    className="line-clamp-2 text-(--app-status-warning-text)"
+                    data-testid={`ops-canvas-mobile-handoff-reason-${wire.wireId}`}
+                  >
+                    {formatHandoffReasonCode(
+                      pendingApproval.reasonCode,
+                      t,
+                      pendingApproval.status,
+                    )}
+                  </p>
+                ) : wire.lastRunReceipt ? (
+                  <p
+                    className="line-clamp-2 text-app-muted"
+                    data-testid={`ops-canvas-mobile-handoff-reason-${wire.wireId}`}
+                  >
+                    {formatHandoffReasonCode(
+                      wire.lastRunReceipt.reasonCode,
+                      t,
+                      wire.lastRunReceipt.status,
+                    )}
                   </p>
                 ) : null}
 

@@ -13,6 +13,7 @@ import {
   computeHandoffWireGeometry,
   deriveHandoffWireVisualState,
   resolveWireEndpointNodeId,
+  safeWirePendingRuns,
   type HandoffWireVisualState,
 } from "./ops-canvas-handoff-model";
 import { truncateCodePoints } from "./ops-canvas-model";
@@ -386,7 +387,7 @@ export function OpsCanvasHandoffWireLayer({
       );
       const visualState = deriveHandoffWireVisualState(item.wire);
       const pendingApprovalRun =
-        item.wire.pendingRuns.find(
+        safeWirePendingRuns(item.wire).find(
           (run) =>
             run.status === "awaiting_approval" &&
             Boolean(run.approvalRequestId),

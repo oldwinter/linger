@@ -23,6 +23,7 @@ import {
   detectLocalHandoffCycle,
   formatHandoffReasonCode,
   formatOpsCanvasError,
+  safeWirePendingRuns,
   validateHandoffPrompt,
   type HandoffWireVisualState,
 } from "./ops-canvas-handoff-model";
@@ -107,6 +108,7 @@ export interface OpsCanvasHandoffInspectorProps {
   readonly onSaveChanges: (
     wireId: string,
     patch: UpdateOpsCanvasHandoffWireRequest,
+    onSaved?: () => void,
   ) => void;
   readonly onOpenApproval: (
     wire: OpsCanvasHandoffWire,
@@ -135,8 +137,59 @@ function HandoffInspectorReceiptAndPending({
   ) => void;
 }) {
   const t = useT();
+  const pendingRuns = safeWirePendingRuns(wire);
+  let pendingApproval: OpsCanvasHandoffRunReceipt | null = null;
+  const otherPendingRuns: OpsCanvasHandoffRunReceipt[] = [];
+  for (const run of pendingRuns) {
+    if (
+      !pendingApproval &&
+      run.status === "awaiting_approval" &&
+      Boolean(run.approvalRequestId)
+    ) {
+      pendingApproval = run;
+    } else {
+      otherPendingRuns.push(run);
+    }
+  }
+
   return (
     <>
+      {pendingApproval ? (
+        <section
+          className="mt-3 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) p-3 text-xs"
+          data-testid="ops-canvas-handoff-inspector-pending-approval"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-2xs font-semibold uppercase tracking-wide text-(--app-status-warning-text)">
+              {t(m.handoffPendingAwaitingApproval)}
+            </h3>
+            <span className="text-2xs tabular-nums text-(--app-status-warning-text)">
+              {t(m.handoffHopBadge, {
+                hop: pendingApproval.hopCount,
+                max: wire.maxHops,
+              })}
+            </span>
+          </div>
+          <p className="mt-1.5 leading-4 text-(--app-status-warning-text)">
+            {formatHandoffReasonCode(
+              pendingApproval.reasonCode,
+              t,
+              pendingApproval.status,
+            )}
+          </p>
+          <Button
+            className="mt-2 w-full"
+            data-testid={`ops-canvas-handoff-inspector-review-${pendingApproval.operationId}`}
+            data-voice-readonly=""
+            onClick={() => onOpenApproval(wire, pendingApproval, targetNodeId)}
+            size="compact"
+            tone="primary"
+          >
+            {t(m.handoffOpenApprovalCard)}
+          </Button>
+        </section>
+      ) : null}
+
       <section className="mt-3 rounded-xl border border-border bg-app-surface-soft p-3">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
@@ -158,7 +211,11 @@ function HandoffInspectorReceiptAndPending({
         {wire.lastRunReceipt ? (
           <div className="mt-2 space-y-1.5 text-xs">
             <p className="leading-4 text-app-ink">
-              {formatHandoffReasonCode(wire.lastRunReceipt.reasonCode, t)}
+              {formatHandoffReasonCode(
+                wire.lastRunReceipt.reasonCode,
+                t,
+                wire.lastRunReceipt.status,
+              )}
             </p>
             {isBlockedMaxHops ? (
               <p
@@ -193,13 +250,13 @@ function HandoffInspectorReceiptAndPending({
         )}
       </section>
 
-      {wire.pendingRuns.length > 0 ? (
+      {otherPendingRuns.length > 0 ? (
         <section className="mt-3 space-y-1.5">
           <h3 className="text-2xs font-semibold uppercase tracking-wide text-app-muted">
-            {t(m.handoffPendingRunsTitle, { count: wire.pendingRuns.length })}
+            {t(m.handoffPendingRunsTitle, { count: pendingRuns.length })}
           </h3>
           <ul className="space-y-1.5">
-            {wire.pendingRuns.map((run) => (
+            {otherPendingRuns.map((run) => (
               <li
                 className="flex items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs"
                 key={run.operationId}
@@ -337,6 +394,137 @@ function HandoffInspectorMaxHopsField({
   );
 }
 
+function HandoffInspectorEditForm({
+  approvalToggleId,
+  codePoints,
+  isDirty,
+  maxHops,
+  onSave,
+  onUpdateDraft,
+  overLimit,
+  prompt,
+  promptFieldId,
+  readOnly,
+  requireOwnerApproval,
+  saving,
+  showMaxHopsSelector,
+  simple,
+  trigger,
+}: {
+  readonly approvalToggleId: string;
+  readonly codePoints: number;
+  readonly isDirty: boolean;
+  readonly maxHops: number;
+  readonly onSave: () => void;
+  readonly onUpdateDraft: (
+    patch: Partial<{
+      readonly trigger: OpsCanvasHandoffTrigger;
+      readonly prompt: string;
+      readonly requireOwnerApproval: boolean;
+      readonly maxHops: number;
+    }>,
+  ) => void;
+  readonly overLimit: boolean;
+  readonly prompt: string;
+  readonly promptFieldId: string;
+  readonly readOnly: boolean;
+  readonly requireOwnerApproval: boolean;
+  readonly saving: boolean;
+  readonly showMaxHopsSelector: boolean;
+  readonly simple: boolean;
+  readonly trigger: OpsCanvasHandoffTrigger;
+}) {
+  const t = useT();
+  return (
+    <div className="mt-3 space-y-3 border-t border-border pt-3">
+      <HandoffInspectorTriggerField
+        onSelect={(next) => onUpdateDraft({ trigger: next })}
+        readOnly={readOnly}
+        trigger={trigger}
+      />
+
+      <div>
+        <div className="flex items-center justify-between gap-2">
+          <label
+            className="text-xs font-medium text-app-ink"
+            htmlFor={promptFieldId}
+          >
+            {t(m.handoffPromptLabel)}
+          </label>
+          <span
+            className={cn(
+              "text-2xs tabular-nums",
+              overLimit
+                ? "font-semibold text-(--app-status-danger-text)"
+                : "text-app-muted",
+            )}
+          >
+            {t(m.handoffPromptCounter, {
+              count: codePoints,
+              max: OPS_CANVAS_HANDOFF_PROMPT_MAX,
+            })}
+          </span>
+        </div>
+        <textarea
+          className="mt-1 min-h-20 w-full resize-y rounded-xl border border-border bg-app-surface px-2.5 py-2 text-xs leading-4 text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="ops-canvas-handoff-inspector-prompt"
+          disabled={readOnly}
+          id={promptFieldId}
+          onChange={(event) => onUpdateDraft({ prompt: event.target.value })}
+          placeholder={t(m.handoffPromptPlaceholder)}
+          rows={3}
+          value={prompt}
+        />
+      </div>
+
+      <label
+        className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs font-medium text-app-ink"
+        htmlFor={approvalToggleId}
+      >
+        <span>
+          {t(
+            simple
+              ? m.handoffRequireApprovalEveryday
+              : m.handoffRequireApprovalEngineering,
+          )}
+        </span>
+        <input
+          checked={requireOwnerApproval}
+          className="size-4 accent-primary"
+          disabled={readOnly}
+          id={approvalToggleId}
+          onChange={(event) =>
+            onUpdateDraft({ requireOwnerApproval: event.target.checked })
+          }
+          type="checkbox"
+        />
+      </label>
+
+      <HandoffInspectorMaxHopsField
+        maxHops={maxHops}
+        onSelect={(next) => onUpdateDraft({ maxHops: next })}
+        readOnly={readOnly}
+        showSelector={showMaxHopsSelector}
+      />
+
+      {!readOnly ? (
+        <Button
+          className="w-full"
+          data-testid="ops-canvas-handoff-inspector-save"
+          data-voice-risk="confirm"
+          disabled={!isDirty || saving}
+          loading={saving}
+          onClick={onSave}
+          size="compact"
+          tone="primary"
+        >
+          {saving ? t(m.handoffSavingChanges) : t(m.handoffSaveChanges)}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Right-side drawer for inspecting and editing a live handoff wire:
  * pause/resume toggle, latest receipt & circuit-breaker recovery guidance,
@@ -365,22 +553,49 @@ export function OpsCanvasHandoffInspector({
   const promptFieldId = useId();
   const approvalToggleId = useId();
 
-  const [trigger, setTrigger] = useState<OpsCanvasHandoffTrigger>(wire.trigger);
-  const [prompt, setPrompt] = useState(wire.handoffPromptTemplate);
-  const [requireOwnerApproval, setRequireOwnerApproval] = useState(
-    wire.requireOwnerApproval,
-  );
-  const [maxHops, setMaxHops] = useState(wire.maxHops);
+  const [draft, setDraft] = useState<{
+    readonly trigger: OpsCanvasHandoffTrigger;
+    readonly prompt: string;
+    readonly requireOwnerApproval: boolean;
+    readonly maxHops: number;
+  } | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const trigger = draft ? draft.trigger : wire.trigger;
+  const prompt = draft ? draft.prompt : wire.handoffPromptTemplate;
+  const requireOwnerApproval = draft
+    ? draft.requireOwnerApproval
+    : wire.requireOwnerApproval;
+  const maxHops = draft ? draft.maxHops : wire.maxHops;
+
+  const updateDraft = (
+    patch: Partial<{
+      readonly trigger: OpsCanvasHandoffTrigger;
+      readonly prompt: string;
+      readonly requireOwnerApproval: boolean;
+      readonly maxHops: number;
+    }>,
+  ) => {
+    setDraft((prev) => ({
+      maxHops: prev ? prev.maxHops : wire.maxHops,
+      prompt: prev ? prev.prompt : wire.handoffPromptTemplate,
+      requireOwnerApproval: prev
+        ? prev.requireOwnerApproval
+        : wire.requireOwnerApproval,
+      trigger: prev ? prev.trigger : wire.trigger,
+      ...patch,
+    }));
+  };
 
   const visualState = deriveHandoffWireVisualState(wire);
   const codePoints = countCodePoints(prompt);
   const overLimit = codePoints > OPS_CANVAS_HANDOFF_PROMPT_MAX;
   const isDirty =
-    trigger !== wire.trigger ||
-    prompt.trim() !== wire.handoffPromptTemplate.trim() ||
-    requireOwnerApproval !== wire.requireOwnerApproval ||
-    maxHops !== wire.maxHops;
+    draft !== null &&
+    (trigger !== wire.trigger ||
+      prompt.trim() !== wire.handoffPromptTemplate.trim() ||
+      requireOwnerApproval !== wire.requireOwnerApproval ||
+      maxHops !== wire.maxHops);
 
   const isBlockedMaxHops = wire.lastRunReceipt?.status === "blocked_max_hops";
   const showMaxHopsSelector = !simple || isBlockedMaxHops;
@@ -433,12 +648,16 @@ export function OpsCanvasHandoffInspector({
     }
     setLocalError(null);
     onClearServerError();
-    onSaveChanges(wire.wireId, {
-      handoffPromptTemplate: validation.trimmed,
-      maxHops: clampMaxHops(maxHops),
-      requireOwnerApproval,
-      trigger,
-    });
+    onSaveChanges(
+      wire.wireId,
+      {
+        handoffPromptTemplate: validation.trimmed,
+        maxHops: clampMaxHops(maxHops),
+        requireOwnerApproval,
+        trigger,
+      },
+      () => setDraft(null),
+    );
   };
 
   return (
@@ -521,90 +740,23 @@ export function OpsCanvasHandoffInspector({
         wire={wire}
       />
 
-      <div className="mt-3 space-y-3 border-t border-border pt-3">
-        <HandoffInspectorTriggerField
-          onSelect={setTrigger}
-          readOnly={readOnly}
-          trigger={trigger}
-        />
-
-        <div>
-          <div className="flex items-center justify-between gap-2">
-            <label
-              className="text-xs font-medium text-app-ink"
-              htmlFor={promptFieldId}
-            >
-              {t(m.handoffPromptLabel)}
-            </label>
-            <span
-              className={cn(
-                "text-2xs tabular-nums",
-                overLimit
-                  ? "font-semibold text-(--app-status-danger-text)"
-                  : "text-app-muted",
-              )}
-            >
-              {t(m.handoffPromptCounter, {
-                count: codePoints,
-                max: OPS_CANVAS_HANDOFF_PROMPT_MAX,
-              })}
-            </span>
-          </div>
-          <textarea
-            className="mt-1 min-h-20 w-full resize-y rounded-xl border border-border bg-app-surface px-2.5 py-2 text-xs leading-4 text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="ops-canvas-handoff-inspector-prompt"
-            disabled={readOnly}
-            id={promptFieldId}
-            onChange={(event) => setPrompt(event.target.value)}
-            placeholder={t(m.handoffPromptPlaceholder)}
-            rows={3}
-            value={prompt}
-          />
-        </div>
-
-        <label
-          className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border bg-app-surface-soft px-3 py-2 text-xs font-medium text-app-ink"
-          htmlFor={approvalToggleId}
-        >
-          <span>
-            {t(
-              simple
-                ? m.handoffRequireApprovalEveryday
-                : m.handoffRequireApprovalEngineering,
-            )}
-          </span>
-          <input
-            checked={requireOwnerApproval}
-            className="size-4 accent-primary"
-            disabled={readOnly}
-            id={approvalToggleId}
-            onChange={(event) => setRequireOwnerApproval(event.target.checked)}
-            type="checkbox"
-          />
-        </label>
-
-        <HandoffInspectorMaxHopsField
-          maxHops={maxHops}
-          onSelect={setMaxHops}
-          readOnly={readOnly}
-          showSelector={showMaxHopsSelector}
-        />
-
-        {!readOnly ? (
-          <Button
-            className="w-full"
-            data-testid="ops-canvas-handoff-inspector-save"
-            data-voice-risk="confirm"
-            disabled={!isDirty || saving}
-            loading={saving}
-            onClick={handleSave}
-            size="compact"
-            tone="primary"
-          >
-            {saving ? t(m.handoffSavingChanges) : t(m.handoffSaveChanges)}
-          </Button>
-        ) : null}
-      </div>
+      <HandoffInspectorEditForm
+        approvalToggleId={approvalToggleId}
+        codePoints={codePoints}
+        isDirty={isDirty}
+        maxHops={maxHops}
+        onSave={handleSave}
+        onUpdateDraft={updateDraft}
+        overLimit={overLimit}
+        prompt={prompt}
+        promptFieldId={promptFieldId}
+        readOnly={readOnly}
+        requireOwnerApproval={requireOwnerApproval}
+        saving={saving}
+        showMaxHopsSelector={showMaxHopsSelector}
+        simple={simple}
+        trigger={trigger}
+      />
 
       {!readOnly ? (
         <div className="mt-4 border-t border-border pt-3">

@@ -152,7 +152,7 @@ export function OpsCanvasHandoffApprovalCard({
           <span>{t(m.handoffApprovalRiskLabel)}</span>
         </div>
         <p className="mt-1 leading-4 text-(--app-status-warning-text)">
-          {formatHandoffReasonCode(run.reasonCode, t)}
+          {formatHandoffReasonCode(run.reasonCode, t, run.status)}
         </p>
       </div>
 
