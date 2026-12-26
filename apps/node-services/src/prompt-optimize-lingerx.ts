@@ -492,7 +492,7 @@ const ABSOLUTE_PATH_PATTERN =
 const RELATIVE_PATH_PATTERN =
   /^[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+(?::\d+(?:[:-]\d+)?)?/;
 const STRUCTURED_REF_PATTERN =
-  /^(?:@"[^"\r\n]+"|@[^\s,;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|[/$][\p{L}\p{N}][\p{L}\p{N}_.:-]*)/u;
+  /^(?:@[eE][vV][eE][rR][yY][oO][nN][eE](?=$|[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Thai}]|(?![\p{L}\p{M}\p{N}_@/]|[.-][\p{L}\p{N}]))|@\u6240\u6709\u4EBA(?![@/_]|\.[A-Za-z0-9])|@"[^"\r\n]+"|@[^\s,;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|[/$][\p{L}\p{N}][\p{L}\p{N}_.:-]*)/u;
 
 const NON_PATH_SLASH_PAIRS: ReadonlySet<string> = new Set([
   "and/or",
@@ -569,7 +569,7 @@ const INJECTION_OVERRIDE_PATTERN =
 const FIRST_PERSON_ASSISTANT_START_PATTERN =
   /^(?:i(?:'m|'ll|'d|'ve|\s+(?:am|can|will|would|have|just|now))\b|my\s+|\u6211(?:\u5DF2|\u5C06|\u4F1A|\u53EF\u4EE5|\u73B0\u5728|\u6B63\u5728))/i;
 const LEADING_STRUCTURED_REF_PREFIX_PATTERN =
-  /^(?:(?:@everyone|@"[^"\r\n]+"|@[^\s,.;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|(?:\/|\$)[A-Za-z0-9][A-Za-z0-9_.:-]*)\s+)+/;
+  /^(?:(?:@[eE][vV][eE][rR][yY][oO][nN][eE]|@\u6240\u6709\u4EBA|@"[^"\r\n]+"|@[^\s,;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|[/$][\p{L}\p{N}][\p{L}\p{N}_.:-]*)\s+)+/u;
 const PROMPT_REQUEST_START_EN_PATTERN =
   /^(?:please|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me|answer|tell|explain|calculate|compute|solve|evaluate|list|write|summarize|review|check|fix|find|show|give|provide|describe|analyze|analyse|translate|compare|refactor|debug|what|how|why|when|where|who|which)\b/i;
 const PROMPT_REQUEST_START_ZH_PATTERN =
@@ -881,7 +881,7 @@ function scanInlineVerbatimTokens(
       if (refMatch) {
         const token = trimTrailingPunctuation(refMatch[0]);
         const nextChar = line[i + token.length];
-        if (!(token.startsWith("/") && nextChar === "/")) {
+        if (token.length > 1 && !(token.startsWith("/") && nextChar === "/")) {
           flushProse(i);
           structuredRefs.push({
             token,
@@ -1388,6 +1388,27 @@ export function sanitizePromptOptimizeOutput(
   const leadingQuote = /^(?:>[^\n]*\n)+\n/.exec(original)?.[0];
   if (leadingQuote && !candidate.startsWith(leadingQuote)) return original;
 
+  // Order determines which Agent owns a Skill. Only a contiguous omitted
+  // prefix can be safely restored. Reject new, duplicated or moved tokens.
+  const refs = originalArtifacts.structuredRefs;
+  const omitted = refs.length - candidateArtifacts.structuredRefs.length;
+  if (omitted > 0) {
+    let end = 0;
+    for (const ref of refs.slice(0, omitted)) {
+      if (original.slice(end, ref.index).trim()) return original;
+      end = ref.end;
+    }
+    const separator =
+      original[end] === "\n" ||
+      original[end] === "\r" ||
+      BLOCKQUOTE_LINE_PATTERN.test(candidate) ||
+      FENCE_OPEN_PATTERN.test(candidate)
+        ? "\n"
+        : " ";
+    candidate = `${original.slice(0, end)}${separator}${candidate}`;
+    candidateArtifacts = extractVerbatimArtifacts(candidate);
+  }
+
   if (
     !preservesMultiset(
       originalArtifacts.fencedBlocks,
@@ -1403,32 +1424,15 @@ export function sanitizePromptOptimizeOutput(
       candidateArtifacts.inlineCode,
     ) ||
     !preservesMultiset(originalArtifacts.urls, candidateArtifacts.urls) ||
-    !preservesMultiset(originalArtifacts.paths, candidateArtifacts.paths)
-  ) {
-    return original;
-  }
-
-  // Order determines which Agent owns a Skill. Only a contiguous omitted
-  // prefix can be safely restored. Reject new, duplicated or moved tokens.
-  const refs = originalArtifacts.structuredRefs;
-  const omitted = refs.length - candidateArtifacts.structuredRefs.length;
-  if (omitted > 0) {
-    let end = 0;
-    for (const ref of refs.slice(0, omitted)) {
-      if (original.slice(end, ref.index).trim()) return original;
-      end = ref.end;
-    }
-    candidate = `${original.slice(0, end)} ${candidate}`;
-    candidateArtifacts = extractVerbatimArtifacts(candidate);
-  }
-  if (
+    !preservesMultiset(originalArtifacts.paths, candidateArtifacts.paths) ||
     refs.length !== candidateArtifacts.structuredRefs.length ||
     refs.some(
       (ref, index) =>
         ref.token !== candidateArtifacts.structuredRefs[index]?.token,
     )
-  )
+  ) {
     return original;
+  }
 
   if (
     !passesRefinementPostconditions(

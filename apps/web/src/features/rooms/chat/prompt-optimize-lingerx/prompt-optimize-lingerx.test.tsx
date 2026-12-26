@@ -255,6 +255,40 @@ describe("Alma A3 composer prompt optimization", () => {
     },
   );
 
+  it("rejects rewrites that swap overlapping multi-word and single-word actor mentions", async () => {
+    const alexChen: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex Chen",
+      id: "agent-alex-chen",
+    };
+    const alexShort: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex",
+      id: "agent-alex",
+    };
+    const body = "@Alex Chen review this, then ask @Alex to approve";
+    const onSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        historyScope={defaultScope}
+        initialMentions={[alexChen, alexShort]}
+        initialValue={body}
+        mentionOptions={[alexChen, alexShort]}
+        onSend={onSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "@Alex review this, then ask @Alex Chen to approve.",
+        })}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+    expect(screen.getByRole("textbox")).toHaveValue(body);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("invalidates an outstanding refinement when an imperative clear is followed by identical text", async () => {
     const ref = createRef<MessageComposerHandle>();
     const deferred = createDeferred<PromptOptimizeResponse>();
@@ -381,6 +415,7 @@ describe("Alma A3 composer prompt optimization", () => {
       },
     });
     expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("shares optimize and undo controls inside Focus Writing Sheet", async () => {
@@ -419,6 +454,8 @@ describe("Alma A3 composer prompt optimization", () => {
     const sheetUndo = within(dialog).getByTestId(
       "focus-sheet-prompt-optimize-undo",
     );
+    // Simulate keyboard activation where focus moved to the Undo button before clicking.
+    sheetUndo.focus();
     fireEvent.click(sheetUndo);
     await waitFor(() => {
       expect(sheetTextarea.value).toBe("write a spec for this feature");

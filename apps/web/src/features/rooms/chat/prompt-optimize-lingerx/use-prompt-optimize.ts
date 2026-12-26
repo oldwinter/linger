@@ -16,7 +16,6 @@ import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-me
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
-import type { ComposerDraft } from "../use-composer-draft";
 import type { RoomComposerDocumentReference } from "../../room-drafts";
 import {
   isLocalModelUnavailableError,
@@ -28,11 +27,19 @@ import {
 } from "./prompt-optimize-client";
 import { promptOptimizeMessages as m } from "./prompt-optimize-lingerx.messages";
 
+export interface PromptOptimizeResolvedReferences {
+  readonly documentReferences: readonly RoomComposerDocumentReference[];
+  readonly selectedMentions: readonly TeamHubActorRef[];
+  readonly skillReferences: readonly TeamHubMessageSkillReference[];
+}
+
 export interface PromptOptimizeDraftTarget {
   readonly body: string;
   readonly bodyRef: RefObject<string>;
   readonly pendingCaretRef: MutableRefObject<number | null>;
-  readonly resolveReferences?: ComposerDraft["resolveReferences"];
+  readonly resolveReferences?: (
+    nextBody: string,
+  ) => PromptOptimizeResolvedReferences;
   readonly selectedDocumentsRef: MutableRefObject<
     RoomComposerDocumentReference[]
   >;
@@ -134,16 +141,26 @@ export function usePromptOptimize({
   const abortRef = useRef<AbortController | null>(null);
   const sentDraftRef = useRef<string | null>(null);
   const latestDraft = useRef(draft);
-  const selection = useRef<{ body: string; start: number; end: number } | null>(
-    null,
-  );
+  const selection = useRef<{
+    body: string;
+    end: number;
+    focus?: boolean;
+    start: number;
+  } | null>(null);
   useLayoutEffect(() => {
     latestDraft.current = draft;
     const next = selection.current;
     if (!next || next.body !== draft.body) return;
     selection.current = null;
     const editor = getSelectionElement?.() ?? draft.textareaRef.current;
-    editor?.setSelectionRange(next.start, next.end);
+    if (!editor) return;
+    const max = editor.value.length;
+    const safeStart = Math.max(0, Math.min(next.start, max));
+    const safeEnd = Math.max(safeStart, Math.min(next.end, max));
+    if (next.focus) {
+      editor.focus({ preventScroll: true });
+    }
+    editor.setSelectionRange(safeStart, safeEnd);
   }, [draft, getSelectionElement]);
 
   const canRun = Boolean(
@@ -161,6 +178,7 @@ export function usePromptOptimize({
       : null;
 
   const abortInFlight = useCallback(() => {
+    selection.current = null;
     genRef.current += 1;
     sentDraftRef.current = null;
     if (abortRef.current) {
@@ -205,19 +223,23 @@ export function usePromptOptimize({
   }, [abortInFlight, optimizing, t]);
 
   const handleDraftEdited = useCallback(() => {
+    selection.current = null;
     if (abortRef.current || optimizing) {
       abortInFlight();
     }
     if (undoSnapshot !== null) {
       setUndoSnapshot(null);
+      setLiveAnnouncement("");
     }
   }, [abortInFlight, optimizing, undoSnapshot]);
 
   const resetAfterSend = useCallback(() => {
+    selection.current = null;
     if (abortRef.current || optimizing) {
       abortInFlight();
     }
     setUndoSnapshot(null);
+    setLiveAnnouncement("");
   }, [abortInFlight, optimizing]);
 
   const undo = useCallback(() => {
@@ -241,8 +263,9 @@ export function usePromptOptimize({
     );
     selection.current = {
       body: activeUndoSnapshot.body,
-      start: activeUndoSnapshot.selectionStart,
       end: activeUndoSnapshot.selectionEnd,
+      focus: true,
+      start: activeUndoSnapshot.selectionStart,
     };
     draft.updateBody(activeUndoSnapshot.body);
     setUndoSnapshot(null);
@@ -337,14 +360,41 @@ export function usePromptOptimize({
         const resolved = current.resolveReferences?.(refined);
         const broadcasts = findEveryoneMentionMatches(sentDraft);
         const nextBroadcasts = findEveryoneMentionMatches(refined);
+        const referencesMismatch =
+          resolved !== undefined &&
+          (resolved.selectedMentions.length !==
+            capturedSnapshot.mentions.length ||
+            resolved.selectedMentions.some(
+              (mention, index) =>
+                mention.id !== capturedSnapshot.mentions[index]?.id ||
+                mention.tenant_id !==
+                  capturedSnapshot.mentions[index]?.tenant_id,
+            ) ||
+            resolved.documentReferences.length !==
+              capturedSnapshot.documentReferences.length ||
+            resolved.documentReferences.some(
+              (ref, index) =>
+                ref.documentId !==
+                  capturedSnapshot.documentReferences[index]?.documentId ||
+                ref.token !==
+                  capturedSnapshot.documentReferences[index]?.token ||
+                (ref.occurrence ?? 0) !==
+                  (capturedSnapshot.documentReferences[index]?.occurrence ?? 0),
+            ) ||
+            resolved.skillReferences.length !==
+              capturedSnapshot.skillReferences.length ||
+            resolved.skillReferences.some(
+              (ref, index) =>
+                ref.target !==
+                  capturedSnapshot.skillReferences[index]?.target ||
+                ref.skillId !==
+                  capturedSnapshot.skillReferences[index]?.skillId ||
+                ref.manifestVersion !==
+                  capturedSnapshot.skillReferences[index]?.manifestVersion ||
+                ref.token !== capturedSnapshot.skillReferences[index]?.token,
+            ));
         if (
-          (resolved &&
-            (resolved.selectedMentions.length !==
-              capturedSnapshot.mentions.length ||
-              resolved.documentReferences.length !==
-                capturedSnapshot.documentReferences.length ||
-              resolved.skillReferences.length !==
-                capturedSnapshot.skillReferences.length)) ||
+          referencesMismatch ||
           broadcasts.length !== nextBroadcasts.length ||
           broadcasts.some(
             (match, index) => match.token !== nextBroadcasts[index]?.token,
