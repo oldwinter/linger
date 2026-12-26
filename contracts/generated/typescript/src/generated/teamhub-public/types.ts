@@ -7699,6 +7699,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Queue regeneration of an unavailable meeting summary for the authenticated Human.
+     * @description Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+     */
+    post: operations["regenerateMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-profile": {
     parameters: {
       query?: never;
@@ -10515,6 +10538,117 @@ export interface paths {
      * @description Computes read-only aggregated metrics strictly scoped to the authenticated Human's tenant for either a calendar year or the trailing 30 local days. Never exposes message bodies or cross-tenant data. Query tz accepts an IANA timezone identifier (e.g. America/Los_Angeles, Asia/Shanghai, UTC) for DST-accurate calendar bucketing. Legacy tzOffsetMinutes follows ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes, e.g. -480 for UTC+8) and is validated within [-840, 840] when tz is omitted.
      */
     get: operations["getTenantWrappedSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/snapshot": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the signed-in Human's tenant-scoped Agent Operations Canvas topology snapshot.
+     * @description Aggregates real observable Rooms, Side Chats, Agents, Tasks, Approvals, and Automations strictly scoped to the authenticated Human's Tenant and Room memberships, alongside honest concurrent occupancy conflicts (running executions and live herdr terminals only), account-scoped queue-after dependency rules, and persisted canvas layout. Realtime invalidations arrive over GET /v0/events as resource.invalidated with resource ops-canvas.
+     */
+    get: operations["getOpsCanvasSnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/queue-after": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create or idempotently replay a queue-after dependency rule on the Agent Operations Canvas.
+     * @description Queues queuedNodeId to wake once waitForNodeId enters terminal done state. Enforces caller visibility of both nodes first, restricts waitForNodeId to completable kinds (task, agent, automation), rejects self-dependencies (400 OPS_CANVAS_SELF_DEPENDENCY), multi-hop dependency cycles (409 OPS_CANVAS_DEPENDENCY_CYCLE), and active queue cap overflow (409 OPS_CANVAS_QUEUE_LIMIT_EXCEEDED), preserves per-account idempotency by (tenantId, accountId, operationId), and immediately dispatches once if waitForNodeId is already done.
+     */
+    post: operations["createOpsCanvasQueueAfter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cancel an existing queue-after dependency rule owned by the caller.
+     * @description Cancels a queued or ready rule owned by the signed-in account so the queued node will never be woken by this rule, returning terminal status cancelled. Re-cancelling an already cancelled rule owned by the same account is idempotent.
+     */
+    delete: operations["cancelOpsCanvasQueueAfter"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/layout": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Persist the signed-in Human's Agent Operations Canvas node and group geometry locally.
+     * @description Validates bounded node coordinates (rejecting missing nodes or duplicate trimmed node IDs), group geometries, viewport, and view mode preference and persists them atomically to tenant-and-account isolated 0600 local sidecar storage guarded by cross-process file locking.
+     */
+    put: operations["putOpsCanvasLayout"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/export.canvas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Export the Agent Operations Canvas as a strictly redacted Obsidian JSON Canvas 1.0 (.canvas) file.
+     * @description Builds a JSON Canvas 1.0 document using a strict field whitelist: only sanitized node kinds, status badges, short redacted titles (fixed templates for approval/question cards), fixed-template minimal summaries, canonical blocker IDs, group frames, and enum edge labels are emitted. Strips API keys, GitHub/GitLab/Slack tokens, Slack incoming webhooks, Google OAuth ya29 tokens, AWS SigV4 query signatures, JWT/Bearer tokens, Cookie headers, PEM private keys, credentialed URLs, and all local absolute or home-directory filesystem paths before emission.
+     */
+    get: operations["exportOpsCanvasDocument"];
     put?: never;
     post?: never;
     delete?: never;
@@ -22767,6 +22901,8 @@ export interface components {
     };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
+    /** @enum {string} */
+    MeetingSummaryStatus: "ready" | "pending" | "unavailable";
     MeetingFiles: {
       capture_id: string;
       /** Format: date-time */
@@ -22777,6 +22913,10 @@ export interface components {
       transcript_document_id: string;
       transcript_version_id: string;
       summary_ready: boolean;
+      /** @description Lifecycle state of the personal meeting summary: ready once readable, pending while Memory still expects to write it, or unavailable when no active work will produce it. */
+      summary_status?: components["schemas"]["MeetingSummaryStatus"];
+      /** @description True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary. */
+      can_regenerate?: boolean;
       /** @description Reader-facing Markdown path under timeline/meetings in the personal memory tree. */
       summary_path?: string;
       /** @description Generated meeting title from ready quick notes when available. */
@@ -23967,6 +24107,8 @@ export interface components {
     SideChatUpdateRequest: {
       title?: string;
       archived?: boolean;
+      /** @description Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers. */
+      archive_if_idle?: boolean;
       /** @description When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived. */
       promote?: boolean;
       /** @description Sets a per-Side-Chat reasoning effort override. Cannot be combined with promote=true or clear_reasoning_effort_override=true. */
@@ -25167,6 +25309,10 @@ export interface components {
     };
     CommitmentPreviewResponse: {
       suggestions: components["schemas"]["CommitmentSuggestion"][];
+    };
+    MeetingSummaryRegenerateResult: {
+      capture_id: string;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -28562,6 +28708,231 @@ export interface components {
       crew: components["schemas"]["WrappedCrew"];
       localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
       fingerprint: components["schemas"]["WrappedFingerprint"];
+    };
+    /**
+     * @description Topology node category represented on the Agent Operations Canvas.
+     * @enum {string}
+     */
+    OpsCanvasNodeKind:
+      | "room"
+      | "side_chat"
+      | "agent"
+      | "task"
+      | "automation"
+      | "approval";
+    /**
+     * @description Real observable lifecycle status of a topology node.
+     * @enum {string}
+     */
+    OpsCanvasNodeStatus: "working" | "needs_you" | "waiting" | "done" | "error";
+    OpsCanvasTrigger: {
+      /** @description Redacted trigger source descriptor (for example schedule:daily, event:webhook, handoff). */
+      source: string;
+      targetRoomId?: string;
+      targetAgentId?: string;
+      deliveryTarget?: string;
+    };
+    OpsCanvasNode: {
+      /** @description Canonical node identifier scoped within the tenant snapshot (for example room:<id>, task:<id>). */
+      id: string;
+      kind: components["schemas"]["OpsCanvasNodeKind"];
+      /** @description Redacted display title for the node. */
+      title: string;
+      status: components["schemas"]["OpsCanvasNodeStatus"];
+      /** @description Minimal-disclosure redacted single-line status summary. */
+      summary: string;
+      roomId?: string;
+      taskId?: string;
+      approvalId?: string;
+      agentId?: string;
+      parentRoomId?: string;
+      runId?: string;
+      automationId?: string;
+      blockedBy: string[];
+      triggers: components["schemas"]["OpsCanvasTrigger"][];
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    /**
+     * @description Directed relationship kind connecting two topology nodes.
+     * @enum {string}
+     */
+    OpsCanvasEdgeKind:
+      | "contains"
+      | "side_chat_of"
+      | "assigned_to"
+      | "triggers"
+      | "blocks"
+      | "queued_after"
+      | "approval_for"
+      | "conflict";
+    OpsCanvasEdge: {
+      id: string;
+      fromNodeId: string;
+      toNodeId: string;
+      kind: components["schemas"]["OpsCanvasEdgeKind"];
+      label?: string;
+    };
+    /**
+     * @description Real observable concurrent resource occupancy conflict cause.
+     * @enum {string}
+     */
+    OpsCanvasConflictReasonKind:
+      | "workspace_overlap"
+      | "worktree_overlap"
+      | "branch_overlap"
+      | "resource_lock";
+    /**
+     * @description Severity of a detected concurrent occupancy conflict.
+     * @enum {string}
+     */
+    OpsCanvasConflictSeverity: "warning" | "critical";
+    OpsCanvasConflict: {
+      conflictId: string;
+      nodeA: string;
+      nodeB: string;
+      reasonKind: components["schemas"]["OpsCanvasConflictReasonKind"];
+      /** @description Redacted canonical resource identifier shared by both active nodes. */
+      resourceKey: string;
+      severity: components["schemas"]["OpsCanvasConflictSeverity"];
+    };
+    /**
+     * @description Lifecycle status of an idempotent queue-after dependency rule.
+     * @enum {string}
+     */
+    OpsCanvasQueueRuleStatus: "queued" | "ready" | "dispatched" | "cancelled";
+    OpsCanvasQueueRule: {
+      ruleId: string;
+      operationId: string;
+      waitForNodeId: string;
+      queuedNodeId: string;
+      status: components["schemas"]["OpsCanvasQueueRuleStatus"];
+      note?: string;
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+      /** Format: date-time */
+      triggeredAt?: string;
+      /** Format: date-time */
+      cancelledAt?: string;
+    };
+    /**
+     * @description Persisted canvas view mode preference.
+     * @enum {string}
+     */
+    OpsCanvasViewMode: "topology" | "lanes" | "compact" | "focus";
+    OpsCanvasNodeGeometry: {
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      width: number;
+      /** Format: double */
+      height: number;
+    };
+    OpsCanvasGroupGeometry: {
+      id: string;
+      label: string;
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      width: number;
+      /** Format: double */
+      height: number;
+      color?: string;
+      nodeIds?: string[];
+    };
+    OpsCanvasViewport: {
+      /** Format: double */
+      x: number;
+      /** Format: double */
+      y: number;
+      /** Format: double */
+      zoom: number;
+    };
+    OpsCanvasLayout: {
+      version: number;
+      viewMode: components["schemas"]["OpsCanvasViewMode"];
+      nodes: {
+        [key: string]: components["schemas"]["OpsCanvasNodeGeometry"];
+      };
+      groups: components["schemas"]["OpsCanvasGroupGeometry"][];
+      viewport?: components["schemas"]["OpsCanvasViewport"];
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasSnapshotResponse: {
+      /** Format: date-time */
+      generatedAt: string;
+      revision: string;
+      nodes: components["schemas"]["OpsCanvasNode"][];
+      edges: components["schemas"]["OpsCanvasEdge"][];
+      conflicts: components["schemas"]["OpsCanvasConflict"][];
+      queueRules: components["schemas"]["OpsCanvasQueueRule"][];
+      layout: components["schemas"]["OpsCanvasLayout"];
+    };
+    CreateOpsCanvasQueueAfterRequest: {
+      operationId: string;
+      waitForNodeId: string;
+      queuedNodeId: string;
+      note?: string;
+    };
+    OpsCanvasQueueAfterMutationResponse: {
+      rule: components["schemas"]["OpsCanvasQueueRule"];
+      idempotentReplay: boolean;
+    };
+    OpsCanvasQueueAfterCancelResponse: {
+      ruleId: string;
+      status: components["schemas"]["OpsCanvasQueueRuleStatus"];
+      /** Format: date-time */
+      cancelledAt: string;
+      rule: components["schemas"]["OpsCanvasQueueRule"];
+    };
+    OpsCanvasLayoutUpdateRequest: {
+      version?: number;
+      viewMode?: components["schemas"]["OpsCanvasViewMode"];
+      nodes: {
+        [key: string]: components["schemas"]["OpsCanvasNodeGeometry"];
+      };
+      groups?: components["schemas"]["OpsCanvasGroupGeometry"][];
+      viewport?: components["schemas"]["OpsCanvasViewport"];
+    };
+    /** @enum {string} */
+    ObsidianJsonCanvasNodeType: "text" | "group";
+    ObsidianJsonCanvasNode: {
+      id: string;
+      type: components["schemas"]["ObsidianJsonCanvasNodeType"];
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color?: string;
+      text?: string;
+      label?: string;
+    };
+    /** @enum {string} */
+    ObsidianJsonCanvasSide: "top" | "right" | "bottom" | "left";
+    /** @enum {string} */
+    ObsidianJsonCanvasEnd: "none" | "arrow";
+    ObsidianJsonCanvasEdge: {
+      id: string;
+      fromNode: string;
+      fromSide?: components["schemas"]["ObsidianJsonCanvasSide"];
+      fromEnd?: components["schemas"]["ObsidianJsonCanvasEnd"];
+      toNode: string;
+      toSide?: components["schemas"]["ObsidianJsonCanvasSide"];
+      toEnd?: components["schemas"]["ObsidianJsonCanvasEnd"];
+      color?: string;
+      label?: string;
+    };
+    /** @description JSON Canvas 1.0 specification document containing only redacted titles, minimal-disclosure status summaries, group frames, and safe edge labels. */
+    ObsidianJsonCanvasDocument: {
+      nodes: components["schemas"]["ObsidianJsonCanvasNode"][];
+      edges: components["schemas"]["ObsidianJsonCanvasEdge"][];
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -44848,6 +45219,34 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  regenerateMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        captureSessionId: components["parameters"]["CaptureSessionId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated summary lifecycle state for this meeting. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryRegenerateResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getPersonalProfile: {
     parameters: {
       query?: never;
@@ -50201,6 +50600,157 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getOpsCanvasSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped Agent Operations Canvas snapshot payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasSnapshotResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasQueueAfter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasQueueAfterRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created queue-after rule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterMutationResponse"];
+        };
+      };
+      /** @description Newly created queue-after rule. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  cancelOpsCanvasQueueAfter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ruleId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancelled queue-after rule confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasQueueAfterCancelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  putOpsCanvasLayout: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasLayoutUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Persisted normalized Agent Operations Canvas layout. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasLayout"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportOpsCanvasDocument: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted JSON Canvas 1.0 document attachment. */
+      200: {
+        headers: {
+          /** @description Attachment filename lingerx-ops-canvas.canvas. */
+          "Content-Disposition"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ObsidianJsonCanvasDocument"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getPersonalMomentsEdition: {

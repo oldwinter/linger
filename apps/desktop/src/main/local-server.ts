@@ -1,16 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import {
-  createHash,
-  randomBytes,
-  randomUUID,
-  type KeyObject,
-} from "node:crypto";
+import { createHash, randomBytes, type KeyObject } from "node:crypto";
 import {
   closeSync,
   createReadStream,
   existsSync,
   openSync,
+  readdirSync,
   readFileSync,
 } from "node:fs";
 import {
@@ -25,30 +21,22 @@ import {
   realpath,
   rm,
   stat,
-  statfs,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline";
-import { Transform, type Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+
 import { setTimeout as delay } from "node:timers/promises";
 
 import { asError } from "@linger/service-kit";
 import {
-  LocalIdentityError,
-  localSessionProof,
-  proveLocalIdentity,
   readLocalIdentity,
   readLocalLogin,
   writeLocalLoginEmail,
   writeLocalLoginPassword,
 } from "@linger/local-installation/account";
-import {
-  extractArchiveFallback,
-  tarCommand,
-} from "@linger/local-installation/archive";
+
 import { stopLocalmodelsWithDaemon } from "@linger/local-installation/daemon-localmodels";
 import {
   extractByokStderrFailure,
@@ -80,7 +68,6 @@ import {
 import {
   localmodelsToolEnvironment,
   localmodelsToolFromEnvironment,
-  type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
 import {
   bundledToolArchivePath,
@@ -92,10 +79,7 @@ import {
   readPublishedTool,
 } from "@linger/local-installation/localmodels-tool";
 import {
-  formatGpuMemoryShortfall,
   type GpuMemoryShortfall,
-  gpuMemoryShortfall,
-  normalizeFailurePunctuation,
   sliceSafeStderrHead,
   sliceSafeStderrTail,
 } from "@linger/local-installation/localmodels-failure";
@@ -106,20 +90,7 @@ import {
   validateSourceRepository,
 } from "@linger/local-installation/source-checkout";
 import type { LegacyInstanceSkipped } from "@linger/local-installation/legacy-migration";
-import {
-  GROUP_ID_PATTERN,
-  SETUP_ENGINES,
-  SETUP_ENGINE_DISPLAY_NAMES,
-  SETUP_FITS,
-  SETUP_MEMORY_KINDS,
-  SETUP_OFFLOAD_MODES,
-  SETUP_QUANT_FIDELITIES,
-  SETUP_QUANT_METHODS,
-  SETUP_UNAVAILABLE_CODES,
-  parseRecommendationReasons,
-  parseSetupModelEnum,
-  sanitizeBaselineComparison,
-} from "@linger/local-installation/setup-models";
+
 import {
   LIBRARY_MODEL_ID,
   parseGpuVendor,
@@ -142,10 +113,7 @@ import {
   resolveIsolatedNodeSpawn,
   type IsolatedSpawnSpec,
 } from "./isolated-spawn.js";
-import {
-  createDesktopZstdDecompress,
-  nativeSourceAvailable,
-} from "./archive-extract.js";
+import { nativeSourceAvailable } from "./archive-extract.js";
 import {
   pruneStaleToolArtifacts,
   readDistributionArtifactKeys,
@@ -184,7 +152,7 @@ import {
   nextColdStartAutoRetryDelayMs,
 } from "./cold-start-recovery-lingerx.js";
 import type { DesktopConfig } from "./config.js";
-import type { Logger } from "./log.js";
+
 import {
   LOCAL_INSTANCE,
   type Module,
@@ -206,13 +174,10 @@ import {
   tryDeferSourceUpdateOnActiveWork,
   type DeferredSourceUpgradeOptions,
 } from "./local-server-deferred-upgrade.js";
-import { compareVersions, isRestrictedNetworkHost } from "./update-manifest.js";
+import { compareVersions } from "./update-manifest.js";
 import { systemProxy } from "./system-proxy.js";
 import type { WindowManagerModule } from "./window-manager.js";
-import type {
-  DefaultWorkspaceGrantFailure,
-  WorkspaceGrantsModule,
-} from "./workspace-grants.js";
+import type { WorkspaceGrantsModule } from "./workspace-grants.js";
 import {
   BackgroundModel,
   SetupRuntimes,
@@ -229,7 +194,6 @@ import type {
   SetupByokConfig,
   SetupByokEndpoint,
   SetupByokModels,
-  SetupByokProtocol,
   SetupDetectedRuntime,
   SetupLocationError,
   SetupModelCheck,
@@ -237,8 +201,152 @@ import type {
   SetupProfile,
   SetupReason,
   SetupRuntimeRow,
-  SetupTransferSubject,
 } from "../shared/setup.js";
+
+import {
+  answers,
+  atLeast,
+  checkLocationDetail,
+  checkLocationSpace,
+  checkLocationWritable,
+  followHttps,
+  freeDiskBytes,
+  GiB,
+  installLocation,
+  isExistingLocalmodelsTool,
+  isFile,
+  kitDirForModuleDirectory,
+  LOCATION_FREE_BYTES,
+  MAX_CHILD_OUTPUT_BYTES,
+  MiB,
+  MIN_GLIBC,
+  MIN_MACOS,
+  normalizeRequestedAt,
+  pollDelayMs,
+  raceAbort,
+  run,
+  sameKitDirectory,
+  sanitizeChildEnv,
+  applyLocalServerDefaults,
+  unpackArchive,
+} from "./local-server-archive-fs.js";
+import {
+  changeOwnerPassword,
+  fetchLocalOwnerEmail,
+  LocalServerUnverifiedError,
+  PasswordChangeError,
+  proveLocalServer,
+  readLocalAccount,
+  signInFailure,
+  SignInRejectedError,
+  unverifiedReason,
+  verifyLocalPassword,
+  type LocalAccount,
+  type LocalServerIdentity,
+} from "./local-server-auth.js";
+import {
+  anotherMeMissing,
+  anotherMeProgressMessage,
+  byokFailure,
+  byokProxyTargetUrl,
+  canonicalPath,
+  computerNotOnline,
+  computerServiceFailed,
+  defaultWorkspaceGrantFailed,
+  InstallerApi,
+  installerTimingEvent,
+  isByokProtocol,
+  isManagedLocalServerConfig,
+  isTransientRuntimeLoginPollError,
+  LOCAL_STEPS,
+  localModelNotReadyMessage,
+  localServerFailure,
+  ORPHANED_SERVER_PROBE_MS,
+  parseResumeOutcome,
+  REPLAN_ONLY_CAUSES,
+  RESUME_ACTIONS,
+  RESUME_REPLAN_ACTION,
+  resumeTimingFields,
+  RUNTIME_LOOKUP_HINT_MS,
+  RUNTIME_NAMES,
+  runtimeLookupTimingFields,
+  setupModelOptions,
+  setupRuntime,
+  STAGES,
+  startRefusal,
+  type AnotherMePlacementBlocker,
+  type InstanceRuntime,
+  type LocalRecord,
+  type LocalRuntime,
+  type LocalServerFailure,
+  type LocalServerPlan,
+  type LocalServerStep,
+  type ReportedComputer,
+  type ResumeOutcome,
+  type RuntimeLogin,
+  type RuntimeLoginMethod,
+  type RuntimeLoginReason,
+  type Transfer,
+} from "./local-server-installer-api.js";
+
+export {
+  applyLocalServerDefaults,
+  checkLocation,
+  FAST_POLL_MS,
+  FAST_POLL_WINDOW_MS,
+  followHttps,
+  freeDiskBytes,
+  installLocation,
+  LOCATION_FREE_BYTES,
+  MIN_MACOS,
+  pollDelayMs,
+  runChild,
+  sanitizeChildEnv,
+  unpackArchive,
+  type UnpackArchiveOptions,
+} from "./local-server-archive-fs.js";
+export {
+  changeOwnerPassword,
+  fetchLocalOwnerEmail,
+  LOCAL_IDENTITY_TIMEOUT_MS,
+  LocalServerUnverifiedError,
+  mintLocalIdentitySessionCookie,
+  parseSetCookie,
+  PasswordChangeError,
+  proveLocalServer,
+  readLocalAccount,
+  signInFailure,
+  SignInRejectedError,
+  signInWithLocalIdentity,
+  signInWithPassword,
+  type LocalAccount,
+  type LocalServerIdentity,
+  type SetCookie,
+} from "./local-server-auth.js";
+export {
+  anotherMeMissing,
+  computerNotOnline,
+  computerServiceFailed,
+  defaultWorkspaceGrantFailed,
+  formatInstallJobFailure,
+  InstallerApi,
+  isManagedLocalServerConfig,
+  LOCAL_STEPS,
+  RUNTIME_LOOKUP_HINT_MS,
+  RUNTIME_LOOKUP_LIMIT_MS,
+  setupModelOptions,
+  type AnotherMePlacementBlocker,
+  type AnotherMePlacementRuntimeStatus,
+  type LocalRuntime,
+  type LocalServerFailure,
+  type LocalServerPlan,
+  type LocalServerStep,
+  type RuntimeLoginMethod,
+  type RuntimeLoginReason,
+  type Transfer,
+  type Reconnect,
+  type ReportedComputer,
+} from "./local-server-installer-api.js";
 
 // The pinned linger source this build installs, written by the release build:
 // downloaded from `url` (or a mirror of it), or bundled in the app at `file`.
@@ -310,43 +418,6 @@ export type LocalModelsCheck =
       readonly runtimes?: readonly SetupDetectedRuntime[];
     };
 
-// A download under way: its bytes so far and in all, and the rate when the
-// source reports one. partial: the counts cover only the file downloading
-// now, so nothing says what remains.
-export interface Transfer {
-  readonly completed: number;
-  readonly total?: number;
-  readonly bytesPerSecond?: number;
-  readonly partial?: boolean;
-  // What the bytes are; `bundled` copies from the package, with no network.
-  readonly subject?: SetupTransferSubject;
-  readonly name?: string;
-}
-
-// What to install, chosen on the setup page; the installer applies it at once.
-export interface LocalServerPlan {
-  // "local" runs tasks on an inference model deployed on this computer.
-  readonly runtime:
-    | "recommended"
-    | "codex"
-    | "claude"
-    | "pi"
-    | "antigravity"
-    | "local";
-  // Optional BYOK configuration connected directly to Linger's bundled Pi.
-  readonly byok?: SetupByokConfig;
-  // Provider keys edited on the page, saved before the installer runs.
-  readonly keys?: ProviderKeyChanges;
-  // Other subscription runtimes signed in here that the installation also
-  // configures beside the one it runs by default (codex, claude, or antigravity).
-  readonly linkedRuntimes?: readonly ("codex" | "claude" | "antigravity")[];
-  // The local model picked on the page (`<catalog id>:<quant>`); the local
-  // runtime installs exactly it.
-  readonly localModel?: string;
-  // Optional profile (name and avatar data URL) to apply once signed in.
-  readonly profile?: SetupProfile;
-}
-
 // What setup's Install asks for: a plan, or "subscription" for the runtimes
 // signed in on the page (Codex by default when both are, the other linked).
 export interface LocalServerRequest extends Omit<
@@ -385,20 +456,6 @@ export function hasNativePostgres(
   }
 }
 
-// The steps the setup page shows, in order. "download" shows only when
-// something big is downloaded: the source package.
-// "signin" shows only when the AI runtime has no sign-in on this computer.
-export const LOCAL_STEPS = [
-  "prepare",
-  "download",
-  "services",
-  "workspace",
-  "signin",
-  "connect",
-  "agents",
-] as const;
-export type LocalServerStep = (typeof LOCAL_STEPS)[number];
-
 export type LocalServerPreparing = "updating" | "starting";
 
 export type LocalServerPhase =
@@ -423,8 +480,6 @@ export interface LocalServerLocation {
   // Base free space required for services before any local model disk budget.
   readonly minFreeBytes?: number;
 }
-
-export type LocalRuntime = "codex" | "claude" | "pi" | "antigravity";
 
 // The AI runtime's own sign-in, which the installer runs; while the setup
 // page waits for it. No secret passes through here: the person signs in on
@@ -454,28 +509,9 @@ export interface RuntimeSignIn {
   readonly browserFailed?: boolean;
 }
 
-// unavailable: no native sign-in for this runtime; timed_out: nobody
-// finished it in time; ended: the login stopped without a sign-in.
-export type RuntimeLoginReason = "unavailable" | "timed_out" | "ended";
-
-// Why an installation stopped, for failures the setup page words itself:
-// the runtime lookup outlasted RUNTIME_LOOKUP_LIMIT_MS, the installer
-// stopped answering while that lookup ran or while the job ran, or the
-// graphics card lacked the free memory the local model needs.
-export type LocalServerFailure =
-  | "runtime_lookup_timed_out"
-  | "runtime_lookup_unreachable"
-  | "installer_unreachable"
-  | "local_model_gpu_memory";
-
 // What a running step still waits on once it has taken a while; the page
 // says so, since the bar does not move meanwhile.
 export type LocalServerWaiting = "runtime";
-
-// Codex's two logins: browser calls back to this computer, so the browser
-// must run here; device shows a code to enter in any browser, which needs
-// device-code sign-in turned on in the person's ChatGPT settings.
-export type RuntimeLoginMethod = "browser" | "device";
 
 export interface LocalServerStatus {
   // Source installs ship for macOS arm64, Linux x64 and Windows x64 only, and need the
@@ -704,51 +740,6 @@ const INSTALLER_STARTUP_TIMEOUT_MS = 60_000;
 const MAX_LOCAL_RECORD_BYTES = 256 * 1024;
 const MAX_LAUNCH_HTML_BYTES = 64 * 1024;
 const MAX_INSTALLER_STDOUT_BYTES = 256 * 1024;
-const MAX_CHILD_OUTPUT_BYTES = 64 * 1024;
-
-const STRIPPED_CHILD_ENV_KEYS = new Set([
-  "LD_PRELOAD",
-  "LD_AUDIT",
-  "DYLD_INSERT_LIBRARIES",
-  "DYLD_FORCE_FLAT_NAMESPACE",
-  "NODE_OPTIONS",
-  "NODE_PATH",
-  "ELECTRON_RUN_AS_NODE",
-  "LINGER_COMPUTER_TOKEN",
-  "TEAMHUB_LOCAL_IDENTITY_KEY",
-]);
-
-/**
- * Strips dynamic loader injection variables, Node option injection flags, and
- * unrelated Desktop credentials from child process environments without
- * mutating the source env object.
- */
-export function sanitizeChildEnv(
-  source: Readonly<NodeJS.ProcessEnv>,
-): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (STRIPPED_CHILD_ENV_KEYS.has(key.toUpperCase())) continue;
-    clean[key] = value;
-  }
-  return clean;
-}
-
-/**
- * Applies single-user Desktop local-server defaults to a sanitized child
- * environment without mutating the source object. Routine prechecks default to
- * enabled for the local Desktop server while still honoring explicit overrides
- * such as `TEAMHUB_ROUTINE_PRECHECK_ENABLED=false`.
- */
-export function applyLocalServerDefaults(
-  source: Readonly<NodeJS.ProcessEnv>,
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...source };
-  if (!env.TEAMHUB_ROUTINE_PRECHECK_ENABLED?.trim()) {
-    env.TEAMHUB_ROUTINE_PRECHECK_ENABLED = "true";
-  }
-  return env;
-}
 // Bounded timeout budget for stopping local models via Go Computer Daemon
 // before terminating the Daemon on Desktop quit.
 const QUIT_LOCAL_MODELS_TIMEOUT_MS = 8_000;
@@ -772,21 +763,6 @@ const UNREACHABLE_PROBE_TIMEOUT_MS = 5_000;
 // A server that keeps going away is resumed at most this often on its own;
 // Retry is never held back.
 const RECOVERY_INTERVAL_MS = 60_000;
-
-// Short initial polling interval while fast setup steps settle, before
-// relaxing back to the caller's steady-state interval.
-export const FAST_POLL_MS = 200;
-export const FAST_POLL_WINDOW_MS = 10_000;
-
-export function pollDelayMs(
-  startedAt: number,
-  basePollMs: number,
-  now = Date.now(),
-): number {
-  return now - startedAt < FAST_POLL_WINDOW_MS
-    ? Math.min(FAST_POLL_MS, basePollMs)
-    : basePollMs;
-}
 
 // The instance the desktop installs.
 export { LOCAL_INSTANCE };
@@ -840,13 +816,6 @@ export function legacyMigrationResult(
   };
 }
 const NATIVE_TARGETS = new Set(["darwin-arm64", "linux-x64", "win32-x64"]);
-const MiB = 1024 * 1024;
-const GiB = 1024 * MiB;
-// Minimum free space reserved for a first installation (native base services,
-// download/extract staging, and runtime headroom); a local model adds its own
-// disk budget on top.
-export const LOCATION_FREE_BYTES = 6 * GiB;
-
 interface PrestageTask {
   readonly home: string;
   readonly abort: AbortController;
@@ -1979,17 +1948,32 @@ export class LocalServerModule implements Module {
       waitMsOverride !== undefined
         ? waitMsOverride
         : (this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS);
+    const platform = this.#options.platform ?? process.platform;
+    const quitStopRuntime = resolveQuitStopRuntime({
+      platform,
+      homes: allHomes,
+      preferredNodeVersion: NODE_RUNTIME_VERSION,
+      fallbackExecPath: process.execPath,
+    });
+    const quitStopAppDir = windowsQuitStopAppDir(platform, process.execPath);
     const startedAt = Date.now();
     let child: ReturnType<typeof spawn>;
     try {
       const daemonEnv = await this.#daemonEnv();
+      const stopEnv: Record<string, string | undefined> = { ...daemonEnv };
+      if (quitStopRuntime.useElectronRunAsNode) {
+        stopEnv.ELECTRON_RUN_AS_NODE = "1";
+      } else {
+        delete stopEnv.ELECTRON_RUN_AS_NODE;
+      }
       const launch = await this.#installerInvocation(
-        process.execPath,
+        quitStopRuntime.executable,
         [
           this.#installerScript(),
           "--home",
           this.#options.home,
           ...extraHomes.flatMap((extraHome) => ["--extra-home", extraHome]),
+          ...(quitStopAppDir ? ["--app-dir", quitStopAppDir] : []),
           ...(validRequestedAt !== undefined
             ? ["--requested-at", String(validRequestedAt)]
             : []),
@@ -2008,7 +1992,7 @@ export class LocalServerModule implements Module {
         // directory handle open if a later update renames the install folder.
         cwd: directory,
         stdio: ["ignore", output, output],
-        env: { ...daemonEnv, ELECTRON_RUN_AS_NODE: "1" },
+        env: stopEnv,
       });
     } catch (error) {
       this.#ctx?.log.warn("local_server.quit_stop_failed", {
@@ -2026,6 +2010,7 @@ export class LocalServerModule implements Module {
       instance: LOCAL_INSTANCE,
       skip_localmodels: skipLocalModels,
       strict,
+      using_shared_node: !quitStopRuntime.useElectronRunAsNode,
     });
     const terminateTimedOutChild = async (): Promise<void> => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -4190,12 +4175,24 @@ export class LocalServerModule implements Module {
   }
 
   /**
-   * Returns true when this computer has a local Linger installation record
-   * (`desktop/local-server.json`). Thin Client installations pointing at a
-   * remote server return false so V2 local bundle seeds/updates are skipped.
+   * Returns true when this computer has an active local Linger installation
+   * record (`desktop/local-server.json`) and is not pointed at a remote server.
+   * Thin Client installations (or installs switched to a remote `serverUrl`)
+   * return false so V2 local bundle seeds/updates and stale local store reads
+   * are skipped.
    */
-  async hasLocalInstance(): Promise<boolean> {
-    return (await this.#readRecord()) !== undefined;
+  async hasLocalInstance(configOverride?: {
+    readonly serverUrl?: string;
+    readonly localServer?: boolean;
+  }): Promise<boolean> {
+    const record = await this.#readRecord();
+    if (!record) return false;
+    const cfg = configOverride ?? this.#ctx?.config.get();
+    if (cfg?.localServer === false) return false;
+    if (cfg?.serverUrl && !sameOrigin(cfg.serverUrl, record.origin)) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -8609,2583 +8606,82 @@ interface BundledRuntime {
   };
 }
 
-// The bundled services' native packages need this glibc or newer, like the
-// PostgreSQL build: Ubuntu 22.04, Debian 12.
-const MIN_GLIBC = "2.35";
-
-// The oldest macOS every binary Linger runs on a Mac starts on: the bundled
-// PostgreSQL and LiveKit's ffmpeg are built for 14.0 (Node.js 26 for 13.5,
-// Electron for 13.0). packaging/mac/package.py writes the same value as
-// LSMinimumSystemVersion.
-export const MIN_MACOS = "14.0";
-
-const atLeast = (version: string, minimum: string): boolean => {
-  const [major = 0, minor = 0] = version.split(".").map(Number);
-  const [wantMajor = 0, wantMinor = 0] = minimum.split(".").map(Number);
-  return major !== wantMajor ? major > wantMajor : minor >= wantMinor;
-};
-
-// The single JSON line `installer.js --resume` prints.
-interface ResumeOutcome {
-  code: number;
-  message: string;
-  details?: {
-    source?: unknown;
-    origin?: unknown;
-    stage?: unknown;
-    substep?: unknown;
-    commandName?: unknown;
-    elapsedMs?: unknown;
-    timeoutMs?: unknown;
-    idleTimeoutMs?: unknown;
-    retryable?: unknown;
-    code?: unknown;
-    causeCode?: unknown;
-    reasons?: unknown;
-    // Why a saved BYOK source's gateway did not come back: `{ code, message }`.
-    byokGateway?: unknown;
-    // Why local models did not come back on resume: `{ code, message, reasons? }`.
-    localModelsDegraded?: unknown;
-  };
-  runtime?: InstanceRuntime;
-  // Resume stderr is not piped (detached services could hold it open), so
-  // the runtime lookup's stage timings ride in the outcome instead.
-  runtimeLookupTimings?: unknown;
-  // Warm/cold resume breakdown from installer.js --resume, when reported.
-  resumeTimings?: unknown;
+export interface QuitStopRuntime {
+  readonly executable: string;
+  readonly useElectronRunAsNode: boolean;
 }
 
-interface RuntimeLookupTimingFields {
-  config_ms: number;
-  runtime_ms: number;
-  local_models_ms: number;
-  tool_ms: number;
-  total_ms: number;
-}
-
-interface ResumeTimingFields {
-  path: "warm" | "cold";
-  probe_ms: number;
-  total_ms: number;
-  restore_local_models_ms?: number;
-  restore_byok_gateway_ms?: number;
-  cold_start_ms?: number;
-}
-
-function nonNegativeFinite(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : undefined;
-}
-
-// The installer's resume stage timings, or undefined unless the required
-// fields have valid shapes; older installers omit this completely.
-function resumeTimingFields(value: unknown): ResumeTimingFields | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return undefined;
-  const {
-    path: resumePath,
-    probeMs,
-    totalMs,
-    restoreLocalModelsMs,
-    restoreByokGatewayMs,
-    coldStartMs,
-  } = value as Record<string, unknown>;
-  if (resumePath !== "warm" && resumePath !== "cold") return undefined;
-  const probe = nonNegativeFinite(probeMs);
-  const total = nonNegativeFinite(totalMs);
-  if (probe === undefined || total === undefined) return undefined;
-  const restoreLocalModels = nonNegativeFinite(restoreLocalModelsMs);
-  const restoreByokGateway = nonNegativeFinite(restoreByokGatewayMs);
-  const coldStart = nonNegativeFinite(coldStartMs);
-  return {
-    path: resumePath,
-    probe_ms: probe,
-    total_ms: total,
-    ...(restoreLocalModels !== undefined
-      ? { restore_local_models_ms: restoreLocalModels }
-      : {}),
-    ...(restoreByokGateway !== undefined
-      ? { restore_byok_gateway_ms: restoreByokGateway }
-      : {}),
-    ...(coldStart !== undefined ? { cold_start_ms: coldStart } : {}),
-  };
-}
-
-// The installer's runtime lookup timings, or undefined unless every stage is
-// a finite number; an older or newer installer must never fail the caller.
-function runtimeLookupTimingFields(
-  value: unknown,
-): RuntimeLookupTimingFields | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const { config, runtime, localModels, tool, total } = value as Record<
-    string,
-    unknown
-  >;
-  const stages = [config, runtime, localModels, tool, total];
-  if (!stages.every((ms) => typeof ms === "number" && Number.isFinite(ms)))
-    return undefined;
-  return {
-    config_ms: config as number,
-    runtime_ms: runtime as number,
-    local_models_ms: localModels as number,
-    tool_ms: tool as number,
-    total_ms: total as number,
-  };
-}
-
-// The installer's `installer.runtime_lookup_timings` stderr event as log
-// fields, keyed on the event name rather than the line's wording.
-function installerTimingEvent(
-  line: string,
-): (RuntimeLookupTimingFields & { instance?: string }) | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (!parsed || typeof parsed !== "object") return undefined;
-  const { event, instance, timings } = parsed as Record<string, unknown>;
-  if (event !== "installer.runtime_lookup_timings") return undefined;
-  const fields = runtimeLookupTimingFields(timings);
-  if (!fields) return undefined;
-  return { ...(typeof instance === "string" ? { instance } : {}), ...fields };
-}
-
-function parseResumeOutcomeLine(line: string): ResumeOutcome | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("{")) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as { code?: unknown }).code === "number" &&
-      Number.isFinite((parsed as { code: number }).code)
-    )
-      return parsed as ResumeOutcome;
-  } catch {
-    // Ignore non-JSON lines from installer logs or detached grandchildren.
-  }
-  return undefined;
-}
-
-// Scans stdout lines in reverse for the last valid ResumeOutcome JSON object so
-// trailing non-JSON log lines from detached grandchildren never break parsing.
-function parseResumeOutcome(
-  output: string,
-  requireNewline = false,
-): ResumeOutcome | undefined {
-  const lines = output.split("\n");
-  const end = requireNewline ? lines.length - 1 : lines.length;
-  for (let index = end - 1; index >= 0; index--) {
-    const outcome = parseResumeOutcomeLine(lines[index]!);
-    if (outcome) return outcome;
-  }
-  return undefined;
-}
-
-interface LocalRecord {
-  // The installer home.
-  readonly home: string;
-  readonly repo: string;
-  readonly origin: string;
-  // The version of the app that unpacked `repo`; a record without one was
-  // written by an app older than any that reads it.
-  readonly version?: string;
-}
-
-// This computer as the server's Local Computers list reports it.
-export interface ReportedComputer {
-  readonly computer_id?: string;
-  readonly status?: string;
-  readonly upgrade_required?: boolean;
-  readonly runtimes?: readonly {
-    readonly type?: string;
-    readonly status?: string;
-    readonly message?: string;
-    readonly models?: readonly unknown[];
-  }[];
-  readonly workspace_grants?: readonly { readonly mode?: string }[];
-}
-
-const RUNTIME_NAMES: Record<string, string> = {
-  codex: "Codex",
-  claude: "Claude Code",
-  pi: "Pi",
-  antigravity: "Antigravity",
-};
-
-const RUNTIME_STATES: Record<string, string> = {
-  not_installed: "not found on this computer",
-  authentication_required: "not signed in",
-  incompatible: "version not supported",
-  error: "check failed",
-  unknown: "not checked yet",
-};
-
-// Server-reported diagnostic explaining why TeamHub skipped or failed creating
-// the Human's Another Me on GET /v0/tenants/{tenantId}/another-me.
-export interface AnotherMePlacementRuntimeStatus {
-  readonly type?: string;
-  readonly status?: string;
-  readonly model_count?: number;
-  readonly message?: string;
-}
-
-export interface AnotherMePlacementBlocker {
-  readonly reason?: string;
-  readonly computer_id?: string;
-  readonly runtimes?: readonly AnotherMePlacementRuntimeStatus[];
-}
-
-const anotherMeProgressMessage = (
-  blocker: AnotherMePlacementBlocker | undefined,
-): string => {
-  switch (blocker?.reason) {
-    case "no_online_computer":
-      return "Waiting for this computer to connect…";
-    case "computer_upgrade_required":
-      return "Waiting for an updated Computer service…";
-    case "no_writable_workspace_grant":
-      return "Waiting for a writable workspace folder…";
-    case "no_ready_runtime_with_models":
-      return "Waiting for a signed-in AI runtime…";
-    case "create_failed":
-      return "Retrying Another Me setup…";
-    default:
-      return "Preparing your Another Me…";
-  }
-};
-
-export const defaultWorkspaceGrantFailed = (
-  failure: DefaultWorkspaceGrantFailure,
-): string =>
-  `LingerX could not create its default workspace folder (${failure.directory}): ${failure.error.replace(/[.\s]+$/, "")}. Choose a writable folder in LingerX Settings, then try again.`;
-
-// Why setup gave up on the Another Me. The server creates it once this
-// computer is online, shares a writable folder and reports a signed-in
-// runtime with a model; `computer` is what the server last heard from this
-// computer, undefined when it does not list it, null when the list could not
-// be read.
-export const computerServiceFailed = (reason: string): string =>
-  `The Computer service on this computer cannot start: ${reason.replace(/[.\s]+$/, "")}. computer-daemon.log in the logs has details.`;
-
-export function computerNotOnline(
-  computer: ReportedComputer | undefined,
-): string {
-  if (!computer)
-    return "This computer did not come online on LingerX: the server does not list this computer. Choose Reconnect This Computer in the LingerX tray menu, then try again.";
-  if (computer.status !== "online")
-    return "This computer did not come online on LingerX: its Computer service is not connected. computer-daemon.log in the logs says why.";
-  if (computer.upgrade_required)
-    return "This computer's Computer service is too old for the server. Update LingerX, then try again.";
-  return "This computer did not come online on LingerX.";
-}
-
-const formatMissingRuntimes = (
-  runtimes: readonly {
-    readonly type?: string;
-    readonly status?: string;
-    readonly message?: string;
-  }[],
-): string => {
-  const found = runtimes.map((runtime) => {
-    const name = RUNTIME_NAMES[runtime.type ?? ""] ?? runtime.type;
-    const state =
-      runtime.status === "ready"
-        ? "signed in but reports no models"
-        : (RUNTIME_STATES[runtime.status ?? ""] ?? runtime.status);
-    return `${name}: ${state}${runtime.message ? ` (${runtime.message})` : ""}`;
-  });
-  return [
-    "No signed-in AI runtime is reported by this computer.",
-    ...(found.length ? [`It found ${found.join("; ")}.`] : []),
-    "Install Codex or Claude Code and sign in to it in a terminal (codex login, or claude), then restart LingerX and try again.",
-  ].join(" ");
-};
-
-export const anotherMeMissing = (
-  computer: ReportedComputer | undefined | null,
-  timeoutMs: number,
-  blocker?: AnotherMePlacementBlocker,
-  defaultGrantFailure?: DefaultWorkspaceGrantFailure,
-): string => {
-  const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
-  const waited = `Your Another Me was not created after ${minutes} minute${minutes === 1 ? "" : "s"}. The server creates it once this computer is connected with a signed-in AI runtime (Codex, Claude Code or Pi).`;
-  const reason = ((): string => {
-    switch (blocker?.reason) {
-      case "no_online_computer":
-        return "The server sees this computer as offline: its Computer service is not connected. computer-daemon.log in the logs says why.";
-      case "computer_upgrade_required":
-        return "This computer's Computer service is too old for the server. Update LingerX, then try again.";
-      case "no_writable_workspace_grant":
-        return defaultGrantFailure
-          ? defaultWorkspaceGrantFailed(defaultGrantFailure)
-          : "This computer shares no folder that agents can write to.";
-      case "no_ready_runtime_with_models":
-        return formatMissingRuntimes(
-          blocker.runtimes?.length
-            ? blocker.runtimes
-            : (computer?.runtimes ?? []),
-        );
-      case "create_failed":
-        return "This computer reports a signed-in runtime, but the server did not create the Another Me; the server log says why (another_me.create_failed).";
-    }
-    if (
-      defaultGrantFailure &&
-      (!computer ||
-        !computer.workspace_grants?.some(
-          (grant) => grant.mode === "workspace-write",
-        ))
-    )
-      return defaultWorkspaceGrantFailed(defaultGrantFailure);
-    if (computer === null)
-      return "LingerX could not read this computer's status from the server.";
-    if (!computer)
-      return "The server does not list this computer: it never connected, or it shares no folder with agents. Choose Reconnect This Computer in the LingerX tray menu, then try again.";
-    if (computer.status !== "online")
-      return "The server sees this computer as offline: its Computer service is not connected. computer-daemon.log in the logs says why.";
-    if (computer.upgrade_required)
-      return "This computer's Computer service is too old for the server. Update LingerX, then try again.";
-    if (
-      !computer.workspace_grants?.some(
-        (grant) => grant.mode === "workspace-write",
-      )
-    )
-      return "This computer shares no folder that agents can write to.";
-    const runtimes = computer.runtimes ?? [];
-    if (
-      runtimes.some(
-        (runtime) => runtime.status === "ready" && runtime.models?.length,
-      )
-    )
-      return "This computer reports a signed-in runtime, but the server did not create the Another Me; the server log says why (another_me.create_failed).";
-    return formatMissingRuntimes(runtimes);
-  })();
-  return `${waited}\n${reason}`;
-};
-
-interface Job {
-  readonly runtime?: InstanceRuntime;
-  readonly setupChoice?: string;
-  readonly localModel?: string;
-  readonly id: string;
-  readonly instance: string;
-  readonly state: string;
-  readonly createdAt: string;
-  readonly preparation?: string;
-  readonly stage?: string;
-  readonly message?: string;
-  readonly origin?: string;
-  readonly errorCode?: string;
-  readonly errorCauseCode?: string;
-  readonly errorReasons?: readonly string[];
-  // How much GPU memory was free and needed when that stopped the local model.
-  readonly errorGpuMemory?: GpuMemoryShortfall;
-  // The deployment the installer asks to approve before a local model.
-  readonly localModelsPlan?: { readonly planId: string };
-  readonly stages: readonly {
-    readonly id: string;
-    readonly state: string;
-    readonly progress?: {
-      readonly completed: number;
-      readonly total?: number;
-      readonly unit?: string;
-      readonly bytesPerSecond?: number;
-      readonly partial?: boolean;
-      readonly subject?: SetupTransferSubject;
-      readonly name?: string;
+// On Windows, prefer the shared Node.js binary already staged under Linger Home
+// (`<home>/desktop/node/v*/node.exe`) so a detached `--stop` child that outlives
+// QUIT_STOP_WAIT_MS never holds an open image handle inside the install folder.
+export function resolveQuitStopRuntime(options: {
+  readonly platform: NodeJS.Platform;
+  readonly homes: readonly string[];
+  readonly preferredNodeVersion: string;
+  readonly fallbackExecPath: string;
+  readonly exists?: (filePath: string) => boolean;
+  readonly readdir?: (dirPath: string) => string[];
+}): QuitStopRuntime {
+  if (options.platform !== "win32") {
+    return {
+      executable: options.fallbackExecPath,
+      useElectronRunAsNode: true,
     };
-  }[];
-}
-
-// Where each installer stage sits among the steps the setup page shows, as
-// the share of that step it starts and ends at.
-const STAGES: Record<string, readonly [LocalServerStep, number, number]> = {
-  preflight: ["download", 0.1, 0.2],
-  release: ["download", 0.2, 0.3],
-  images: ["download", 0.3, 1],
-  runtime: ["services", 0, 0.25],
-  services: ["services", 0.25, 1],
-  account: ["workspace", 0, 1],
-  computer: ["workspace", 1, 1],
-};
-
-// Whether a server is ready to serve at an origin. When `ready` is true
-// (default), probes /readyz first so a web host whose TeamHub or database
-// upstream is down is not mistaken for ready, falling back to HEAD / when an
-// older server returns 404. When `ready` is false, checks plain liveness at
-// HEAD / so transient backend blips do not look like a removed installation.
-async function answers(
-  fetcher: typeof fetch,
-  origin: string,
-  timeoutMs = 1_000,
-  options: { ready?: boolean; signal?: AbortSignal } = {},
-): Promise<boolean> {
-  const probeSignal = (ms: number): AbortSignal =>
-    options.signal
-      ? AbortSignal.any([AbortSignal.timeout(ms), options.signal])
-      : AbortSignal.timeout(ms);
-  if (options.ready === false) {
-    try {
-      const response = await fetcher(origin, {
-        method: "HEAD",
-        redirect: "manual",
-        signal: probeSignal(timeoutMs),
-      });
-      await response.body?.cancel().catch(() => {});
-      return true;
-    } catch {
-      return false;
-    }
   }
-  const startedAt = Date.now();
-  try {
-    const response = await fetcher(new URL("/readyz", origin).toString(), {
-      method: "HEAD",
-      redirect: "manual",
-      signal: probeSignal(timeoutMs),
-    });
-    await response.body?.cancel().catch(() => {});
-    if (response.ok) return true;
-    if (response.status !== 404) return false;
-  } catch {
-    return false;
-  }
-  const remainingMs = Math.max(200, timeoutMs - (Date.now() - startedAt));
-  try {
-    const fallback = await fetcher(origin, {
-      method: "HEAD",
-      redirect: "manual",
-      signal: probeSignal(remainingMs),
-    });
-    await fallback.body?.cancel().catch(() => {});
-    return fallback.status < 500;
-  } catch {
-    return false;
-  }
-}
-
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
-const ORPHANED_SERVER_PROBE_MS = 1_500;
-
-const canonicalPath = (file: string): Promise<string> =>
-  realpath(file).catch(() => path.resolve(file));
-
-// Whether Desktop's saved server config belongs to a Desktop-managed local
-// server rather than a remote team server or an external developer server.
-export function isManagedLocalServerConfig(
-  config: Pick<
-    DesktopConfig,
-    "serverUrl" | "localServer" | "preferredRuntime" | "runtimeEnvironment"
-  >,
-): boolean {
-  if (!config.serverUrl) return false;
-  let hostname: string;
-  try {
-    hostname = new URL(config.serverUrl).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  if (!LOOPBACK_HOSTS.has(hostname)) return false;
-  if (config.localServer === true) return true;
-  if (config.localServer === false) return false;
-  return Boolean(config.preferredRuntime || config.runtimeEnvironment);
-}
-
-// Done: services run and the owner exists. A runtime sign-in still missing
-// is the setup page's own step.
-const finished = (job: Job): boolean =>
-  !!job.origin &&
-  (job.state === "succeeded" ||
-    (job.state === "waiting_user" &&
-      job.errorCode === "RUNTIME_AUTH_REQUIRED"));
-
-// The runtime has no sign-in on this computer. The desktop connects the
-// Computer itself (--external-computer), so the job succeeds and only its
-// runtime stage waits; an installation that connects one ends waiting with
-// RUNTIME_AUTH_REQUIRED instead.
-const signInRequired = (job: Job): boolean =>
-  job.errorCode === "RUNTIME_AUTH_REQUIRED" ||
-  job.stages.some(
-    (stage) => stage.id === "runtime" && stage.state === "waiting_user",
-  );
-
-// Why a local model could not be deployed after all.
-const LOCAL_MODEL_FAILURES = new Set([
-  "LOCAL_MODELS_APPROVAL_REQUIRED",
-  "LOCAL_MODELS_UNAVAILABLE",
-  "LOCAL_MODELS_RECOVERY_REQUIRED",
-  "GPU_SHARING_REVOCATION_FAILED",
-]);
-
-// What works from the start-failure page when the local model stops a
-// restart: a restart applies the approved plan again, but only setup can
-// approve a new one or switch the runtime.
-const RESUME_REPLAN_ACTION =
-  "Set Up Again to review a new plan or choose another AI runtime.";
-const RESUME_ACTIONS: Record<string, string> = {
-  LOCAL_MODELS_RECOVERY_REQUIRED:
-    "Try Again to apply the approved local model plan again, or Set Up Again to review a new plan or choose another AI runtime.",
-  LOCAL_MODELS_APPROVAL_REQUIRED:
-    "Set Up Again to review the local model plan or choose another AI runtime.",
-};
-// Upstream stack guard codes where re-applying the same saved plan without
-// replanning cannot succeed (for example after a localmodels kit or catalog
-// update, or when the saved plan no longer fits).
-const REPLAN_ONLY_CAUSES = new Set([
-  "STACK_REPLAN_FAILED",
-  "STACK_PLAN_CHANGED",
-  "STACK_APPROVAL_MISMATCH",
-  "STACK_PLAN_INVALID",
-]);
-// Upstream apply failures where re-applying the same approved plan resumes
-// interrupted downloads or component setup without replanning over the network.
-// Low free GPU memory is not one: the GPU is still busy a moment later, and a
-// new plan can pick a model that fits what is free now.
-const RETRY_APPLY_CAUSES = new Set([
-  "STACK_COMPONENT_FAILED",
-  "STACK_APPLY_INTERRUPTED",
-]);
-// Upstream cause codes saying the graphics card lacks the memory the local
-// model needs. A library refusal on a GPU pool (for example LOAD_NO_ROOM)
-// says so through the job's errorGpuMemory instead; only these blame GPU
-// memory.
-const GPU_MEMORY_CAUSES = new Set([
-  "INSUFFICIENT_VRAM",
-  "VRAM_INSUFFICIENT",
-  "STACK_VRAM_INSUFFICIENT",
-]);
-function gpuMemoryFailure(
-  job: Pick<Job, "errorCauseCode" | "errorGpuMemory">,
-): boolean {
-  return (
-    (!!job.errorCauseCode && GPU_MEMORY_CAUSES.has(job.errorCauseCode)) ||
-    !!gpuMemoryShortfall(
-      job.errorGpuMemory?.freeBytes,
-      job.errorGpuMemory?.requiredBytes,
-    )
-  );
-}
-// The installer's job JSON is checked again before its counts are shown.
-function gpuMemoryGuidance(shortfall: GpuMemoryShortfall | undefined): string {
-  const counts = gpuMemoryShortfall(
-    shortfall?.freeBytes,
-    shortfall?.requiredBytes,
-  );
-  return `The graphics card doesn't have enough free memory for this local model${counts ? ` (${formatGpuMemoryShortfall(counts)})` : ""}. Close programs that use the GPU and try again, or choose another AI runtime.`;
-}
-
-// A failed installer job as an error; carries the installer's failing stage
-// and structured error codes for diagnostics, plus low free GPU memory counts
-// so the setup page says it in the person's language.
-function installJobError(
-  job: Pick<
-    Job,
-    | "stage"
-    | "errorCode"
-    | "errorCauseCode"
-    | "errorReasons"
-    | "errorGpuMemory"
-    | "message"
-  >,
-): Error {
-  const error = new Error(formatInstallJobFailure(job));
-  const gpuMemory =
-    (job.errorCode === "LOCAL_MODELS_UNAVAILABLE" ||
-      job.errorCode === "LOCAL_MODELS_RECOVERY_REQUIRED") &&
-    gpuMemoryFailure(job);
-  const counts = gpuMemoryShortfall(
-    job.errorGpuMemory?.freeBytes,
-    job.errorGpuMemory?.requiredBytes,
-  );
-  const metadata: {
-    code?: LocalServerFailure;
-    gpuMemory?: GpuMemoryShortfall;
-    installerStage?: string;
-    installerErrorCode?: string;
-    installerErrorCauseCode?: string;
-  } = {};
-  if (gpuMemory) {
-    metadata.code = "local_model_gpu_memory";
-    if (counts) metadata.gpuMemory = counts;
-  }
-  if (job.stage) metadata.installerStage = job.stage;
-  if (job.errorCode) metadata.installerErrorCode = job.errorCode;
-  if (job.errorCauseCode) metadata.installerErrorCauseCode = job.errorCauseCode;
-  return Object.keys(metadata).length > 0
-    ? Object.assign(error, metadata)
-    : error;
-}
-
-// Formats a failed installer job into user-facing guidance based on its
-// structured error code, cause code, and reason codes so Hub/disk/GPU
-// failures, interrupted downloads, and repairable setup/verification errors
-// report accurate guidance without blaming memory or hardware incompatibility.
-export function formatInstallJobFailure(
-  job: Pick<
-    Job,
-    | "errorCode"
-    | "errorCauseCode"
-    | "errorReasons"
-    | "errorGpuMemory"
-    | "message"
-  >,
-): string {
-  const detail = job.message
-    ? normalizeFailurePunctuation(job.message)
-    : undefined;
-  const suffix = detail ? ` (${detail})` : "";
-  const gpuMemory = gpuMemoryFailure(job);
-  if (job.errorCode === "LOCAL_MODELS_UNAVAILABLE") {
-    if (gpuMemory) return `${gpuMemoryGuidance(job.errorGpuMemory)}${suffix}`;
-    switch (job.errorCauseCode) {
-      case "HUB_UNREACHABLE":
-        return `Couldn't reach the model download service to prepare the local model. Check your internet connection or proxy settings and try again, or choose another AI runtime.${suffix}`;
-      case "DISK_INSUFFICIENT":
-        return `This computer doesn't have enough free disk space for the local model. Free up disk space, or choose another AI runtime, and try again.${suffix}`;
-      case "PORT_PROBE_FAILED":
-        return `Couldn't check whether the local ports the local model needs are free. Wait a moment and try again.${suffix}`;
-      case "PORTS_IN_USE":
-        return `Some local ports the local model needs are in use. Close the programs using them and try again.${suffix}`;
-      case "GPU_CONFLICT":
-      case "STACK_PLAN_FAILED":
-        return `This computer can't run the local model right now. Choose another AI runtime and try again.${suffix}`;
-      default:
-        // MEMORY_INSUFFICIENT, or an older localmodels kit that emits no
-        // structured stack-plan error code.
-        return `This computer can't run the local model right now. Close other programs to free memory, or choose another AI runtime, and try again.${suffix}`;
-    }
-  }
-  const notReady = localModelNotReadyMessage(job.errorReasons);
-  if (job.errorCode === "LOCAL_MODELS_RECOVERY_REQUIRED") {
-    if (
-      !notReady &&
-      job.errorCauseCode &&
-      RETRY_APPLY_CAUSES.has(job.errorCauseCode)
-    )
-      return `Local model download or setup was interrupted. Check your internet connection and try again, or choose another AI runtime.${suffix}`;
-    // The installer's message carries the localmodels tool's own reason, and
-    // the cause code names it; both stay so a failure can be diagnosed.
-    const cause = job.errorCauseCode;
-    const details = detail
-      ? ` Details${cause ? ` (${cause})` : ""}: ${detail}`
-      : cause
-        ? ` Details: ${cause}`
-        : "";
-    const guidance = gpuMemory
-      ? gpuMemoryGuidance(job.errorGpuMemory)
-      : "Try again, or choose another AI runtime.";
-    return `${notReady ?? "The local model service didn't start or couldn't be verified."} ${guidance}${details}`;
-  }
-  if (LOCAL_MODEL_FAILURES.has(job.errorCode ?? "")) {
-    return `${notReady ? `${notReady} ` : ""}This computer can't run the local model right now. Choose another AI runtime and try again.${!notReady ? suffix : ""}`;
-  }
-  return detail || "The installation stopped";
-}
-
-// Why the local model stack was not ready, by the reason code localmodels'
-// setup binding gives.
-const LOCAL_MODEL_NOT_READY: Record<string, string> = {
-  "pi-extensions-unavailable":
-    "The local model's Pi can't load extensions, which every LingerX run needs.",
-  "deployment-unavailable": "The local model service isn't running.",
-  "acceptance-unavailable": "The local model stack hasn't passed its checks.",
-  "gateway-ownership": "The local model gateway isn't running.",
-  "gateway-unavailable": "The local model gateway isn't running.",
-  "pi-model-unavailable": "Pi can't reach the local model.",
-  "pi-config-changed": "Pi's settings changed while they were checked.",
-  "plan-invalid": "The approved local model plan can't be read.",
-  "binding-unavailable": "The local model stack couldn't be checked.",
-};
-
-function localModelNotReadyMessage(reasons: unknown): string | undefined {
-  if (!Array.isArray(reasons)) return undefined;
-  const code = reasons.find(
-    (item): item is string =>
-      typeof item === "string" && Object.hasOwn(LOCAL_MODEL_NOT_READY, item),
-  );
-  return code ? LOCAL_MODEL_NOT_READY[code] : undefined;
-}
-
-export interface Reconnect {
-  readonly windowMs: number;
-  readonly maxBackoffMs: number;
-}
-
-const RECONNECT: Reconnect = { windowMs: 60_000, maxBackoffMs: 5_000 };
-// The runtime lookup runs a harness status probe (120 s at most) with
-// private folder and pinned tool checks around it; on Windows each of those
-// is a PowerShell ACL request of up to 30 s, so a slow machine takes a few
-// minutes and the worst case of every inner limit stays near seven. The
-// installer runs one lookup per instance and keeps its answer, so waiting
-// costs nothing and asking again joins it. This limit only ends a lookup
-// that has stopped making progress; it is not a performance budget.
-export const RUNTIME_LOOKUP_LIMIT_MS = 10 * 60_000;
-// When the setup page starts saying what the bar is waiting on.
-export const RUNTIME_LOOKUP_HINT_MS = 15_000;
-
-const FAILURES: ReadonlySet<string> = new Set<LocalServerFailure>([
-  "runtime_lookup_timed_out",
-  "runtime_lookup_unreachable",
-  "installer_unreachable",
-  "local_model_gpu_memory",
-]);
-const localServerFailure = (code: unknown): LocalServerFailure | undefined =>
-  typeof code === "string" && FAILURES.has(code)
-    ? (code as LocalServerFailure)
-    : undefined;
-
-const TRANSIENT_CODES = new Set([
-  "ECONNRESET",
-  "ECONNREFUSED",
-  "EPIPE",
-  "ETIMEDOUT",
-  "UND_ERR_SOCKET",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_CLOSED",
-  // fetch stops waiting for response headers after 300 s; the installer may
-  // still be working on the answer.
-  "UND_ERR_HEADERS_TIMEOUT",
-]);
-
-// The code of a transport failure worth retrying, found on the error or its
-// causes; undefined for anything else, HTTP and JSON errors included.
-const transientCode = (error: unknown): string | undefined => {
-  for (let at = error, depth = 0; at && depth < 5; depth++) {
-    if (!(at instanceof Error)) return undefined;
-    // The per-request timeout; the caller's own abort is ruled out before.
-    if (at.name === "TimeoutError" || at.name === "AbortError") return at.name;
-    const code = (at as { code?: unknown }).code;
-    if (typeof code === "string" && TRANSIENT_CODES.has(code)) return code;
-    at = at.cause;
-  }
-  return undefined;
-};
-
-// The desktop is the installer's only client here: it starts the job and
-// follows it, and nothing of the installer UI is shown.
-export class InstallerApi {
-  readonly #origin: string;
-  readonly #fetch: typeof fetch;
-  readonly #pollMs: number;
-  readonly #log: Logger | undefined;
-  readonly #reconnect: Reconnect;
-  #cookie = "";
-
-  private constructor(
-    origin: string,
-    fetcher: typeof fetch,
-    pollMs: number,
-    log: Logger | undefined,
-    reconnect: Reconnect,
-  ) {
-    this.#origin = origin;
-    this.#fetch = fetcher;
-    this.#pollMs = pollMs;
-    this.#log = log;
-    this.#reconnect = reconnect;
-  }
-
-  // Exchanges the one-time token in the launcher URL for a session.
-  static async open(
-    url: string,
-    fetcher: typeof fetch,
-    pollMs: number,
-    log?: Logger,
-    reconnect: Reconnect = RECONNECT,
-  ): Promise<InstallerApi> {
-    const target = new URL(url);
-    const token = new URLSearchParams(target.hash.slice(1)).get("token");
-    if (!token) throw new Error("The installer did not provide a sign-in link");
-    const api = new InstallerApi(
-      target.origin,
-      fetcher,
-      pollMs,
-      log,
-      reconnect,
-    );
-    const response = await api.#call("/api/session", { token });
-    await response.body?.cancel().catch(() => undefined);
-    if (!response.ok)
-      throw new Error(`The installer refused the session (${response.status})`);
-    const session = response.headers
-      .getSetCookie()
-      .map(parseSetCookie)
-      .find((cookie) => cookie?.name === "linger_installer_session");
-    if (!session) throw new Error("The installer did not open a session");
-    api.#cookie = `${session.name}=${session.value}`;
-    return api;
-  }
-
-  // Runs the installation for the plan, or follows the one already running,
-  // and resolves once the local server is up.
-  // `fresh` installs again for a runtime chosen since.
-  async run(
-    plan: LocalServerPlan,
-    signal: AbortSignal,
-    onStep: (
-      step: LocalServerStep,
-      share: number,
-      message: string,
-      transfer?: Transfer,
-      installerStage?: string,
-    ) => void,
-    fresh = false,
-    onOriginReady?: (origin: string) => void,
-  ): Promise<{
-    readonly origin: string;
-    readonly signInRequired: boolean;
-    readonly setupChoice?: string;
-    readonly runtime?: InstanceRuntime;
-  }> {
-    const pollStartedAt = Date.now();
-    const { items } = await this.#json<{ items: Job[] }>("/api/jobs");
-    const latest = items
-      .filter((item) => item.instance === LOCAL_INSTANCE && !item.preparation)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-    let job: Job;
-    if (
-      !fresh &&
-      latest &&
-      // A job for another choice is the person's earlier answer: after a quit
-      // part way through the local model download, choosing a subscription
-      // must not follow that download. The installer replaces it.
-      runsPlan(latest, plan) &&
-      (["queued", "running"].includes(latest.state) ||
-        // A finished one only while its instance is still there; its data
-        // may have been removed since. Its services must still run too: after
-        // the app or the computer stopped part way through setup, a new job
-        // starts them again.
-        (finished(latest) &&
-          (await (async () => {
-            const loginRes = await this.#call(
-              `/api/instances/${LOCAL_INSTANCE}/login`,
-            );
-            await loginRes.body?.cancel().catch(() => undefined);
-            return loginRes.ok;
-          })()) &&
-          (await answers(this.#fetch, latest.origin!))))
-    )
-      job = latest;
-    else {
-      // The installer answers a new request with a job still waiting for
-      // the person, so an attempt that stopped there would be handed back,
-      // failed as it ended, on every later attempt.
-      if (latest?.state === "waiting_user")
-        await this.#json(
-          `/api/jobs/${encodeURIComponent(latest.id)}/cancel`,
-          {},
-        );
-      const setupChoice = plan.byok
-        ? plan.byok.runtime
-        : plan.runtime === "local"
-          ? "local-models"
-          : plan.runtime === "recommended"
-            ? await this.#json<{ recommendation?: string }>("/api/setup").then(
-                recommended,
-                // Inspection probes GPUs and model tools; when it cannot run,
-                // Codex is the runtime that needs nothing on this computer.
-                () => "codex",
-              )
-            : plan.runtime;
-      const linkedRuntimes =
-        setupChoice === "codex" ||
-        setupChoice === "claude" ||
-        setupChoice === "antigravity"
-          ? (plan.linkedRuntimes ?? []).filter(
-              (runtime) => runtime !== setupChoice,
-            )
-          : [];
-      job = await this.#json<Job>("/api/jobs", {
-        instance: LOCAL_INSTANCE,
-        ...(setupChoice ? { setupChoice } : {}),
-        ...(setupChoice === "local-models" && plan.localModel
-          ? { localModel: plan.localModel }
-          : {}),
-        ...(plan.byok ? { byok: plan.byok } : {}),
-        ...(linkedRuntimes.length ? { linkedRuntimes } : {}),
-      });
-    }
-    // The person chose the local model after seeing what it needs, so its
-    // deployment plan is approved here; once, against a plan that keeps
-    // changing. An interrupted deployment resumes the approved plan once before
-    // giving up; a stale or incompatible saved plan replans once.
-    let approved: string | undefined;
-    let retriedApply = false;
-    let replanned = false;
-    // The failure a replan was asked for; it stays the reason when the replan
-    // only offers the plan that just failed.
-    let replanCause: Job | undefined;
-    let originLookupStarted = false;
-    let notifiedOrigin = false;
-    const notifyOrigin = (origin: string): void => {
-      if (notifiedOrigin) return;
-      notifiedOrigin = true;
-      onOriginReady?.(origin);
-    };
-    // Where the bar last stood, kept while the installer cannot be reached.
-    let shown: [LocalServerStep, number] | undefined;
-    for (;;) {
-      signal.throwIfAborted();
-      const at = job.stage ? STAGES[job.stage] : undefined;
-      if (at) {
-        const current = job.stage;
-        const stage = job.stages.find((item) => item.id === current);
-        const counter = stage?.progress;
-        // Native services report readiness only in the message ("2/4 ready").
-        const ready = /\((\d+)\/(\d+) ready\)/.exec(job.message ?? "");
-        const part =
-          stage?.state === "succeeded" || stage?.state === "skipped"
-            ? 1
-            : counter?.total
-              ? counter.completed / counter.total
-              : ready
-                ? Number(ready[1]) / Math.max(1, Number(ready[2]))
-                : 0;
-        // A byte counter on the running step is a transfer to show: with
-        // its size, or without one when the installer says what it is (a
-        // Harness download can come without a size).
-        const bytes =
-          stage?.state === "running" &&
-          counter?.unit === "bytes" &&
-          (counter.total || counter.subject)
-            ? counter
-            : undefined;
-        shown = [at[0], at[1] + (at[2] - at[1]) * part];
-        onStep(
-          shown[0],
-          shown[1],
-          job.message ?? "",
-          bytes && {
-            completed: bytes.completed,
-            total: bytes.total,
-            ...(bytes.bytesPerSecond !== undefined
-              ? { bytesPerSecond: bytes.bytesPerSecond }
-              : {}),
-            ...(bytes.partial ? { partial: true } : {}),
-            ...(bytes.subject ? { subject: bytes.subject } : {}),
-            ...(bytes.subject === "harness" &&
-            bytes.name &&
-            /^(codex|claude|pi)$/.test(bytes.name)
-              ? { name: bytes.name }
-              : {}),
-          },
-          job.stage,
-        );
-      }
-      if (finished(job)) {
-        const live = job === latest ? undefined : job;
-        return {
-          origin: job.origin!,
-          signInRequired: signInRequired(job),
-          setupChoice: live?.runtime?.setupChoice ?? live?.setupChoice,
-          runtime: live?.runtime,
-        };
-      }
-      if (
-        onOriginReady &&
-        !originLookupStarted &&
-        job.stages.some(
-          (stage) =>
-            (stage.id === "services" && stage.state === "succeeded") ||
-            (stage.id === "account" &&
-              (stage.state === "running" || stage.state === "succeeded")),
-        )
-      ) {
-        originLookupStarted = true;
-        const jobOrigin =
-          typeof job.origin === "string"
-            ? parseServerUrl(job.origin)
-            : undefined;
-        if (jobOrigin) {
-          notifyOrigin(jobOrigin);
-        } else {
-          void this.instanceOrigin()
-            .then((origin) => {
-              if (origin && !signal.aborted) notifyOrigin(origin);
-            })
-            .catch(() => undefined);
-        }
-      }
-      const planId = job.localModelsPlan?.planId;
-      if (
-        job.state === "waiting_user" &&
-        job.errorCode === "LOCAL_MODELS_APPROVAL_REQUIRED" &&
-        plan.runtime === "local" &&
-        planId &&
-        planId !== approved
-      ) {
-        approved = planId;
-        replanCause = undefined;
-        onStep(
-          "services",
-          0,
-          "Deploying the local model",
-          undefined,
-          "runtime",
-        );
-        job = await this.#json<Job>(
-          `/api/jobs/${encodeURIComponent(job.id)}/retry`,
-          { localModelsApproval: planId },
-        );
-        continue;
-      }
-      if (
-        job.state === "waiting_user" &&
-        job.errorCode === "LOCAL_MODELS_RECOVERY_REQUIRED" &&
-        plan.runtime === "local" &&
-        !job.errorReasons?.includes("binding-unavailable")
-      ) {
-        const retryableApply =
-          !!job.errorCauseCode && RETRY_APPLY_CAUSES.has(job.errorCauseCode);
-        if (approved && !retriedApply && retryableApply) {
-          retriedApply = true;
-          onStep(
-            "services",
-            0,
-            "Deploying the local model",
-            undefined,
-            "runtime",
-          );
-          job = await this.#json<Job>(
-            `/api/jobs/${encodeURIComponent(job.id)}/retry`,
-            { localModelsApproval: approved },
-          );
-          continue;
-        }
-        if (!replanned && !(retriedApply && retryableApply)) {
-          replanned = true;
-          replanCause = job;
-          onStep(
-            "services",
-            0,
-            "Deploying the local model",
-            undefined,
-            "runtime",
-          );
-          job = await this.#json<Job>(
-            `/api/jobs/${encodeURIComponent(job.id)}/retry`,
-            { localModelsReplan: true },
-          );
-          continue;
-        }
-      }
-      if (!["queued", "running"].includes(job.state))
-        throw installJobError(
-          replanCause &&
-            job.errorCode === "LOCAL_MODELS_APPROVAL_REQUIRED" &&
-            planId === approved
-            ? replanCause
-            : job,
-        );
-      await delay(pollDelayMs(pollStartedAt, this.#pollMs), undefined, {
-        signal,
-      });
-      job = await this.#poll(job.id, signal, () => {
-        if (shown)
-          onStep(
-            shown[0],
-            shown[1],
-            "Reconnecting to the installer…",
-            undefined,
-            job.stage,
-          );
-      });
-    }
-  }
-
-  // Stops the desktop installation's job still running or waiting, as
-  // when setup leaves the local model for another source or the app quits.
-  async cancelActive(signal?: AbortSignal): Promise<void> {
-    const { items } = await this.#json<{ items: Job[] }>(
-      "/api/jobs",
-      undefined,
-      "GET",
-      signal,
-    );
-    for (const job of items)
-      if (
-        job.instance === LOCAL_INSTANCE &&
-        !job.preparation &&
-        ["queued", "running", "waiting_user"].includes(job.state)
-      )
-        await this.#json(
-          `/api/jobs/${encodeURIComponent(job.id)}/cancel`,
-          {},
-          "POST",
-          signal,
-        );
-  }
-
-  // Reads the job again. The read is idempotent, so a dropped connection is
-  // retried for a while: the job keeps running in the installer either way.
-  async #poll(
-    id: string,
-    signal: AbortSignal,
-    onReconnect: () => void,
-  ): Promise<Job> {
-    let since: number | undefined;
-    let wait = this.#pollMs;
-    for (let attempt = 1; ; attempt++) {
+  const exists = options.exists ?? existsSync;
+  const listDir =
+    options.readdir ??
+    ((dirPath: string) => {
       try {
-        return await this.#json<Job>(`/api/jobs/${encodeURIComponent(id)}`);
-      } catch (error) {
-        if (signal.aborted) throw error;
-        const code = transientCode(error);
-        if (!code) throw error;
-        this.#log?.warn("local_server.installer_unreachable", {
-          stage: "poll_job",
-          job_id: id,
-          code,
-          attempt,
-        });
-        since ??= Date.now();
-        if (Date.now() - since >= this.#reconnect.windowMs)
-          throw Object.assign(
-            new Error("Couldn't reconnect to the installation.", {
-              cause: error,
-            }),
-            { code: "installer_unreachable" },
-          );
-        onReconnect();
-        await delay(wait, undefined, { signal });
-        wait = Math.min(wait * 2, this.#reconnect.maxBackoffMs);
-      }
-    }
-  }
-
-  // Best-effort lookup of this instance's origin from GET /api/instances.
-  async instanceOrigin(): Promise<string | undefined> {
-    const { items } = await this.#json<{
-      items?: { name?: unknown; origin?: unknown }[];
-    }>("/api/instances");
-    const entry = items?.find((item) => item?.name === LOCAL_INSTANCE);
-    return typeof entry?.origin === "string"
-      ? parseServerUrl(entry.origin)
-      : undefined;
-  }
-
-  // The owner account the installer created for this instance.
-  login(): Promise<{ readonly email: string; readonly password: string }> {
-    return this.#json(`/api/instances/${LOCAL_INSTANCE}/login`);
-  }
-
-  // The runtime the installation set up, with the paths of its executable
-  // and profile. The installer answers once its lookup ends, and asking
-  // again joins the running one, so a dropped connection is asked again
-  // like a job poll; only RUNTIME_LOOKUP_LIMIT_MS in all ends the wait.
-  async runtime(signal: AbortSignal): Promise<InstanceRuntime> {
-    const deadline = AbortSignal.timeout(RUNTIME_LOOKUP_LIMIT_MS);
-    const either = AbortSignal.any([signal, deadline]);
-    let since: number | undefined;
-    let wait = this.#pollMs;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await this.#json(
-          `/api/instances/${LOCAL_INSTANCE}/runtime`,
-          undefined,
-          "GET",
-          either,
-        );
-      } catch (error) {
-        if (signal.aborted) throw error;
-        if (deadline.aborted)
-          throw Object.assign(
-            new Error(
-              "Checking the AI runtime on this computer did not finish in time.",
-              { cause: error },
-            ),
-            { code: "runtime_lookup_timed_out" },
-          );
-        const code = transientCode(error);
-        if (!code) throw error;
-        this.#log?.warn("local_server.installer_unreachable", {
-          stage: "runtime",
-          code,
-          attempt,
-        });
-        // A lookup that outlasted fetch's wait for an answer is still
-        // running in the installer: ask again at once to join it.
-        if (code === "UND_ERR_HEADERS_TIMEOUT") continue;
-        since ??= Date.now();
-        if (Date.now() - since >= this.#reconnect.windowMs)
-          throw Object.assign(
-            new Error(
-              "Lost the connection to the installer while checking the AI runtime.",
-              { cause: error },
-            ),
-            { code: "runtime_lookup_unreachable" },
-          );
-        await delay(wait, undefined, { signal });
-        wait = Math.min(wait * 2, this.#reconnect.maxBackoffMs);
-      }
-    }
-  }
-
-  // The runtime's sign-in: checks it, or with `start` begins the runtime's
-  // own login (or gives it the code the vendor's page showed).
-  cancelRuntimeLogin(): Promise<RuntimeLogin> {
-    return this.#json(
-      `/api/runtime-login?instance=${LOCAL_INSTANCE}`,
-      undefined,
-      "DELETE",
-    );
-  }
-
-  runtimeLogin(
-    start = false,
-    code?: string,
-    method?: RuntimeLoginMethod,
-  ): Promise<RuntimeLogin> {
-    return start
-      ? this.#json("/api/runtime-login", {
-          instance: LOCAL_INSTANCE,
-          ...(code ? { code } : {}),
-          ...(method ? { method } : {}),
-        })
-      : this.#json(`/api/runtime-login?instance=${LOCAL_INSTANCE}`);
-  }
-
-  // Asks an idle installer manager to exit once setup is complete; ignores
-  // errors so a completed installation never fails on cleanup.
-  async shutdown(): Promise<void> {
-    try {
-      const response = await this.#call(
-        "/api/shutdown",
-        {},
-        "POST",
-        AbortSignal.timeout(5_000),
-      );
-      await response.body?.cancel();
-    } catch {
-      // Already exited or unreachable.
-    }
-  }
-
-  #call(
-    pathname: string,
-    body?: unknown,
-    method = body === undefined ? "GET" : "POST",
-    signal = AbortSignal.timeout(60_000),
-  ): Promise<Response> {
-    return this.#fetch(new URL(pathname, this.#origin), {
-      method,
-      headers: {
-        accept: "application/json",
-        // The installer only takes writes from its own origin.
-        origin: this.#origin,
-        ...(this.#cookie ? { cookie: this.#cookie } : {}),
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      redirect: "error",
-      signal,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-  }
-
-  async #json<T>(
-    pathname: string,
-    body?: unknown,
-    method?: string,
-    signal?: AbortSignal,
-  ): Promise<T> {
-    const response = await this.#call(pathname, body, method, signal);
-    if (!response.ok) {
-      const error = (await response.json().catch(() => null)) as {
-        code?: string;
-        message?: string;
-      } | null;
-      throw Object.assign(
-        new Error(
-          error?.message || `The installer request failed (${response.status})`,
-        ),
-        {
-          status: response.status,
-          ...(typeof error?.code === "string" && error.code
-            ? { code: error.code }
-            : {}),
-        },
-      );
-    }
-    return (await response.json()) as T;
-  }
-}
-
-const isTransientRuntimeLoginPollError = (error: unknown): boolean => {
-  if (transientCode(error)) return true;
-  let current: unknown = error;
-  for (
-    let depth = 0;
-    depth < 4 && current && typeof current === "object";
-    depth++
-  ) {
-    const value = current as {
-      name?: unknown;
-      code?: unknown;
-      status?: unknown;
-      cause?: unknown;
-    };
-    if (
-      value.name === "TimeoutError" ||
-      value.code === "COMMAND_TIMEOUT" ||
-      value.code === "RUNTIME_LOGIN_TIMEOUT" ||
-      value.status === 503 ||
-      value.status === 504
-    )
-      return true;
-    current = value.cause;
-  }
-  return false;
-};
-
-interface InstanceRuntime {
-  readonly setupChoice?: string;
-  readonly environment: Record<string, string>;
-}
-
-interface RuntimeLogin {
-  readonly state: "idle" | "starting" | "waiting_user" | "ready" | "failed";
-  readonly url?: string;
-  readonly deviceCode?: string;
-  readonly acceptsCode?: boolean;
-  readonly browserCaptured?: boolean;
-  readonly reason?: RuntimeLoginReason;
-  readonly message?: string;
-}
-
-// The runtime an installation's setup choice runs; local models run on pi.
-const isByokProtocol = (value: unknown): value is SetupByokProtocol =>
-  value === "openai-chat" ||
-  value === "openai-responses" ||
-  value === "anthropic";
-
-// The refusal the installer names in its startFailure line on stdout when
-// it could not start (startFailureLine in apps/linger-installer).
-const startRefusal = (output: string): WindowsPrivateRefusal | undefined => {
-  for (const line of output.split("\n")) {
-    if (!line.startsWith('{"startFailure"')) continue;
-    try {
-      const parsed = JSON.parse(line) as { startFailure?: unknown };
-      return windowsPrivateRefusal(parsed.startFailure);
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-};
-// The installer's own words when it failed with { ok: false, message }:
-// localmodels names the address and HTTP status there.
-const byokFailure = (out: Record<string, unknown>, fallback: string): string =>
-  typeof out.message === "string" && out.message ? out.message : fallback;
-
-function byokProxyTargetUrl(baseUrl: string | undefined): string | undefined {
-  if (!baseUrl) return undefined;
-  try {
-    const parsed = new URL(baseUrl.trim());
-    return parsed.protocol === "http:" || parsed.protocol === "https:"
-      ? parsed.href
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-const setupRuntime = (choice: string | undefined): LocalRuntime | undefined =>
-  choice === "local-models"
-    ? "pi"
-    : choice === "codex" ||
-        choice === "claude" ||
-        choice === "pi" ||
-        choice === "antigravity"
-      ? choice
-      : undefined;
-
-// The installer's own pick; local models stand for the pi runtime.
-const recommended = (report: { recommendation?: string }) =>
-  report.recommendation === "local-models"
-    ? "pi"
-    : (report.recommendation ?? "codex");
-
-// Whether the job installs what the plan asks for. The installer picks for
-// "recommended", which never deploys the local model (see `recommended`).
-// A job that names no choice used the saved one and is followed as before.
-// A local model picked on the page must be the one the job installs.
-const runsPlan = (job: Job, plan: LocalServerPlan): boolean =>
-  !job.setupChoice ||
-  (plan.runtime === "recommended"
-    ? job.setupChoice !== "local-models"
-    : job.setupChoice ===
-        (plan.runtime === "local" ? "local-models" : plan.runtime) &&
-      (plan.runtime !== "local" ||
-        !plan.localModel ||
-        job.localModel === plan.localModel));
-
-// The picker's models from the installer's report, each checked; one that
-// is malformed is left out rather than failing the check.
-export function setupModelOptions(value: unknown): SetupModelOption[] {
-  if (!Array.isArray(value)) return [];
-  const count = (entry: unknown): entry is number =>
-    typeof entry === "number" && Number.isFinite(entry) && entry >= 0;
-  const label = (entry: unknown, max: number): entry is string =>
-    typeof entry === "string" && entry.length > 0 && entry.length <= max;
-  return value.slice(0, 200).flatMap((raw): SetupModelOption[] => {
-    const row = (raw ?? {}) as Record<string, unknown>;
-    if (
-      !label(row.library, 200) ||
-      !LIBRARY_MODEL_ID.test(row.library) ||
-      !label(row.name, 120) ||
-      typeof row.quant !== "string" ||
-      row.quant.length > 60 ||
-      !count(row.downloadBytes) ||
-      !count(row.memoryBytes) ||
-      typeof row.fits !== "boolean"
-    )
-      return [];
-    const engine = parseSetupModelEnum(row.engine, SETUP_ENGINES);
-    const engineDisplayName = parseSetupModelEnum(
-      row.engineDisplayName,
-      SETUP_ENGINE_DISPLAY_NAMES,
-    );
-    const fit = parseSetupModelEnum(row.fit, SETUP_FITS);
-    const offloadMode = parseSetupModelEnum(
-      row.offloadMode,
-      SETUP_OFFLOAD_MODES,
-    );
-    const quantMethod = parseSetupModelEnum(
-      row.quantMethod,
-      SETUP_QUANT_METHODS,
-    );
-    const quantFidelity = parseSetupModelEnum(
-      row.quantFidelity,
-      SETUP_QUANT_FIDELITIES,
-    );
-    const reasons = parseRecommendationReasons(row.recommendationReasons);
-    const baselineComparison = sanitizeBaselineComparison(
-      row.baselineComparison,
-    );
-    const unavailableCode = !row.fits
-      ? parseSetupModelEnum(row.unavailableCode, SETUP_UNAVAILABLE_CODES)
-      : undefined;
-    const memoryKind = !row.fits
-      ? parseSetupModelEnum(row.memoryKind, SETUP_MEMORY_KINDS)
-      : undefined;
-    return [
-      {
-        library: row.library,
-        name: row.name,
-        ...(label(row.displayName, 120)
-          ? { displayName: row.displayName }
-          : {}),
-        ...(label(row.groupId, 120) && GROUP_ID_PATTERN.test(row.groupId)
-          ? { groupId: row.groupId }
-          : {}),
-        quant: row.quant,
-        ...(label(row.publisher, 80) ? { publisher: row.publisher } : {}),
-        ...(label(row.family, 20) && /^[a-z0-9_-]+$/.test(row.family)
-          ? { family: row.family }
-          : {}),
-        ...(row.featured === true ? { featured: true as const } : {}),
-        ...(label(row.sourceOrg, 96) &&
-        /^[a-z0-9][a-z0-9._-]*$/.test(row.sourceOrg)
-          ? { sourceOrg: row.sourceOrg }
-          : {}),
-        ...(engine ? { engine } : {}),
-        ...(label(row.engineLabel, 120)
-          ? { engineLabel: row.engineLabel }
-          : {}),
-        ...(engineDisplayName ? { engineDisplayName } : {}),
-        ...(count(row.hostRamBytes) && row.hostRamBytes > 0
-          ? { hostRamBytes: row.hostRamBytes }
-          : {}),
-        ...(count(row.contextTokens) && row.contextTokens > 0
-          ? { contextTokens: row.contextTokens }
-          : {}),
-        ...(fit ? { fit } : {}),
-        ...(offloadMode ? { offloadMode } : {}),
-        ...(typeof row.suitabilityRank === "number" &&
-        Number.isSafeInteger(row.suitabilityRank) &&
-        row.suitabilityRank >= 1
-          ? { suitabilityRank: row.suitabilityRank }
-          : {}),
-        ...(row.bestForHost === true ? { bestForHost: true as const } : {}),
-        ...(row.bestForTier === true ? { bestForTier: true as const } : {}),
-        ...(quantMethod ? { quantMethod } : {}),
-        ...(typeof row.bitsPerWeight === "number" &&
-        Number.isFinite(row.bitsPerWeight) &&
-        row.bitsPerWeight > 0 &&
-        row.bitsPerWeight <= 32
-          ? { bitsPerWeight: row.bitsPerWeight }
-          : {}),
-        ...(quantFidelity ? { quantFidelity } : {}),
-        ...(reasons ? { recommendationReasons: reasons } : {}),
-        ...(baselineComparison ? { baselineComparison } : {}),
-        ...(count(row.quality) ? { quality: row.quality } : {}),
-        ...(count(row.decodeTokS) ? { decodeTokS: row.decodeTokS } : {}),
-        downloadBytes: row.downloadBytes,
-        memoryBytes: row.memoryBytes,
-        fits: row.fits,
-        ...(count(row.needsMemoryBytes)
-          ? { needsMemoryBytes: row.needsMemoryBytes }
-          : {}),
-        ...(row.tooLarge === true ? { tooLarge: true as const } : {}),
-        ...(unavailableCode ? { unavailableCode } : {}),
-        ...(memoryKind ? { memoryKind } : {}),
-        ...(row.recommended === true ? { recommended: true as const } : {}),
-        ...(row.role === "smartest" || row.role === "fastest"
-          ? { role: row.role }
-          : {}),
-      },
-    ];
-  });
-}
-
-export interface SetCookie {
-  readonly name: string;
-  readonly value: string;
-  readonly path?: string;
-  readonly httpOnly: boolean;
-  readonly secure: boolean;
-  readonly sameSite?: "lax" | "strict" | "no_restriction";
-  // Seconds since the epoch; absent for a session cookie.
-  readonly expirationDate?: number;
-}
-
-export const parseSetCookie = (header: string): SetCookie | undefined => {
-  const [pair = "", ...attributes] = header.split(";");
-  const split = pair.indexOf("=");
-  if (split <= 0) return undefined;
-  const cookie: {
-    -readonly [K in keyof SetCookie]: SetCookie[K];
-  } = {
-    name: pair.slice(0, split).trim(),
-    value: pair.slice(split + 1).trim(),
-    httpOnly: false,
-    secure: false,
-  };
-  for (const attribute of attributes) {
-    const [key = "", ...rest] = attribute.split("=");
-    const value = rest.join("=").trim();
-    switch (key.trim().toLowerCase()) {
-      case "path":
-        cookie.path = value;
-        break;
-      case "httponly":
-        cookie.httpOnly = true;
-        break;
-      case "secure":
-        cookie.secure = true;
-        break;
-      case "samesite":
-        cookie.sameSite =
-          value.toLowerCase() === "none"
-            ? "no_restriction"
-            : value.toLowerCase() === "strict"
-              ? "strict"
-              : "lax";
-        break;
-      case "max-age":
-        cookie.expirationDate = Date.now() / 1000 + Number(value);
-        break;
-      case "expires":
-        cookie.expirationDate ??= Date.parse(value) / 1000;
-        break;
-    }
-  }
-  return cookie;
-};
-
-export interface LocalAccount {
-  readonly email: string;
-  readonly password: string;
-  // The private local-account.json it came from.
-  readonly file: string;
-}
-
-// Reads an instance's owner account; a missing file says where it should be.
-export async function readLocalAccount(root: string): Promise<LocalAccount> {
-  try {
-    return await readLocalLogin({ root });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    throw new Error(
-      `The account file of LingerX on this computer is missing (${path.join(root, "local-account.json")}).`,
-      { cause: error },
-    );
-  }
-}
-
-// A sign-in the local server answered with an error status.
-export class SignInRejectedError extends Error {
-  readonly status: number;
-
-  constructor(status: number) {
-    super(`Signing in to LingerX failed (${status})`);
-    this.name = "SignInRejectedError";
-    this.status = status;
-  }
-}
-
-// What a person can do about a failed sign-in with this computer's account.
-export const signInFailure = (
-  error: unknown,
-  mode: "password" | "local-identity" = "password",
-): string => {
-  if (error instanceof SignInRejectedError && error.status === 401)
-    return mode === "local-identity"
-      ? "Could not verify this computer's session with Linger. Log in with your email and password."
-      : "The saved password no longer works. Log in with your email and password.";
-  // fetch rejects with a TypeError when nothing answers, and with a
-  // TimeoutError or AbortError when the answer takes too long. What answers
-  // without proving it is this installation's server is not Linger either.
-  if (
-    error instanceof LocalServerUnverifiedError ||
-    error instanceof TypeError ||
-    (error instanceof Error &&
-      (error.name === "TimeoutError" || error.name === "AbortError"))
-  )
-    return "LingerX on this computer is not responding.";
-  return error instanceof Error ? error.message : String(error);
-};
-
-// The installed server as the desktop checks it: the origin the window
-// uses, TeamHub's own loopback address and the key only TeamHub and this
-// computer's account hold.
-export interface LocalServerIdentity {
-  readonly origin: string;
-  readonly teamhub: string;
-  readonly key: Uint8Array;
-}
-
-// The installed server did not prove it is this installation's.
-export class LocalServerUnverifiedError extends Error {
-  // Says what failed, never with what.
-  readonly reason: string;
-
-  constructor(reason: string, options?: ErrorOptions) {
-    super("LingerX on this computer is not responding.", options);
-    this.name = "LocalServerUnverifiedError";
-    this.reason = reason;
-  }
-}
-
-const unverifiedReason = (error: unknown): string =>
-  error instanceof LocalServerUnverifiedError
-    ? error.reason
-    : error instanceof Error
-      ? error.name
-      : "unknown";
-
-export const LOCAL_IDENTITY_TIMEOUT_MS = 5_000;
-
-// Asks TeamHub to prove it holds this installation's identity key. The
-// challenge goes to TeamHub's own port: a program on the web port could
-// pass it on to a TeamHub still running, but whatever answers on TeamHub's
-// port and holds the key is TeamHub.
-export const proveLocalServer = async (
-  server: LocalServerIdentity,
-  fetcher: typeof fetch = fetch,
-  timeoutMs = LOCAL_IDENTITY_TIMEOUT_MS,
-): Promise<void> => {
-  try {
-    await proveLocalIdentity({
-      url: new URL("/v0/local/identity", server.teamhub),
-      origin: server.origin,
-      key: server.key,
-      signal: AbortSignal.timeout(timeoutMs),
-      fetch: fetcher,
-    });
-  } catch (error) {
-    if (error instanceof LocalIdentityError)
-      throw new LocalServerUnverifiedError(error.reason, {
-        cause: error.cause,
-      });
-    throw error;
-  }
-};
-
-interface LocalSessionResponse {
-  readonly cookies: readonly SetCookie[];
-  readonly cookieHeader: string;
-  readonly email?: string;
-}
-
-async function requestLocalSession(
-  server: LocalServerIdentity,
-  fetcher: typeof fetch = fetch,
-): Promise<LocalSessionResponse> {
-  await proveLocalServer(server, fetcher);
-  const nonce = randomBytes(32).toString("base64url");
-  const timestamp = Math.floor(Date.now() / 1000);
-  const proof = localSessionProof(
-    server.key,
-    nonce,
-    timestamp,
-    server.origin,
-  ).toString("base64url");
-  const response = await fetcher(new URL("/v0/local/session", server.teamhub), {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      origin: server.origin,
-    },
-    body: JSON.stringify({ nonce, timestamp, proof }),
-    redirect: "error",
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new SignInRejectedError(response.status);
-  }
-  const cookies = response.headers
-    .getSetCookie()
-    .map(parseSetCookie)
-    .filter((cookie) => cookie !== undefined);
-  const cookieHeader = cookies
-    .flatMap((entry) => (entry.value ? [`${entry.name}=${entry.value}`] : []))
-    .join("; ");
-  let email: string | undefined;
-  try {
-    const payload = (await response.json()) as {
-      identity?: { account?: { email?: unknown } };
-    } | null;
-    const candidate = payload?.identity?.account?.email;
-    if (typeof candidate === "string" && candidate) {
-      email = candidate;
-    }
-  } catch {
-    // Older or minimal test fixtures may return an empty body.
-  }
-  return { cookies, cookieHeader, email };
-}
-
-// Signs in to the local server using the installation's shared identity key
-// (POST /v0/local/session) without reading or transmitting the owner password.
-export async function signInWithLocalIdentity(
-  server: LocalServerIdentity,
-  setCookie: (cookie: SetCookie) => Promise<void>,
-  fetcher: typeof fetch = fetch,
-): Promise<{ readonly email?: string }> {
-  const { cookies, email } = await requestLocalSession(server, fetcher);
-  if (!cookies.length) throw new Error("Signing in to Linger failed");
-  for (const cookie of cookies) await setCookie(cookie);
-  return { email };
-}
-
-// Mints a dedicated owner session cookie via POST /v0/local/session after
-// proving TeamHub holds this installation's identity key for server.origin.
-export async function mintLocalIdentitySessionCookie(
-  server: LocalServerIdentity,
-  fetcher: typeof fetch = fetch,
-): Promise<string | undefined> {
-  const { cookies } = await requestLocalSession(server, fetcher);
-  const sessionCookie = cookies.find(
-    (cookie) => cookie.name === "teamhub_session" && cookie.value.length > 0,
-  );
-  return sessionCookie?.value;
-}
-
-// Queries the verified local TeamHub server for its current owner email using
-// a short-lived local-identity session and immediately revokes that session.
-export async function fetchLocalOwnerEmail(
-  server: LocalServerIdentity,
-  fetcher: typeof fetch = fetch,
-): Promise<string | undefined> {
-  let session: LocalSessionResponse;
-  try {
-    session = await requestLocalSession(server, fetcher);
-  } catch (error) {
-    if (error instanceof SignInRejectedError && error.status === 404) {
-      return undefined;
-    }
-    throw error;
-  }
-  if (session.cookieHeader) {
-    await fetcher(new URL("/v0/auth/logout", server.teamhub), {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        origin: server.origin,
-        cookie: session.cookieHeader,
-      },
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    })
-      .then((res) => res.body?.cancel())
-      .catch(() => undefined);
-  }
-  return session.email;
-}
-
-// Signs in to the local server with its owner and hands the session cookies
-// to the app's web session; the password is never stored, and is sent only
-// after the server proved it is this installation's TeamHub. Both requests
-// go to TeamHub's own loopback port, the cookies to the window's origin.
-export const signInWithPassword = async (
-  server: LocalServerIdentity,
-  email: string,
-  password: string,
-  setCookie: (cookie: SetCookie) => Promise<void>,
-  fetcher: typeof fetch = fetch,
-): Promise<void> => {
-  await proveLocalServer(server, fetcher);
-  const response = await fetcher(new URL("/v0/auth/login", server.teamhub), {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      origin: server.origin,
-    },
-    body: JSON.stringify({ identifier: email, password }),
-    redirect: "error",
-    signal: AbortSignal.timeout(30_000),
-  });
-  await response.body?.cancel();
-  if (!response.ok) throw new SignInRejectedError(response.status);
-  const cookies = response.headers
-    .getSetCookie()
-    .map(parseSetCookie)
-    .filter((cookie) => cookie !== undefined);
-  if (!cookies.length) throw new Error("Signing in to LingerX failed");
-  for (const cookie of cookies) await setCookie(cookie);
-};
-
-// Confirms that the installed TeamHub server accepts `email` and `password`
-// before updating local-account.json after a Web settings password change, and
-// immediately logs out the throwaway verification session.
-async function verifyLocalPassword(
-  server: LocalServerIdentity,
-  email: string,
-  password: string,
-  fetcher: typeof fetch = fetch,
-): Promise<void> {
-  await proveLocalServer(server, fetcher);
-  const response = await fetcher(new URL("/v0/auth/login", server.teamhub), {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      origin: server.origin,
-    },
-    body: JSON.stringify({ identifier: email, password }),
-    redirect: "error",
-    signal: AbortSignal.timeout(30_000),
-  });
-  await response.body?.cancel();
-  if (!response.ok) throw new SignInRejectedError(response.status);
-  const cookie = response.headers
-    .getSetCookie()
-    .flatMap((header) => {
-      const entry = parseSetCookie(header);
-      return entry?.value ? [`${entry.name}=${entry.value}`] : [];
-    })
-    .join("; ");
-  if (cookie) {
-    await fetcher(new URL("/v0/auth/logout", server.teamhub), {
-      method: "POST",
-      headers: { accept: "application/json", origin: server.origin, cookie },
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    })
-      .then((logout) => logout.body?.cancel())
-      .catch(() => undefined);
-  }
-}
-
-// A password change TeamHub refused, with what the person can do about it.
-export class PasswordChangeError extends Error {
-  readonly status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = "PasswordChangeError";
-    this.status = status;
-  }
-}
-
-// Changes the owner's password on the installed server: once the server
-// proved it is this installation's TeamHub, a sign-in with the current
-// password opens a session of its own (the app's web session is left
-// alone), that session changes the password (POST /v0/account/password,
-// which revokes every other session) and then logs out. Both passwords go
-// only to TeamHub's own loopback port.
-export const changeOwnerPassword = async (
-  server: LocalServerIdentity,
-  email: string,
-  current: string,
-  next: string,
-  fetcher: typeof fetch = fetch,
-): Promise<void> => {
-  await proveLocalServer(server, fetcher);
-  const post = (route: string, body?: unknown, cookie?: string) =>
-    fetcher(new URL(route, server.teamhub), {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        origin: server.origin,
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-        ...(cookie ? { cookie } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      redirect: "error",
-      signal: AbortSignal.timeout(30_000),
-    });
-  const login = await post("/v0/auth/login", {
-    identifier: email,
-    password: current,
-  });
-  await login.body?.cancel();
-  if (!login.ok) throw new SignInRejectedError(login.status);
-  const cookie = login.headers
-    .getSetCookie()
-    .flatMap((header) => {
-      const entry = parseSetCookie(header);
-      return entry?.value ? [`${entry.name}=${entry.value}`] : [];
-    })
-    .join("; ");
-  if (!cookie) throw new Error("Signing in to Linger failed");
-  try {
-    const answer = await post(
-      "/v0/account/password",
-      { current_password: current, new_password: next },
-      cookie,
-    );
-    if (answer.status === 204) {
-      await answer.body?.cancel().catch(() => undefined);
-      return;
-    }
-    let code: unknown;
-    try {
-      code = ((await answer.json()) as { error?: { code?: unknown } })?.error
-        ?.code;
-    } catch {
-      code = undefined;
-    }
-    throw new PasswordChangeError(
-      answer.status,
-      answer.status === 400 && code === "INVALID_CURRENT_PASSWORD"
-        ? "The saved password no longer works. Log in with your email and password."
-        : answer.status === 400
-          ? "Use 8–256 characters without control characters."
-          : answer.status === 429
-            ? "Too many password changes. Try again in a few minutes."
-            : answer.status === 401
-              ? "The saved password no longer works. Log in with your email and password."
-              : `Couldn't change the password (${answer.status}).`,
-    );
-  } finally {
-    // The session opened for the change is not kept.
-    await post("/v0/auth/logout", undefined, cookie)
-      .then((response) => response.body?.cancel())
-      .catch(() => undefined);
-  }
-};
-
-// Release assets redirect to a CDN; the digest, not the host, is what is
-// trusted, but every hop stays on HTTPS without embedded credentials or SSRF
-// redirects into loopback/private networks.
-export const followHttps =
-  (fetcher: typeof fetch): typeof fetch =>
-  async (input, init) => {
-    let url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.protocol !== "https:")
-      throw new Error("Download URL must use HTTPS");
-    if (url.username || url.password)
-      throw new Error("Download URL must not contain credentials");
-    const initialRestricted = isRestrictedNetworkHost(url.hostname);
-    let currentInit = init;
-    for (let hop = 0; hop < 5; hop++) {
-      const response = await fetcher(url, {
-        ...currentInit,
-        redirect: "manual",
-      });
-      const location = response.headers.get("location");
-      if (response.status < 300 || response.status >= 400 || !location) {
-        if (response.url) {
-          const finalUrl = new URL(response.url);
-          if (finalUrl.protocol !== "https:") {
-            await response.body?.cancel().catch(() => undefined);
-            throw new Error("Download redirected away from HTTPS");
-          }
-          if (finalUrl.username || finalUrl.password) {
-            await response.body?.cancel().catch(() => undefined);
-            throw new Error("Download redirected to URL with credentials");
-          }
-          if (
-            !initialRestricted &&
-            finalUrl.hostname !== url.hostname &&
-            isRestrictedNetworkHost(finalUrl.hostname)
-          ) {
-            await response.body?.cancel().catch(() => undefined);
-            throw new Error("Download redirected to a restricted host");
-          }
-        }
-        return response;
-      }
-      await response.body?.cancel().catch(() => undefined);
-      const next = new URL(location, url);
-      if (next.protocol !== "https:")
-        throw new Error("Download redirected away from HTTPS");
-      if (next.username || next.password)
-        throw new Error("Download redirected to URL with credentials");
-      if (!initialRestricted && isRestrictedNetworkHost(next.hostname))
-        throw new Error("Download redirected to a restricted host");
-      if (next.origin !== url.origin && currentInit?.headers) {
-        const headers = new Headers(currentInit.headers);
-        headers.delete("authorization");
-        headers.delete("cookie");
-        headers.delete("proxy-authorization");
-        currentInit = { ...currentInit, headers };
-      }
-      url = next;
-    }
-    throw new Error("Too many download redirects");
-  };
-
-// The folder a picked one installs into: the folder itself when it is empty
-// or already holds Linger, else a Linger folder inside it.
-export const installLocation = async (picked: string): Promise<string> => {
-  const entries = await readdir(picked).catch(() => [] as string[]);
-  return entries.every((entry) => entry.startsWith(".")) ||
-    entries.includes("instances") ||
-    entries.includes("installer")
-    ? picked
-    : path.join(picked, "Linger");
-};
-
-// Walks up from `directory` to the nearest existing directory without creating
-// anything; undefined for non-absolute paths or when the root does not exist.
-const nearestExistingDirectory = async (
-  directory: string,
-): Promise<string | undefined> => {
-  if (!path.isAbsolute(directory)) return undefined;
-  let existing = directory;
-  while (!(await isDirectory(existing))) {
-    if (path.dirname(existing) === existing) return undefined;
-    existing = path.dirname(existing);
-  }
-  return existing;
-};
-
-// Available disk bytes on `directory`'s filesystem without creating folders or
-// writing probe files; undefined when the path or filesystem cannot be read.
-export async function freeDiskBytes(
-  directory: string,
-): Promise<number | undefined> {
-  const existing = await nearestExistingDirectory(directory);
-  if (!existing) return undefined;
-  try {
-    const disk = await statfs(existing);
-    const free = Number(disk.bavail) * Number(disk.bsize);
-    return Number.isFinite(free) && free >= 0 ? free : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-interface LocationCheckFailure {
-  readonly message: string;
-  readonly detail: SetupLocationError;
-}
-
-// Why Linger cannot write to `directory`, or undefined when it can.
-async function checkLocationWritable(
-  directory: string,
-): Promise<LocationCheckFailure | undefined> {
-  if (!path.isAbsolute(directory)) {
-    return {
-      message: "Choose a folder on this computer.",
-      detail: { code: "not_local" },
-    };
-  }
-  const existing = await nearestExistingDirectory(directory);
-  if (!existing) {
-    return {
-      message: "This folder can't be found.",
-      detail: { code: "not_found" },
-    };
-  }
-  const probe = path.join(existing, `.linger-${randomUUID()}`);
-  try {
-    await writeFile(probe, "", { flag: "wx" });
-  } catch {
-    return {
-      message: "LingerX can't write to this folder. Choose another one.",
-      detail: { code: "not_writable" },
-    };
-  } finally {
-    await rm(probe, { force: true });
-  }
-  return undefined;
-}
-
-// Why `directory`'s disk lacks `neededBytes` free, or undefined when it fits.
-async function checkLocationSpaceDetail(
-  directory: string,
-  neededBytes: number,
-): Promise<LocationCheckFailure | undefined> {
-  if (!path.isAbsolute(directory)) {
-    return {
-      message: "Choose a folder on this computer.",
-      detail: { code: "not_local" },
-    };
-  }
-  const existing = await nearestExistingDirectory(directory);
-  if (!existing) {
-    return {
-      message: "This folder can't be found.",
-      detail: { code: "not_found" },
-    };
-  }
-  const disk = await statfs(existing);
-  const free = Number(disk.bavail) * Number(disk.bsize);
-  if (free < neededBytes) {
-    const neededGb = Math.ceil(neededBytes / GiB);
-    const freeGb = Math.floor(free / GiB);
-    return {
-      message: `Needs ${neededGb} GB free; this disk has ${freeGb} GB.`,
-      detail: { code: "space_low", neededGb, freeGb },
-    };
-  }
-  return undefined;
-}
-
-async function checkLocationSpace(
-  directory: string,
-  neededBytes: number,
-): Promise<string | undefined> {
-  return (await checkLocationSpaceDetail(directory, neededBytes))?.message;
-}
-
-async function checkLocationDetail(
-  directory: string,
-  neededBytes: number,
-): Promise<LocationCheckFailure | undefined> {
-  const writableError = await checkLocationWritable(directory);
-  if (writableError) return writableError;
-  return checkLocationSpaceDetail(directory, neededBytes);
-}
-
-// Why Linger cannot install into `directory`, or undefined when it can: the
-// folder (or the one it will be made in) must take files and its disk must
-// have `neededBytes` free.
-export const checkLocation = async (
-  directory: string,
-  neededBytes: number,
-): Promise<string | undefined> =>
-  (await checkLocationDetail(directory, neededBytes))?.message;
-
-const isDirectory = async (file: string): Promise<boolean> => {
-  try {
-    return (await stat(file)).isDirectory();
-  } catch {
-    return false;
-  }
-};
-
-const isFile = async (file: string): Promise<boolean> => {
-  try {
-    return (await stat(file)).isFile();
-  } catch {
-    return false;
-  }
-};
-
-export interface UnpackArchiveOptions {
-  readonly command?: string;
-  readonly platform?: NodeJS.Platform;
-  readonly runCommand?: typeof run;
-  readonly fallback?: typeof extractArchiveFallback;
-  readonly onFallback?: (command: string) => void;
-  readonly verifySha256?: string;
-  readonly verifyBytes?: number;
-}
-
-async function digestArchiveFile(
-  file: string,
-  signal: AbortSignal,
-): Promise<{ sha256: string; bytes: number }> {
-  const hash = createHash("sha256");
-  let bytes = 0;
-  for await (const chunk of createReadStream(file, { signal })) {
-    const buffer = chunk as Buffer;
-    bytes += buffer.length;
-    hash.update(buffer);
-  }
-  return { sha256: hash.digest("hex"), bytes };
-}
-
-function assertArchiveIntegrity(
-  file: string,
-  actual: { sha256: string; bytes: number },
-  expected: { verifySha256?: string; verifyBytes?: number },
-  cause?: unknown,
-): void {
-  if (
-    (expected.verifyBytes !== undefined &&
-      actual.bytes !== expected.verifyBytes) ||
-    (expected.verifySha256 !== undefined &&
-      actual.sha256 !== expected.verifySha256)
-  ) {
-    throw new Error(
-      `The bundled ${path.basename(file)} is damaged`,
-      cause !== undefined ? { cause } : undefined,
-    );
-  }
-}
-
-// Unpacks `file` (stripping its single top-level directory) into an empty
-// `unpacked` folder. If system tar is missing (for example on stripped Windows
-// images without System32\tar.exe), falls back to the pure-Node extractor and
-// surfaces an actionable error if that also fails.
-export async function unpackArchive(
-  file: string,
-  unpacked: string,
-  signal: AbortSignal,
-  options: UnpackArchiveOptions = {},
-): Promise<void> {
-  const platform = options.platform ?? process.platform;
-  const command = options.command ?? tarCommand(platform);
-  const runCommand = options.runCommand ?? run;
-  const fallback = options.fallback ?? extractArchiveFallback;
-  const shouldVerify =
-    options.verifySha256 !== undefined || options.verifyBytes !== undefined;
-  // `reason` says why tar was not used; `cause` is tar's own failure.
-  // `verified` skips hashing the archive again when that already happened.
-  const extractWithFallback = async (
-    reason: string,
-    cause?: unknown,
-    verified = false,
-  ): Promise<void> => {
-    if (shouldVerify && !verified) {
-      assertArchiveIntegrity(
-        file,
-        await digestArchiveFile(file, signal),
-        options,
-        cause,
-      );
-    }
-    await removeRetrying(unpacked);
-    await mkdir(unpacked, { recursive: true, mode: 0o700 });
-    try {
-      await fallback(file, unpacked, { strip: 1, signal });
-    } catch (fallbackError) {
-      const detail =
-        fallbackError instanceof Error
-          ? fallbackError.message
-          : String(fallbackError);
-      const hint =
-        platform === "win32"
-          ? "Restore Windows tar.exe or reinstall LingerX."
-          : "Install tar or reinstall LingerX.";
-      throw new Error(
-        `Failed to unpack ${path.basename(file)}: ${reason} and the built-in extractor failed (${detail}). ${hint}`,
-        { cause: fallbackError },
-      );
-    }
-  };
-  await removeRetrying(unpacked);
-  await mkdir(unpacked, { recursive: true, mode: 0o700 });
-  try {
-    // Windows' tar may not read zstd; Node's zlib does, and tar reads stdin.
-    if (file.endsWith(".zst")) {
-      if (!shouldVerify) {
-        const source = createReadStream(file, { signal });
-        const decompressor = createDesktopZstdDecompress();
-        source.on("error", (err) => {
-          if (!decompressor.destroyed) decompressor.destroy(err);
-        });
-        decompressor.on("error", () => {
-          // Handled through runCommand's pipeline/termination path.
-        });
-        try {
-          await runCommand(
-            command,
-            ["-xf", "-", "--strip-components=1"],
-            unpacked,
-            signal,
-            source.pipe(decompressor),
-          );
-        } finally {
-          if (!source.destroyed) source.destroy();
-          if (!decompressor.destroyed) decompressor.destroy();
-        }
-        return;
-      }
-      const hash = createHash("sha256");
-      let bytes = 0;
-      let meterFlushed = false;
-      const source = createReadStream(file, { signal });
-      const meter = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          bytes += chunk.length;
-          hash.update(chunk);
-          callback(null, chunk);
-        },
-        flush(callback) {
-          meterFlushed = true;
-          callback();
-        },
-      });
-      const decompressor = createDesktopZstdDecompress();
-      source.on("error", (err) => {
-        if (!meter.destroyed) meter.destroy(err);
-        if (!decompressor.destroyed) decompressor.destroy(err);
-      });
-      meter.on("error", (err) => {
-        if (!decompressor.destroyed) decompressor.destroy(err);
-      });
-      decompressor.on("error", () => {
-        // Handled through runCommand's pipeline/termination path.
-      });
-      const input = source.pipe(meter).pipe(decompressor);
-      try {
-        await runCommand(
-          command,
-          ["-xf", "-", "--strip-components=1"],
-          unpacked,
-          signal,
-          input,
-        );
-      } catch (error) {
-        if (
-          signal.aborted ||
-          (error as NodeJS.ErrnoException)?.code === "ENOENT"
-        )
-          throw error;
-        const actual = meterFlushed
-          ? { sha256: hash.digest("hex"), bytes }
-          : await digestArchiveFile(file, signal);
-        assertArchiveIntegrity(file, actual, options, error);
-        throw error;
-      } finally {
-        if (!source.destroyed) source.destroy();
-        if (!meter.destroyed) meter.destroy();
-        if (!decompressor.destroyed) decompressor.destroy();
-      }
-      const actual = meterFlushed
-        ? { sha256: hash.digest("hex"), bytes }
-        : await digestArchiveFile(file, signal);
-      assertArchiveIntegrity(file, actual, options);
-      return;
-    }
-    if (shouldVerify) {
-      assertArchiveIntegrity(
-        file,
-        await digestArchiveFile(file, signal),
-        options,
-      );
-    }
-    // Windows' tar.exe reads argv in the ANSI code page, so pass a relative path
-    // from the resolved destination when both share a drive; POSIX tar is UTF-8
-    // native and takes the archive path directly without symlink depth drift.
-    let archiveArg = file;
-    let cwd = unpacked;
-    if (platform === "win32") {
-      const realUnpacked = await realpath(unpacked).catch(() => unpacked);
-      const realFile = await realpath(file).catch(() => file);
-      archiveArg = path.relative(realUnpacked, realFile);
-      cwd = realUnpacked;
-      // A non-ASCII path would reach tar.exe mangled, so the slower built-in
-      // extractor takes it; an ASCII path, even absolute across drives, is
-      // fine for tar.exe.
-      if (/\P{ASCII}/u.test(archiveArg)) {
-        options.onFallback?.(command);
-        // The archive was verified just above.
-        await extractWithFallback(
-          `${command} cannot read a non-ASCII archive path`,
-          undefined,
-          true,
-        );
-        return;
-      }
-    }
-    await runCommand(
-      command,
-      ["-xf", archiveArg, "--strip-components=1"],
-      cwd,
-      signal,
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-    options.onFallback?.(command);
-    await extractWithFallback(`${command} was not found (ENOENT)`, error);
-  }
-}
-
-// Resolves once the child exited and closed its stdio, so nothing of it
-// still holds the files it wrote.
-// `input`, when given, is the child's stdin.
-export function runChild(
-  command: string,
-  args: string[],
-  cwd: string,
-  signal: AbortSignal,
-  input?: Readable,
-): Promise<void> {
-  if (signal.aborted)
-    return Promise.reject(
-      signal.reason ?? new DOMException("Aborted", "AbortError"),
-    );
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env: sanitizeChildEnv(process.env),
-      stdio: [input ? "pipe" : "ignore", "ignore", "ignore"],
-      windowsHide: true,
-    });
-    let settled = false;
-    let failure: unknown;
-    let escalated: ReturnType<typeof setTimeout> | undefined;
-    const cleanup = () => {
-      signal.removeEventListener("abort", onAbort);
-      if (escalated) {
-        clearTimeout(escalated);
-        escalated = undefined;
-      }
-    };
-    const terminate = (reason: unknown) => {
-      if (settled) return;
-      failure ??= reason;
-      if (input && !input.destroyed) input.destroy();
-      try {
-        if (process.platform === "win32") child.kill();
-        else child.kill("SIGTERM");
+        return readdirSync(dirPath);
       } catch {
-        // Already exited.
+        return [];
       }
-      escalated ??= setTimeout(() => {
-        if (settled) return;
-        try {
-          if (process.platform === "win32" && child.pid) {
-            spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-              stdio: "ignore",
-              windowsHide: true,
-            }).once("error", () => {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // Already exited.
-              }
-            });
-          } else {
-            child.kill("SIGKILL");
-          }
-        } catch {
-          // Already exited.
-        }
-      }, 2_000);
-      escalated.unref?.();
-    };
-    const onAbort = () =>
-      terminate(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    child.once("error", (error) => {
-      if (settled) return;
-      if (child.pid === undefined) {
-        settled = true;
-        cleanup();
-        if (input && !input.destroyed) input.destroy();
-        reject(error);
-        return;
-      }
-      failure ??= error;
     });
-    if (input)
-      pipeline(input, child.stdin!).catch((error: unknown) => {
-        terminate(error);
-      });
-    child.once("close", (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (failure !== undefined) reject(asError(failure));
-      else if (code === 0) resolve();
-      else reject(new Error(`${command} exited with code ${code}`));
-    });
-  });
+  const candidates: string[] = [];
+  for (const home of options.homes) {
+    const nodeRoot = path.join(home, "desktop", "node");
+    const preferredDir = path.join(
+      nodeRoot,
+      `v${options.preferredNodeVersion}`,
+    );
+    candidates.push(
+      path.join(preferredDir, "node.exe"),
+      path.join(preferredDir, "bin", "node.exe"),
+    );
+    const versionDirs = [...listDir(nodeRoot)].sort((a, b) =>
+      b.localeCompare(a, undefined, { numeric: true }),
+    );
+    for (const versionDir of versionDirs) {
+      candidates.push(
+        path.join(nodeRoot, versionDir, "node.exe"),
+        path.join(nodeRoot, versionDir, "bin", "node.exe"),
+      );
+    }
+  }
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return { executable: candidate, useElectronRunAsNode: false };
+    }
+  }
+  return {
+    executable: options.fallbackExecPath,
+    useElectronRunAsNode: true,
+  };
 }
 
-const run = runChild;
-
-function normalizeRequestedAt(
-  requestedAt: number | undefined,
-): number | undefined {
-  return requestedAt !== undefined &&
-    Number.isFinite(requestedAt) &&
-    requestedAt >= 0
-    ? Math.trunc(requestedAt)
+/**
+ * Returns the Windows Desktop install directory (`dirname(LingerX.exe)`) so
+ * `--stop` launched via shared `node.exe` still cleans up orphaned
+ * `cua-driver.exe` processes under `<appDir>\resources\cli\...`.
+ */
+export function windowsQuitStopAppDir(
+  platform: NodeJS.Platform,
+  execPath = process.execPath,
+): string | undefined {
+  if (platform !== "win32") return undefined;
+  const base = path.win32.basename(execPath).toLowerCase();
+  return base === "lingerx.exe" || base === "linger.exe"
+    ? path.win32.dirname(execPath)
     : undefined;
 }
-
-const KIT_SHA256_DIR_PATTERN = /^[a-f0-9]{64}$/;
-
-function sameKitDirectory(
-  left: string | undefined,
-  right: string,
-  platform: NodeJS.Platform,
-): boolean {
-  if (!left) return false;
-  return platform === "win32"
-    ? left.toLowerCase() === right.toLowerCase()
-    : left === right;
-}
-
-function kitDirForModuleDirectory(moduleDirectory: string): string | undefined {
-  let current = path.resolve(moduleDirectory);
-  for (let depth = 0; depth < 3; depth += 1) {
-    if (KIT_SHA256_DIR_PATTERN.test(path.basename(current))) {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return undefined;
-}
-
-async function isExistingLocalmodelsTool(
-  tool: LocalmodelsComputerTool,
-): Promise<boolean> {
-  const [pyInfo, modInfo] = await Promise.all([
-    stat(tool.python).catch(() => undefined),
-    stat(tool.moduleDirectory).catch(() => undefined),
-  ]);
-  if (!pyInfo?.isFile() || !modInfo?.isDirectory()) return false;
-  const kitDir = kitDirForModuleDirectory(tool.moduleDirectory);
-  if (kitDir) {
-    const manifestInfo = await lstat(path.join(kitDir, "tool.json")).catch(
-      () => undefined,
-    );
-    if (
-      !manifestInfo ||
-      manifestInfo.isSymbolicLink() ||
-      !manifestInfo.isFile()
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-};

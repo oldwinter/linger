@@ -139,6 +139,36 @@ jobs:
             ~/.cache/go-build
           key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
+  mobile-ios-and-bridge-parity:
+    name: Mobile iOS Parity & CoreBridge AST Guard
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      # Restore-only: mobile-go-test is the single writer for the shared Linux
+      # mobile Go cache on ubuntu-24.04.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Verify iOS asset/strings/manifest parity and CoreBridge Go/Swift/Kotlin AST parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n mobile/scripts/check-ios.sh
+          bash -n mobile/scripts/check-corebridge-drift.sh
+          bash mobile/scripts/check-ios.sh
+          bash mobile/scripts/check-corebridge-drift.sh
+
   mobile-android-debug:
     name: Mobile Android Debug Unit Tests & APKs
     needs: changes
@@ -505,6 +535,7 @@ jobs:
   prune-caches:
     needs:
       - mobile-go-test
+      - mobile-ios-and-bridge-parity
       - mobile-android-debug
       - mobile-android-release
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}

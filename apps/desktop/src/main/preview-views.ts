@@ -14,6 +14,8 @@ import {
 import {
   IPC,
   type PreviewCommand,
+  type PreviewLoadError,
+  type PreviewLoadErrorKind,
   type PreviewViewState,
 } from "../shared/api.js";
 import {
@@ -61,7 +63,71 @@ interface Preview {
   readonly view: WebContentsView;
   readonly popups: Set<BrowserWindow>;
   readonly cleanup: (() => void)[];
+  requestedUrl?: string;
+  loading: boolean;
+  error: PreviewLoadError | null;
   crashedAt?: number;
+}
+
+/**
+ * Removes Electron and Linger/LingerX app product tokens from the preview
+ * session's User-Agent so external sites see a standard desktop Chrome signature.
+ */
+export function sanitizePreviewUserAgent(userAgent: string): string {
+  return userAgent
+    .replace(
+      /\s+(?:@linger\/desktop|LingerX?(?:(?:\s|%20|-)[A-Za-z0-9._-]+)?|Electron)\/[^\s]+/gi,
+      "",
+    )
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/** Classifies Chromium net error codes from `did-fail-load` for friendly UI copy. */
+export function classifyPreviewLoadError(
+  code: number,
+  description = "",
+): PreviewLoadErrorKind {
+  const upper = description.toUpperCase();
+  if (
+    code === -105 ||
+    code === -137 ||
+    upper.includes("NAME_NOT_RESOLVED") ||
+    upper.includes("NAME_RESOLUTION_FAILED")
+  ) {
+    return "dns";
+  }
+  if (
+    (code <= -200 && code >= -299) ||
+    code === -107 ||
+    code === -113 ||
+    code === -117 ||
+    code === -126 ||
+    upper.includes("CERT_") ||
+    upper.includes("SSL_")
+  ) {
+    return "certificate";
+  }
+  if (code === -7 || code === -118 || upper.includes("TIMED_OUT")) {
+    return "timeout";
+  }
+  if (
+    code === -21 ||
+    code === -100 ||
+    code === -101 ||
+    code === -102 ||
+    code === -106 ||
+    code === -109 ||
+    code === -111 ||
+    code === -130 ||
+    upper.includes("INTERNET_DISCONNECTED") ||
+    upper.includes("CONNECTION_") ||
+    upper.includes("ADDRESS_UNREACHABLE") ||
+    upper.includes("NETWORK_")
+  ) {
+    return "network";
+  }
+  return "unknown";
 }
 
 /** An http or https URL without credentials or control chars, as a view may load. */
@@ -257,6 +323,13 @@ export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
     (url) =>
       checkDesktopSessionUrl(url, { source: "browser", kind: "preview" }),
   );
+  if (
+    typeof target.getUserAgent === "function" &&
+    typeof target.setUserAgent === "function"
+  ) {
+    const cleaned = sanitizePreviewUserAgent(target.getUserAgent());
+    if (cleaned) target.setUserAgent(cleaned);
+  }
   previewSessions.set(partition, target);
   return target;
 }
@@ -321,11 +394,23 @@ export async function clearPreviewPartitionForEnv(
   return clearAllInPreviewSession(ensurePreviewSessionForEnv(envId));
 }
 
+function applyPreviewUserAgent(contents: WebContents, target: Session): void {
+  if (typeof contents.setUserAgent !== "function") return;
+  const raw =
+    typeof contents.getUserAgent === "function"
+      ? contents.getUserAgent()
+      : typeof target.getUserAgent === "function"
+        ? target.getUserAgent()
+        : "";
+  const cleaned = sanitizePreviewUserAgent(raw);
+  if (cleaned) contents.setUserAgent(cleaned);
+}
+
 function previewWebPreferences(
-  envId: string = DEFAULT_BROWSER_ENV_ID,
+  targetSession: Session = ensurePreviewSessionForEnv(DEFAULT_BROWSER_ENV_ID),
 ): Electron.WebPreferences {
   return {
-    session: ensurePreviewSessionForEnv(envId),
+    session: targetSession,
     zoomMode: "isolated",
     sandbox: true,
     contextIsolation: true,
@@ -586,10 +671,12 @@ export class PreviewViews {
       if (!window || window.isDestroyed()) throw new Error("No window");
       if (this.#previews.size >= MAX_VIEWS)
         throw new Error("Too many previews");
+      const targetSession = ensurePreviewSessionForEnv(envId);
       const view = new WebContentsView({
-        webPreferences: previewWebPreferences(envId),
+        webPreferences: previewWebPreferences(targetSession),
       });
       try {
+        applyPreviewUserAgent(view.webContents, targetSession);
         view.setBackgroundColor("#ffffff");
         view.setVisible(false);
         window.contentView.addChildView(view);
@@ -598,17 +685,29 @@ export class PreviewViews {
         throw error;
       }
       this.#watchWindowClose(window);
-      preview = { envId, view, popups: new Set(), cleanup: [] };
+      preview = {
+        envId,
+        view,
+        popups: new Set(),
+        cleanup: [],
+        loading: false,
+        error: null,
+      };
       this.#previews.set(id, preview);
       this.#guard(id, preview);
     }
-    this.#load(preview.view.webContents, url);
+    this.#load(id, preview, url);
   }
 
   #place(id: string, value: unknown): void {
-    const view = this.#previews.get(id)?.view;
+    const preview = this.#previews.get(id);
+    const view = preview?.view;
     const page = this.#host.content();
-    if (!view || !page || view.webContents.isDestroyed()) return;
+    if (!preview || !view || !page || view.webContents.isDestroyed()) return;
+    if (preview.error) {
+      view.setVisible(false);
+      return;
+    }
     const bounds = windowBounds(
       value,
       page.getBounds(),
@@ -628,15 +727,18 @@ export class PreviewViews {
   #setZoom(id: string, factor: unknown): void {
     if (typeof factor !== "number" || !Number.isFinite(factor))
       throw new Error("Invalid zoom factor");
-    const contents = this.#previews.get(id)?.view.webContents;
-    if (!contents || contents.isDestroyed()) return;
+    const preview = this.#previews.get(id);
+    const contents = preview?.view.webContents;
+    if (!preview || !contents || contents.isDestroyed()) return;
     contents.setZoomFactor(Math.min(3, Math.max(0.5, factor)));
-    this.#report(id, contents);
+    this.#report(id, preview);
   }
 
   #command(id: string, value: unknown): void {
-    const contents = this.#previews.get(id)?.view.webContents;
+    const preview = this.#previews.get(id);
+    const contents = preview?.view.webContents;
     if (
+      !preview ||
       !contents ||
       contents.isDestroyed() ||
       !COMMANDS.has(value as PreviewCommand)
@@ -650,9 +752,20 @@ export class PreviewViews {
       case "forward":
         if (history.canGoForward()) history.goForward();
         break;
-      case "reload":
+      case "reload": {
+        const retryUrl =
+          preview.error?.url ||
+          (!previewUrl(contents.getURL()) ? preview.requestedUrl : undefined);
+        if (retryUrl) {
+          this.#load(id, preview, retryUrl);
+          return;
+        }
+        preview.error = null;
+        preview.loading = true;
+        this.#report(id, preview);
         contents.reload();
         break;
+      }
     }
   }
 
@@ -671,9 +784,13 @@ export class PreviewViews {
       preview.view.webContents.close();
   }
 
-  #load(contents: WebContents, url: string): void {
-    contents.loadURL(url).catch(() => {
-      // did-fail-load reports the failure in the view itself.
+  #load(id: string, preview: Preview, url: string): void {
+    preview.requestedUrl = url;
+    preview.error = null;
+    preview.loading = true;
+    this.#report(id, preview);
+    preview.view.webContents.loadURL(url).catch(() => {
+      // did-fail-load reports non-aborted load failures to the page.
     });
   }
 
@@ -711,7 +828,7 @@ export class PreviewViews {
       const url = previewUrl(details.url);
       if (!url) return { action: "deny" };
       if (details.disposition !== "new-window") {
-        this.#load(contents, url);
+        this.#load(id, preview, url);
         return { action: "deny" };
       }
       const window = this.#host.window();
@@ -725,7 +842,9 @@ export class PreviewViews {
           autoHideMenuBar: true,
           parent: window,
           title: new URL(url).host,
-          webPreferences: previewWebPreferences(preview.envId),
+          webPreferences: previewWebPreferences(
+            ensurePreviewSessionForEnv(preview.envId),
+          ),
         },
       };
     });
@@ -740,6 +859,10 @@ export class PreviewViews {
         return;
       }
       preview.popups.add(popup);
+      applyPreviewUserAgent(
+        popup.webContents,
+        ensurePreviewSessionForEnv(preview.envId),
+      );
       const cleanupPopupWeb = keepToWeb(popup.webContents);
       popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       const titleWithHost = () => {
@@ -768,9 +891,72 @@ export class PreviewViews {
       }
     };
     contents.once("destroyed", onDestroyed);
-    const report = () => {
+    const onDidStartNavigation = (
+      _event: Electron.Event,
+      url: string,
+      _isInPlace: boolean,
+      isMainFrame: boolean,
+    ) => {
+      if (this.#previews.get(id) !== preview || !isMainFrame) return;
+      const nextUrl = previewUrl(url);
+      if (!nextUrl) return;
+      preview.requestedUrl = nextUrl;
+      preview.error = null;
+      preview.loading = true;
+      this.#report(id, preview);
+    };
+    const onDidStartLoading = () => {
+      if (this.#previews.get(id) !== preview || preview.error) return;
+      if (!preview.loading) {
+        preview.loading = true;
+        this.#report(id, preview);
+      }
+    };
+    const onDidStopLoading = () => {
       if (this.#previews.get(id) !== preview) return;
-      this.#report(id, contents);
+      if (preview.loading) {
+        preview.loading = false;
+        this.#report(id, preview);
+      }
+    };
+    const onNavigate = () => {
+      if (this.#previews.get(id) !== preview) return;
+      const nextUrl = previewUrl(contents.getURL());
+      if (!nextUrl) return;
+      preview.requestedUrl = nextUrl;
+      preview.error = null;
+      this.#report(id, preview);
+    };
+    const onDidFailLoad = (
+      _event: Electron.Event,
+      errorCode: number,
+      errorDescription: string,
+      validatedURL: string,
+      isMainFrame: boolean,
+    ) => {
+      // ERR_ABORTED (-3) occurs on normal redirects and superseded navigations.
+      if (
+        this.#previews.get(id) !== preview ||
+        !isMainFrame ||
+        errorCode === -3
+      )
+        return;
+      const failedUrl =
+        previewUrl(validatedURL) ??
+        preview.requestedUrl ??
+        previewUrl(contents.getURL()) ??
+        "";
+      const description =
+        typeof errorDescription === "string" ? errorDescription : "";
+      preview.error = {
+        code: errorCode,
+        description,
+        kind: classifyPreviewLoadError(errorCode, description),
+        url: failedUrl,
+      };
+      preview.loading = false;
+      preview.view.setVisible(false);
+      this.#report(id, preview);
     };
     const onRenderProcessGone = (
       _event: Electron.Event,
@@ -790,18 +976,27 @@ export class PreviewViews {
       preview.crashedAt = now;
       if (!contents.isDestroyed()) contents.reload();
     };
-    contents.on("did-navigate", report);
-    contents.on("did-navigate-in-page", report);
+    contents.on("did-start-navigation", onDidStartNavigation);
+    contents.on("did-start-loading", onDidStartLoading);
+    contents.on("did-stop-loading", onDidStopLoading);
+    contents.on("did-navigate", onNavigate);
+    contents.on("did-navigate-in-page", onNavigate);
+    contents.on("did-fail-load", onDidFailLoad);
     contents.on("render-process-gone", onRenderProcessGone);
     preview.cleanup.push(() => {
       contents.removeListener("destroyed", onDestroyed);
-      contents.removeListener("did-navigate", report);
-      contents.removeListener("did-navigate-in-page", report);
+      contents.removeListener("did-start-navigation", onDidStartNavigation);
+      contents.removeListener("did-start-loading", onDidStartLoading);
+      contents.removeListener("did-stop-loading", onDidStopLoading);
+      contents.removeListener("did-navigate", onNavigate);
+      contents.removeListener("did-navigate-in-page", onNavigate);
+      contents.removeListener("did-fail-load", onDidFailLoad);
       contents.removeListener("render-process-gone", onRenderProcessGone);
     });
   }
 
-  #report(id: string, contents: WebContents): void {
+  #report(id: string, preview: Preview): void {
+    const contents = preview.view.webContents;
     const page = this.#host.content()?.webContents;
     const server = this.#host.serverUrl();
     if (
@@ -812,11 +1007,19 @@ export class PreviewViews {
       !sameOrigin(page.getURL(), server)
     )
       return;
+    const liveUrl = previewUrl(contents.getURL());
+    const url = preview.error?.url
+      ? preview.error.url
+      : preview.loading && preview.requestedUrl
+        ? preview.requestedUrl
+        : liveUrl || preview.requestedUrl || "";
     const state: PreviewViewState = {
-      url: contents.getURL(),
+      url,
       zoomFactor: contents.getZoomFactor(),
       canGoBack: contents.navigationHistory.canGoBack(),
       canGoForward: contents.navigationHistory.canGoForward(),
+      loading: preview.loading,
+      error: preview.error,
     };
     page.send(IPC.previewState, id, state);
   }

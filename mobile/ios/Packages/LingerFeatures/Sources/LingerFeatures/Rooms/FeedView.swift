@@ -16,17 +16,6 @@ struct FeedView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if store.canShowModeInvitation, let reason = store.modeSession.invitation() {
-                    ModeInvitationBanner(
-                        reason: reason,
-                        onStaySimple: { store.setInterfaceMode(.simple) },
-                        onPreviewExpert: { store.previewExpertMode() },
-                        onClose: {
-                            store.modeSession.markInvitationShown()
-                            store.dismissedModeInvitation = true
-                        }
-                    )
-                }
                 if !hub.bots.isEmpty {
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: 6) {
@@ -68,7 +57,8 @@ struct FeedView: View {
                         }
                         more(running.count, expanded: $allWorking)
                     }
-                    let otherRequests = !store.liveScope.blockedTerminals.isEmpty || !store.liveScope.waitingWorkItems.isEmpty
+                    let otherRequests = (store.layoutPolicy.showTerminals && !store.liveScope.blockedTerminals.isEmpty)
+                        || !store.liveScope.waitingWorkItems.isEmpty
                     if !store.isEffectivelyOffline && !otherRequests && hub.pending.isEmpty && running.isEmpty {
                         Label(store.hubText("caughtUp"), systemImage: "checkmark.circle")
                             .font(.subheadline).foregroundStyle(colors.hubHint).padding(.vertical, 18)
