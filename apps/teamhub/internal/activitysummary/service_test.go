@@ -344,3 +344,27 @@ func TestServiceQueueBoundedAndAirgapSilentDegradation(t *testing.T) {
 		t.Fatalf("queue exceeded cap: len=%d > 4", qLen)
 	}
 }
+
+func TestServicePendingReflectsSurvivingTail(t *testing.T) {
+	for _, offset := range []time.Duration{0, time.Second} {
+		t.Run(offset.String(), func(t *testing.T) {
+			now := time.Unix(123, 0)
+			svc := New(Options{
+				Store: newMemoryStore(), MaxQueueSize: 2, MaxPerBatch: 4,
+				Now: func() time.Time { return now },
+				Generator: fakeGenerator{fn: func(ctx context.Context, _ GenerateRequest) (Summary, error) {
+					<-ctx.Done()
+					return Summary{}, ctx.Err()
+				}},
+			})
+			defer svc.Close()
+			items := sampleItems(4)
+			input := BatchInput{TenantID: "t", RoomID: "r", Items: items}
+			svc.breakerUntil = now.Add(-offset)
+			out, err := svc.Batch(context.Background(), input)
+			if err != nil || len(out.Pending) != 2 || out.Pending[0] != items[2].SegmentKey || out.Pending[1] != items[3].SegmentKey {
+				t.Errorf("expected the two newest items at the deadline, got %v, err=%v", out.Pending, err)
+			}
+		})
+	}
+}

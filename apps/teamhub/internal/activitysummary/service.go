@@ -322,41 +322,27 @@ func (s *Service) Batch(ctx context.Context, input BatchInput) (BatchOutput, err
 	}
 
 	now := s.now()
-	pendingSet := make(map[string]struct{})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return out, nil
 	}
 
-	// Report keys already inflight or queued as pending even on read_only polls.
-	for _, item := range missed {
-		ck := scopedKey(input.TenantID, input.RoomID, item.SegmentKey)
-		if _, ok := s.inflight[ck]; ok {
-			pendingSet[item.SegmentKey] = struct{}{}
-			continue
-		}
-		if _, ok := s.queued[ck]; ok {
-			pendingSet[item.SegmentKey] = struct{}{}
-		}
-	}
-
-	if canGenerate && now.After(s.breakerUntil) && !now.Equal(s.breakerUntil) || (canGenerate && s.breakerUntil.IsZero()) {
+	if canGenerate && !now.Before(s.breakerUntil) {
+		limit := min(s.maxPerBatch, s.maxQueueSize)
 		enqueued := 0
 		// Tail-first enqueue prioritizes the latest collapsed groups at the
 		// bottom of the Room viewport.
-		for i := len(missed) - 1; i >= 0 && enqueued < s.maxPerBatch; i-- {
+		for i := len(missed) - 1; i >= 0 && enqueued < limit; i-- {
 			item := missed[i]
 			if len(item.Entries) == 0 {
 				continue
 			}
 			ck := scopedKey(input.TenantID, input.RoomID, item.SegmentKey)
 			if _, ok := s.inflight[ck]; ok {
-				pendingSet[item.SegmentKey] = struct{}{}
 				continue
 			}
 			if _, ok := s.queued[ck]; ok {
-				pendingSet[item.SegmentKey] = struct{}{}
 				continue
 			}
 			if until, failed := s.failedUntil[ck]; failed {
@@ -375,7 +361,6 @@ func (s *Service) Batch(ctx context.Context, input BatchInput) (BatchOutput, err
 				entries:        cloneEntries(item.Entries),
 				localOnly:      localOnly,
 			})
-			pendingSet[item.SegmentKey] = struct{}{}
 			enqueued++
 		}
 		if enqueued > 0 {
@@ -384,8 +369,13 @@ func (s *Service) Batch(ctx context.Context, input BatchInput) (BatchOutput, err
 		}
 	}
 
+	// Enqueueing can evict earlier jobs. Report only work still present
+	// while holding the same lock, including on read-only lookups.
 	for _, item := range missed {
-		if _, ok := pendingSet[item.SegmentKey]; ok {
+		ck := scopedKey(input.TenantID, input.RoomID, item.SegmentKey)
+		_, running := s.inflight[ck]
+		_, queued := s.queued[ck]
+		if running || queued {
 			out.Pending = append(out.Pending, item.SegmentKey)
 		}
 	}

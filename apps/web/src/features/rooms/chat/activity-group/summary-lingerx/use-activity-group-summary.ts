@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
@@ -74,12 +80,19 @@ export function useActivityGroupSummary({
   const seenKeyRef = useRef<string | null>(null);
 
   const record = useSyncExternalStore(
-    (onStoreChange) => {
-      if (!roomId || !segmentKey) return () => {};
-      return activitySummaryStore.subscribe(roomId, segmentKey, onStoreChange);
-    },
+    useCallback(
+      (onStoreChange: () => void) => {
+        if (!effectiveSettled || !roomId || !segmentKey) return () => {};
+        return activitySummaryStore.subscribe(
+          roomId,
+          segmentKey,
+          onStoreChange,
+        );
+      },
+      [effectiveSettled, roomId, segmentKey],
+    ),
     () =>
-      roomId && segmentKey
+      effectiveSettled && roomId && segmentKey
         ? activitySummaryStore.get(roomId, segmentKey)
         : undefined,
     () => undefined,

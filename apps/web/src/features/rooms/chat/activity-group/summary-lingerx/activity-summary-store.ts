@@ -7,6 +7,7 @@
  */
 
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { ActivitySummaryRequestItem } from "./payload-builder";
 
 export interface ActivityGroupSummaryRecord {
@@ -22,6 +23,9 @@ interface BatchResponsePayload {
 
 const MAX_SUMMARY_CACHE = 2048;
 const MAX_ASKED_KEYS = 4096;
+const RETRY_DELAY_MS = 30_000;
+const MAX_BATCH_ITEMS = 100;
+const MAX_BATCH_BYTES = 256 * 1024;
 const MAX_TRACKED_ROOMS = 64;
 const BATCH_DEBOUNCE_MS = 40;
 const FALLBACK_POLL_DELAYS_MS = [3500, 6000] as const;
@@ -43,7 +47,7 @@ interface RoomBatchState {
 
 class ActivitySummaryStore {
   readonly #cache = new Map<string, ActivityGroupSummaryRecord>();
-  readonly #asked = new Set<string>();
+  readonly #retryAfter = new Map<string, number>();
   readonly #listeners = new Map<string, Set<() => void>>();
   readonly #rooms = new Map<string, RoomBatchState>();
   #endpointDisabled = false;
@@ -74,6 +78,15 @@ class ActivitySummaryStore {
       current.delete(listener);
       if (current.size === 0) {
         this.#listeners.delete(key);
+        const state = this.#rooms.get(roomId);
+        if (
+          state &&
+          !state.pollTimer &&
+          !state.inFlight &&
+          state.pendingItems.delete(segmentKey)
+        ) {
+          this.#cleanupRoomIfIdle(roomId);
+        }
       }
     };
   }
@@ -85,11 +98,16 @@ class ActivitySummaryStore {
   ): void {
     if (this.#endpointDisabled || !roomId || !item.segment_key) return;
     const key = storeKey(roomId, item.segment_key);
-    if (this.#cache.has(key) || this.#asked.has(key)) return;
+    if (this.#cache.has(key) || Date.now() < (this.#retryAfter.get(key) ?? 0))
+      return;
     this.#markAsked(key);
 
     const roomState = this.#getOrCreateRoomState(roomId, api);
     roomState.api = api;
+    if (roomState.pendingItems.has(item.segment_key)) {
+      this.notifyRoomReady(roomId);
+      return;
+    }
     roomState.queued.set(item.segment_key, item);
     if (!roomState.batchTimer) {
       roomState.batchTimer = setTimeout(() => {
@@ -102,7 +120,7 @@ class ActivitySummaryStore {
   notifyRoomReady(roomId: string): void {
     if (this.#endpointDisabled || !roomId) return;
     const roomState = this.#rooms.get(roomId);
-    if (!roomState || roomState.pendingItems.size === 0) return;
+    if (!roomState) return;
     if (roomState.pollTimer) {
       clearTimeout(roomState.pollTimer);
       roomState.pollTimer = undefined;
@@ -111,7 +129,7 @@ class ActivitySummaryStore {
       roomState.refetchAfterFlight = true;
       return;
     }
-    void this.#flushRoomQueue(roomId, true);
+    if (roomState.pendingItems.size) void this.#flushRoomQueue(roomId, true);
   }
 
   /** Directly seeds a cached summary (used by realtime hydration and tests). */
@@ -135,6 +153,7 @@ class ActivitySummaryStore {
       if (oldest !== undefined) this.#cache.delete(oldest);
     }
     this.#cache.set(key, record);
+    this.#retryAfter.delete(key);
     const roomState = this.#rooms.get(roomId);
     if (roomState) {
       roomState.pendingItems.delete(segmentKey);
@@ -172,7 +191,7 @@ class ActivitySummaryStore {
     }
     this.#rooms.clear();
     this.#cache.clear();
-    this.#asked.clear();
+    this.#retryAfter.clear();
     this.#endpointDisabled = false;
   }
 
@@ -211,11 +230,11 @@ class ActivitySummaryStore {
   }
 
   #markAsked(key: string): void {
-    if (this.#asked.size >= MAX_ASKED_KEYS && !this.#asked.has(key)) {
-      const oldest = this.#asked.values().next().value;
-      if (oldest !== undefined) this.#asked.delete(oldest);
+    if (this.#retryAfter.size >= MAX_ASKED_KEYS && !this.#retryAfter.has(key)) {
+      const oldest = this.#retryAfter.keys().next().value;
+      if (oldest !== undefined) this.#retryAfter.delete(oldest);
     }
-    this.#asked.add(key);
+    this.#retryAfter.set(key, Date.now() + RETRY_DELAY_MS);
   }
 
   #emit(key: string): void {
@@ -230,6 +249,10 @@ class ActivitySummaryStore {
     const state = this.#rooms.get(roomId);
     if (!state || this.#endpointDisabled) return;
 
+    if (state.inFlight) {
+      if (readOnlyPoll) state.refetchAfterFlight = true;
+      return;
+    }
     const batchItems: ActivitySummaryRequestItem[] = [];
     if (readOnlyPoll) {
       for (const item of state.pendingItems.values()) {
@@ -253,58 +276,44 @@ class ActivitySummaryStore {
 
     state.inFlight = true;
     try {
-      const payload = await postActivityGroupSummaryBatch(
-        state.api,
-        roomId,
-        batchItems,
-        readOnlyPoll,
-      );
-      if (payload === "not_found") {
-        this.#endpointDisabled = true;
-        for (const roomState of this.#rooms.values()) {
-          if (roomState.batchTimer) clearTimeout(roomState.batchTimer);
-          if (roomState.pollTimer) clearTimeout(roomState.pollTimer);
+      // Only the newest batch may enqueue work. Older chunks still
+      // receive cache hits without multiplying the generation budget.
+      let readOnly = readOnlyPoll;
+      for (const items of summaryBatches(batchItems)) {
+        const payload = await postActivityGroupSummaryBatch(
+          state.api,
+          roomId,
+          items,
+          readOnly,
+        );
+        if (this.#rooms.get(roomId) !== state) return;
+        if (payload === "not_found") {
+          this.#endpointDisabled = true;
+          for (const roomState of this.#rooms.values()) {
+            if (roomState.batchTimer) clearTimeout(roomState.batchTimer);
+            if (roomState.pollTimer) clearTimeout(roomState.pollTimer);
+          }
+          this.#rooms.clear();
+          return;
         }
-        this.#rooms.clear();
-        return;
-      }
-      if (!payload) {
-        if (readOnlyPoll && state.pendingItems.size > 0) {
-          this.#scheduleFallbackPoll(roomId, state);
-        }
-        return;
-      }
-
-      const itemByKey = new Map(
-        batchItems.map((item) => [item.segment_key, item] as const),
-      );
-      if (payload.summaries) {
-        for (const [segKey, value] of Object.entries(payload.summaries)) {
+        readOnly = true;
+        if (!payload) continue;
+        const pending = new Set(payload.pending);
+        for (const item of items) {
+          const key = item.segment_key;
+          const value = payload.summaries?.[key];
           if (value && (value.zh?.trim() || value.en?.trim())) {
-            this.put(roomId, segKey, {
+            this.put(roomId, key, {
               zh: value.zh?.trim() ?? "",
               en: value.en?.trim() ?? "",
               ...(value.model ? { model: value.model } : {}),
             });
           }
-        }
-      }
-
-      const stillPending = new Set(payload.pending ?? []);
-      for (const item of batchItems) {
-        const resolved = this.#cache.has(storeKey(roomId, item.segment_key));
-        if (!resolved && stillPending.has(item.segment_key)) {
-          state.pendingItems.set(item.segment_key, item);
-        } else {
-          state.pendingItems.delete(item.segment_key);
-        }
-      }
-      for (const segKey of stillPending) {
-        if (
-          !this.#cache.has(storeKey(roomId, segKey)) &&
-          itemByKey.has(segKey)
-        ) {
-          state.pendingItems.set(segKey, itemByKey.get(segKey)!);
+          if (pending.has(key) && !this.get(roomId, key)) {
+            state.pendingItems.set(key, item);
+          } else {
+            state.pendingItems.delete(key);
+          }
         }
       }
 
@@ -322,7 +331,7 @@ class ActivitySummaryStore {
       }
     } finally {
       state.inFlight = false;
-      if (!this.#endpointDisabled) {
+      if (this.#rooms.get(roomId) === state) {
         if (state.queued.size > 0) {
           void this.#flushRoomQueue(roomId, false);
         } else if (state.refetchAfterFlight) {
@@ -338,11 +347,13 @@ class ActivitySummaryStore {
   #scheduleFallbackPoll(roomId: string, state: RoomBatchState): void {
     if (state.pollTimer) return;
     if (state.pollAttempt >= FALLBACK_POLL_DELAYS_MS.length) {
-      // Fallback polling exhausted: release pending state and timer references
-      // so abandoned or failed rooms cannot retain memory indefinitely.
-      state.pendingItems.clear();
-      state.pollAttempt = 0;
-      state.refetchAfterFlight = false;
+      // A single generation can take 25s, longer than both polls.
+      // Visible groups still need their ready hint, with no more timers.
+      for (const key of state.pendingItems.keys()) {
+        if (!this.#listeners.has(storeKey(roomId, key))) {
+          state.pendingItems.delete(key);
+        }
+      }
       return;
     }
     const delay = FALLBACK_POLL_DELAYS_MS[state.pollAttempt]!;
@@ -368,6 +379,27 @@ class ActivitySummaryStore {
   }
 }
 
+// Preserve chronological order inside each newest-first chunk. Leave
+// space for the request envelope and count separators as UTF-8 bytes.
+function* summaryBatches(items: readonly ActivitySummaryRequestItem[]) {
+  const encoder = new TextEncoder();
+  let end = items.length;
+  let bytes = 64;
+  for (let i = end - 1; i >= 0; i--) {
+    const size = encoder.encode(JSON.stringify(items[i])).length + 1;
+    if (
+      end > i + 1 &&
+      (end - i > MAX_BATCH_ITEMS || bytes + size > MAX_BATCH_BYTES)
+    ) {
+      yield items.slice(i + 1, end);
+      end = i + 1;
+      bytes = 64;
+    }
+    bytes += size;
+  }
+  yield items.slice(0, end);
+}
+
 async function postActivityGroupSummaryBatch(
   api: TeamHubApi,
   roomId: string,
@@ -391,13 +423,18 @@ async function postActivityGroupSummaryBatch(
       },
     );
     if (result.response.status === 404) {
-      return "not_found";
+      return result.error?.error?.code ? null : "not_found";
     }
     if (!result.response.ok || !result.data) {
       return null;
     }
     return result.data;
-  } catch {
+  } catch (error) {
+    // The typed client throws on non-2xx responses. An unregistered
+    // route has no error envelope, whereas a missing Room has a code.
+    if (error instanceof TeamHubError && error.code === "HTTP_404") {
+      return "not_found";
+    }
     return null;
   }
 }

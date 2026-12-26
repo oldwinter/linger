@@ -262,7 +262,20 @@ export function buildActivitySummaryRequestItem(
   actorDisplayNames: Readonly<Record<string, string>>,
 ): ActivitySummaryRequestItem | null {
   if (entries.length < 2) return null;
-  const ids = entries.map((entry) => entry.id);
+  // The server caches by segment key alone. Work items and approvals
+  // can change outcome without changing their timeline identity.
+  const ids = entries.map((entry) => {
+    switch (entry.kind) {
+      case "work_item":
+        return `${entry.id}:${entry.workItem.version}:${entry.statusKind}`;
+      case "background_task":
+        return `${entry.id}:${entry.task.status}`;
+      case "settled_card":
+        return `${entry.id}:${entry.card.status}`;
+      default:
+        return entry.id;
+    }
+  });
   const segmentKey = computeActivitySegmentKey(ids);
   if (!segmentKey) return null;
 

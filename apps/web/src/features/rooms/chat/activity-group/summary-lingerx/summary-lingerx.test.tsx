@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTeamHubApi } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
@@ -426,6 +427,14 @@ describe("activity-group summary-lingerx", () => {
       };
     };
 
+    const keyFor = (status: RoomWorkItemStatusKind) =>
+      buildActivitySummaryRequestItem(
+        [makeCommEntry("w-pre", "Prep"), makeWorkItemEntry("wi-1", status)],
+        DISPLAY_NAMES,
+      )!.segment_key;
+    expect(keyFor("completed")).not.toBe(keyFor("failed"));
+    expect(keyFor("failed")).not.toBe(keyFor("canceled"));
+
     for (const activeStatus of [
       "open",
       "running",
@@ -458,6 +467,215 @@ describe("activity-group summary-lingerx", () => {
       ).toBe(true);
     }
   });
+
+  function sampleItem() {
+    return buildActivitySummaryRequestItem(
+      [makeCommEntry("m1", "Prepare"), makeCommEntry("m2", "Export")],
+      DISPLAY_NAMES,
+    )!;
+  }
+
+  it("hides cached text while the same group is unsettled", () => {
+    const entries = [
+      makeCommEntry("m1", "Prepare"),
+      makeCommEntry("m2", "Export"),
+    ];
+    activitySummaryStore.put(ROOM_ID, sampleItem().segment_key, {
+      en: "Export succeeded",
+      zh: "",
+    });
+    const group = (settled: boolean) => (
+      <AgentActivityGroup
+        actorDisplayNames={DISPLAY_NAMES}
+        entries={entries}
+        groupKey="export"
+        onInspectEntry={vi.fn()}
+        onOpenProfile={vi.fn()}
+        roomId={ROOM_ID}
+        settled={settled}
+      />
+    );
+    const view = render(group(true));
+    expect(screen.getByText("Export succeeded")).toBeInTheDocument();
+    view.rerender(group(false));
+    expect(screen.queryByText("Export succeeded")).toBeNull();
+  });
+
+  it.each([true, false])(
+    "distinguishes a missing route from a missing room through the real client (route=%s)",
+    async (route) => {
+      vi.useFakeTimers();
+      const fetchRequest = vi
+        .fn()
+        .mockImplementation(async () =>
+          route
+            ? new Response(null, { status: 404 })
+            : Response.json(
+                { error: { code: "NOT_FOUND", message: "Room unavailable" } },
+                { status: 404 },
+              ),
+        );
+      const api = createTeamHubApi({
+        baseUrl: new URL("http://127.0.0.1/"),
+        fetchRequest,
+        onAuthenticationRequired: vi.fn(),
+      });
+      activitySummaryStore.request(api, ROOM_ID, sampleItem());
+      await vi.advanceTimersByTimeAsync(100);
+      expect(activitySummaryStore.trackedRoomCount()).toBe(0);
+      activitySummaryStore.request(api, "other-room", sampleItem());
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchRequest).toHaveBeenCalledTimes(route ? 1 : 2);
+    },
+  );
+
+  it("retries a transient failure on a later request without polling or duplicating it", async () => {
+    vi.useFakeTimers();
+    const item = sampleItem();
+    const post = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({
+        data: {
+          summaries: { [item.segment_key]: { zh: "", en: "Export finished" } },
+          pending: [],
+        },
+        response: new Response(null, { status: 200 }),
+      });
+    const { api } = createTestTeamHubRuntime().client;
+    api.POST = post as typeof api.POST;
+    activitySummaryStore.request(api, ROOM_ID, item);
+    await vi.advanceTimersByTimeAsync(50);
+    activitySummaryStore.request(api, ROOM_ID, item);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(post).toHaveBeenCalledTimes(1);
+    activitySummaryStore.request(api, ROOM_ID, item);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(activitySummaryStore.get(ROOM_ID, item.segment_key)?.en).toBe(
+      "Export finished",
+    );
+  });
+
+  it("serializes batches and retains a ready hint received during the first lookup", async () => {
+    vi.useFakeTimers();
+    const item = sampleItem();
+    const second = { ...item, segment_key: "second" };
+    const { api } = createTestTeamHubRuntime().client;
+    let finish!: (value: unknown) => void;
+    const first = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    const post = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockResolvedValueOnce({
+        data: { summaries: {}, pending: [] },
+        response: new Response(null, { status: 200 }),
+      })
+      .mockResolvedValueOnce({
+        data: {
+          summaries: { [item.segment_key]: { zh: "", en: "Export finished" } },
+          pending: [],
+        },
+        response: new Response(null, { status: 200 }),
+      });
+    api.POST = post as typeof api.POST;
+    activitySummaryStore.request(api, ROOM_ID, item);
+    await vi.advanceTimersByTimeAsync(50);
+    notifyRoomActivitySummariesReady(ROOM_ID);
+    activitySummaryStore.request(api, ROOM_ID, second);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(post).toHaveBeenCalledTimes(1);
+    finish({
+      data: { summaries: {}, pending: [item.segment_key] },
+      response: new Response(null, { status: 200 }),
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(post.mock.calls.map((call) => call[1].body.read_only)).toEqual([
+      false,
+      false,
+      true,
+    ]);
+    expect(activitySummaryStore.get(ROOM_ID, item.segment_key)?.en).toBe(
+      "Export finished",
+    );
+    expect(activitySummaryStore.trackedRoomCount()).toBe(0);
+  });
+
+  it("accepts late readiness only for a visible group after both fallback polls", async () => {
+    vi.useFakeTimers();
+    const item = sampleItem();
+    const { api } = createTestTeamHubRuntime().client;
+    const post = vi.fn().mockResolvedValue({
+      data: { summaries: {}, pending: [item.segment_key] },
+      response: new Response(null, { status: 200 }),
+    });
+    api.POST = post as typeof api.POST;
+    const unsubscribe = activitySummaryStore.subscribe(
+      ROOM_ID,
+      item.segment_key,
+      vi.fn(),
+    );
+    try {
+      activitySummaryStore.request(api, ROOM_ID, item);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(post).toHaveBeenCalledTimes(3);
+      post.mockResolvedValueOnce({
+        data: {
+          summaries: { [item.segment_key]: { zh: "", en: "Late summary" } },
+          pending: [],
+        },
+        response: new Response(null, { status: 200 }),
+      });
+      notifyRoomActivitySummariesReady(ROOM_ID);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(activitySummaryStore.get(ROOM_ID, item.segment_key)?.en).toBe(
+        "Late summary",
+      );
+    } finally {
+      unsubscribe();
+    }
+    expect(activitySummaryStore.trackedRoomCount()).toBe(0);
+  });
+
+  it.each([false, true])(
+    "keeps all groups within count and UTF-8 body limits (large=%s)",
+    async (large) => {
+      vi.useFakeTimers();
+      const item = sampleItem();
+      const total = large ? 14 : 101;
+      const entries = large
+        ? Array.from({ length: 40 }, (_, i) => ({
+            ...item.entries[0]!,
+            id: String(i),
+            subject: "\u4e2d".repeat(220),
+          }))
+        : item.entries;
+      const { api } = createTestTeamHubRuntime().client;
+      const post = vi.fn().mockResolvedValue({
+        data: { summaries: {}, pending: [] },
+        response: new Response(null, { status: 200 }),
+      });
+      api.POST = post as typeof api.POST;
+      for (let i = 0; i < total; i++)
+        activitySummaryStore.request(api, ROOM_ID, {
+          ...item,
+          entries,
+          segment_key: String(i),
+        });
+      await vi.advanceTimersByTimeAsync(50);
+      const batches = post.mock.calls.map((call) => call[1].body);
+      for (const body of batches) {
+        expect(body.items.length).toBeLessThanOrEqual(100);
+        expect(
+          new TextEncoder().encode(JSON.stringify(body)).length,
+        ).toBeLessThanOrEqual(256 * 1024);
+      }
+      expect(batches.map((body) => body.read_only)).toEqual([false, true]);
+      expect(batches[0].items.at(-1).segment_key).toBe(String(total - 1));
+      expect(batches.flatMap((body) => body.items)).toHaveLength(total);
+    },
+  );
 
   it("clears pending room state and timers once fallback polling exhausts", async () => {
     vi.useFakeTimers();
