@@ -154,6 +154,9 @@ func (a *App) privacyPolicyDowngradeExecutor() CliActionHandler {
 				LocalClassifierEnabled: params.LocalClassifierEnabled,
 			})
 			if err != nil {
+				if errors.Is(err, errPrivacyDaemonSyncFailed) {
+					return cliActionFailed("could not sync privacy policy to the online local computer daemon")
+				}
 				return cliActionFailed("could not apply privacy policy")
 			}
 			return typedcard.DecisionResult{
@@ -231,14 +234,12 @@ func (a *App) privacyGlossaryMutateExecutor() CliActionHandler {
 			default:
 				return cliActionFailed("unsupported glossary mutation mode")
 			}
-			saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, cfg)
+			saved, err := a.applyPrivacyGlossaryUpdate(ctx, computer, cfg, cfg.Glossary)
 			if err != nil {
+				if errors.Is(err, errPrivacyDaemonSyncFailed) {
+					return cliActionFailed("could not sync updated glossary to the online local computer daemon")
+				}
 				return cliActionFailed("could not save updated glossary")
-			}
-			if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-				_, _ = a.dispatchDaemonLocalAiControl(ctx, computer, "update_glossary", map[string]any{
-					"entries": saved.Glossary,
-				})
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",

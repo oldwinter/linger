@@ -36,7 +36,13 @@ const createApp = (
   app.onError((error, context) =>
     error instanceof LocalComputerHttpError
       ? context.json(
-          { error: { code: error.errorCode, message: error.message } },
+          {
+            error: {
+              code: error.errorCode,
+              message: error.message,
+              ...(error.retryable ? { retryable: true } : {}),
+            },
+          },
           error.status,
         )
       : context.json({ error: { code: "internal" } }, 500),
@@ -178,6 +184,7 @@ describe("Agent Management local_ai_control P2 actions", () => {
       { code: "PAYLOAD_TOO_LARGE", status: 413 },
       { code: "HUB_SEARCH_RATE_LIMITED", status: 503 },
       { code: "LOCAL_MEDIA_NOT_INSTALLED", status: 503 },
+      { code: "AIRLOCK_PERSIST_FAILED", status: 503 },
       { code: "HUB_SEARCH_TIMEOUT", status: 504 },
       { code: "LOCAL_MEDIA_TIMEOUT", status: 504 },
       { code: "HUB_SEARCH_UPSTREAM_FAILED", status: 502 },
@@ -196,5 +203,24 @@ describe("Agent Management local_ai_control P2 actions", () => {
       const body = (await response.json()) as { error: { code: string } };
       expect(body.error.code).toBe(testCase.code);
     }
+
+    const retryableApp = createApp(async () => {
+      throw new LocalAiControlError(
+        "AIRLOCK_PERSIST_FAILED",
+        "Failed to persist Privacy Airlock configuration",
+        true,
+      );
+    });
+    const retryableResp = await retryableApp.request(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "update_policy" }),
+    });
+    expect(retryableResp.status).toBe(503);
+    const retryableBody = (await retryableResp.json()) as {
+      error: { code: string; retryable?: boolean };
+    };
+    expect(retryableBody.error.code).toBe("AIRLOCK_PERSIST_FAILED");
+    expect(retryableBody.error.retryable).toBe(true);
   });
 });

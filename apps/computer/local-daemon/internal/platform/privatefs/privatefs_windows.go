@@ -3,6 +3,7 @@
 package privatefs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -383,6 +384,79 @@ func EnsureDir(path string) error {
 		return fmt.Errorf("protect private directory: %w", err)
 	}
 	return validateHandle(file, "directory", true)
+}
+
+func ensureParentDir(parent string) error {
+	if err := CheckPath(parent, "directory", false); errors.Is(err, os.ErrNotExist) {
+		return EnsureDir(parent)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// RemoveFileContext validates the parent directory and target file under pinned
+// ancestor handles and unlinks the target strictly relative to a pinned os.Root.
+func RemoveFileContext(ctx context.Context, path string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cleanPath := filepath.Clean(path)
+	parent := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return errors.New("invalid private file path")
+	}
+	if err := CheckPath(parent, "directory", false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	releaseParents, err := pinParents(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer releaseParents()
+
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(parentInfo, rootInfo) {
+		return errors.New("private directory changed during verification")
+	}
+	if err := CheckPath(cleanPath, "file", true); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := root.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // ProtectDirectory applies EnsureDir to path and then gives each regular file
