@@ -136,7 +136,7 @@ export function computeCER(reference, hypothesis) {
   const ref = [...normalizeEvalText(reference)];
   const hyp = [...normalizeEvalText(hypothesis)];
   if (ref.length === 0) return hyp.length === 0 ? 0 : 1;
-  return roundNum(levenshteinDistance(ref, hyp) / ref.length, 4);
+  return levenshteinDistance(ref, hyp) / ref.length;
 }
 
 function tokenizeWordsCjkAware(text) {
@@ -158,7 +158,7 @@ export function computeWER(reference, hypothesis) {
   const ref = tokenizeWordsCjkAware(reference);
   const hyp = tokenizeWordsCjkAware(hypothesis);
   if (ref.length === 0) return hyp.length === 0 ? 0 : 1;
-  return roundNum(levenshteinDistance(ref, hyp) / ref.length, 4);
+  return levenshteinDistance(ref, hyp) / ref.length;
 }
 
 /** Scrubs Bearer keys, sk-lx tokens, and macOS/Linux/Windows user home paths from ledger text. */
@@ -687,7 +687,8 @@ export function evaluateHardwareFitFeedback({
   modalityStats,
   llmEvictionRate = null,
 }) {
-  const constrained24GB = hostMemoryGiB <= 24.5;
+  const constrained24GB =
+    hostMemoryGiB <= C9_2_SOAK_THRESHOLDS.host24GiBCeilingBytes / GIB;
   const evictionMeasured =
     typeof llmEvictionRate === "number" && Number.isFinite(llmEvictionRate);
   const recommendations = [];
@@ -951,6 +952,12 @@ server.listen(0, "127.0.0.1", () => {
 `;
 }
 
+// A response can arrive after its worker has been replaced, even if the
+// response still matches the epoch that was captured at dispatch.
+export function isCurrentWorkerResponse(dispatched, received, current) {
+  return dispatched === current && received === current;
+}
+
 /**
  * Starts a supervised real child-process sidecar + loopback Unified Gateway
  * facade implementing #2011 bounded backoff auto-restart and epoch fencing.
@@ -1106,7 +1113,7 @@ export async function startSupervisedMockGateway() {
         upstream.headers.get("x-linger-worker-epoch") || "0",
       );
       // Epoch fencing: reject any response emitted by a superseded worker epoch.
-      if (respEpoch > 0 && respEpoch < expectedEpoch) {
+      if (!isCurrentWorkerResponse(expectedEpoch, respEpoch, currentEpoch)) {
         staleEpochRejections += 1;
         res.writeHead(503, { "Content-Type": "application/json" });
         res.end(
@@ -1215,7 +1222,11 @@ export async function startSupervisedMockGateway() {
     verifyStaleEpochFencing: () => {
       // Simulate a stale epoch envelope arriving after SIGKILL bump.
       const staleEpoch = Math.max(0, currentEpoch - 1);
-      const rejected = staleEpoch < currentEpoch;
+      const rejected = !isCurrentWorkerResponse(
+        staleEpoch,
+        staleEpoch,
+        currentEpoch,
+      );
       if (rejected) staleEpochRejections += 1;
       return rejected;
     },
@@ -1302,9 +1313,10 @@ async function discoverModels(baseUrl, apiKey, overrides) {
   const data = Array.isArray(doc?.data) ? doc.data : [];
   const byKind = (kind, fallbackRe) =>
     data.find((m) => m?.linger?.kind === kind)?.id ??
-    data.find((m) => fallbackRe.test(String(m?.id ?? "")))?.id ??
+    data.find((m) => !m?.linger?.kind && fallbackRe.test(String(m?.id ?? "")))
+      ?.id ??
     "";
-  return {
+  const models = {
     chat: overrides.chatModel || byKind("llm", /qwen|llama|mistral|gpt|gemma/i),
     embedding: overrides.embedModel || byKind("embedding", /embed|bge/i),
     asr:
@@ -1313,6 +1325,15 @@ async function discoverModels(baseUrl, apiKey, overrides) {
     tts: overrides.ttsModel || byKind("audio_speech", /kokoro|tts|cosyvoice/i),
     ocr: overrides.ocrModel || byKind("ocr", /ocr/i) || "",
   };
+  return { models, initialChatState: chatModelState(data, models.chat) };
+}
+
+function chatModelState(data, chatModelId) {
+  if (!chatModelId) return null;
+  const state = data.find((m) => m?.id === chatModelId)?.linger?.state;
+  return typeof state === "string" && state.trim()
+    ? state.trim().toLowerCase()
+    : null;
 }
 
 async function pollChatModelState(baseUrl, apiKey, chatModelId) {
@@ -1324,11 +1345,7 @@ async function pollChatModelState(baseUrl, apiKey, chatModelId) {
     if (!resp.ok) return null;
     const doc = await resp.json();
     const data = Array.isArray(doc?.data) ? doc.data : [];
-    const entry = data.find((m) => m?.id === chatModelId);
-    const state = entry?.linger?.state;
-    return typeof state === "string" && state.trim()
-      ? state.trim().toLowerCase()
-      : null;
+    return chatModelState(data, chatModelId);
   } catch {
     return null;
   }
@@ -1351,7 +1368,9 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
     ],
   });
   let ttftMs = null;
-  let tokenChunks = 0;
+  let contentChunks = 0;
+  let completionTokens = null;
+  let finished = false;
   try {
     const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
@@ -1359,56 +1378,53 @@ async function runChatProbe(baseUrl, apiKey, model, cancelMidStream) {
       body,
       signal: controller.signal,
     });
-    if (!resp.ok) {
+    if (!resp.ok || !resp.body) {
       return { ok: false, status: resp.status, cancelled: false };
     }
-    const reader = resp.body?.getReader();
+    // TCP chunks do not correspond to SSE frames. Neither role-only deltas nor
+    // keepalives constitute a first token or a successful cancellation.
     const decoder = new TextDecoder();
-    if (reader) {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = decoder.decode(value, { stream: true });
-        if (text.includes("data:")) {
-          if (ttftMs === null) ttftMs = performance.now() - started;
-          tokenChunks += (text.match(/"content":/gu) ?? []).length;
-          if (cancelMidStream) {
-            controller.abort();
-            try {
-              await reader.cancel();
-            } catch {
-              // expected on abort
-            }
-            return {
-              ok: true,
-              cancelled: true,
-              ttftMs,
-              durationMs: performance.now() - started,
-              tokPerSec: 0,
-            };
-          }
+    let pending = "";
+    for await (const chunk of resp.body) {
+      pending += decoder.decode(chunk, { stream: true });
+      const lines = pending.split(/\r?\n/u);
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        if (data === "[DONE]") {
+          finished = true;
+          break;
+        }
+        const event = JSON.parse(data);
+        if (event.error) return { ok: false, cancelled: false };
+        const count = event.usage?.completion_tokens;
+        if (Number.isSafeInteger(count) && count > 0) completionTokens = count;
+        const content = event.choices?.[0]?.delta?.content;
+        if (typeof content !== "string" || !content) continue;
+        ttftMs ??= performance.now() - started;
+        contentChunks += 1;
+        if (cancelMidStream) {
+          controller.abort();
+          return { ok: true, cancelled: true, ttftMs };
         }
       }
+      if (finished) break;
     }
+    if (!finished || ttftMs === null) return { ok: false, cancelled: false };
     const totalMs = Math.max(1, performance.now() - started);
-    const decodeMs = Math.max(1, totalMs - (ttftMs ?? 0));
-    const tokens = Math.max(1, tokenChunks);
+    const decodeMs = Math.max(1, totalMs - ttftMs);
     return {
       ok: true,
       cancelled: false,
-      ttftMs: ttftMs ?? totalMs,
+      ttftMs,
       durationMs: totalMs,
-      tokPerSec: tokens / (decodeMs / 1000),
+      tokPerSec: (completionTokens ?? contentChunks) / (decodeMs / 1000),
     };
   } catch (err) {
-    if (cancelMidStream && controller.signal.aborted) {
-      return {
-        ok: true,
-        cancelled: true,
-        ttftMs: ttftMs ?? performance.now() - started,
-        durationMs: performance.now() - started,
-        tokPerSec: 0,
-      };
+    if (cancelMidStream && controller.signal.aborted && ttftMs !== null) {
+      return { ok: true, cancelled: true, ttftMs };
     }
     return { ok: false, error: String(err?.message ?? err), cancelled: false };
   }
@@ -1590,7 +1606,7 @@ export function formatMarkdownLedger(report) {
   const memoryMeasuredText =
     m.memory.peakRssGiB === null
       ? "N/A (unmeasured — pass --target-pid <daemon_pid>)"
-      : `${m.memory.peakRssGiB} GiB / ${m.memory.oomEvents === null ? "unmeasured" : `${m.memory.oomEvents} OOM`} (${m.memory.scope})`;
+      : `${m.memory.peakRssGiB} GiB / ${m.memory.oomEvents === null ? "OOM unmeasured" : `${m.memory.oomEvents} OOM`} (${m.memory.scope})`;
 
   const crashMeasuredText =
     g.crashRecovery === "unmeasured"
@@ -1620,7 +1636,7 @@ export function formatMarkdownLedger(report) {
     `| Local OCR CER & Latency | ${ocrMeasuredText} | CER <= ${report.thresholds.maxOcrCer} | ${formatGateBadge(g.ocr)} |`,
     `| Local ASR WER & Latency | ${asrMeasuredText} | WER <= ${report.thresholds.maxAsrWer} | ${formatGateBadge(g.asr)} |`,
     `| Local TTS Latency | ${m.tts.total === 0 ? "N/A (no TTS model)" : `${m.tts.p50Ms} ms / ${m.tts.p95Ms} ms (${m.tts.ok}/${m.tts.total})`} | error <= 2% | ${formatGateBadge(g.tts)} |`,
-    `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & 0 OOM | ${formatGateBadge(g.memory)} |`,
+    `| Peak RSS / OOM Events | ${memoryMeasuredText} | <= ${report.thresholds.maxPeakRssGiB} GiB & ${report.mode === "mock" ? "0 OOM" : "continuous target sampling"} | ${formatGateBadge(g.memory)} |`,
     `| SIGKILL Self-Heal & Epoch Fence | ${crashMeasuredText} | <= ${report.thresholds.maxSigkillRecoveryAttempts} attempts | ${formatGateBadge(g.crashRecovery)} |`,
     `| Post-Exit Orphan Processes | ${orphansMeasuredText} | === 0 | ${formatGateBadge(g.orphans)} |`,
     "",
@@ -1644,7 +1660,6 @@ export async function runMultimodalSoak(opts, deps = {}) {
   const sampleTree = deps.sampleProcessTree ?? sampleProcessTreeMetrics;
   const isMock = opts.mode === "mock";
   const startedAt = performance.now();
-  const deadlineMs = startedAt + opts.durationSec * 1000;
   const hostTotalBytes = os.totalmem();
   const hostTotalGiB = hostTotalBytes / GIB;
   const vmBefore = sampleVmStatDarwin();
@@ -1679,11 +1694,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
   let clientPeakRssBytes = process.memoryUsage().rss;
   let measuredPeakRssBytes = isMock ? process.memoryUsage().rss : null;
   let targetRootDisappeared = false;
+  let missedTreeSample = false;
   let defunctTargetPids = [];
   const sigkillEvents = [];
   let staleEpochFenced = false;
 
-  let prevChatState = null;
   let chatStateObservations = 0;
   let llmEvictionTransitions = 0;
 
@@ -1708,6 +1723,8 @@ export async function runMultimodalSoak(opts, deps = {}) {
         `None of the specified --target-pid values are running: ${opts.targetPids.join(", ")}`,
       );
     }
+    targetRootDisappeared = initialTree.missingRootPids.length > 0;
+    defunctTargetPids = [...initialTree.defunctPids];
     hasLiveTargetPidSampling = true;
     measuredPeakRssBytes = initialTree.totalRssBytes;
   }
@@ -1721,11 +1738,21 @@ export async function runMultimodalSoak(opts, deps = {}) {
       apiKey = mockGw.apiKey;
     }
 
-    const models = await discoverModels(baseUrl, apiKey, opts);
+    const { models, initialChatState } = await discoverModels(
+      baseUrl,
+      apiKey,
+      opts,
+    );
+    // Discovery is the baseline even if the first workload exhausts the window.
+    let prevChatState = initialChatState;
+    if (prevChatState !== null) chatStateObservations += 1;
+    // Give short runs their full sampling window after startup and discovery.
+    const samplingStart = performance.now();
+    const deadlineMs = samplingStart + opts.durationSec * 1000;
     const sigkillSchedule = [];
     for (let k = 1; k <= opts.sigkillCount; k += 1) {
       sigkillSchedule.push(
-        startedAt + (opts.durationSec * 1000 * k) / (opts.sigkillCount + 1),
+        samplingStart + (opts.durationSec * 1000 * k) / (opts.sigkillCount + 1),
       );
     }
     let nextKillIdx = 0;
@@ -1892,7 +1919,9 @@ export async function runMultimodalSoak(opts, deps = {}) {
         }
       } else if (hasLiveTargetPidSampling) {
         const tree = sampleTree(opts.targetPids);
-        if (tree) {
+        if (!tree) {
+          missedTreeSample = true;
+        } else {
           if (tree.missingRootPids.length > 0) {
             targetRootDisappeared = true;
           }
@@ -1948,11 +1977,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
       arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
     const okRate = (ok, total) => (total === 0 ? 0 : ok / total);
 
-    const chatTtftP50 = roundNum(percentile(chatTtfts, 0.5), 1);
+    const chatTtftP50 = percentile(chatTtfts, 0.5);
     const chatTtftP95 = roundNum(percentile(chatTtfts, 0.95), 1);
-    const chatDecodeAvg = roundNum(mean(chatTps), 2);
-    const meanOcrCer = ocrCers.length > 0 ? roundNum(mean(ocrCers), 4) : null;
-    const meanAsrWer = asrWers.length > 0 ? roundNum(mean(asrWers), 4) : null;
+    const chatDecodeAvg = mean(chatTps);
+    const meanOcrCer = ocrCers.length > 0 ? mean(ocrCers) : null;
+    const meanAsrWer = asrWers.length > 0 ? mean(asrWers) : null;
 
     const peakRssGiB =
       measuredPeakRssBytes !== null
@@ -1965,18 +1994,14 @@ export async function runMultimodalSoak(opts, deps = {}) {
 
     const llmEvictionRate =
       chatStateObservations >= 2
-        ? roundNum(llmEvictionTransitions / (chatStateObservations - 1), 4)
+        ? llmEvictionTransitions / (chatStateObservations - 1)
         : null;
 
     const injectedCount = isMock ? sigkillEvents.length : 0;
     const recoveredCount = isMock ? recoverySummary.recoveryHistory.length : 0;
-    const oomEvents = isMock
-      ? 0
-      : hasLiveTargetPidSampling
-        ? targetRootDisappeared
-          ? 1
-          : 0
-        : null;
+    // A missing root is a continuity failure, not evidence of an OOM kill.
+    // ps alone cannot attribute exits to memory pressure.
+    const oomEvents = isMock ? 0 : null;
 
     // Tri-state gate evaluation: "pass" | "fail" | "unmeasured" (zero false greens).
     const chatStatus =
@@ -2007,7 +2032,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
           ? "fail"
           : meanAsrWer === null
             ? "unmeasured"
-            : meanAsrWer <= C9_2_SOAK_THRESHOLDS.maxAsrWer
+            : meanAsrWer <= C9_2_SOAK_THRESHOLDS.maxAsrWer + 1e-12
               ? "pass"
               : "fail";
 
@@ -2029,19 +2054,21 @@ export async function runMultimodalSoak(opts, deps = {}) {
           ? "fail"
           : meanOcrCer === null
             ? "unmeasured"
-            : meanOcrCer <= C9_2_SOAK_THRESHOLDS.maxOcrCer
+            : meanOcrCer <= C9_2_SOAK_THRESHOLDS.maxOcrCer + 1e-12
               ? "pass"
               : "fail";
 
     const memoryStatus =
-      peakRssGiB === null
+      measuredPeakRssBytes === null
         ? "unmeasured"
-        : peakRssGiB <= C9_2_SOAK_THRESHOLDS.maxPeakRssGiB &&
-            !targetRootDisappeared &&
-            (oomEvents === null ||
-              oomEvents <= C9_2_SOAK_THRESHOLDS.maxOomEvents)
-          ? "pass"
-          : "fail";
+        : measuredPeakRssBytes > C9_2_SOAK_THRESHOLDS.maxPeakRssGiB * GIB ||
+            targetRootDisappeared ||
+            (oomEvents !== null &&
+              oomEvents > C9_2_SOAK_THRESHOLDS.maxOomEvents)
+          ? "fail"
+          : missedTreeSample
+            ? "unmeasured"
+            : "pass";
 
     const crashRecoveryStatus = !isMock
       ? "unmeasured"
@@ -2121,9 +2148,11 @@ export async function runMultimodalSoak(opts, deps = {}) {
           total: chatTotal,
           ok: chatOk,
           cancelled: chatCancelled,
-          ttftP50Ms: chatTtfts.length ? chatTtftP50 : null,
+          ttftP50Ms: chatTtfts.length ? roundNum(chatTtftP50, 1) : null,
           ttftP95Ms: chatTtfts.length ? chatTtftP95 : null,
-          decodeTokPerSecAvg: chatTps.length ? chatDecodeAvg : null,
+          decodeTokPerSecAvg: chatTps.length
+            ? roundNum(chatDecodeAvg, 2)
+            : null,
           llmEvictionRate,
           llmStateObservations: chatStateObservations,
         },
@@ -2149,7 +2178,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
               : "synthetic_smoke_only",
           p50Ms: asrLat.length ? roundNum(percentile(asrLat, 0.5), 1) : null,
           p95Ms: asrLat.length ? roundNum(percentile(asrLat, 0.95), 1) : null,
-          meanWer: meanAsrWer,
+          meanWer: meanAsrWer === null ? null : roundNum(meanAsrWer, 6),
         },
         tts: {
           total: ttsTotal,
@@ -2169,7 +2198,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
               : "synthetic_smoke_only",
           p50Ms: ocrLat.length ? roundNum(percentile(ocrLat, 0.5), 1) : null,
           p95Ms: ocrLat.length ? roundNum(percentile(ocrLat, 0.95), 1) : null,
-          meanCer: meanOcrCer,
+          meanCer: meanOcrCer === null ? null : roundNum(meanOcrCer, 6),
         },
         memory: {
           scope: isMock
@@ -2179,6 +2208,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
               : "unmeasured",
           monitoredRootPids: hasLiveTargetPidSampling ? opts.targetPids : [],
           targetRootDisappeared,
+          missedTreeSample,
           clientPeakRssBytes,
           peakRssBytes: measuredPeakRssBytes,
           peakRssGiB,

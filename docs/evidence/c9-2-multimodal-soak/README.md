@@ -21,13 +21,21 @@ Every gate emits a strict tri-state status: `"pass" | "fail" | "unmeasured"`.
 | --------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Warm Chat TTFT (P50)        | `<= 1000 ms`                    | Keep multi-turn local chat responsive under mixed load                                                                 |
 | Chat Decode Throughput      | `>= 1.0 tok/s`                  | Detect stalled or thrashing decode loops                                                                               |
-| Chat Mid-Stream Cancel      | `0` leaked slots                | Ensure client disconnects release gateway concurrency gates cleanly                                                    |
+| Chat Mid-Stream Cancel (Go) | `0` leaked slots                | The Go test checks slot release. The CLI only counts client cancellations.                                             |
 | Embeddings / TTS Error Rate | `<= 2%`                         | Exclude intentional crash-window probes                                                                                |
 | Local OCR Quality (CER)     | `<= 0.10` (`>= 90%` accuracy)   | Matches `#43` local annotation studio OCR bar (`--corpus-dir` required in live mode)                                   |
 | Local ASR Quality (WER)     | `<= 0.15` (CJK-aware)           | Matches `#43` local video subtitle seek bar (`--corpus-dir` required in live mode)                                     |
-| Peak RSS & OOM Events       | `<= 15.5 GiB` & `0` OOM         | Matches `multimodal.Default24GBSafeBudgetBytes` on 24 GiB Macs (`--target-pid` required in live mode)                  |
+| Peak RSS & live targets     | `<= 15.5 GiB`, no missing roots | Matches `multimodal.Default24GBSafeBudgetBytes` on 24 GiB Macs (`--target-pid` required in live mode)                  |
 | `SIGKILL` Crash Self-Heal   | `<= 3` attempts + epoch fencing | Verifies `#2011` bounded exponential backoff and stale-epoch rejection (`--mode mock` only)                            |
 | Post-Exit Orphan Processes  | `=== 0`                         | Verifies clean process-group teardown on exit (`--mode mock`; live mode detects defunct children under `--target-pid`) |
+
+Gates compare unrounded measurements, including RSS bytes, CER and WER.
+A disappearing target fails
+the gate, while a missed process-tree sample leaves an otherwise healthy gate
+unmeasured. Process snapshots cannot identify OOM kills, so live OOM counts stay
+`null`. Chat throughput uses completion tokens from usage when available and
+nonempty content deltas as an estimate otherwise. A completed stream requires
+both content and the terminal `[DONE]` event.
 
 ## `#1995` Hardware Fit Stop-Loss Calibration (`<= 24 GiB` Hosts)
 

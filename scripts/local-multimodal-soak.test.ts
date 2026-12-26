@@ -14,6 +14,7 @@ import {
   computeProcessTreeMetrics,
   computeWER,
   evaluateHardwareFitFeedback,
+  isCurrentWorkerResponse,
   loadLabeledCorpus,
   parseArgs,
   runMultimodalSoak,
@@ -32,6 +33,8 @@ async function startStubLiveGateway({
   asrText = "",
   includeState = false,
   chatStates = null,
+  chatStream = undefined,
+  includeChat = true,
 } = {}) {
   let modelsCalls = 0;
   const srv = createServer(async (req, res) => {
@@ -59,11 +62,15 @@ async function startStubLiveGateway({
         JSON.stringify({
           object: "list",
           data: [
-            {
-              id: "qwen3.5-9b-oq4e",
-              object: "model",
-              linger: mkLinger("llm", "chat", chatState),
-            },
+            ...(includeChat
+              ? [
+                  {
+                    id: "qwen3.5-9b-oq4e",
+                    object: "model",
+                    linger: mkLinger("llm", "chat", chatState),
+                  },
+                ]
+              : []),
             {
               id: "qwen3-embedding-0.6b",
               object: "model",
@@ -91,6 +98,10 @@ async function startStubLiveGateway({
     }
     if (req.url === "/v1/chat/completions" && req.method === "POST") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (chatStream !== undefined) {
+        res.end(chatStream);
+        return;
+      }
       res.write(
         'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n',
       );
@@ -251,6 +262,11 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     const zhHyp =
       "\u672c\u5730\u8bed\u97f3\u8f6c\u5199\u5728\u7ebf\u5b8c\u6210";
     expect(computeWER(zhRef, zhHyp)).toBe(0.1);
+    // Both samples would pass if rounded to four decimals before comparison.
+    expect(computeCER("a".repeat(2009), "a".repeat(1808))).toBeGreaterThan(0.1);
+    expect(computeWER("a ".repeat(1013), "a ".repeat(861))).toBeGreaterThan(
+      0.15,
+    );
 
     const scrubbed = sanitizeLedgerText(
       "Authorization: Bearer sk-lx-secretvalue1234567890 path=/Users/alice/private/key.pem win=C:\\Users\\Bob\\notes.txt",
@@ -360,6 +376,12 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     expect(healthy.constrained24GB).toBe(true);
     expect(healthy.llmEvictionMeasured).toBe(true);
     expect(healthy.anyDemoted).toBe(false);
+    expect(
+      evaluateHardwareFitFeedback({
+        hostMemoryGiB: 24.25,
+        modalityStats: { asr: { coldStartMs: 34_500 } },
+      }).constrained24GB,
+    ).toBe(false);
 
     const unmeasuredEviction = evaluateHardwareFitFeedback({
       hostMemoryGiB: 24,
@@ -537,7 +559,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
     const stub = await startStubLiveGateway({
       ocrText: "",
       asrText: "",
-      chatStates: ["loaded", "loaded", "idle", "loaded", "idle"],
+      chatStates: ["loaded", "idle", "loaded", "idle"],
     });
     try {
       let exitCode = 0;
@@ -567,12 +589,100 @@ describe("scripts/local-multimodal-soak.mjs", () => {
       const report = JSON.parse(stdoutText);
       expect(report.verdict).toBe("INCOMPLETE_UNMEASURED");
       expect(report.passed).toBe(false);
+      expect(report.metrics.chat.llmStateObservations).toBe(
+        report.roundsCompleted + 1,
+      );
       expect(report.hardwareFitFeedback.llmEvictionMeasured).toBe(true);
       expect(report.hardwareFitFeedback.llmEvictionRate).toBeGreaterThan(0);
     } finally {
       await stub.close();
     }
   }, 15_000);
+
+  it("does not select a typed Qwen embedding model for chat", async () => {
+    const stub = await startStubLiveGateway({ includeChat: false });
+    try {
+      const opts = parseArgs([
+        "--gateway-url",
+        stub.baseUrl,
+        "--duration-sec",
+        "0.001",
+      ]);
+      const { report } = await runMultimodalSoak(opts);
+      expect(report.metrics.chat.total).toBe(0);
+      expect(report.gates.chat).toBe("unmeasured");
+      expect(report.gates.embeddings).toBe("pass");
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it("fences a response delivered after a worker replacement", () => {
+    expect(isCurrentWorkerResponse(2, 2, 2)).toBe(true);
+    expect(isCurrentWorkerResponse(1, 1, 2)).toBe(false);
+    expect(isCurrentWorkerResponse(2, 1, 2)).toBe(false);
+  });
+
+  it.each([
+    "",
+    "data: [DONE]\n\n",
+    'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+  ])("rejects an empty or incomplete SSE response %j", async (chatStream) => {
+    const stub = await startStubLiveGateway({ chatStream });
+    try {
+      const opts = parseArgs([
+        "--gateway-url",
+        stub.baseUrl,
+        "--duration-sec",
+        "0.001",
+      ]);
+      const { report } = await runMultimodalSoak(opts);
+      expect(report.gates.chat).toBe("fail");
+      expect(report.metrics.chat.ok).toBe(0);
+      expect(report.metrics.chat.decodeTokPerSecAvg).toBeNull();
+      expect(report.verdict).toBe("FAIL");
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it("does not round down an RSS breach or claim OOM evidence from missing samples", async () => {
+    const stub = await startStubLiveGateway();
+    try {
+      const opts = parseArgs([
+        "--gateway-url",
+        stub.baseUrl,
+        "--target-pid",
+        "4242",
+        "--duration-sec",
+        "0.001",
+      ]);
+      const tree = computeProcessTreeMetrics("4242 1 1024 Ss", opts.targetPids);
+      const { report } = await runMultimodalSoak(opts, {
+        sampleProcessTree: () => ({
+          ...tree,
+          totalRssBytes: 15.5 * 1024 ** 3 + 1024,
+        }),
+      });
+      expect(report.gates.memory).toBe("fail");
+      let calls = 0;
+      const missing = await runMultimodalSoak(opts, {
+        sampleProcessTree: () => (++calls === 1 ? tree : null),
+      });
+      expect(missing.report.gates.memory).toBe("unmeasured");
+      expect(missing.report.metrics.memory.oomEvents).toBeNull();
+      calls = 0;
+      const gone = await runMultimodalSoak(opts, {
+        sampleProcessTree: () =>
+          ++calls === 1 ? tree : computeProcessTreeMetrics("", opts.targetPids),
+      });
+      expect(gone.report.gates.memory).toBe("fail");
+      expect(gone.report.metrics.memory.targetRootDisappeared).toBe(true);
+      expect(gone.report.metrics.memory.oomEvents).toBeNull();
+    } finally {
+      await stub.close();
+    }
+  });
 
   it("runs --mode mock end-to-end with 3 real SIGKILLs, epoch fencing, all 5 routes, and 0 orphans", async () => {
     const workDir = await mkdtemp(path.join(os.tmpdir(), "linger-soak-test-"));
