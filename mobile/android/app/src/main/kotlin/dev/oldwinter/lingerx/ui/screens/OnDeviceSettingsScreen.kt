@@ -32,12 +32,12 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
+import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.KvCacheQuantization
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
 import dev.oldwinter.lingerx.ondevice.LoopbackUrlGuard
 import dev.oldwinter.lingerx.ondevice.OnDeviceController
-import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.TermuxCommandTemplates
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
@@ -82,7 +82,10 @@ fun OnDeviceSettingsScreen(
         ?: if (modeControls?.session?.simple == false) InterfaceMode.EXPERT else InterfaceMode.SIMPLE
 
     var deleteTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
+    var cancelDownloadTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var preflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
+    var preflightEval by remember { mutableStateOf<Pair<DownloadPreflightResult, Boolean>?>(null) }
+    var preflightLoading by remember { mutableStateOf(false) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     var extUrlDraft by rememberSaveable { mutableStateOf(state.config.localServerUrl) }
@@ -119,6 +122,22 @@ fun OnDeviceSettingsScreen(
             extModelDraft = state.config.localServerModel
         }
     }
+    LaunchedEffect(preflightTarget, state.hardware, state.config) {
+        val target = preflightTarget
+        if (target == null) {
+            preflightEval = null
+            preflightLoading = false
+        } else {
+            preflightLoading = true
+            preflightEval = null
+            val res = controller.evaluateDownloadPreflightAsync(target.id)
+            if (preflightTarget?.id == target.id) {
+                preflightEval = res
+                preflightLoading = false
+                if (res == null) preflightTarget = null
+            }
+        }
+    }
 
     SettingsDepthScaffold(
         title = stringResource(R.string.ondevice_settings_title),
@@ -131,8 +150,17 @@ fun OnDeviceSettingsScreen(
         if (!state.engineError.isNullOrBlank()) {
             TownNoticeBanner(message = state.engineError!!, isError = true)
         }
-        if (!state.statusNotice.isNullOrBlank()) {
-            TownNoticeBanner(message = state.statusNotice!!, isError = false)
+        val rawStatusNotice = state.statusNotice
+        if (!rawStatusNotice.isNullOrBlank()) {
+            val safeNotice = if (
+                interfaceMode == InterfaceMode.SIMPLE &&
+                OnDeviceUiProjections.statusNoticeContainsTechnicalJargon(rawStatusNotice)
+            ) {
+                stringResource(R.string.ondevice_status_notice_storage_simple)
+            } else {
+                rawStatusNotice
+            }
+            TownNoticeBanner(message = safeNotice, isError = false)
         }
 
         // 1. Automatic Device Hardware Health Card
@@ -160,7 +188,7 @@ fun OnDeviceSettingsScreen(
                 controller.startDownload(spec.id)
             },
             onPauseDownload = { modelId -> controller.cancelDownload(modelId) },
-            onCancelDownload = { modelId -> controller.cancelDownload(modelId) },
+            onCancelDownload = { spec -> cancelDownloadTarget = spec },
             onLoadModel = { modelId ->
                 controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
                 controller.loadModel(modelId)
@@ -176,20 +204,10 @@ fun OnDeviceSettingsScreen(
         ) {
             if (interfaceMode == InterfaceMode.EXPERT) {
                 SettingsDepthEyebrow(stringResource(R.string.ondevice_engine_pref_label))
-                TownSegmentedPill(
-                    options = listOf(
-                        OnDeviceEngineFamily.AUTO.name to stringResource(R.string.ondevice_engine_auto),
-                        OnDeviceEngineFamily.LINGER_FAST_GGML.name to stringResource(R.string.ondevice_engine_fast),
-                        OnDeviceEngineFamily.LITERT_LM.name to stringResource(R.string.ondevice_engine_litert),
-                    ),
-                    selectedKey = state.config.preferredEngine.name,
-                    onSelect = { key ->
-                        OnDeviceEngineFamily.entries.firstOrNull { it.name == key }?.let {
-                            controller.setPreferredEngine(it)
-                        }
-                    },
-                    width = null,
-                    modifier = Modifier.fillMaxWidth(),
+                Text(
+                    text = stringResource(R.string.ondevice_engine_routing_value),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkSecondary,
                 )
 
                 TownHairline()
@@ -670,42 +688,54 @@ fun OnDeviceSettingsScreen(
         }
     }
 
-    // 3-part Pre-Download Preflight Sheet
+    // Async Pre-Download Preflight Sheet (zero synchronous disk/network I/O on main thread)
     preflightTarget?.let { target ->
-        val eval = remember(target.id, state.hardware, state.config) {
-            controller.evaluateDownloadPreflight(target.id)
-        }
-        if (eval != null) {
-            val (result, isMetered) = eval
-            val projection = OnDeviceUiProjections.projectPreflight(
+        val projection = if (!preflightLoading && preflightEval != null) {
+            val (result, isMetered) = preflightEval!!
+            OnDeviceUiProjections.projectPreflight(
                 result = result,
                 hardware = state.hardware,
                 isMeteredNetwork = isMetered,
                 wifiOnlyEnabled = state.config.wifiOnlyDownloads,
-            )
-            DownloadPreflightSheet(
                 spec = target,
-                preflight = projection,
-                hardwareUfsReadMbPerSec = state.hardware.ufsSequentialReadMbPerSec,
-                interfaceMode = interfaceMode,
-                onConfirmDownload = {
-                    preflightTarget = null
-                    controller.startDownload(target.id)
-                },
-                onDisableWifiGuardAndDownload = {
-                    controller.setDownloadGuards(
-                        wifiOnly = false,
-                        pauseOnLowBattery = state.config.pauseOnLowBattery,
-                        pauseOnThermal = state.config.pauseOnThermalThrottling,
-                    )
-                    preflightTarget = null
-                    controller.startDownload(target.id)
-                },
-                onDismiss = { preflightTarget = null },
             )
         } else {
-            preflightTarget = null
+            null
         }
+        DownloadPreflightSheet(
+            spec = target,
+            preflight = projection,
+            hardwareUfsReadMbPerSec = state.hardware.ufsSequentialReadMbPerSec,
+            interfaceMode = interfaceMode,
+            onConfirmDownload = {
+                preflightTarget = null
+                controller.startDownload(target.id, allowMeteredOnce = false)
+            },
+            onDownloadMeteredOnce = {
+                preflightTarget = null
+                controller.startDownload(target.id, allowMeteredOnce = true)
+            },
+            onDismiss = { preflightTarget = null },
+        )
+    }
+
+    cancelDownloadTarget?.let { target ->
+        val displayTitle = if (interfaceMode == InterfaceMode.SIMPLE) {
+            OnDeviceUiProjections.sanitizeSimpleModelName(target.displayName)
+        } else {
+            target.displayName
+        }
+        TownConfirmSheet(
+            title = stringResource(R.string.ondevice_dl_cancel_confirm_title, displayTitle),
+            body = stringResource(R.string.ondevice_dl_cancel_confirm_body),
+            confirmLabel = stringResource(R.string.ondevice_dl_cancel_confirm_btn),
+            destructive = true,
+            onDismiss = { cancelDownloadTarget = null },
+            onConfirm = {
+                controller.discardDownload(target.id)
+                cancelDownloadTarget = null
+            },
+        )
     }
 
     deleteTarget?.let { target ->

@@ -343,4 +343,23 @@
     <string name="ondevice_vlm_res_1024">HD OCR (1024)</string>
     <string name="ondevice_vlm_res_label">Image clarity</string>
     <string name="ondevice_vlm_image_copy_error">Could not read the selected image.</string>
+    <string name="ondevice_vlm_image_too_large">Image is too large (16 MB max). Pick a smaller photo.</string>
+    <string name="ondevice_vlm_image_invalid">This file is not a supported photo.</string>
+
+    <!-- Round 2 Rework Strings -->
+    <string name="ondevice_dl_failed_simple">Download could not finish. Check your connection or try another source.</string>
+    <string name="ondevice_dl_cancel_confirm_title">Cancel %1$s download?</string>
+    <string name="ondevice_dl_cancel_confirm_body">Stops downloading and deletes partially saved files so you can free up space.</string>
+    <string name="ondevice_dl_cancel_confirm_btn">Cancel &amp; discard</string>
+    <string name="ondevice_preflight_checking">Checking storage, power, and network…</string>
+    <string name="ondevice_preflight_power_title">Battery &amp; temperature</string>
+    <string name="ondevice_preflight_power_ok">Battery and temperature look good</string>
+    <string name="ondevice_preflight_battery_low_fmt">Battery is low (%1$d%%); plug in a charger to continue</string>
+    <string name="ondevice_preflight_thermal_hot">Phone is too warm right now; let it cool down first</string>
+    <string name="ondevice_preflight_ram_warn_title">Exceeds phone memory</string>
+    <string name="ondevice_preflight_ram_warn_simple">This model is larger than this phone\'s memory capacity and may run slowly or close unexpectedly.</string>
+    <string name="ondevice_preflight_ram_warn_expert_fmt">Needs ~%1$d MB RAM on a %2$s device; may hit memory pressure or fail to load.</string>
+    <string name="ondevice_engine_routing_value">Automatic by model format (GGUF routes to LingerFast, LiteRT packages route to LiteRT-LM)</string>
+    <string name="ondevice_status_notice_storage_simple">This phone\'s storage reads more slowly for very large models; compact picks will feel smoother.</string>
+    <string name="ondevice_chat_source_switch_stopped">Stopped the current reply before switching mode.</string>
 </resources>

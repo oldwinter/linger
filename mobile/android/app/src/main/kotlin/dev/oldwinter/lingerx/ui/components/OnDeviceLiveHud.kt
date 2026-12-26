@@ -279,8 +279,8 @@ private fun StagedModelLoadStrip(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    var stageStep by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
+    var stageStep by remember(modelName) { mutableIntStateOf(0) }
+    LaunchedEffect(modelName) {
         stageStep = 0
         delay(1400L)
         stageStep = 1

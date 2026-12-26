@@ -343,4 +343,23 @@
     <string name="ondevice_vlm_res_1024">高清 OCR (1024)</string>
     <string name="ondevice_vlm_res_label">图像清晰度</string>
     <string name="ondevice_vlm_image_copy_error">无法读取所选图片。</string>
+    <string name="ondevice_vlm_image_too_large">图片体积超过 16 MB 上限，请选择更小的图片。</string>
+    <string name="ondevice_vlm_image_invalid">所选文件不是受支持的图片格式。</string>
+
+    <!-- Round 2 Rework Strings -->
+    <string name="ondevice_dl_failed_simple">下载未能完成，请检查网络状态或切换其他下载源重试。</string>
+    <string name="ondevice_dl_cancel_confirm_title">取消下载 %1$s？</string>
+    <string name="ondevice_dl_cancel_confirm_body">将停止当前下载并清除已缓存的未完成文件以释放存储空间。</string>
+    <string name="ondevice_dl_cancel_confirm_btn">取消并清理</string>
+    <string name="ondevice_preflight_checking">正在检查存储、电量与网络状态…</string>
+    <string name="ondevice_preflight_power_title">电量与温度</string>
+    <string name="ondevice_preflight_power_ok">电量与机身温度正常</string>
+    <string name="ondevice_preflight_battery_low_fmt">当前电量偏低（%1$d%%），请先连接充电器</string>
+    <string name="ondevice_preflight_thermal_hot">当前机身温度过高，请待机身降温后再下载</string>
+    <string name="ondevice_preflight_ram_warn_title">超出本机内存容量</string>
+    <string name="ondevice_preflight_ram_warn_simple">该模型体积超过当前手机的内存承载范围，运行时可能卡顿或意外退出。</string>
+    <string name="ondevice_preflight_ram_warn_expert_fmt">预计需约 %1$d MB 内存，当前设备总内存 %2$s，可能触发内存压力或加载失败。</string>
+    <string name="ondevice_engine_routing_value">按模型格式自动路由（GGUF 走 LingerFast，LiteRT 包走 LiteRT-LM）</string>
+    <string name="ondevice_status_notice_storage_simple">本机存储读写速度运行超大模型可能偏慢，优先选用轻量或主力模型会更流畅。</string>
+    <string name="ondevice_chat_source_switch_stopped">已停止当前生成并切换运行方式。</string>
 </resources>

@@ -69,6 +69,7 @@ import dev.oldwinter.lingerx.ui.components.LocalImageAttachmentBubbleRow
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.OnDeviceLiveHudCapsule
 import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
+import dev.oldwinter.lingerx.ui.components.PickedImageCopyResult
 import dev.oldwinter.lingerx.ui.components.ThinkingDepthCapsuleBar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -86,7 +87,9 @@ import dev.oldwinter.lingerx.ui.components.VlmAttachmentPreviewStrip
 import dev.oldwinter.lingerx.ui.components.copyPickedImageToLocalCache
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -118,10 +121,32 @@ fun LocalChatScreen(
     var draft by rememberSaveable(state.activeSessionId) { mutableStateOf("") }
     var pendingImages by remember(state.activeSessionId) { mutableStateOf<List<LocalImageAttachment>>(emptyList()) }
     var imagePickError by remember { mutableStateOf<String?>(null) }
+    var sourceSwitchNotice by remember { mutableStateOf<String?>(null) }
     var showModeSwitcher by remember { mutableStateOf(false) }
     var showSessionsSheet by remember { mutableStateOf(false) }
 
     val imageCopyErrorText = stringResource(R.string.ondevice_vlm_image_copy_error)
+    val imageTooLargeText = stringResource(R.string.ondevice_vlm_image_too_large)
+    val imageInvalidText = stringResource(R.string.ondevice_vlm_image_invalid)
+    val sourceSwitchStoppedText = stringResource(R.string.ondevice_chat_source_switch_stopped)
+
+    fun cleanupUnreferencedImagesAsync(
+        candidates: List<LocalImageAttachment>,
+        retained: List<LocalImageAttachment> = emptyList(),
+    ) {
+        if (candidates.isEmpty()) return
+        val referenced = OnDeviceUiProjections.collectReferencedHistoryImagePaths(state.sessions)
+        val retainedPaths = retained.map { it.path }.toSet()
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                OnDeviceUiProjections.deleteUnreferencedCachedImages(
+                    candidates = candidates,
+                    referencedHistoryPaths = referenced,
+                    retainedPaths = retainedPaths,
+                )
+            }
+        }
+    }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -136,16 +161,25 @@ fun LocalChatScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val attachment = copyPickedImageToLocalCache(
-                    context = context,
-                    uri = uri,
-                    maxEdge = state.config.visionResolution,
-                )
-                if (attachment != null) {
-                    imagePickError = null
-                    pendingImages = (pendingImages + attachment).takeLast(4)
-                } else {
-                    imagePickError = imageCopyErrorText
+                when (
+                    val result = copyPickedImageToLocalCache(
+                        context = context,
+                        uri = uri,
+                        maxEdge = state.config.visionResolution,
+                    )
+                ) {
+                    is PickedImageCopyResult.Success -> {
+                        imagePickError = null
+                        val (retained, evicted) = OnDeviceUiProjections.appendPendingAttachmentBounded(
+                            current = pendingImages,
+                            added = result.attachment,
+                        )
+                        pendingImages = retained
+                        cleanupUnreferencedImagesAsync(evicted, retained)
+                    }
+                    PickedImageCopyResult.TooLarge -> imagePickError = imageTooLargeText
+                    PickedImageCopyResult.InvalidImage -> imagePickError = imageInvalidText
+                    PickedImageCopyResult.IoError -> imagePickError = imageCopyErrorText
                 }
             }
         }
@@ -177,15 +211,31 @@ fun LocalChatScreen(
     val supportsVision = OnDeviceUiProjections.activeModelSupportsVision(state)
     val supportsThinking = OnDeviceUiProjections.activeModelSupportsThinking(state)
     val effectiveThinkingEffort = OnDeviceUiProjections.resolveEffectiveThinkingEffort(state)
-    val canSend = (draft.trim().isNotEmpty() || pendingImages.isNotEmpty()) && !state.isGenerating
+    val activePendingImages = if (supportsVision) pendingImages else emptyList()
+    val canSend = (draft.trim().isNotEmpty() || activePendingImages.isNotEmpty()) && !state.isGenerating
+
+    // Automatically clear unsent VLM attachments and delete their temp cache files when leaving vision mode.
+    LaunchedEffect(supportsVision) {
+        if (!supportsVision && pendingImages.isNotEmpty()) {
+            val toCleanup = pendingImages
+            pendingImages = emptyList()
+            imagePickError = null
+            cleanupUnreferencedImagesAsync(toCleanup)
+        }
+    }
 
     fun submitDraft() {
         val trimmed = draft.trim()
-        val imagesToSend = pendingImages.map { it.copy(maxEdge = state.config.visionResolution) }
+        val imagesToSend = if (supportsVision) {
+            pendingImages.map { it.copy(maxEdge = state.config.visionResolution) }
+        } else {
+            emptyList()
+        }
         if ((trimmed.isEmpty() && imagesToSend.isEmpty()) || state.isGenerating) return
         draft = ""
         pendingImages = emptyList()
         imagePickError = null
+        sourceSwitchNotice = null
         controller.sendMessage(
             rawText = trimmed,
             images = imagesToSend,
@@ -310,6 +360,11 @@ fun LocalChatScreen(
                 TownNoticeBanner(message = imagePickError!!, isError = true)
             }
         }
+        if (!sourceSwitchNotice.isNullOrBlank()) {
+            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                TownNoticeBanner(message = sourceSwitchNotice!!, isError = false)
+            }
+        }
 
         // Message timeline or empty onboarding state
         Box(
@@ -359,7 +414,7 @@ fun LocalChatScreen(
                     .padding(horizontal = adaptive.pageHorizontalPadding, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                if (pendingImages.isNotEmpty()) {
+                if (supportsVision && pendingImages.isNotEmpty()) {
                     VlmAttachmentPreviewStrip(
                         attachments = pendingImages,
                         visionResolutionEdge = state.config.visionResolution,
@@ -368,7 +423,9 @@ fun LocalChatScreen(
                             pendingImages = pendingImages.map { it.copy(maxEdge = edge) }
                         },
                         onRemoveAttachment = { target ->
-                            pendingImages = pendingImages.filterNot { it.path == target.path }
+                            val next = pendingImages.filterNot { it.path == target.path }
+                            pendingImages = next
+                            cleanupUnreferencedImagesAsync(listOf(target), next)
                         },
                     )
                 }
@@ -508,10 +565,16 @@ fun LocalChatScreen(
             interfaceMode = interfaceMode,
             onDismiss = { showModeSwitcher = false },
             onSelectSource = { source ->
+                if (state.isGenerating && source != state.config.activeSource) {
+                    sourceSwitchNotice = sourceSwitchStoppedText
+                }
                 controller.selectExecutionSource(source)
                 showModeSwitcher = false
             },
             onSelectAndLoadModel = { modelId ->
+                if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                    sourceSwitchNotice = sourceSwitchStoppedText
+                }
                 controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
                 controller.selectModel(modelId)
                 controller.loadModel(modelId)
@@ -538,6 +601,9 @@ fun LocalChatScreen(
                 showSessionsSheet = false
             },
             onClearCurrent = {
+                val toCleanup = pendingImages
+                pendingImages = emptyList()
+                cleanupUnreferencedImagesAsync(toCleanup)
                 controller.clearActiveSession()
                 showSessionsSheet = false
             },

@@ -14,6 +14,7 @@ import dev.oldwinter.lingerx.ondevice.LiveInferenceHudSample
 import dev.oldwinter.lingerx.ondevice.LocalChatMessage
 import dev.oldwinter.lingerx.ondevice.LocalChatSession
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
+import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
 import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
@@ -27,7 +28,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.nio.file.Files
 import javax.xml.parsers.DocumentBuilderFactory
 
 class OnDeviceUiProjectionsTest {
@@ -106,14 +109,25 @@ class OnDeviceUiProjectionsTest {
             "ondevice_dl_simple_progress_fmt",
             "ondevice_dl_simple_eta_fmt",
             "ondevice_dl_checksum_failed_simple",
+            "ondevice_dl_failed_simple",
+            "ondevice_dl_cancel_confirm_title",
+            "ondevice_dl_cancel_confirm_body",
+            "ondevice_dl_cancel_confirm_btn",
             // Preflight (Simple)
             "ondevice_preflight_title",
             "ondevice_preflight_subtitle",
+            "ondevice_preflight_checking",
             "ondevice_preflight_storage_title",
             "ondevice_preflight_speed_title_simple",
             "ondevice_preflight_speed_fast_simple",
             "ondevice_preflight_speed_moderate_simple",
             "ondevice_preflight_speed_untested_simple",
+            "ondevice_preflight_power_title",
+            "ondevice_preflight_power_ok",
+            "ondevice_preflight_battery_low_fmt",
+            "ondevice_preflight_thermal_hot",
+            "ondevice_preflight_ram_warn_title",
+            "ondevice_preflight_ram_warn_simple",
             "ondevice_preflight_network_title",
             "ondevice_preflight_network_wifi",
             "ondevice_preflight_network_metered",
@@ -130,6 +144,7 @@ class OnDeviceUiProjectionsTest {
             "ondevice_chat_metrics_simple_done",
             "ondevice_chat_empty_simple_ready_tip",
             "ondevice_chat_empty_simple_import_btn",
+            "ondevice_chat_source_switch_stopped",
             // Composer Thinking & VLM (Simple)
             "ondevice_thinking_capsule_prefix",
             "ondevice_thinking_off",
@@ -140,8 +155,12 @@ class OnDeviceUiProjectionsTest {
             "ondevice_vlm_res_512",
             "ondevice_vlm_res_1024",
             "ondevice_vlm_res_label",
-            // Boundary
+            "ondevice_vlm_image_copy_error",
+            "ondevice_vlm_image_too_large",
+            "ondevice_vlm_image_invalid",
+            // Boundary & Status Notice
             "ondevice_boundary_note",
+            "ondevice_status_notice_storage_simple",
             "ondevice_edge_card_sub",
             "ondevice_edge_boundary_badge",
         )
@@ -502,5 +521,184 @@ class OnDeviceUiProjectionsTest {
         )
         assertEquals(ThinkingEffort.NONE, OnDeviceUiProjections.resolveEffectiveThinkingEffort(legacyOff))
         assertEquals(ThinkingEffort.MEDIUM, OnDeviceUiProjections.resolveEffectiveThinkingEffort(legacyOn))
+    }
+
+    @Test
+    fun `copyStreamToLocalImageCache enforces 16MiB bound, non-empty, valid bounds, and cleans temp files on failure`() {
+        val dir = Files.createTempDirectory("linger-vlm-img-test").toFile()
+        try {
+            // 1. Oversize stream (> cap) is aborted and temp file is deleted.
+            val overLimitBytes = ByteArray(1024 + 64) { 0x42 }
+            val tooLarge = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(overLimitBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/jpeg",
+                maxEdge = 512,
+                maxBytes = 1024L,
+                boundsDecoder = { 640 to 480 },
+            )
+            assertEquals(PickedImageCopyResult.TooLarge, tooLarge)
+            assertEquals("Oversize failure must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+            assertEquals(16L * 1024L * 1024L, MAX_PICKED_IMAGE_BYTES)
+
+            // 2. Zero-byte stream is rejected and temp file is deleted.
+            val emptyRes = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(ByteArray(0)),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 512,
+                boundsDecoder = { 640 to 480 },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, emptyRes)
+            assertEquals("Empty stream failure must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+
+            // 3. Invalid/non-image file (zero or null bounds) is rejected and temp file is deleted.
+            val bogusBytes = "not a real image".toByteArray()
+            val badBounds = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(bogusBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { null },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, badBounds)
+            assertEquals("Invalid image bounds must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+
+            val zeroBounds = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(bogusBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { 0 to 0 },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, zeroBounds)
+            assertEquals(0, dir.listFiles()?.size ?: 0)
+
+            // 4. Valid image succeeds and preserves cached file.
+            val validPayload = ByteArray(256) { (it % 127).toByte() }
+            val ok = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(validPayload),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { 1024 to 768 },
+            )
+            assertTrue("Expected Success, got $ok", ok is PickedImageCopyResult.Success)
+            val saved = File((ok as PickedImageCopyResult.Success).attachment.path)
+            assertTrue(saved.isFile)
+            assertEquals(256L, saved.length())
+            assertEquals("image/png", ok.attachment.mimeType)
+            assertEquals(1024, ok.attachment.maxEdge)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `VLM attachment eviction and vision-loss cleanup delete unsent temp files while preserving history`() {
+        val dir = Files.createTempDirectory("linger-vlm-evict-test").toFile()
+        try {
+            val files = (1..5).map { idx ->
+                File(dir, "img_$idx.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            }
+            val atts = files.map { LocalImageAttachment(path = it.absolutePath, mimeType = "image/jpeg", maxEdge = 512) }
+
+            // Mark img_1 as referenced in persisted chat history so cleanup must never delete it.
+            val historySessions = listOf(
+                LocalChatSession(
+                    id = "local_chat_h1",
+                    title = "History",
+                    createdAtMs = 1L,
+                    updatedAtMs = 2L,
+                    messages = listOf(
+                        LocalChatMessage(
+                            id = "u1",
+                            role = "user",
+                            content = "Saved",
+                            imageAttachments = listOf(atts[0]),
+                        ),
+                    ),
+                ),
+            )
+            val referenced = OnDeviceUiProjections.collectReferencedHistoryImagePaths(historySessions)
+
+            // Append 5th image over 4-image cap -> img_1 is evicted from pending list, but kept on disk because in history.
+            val (retained1, evicted1) = OnDeviceUiProjections.appendPendingAttachmentBounded(
+                current = atts.take(4),
+                added = atts[4],
+                maxCount = 4,
+            )
+            assertEquals(4, retained1.size)
+            assertEquals(listOf(atts[0]), evicted1)
+            OnDeviceUiProjections.deleteUnreferencedCachedImages(evicted1, referenced, retained1.map { it.path }.toSet())
+            assertTrue("History-referenced image must not be deleted", files[0].exists())
+
+            // Now clear all remaining unsent images (simulating switch to non-vision model) -> img_2..img_5 deleted!
+            val deleted = OnDeviceUiProjections.deleteUnreferencedCachedImages(retained1, referenced)
+            assertEquals(4, deleted)
+            assertTrue("History image remains intact", files[0].exists())
+            for (i in 1..4) {
+                assertFalse("Unsent temp file img_${i + 1} must be deleted", files[i].exists())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Preflight projection gates one-time cellular override on battery thermal storage and flags TOO_LARGE RAM`() {
+        val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+        val phone4Gb = DeviceHardwareProfile(
+            totalRamBytes = gib(4),
+            availableRamBytes = gib(2),
+            batteryPercent = 10,
+            charging = false,
+            thermalStatus = "nominal",
+        )
+        // Metered + Wi-Fi-only + low battery -> cellular override MUST be disabled!
+        val blockedResult = DownloadPreflightResult(
+            allowed = false,
+            requiredFreeBytes = gib(6),
+            availableFreeBytes = gib(20),
+            blockReason = "Battery is low (10%)",
+            storageOk = true,
+            wifiBlocked = true,
+            batteryOk = false,
+            thermalOk = true,
+        )
+        val blockedProj = OnDeviceUiProjections.projectPreflight(
+            result = blockedResult,
+            hardware = phone4Gb,
+            isMeteredNetwork = true,
+            wifiOnlyEnabled = true,
+            spec = spark,
+        )
+        assertFalse("Cellular override must stay disabled when battery guard fails", blockedProj.canOverrideMeteredOnce)
+        assertTrue("4 GB phone must trigger TOO_LARGE RAM advisory for Spark 4B", blockedProj.isTooLargeForRam)
+
+        // Metered + Wi-Fi-only only (storage, battery, thermal all OK) -> one-time cellular override allowed!
+        val wifiOnlyBlocked = DownloadPreflightResult(
+            allowed = false,
+            requiredFreeBytes = gib(6),
+            availableFreeBytes = gib(20),
+            blockReason = "Wi-Fi-only downloads enabled",
+            storageOk = true,
+            wifiBlocked = true,
+            batteryOk = true,
+            thermalOk = true,
+        )
+        val okOverrideProj = OnDeviceUiProjections.projectPreflight(
+            result = wifiOnlyBlocked,
+            hardware = DeviceHardwareProfile(totalRamBytes = gib(12), batteryPercent = 80, thermalStatus = "nominal"),
+            isMeteredNetwork = true,
+            wifiOnlyEnabled = true,
+            spec = spark,
+        )
+        assertTrue(okOverrideProj.canOverrideMeteredOnce)
+        assertFalse(okOverrideProj.isTooLargeForRam)
+
+        // P3-1 statusNotice jargon detection
+        assertTrue(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Storage speed 900 MB/s below 2500 MB/s for MoE"))
+        assertFalse(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Ready to chat offline"))
     }
 }

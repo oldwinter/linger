@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,7 +61,7 @@ fun OnDeviceModelCenterCard(
     onRequestDownload: (OnDeviceModelSpec) -> Unit,
     onRetryWithMirror: (OnDeviceModelSpec, DownloadMirrorSource) -> Unit,
     onPauseDownload: (String) -> Unit,
-    onCancelDownload: (String) -> Unit,
+    onCancelDownload: (OnDeviceModelSpec) -> Unit,
     onLoadModel: (String) -> Unit,
     onDeleteModel: (OnDeviceModelSpec) -> Unit,
     onImportSingleFile: () -> Unit,
@@ -187,7 +190,7 @@ fun OnDeviceModelCenterCard(
                         onDownload = { onRequestDownload(card.spec) },
                         onRetryWithMirror = { mirror -> onRetryWithMirror(card.spec, mirror) },
                         onPause = { onPauseDownload(card.spec.id) },
-                        onCancel = { onCancelDownload(card.spec.id) },
+                        onCancel = { onCancelDownload(card.spec) },
                         onLoad = { onLoadModel(card.spec.id) },
                         onDelete = { onDeleteModel(card.spec) },
                     )
@@ -543,7 +546,7 @@ private fun ModelCenterRow(
                 dlProjection.isChecksumFailure ->
                     stringResource(R.string.ondevice_dl_checksum_failed_expert)
                 interfaceMode == InterfaceMode.SIMPLE ->
-                    stringResource(R.string.ondevice_dl_checksum_failed_simple)
+                    stringResource(R.string.ondevice_dl_failed_simple)
                 else -> progress.errorMessage.orEmpty()
             }
             if (errMsg.isNotBlank()) {
@@ -553,20 +556,21 @@ private fun ModelCenterRow(
                     color = colors.danger,
                 )
             }
-            // One-tap mirror switch recovery on failure
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.ondevice_dl_switch_mirror_label),
-                    style = TownTheme.typography.badge,
-                    color = colors.inkMuted,
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                )
-                DownloadMirrorSource.entries
-                    .filter { it != activeMirror }
-                    .forEach { altMirror ->
+            // One-tap mirror switch recovery on failure (only mirrors with valid URLs for this model)
+            val validAltMirrors = DownloadMirrorSource.entries
+                .filter { it != activeMirror && spec.downloadUrl(it).isNotBlank() }
+            if (validAltMirrors.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.ondevice_dl_switch_mirror_label),
+                        style = TownTheme.typography.badge,
+                        color = colors.inkMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                    validAltMirrors.forEach { altMirror ->
                         val mirrorLabel = when (altMirror) {
                             DownloadMirrorSource.MODELSCOPE -> stringResource(R.string.ondevice_mirror_modelscope)
                             DownloadMirrorSource.HF_MIRROR -> stringResource(R.string.ondevice_mirror_cn)
@@ -578,23 +582,26 @@ private fun ModelCenterRow(
                             onClick = { onRetryWithMirror(altMirror) },
                         )
                     }
+                }
             }
         }
     }
 }
 
 /**
- * 3-part Pre-Download Preflight Sheet wired directly to B2 `evaluatePreflight`:
- * (1) Storage headroom check, (2) Storage / UFS speed advisory, (3) Network / metered confirmation.
+ * Pre-Download Preflight Sheet wired asynchronously to B2 `evaluateDownloadPreflightAsync`:
+ * - Optional TOO_LARGE memory advisory when model exceeds phone memory capacity
+ * - (1) Storage headroom check, (2) Storage / UFS speed advisory,
+ * - (3) Battery & thermal guardrail check, (4) Network / metered one-time override confirmation.
  */
 @Composable
 fun DownloadPreflightSheet(
     spec: OnDeviceModelSpec,
-    preflight: OnDeviceUiProjections.PreflightCheckProjection,
+    preflight: OnDeviceUiProjections.PreflightCheckProjection?,
     hardwareUfsReadMbPerSec: Double,
     interfaceMode: InterfaceMode,
     onConfirmDownload: () -> Unit,
-    onDisableWifiGuardAndDownload: () -> Unit,
+    onDownloadMeteredOnce: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -610,10 +617,50 @@ fun DownloadPreflightSheet(
         subtitle = stringResource(R.string.ondevice_preflight_subtitle),
         scrollable = true,
     ) {
+        if (preflight == null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.ink,
+                )
+                Text(
+                    text = stringResource(R.string.ondevice_preflight_checking),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkSecondary,
+                )
+            }
+            return@TownModalSheet
+        }
+
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // 0. Prominent TOO_LARGE phone memory advisory
+            if (preflight.isTooLargeForRam) {
+                val ramWarnBody = if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_preflight_ram_warn_simple)
+                } else {
+                    stringResource(
+                        R.string.ondevice_preflight_ram_warn_expert_fmt,
+                        preflight.estimatedRamMb,
+                        formatByteSize(preflight.deviceTotalRamBytes),
+                    )
+                }
+                PreflightCheckRow(
+                    title = stringResource(R.string.ondevice_preflight_ram_warn_title),
+                    detail = ramWarnBody,
+                    dotColor = colors.warn,
+                )
+            }
+
             // 1. Storage headroom
             val freeText = if (preflight.availableFreeBytes == Long.MAX_VALUE) {
                 "--"
@@ -669,10 +716,25 @@ fun DownloadPreflightSheet(
                 dotColor = speedDot,
             )
 
-            // 3. Metered / non-Wi-Fi network check
-            val wifiBlocked = preflight.isMeteredNetwork && preflight.wifiOnlyEnabled
+            // 3. Battery & thermal guardrails (always evaluated even when metered)
+            val powerOk = preflight.batteryOk && preflight.thermalOk
+            val powerDetail = when {
+                !preflight.batteryOk -> stringResource(
+                    R.string.ondevice_preflight_battery_low_fmt,
+                    preflight.batteryPercent,
+                )
+                !preflight.thermalOk -> stringResource(R.string.ondevice_preflight_thermal_hot)
+                else -> stringResource(R.string.ondevice_preflight_power_ok)
+            }
+            PreflightCheckRow(
+                title = stringResource(R.string.ondevice_preflight_power_title),
+                detail = powerDetail,
+                dotColor = if (powerOk) colors.successDot else colors.dangerDot,
+            )
+
+            // 4. Metered / non-Wi-Fi network check
             val netDetail = when {
-                wifiBlocked -> stringResource(R.string.ondevice_preflight_network_blocked)
+                preflight.wifiBlocked -> stringResource(R.string.ondevice_preflight_network_blocked)
                 preflight.isMeteredNetwork -> stringResource(R.string.ondevice_preflight_network_metered)
                 else -> stringResource(R.string.ondevice_preflight_network_wifi)
             }
@@ -680,14 +742,21 @@ fun DownloadPreflightSheet(
                 title = stringResource(R.string.ondevice_preflight_network_title),
                 detail = netDetail,
                 dotColor = when {
-                    wifiBlocked -> colors.dangerDot
+                    preflight.wifiBlocked -> colors.dangerDot
                     preflight.isMeteredNetwork -> colors.warn
                     else -> colors.successDot
                 },
             )
 
-            if (!preflight.allowed && !wifiBlocked && !preflight.blockReason.isNullOrBlank()) {
-                TownNoticeBanner(message = preflight.blockReason, isError = true)
+            if (!preflight.allowed && !preflight.canOverrideMeteredOnce && !preflight.blockReason.isNullOrBlank()) {
+                val safeBlockMsg = if (interfaceMode == InterfaceMode.SIMPLE &&
+                    OnDeviceUiProjections.statusNoticeContainsTechnicalJargon(preflight.blockReason)
+                ) {
+                    stringResource(R.string.ondevice_dl_failed_simple)
+                } else {
+                    preflight.blockReason
+                }
+                TownNoticeBanner(message = safeBlockMsg, isError = true)
             }
 
             Row(
@@ -699,10 +768,11 @@ fun DownloadPreflightSheet(
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )
-                if (wifiBlocked && preflight.storageOk) {
+                if (preflight.wifiBlocked) {
                     TownPrimaryButton(
                         label = stringResource(R.string.ondevice_preflight_start_metered_btn),
-                        onClick = onDisableWifiGuardAndDownload,
+                        enabled = preflight.canOverrideMeteredOnce,
+                        onClick = onDownloadMeteredOnce,
                         modifier = Modifier.weight(1f),
                     )
                 } else {
@@ -768,27 +838,34 @@ private fun FilterPillChip(
 ) {
     val colors = TownTheme.colors
     val shape = TownTheme.shapes.pill
+    // Full 48dp touch target height wrapping the compact 34dp visual pill
     Box(
         modifier = Modifier
-            .heightIn(min = 34.dp)
-            .clip(shape)
-            .background(if (selected) colors.ink else colors.muted)
-            .border(
-                width = 0.5.dp,
-                color = if (selected) colors.ink else colors.borderHairline,
-                shape = shape,
-            )
-            .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .defaultMinSize(minWidth = TownTheme.spacing.touchTarget, minHeight = TownTheme.spacing.touchTarget)
+            .clickable(role = Role.Tab, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = TownTheme.typography.badge.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            color = if (selected) colors.onPrimary else colors.inkSecondary,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier
+                .heightIn(min = 34.dp)
+                .clip(shape)
+                .background(if (selected) colors.ink else colors.muted)
+                .border(
+                    width = 0.5.dp,
+                    color = if (selected) colors.ink else colors.borderHairline,
+                    shape = shape,
+                )
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = TownTheme.typography.badge.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (selected) colors.onPrimary else colors.inkSecondary,
+                maxLines = 1,
+            )
+        }
     }
 }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,11 +53,35 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.UUID
+
+/** Maximum permitted size (16 MiB) for a user-picked VLM image attachment copied into cache. */
+const val MAX_PICKED_IMAGE_BYTES: Long = 16L * 1024L * 1024L
+
+/** Typed result of bounded local image copy + image-header validation. */
+sealed interface PickedImageCopyResult {
+    data class Success(val attachment: LocalImageAttachment) : PickedImageCopyResult
+    data object TooLarge : PickedImageCopyResult
+    data object InvalidImage : PickedImageCopyResult
+    data object IoError : PickedImageCopyResult
+}
+
+/** Injectable bounds-decoding seam for JVM unit testing; Android defaults to BitmapFactory. */
+fun interface ImageBoundsDecoder {
+    fun decodeBounds(file: File): Pair<Int, Int>?
+}
+
+private val DefaultAndroidBoundsDecoder = ImageBoundsDecoder { file ->
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+    if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+}
 
 /**
  * Module 4: Orca-style Thinking Depth Capsule (`Off / Light / Standard / Deep`) mapped 1:1
  * to B2 [ThinkingEffort] (`NONE / LOW / MEDIUM / HIGH`).
+ * All interactive pills meet `TownTheme.spacing.touchTarget` (`48.dp >= 44.dp`) minimum hit target.
  */
 @Composable
 fun ThinkingDepthCapsuleBar(
@@ -78,36 +103,42 @@ fun ThinkingDepthCapsuleBar(
     ) {
         if (!expanded) {
             val active = effort != ThinkingEffort.NONE
-            Row(
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 32.dp)
-                    .clip(TownTheme.shapes.pill)
-                    .background(if (active) colors.ink else colors.muted)
-                    .border(
-                        width = 0.5.dp,
-                        color = if (active) colors.ink else colors.borderHairline,
-                        shape = TownTheme.shapes.pill,
-                    )
+                    .defaultMinSize(minWidth = TownTheme.spacing.touchTarget, minHeight = TownTheme.spacing.touchTarget)
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         expanded = true
-                    }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_sparkles,
-                    contentDescription = null,
-                    size = 13.dp,
-                    tint = if (active) colors.onPrimary else colors.inkMuted,
-                )
-                Text(
-                    text = "${stringResource(R.string.ondevice_thinking_capsule_prefix)} · ${thinkingEffortLabel(effort)}",
-                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                    color = if (active) colors.onPrimary else colors.inkSecondary,
-                    maxLines = 1,
-                )
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 32.dp)
+                        .clip(TownTheme.shapes.pill)
+                        .background(if (active) colors.ink else colors.muted)
+                        .border(
+                            width = 0.5.dp,
+                            color = if (active) colors.ink else colors.borderHairline,
+                            shape = TownTheme.shapes.pill,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_sparkles,
+                        contentDescription = null,
+                        size = 13.dp,
+                        tint = if (active) colors.onPrimary else colors.inkMuted,
+                    )
+                    Text(
+                        text = "${stringResource(R.string.ondevice_thinking_capsule_prefix)} · ${thinkingEffortLabel(effort)}",
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                        color = if (active) colors.onPrimary else colors.inkSecondary,
+                        maxLines = 1,
+                    )
+                }
             }
         } else {
             val options = listOf(
@@ -121,7 +152,7 @@ fun ThinkingDepthCapsuleBar(
                     .clip(TownTheme.shapes.pill)
                     .background(colors.muted)
                     .border(0.5.dp, colors.borderHairline, TownTheme.shapes.pill)
-                    .padding(3.dp),
+                    .padding(horizontal = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -129,24 +160,30 @@ fun ThinkingDepthCapsuleBar(
                     val selected = option == effort
                     Box(
                         modifier = Modifier
-                            .clip(TownTheme.shapes.pill)
-                            .background(if (selected) colors.ink else colors.muted)
+                            .defaultMinSize(minWidth = TownTheme.spacing.touchTarget, minHeight = TownTheme.spacing.touchTarget)
                             .clickable(role = Role.RadioButton) {
                                 haptics?.tick()
                                 onSelectEffort(option)
                                 expanded = false
-                            }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = thinkingEffortLabel(option),
-                            style = TownTheme.typography.badge.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = if (selected) colors.onPrimary else colors.inkSecondary,
-                            maxLines = 1,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(TownTheme.shapes.pill)
+                                .background(if (selected) colors.ink else colors.muted)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = thinkingEffortLabel(option),
+                                style = TownTheme.typography.badge.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (selected) colors.onPrimary else colors.inkSecondary,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -185,8 +222,8 @@ fun VlmAttachmentPreviewStrip(
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
             .border(0.5.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Selected image thumbnail chips
         Row(
@@ -210,12 +247,13 @@ fun VlmAttachmentPreviewStrip(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = stringResource(R.string.ondevice_vlm_res_label),
                 style = TownTheme.typography.navLabel,
                 color = colors.inkMuted,
+                modifier = Modifier.padding(end = 2.dp),
             )
             val tiers = listOf(
                 OnDeviceUiProjections.VisionResolutionTier.STANDARD_256 to R.string.ondevice_vlm_res_256,
@@ -226,27 +264,33 @@ fun VlmAttachmentPreviewStrip(
                 val selected = tier == activeTier
                 Box(
                     modifier = Modifier
-                        .clip(TownTheme.shapes.pill)
-                        .background(if (selected) colors.ink else colors.muted)
-                        .border(
-                            width = 0.5.dp,
-                            color = if (selected) colors.ink else colors.borderHairline,
-                            shape = TownTheme.shapes.pill,
-                        )
+                        .defaultMinSize(minWidth = TownTheme.spacing.touchTarget, minHeight = TownTheme.spacing.touchTarget)
                         .clickable(role = Role.RadioButton) {
                             haptics?.tick()
                             onSelectVisionResolution(tier.maxEdge)
-                        }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = stringResource(labelRes),
-                        style = TownTheme.typography.navLabel.tabular().copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = if (selected) colors.onPrimary else colors.inkSecondary,
-                        maxLines = 1,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(TownTheme.shapes.pill)
+                            .background(if (selected) colors.ink else colors.muted)
+                            .border(
+                                width = 0.5.dp,
+                                color = if (selected) colors.ink else colors.borderHairline,
+                                shape = TownTheme.shapes.pill,
+                            )
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = stringResource(labelRes),
+                            style = TownTheme.typography.navLabel.tabular().copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (selected) colors.onPrimary else colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -263,7 +307,7 @@ private fun VlmThumbnailChip(
 
     Box(
         modifier = Modifier
-            .size(64.dp)
+            .size(72.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(colors.muted)
             .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp)),
@@ -285,22 +329,29 @@ private fun VlmThumbnailChip(
                 )
             }
         }
+        // Full 48dp accessible hit target wrapping the compact 20dp visual close badge
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(3.dp)
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(colors.scrim)
+                .size(TownTheme.spacing.touchTarget)
                 .clickable(role = Role.Button, onClick = onRemove),
-            contentAlignment = Alignment.Center,
+            contentAlignment = Alignment.TopEnd,
         ) {
-            TownIcon(
-                resId = R.drawable.ic_town_close,
-                contentDescription = stringResource(R.string.ondevice_vlm_remove_image_a11y),
-                size = 11.dp,
-                tint = colors.onFill,
-            )
+            Box(
+                modifier = Modifier
+                    .padding(4.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(colors.scrim),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_close,
+                    contentDescription = stringResource(R.string.ondevice_vlm_remove_image_a11y),
+                    size = 11.dp,
+                    tint = colors.onFill,
+                )
+            }
         }
     }
 }
@@ -398,34 +449,93 @@ private fun rememberLocalImageBitmap(path: String, maxSide: Int): ImageBitmap? {
 }
 
 /**
+ * Pure JVM-testable bounded stream copy into [cacheImagesDir] enforcing [maxBytes] (16 MiB default),
+ * non-empty payload, and valid image bounds via [boundsDecoder]. Deletes [target] on every failure path.
+ */
+fun copyStreamToLocalImageCache(
+    input: InputStream,
+    cacheImagesDir: File,
+    mimeType: String,
+    maxEdge: Int,
+    maxBytes: Long = MAX_PICKED_IMAGE_BYTES,
+    boundsDecoder: ImageBoundsDecoder = DefaultAndroidBoundsDecoder,
+): PickedImageCopyResult {
+    val cleanMime = mimeType.takeIf { it.startsWith("image/", ignoreCase = true) } ?: "image/jpeg"
+    val ext = when {
+        cleanMime.contains("png", ignoreCase = true) -> "png"
+        cleanMime.contains("webp", ignoreCase = true) -> "webp"
+        else -> "jpg"
+    }
+    cacheImagesDir.mkdirs()
+    val target = File(cacheImagesDir, "img_${UUID.randomUUID().toString().take(10)}.$ext")
+    var totalRead = 0L
+    var exceededLimit = false
+    try {
+        input.use { src ->
+            FileOutputStream(target).use { out ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = src.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    totalRead += n.toLong()
+                    if (totalRead > maxBytes) {
+                        exceededLimit = true
+                        break
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+    } catch (_: Throwable) {
+        runCatching { target.delete() }
+        return PickedImageCopyResult.IoError
+    }
+
+    if (exceededLimit) {
+        runCatching { target.delete() }
+        return PickedImageCopyResult.TooLarge
+    }
+    if (totalRead <= 0L || !target.isFile || target.length() <= 0L) {
+        runCatching { target.delete() }
+        return PickedImageCopyResult.InvalidImage
+    }
+    val dims = runCatching { boundsDecoder.decodeBounds(target) }.getOrNull()
+    if (dims == null || dims.first <= 0 || dims.second <= 0) {
+        runCatching { target.delete() }
+        return PickedImageCopyResult.InvalidImage
+    }
+    return PickedImageCopyResult.Success(
+        LocalImageAttachment(
+            path = target.absolutePath,
+            mimeType = cleanMime,
+            maxEdge = maxEdge,
+        ),
+    )
+}
+
+/**
  * Safely copies a content URI picked from Android Photo Picker / GetContent into app-private cache
- * so [LocalImageAttachment] holds a durable readable file path for on-device vision inference.
+ * with a strict 16 MiB cap, image header validation, and guaranteed cleanup on failure.
  */
 suspend fun copyPickedImageToLocalCache(
     context: Context,
     uri: Uri,
     maxEdge: Int,
-): LocalImageAttachment? = withContext(Dispatchers.IO) {
-    runCatching {
-        val resolver = context.contentResolver
-        val mime = resolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
-        val ext = when {
-            mime.contains("png", ignoreCase = true) -> "png"
-            mime.contains("webp", ignoreCase = true) -> "webp"
-            else -> "jpg"
-        }
-        val dir = File(context.cacheDir, "ondevice-images").apply { mkdirs() }
-        val target = File(dir, "img_${UUID.randomUUID().toString().take(10)}.$ext")
-        resolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(target).use { output ->
-                input.copyTo(output)
-            }
-        } ?: return@runCatching null
-        if (!target.isFile || target.length() <= 0L) return@runCatching null
-        LocalImageAttachment(
-            path = target.absolutePath,
-            mimeType = mime,
-            maxEdge = maxEdge,
-        )
-    }.getOrNull()
+    maxBytes: Long = MAX_PICKED_IMAGE_BYTES,
+    boundsDecoder: ImageBoundsDecoder = DefaultAndroidBoundsDecoder,
+): PickedImageCopyResult = withContext(Dispatchers.IO) {
+    val resolver = context.contentResolver
+    val mime = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
+    val stream = runCatching { resolver.openInputStream(uri) }.getOrNull()
+        ?: return@withContext PickedImageCopyResult.IoError
+    val dir = File(context.cacheDir, "ondevice-images")
+    copyStreamToLocalImageCache(
+        input = stream,
+        cacheImagesDir = dir,
+        mimeType = mime,
+        maxEdge = maxEdge,
+        maxBytes = maxBytes,
+        boundsDecoder = boundsDecoder,
+    )
 }

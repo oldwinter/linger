@@ -9,13 +9,16 @@ import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.HudSamplePhase
 import dev.oldwinter.lingerx.ondevice.LiveInferenceHudSample
+import dev.oldwinter.lingerx.ondevice.LocalChatSession
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
+import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
 import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -269,6 +272,15 @@ object OnDeviceUiProjections {
         val ufsAdvisory: String?,
         val isMeteredNetwork: Boolean,
         val wifiOnlyEnabled: Boolean,
+        val wifiBlocked: Boolean,
+        val batteryOk: Boolean,
+        val thermalOk: Boolean,
+        val batteryPercent: Int,
+        val thermalStatus: String,
+        val canOverrideMeteredOnce: Boolean,
+        val isTooLargeForRam: Boolean,
+        val estimatedRamMb: Int,
+        val deviceTotalRamBytes: Long,
         val allowed: Boolean,
         val blockReason: String?,
     )
@@ -523,10 +535,18 @@ object OnDeviceUiProjections {
         hardware: DeviceHardwareProfile,
         isMeteredNetwork: Boolean,
         wifiOnlyEnabled: Boolean,
+        spec: OnDeviceModelSpec? = null,
     ): PreflightCheckProjection {
-        val storageOk = result.availableFreeBytes == Long.MAX_VALUE ||
-            result.requiredFreeBytes <= 0L ||
-            result.availableFreeBytes >= result.requiredFreeBytes
+        val storageOk = result.storageOk && (
+            result.availableFreeBytes == Long.MAX_VALUE ||
+                result.requiredFreeBytes <= 0L ||
+                result.availableFreeBytes >= result.requiredFreeBytes
+            )
+        val wifiBlocked = result.wifiBlocked || (wifiOnlyEnabled && isMeteredNetwork)
+        val batteryOk = result.batteryOk
+        val thermalOk = result.thermalOk
+        val canOverrideMeteredOnce = wifiBlocked && storageOk && batteryOk && thermalOk && (spec?.comingSoon != true)
+        val isTooLarge = spec != null && evaluateFluency(spec, hardware) == FluencyTier.TOO_LARGE
         val ufsTier = when {
             hardware.ufsSequentialReadMbPerSec <= 0.0 -> UfsSpeedTier.UNTESTED
             hardware.ufsSequentialReadMbPerSec >= 2500.0 -> UfsSpeedTier.FAST_UFS4
@@ -541,9 +561,75 @@ object OnDeviceUiProjections {
             ufsAdvisory = result.ufsAdvisory,
             isMeteredNetwork = isMeteredNetwork,
             wifiOnlyEnabled = wifiOnlyEnabled,
+            wifiBlocked = wifiBlocked,
+            batteryOk = batteryOk,
+            thermalOk = thermalOk,
+            batteryPercent = hardware.batteryPercent,
+            thermalStatus = hardware.thermalStatus,
+            canOverrideMeteredOnce = canOverrideMeteredOnce,
+            isTooLargeForRam = isTooLarge,
+            estimatedRamMb = spec?.estimatedRamMb ?: 0,
+            deviceTotalRamBytes = hardware.totalRamBytes,
             allowed = result.allowed,
             blockReason = result.blockReason,
         )
+    }
+
+    /**
+     * Collects all attachment file paths referenced by persisted messages across [sessions]
+     * so temporary cache cleanup never deletes an image already sent in chat history.
+     */
+    fun collectReferencedHistoryImagePaths(sessions: List<LocalChatSession>): Set<String> =
+        sessions.asSequence()
+            .flatMap { it.messages.asSequence() }
+            .flatMap { it.imageAttachments.asSequence() }
+            .map { it.path }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    /**
+     * Appends [added] to [current] up to [maxCount], returning the retained list and any evicted
+     * attachments that should have their temporary cache files cleaned up.
+     */
+    fun appendPendingAttachmentBounded(
+        current: List<LocalImageAttachment>,
+        added: LocalImageAttachment,
+        maxCount: Int = MAX_PENDING_VLM_ATTACHMENTS,
+    ): Pair<List<LocalImageAttachment>, List<LocalImageAttachment>> {
+        val combined = current + added
+        if (combined.size <= maxCount) return combined to emptyList()
+        val dropCount = combined.size - maxCount
+        return combined.drop(dropCount) to combined.take(dropCount)
+    }
+
+    /**
+     * Deletes local cached image files for [candidates] unless they are still referenced in
+     * [referencedHistoryPaths] or [retainedPaths].
+     */
+    fun deleteUnreferencedCachedImages(
+        candidates: List<LocalImageAttachment>,
+        referencedHistoryPaths: Set<String>,
+        retainedPaths: Set<String> = emptySet(),
+    ): Int {
+        var deleted = 0
+        for (att in candidates) {
+            val path = att.path.trim()
+            if (path.isEmpty() || path in referencedHistoryPaths || path in retainedPaths) continue
+            val file = File(path)
+            if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted += 1
+            }
+        }
+        return deleted
+    }
+
+    /**
+     * Returns true when a raw controller statusNotice contains technical jargon banned from
+     * `InterfaceMode.SIMPLE` so Simple mode can substitute plain-language localized copy.
+     */
+    fun statusNoticeContainsTechnicalJargon(notice: String?): Boolean {
+        if (notice.isNullOrBlank()) return false
+        return findForbiddenSimpleJargon(notice).isNotEmpty()
     }
 
     fun availableContextTiers(hardware: DeviceHardwareProfile): List<Int> {
@@ -742,6 +828,7 @@ object OnDeviceUiProjections {
 
     private const val BYTES_PER_GIB: Double = 1024.0 * 1024.0 * 1024.0
     private const val MIN_FAST_GGML_API: Int = 29
+    const val MAX_PENDING_VLM_ATTACHMENTS: Int = 4
 
     private val PRIMARY_RECOMMENDED_IDS: Set<String> = setOf(
         "spark-x2.6-4b-q4km",

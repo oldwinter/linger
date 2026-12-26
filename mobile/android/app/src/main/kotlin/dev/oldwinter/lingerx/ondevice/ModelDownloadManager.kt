@@ -126,6 +126,10 @@ data class DownloadPreflightResult(
     val availableFreeBytes: Long,
     val blockReason: String? = null,
     val ufsAdvisory: String? = null,
+    val storageOk: Boolean = true,
+    val wifiBlocked: Boolean = false,
+    val batteryOk: Boolean = true,
+    val thermalOk: Boolean = true,
 )
 
 @Serializable
@@ -418,58 +422,36 @@ class OnDeviceModelStorage(
             null
         }
 
-        if (spec.comingSoon) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." },
-                ufsAdvisory = ufsAdvisory,
-            )
+        val storageOk = avail == Long.MAX_VALUE || requiredFree <= 0L || avail >= requiredFree
+        val wifiBlocked = policy.wifiOnly && isMeteredNetwork
+        val batteryOk = !(policy.pauseOnLowBattery && !hardware.charging && hardware.batteryPercent < policy.minBatteryPercent)
+        val thermalOk = !(policy.pauseOnThermalThrottling &&
+            (hardware.thermalStatus == "serious" || hardware.thermalStatus == "critical"))
+
+        val blockReason = when {
+            spec.comingSoon ->
+                spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." }
+            !storageOk ->
+                "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+            !batteryOk ->
+                "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models."
+            !thermalOk ->
+                "Device thermal state is ${hardware.thermalStatus}; pausing download until device cools down."
+            wifiBlocked ->
+                "Wi-Fi-only downloads enabled; connect to an unmetered Wi-Fi network to resume."
+            else -> null
         }
-        if (avail != Long.MAX_VALUE && requiredFree > 0L && avail < requiredFree) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free).",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.wifiOnly && isMeteredNetwork) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Wi-Fi-only downloads enabled; connect to an unmetered Wi-Fi network to resume.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.pauseOnLowBattery && !hardware.charging && hardware.batteryPercent < policy.minBatteryPercent) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
-        if (policy.pauseOnThermalThrottling &&
-            (hardware.thermalStatus == "serious" || hardware.thermalStatus == "critical")
-        ) {
-            return DownloadPreflightResult(
-                allowed = false,
-                requiredFreeBytes = requiredFree,
-                availableFreeBytes = avail,
-                blockReason = "Device thermal state is ${hardware.thermalStatus}; pausing download until device cools down.",
-                ufsAdvisory = ufsAdvisory,
-            )
-        }
+
         return DownloadPreflightResult(
-            allowed = true,
+            allowed = blockReason == null,
             requiredFreeBytes = requiredFree,
             availableFreeBytes = avail,
+            blockReason = blockReason,
             ufsAdvisory = ufsAdvisory,
+            storageOk = storageOk,
+            wifiBlocked = wifiBlocked,
+            batteryOk = batteryOk,
+            thermalOk = thermalOk,
         )
     }
 
@@ -486,6 +468,34 @@ class OnDeviceModelStorage(
     }
 
     fun availableStorageBytes(): Long = runCatching { availableStorageProvider() }.getOrDefault(Long.MAX_VALUE)
+
+    /**
+     * Discards an in-progress or paused download for [spec], removing all partial `.part`,
+     * `.meta.json`, `.sha256` markers, and incomplete bundle artifacts so state resets to
+     * [DownloadPhase.NOT_DOWNLOADED]. Does not delete an already-completed imported model.
+     */
+    fun discardPartialDownload(spec: OnDeviceModelSpec): Boolean {
+        if (spec.isImported) return false
+        if (isDownloaded(spec)) return false
+        var deleted = false
+        for (artifact in spec.resolvedArtifacts()) {
+            val part = artifactPartFile(spec, artifact)
+            val meta = artifactMetaFile(spec, artifact)
+            val verifiedMarker = artifactVerifiedMarkerFile(spec, artifact)
+            val finalFile = artifactFile(spec, artifact)
+            if (part.exists()) deleted = part.delete() || deleted
+            if (meta.exists()) deleted = meta.delete() || deleted
+            if (verifiedMarker.exists()) deleted = verifiedMarker.delete() || deleted
+            if (finalFile.exists()) deleted = finalFile.delete() || deleted
+        }
+        if (spec.isMultiFileBundle) {
+            val bDir = bundleDir(spec)
+            if (bDir.exists()) {
+                deleted = bDir.deleteRecursively() || deleted
+            }
+        }
+        return deleted
+    }
 
     fun deleteModel(spec: OnDeviceModelSpec): Boolean {
         var deleted = false

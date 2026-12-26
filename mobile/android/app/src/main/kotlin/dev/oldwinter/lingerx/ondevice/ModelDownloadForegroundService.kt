@@ -39,6 +39,7 @@ data class ModelDownloadCommand(
     val action: String,
     val modelId: String,
     val mirror: DownloadMirrorSource? = null,
+    val allowMeteredOnce: Boolean = false,
 )
 
 /**
@@ -49,6 +50,9 @@ data class ModelDownloadCommand(
  */
 interface ModelDownloadDispatcher {
     fun startDownload(modelId: String, mirror: DownloadMirrorSource)
+    fun startDownload(modelId: String, mirror: DownloadMirrorSource, allowMeteredOnce: Boolean) {
+        startDownload(modelId, mirror)
+    }
     fun cancelDownload(modelId: String)
 }
 
@@ -69,6 +73,7 @@ class AndroidModelDownloadDispatcher internal constructor(
                 context = appContext,
                 modelId = cmd.modelId,
                 mirror = cmd.mirror ?: DownloadMirrorSource.HUGGINGFACE,
+                allowMeteredOnce = cmd.allowMeteredOnce,
             )
             ContextCompat.startForegroundService(appContext, intent)
         },
@@ -83,7 +88,11 @@ class AndroidModelDownloadDispatcher internal constructor(
     )
 
     override fun startDownload(modelId: String, mirror: DownloadMirrorSource) {
-        foregroundStarter(ModelDownloadForegroundService.startDownloadCommand(modelId, mirror))
+        startDownload(modelId, mirror, allowMeteredOnce = false)
+    }
+
+    override fun startDownload(modelId: String, mirror: DownloadMirrorSource, allowMeteredOnce: Boolean) {
+        foregroundStarter(ModelDownloadForegroundService.startDownloadCommand(modelId, mirror, allowMeteredOnce))
     }
 
     override fun cancelDownload(modelId: String) {
@@ -164,11 +173,16 @@ internal class ModelDownloadServiceCoordinator(
 ) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeMirrors = ConcurrentHashMap<String, DownloadMirrorSource>()
+    private val activeAllowMeteredOnce = ConcurrentHashMap<String, Boolean>()
     private val idleStopped = AtomicBoolean(true)
 
     fun hasActiveDownloads(): Boolean = activeJobs.isNotEmpty()
 
-    fun startDownload(modelId: String, mirror: DownloadMirrorSource): Boolean {
+    fun startDownload(
+        modelId: String,
+        mirror: DownloadMirrorSource,
+        allowMeteredOnce: Boolean = false,
+    ): Boolean {
         val cleanId = modelId.trim()
         if (cleanId.isEmpty()) {
             stopIfIdle()
@@ -182,6 +196,7 @@ internal class ModelDownloadServiceCoordinator(
         }
         idleStopped.set(false)
         activeMirrors[cleanId] = mirror
+        activeAllowMeteredOnce[cleanId] = allowMeteredOnce
 
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
@@ -189,7 +204,7 @@ internal class ModelDownloadServiceCoordinator(
                 val hw = runCatching { hardwareProvider() }.getOrDefault(DeviceHardwareProfile())
                 val cfg = store.loadConfig(hw)
                 val policy = DownloadPreflightPolicy(
-                    wifiOnly = cfg.wifiOnlyDownloads,
+                    wifiOnly = cfg.wifiOnlyDownloads && !allowMeteredOnce,
                     pauseOnLowBattery = cfg.pauseOnLowBattery,
                     pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
                 )
@@ -220,6 +235,7 @@ internal class ModelDownloadServiceCoordinator(
                 activeJobs.remove(cleanId, job)
                 if (!activeJobs.containsKey(cleanId)) {
                     activeMirrors.remove(cleanId)
+                    activeAllowMeteredOnce.remove(cleanId)
                 }
                 if (activeJobs.isEmpty()) {
                     stopIfIdle()
@@ -241,6 +257,7 @@ internal class ModelDownloadServiceCoordinator(
             runCatching { cancelResume(cleanId) }
             val existing = activeJobs.remove(cleanId)
             activeMirrors.remove(cleanId)
+            activeAllowMeteredOnce.remove(cleanId)
             existing?.cancel()
             val spec = OnDeviceModelCatalog.findById(cleanId, store.loadImportedModels())
             if (spec != null) {
@@ -260,16 +277,17 @@ internal class ModelDownloadServiceCoordinator(
      * with its active mirror and Wi-Fi policy, and stops the foreground service immediately.
      */
     fun handleTimeout() {
-        val pending = activeMirrors.entries.map { it.key to it.value }
+        val pending = activeMirrors.entries.map { Triple(it.key, it.value, activeAllowMeteredOnce[it.key] == true) }
         val jobs = activeJobs.values.toList()
         activeJobs.clear()
         activeMirrors.clear()
+        activeAllowMeteredOnce.clear()
         jobs.forEach { it.cancel() }
 
         val hw = runCatching { hardwareProvider() }.getOrDefault(DeviceHardwareProfile())
         val cfg = store.loadConfig(hw)
-        for ((modelId, mirror) in pending) {
-            enqueueResume(modelId, mirror, cfg.wifiOnlyDownloads)
+        for ((modelId, mirror, allowMeteredOnce) in pending) {
+            enqueueResume(modelId, mirror, cfg.wifiOnlyDownloads && !allowMeteredOnce)
         }
         stopIfIdle()
     }
@@ -278,6 +296,7 @@ internal class ModelDownloadServiceCoordinator(
         val jobs = activeJobs.values.toList()
         activeJobs.clear()
         activeMirrors.clear()
+        activeAllowMeteredOnce.clear()
         jobs.forEach { it.cancel() }
     }
 
@@ -371,7 +390,8 @@ class ModelDownloadForegroundService : Service() {
                 val mirrorName = intent?.getStringExtra(EXTRA_MIRROR).orEmpty()
                 val mirror = DownloadMirrorSource.entries.firstOrNull { it.name == mirrorName }
                     ?: DownloadMirrorSource.HUGGINGFACE
-                if (!coordinator.startDownload(modelId, mirror) && !coordinator.hasActiveDownloads()) {
+                val allowMeteredOnce = intent?.getBooleanExtra(EXTRA_ALLOW_METERED_ONCE, false) == true
+                if (!coordinator.startDownload(modelId, mirror, allowMeteredOnce) && !coordinator.hasActiveDownloads()) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                     return START_NOT_STICKY
@@ -435,11 +455,21 @@ class ModelDownloadForegroundService : Service() {
         const val ACTION_CANCEL: String = "dev.oldwinter.lingerx.ondevice.DOWNLOAD_CANCEL"
         const val EXTRA_MODEL_ID: String = "model_id"
         const val EXTRA_MIRROR: String = "mirror"
+        const val EXTRA_ALLOW_METERED_ONCE: String = "allow_metered_once"
         const val CHANNEL_ID: String = "lingerx_ondevice_model_downloads"
         private const val NOTIFICATION_ID: Int = 4219
 
-        fun startDownloadCommand(modelId: String, mirror: DownloadMirrorSource): ModelDownloadCommand =
-            ModelDownloadCommand(action = ACTION_START, modelId = modelId, mirror = mirror)
+        fun startDownloadCommand(
+            modelId: String,
+            mirror: DownloadMirrorSource,
+            allowMeteredOnce: Boolean = false,
+        ): ModelDownloadCommand =
+            ModelDownloadCommand(
+                action = ACTION_START,
+                modelId = modelId,
+                mirror = mirror,
+                allowMeteredOnce = allowMeteredOnce,
+            )
 
         fun cancelDownloadCommand(modelId: String): ModelDownloadCommand =
             ModelDownloadCommand(action = ACTION_CANCEL, modelId = modelId)
@@ -451,10 +481,18 @@ class ModelDownloadForegroundService : Service() {
                 if (command.mirror != null) {
                     putExtra(EXTRA_MIRROR, command.mirror.name)
                 }
+                if (command.allowMeteredOnce) {
+                    putExtra(EXTRA_ALLOW_METERED_ONCE, true)
+                }
             }
 
-        fun startDownloadIntent(context: Context, modelId: String, mirror: DownloadMirrorSource): Intent =
-            toIntent(context, startDownloadCommand(modelId, mirror))
+        fun startDownloadIntent(
+            context: Context,
+            modelId: String,
+            mirror: DownloadMirrorSource,
+            allowMeteredOnce: Boolean = false,
+        ): Intent =
+            toIntent(context, startDownloadCommand(modelId, mirror, allowMeteredOnce))
 
         fun cancelDownloadIntent(context: Context, modelId: String): Intent =
             toIntent(context, cancelDownloadCommand(modelId))
@@ -476,6 +514,7 @@ class ModelDownloadForegroundService : Service() {
             val data = Data.Builder()
                 .putString(EXTRA_MODEL_ID, modelId)
                 .putString(EXTRA_MIRROR, mirror.name)
+                .putBoolean(EXTRA_ALLOW_METERED_ONCE, !wifiOnly)
                 .build()
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
@@ -522,6 +561,7 @@ class ModelDownloadResumeWorker(
         val mirrorName = inputData.getString(ModelDownloadForegroundService.EXTRA_MIRROR).orEmpty()
         val mirror = DownloadMirrorSource.entries.firstOrNull { it.name == mirrorName }
             ?: DownloadMirrorSource.HUGGINGFACE
+        val allowMeteredOnce = inputData.getBoolean(ModelDownloadForegroundService.EXTRA_ALLOW_METERED_ONCE, false)
 
         val store = LocalChatStore(File(applicationContext.filesDir, "ondevice-llm"))
         val storage = OnDeviceModelStorage(File(applicationContext.filesDir, "ondevice-llm/models"))
@@ -548,7 +588,7 @@ class ModelDownloadResumeWorker(
                 mirror = mirror,
                 hardware = hw,
                 preflightPolicy = DownloadPreflightPolicy(
-                    wifiOnly = cfg.wifiOnlyDownloads,
+                    wifiOnly = cfg.wifiOnlyDownloads && !allowMeteredOnce,
                     pauseOnLowBattery = cfg.pauseOnLowBattery,
                     pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
                 ),
