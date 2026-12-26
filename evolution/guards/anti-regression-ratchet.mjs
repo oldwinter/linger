@@ -12,6 +12,10 @@ import {
   checkCrossPlatformIpv6SsrfParity,
   checkPermissionOutputGuardParity,
 } from "./cross-layer-security-ratchet.mjs";
+import {
+  checkProductionExampleTestStubs,
+  checkWebLocalStorageEntityAllowlist,
+} from "./production-stub-and-storage-ratchet.mjs";
 import { checkTearKnownBugCeiling } from "./run-tear-suite.mjs";
 import {
   checkTaskWikiContextAuthIsolation,
@@ -19,6 +23,7 @@ import {
   checkWindowsSpawnHideWindowParity,
 } from "./security-boundary-ratchet.mjs";
 import { checkSlimPackRuntimeParity } from "./slim-pack-contract-ratchet.mjs";
+import { checkSurfaceBudgetGuard } from "./surface-budget-guard.mjs";
 import {
   checkAgentPackageSecurityBoundary,
   checkDesktopPointChatPrivacyBoundary,
@@ -1060,6 +1065,9 @@ export function runAllAntiRegressionRatchets(
     checkRound47MeshEnterpriseAirgapRatchet(repoRoot, baseline),
     checkRound48OfflineExcerptRedactionRatchet(repoRoot, baseline),
     checkRound49ModelQueueConcurrencyRatchet(repoRoot, baseline),
+    checkSurfaceBudgetGuard(repoRoot, baseline),
+    checkProductionExampleTestStubs(repoRoot, baseline),
+    checkWebLocalStorageEntityAllowlist(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
