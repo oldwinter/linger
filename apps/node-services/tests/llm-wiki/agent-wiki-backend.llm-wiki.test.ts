@@ -469,8 +469,10 @@ describe("AgentWikiBackend", () => {
     expect(requests.map((entry) => [entry.step, entry.maxOutputChars])).toEqual(
       [["route:1/1", 36_000]],
     );
-    // Its source stays pending so a later refresh writes the page.
+    // Exhausted output_limited runs one bounded compact recovery and then
+    // marks the source unsettled so TeamHub enforces bounded tries.
     expect(result.unsettled).toEqual([request.changes.added[0]!.assetKey]);
+    expect(result.deferred).toEqual([]);
     expect(
       runaway.mock.calls.map(([request]) => [
         request.step,
@@ -480,7 +482,11 @@ describe("AgentWikiBackend", () => {
     ).toEqual([
       ["route:1/1", 36_000, 15 * 60_000],
       ["batch:1:write:0/1", 36_000, 15 * 60_000],
+      ["batch:1:write:compact:0/1", 60_000, 15 * 60_000],
     ]);
+    expect(runaway.mock.calls[2]![0].instructions).toContain(
+      "Output size limit recovery",
+    );
     // The client page waits for a later refresh; the generation still publishes.
     expect(files).not.toContain("clients/acme-robotics.md");
     expect(files).toContain("index.md");
