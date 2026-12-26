@@ -56,7 +56,7 @@ All error responses use TeamHub's standard UPPER_SNAKE error envelope:
 
 Owner memos are stored exclusively in `public.meeting_memos` keyed by `(tenant_id, owner_actor_id, capture_session_id)` and are strictly separate from daily `Pocket Note` entries.
 
-- **Default share/export/Room publish (`include_memo` omitted or `false`)**: TeamHub never appends raw `memo_markdown` **and** never exports any memo-fused AI summary or memo-fused Quick Notes (preventing LLM-paraphrased memo leakage). When only memo-fused summaries exist, TeamHub sets `memo_excluded_from_summary: true` and exports strictly transcript-derived share-safe highlights.
+- **Default share/export/Room publish (`include_memo` omitted or `false`)**: TeamHub never appends raw `memo_markdown` **and** never exports any memo-fused AI summary or memo-fused Quick Notes (preventing LLM-paraphrased memo leakage, even if the memo was later cleared). Whenever a private memo or memo-fusion taint exists and default share omits memo-derived content, TeamHub sets `memo_excluded_from_summary: true` (even when the exported fallback uses non-fused Quick Notes or transcript-only highlights).
 - **Explicit opt-in (`include_memo: true`)**: TeamHub exports the owner's fused summary and appends `## Private Memo` containing only the caller's own `memo_markdown`. Multi-human Rooms strictly isolate each participant's memo.
 
 ### 1.1 `GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo`
@@ -392,7 +392,7 @@ Operation ID: `listMeetingSummaryTemplates`
 
 - `POST /v0/tenants/{tenantId}/me/meetings/templates` (`createMeetingSummaryTemplate`) -> `201 Created`
 - `PATCH /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`updateMeetingSummaryTemplate`) -> `200 OK` (`403` on built-ins)
-- `DELETE /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`deleteMeetingSummaryTemplate`) -> `204 No Content` (`403` on built-ins; atomically cleans up dangling references in preferences, recurring series defaults, favorites, and summary configs, falling back to `auto`)
+- `DELETE /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`deleteMeetingSummaryTemplate`) -> `204 No Content` (`403` on built-ins; atomically cleans up dangling references: resets workspace `default_template_id` to `auto` if it pointed to the deleted template, prunes favorites, removes matching recurring series defaults, and sets `meeting_summary_configs.template_id = NULL` so per-meeting configs fall through to series/workspace defaults)
 - `PUT /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite` (`setMeetingSummaryTemplateFavorite`) -> Body `{ "is_favorite": true }` -> `200 OK` (works for both built-in and custom templates)
 
 ### 3.3 Recurring Calendar Series Defaults

@@ -31250,7 +31250,7 @@ type MeetingShareResult struct {
 	ExportedMarkdown string                  `json:"exported_markdown"`
 	Format           MeetingShareFormat      `json:"format"`
 
-	// MemoExcludedFromSummary True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share.
+	// MemoExcludedFromSummary True whenever a private memo or memo-fusion taint exists and default share omits memo-derived content (even when fallback output uses non-fused Quick Notes or transcript-only highlights).
 	MemoExcludedFromSummary *bool `json:"memo_excluded_from_summary,omitempty"`
 	MemoIncluded            bool  `json:"memo_included"`
 
@@ -38724,9 +38724,10 @@ type UpsertEnterpriseInferenceQuotaRequest struct {
 
 // UpsertMeetingSpeakerRequest defines model for UpsertMeetingSpeakerRequest.
 type UpsertMeetingSpeakerRequest struct {
-	ContactDocumentId *string `json:"contact_document_id,omitempty"`
-	DisplayName       string  `json:"display_name"`
-	IsSelf            *bool   `json:"is_self,omitempty"`
+	// ContactDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContactDocumentId *Id    `json:"contact_document_id,omitempty"`
+	DisplayName       string `json:"display_name"`
+	IsSelf            *bool  `json:"is_self,omitempty"`
 
 	// SaveAsSelfProfile When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
 	SaveAsSelfProfile *bool   `json:"save_as_self_profile,omitempty"`

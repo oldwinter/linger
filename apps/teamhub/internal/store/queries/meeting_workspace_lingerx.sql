@@ -463,9 +463,9 @@ INSERT INTO public.meeting_summary_configs (
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET template_id = COALESCE(EXCLUDED.template_id, public.meeting_summary_configs.template_id),
-    length_mode = COALESCE(EXCLUDED.length_mode, public.meeting_summary_configs.length_mode),
-    calendar_series_id = COALESCE(EXCLUDED.calendar_series_id, public.meeting_summary_configs.calendar_series_id),
+SET template_id = EXCLUDED.template_id,
+    length_mode = EXCLUDED.length_mode,
+    calendar_series_id = EXCLUDED.calendar_series_id,
     manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
     last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
     updated_at = clock_timestamp()

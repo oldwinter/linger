@@ -47,8 +47,8 @@ const (
 	MaxSpeakerDisplayNameRunes = 120
 	// MaxWikiContactIDRunes bounds a Personal Wiki contact page key.
 	MaxWikiContactIDRunes = 256
-	// MaxContactDocumentIDRunes bounds a Personal Wiki contact document ID.
-	MaxContactDocumentIDRunes = 128
+	// MaxContactDocumentIDRunes bounds a Personal Wiki contact document ID (OpenAPI Id).
+	MaxContactDocumentIDRunes = 64
 	// MaxCalendarSeriesIDRunes bounds a recurring calendar series ID.
 	MaxCalendarSeriesIDRunes = 256
 )

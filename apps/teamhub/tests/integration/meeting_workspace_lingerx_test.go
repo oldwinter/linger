@@ -1310,21 +1310,119 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 		t.Fatalf("P3-3 expected rollback to NULL overrides with memo taint preserved, got tpl=%v len=%v fused=%t", afterRejectTpl, afterRejectLen, afterRejectFused)
 	}
 	// Now allow Memory 200 and verify DB ALREADY had template_id='one_on_one' + length_mode='concise' inside Memory handler!
+	// First restore workspace default to customTpl + detailed so we can also prove [R4-P2] non-sticky regenerate overrides!
+	if status, _, body := env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/preferences", map[string]any{
+		"default_template_id": customTpl.Id,
+		"default_length_mode": "detailed",
+	}, ""); status != http.StatusOK {
+		t.Fatalf("R4-P2 restore custom workspace default status=%d body=%s", status, body)
+	}
 	mu.Lock()
 	rejectRegenStatus = 0
 	observedInHandler.checked = false
 	mu.Unlock()
-	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{
 		"template_id": "ONE_ON_ONE",
 		"length_mode": "concise",
-	}, ""); status != http.StatusOK {
+	}, "")
+	if status != http.StatusOK {
 		t.Fatalf("P3-3 regenerate status=%d body=%s", status, body)
+	}
+	var explicitRegenResp httpapi.MeetingSummaryRegenerateResult
+	if err := json.Unmarshal(body, &explicitRegenResp); err != nil ||
+		explicitRegenResp.TemplateId == nil || *explicitRegenResp.TemplateId != "one_on_one" ||
+		explicitRegenResp.LengthMode == nil || *explicitRegenResp.LengthMode != httpapi.MeetingSummaryLengthModeConcise {
+		t.Fatalf("R4-P2 explicit regenerate response mismatch: %+v err=%v", explicitRegenResp, err)
 	}
 	mu.Lock()
 	obs := observedInHandler
 	mu.Unlock()
 	if !obs.checked || obs.templateID != "one_on_one" || obs.lengthMode != "concise" || !obs.hasManual {
 		t.Fatalf("P3-3 expected config committed before Memory call, observed=%+v", obs)
+	}
+
+	// [R4-P2] Subsequent POST .../summary/regenerate {} (no explicit template/length)
+	// MUST overwrite prior explicit overrides with NULL so BOTH HTTP response AND
+	// persisted config / SQL view / ResolveQuickNotesContext resolve to workspace
+	// default (customTpl + detailed) with zero stickiness and preserved memo taint!
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{}, "")
+	if status != http.StatusOK {
+		t.Fatalf("R4-P2 empty regenerate status=%d body=%s", status, body)
+	}
+	var defaultRegenResp httpapi.MeetingSummaryRegenerateResult
+	if err := json.Unmarshal(body, &defaultRegenResp); err != nil ||
+		defaultRegenResp.TemplateId == nil || *defaultRegenResp.TemplateId != customTpl.Id ||
+		defaultRegenResp.LengthMode == nil || *defaultRegenResp.LengthMode != httpapi.MeetingSummaryLengthModeDetailed {
+		t.Fatalf("R4-P2 empty regenerate response mismatch: %+v err=%v", defaultRegenResp, err)
+	}
+	var clearedTpl, clearedLen, clearedSeries *string
+	var preservedFused bool
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT template_id, length_mode, calendar_series_id, last_summary_memo_fused
+		FROM meeting_summary_configs
+		WHERE tenant_id=$1 AND owner_actor_id=$2 AND capture_session_id=$3
+	`, acmeTenant, aliceActorID, captureID).Scan(&clearedTpl, &clearedLen, &clearedSeries, &preservedFused); err != nil {
+		t.Fatal(err)
+	}
+	if clearedTpl != nil || clearedLen != nil || clearedSeries != nil || !preservedFused {
+		t.Fatalf("R4-P2 expected NULL overrides + preserved memo taint after empty regenerate, got tpl=%v len=%v series=%v fused=%t",
+			clearedTpl, clearedLen, clearedSeries, preservedFused)
+	}
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT
+			COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto'),
+			COALESCE(cfg.length_mode, series.length_mode, pref.default_length_mode, 'standard')
+		FROM public.meeting_workspace_preferences pref
+		LEFT JOIN public.meeting_summary_configs cfg
+		  ON cfg.tenant_id = pref.tenant_id AND cfg.owner_actor_id = pref.owner_actor_id AND cfg.capture_session_id = $3
+		LEFT JOIN public.meeting_series_template_defaults series
+		  ON series.tenant_id = pref.tenant_id AND series.owner_actor_id = pref.owner_actor_id AND series.calendar_series_id = cfg.calendar_series_id
+		WHERE pref.tenant_id = $1 AND pref.owner_actor_id = $2
+	`, acmeTenant, aliceActorID, captureID).Scan(&viewTplID, &viewLenMode); err != nil {
+		t.Fatal(err)
+	}
+	if viewTplID != customTpl.Id || viewLenMode != "detailed" {
+		t.Fatalf("R4-P2 SQL view stuck after empty regenerate: got tpl=%q len=%q want %q/detailed", viewTplID, viewLenMode, customTpl.Id)
+	}
+	if genCtx, err = mwSvc.ResolveQuickNotesContext(t.Context(), acmeTenant, aliceActorID, captureID); err != nil ||
+		genCtx.Template.ID != customTpl.Id || genCtx.LengthMode != meetingworkspace.LengthModeDetailed {
+		t.Fatalf("R4-P2 ResolveQuickNotesContext stuck after empty regenerate: tpl=%q len=%q err=%v", genCtx.Template.ID, genCtx.LengthMode, err)
+	}
+
+	// [R4-P2] Regenerate with calendar_series_id only (no explicit template/length)
+	// resolves series default (decisions_actions / standard) in HTTP response, SQL view,
+	// and ResolveQuickNotesContext, and a subsequent empty regenerate reverts to workspace defaults!
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{
+		"calendar_series_id": "cal_case_norm",
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("R4-P2 series regenerate status=%d body=%s", status, body)
+	}
+	var seriesRegenResp httpapi.MeetingSummaryRegenerateResult
+	if err := json.Unmarshal(body, &seriesRegenResp); err != nil ||
+		seriesRegenResp.TemplateId == nil || *seriesRegenResp.TemplateId != "decisions_actions" ||
+		seriesRegenResp.LengthMode == nil || *seriesRegenResp.LengthMode != httpapi.MeetingSummaryLengthModeStandard {
+		t.Fatalf("R4-P2 series regenerate response mismatch: %+v err=%v", seriesRegenResp, err)
+	}
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT
+			COALESCE(cfg.template_id, series.template_id, pref.default_template_id, 'auto'),
+			COALESCE(cfg.length_mode, series.length_mode, pref.default_length_mode, 'standard')
+		FROM public.meeting_workspace_preferences pref
+		LEFT JOIN public.meeting_summary_configs cfg
+		  ON cfg.tenant_id = pref.tenant_id AND cfg.owner_actor_id = pref.owner_actor_id AND cfg.capture_session_id = $3
+		LEFT JOIN public.meeting_series_template_defaults series
+		  ON series.tenant_id = pref.tenant_id AND series.owner_actor_id = pref.owner_actor_id AND series.calendar_series_id = cfg.calendar_series_id
+		WHERE pref.tenant_id = $1 AND pref.owner_actor_id = $2
+	`, acmeTenant, aliceActorID, captureID).Scan(&viewTplID, &viewLenMode); err != nil {
+		t.Fatal(err)
+	}
+	if viewTplID != "decisions_actions" || viewLenMode != "standard" {
+		t.Fatalf("R4-P2 SQL view series resolution mismatch: got tpl=%q len=%q want decisions_actions/standard", viewTplID, viewLenMode)
+	}
+	if genCtx, err = mwSvc.ResolveQuickNotesContext(t.Context(), acmeTenant, aliceActorID, captureID); err != nil ||
+		genCtx.Template.ID != "decisions_actions" || genCtx.LengthMode != meetingworkspace.LengthModeStandard {
+		t.Fatalf("R4-P2 ResolveQuickNotesContext series mismatch: tpl=%q len=%q err=%v", genCtx.Template.ID, genCtx.LengthMode, err)
 	}
 
 	// [P3-4] OpenAPI Id maxLength & pattern validation returns 400 INVALID_REQUEST.

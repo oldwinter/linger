@@ -25693,7 +25693,7 @@ export interface components {
       title: string;
       summary_markdown: string;
       memo_included: boolean;
-      /** @description True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share. */
+      /** @description True whenever a private memo or memo-fusion taint exists and default share omits memo-derived content (even when fallback output uses non-fused Quick Notes or transcript-only highlights). */
       memo_excluded_from_summary?: boolean;
       exported_markdown: string;
       /** @description Structured JSON export payload populated when format is json. */
@@ -25777,7 +25777,7 @@ export interface components {
     UpsertMeetingSpeakerRequest: {
       display_name: string;
       wiki_contact_id?: string;
-      contact_document_id?: string;
+      contact_document_id?: components["schemas"]["Id"];
       is_self?: boolean;
       /** @description When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile. */
       save_as_self_profile?: boolean;
@@ -45945,6 +45945,7 @@ export interface operations {
         };
         content?: never;
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
@@ -46060,6 +46061,7 @@ export interface operations {
         };
         content?: never;
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
@@ -46108,6 +46110,7 @@ export interface operations {
           "application/json": components["schemas"]["MeetingMemo"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
@@ -46195,6 +46198,7 @@ export interface operations {
           "application/json": components["schemas"]["MeetingTranscriptWorkspace"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
@@ -46281,6 +46285,7 @@ export interface operations {
         };
         content?: never;
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

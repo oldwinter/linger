@@ -115,7 +115,7 @@ components:
           type: boolean
         memo_excluded_from_summary:
           type: boolean
-          description: True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share.
+          description: True whenever a private memo or memo-fusion taint exists and default share omits memo-derived content (even when fallback output uses non-fused Quick Notes or transcript-only highlights).
         exported_markdown:
           type: string
           maxLength: 320000
@@ -335,8 +335,7 @@ components:
           type: string
           maxLength: 256
         contact_document_id:
-          type: string
-          maxLength: 128
+          $ref: "./common.yaml#/components/schemas/Id"
         is_self:
           type: boolean
         save_as_self_profile:

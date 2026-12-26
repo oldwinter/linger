@@ -22,6 +22,8 @@ meetingMemo:
           application/json:
             schema:
               $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingMemo"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
       "401":
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
@@ -121,6 +123,8 @@ meetingTranscript:
           application/json:
             schema:
               $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingTranscriptWorkspace"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
       "401":
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
@@ -188,6 +192,7 @@ meetingSpeaker:
         type: string
         minLength: 1
         maxLength: 64
+        pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
   put:
     tags: [Personal Wiki]
     operationId: upsertMeetingSpeaker
@@ -220,6 +225,8 @@ meetingSpeaker:
     responses:
       "204":
         description: Speaker binding deleted.
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
       "401":
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
@@ -377,6 +384,8 @@ meetingSummaryTemplate:
     responses:
       "204":
         description: Custom summary template deleted.
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
       "401":
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
@@ -472,6 +481,8 @@ meetingSeriesTemplateDefault:
     responses:
       "204":
         description: Recurring series default deleted.
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
       "401":
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
