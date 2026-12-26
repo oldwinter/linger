@@ -111,10 +111,12 @@ func (a *App) getAgentPrivacyStatus(c *gin.Context) {
 			if rawPending, ok := airlock["pending_decisions"].([]any); ok {
 				pendingCount = len(rawPending)
 			}
-			if syncErr := a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock); syncErr != nil {
-				c.Header("X-Airlock-Daemon-Synced", "false")
-				if a.logger != nil {
-					a.logger.Warn("agent_privacy.daemon_reconcile_failed", "computer_id", computer.ComputerID, "error", syncErr)
+			if !auth.IsReadOnlySweep() {
+				if syncErr := a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock); syncErr != nil {
+					c.Header("X-Airlock-Daemon-Synced", "false")
+					if a.logger != nil {
+						a.logger.Warn("agent_privacy.daemon_reconcile_failed", "computer_id", computer.ComputerID, "error", syncErr)
+					}
 				}
 			}
 		}
@@ -592,7 +594,10 @@ func (a *App) loadAgentPrivacySavings(
 	savingsMap := defaultSavingsSnapshot(referenceModelID)
 	pricingRaw := defaultPricingModels()
 	if a.agentSponsorIsHostOwner(ctx, auth) {
-		queryPath := "/internal/v1/hybrid-router/overview?reference_model_id=" + url.QueryEscape(referenceModelID)
+		queryPath := "/internal/v1/hybrid-router/overview"
+		if !auth.IsReadOnlySweep() && strings.TrimSpace(referenceModelID) != "" {
+			queryPath += "?reference_model_id=" + url.QueryEscape(referenceModelID)
+		}
 		if routerSnap, liveErr := a.fetchNodeServicesJSON(ctx, http.MethodGet, queryPath, nil, localAiControlTimeout); liveErr == nil {
 			if s, ok := routerSnap["savings"].(map[string]any); ok {
 				savingsMap = s

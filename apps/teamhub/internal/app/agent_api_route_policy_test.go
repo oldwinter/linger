@@ -1,15 +1,18 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -312,5 +315,231 @@ func TestReadOnlySweepHTTPMiddlewareAllowsFixedTierAAndBlocksTierBCWithoutCards(
 	}
 	if len(computers.modelActions) != 0 {
 		t.Fatalf("read_only_sweep blocked writes must not dispatch model actions, got %d", len(computers.modelActions))
+	}
+}
+
+func TestReadOnlySweepPrivacyStatusAndSavingsAvoidMutations(t *testing.T) {
+	t.Parallel()
+
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	signToken := func(jti, contextKind, mode string) string {
+		t.Helper()
+		tok, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+			JTI:                "run_token_" + jti,
+			TenantID:           "tenant_1",
+			AgentActorID:       "actor_agent_1",
+			AgentID:            "agent_1",
+			RunID:              "run_" + jti,
+			ContextKind:        contextKind,
+			ContextID:          "ctx_" + jti,
+			PolicyMode:         mode,
+			AssignmentRevision: 1,
+			IAT:                now.Unix(),
+			EXP:                now.Add(10 * time.Minute).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	sweepToken := signToken("sweep_privacy_1", agentcredential.ContextKindLookAround, agentcredential.PolicyModeReadOnlySweep)
+	defaultToken := signToken("default_privacy_1", agentcredential.ContextKindRoom, agentcredential.PolicyModeDefault)
+
+	var (
+		mu              sync.Mutex
+		daemonActions   []string
+		overviewQueries []string
+	)
+	fakeNodeServices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/internal/v1/hybrid-router/overview" {
+			mu.Lock()
+			overviewQueries = append(overviewQueries, r.URL.RawQuery)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"savings": map[string]any{
+					"monthKey":                "2026-12",
+					"referenceModelId":        "gpt-5",
+					"month_saved_usd":         12.5,
+					"total_saved_tokens":      42000,
+					"local_offload_ratio_pct": 75.0,
+					"month_cloud_spent_usd":   3.25,
+					"total_local_calls":       15,
+					"total_cloud_calls":       5,
+					"total_escalated_calls":   1,
+				},
+				"pricing_models": []map[string]any{
+					{
+						"modelId":             "gpt-5",
+						"displayName":         "GPT-5",
+						"inputUsdPerMillion":  1.25,
+						"outputUsdPerMillion": 10.0,
+					},
+				},
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/local-ai-control") {
+			var body struct {
+				Action string `json:"action"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			daemonActions = append(daemonActions, body.Action)
+			mu.Unlock()
+			if body.Action == "airlock_status" {
+				// Intentionally return drifted daemon policy & glossary so
+				// non-sweep triggers reconcileDaemonAirlockConfig while
+				// read_only_sweep must skip reconciliation completely.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": map[string]any{
+						"policy": map[string]any{
+							"mode":                       "standard",
+							"block_categories":           []string{},
+							"max_high_risk_before_block": 5,
+							"local_classifier_enabled":   false,
+							"classifier_engine":          "l1_only",
+						},
+						"glossary": []any{},
+						"pending_decisions": []map[string]any{
+							{"id": "dec_pending_1"},
+						},
+						"session_audit": map[string]any{
+							"total_requests":      9,
+							"pseudonymized_count": 4,
+							"blocked_count":       1,
+							"allowed_count":       4,
+							"total_masked":        6,
+							"total_rehydrated":    6,
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"ok": true}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer fakeNodeServices.Close()
+
+	application, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
+	application.signingKey = signingKey
+	application.cfg.NodeServicesURL = fakeNodeServices.URL
+	application.cfg.NodeServicesInternalToken = "test-internal-token"
+
+	// Seed drifted policy, glossary, and reference_model_id in TeamHub state.
+	cfg, err := application.localAiLab.GetPrivacyRouterConfig(context.Background(), "tenant_1", "lc_test_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policy.Mode = "strict"
+	cfg.Glossary = []localailab.GlossaryEntry{{Term: "ProjectApollo", Category: "project_code"}}
+	cfg.ReferenceModelID = "claude-sonnet-4-6"
+	if _, err := application.localAiLab.SavePrivacyRouterConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var currentPolicyMode string
+	application.agentAuth = &fakeMcpContextService{
+		authorize: func(_ context.Context, _ string, _ string) (agentauth.Authorization, error) {
+			return agentauth.Authorization{
+				Principal: &agentcredential.Principal{
+					TenantID:       "tenant_1",
+					AgentID:        "agent_1",
+					AgentActorID:   "actor_agent_1",
+					AgentType:      "anotherme",
+					SponsorActorID: "actor_sponsor_1",
+				},
+				SponsorAccountID: "acct_host_1",
+				RoomID:           "room_1",
+				PolicyMode:       currentPolicyMode,
+			}, nil
+		},
+	}
+
+	router := newAgentAPITargetRouter()
+	router.GET("/api/agent/v1/privacy/status", application.agentAPITarget, application.getAgentPrivacyStatus)
+	router.GET("/api/agent/v1/privacy/savings", application.agentAPITarget, application.getAgentPrivacySavings)
+
+	// 1. Under read_only_sweep: privacy/status returns 200 and dispatches ONLY
+	// airlock_status (zero update_policy / update_glossary / update_org_policy writes).
+	currentPolicyMode = agentcredential.PolicyModeReadOnlySweep
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/agent/v1/privacy/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+sweepToken)
+	statusRec := httptest.NewRecorder()
+	router.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("sweep privacy/status code=%d want 200; body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var statusResp teamhubagentapi.AgentPrivacyStatusResponse
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatal(err)
+	}
+	if statusResp.PendingDecisionCount != 1 || statusResp.SessionAudit.TotalRequests != 9 || statusResp.GlossaryCount != 1 {
+		t.Fatalf("unexpected sweep privacy/status response: %+v", statusResp)
+	}
+	mu.Lock()
+	gotSweepActions := append([]string(nil), daemonActions...)
+	daemonActions = nil
+	mu.Unlock()
+	if len(gotSweepActions) != 1 || gotSweepActions[0] != "airlock_status" {
+		t.Fatalf("read_only_sweep privacy/status dispatched actions=%v, want [airlock_status] only", gotSweepActions)
+	}
+
+	// 2. Under read_only_sweep: privacy/savings returns 200 and calls
+	// /internal/v1/hybrid-router/overview WITHOUT reference_model_id query param.
+	savingsReq := httptest.NewRequest(http.MethodGet, "/api/agent/v1/privacy/savings", nil)
+	savingsReq.Header.Set("Authorization", "Bearer "+sweepToken)
+	savingsRec := httptest.NewRecorder()
+	router.ServeHTTP(savingsRec, savingsReq)
+	if savingsRec.Code != http.StatusOK {
+		t.Fatalf("sweep privacy/savings code=%d want 200; body=%s", savingsRec.Code, savingsRec.Body.String())
+	}
+	var savingsResp teamhubagentapi.AgentPrivacySavingsResponse
+	if err := json.Unmarshal(savingsRec.Body.Bytes(), &savingsResp); err != nil {
+		t.Fatal(err)
+	}
+	if savingsResp.TotalSavedTokens != 42000 || savingsResp.ReferenceModelId != "gpt-5" || len(savingsResp.PricingModels) != 1 {
+		t.Fatalf("unexpected sweep privacy/savings response: %+v", savingsResp)
+	}
+	mu.Lock()
+	gotSweepQueries := append([]string(nil), overviewQueries...)
+	overviewQueries = nil
+	mu.Unlock()
+	if len(gotSweepQueries) != 1 || gotSweepQueries[0] != "" {
+		t.Fatalf("read_only_sweep privacy/savings queries=%q, want single empty query (no reference_model_id)", gotSweepQueries)
+	}
+
+	// 3. Control check under PolicyModeDefault: privacy/status still reconciles
+	// drifted daemon airlock state, and privacy/savings still passes reference_model_id.
+	currentPolicyMode = agentcredential.PolicyModeDefault
+	defaultStatusReq := httptest.NewRequest(http.MethodGet, "/api/agent/v1/privacy/status", nil)
+	defaultStatusReq.Header.Set("Authorization", "Bearer "+defaultToken)
+	defaultStatusRec := httptest.NewRecorder()
+	router.ServeHTTP(defaultStatusRec, defaultStatusReq)
+	if defaultStatusRec.Code != http.StatusOK {
+		t.Fatalf("default privacy/status code=%d want 200; body=%s", defaultStatusRec.Code, defaultStatusRec.Body.String())
+	}
+	mu.Lock()
+	gotDefaultActions := append([]string(nil), daemonActions...)
+	mu.Unlock()
+	if len(gotDefaultActions) < 2 || gotDefaultActions[0] != "airlock_status" {
+		t.Fatalf("default privacy/status expected drift reconciliation actions after airlock_status, got %v", gotDefaultActions)
+	}
+
+	defaultSavingsReq := httptest.NewRequest(http.MethodGet, "/api/agent/v1/privacy/savings", nil)
+	defaultSavingsReq.Header.Set("Authorization", "Bearer "+defaultToken)
+	defaultSavingsRec := httptest.NewRecorder()
+	router.ServeHTTP(defaultSavingsRec, defaultSavingsReq)
+	if defaultSavingsRec.Code != http.StatusOK {
+		t.Fatalf("default privacy/savings code=%d want 200; body=%s", defaultSavingsRec.Code, defaultSavingsRec.Body.String())
+	}
+	mu.Lock()
+	gotDefaultQueries := append([]string(nil), overviewQueries...)
+	mu.Unlock()
+	if len(gotDefaultQueries) != 1 || gotDefaultQueries[0] != "reference_model_id=claude-sonnet-4-6" {
+		t.Fatalf("default privacy/savings queries=%q, want [reference_model_id=claude-sonnet-4-6]", gotDefaultQueries)
 	}
 }
