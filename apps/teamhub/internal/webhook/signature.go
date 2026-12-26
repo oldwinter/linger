@@ -38,6 +38,9 @@ func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBod
 		return ErrSignatureInvalid
 	}
 	normalizedHeaders := canonicalizeHeaders(headers)
+	if hasOversizedSignatureHeader(adapter, normalizedHeaders) {
+		return ErrSignatureInvalid
+	}
 	err := webhookverify.VerifySignature(provider, secret, normalizedHeaders, rawBody, now, replayWindow)
 	if err == nil {
 		return nil
@@ -57,8 +60,12 @@ func canonicalizeHeaders(headers http.Header) http.Header {
 	}
 	out := make(http.Header, len(headers))
 	for name, values := range headers {
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			continue
+		}
 		for _, v := range values {
-			out.Add(name, v)
+			out.Add(trimmedName, v)
 		}
 	}
 	return out
