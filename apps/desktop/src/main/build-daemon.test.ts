@@ -10,6 +10,7 @@ import {
   DAEMON_TARGETS,
   buildTeamhubLauncher,
   daemonFileName,
+  stageHapticsHelper,
 } from "../../scripts/build-daemon.mjs";
 
 const spawn = vi.hoisted(() =>
@@ -74,4 +75,9 @@ it("rejects an unknown target in buildTeamhubLauncher", async () => {
     buildTeamhubLauncher("unknown-target", outputPath),
   ).rejects.toThrow("Unknown daemon target unknown-target");
   expect(existsSync(outputPath)).toBe(false);
+});
+
+it("skips stageHapticsHelper safely for non-macOS targets", async () => {
+  await expect(stageHapticsHelper("linux-x64")).resolves.toBeUndefined();
+  await expect(stageHapticsHelper("win32-x64")).resolves.toBeUndefined();
 });

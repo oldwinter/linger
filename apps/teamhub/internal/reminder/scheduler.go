@@ -366,11 +366,15 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}); err != nil {
 		return ScheduleResult{}, false, err
 	}
-	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, fireDetail); err != nil {
+	finalRunStatus, err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, fireDetail)
+	if err != nil {
 		return ScheduleResult{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ScheduleResult{}, false, err
+	}
+	if finalRunStatus != RunStatusRunning {
+		s.notifyRoutineRunSettled(ctx, record.TenantID, record.ID, finalRunStatus)
 	}
 	return ScheduleResult{
 		ReminderID: record.ID, MessageID: delivery.MessageID, ScheduledFor: dueAt,

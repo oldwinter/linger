@@ -233,6 +233,7 @@ type ClientConfig struct {
 	RelaySPKIPins         map[string][]string
 	RelayStaticPublicKeys map[string]string
 	LANNoiseURLs          []string
+	VPNNoiseURLs          []string
 	HostPublicKey         string
 	PhonePrivateKey       []byte
 	PreferredRoute        string
@@ -257,6 +258,7 @@ type Client struct {
 	baseURL        string
 	primaryURL     string
 	fallbackURL    string
+	vpnURLs        []string
 	relayURL       string
 	preferredRoute string
 	activeVia      string
@@ -353,9 +355,18 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	transport := newPinnedTransport(cfg.TLSFingerprint)
 
+	vpnURLs := make([]string, 0, len(cfg.VPNNoiseURLs))
+	for _, raw := range cfg.VPNNoiseURLs {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed != "" {
+			vpnURLs = append(vpnURLs, trimmed)
+		}
+	}
+
 	c := &Client{
 		primaryURL:     primary,
 		fallbackURL:    fallback,
+		vpnURLs:        vpnURLs,
 		preferredRoute: relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
 		token:          cfg.Token,
 		tlsFingerprint: cfg.TLSFingerprint,

@@ -38,6 +38,13 @@ components:
           description: ws origins the computer answers on in the local network now.
           items:
             type: string
+        vpn_urls:
+          type: array
+          description: >-
+            ws origins the computer answers on over discovered or configured
+            virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula).
+          items:
+            type: string
     MobileRelayEndpoint:
       type: object
       additionalProperties: false
@@ -110,6 +117,21 @@ components:
             now.
           items:
             type: string
+        vpn_addresses:
+          type: array
+          description: >-
+            Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird,
+            Nebula, plus host-configured manual virtual LAN addresses) where
+            this computer accepts direct Noise_XK phone connections now.
+          items:
+            type: string
+        manual_virtual_net_hosts:
+          type: array
+          description: >-
+            Host-configured manual virtual LAN IPv4 addresses or hostnames
+            merged ahead of auto-discovered virtual LAN candidates.
+          items:
+            type: string
     CreateMobileRelayNodeRequest:
       type: object
       additionalProperties: false
@@ -133,6 +155,23 @@ components:
       properties:
         enabled:
           type: boolean
+    UpdateMobileRelaysRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        manual_virtual_net_hosts:
+          type: array
+          maxItems: 8
+          description: >-
+            Host-configured manual virtual LAN addresses (EasyTier, ZeroTier,
+            WireGuard, etc.) merged ahead of auto-discovered virtual LAN
+            candidates. Editable on the host computer only; remote phones
+            receive 403 RELAY_PRIVATE_FROM_PHONE.
+          items:
+            type: string
+            maxLength: 253
     PairedPhone:
       type: object
       additionalProperties: false

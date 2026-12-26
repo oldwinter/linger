@@ -1443,6 +1443,30 @@ components:
         room_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: The Room or Thread that shows the Run's status.
+    GoalStateStatus:
+      type: string
+      enum: [active, completed, cancelled]
+      x-enum-varnames:
+        - GoalStateStatusActive
+        - GoalStateStatusCompleted
+        - GoalStateStatusCancelled
+    GoalState:
+      type: object
+      additionalProperties: false
+      required: [status]
+      description: >-
+        Structured lifecycle state for a Goal Run initiated via Antigravity
+        /goal runtime directives.
+      properties:
+        status:
+          $ref: "#/components/schemas/GoalStateStatus"
+        objective:
+          type: string
+          maxLength: 2000
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
     AgentRuntimeWorkingStatusChangedEvent:
       type: object
       additionalProperties: false
@@ -1477,6 +1501,8 @@ components:
             Optional public queue label for queued, or the full provider-visible reasoning summary
             title for thinking. Omit for working and waiting_background; raw reasoning is never
             allowed.
+        goal_state:
+          $ref: "#/components/schemas/GoalState"
     AgentRuntimeExecutionFailure:
       type: object
       additionalProperties: false
@@ -1624,6 +1650,8 @@ components:
           description: Follow-up inputs whose application to this Run could not be confirmed. Does not change the Run outcome.
           items:
             type: string
+        goal_state:
+          $ref: "#/components/schemas/GoalState"
     AgentRuntimePlanStep:
       type: object
       additionalProperties: false

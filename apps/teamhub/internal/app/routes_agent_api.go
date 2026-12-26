@@ -57,6 +57,8 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/emoji-reactions", nil, a.sendAgentEmojiReaction),
 		route(http.MethodPost, "/api/agent/v1/knowledge/read", nil, a.readAgentKnowledge),
 		route(http.MethodPost, "/api/agent/v1/knowledge/search", nil, a.searchAgentKnowledge),
+		route(http.MethodPost, "/api/agent/v1/meetings/list", nil, a.listAgentMeetings),
+		route(http.MethodPost, "/api/agent/v1/meetings/regenerate", nil, a.regenerateAgentMeetingSummary),
 		route(http.MethodPost, "/api/agent/v1/memory/forget", nil, a.forgetAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/memory/tidy", nil, a.tidyAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/run-communication", teamhubagentapi.CommunicateAgentRunParams{}, a.communicateAgentRun),

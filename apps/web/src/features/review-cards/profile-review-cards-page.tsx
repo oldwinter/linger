@@ -20,6 +20,7 @@ import {
 import { useNavigate, useParams } from "react-router";
 
 import { desktopPlatform } from "@/app/desktop-shell";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -580,6 +581,7 @@ function ProfileReviewCardsPageBody({ tenantId }: { tenantId: string }) {
                 key={value}
                 onClick={() => setTab(value)}
                 onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                  if (!canHandleRovingKey(event.nativeEvent)) return;
                   let nextIndex: number | null = null;
                   if (event.key === "ArrowRight") {
                     nextIndex = (index + 1) % allTabs.length;

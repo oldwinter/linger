@@ -14,6 +14,7 @@ import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-cont
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
@@ -93,11 +94,11 @@ export function WorkItemAssigneesSection({
               <ActorAvatar
                 actorId={actor.id}
                 kind={actor.kind}
-                name={actor.display_name}
+                name={actorDisplayName(actor, t)}
                 size="micro"
               />
               <span className="min-w-0 flex-1 truncate text-app-ink">
-                {actor.display_name}
+                {actorDisplayName(actor, t)}
               </span>
               <Button
                 aria-busy={
@@ -105,12 +106,14 @@ export function WorkItemAssigneesSection({
                   undefined
                 }
                 aria-label={t(m.unassignNamed, {
-                  name: actor.display_name,
+                  name: actorDisplayName(actor, t),
                 })}
                 disabled={assignmentPending}
                 onClick={() => unassignActor(actor.id)}
                 size="compactIcon"
-                title={t(m.unassignNamed, { name: actor.display_name })}
+                title={t(m.unassignNamed, {
+                  name: actorDisplayName(actor, t),
+                })}
                 tone="ghost"
               >
                 <Icon icon={Cancel01Icon} size={14} />

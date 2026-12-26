@@ -783,7 +783,16 @@ Gateway and runs Agents. The daemon exits with the app.
   `${version}-`), atomically swaps and deletes the superseded stage once
   `prepareUpdate` completes, and aborts in-flight `prepareUpdate` while
   discarding the newer stage if `install()` enters `waiting`/`installing`
-  first. On installed Windows builds (`windows-setup` with
+  first. Scheduled background checks in both `UpdaterModule` and
+  `BundleUpdaterModule` stay silent on check/download failures (logging with
+  deduplication and backing off via `#consecutiveCheckFailures` /
+  `#consecutiveFailures` while preserving the last known state instead of
+  surfacing red orb/sheet/tray errors), while manual `check()` calls (including
+  a manual call coalescing onto an in-flight background check) and `install()`
+  failures attach `phase` (`"check"` | `"install"`) and `errorCode`
+  (`"network"` | `"server"` | `"unknown"`) so the UI and tray render distinct,
+  friendly localized messages without exposing raw `net::ERR_*` or HTTP status
+  strings. On installed Windows builds (`windows-setup` with
   `installDir`), when the signed manifest includes `win32-x64-archive`
   (`archivePackageFor`, pointing to `Linger-<ver>-windows-x64-portable.zip`
   while keeping `win32-x64` at `setup.exe` for older clients), it downloads and
@@ -800,6 +809,50 @@ Gateway and runs Agents. The daemon exits with the app.
   warm local services running. When `win32-x64-archive` or `installDir` is
   absent, it falls back cleanly to downloading and running `setup.exe`
   (`/update /relaunch`).
+  Staged shell update persistence and startup recovery live in
+  `src/main/staged-update-store.ts`: once a shell package is verified,
+  extracted, and prepared, `UpdaterModule` atomically persists schema-1
+  metadata (`mode`, `version`, `path`, target bundle/installDir, and `pkg`
+  digest/size) to `<userData>/updates/staged-update.json`. On startup,
+  `UpdaterModule.start()` restores valid stages back to `ready` after strict
+  regular-file, version (`> current`), path-confinement, exact
+  `.Linger-update-<version>` wrapper, and on-disk integrity checks (non-empty
+  non-symlink app bundle, `verifyStagedWindowsApp`, or streaming SHA-256 for
+  `windows-setup`), discarding obsolete/invalid metadata cleanly; `#cleanup()`
+  protects both the active staged directory and `staged-update.json`, and
+  `check()` / `applyVerifiedShell()` reuse same-version/same-digest stages
+  with zero bytes downloaded (discarding and re-downloading only if the signed
+  manifest changes digest). After spawning the detached Windows archive helper
+  or `setup.exe`, `staged-update.json` intentionally stays on disk: if the
+  external apply succeeds, the upgraded version discards the obsolete metadata
+  on next launch; if the external helper fails or rolls back after exit, the
+  previous version recovers the intact staged folder back into `ready` without
+  re-downloading.
+  Quit-time `waiting` shell update orchestration, unified interactive quit
+  confirmation (`createQuitConfirmationCoordinator`), and localized
+  quit-and-update confirmation copy live in `src/main/quit-update-apply.ts`
+  (`dialogs.messages.ts` and `zh-CN.json`): both UI quit entry points (Tray
+  Quit, window close without tray) and OS-level `before-quit` triggers
+  (macOS `Cmd+Q`, Application Menu Quit, Dock Quit) route through the same
+  confirmation gate whenever tasks are busy, a V2 update is transitioning, or a
+  `waiting` shell update will apply on quit (deferring the modal alert off the
+  synchronous `before-quit` turn so AppKit processes `event.preventDefault()`
+  first, while programmatic quits — `--quit`, `--quit --keep-services`,
+  `requestRestart()`, `requestUpdateQuit()` — and confirmed quits bypass via
+  `AppLifecycle.shouldBypassQuitConfirmation()` / `confirmQuit()`). Once
+  confirmed (or when non-interactive), explicit quit (`before-quit` with
+  `stopReason === "quit"`, excluding `--quit --keep-services` and
+  restart/update flows) calls `updater.prepareQuit()` synchronously to detach
+  `runtime.activity` listeners (and `AppLifecycle.requestRestart()` ignores
+  late restart requests once quitting or confirmed), waits for local models,
+  daemon tasks, and local services to stop, and calls
+  `updater.applyWaitingOnQuit({ relaunch })` to complete the swap (macOS `.app`
+  bundle swap in-process, or Windows archive
+  detached helper with `relaunch: false` unless reopened mid-quit). Swap
+  failures log `update.quit_apply_failed` and preserve valid staged artifacts
+  for next-launch recovery without blocking app exit; non-`waiting` (`ready`)
+  updates and legacy `windows-setup` installers stay persisted on disk without
+  applying or popping a GUI wizard on quit.
   Windows refuses to rename a directory that is any process's cwd, so on
   Windows `main()` also moves the main process's cwd from `installDir` to
   `<userData>` (`working-directory.ts`) before any module starts, so the
@@ -1383,13 +1436,21 @@ Gateway and runs Agents. The daemon exits with the app.
   during pre-enrollment Setup, and skipping when
   `<active home>/installer/stop-completed.json` already records a full clean
   stop including local models since quit began), stops all modules in
-  `ModuleHost.stop("quit")` (`ComputerDaemon` and `WindowManager`), and then
+  `ModuleHost.stop("quit")` (`ComputerDaemon` — using `DAEMON_STOP_GRACE_MS`
+  of 8 s and `DAEMON_STOP_TIMEOUT_MS` of 12 s above Pi's 7.1 s `stopTree`
+  budget, terminating hung Windows daemons via `windowsTreeTermination`
+  `taskkill /PID /T /F`, and sending `{"type":"shutdown","stop_managed_services":true}`
+  only on explicit `"quit"` so agent-started `ManagedServiceRegistry` services
+  stop on quit while surviving `"update"` — and `WindowManager`), and then
   runs `LocalServer.stopLocalServicesOnQuit({ requestedAt })` outside
-  `ModuleHost`'s 5 s module timeout. It waits briefly for any aborted
+  `ModuleHost`'s 5 s default module timeout. It waits briefly for any aborted
   `--resume` / fast-ready reconcile child to exit (`SIGTERM` with `SIGKILL`
   escalation), then runs
   `installer.js --home <default home> [--extra-home <custom>] [--requested-at <epoch-ms>] --stop [--skip-localmodels] --instance desktop`
-  under `ELECTRON_RUN_AS_NODE` with output in `<active home>/installer/quit-stop.log`
+  using the shared `<home>/desktop/node/v*/node.exe` on Windows when staged
+  (avoiding holding an `installDir\Linger.exe` image handle if teardown exceeds
+  20 s) or `ELECTRON_RUN_AS_NODE` otherwise, with output in
+  `<active home>/installer/quit-stop.log`
   (skipping the spawn if `<active home>/installer/stop-completed.json` already
   records a clean stop covering every target home — and local models too when
   `--skip-localmodels` is omitted — since quit began, so a preserved older
@@ -1488,10 +1549,15 @@ Gateway and runs Agents. The daemon exits with the app.
   `<userData>/artifact-files/v-<versionId>/`, while mutable unversioned
   documents always re-fetch fresh from `/v0/documents/{documentId}/downloads`.
   User downloads are placed atomically without clobbering in the OS Downloads
-  directory (`placeFileWithoutClobber`). Direct launches via `shell.openPath`
-  (or Linux `xdg-open`) enforce the canonical `@linger/service-kit/executable-artifact`
-  blocklist against request metadata, server `Content-Type` /
-  `Content-Disposition` headers, and final on-disk filenames.
+  directory (`placeFileWithoutClobber`). HTML artifacts (`.html`/`.htm`) opened
+  via `openWithDefaultApp` request a signed `/v0/document-versions/{id}/preview-sessions`
+  URL and launch the system browser (`shell.openExternal` / Linux `xdg-open`)
+  directly on the preview HTTP origin instead of `file://`, preserving
+  `isSecureContext` and relative sibling assets. Direct launches via
+  `shell.openPath` (or Linux `xdg-open`) enforce the canonical
+  `@linger/service-kit/executable-artifact` blocklist against request metadata,
+  server `Content-Type` / `Content-Disposition` headers, and final on-disk
+  filenames.
 - `context-menu.ts` (`src/main/context-menu.ts`) attaches a localized native
   Electron `context-menu` handler to the main content view (providing Copy
   Image, Save Image As…, Copy Link Address, and standard text edit items while
