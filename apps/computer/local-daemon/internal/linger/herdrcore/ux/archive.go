@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -237,6 +238,12 @@ func NewArchiveStore(opts ArchiveStoreOptions) *ArchiveStore {
 	return s
 }
 
+// Keep transcript locations in private state only. ArchiveEntry is also sent over the wire.
+type storedArchiveEntry struct {
+	ArchiveEntry
+	Path string `json:"source_path,omitempty"`
+}
+
 func (s *ArchiveStore) loadLocked() {
 	if s.filePath == "" {
 		return
@@ -245,11 +252,17 @@ func (s *ArchiveStore) loadLocked() {
 	if err != nil {
 		return
 	}
-	var list []ArchiveEntry
+	var list []storedArchiveEntry
 	if json.Unmarshal(raw, &list) != nil {
 		return
 	}
-	for _, entry := range list {
+	for _, record := range list {
+		entry := record.ArchiveEntry
+		if filepath.IsAbs(record.Path) {
+			entry.SourcePath = record.Path
+			entry.SourceRootDir = filepath.Dir(record.Path)
+			entry.SourceRelPath = filepath.Base(record.Path)
+		}
 		if !validArchiveIDRe.MatchString(entry.ID) || entry.Source != "archive" {
 			continue
 		}
@@ -262,9 +275,9 @@ func (s *ArchiveStore) saveLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	list := make([]ArchiveEntry, 0, len(s.entries))
+	list := make([]storedArchiveEntry, 0, len(s.entries))
 	for _, entry := range s.entries {
-		list = append(list, entry)
+		list = append(list, storedArchiveEntry{ArchiveEntry: entry, Path: entry.SourcePath})
 	}
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].ArchivedAt > list[j].ArchivedAt
@@ -334,7 +347,9 @@ func (s *ArchiveStore) Archive(input ArchiveCreateInput) (ArchiveEntry, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.entries) >= MaxArchiveEntries {
+	previous := s.entries
+	s.entries = maps.Clone(previous)
+	if _, exists := s.entries[id]; !exists && len(s.entries) >= MaxArchiveEntries {
 		// Evict the single oldest archive record (no cliff-clear).
 		oldestID := ""
 		oldestTS := ""
@@ -350,6 +365,7 @@ func (s *ArchiveStore) Archive(input ArchiveCreateInput) (ArchiveEntry, error) {
 	}
 	s.entries[id] = entry
 	if err := s.saveLocked(); err != nil {
+		s.entries = previous
 		return ArchiveEntry{}, err
 	}
 	return entry, nil
@@ -361,19 +377,26 @@ func (s *ArchiveStore) List(ctx context.Context) []ArchiveEntry {
 	if s == nil {
 		return []ArchiveEntry{}
 	}
+	out := s.Saved()
+	if scanner := s.pastSessions; scanner != nil {
+		out = append(out, scanner.Scan(ctx)...)
+	}
+	sortArchives(out)
+	return out
+}
+
+// Saved snapshots internal records without scanning external agent directories.
+func (s *ArchiveStore) Saved() []ArchiveEntry {
 	s.mu.Lock()
 	out := make([]ArchiveEntry, 0, len(s.entries)+32)
 	for _, entry := range s.entries {
 		out = append(out, entry)
 	}
-	scanner := s.pastSessions
 	s.mu.Unlock()
-
-	if scanner != nil {
-		discovered := scanner.Scan(ctx)
-		out = append(out, discovered...)
-	}
-
+	sortArchives(out)
+	return out
+}
+func sortArchives(out []ArchiveEntry) {
 	sort.Slice(out, func(i, j int) bool {
 		ti := out[i].UpdatedAt
 		if ti == "" {
@@ -388,7 +411,6 @@ func (s *ArchiveStore) List(ctx context.Context) []ArchiveEntry {
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out
 }
 
 // Get locates an internal archive record or a read-only external past session.
@@ -430,11 +452,16 @@ func (s *ArchiveStore) Delete(id string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.entries[id]; !ok {
+	entry, ok := s.entries[id]
+	if !ok {
 		return ErrArchiveNotFound
 	}
 	delete(s.entries, id)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.entries[id] = entry
+		return err
+	}
+	return nil
 }
 
 // ReadConversation returns a zero-terminal read-only transcript preview for an

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -370,5 +371,60 @@ func TestRestShellExecLineRejectsCommandSubstitutionAndControlChars(t *testing.T
 	}
 	if !strings.Contains(string(out), "\x1b]7577;state=resting;") {
 		t.Fatalf("expected linger-rest.sh OSC 7577 beacon output, got %q", string(out))
+	}
+}
+
+func TestSleepPaneAbortsWhenViewedDuringGracefulExit(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	var viewed atomic.Bool
+	exitCalls := 0
+
+	mgr := NewSleepManager(SleepManagerOptions{
+		StateDir: t.TempDir(),
+		Now:      func() time.Time { return now },
+		Ops: SleepOps{
+			IsViewed: func(address string) bool {
+				return address == "t1" && viewed.Load()
+			},
+			SendGracefulExit: func(_ context.Context, _, _ string) error {
+				exitCalls++
+				// Simulate a viewer attaching to t1 while graceful-exit RPC is in flight.
+				viewed.Store(true)
+				return nil
+			},
+		},
+	})
+	if _, err := mgr.UpdateSettings(SleepSettings{
+		AutoSleepEnabled:        true,
+		IdleTimeoutSeconds:      300,
+		RestShellTimeoutSeconds: 600,
+	}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	cand := SleepCandidate{
+		Address:        "t1",
+		Agent:          "claude",
+		LastActivityAt: now.Add(-1 * time.Hour),
+		IsViewed:       false,
+	}
+	st, slept, err := mgr.SleepPane(t.Context(), cand, false)
+	if err != nil {
+		t.Fatalf("SleepPane returned unexpected error: %v", err)
+	}
+	if slept || st.Sleeping || mgr.IsSleeping("t1") {
+		t.Fatalf("expected sleep aborted when pane became viewed during graceful exit, slept=%v st=%+v isSleeping=%v", slept, st, mgr.IsSleeping("t1"))
+	}
+	if exitCalls != 1 {
+		t.Fatalf("expected 1 graceful exit attempt, got %d", exitCalls)
+	}
+
+	// While viewed remains true, subsequent SleepPane and EvaluateIdleTick must not even invoke SendGracefulExit.
+	summary := mgr.EvaluateIdleTick(t.Context(), []SleepCandidate{cand})
+	if len(summary.SleptAddresses) != 0 || mgr.IsSleeping("t1") {
+		t.Fatalf("expected viewed pane skipped during idle tick, summary=%+v", summary)
+	}
+	if exitCalls != 1 {
+		t.Fatalf("expected viewed pane to skip graceful exit RPC, got %d calls", exitCalls)
 	}
 }

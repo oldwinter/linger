@@ -122,8 +122,11 @@ type SleepCandidate struct {
 // SleepOps injects side-effecting operations for Tier 1 sleep and wake.
 type SleepOps struct {
 	HasActiveChildProcess func(ctx context.Context, address string) (bool, error)
-	SendGracefulExit      func(ctx context.Context, address, agent string) error
-	WakeTerminal          func(ctx context.Context, state SleepPaneState, initialMessage string) error
+	// IsViewed reports whether a viewer is currently attached to address.
+	// Callbacks must not call back into SleepManager methods.
+	IsViewed         func(address string) bool
+	SendGracefulExit func(ctx context.Context, address, agent string) error
+	WakeTerminal     func(ctx context.Context, state SleepPaneState, initialMessage string) error
 }
 
 // SleepTickSummary reports actions taken during one idle evaluation pass.
@@ -248,7 +251,14 @@ func (m *SleepManager) RecordTypedInto(address string) {
 		return
 	}
 	m.mu.Lock()
-	m.lastTypedAt[address] = m.now()
+	now := m.now()
+	m.lastTypedAt[address] = now
+	if st := m.panes[address]; st != nil && (st.Sleeping || st.RestingShell) {
+		st.Sleeping = false
+		st.RestingShell = false
+		st.Tier = 0
+		st.WakeCarryEnds = now.Add(WakeCarryDuration)
+	}
 	m.mu.Unlock()
 }
 
@@ -336,7 +346,7 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 		m.mu.Unlock()
 		return SleepPaneState{}, false, nil
 	}
-	if candidate.IsWorking {
+	if candidate.IsWorking || candidate.IsViewed {
 		m.mu.Unlock()
 		return SleepPaneState{}, false, nil
 	}
@@ -351,9 +361,13 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 		return SleepPaneState{}, false, nil
 	}
 	checkChild := m.ops.HasActiveChildProcess
+	isViewed := m.ops.IsViewed
 	sendExit := m.ops.SendGracefulExit
 	m.mu.Unlock()
 
+	if isViewed != nil && isViewed(addr) {
+		return SleepPaneState{}, false, nil
+	}
 	if candidate.HasChildProcess {
 		return SleepPaneState{}, false, nil
 	}
@@ -380,6 +394,10 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 		Agent:        candidate.Agent,
 	}
 	m.mu.Lock()
+	if m.lastTypedAt[addr] != typedAt || ctx.Err() != nil || (isViewed != nil && isViewed(addr)) {
+		m.mu.Unlock()
+		return SleepPaneState{}, false, ctx.Err()
+	}
 	m.panes[addr] = &state
 	m.mu.Unlock()
 	return state, true, nil
@@ -460,7 +478,8 @@ func (m *SleepManager) EvaluateIdleTick(ctx context.Context, candidates []SleepC
 		}
 		if state.Sleeping && !state.RestingShell && idleFor >= restThreshold {
 			m.mu.Lock()
-			if st, ok := m.panes[c.Address]; ok && st.Sleeping && !st.RestingShell {
+			isViewed := m.ops.IsViewed
+			if st, ok := m.panes[c.Address]; ok && st.Sleeping && !st.RestingShell && (isViewed == nil || !isViewed(c.Address)) {
 				st.RestingShell = true
 				st.Tier = 2
 				summary.RestAddresses = append(summary.RestAddresses, c.Address)
