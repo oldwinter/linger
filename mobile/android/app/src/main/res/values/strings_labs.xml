@@ -5,7 +5,7 @@
     <string name="labs_title">Experimental features</string>
     <string name="labs_subtitle">Opt-in previews and diagnostics</string>
     <string name="labs_intro">Try early features before they graduate. All switches default to off, apply immediately, and turning one off never deletes saved data.</string>
-    <string name="labs_simple_mode_notice">Simple Mode is active. Experimental entries stay hidden in chats and menus until you switch to Expert mode.</string>
+    <string name="labs_simple_mode_notice">Everyday Mode is active. Experimental entries stay hidden in chats and menus until you switch to Engineering Mode.</string>
     <string name="labs_disable_all">Disable all</string>
     <string name="labs_disabled_one_toast">Turned off 1 experimental feature.</string>
     <string name="labs_disabled_all_toast">Turned off %1$d experimental features.</string>
