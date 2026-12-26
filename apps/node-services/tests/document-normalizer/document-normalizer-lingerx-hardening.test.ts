@@ -416,9 +416,29 @@ describe("SVG unclosed forbidden blocks and scanner hardening", () => {
     ).toEqual(["OK"]);
     expect(
       extractSvgTextBlocks(
-        '<!DOCTYPE svg [<!ENTITY x "a" <!-- > > > ]> --> <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+        '<!DOCTYPE svg [<!ENTITY x "a" <!-- > > > ]> --> > <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
       ),
     ).toEqual(["OK"]);
+    expect(() =>
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x "a" <!-- > > > ]> --> <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toThrow(DocumentNormalizationError);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x < > ] > <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x <!ENTITY y "v"> > <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(() =>
+      extractSvgTextBlocks(
+        "<!DOCTYPE svg [<!ENTITY x < > ]><svg><text>OK</text></svg>",
+      ),
+    ).toThrow(DocumentNormalizationError);
     expect(
       extractSvgTextBlocks(
         '<!DOCTYPE svg [<!ENTITY x "a" <?pi > ]> ?> <![CDATA[ > ]> ]]>>]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
@@ -492,8 +512,96 @@ describe("SVG unclosed forbidden blocks and scanner hardening", () => {
       '<svg><text>SAFE<rect a="</text><text>LEAK</text>"></text></svg>',
       ["SAFE"],
     ],
+    [
+      "malformed <x before <rect with quoted </text> smuggling <text>",
+      '<svg><text>SAFE<x <rect a="</text><text>LEAK</text>"></text></svg>',
+      ["SAFE"],
+    ],
+    [
+      'nested broken quote <rect a="x<rect b="</text><text>LEAK</text>">',
+      '<svg><text>SAFE<rect a="x<rect b="</text><text>LEAK</text>"></text></svg>',
+      ["SAFE"],
+    ],
+    [
+      'non-boundary inner tag <foo"</text><text>LEAK</text>">',
+      '<svg><text>SAFE<foo"</text><text>LEAK</text>"></text></svg>',
+      ["SAFE"],
+    ],
+    [
+      "<title> malformed <x before <rect with quoted </title> smuggling <text>",
+      '<svg><title>SAFE<x <rect a="</title><text>LEAK</text>"></title></svg>',
+      ["SAFE"],
+    ],
+    [
+      "<desc> malformed <x before <rect with quoted </desc> smuggling <text>",
+      '<svg><desc>SAFE<x <rect a="</desc><text>LEAK</text>"></desc></svg>',
+      ["SAFE"],
+    ],
   ])(
     "parses inner SVG tags quote-aware and fails closed: %s",
+    (_label, svg, expected) => {
+      expect(extractSvgTextBlocks(svg)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    [
+      "top-level <g> attribute smuggling <text>",
+      '<svg><g a="<text>LEAK</text>"><text>OK</text></g></svg>',
+      ["OK"],
+    ],
+    [
+      "top-level <svg> attribute smuggling <text>",
+      '<svg data-x="<text>LEAK</text>"><text>OK</text></svg>',
+      ["OK"],
+    ],
+    [
+      "top-level self-closing <rect> attribute smuggling <title>",
+      '<svg><rect a="<title>LEAK</title>"/><text>OK</text></svg>',
+      ["OK"],
+    ],
+    [
+      "top-level <g> attribute smuggling <script>",
+      '<svg><g a="<script><text>HID</text></script>"><text>OK</text></g></svg>',
+      ["OK"],
+    ],
+    [
+      "top-level malformed non-boundary tag fails closed",
+      '<svg><foo"<text>LEAK</text>"></svg>',
+      [],
+    ],
+    [
+      "unquoted attribute value ending with / on <script a=/> is not self-closing",
+      "<svg><script a=/><text>LEAK</text></script></svg>",
+      [],
+    ],
+    [
+      "unquoted attribute value ending with / on inner <script a=/> is not self-closing",
+      "<svg><text>SAFE<script a=/><text>LEAK</text></script></text></svg>",
+      ["SAFE"],
+    ],
+    [
+      "unquoted attribute value ending with / on <style a=/> is not self-closing",
+      "<svg><style a=/><text>LEAK</text></style></svg>",
+      [],
+    ],
+    [
+      "valid self-closing <script/> preserves subsequent text",
+      "<svg><script/><text>OK</text></svg>",
+      ["OK"],
+    ],
+    [
+      'valid self-closing <script src="x.js" /> preserves subsequent text',
+      '<svg><script src="x.js" /><text>OK</text></svg>',
+      ["OK"],
+    ],
+    [
+      'valid self-closing <script src="x.js"/> preserves subsequent text',
+      '<svg><script src="x.js"/><text>OK</text></svg>',
+      ["OK"],
+    ],
+  ])(
+    "hardens top-level opening tags and self-closing detection: %s",
     (_label, svg, expected) => {
       expect(extractSvgTextBlocks(svg)).toEqual(expected);
     },

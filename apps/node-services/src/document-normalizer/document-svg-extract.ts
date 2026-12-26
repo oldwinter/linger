@@ -114,7 +114,7 @@ function skipDoctype(xml: string, start: number, limit: number): number {
   let i = start + 9;
   let quote = 0;
   let inInternalSubset = false;
-  let inDecl = false;
+  let declDepth = 0;
 
   while (i < limit) {
     const code = xml.charCodeAt(i);
@@ -144,22 +144,24 @@ function skipDoctype(xml: string, start: number, limit: number): number {
     }
 
     if (inInternalSubset) {
-      if (!inDecl) {
+      if (declDepth === 0) {
         if (code === 0x5d) {
           inInternalSubset = false;
           i += 1;
           continue;
         }
         if (code === 0x3c) {
-          inDecl = true;
+          declDepth = 1;
           i += 1;
           continue;
         }
       } else {
         if (code === 0x22 || code === 0x27) {
           quote = code;
+        } else if (code === 0x3c) {
+          declDepth += 1;
         } else if (code === 0x3e) {
-          inDecl = false;
+          declDepth -= 1;
         }
       }
       i += 1;
@@ -185,30 +187,55 @@ function skipDoctype(xml: string, start: number, limit: number): number {
   return limit;
 }
 
-function findOpeningTagEnd(
+interface OpeningTagMatch {
+  readonly tagEnd: number;
+  readonly selfClosing: boolean;
+}
+
+/**
+ * Scans an opening tag from `nameEnd` to its unquoted `>` within `limit` in
+ * O(n), rejecting unquoted `<` and determining `selfClosing` accurately so
+ * unquoted attribute values ending with `/` (e.g. `<script a=/>`) are never
+ * mistaken for self-closing tags.
+ */
+function scanOpeningTag(
   xml: string,
-  fromIndex: number,
+  nameEnd: number,
   limit: number,
-): number {
+): OpeningTagMatch | null {
   let quote = 0;
-  for (let i = fromIndex; i < limit; i += 1) {
+  let canSelfClose = true;
+
+  for (let i = nameEnd; i < limit; i += 1) {
     const code = xml.charCodeAt(i);
     if (quote !== 0) {
-      if (code === quote) quote = 0;
+      if (code === quote) {
+        quote = 0;
+        canSelfClose = true;
+      }
       continue;
     }
     if (code === 0x22 || code === 0x27) {
       quote = code;
+      canSelfClose = false;
       continue;
     }
     if (code === 0x3c) {
-      return -1;
+      return null;
     }
     if (code === 0x3e) {
-      return i;
+      return { tagEnd: i, selfClosing: false };
     }
+    if (code === 0x2f) {
+      if (canSelfClose && i + 1 < limit && xml.charCodeAt(i + 1) === 0x3e) {
+        return { tagEnd: i + 1, selfClosing: true };
+      }
+      canSelfClose = false;
+      continue;
+    }
+    canSelfClose = isAsciiWhitespace(code);
   }
-  return -1;
+  return null;
 }
 
 /**
@@ -284,14 +311,12 @@ function skipForbiddenElement(
         continue;
       }
       if (xml.slice(nameStart, nameEnd).toLowerCase() === openLowerTagName) {
-        const tagEnd = findOpeningTagEnd(xml, nameEnd, limit);
-        if (tagEnd === -1) return limit;
-        const isSelfClosing =
-          tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
-        if (!isSelfClosing) {
+        const tag = scanOpeningTag(xml, nameEnd, limit);
+        if (!tag) return limit;
+        if (!tag.selfClosing) {
           depth += 1;
         }
-        i = tagEnd + 1;
+        i = tag.tagEnd + 1;
         continue;
       }
       i = nameEnd;
@@ -316,7 +341,6 @@ function findTextBlockClose(
 ): TextBlockClose | null {
   const len = xml.length;
   let i = bodyStart;
-  let skipInnerTagQuoteScan = false;
 
   while (i < len) {
     const lt = xml.indexOf("<", i);
@@ -351,22 +375,20 @@ function findTextBlockClose(
     if (lt + 1 < len && xml.charCodeAt(lt + 1) === 0x2f) {
       const nameStart = lt + 2;
       const nameEnd = scanXmlTagNameEnd(xml, nameStart, len);
-      if (nameEnd > nameStart) {
-        let p = nameEnd;
-        while (p < len && isAsciiWhitespace(xml.charCodeAt(p))) {
-          p += 1;
-        }
-        if (
-          p < len &&
-          xml.charCodeAt(p) === 0x3e &&
-          xml.slice(nameStart, nameEnd).toLowerCase() === lowerTagName
-        ) {
-          return { closeStart: lt, closeEnd: p + 1 };
-        }
-        i = p;
-        continue;
+      if (nameEnd === nameStart) {
+        return { closeStart: lt, closeEnd: len };
       }
-      i = lt + 2;
+      let p = nameEnd;
+      while (p < len && isAsciiWhitespace(xml.charCodeAt(p))) {
+        p += 1;
+      }
+      if (p >= len || xml.charCodeAt(p) !== 0x3e) {
+        return { closeStart: lt, closeEnd: len };
+      }
+      if (xml.slice(nameStart, nameEnd).toLowerCase() === lowerTagName) {
+        return { closeStart: lt, closeEnd: p + 1 };
+      }
+      i = p + 1;
       continue;
     }
 
@@ -374,29 +396,20 @@ function findTextBlockClose(
     const nameEnd = scanXmlTagNameEnd(xml, nameStart, len);
     if (nameEnd > nameStart) {
       if (nameEnd < len && !isTagNameBoundary(xml.charCodeAt(nameEnd))) {
-        i = nameEnd;
-        continue;
+        return { closeStart: lt, closeEnd: len };
       }
       const nestedLower = xml.slice(nameStart, nameEnd).toLowerCase();
+      const tag = scanOpeningTag(xml, nameEnd, len);
+      if (!tag) {
+        return { closeStart: lt, closeEnd: len };
+      }
       if (isForbiddenSvgTagName(nestedLower)) {
-        const tagEnd = findOpeningTagEnd(xml, nameEnd, len);
-        if (tagEnd === -1) return null;
-        const isSelfClosing =
-          tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
-        i = isSelfClosing
-          ? tagEnd + 1
-          : skipForbiddenElement(xml, tagEnd + 1, nestedLower, len);
+        i = tag.selfClosing
+          ? tag.tagEnd + 1
+          : skipForbiddenElement(xml, tag.tagEnd + 1, nestedLower, len);
         continue;
       }
-      if (!skipInnerTagQuoteScan) {
-        const tagEnd = findOpeningTagEnd(xml, nameEnd, len);
-        if (tagEnd !== -1) {
-          i = tagEnd + 1;
-          continue;
-        }
-        skipInnerTagQuoteScan = true;
-      }
-      i = nameEnd;
+      i = tag.tagEnd + 1;
       continue;
     }
 
@@ -548,48 +561,50 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
       continue;
     }
 
-    const lowerTagName = xml.slice(nextIdx, nameEnd).toLowerCase();
-    const hasBoundary =
-      nameEnd === end || isTagNameBoundary(xml.charCodeAt(nameEnd));
-
-    if (hasBoundary && isForbiddenSvgTagName(lowerTagName)) {
+    if (nameEnd < end && !isTagNameBoundary(xml.charCodeAt(nameEnd))) {
       flushText(lt);
-      const tagEnd = findOpeningTagEnd(xml, nameEnd, end);
-      if (tagEnd === -1) {
+      textStart = end;
+      break;
+    }
+
+    const lowerTagName = xml.slice(nextIdx, nameEnd).toLowerCase();
+
+    if (isForbiddenSvgTagName(lowerTagName)) {
+      flushText(lt);
+      const tag = scanOpeningTag(xml, nameEnd, end);
+      if (!tag) {
         textStart = end;
         break;
       }
-      const isSelfClosing =
-        tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
-      i = isSelfClosing
-        ? tagEnd + 1
-        : skipForbiddenElement(xml, tagEnd + 1, lowerTagName, end);
+      i = tag.selfClosing
+        ? tag.tagEnd + 1
+        : skipForbiddenElement(xml, tag.tagEnd + 1, lowerTagName, end);
       textStart = i;
       continue;
     }
 
-    if (hasBoundary && lowerTagName === "tspan") {
+    if (lowerTagName === "tspan") {
       flushText(lt);
-      const gt = findOpeningTagEnd(xml, nameEnd, end);
-      if (gt === -1) {
+      const tag = scanOpeningTag(xml, nameEnd, end);
+      if (!tag) {
         textStart = end;
         break;
       }
-      if (isLineBreakingTspanAttrs(xml, nameEnd, gt)) {
+      if (isLineBreakingTspanAttrs(xml, nameEnd, tag.tagEnd)) {
         parts.push("\n");
       }
-      i = gt + 1;
+      i = tag.tagEnd + 1;
       textStart = i;
       continue;
     }
 
     flushText(lt);
-    const gt = findOpeningTagEnd(xml, nameEnd, end);
-    if (gt === -1) {
+    const tag = scanOpeningTag(xml, nameEnd, end);
+    if (!tag) {
       textStart = end;
       break;
     }
-    i = gt + 1;
+    i = tag.tagEnd + 1;
     textStart = i;
   }
 
@@ -653,6 +668,23 @@ export function extractSvgTextBlocks(xml: string): string[] {
       continue;
     }
 
+    if (lt + 1 < len && xml.charCodeAt(lt + 1) === 0x2f) {
+      const closeNameStart = lt + 2;
+      const closeNameEnd = scanXmlTagNameEnd(xml, closeNameStart, len);
+      if (closeNameEnd === closeNameStart) {
+        break;
+      }
+      let p = closeNameEnd;
+      while (p < len && isAsciiWhitespace(xml.charCodeAt(p))) {
+        p += 1;
+      }
+      if (p >= len || xml.charCodeAt(p) !== 0x3e) {
+        break;
+      }
+      i = p + 1;
+      continue;
+    }
+
     const nameStart = lt + 1;
     const nameEnd = scanXmlTagNameEnd(xml, nameStart, len);
     if (nameEnd === nameStart) {
@@ -660,53 +692,46 @@ export function extractSvgTextBlocks(xml: string): string[] {
       continue;
     }
     if (nameEnd < len && !isTagNameBoundary(xml.charCodeAt(nameEnd))) {
-      i = nameEnd;
-      continue;
+      break;
     }
 
     const lowerTagName = xml.slice(nameStart, nameEnd).toLowerCase();
 
     if (isForbiddenSvgTagName(lowerTagName)) {
-      const tagEnd = findOpeningTagEnd(xml, nameEnd, len);
-      if (tagEnd === -1) break;
-      const isSelfClosing =
-        tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
-      i = isSelfClosing
-        ? tagEnd + 1
-        : skipForbiddenElement(xml, tagEnd + 1, lowerTagName, len);
+      const tag = scanOpeningTag(xml, nameEnd, len);
+      if (!tag) break;
+      i = tag.selfClosing
+        ? tag.tagEnd + 1
+        : skipForbiddenElement(xml, tag.tagEnd + 1, lowerTagName, len);
       continue;
     }
 
     if (isSvgRootTagName(lowerTagName)) {
       hasSvgRoot = true;
-      i = nameEnd;
+      const tag = scanOpeningTag(xml, nameEnd, len);
+      if (!tag) break;
+      i = tag.tagEnd + 1;
       continue;
     }
 
     if (isTextBlockTag(lowerTagName)) {
-      if (noMoreClose[lowerTagName]) {
-        i = nameEnd;
+      const tag = scanOpeningTag(xml, nameEnd, len);
+      if (!tag) break;
+      if (tag.selfClosing || noMoreClose[lowerTagName]) {
+        i = tag.tagEnd + 1;
         continue;
       }
-      const tagEnd = findOpeningTagEnd(xml, nameEnd, len);
-      if (tagEnd === -1) {
-        noMoreClose[lowerTagName] = true;
-        i = nameEnd;
-        continue;
-      }
-      const isSelfClosing =
-        tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
-      if (isSelfClosing) {
-        i = tagEnd + 1;
-        continue;
-      }
-      const close = findTextBlockClose(xml, tagEnd + 1, lowerTagName);
+      const close = findTextBlockClose(xml, tag.tagEnd + 1, lowerTagName);
       if (!close) {
         noMoreClose[lowerTagName] = true;
-        i = tagEnd + 1;
+        i = tag.tagEnd + 1;
         continue;
       }
-      const extracted = extractInnerSvgText(xml, tagEnd + 1, close.closeStart);
+      const extracted = extractInnerSvgText(
+        xml,
+        tag.tagEnd + 1,
+        close.closeStart,
+      );
       if (extracted) {
         buckets[lowerTagName].push(extracted);
       }
@@ -714,7 +739,9 @@ export function extractSvgTextBlocks(xml: string): string[] {
       continue;
     }
 
-    i = nameEnd;
+    const tag = scanOpeningTag(xml, nameEnd, len);
+    if (!tag) break;
+    i = tag.tagEnd + 1;
   }
 
   if (!hasSvgRoot) {
