@@ -207,7 +207,8 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		if err == nil {
 			spec.ContextWindow = d.resolveLocalModelContextWindowForSpec(spec)
 			d.reuseOrApplyPinnedMinimalSkills(&spec, compactionSpec, prePinnedSystemPrompt, prePinnedStaticPrefixBytes)
-			if isReadOnlySweepOperation(spec) {
+			readOnlySweep := isReadOnlySweepOperation(spec)
+			if readOnlySweep {
 				spec.PermissionReview = true
 				spec.MCPRelays = nil
 				spec.MCPConfig = nil
@@ -234,17 +235,26 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			gwFailureCode, err = d.bindExternalGatewayForOperation(&spec)
 			if err != nil {
 				failureCode = gwFailureCode
+			} else if spec.OperationKind == "run.start" && spec.Provider != "dsh" {
+				spec.GitGateway, err = d.gitGateway.BindOperation(command.OperationID, command.AgentID, readOnlySweep)
+				if err != nil {
+					publicDetail = "Could not prepare the scoped Git gateway."
+				} else if spec.GitGateway != nil {
+					// Revoke even if provider teardown stalls after cancellation.
+					// Executor also releases the lease on startup failure and exit.
+					defer context.AfterFunc(ctx, spec.GitGateway.Release)()
+				}
 			}
 			if err == nil {
 				startedAt := time.Now()
 				execution, err = d.executor.Start(ctx, spec, emit)
 				startMs = time.Since(startedAt).Milliseconds()
-				if err != nil && spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
-					spec.ExternalGateway.Release()
-				}
 				if errors.Is(err, provider.ErrReadOnlySweepRuntimeUnsupported) {
 					failureCode = provider.ErrCodeReadOnlySweepRuntimeUnsupported
 				}
+			}
+			if err != nil && spec.ExternalGateway != nil && spec.ExternalGateway.Release != nil {
+				spec.ExternalGateway.Release()
 			}
 		}
 		if err == nil {

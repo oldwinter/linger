@@ -150,9 +150,14 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	for _, p := range sensitive {
 		found[p] = true
 	}
-	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".codex", filepath.Join(".config", "magpie"), filepath.Join("Library", "Keychains")} {
+	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".git-credentials", ".codex", filepath.Join(".config", "magpie"), filepath.Join(".config", "git", "credentials"), filepath.Join(".config", "gh", "hosts.yml"), filepath.Join("Library", "Keychains")} {
 		if !found[filepath.Join(home, required)] {
 			t.Fatalf("DefaultSensitivePaths missing %s: %v", required, sensitive)
+		}
+	}
+	for _, configPath := range []string{filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config")} {
+		if found[configPath] {
+			t.Fatalf("non-gateway DefaultSensitivePaths unexpectedly denies git config %s", configPath)
 		}
 	}
 
@@ -161,6 +166,11 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	wantXDG := filepath.Join(filepath.Clean(xdgDir), "magpie")
 	if !slices.Contains(withXDG, wantXDG) {
 		t.Fatalf("DefaultSensitivePathsWithEnv missing %s: %v", wantXDG, withXDG)
+	}
+	for _, rel := range []string{filepath.Join("git", "credentials"), filepath.Join("gh", "hosts.yml")} {
+		if !slices.Contains(withXDG, filepath.Join(xdgDir, rel)) {
+			t.Fatalf("DefaultSensitivePathsWithEnv missing custom XDG path %s: %v", filepath.Join(xdgDir, rel), withXDG)
+		}
 	}
 	// Deduplicate when XDG_CONFIG_HOME points at ~/.config.
 	dedup := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": filepath.Join(home, ".config")})
@@ -176,7 +186,7 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	// Unsafe XDG_CONFIG_HOME values must be ignored.
 	for _, bad := range []string{"relative/path", xdgDir + "/../escape", "/tmp/bad\nxdg", "/"} {
 		got := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": bad})
-		if len(got) != 9 {
+		if len(got) != 12 {
 			t.Fatalf("expected invalid XDG_CONFIG_HOME %q to be ignored, got %v", bad, got)
 		}
 	}

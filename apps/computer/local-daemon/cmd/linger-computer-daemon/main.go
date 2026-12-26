@@ -1556,7 +1556,14 @@ func (c *controlController) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
 }
 
 func (c *controlController) Runtimes(context.Context) (any, error) {
-	return c.diagnosticsSnapshot(), nil
+	diagnostics := c.diagnosticsSnapshot()
+	for i := range diagnostics {
+		if h := diagnostics[i].Health; h != nil {
+			projected := c.daemon.ProjectRuntimeHealth(*h)
+			diagnostics[i].Health = &projected
+		}
+	}
+	return diagnostics, nil
 }
 
 func (c *controlController) RecheckRuntimeHealth(context.Context) (map[string]any, error) {

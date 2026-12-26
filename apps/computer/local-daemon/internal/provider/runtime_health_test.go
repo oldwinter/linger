@@ -174,3 +174,30 @@ func TestRuntimeHealthPersistenceIsSanitized(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineRuntimeHealthIncludesSanitizedSandboxPassportAndStrip(t *testing.T) {
+	d := RuntimeDiagnostic{Type: "codex", Status: "ready", Models: []RuntimeModel{{ID: "model"}}}
+	h := OfflineRuntimeHealth(t.Context(), d)
+	if h.SandboxPassport == nil {
+		t.Fatal("expected OfflineRuntimeHealth to attach SandboxPassport")
+	}
+	if h.SandboxPassport.Enforced || h.SandboxPassport.DegradedReason == "" || len(h.SandboxPassport.GitGatewayRepos) != 0 {
+		t.Fatalf("offline probe claimed enforcement or repository access: %+v", h.SandboxPassport)
+	}
+	raw, err := json.Marshal(h.SandboxPassport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "/Users/") || strings.Contains(string(raw), "/home/") {
+		t.Fatalf("host path leaked into SandboxPassport: %s", raw)
+	}
+
+	input := []RuntimeDiagnostic{{Type: "codex", Status: "ready", Health: &h}}
+	stripped, changed := StripSandboxPassport(input)
+	if !changed || stripped[0].Health == nil || stripped[0].Health.SandboxPassport != nil {
+		t.Fatalf("StripSandboxPassport did not strip cleanly: changed=%v health=%+v", changed, stripped[0].Health)
+	}
+	if input[0].Health.SandboxPassport == nil {
+		t.Fatal("StripSandboxPassport mutated caller input")
+	}
+}

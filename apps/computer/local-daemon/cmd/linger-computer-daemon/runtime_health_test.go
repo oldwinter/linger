@@ -3,12 +3,60 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/gitgateway"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
+
+func TestLocalSandboxPassportTracksHostPolicyAndShutdown(t *testing.T) {
+	d, err := daemon.New(daemon.Options{
+		ComputerID: "computer-1", ControlPlane: mainTestControlPlane{}, IdentityStore: mainTestIdentityStore{},
+		InitialMode: daemon.DaemonModeGatewayOnly, OperationResolver: mainTestResolver{},
+		Ledger: daemon.NewMemoryLedger(), Registrations: registration.NewMemoryStore(), Assignments: assignment.NewMemoryStore(),
+		GitGateway: daemon.GitGatewayServiceOptions{Policy: gitgateway.Policy{
+			Enabled: true, AllowedRepos: []string{"Fixture/Project"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &controlController{daemon: d}
+	h := provider.RuntimeHealth{SandboxPassport: &sandbox.Passport{Backend: "seatbelt", Enforced: true}}
+	c.UpdateDiagnostics([]provider.RuntimeDiagnostic{{Type: "codex", Status: "ready", Health: &h}})
+	check := func(repos ...string) {
+		t.Helper()
+		runtimes, err := c.Runtimes(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []*sandbox.Passport{
+			c.healthSnapshot()["codex"].SandboxPassport,
+			runtimes.([]provider.RuntimeDiagnostic)[0].Health.SandboxPassport,
+		} {
+			if p == nil || p.Enforced || !slices.Equal(p.GitGatewayRepos, repos) {
+				t.Fatalf("unexpected local runtime passport: %+v", p)
+			}
+		}
+	}
+	check("fixture/project")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := d.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("shutdown: %v", err)
+	}
+	check()
+	if !h.SandboxPassport.Enforced || len(h.SandboxPassport.GitGatewayRepos) != 0 {
+		t.Fatal("local projection mutated stored diagnostics")
+	}
+}
 
 func TestRuntimeHealthInvalidatesStaleEvidence(t *testing.T) {
 	d := provider.RuntimeDiagnostic{Type: "codex", Status: "ready", Version: "v1", ExecutionPath: "private-binary", AccountKeyHash: "private-account"}

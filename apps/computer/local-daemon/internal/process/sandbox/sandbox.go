@@ -292,8 +292,11 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		".kube",
 		".docker",
 		".netrc",
+		".git-credentials",
 		".codex",
 		filepath.Join(".config", "magpie"),
+		filepath.Join(".config", "git", "credentials"),
+		filepath.Join(".config", "gh", "hosts.yml"),
 		filepath.Join("Library", "Keychains"),
 	}
 	out := make([]string, 0, len(relPaths)+1)
@@ -320,9 +323,15 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		rawXDG = os.Getenv("XDG_CONFIG_HOME")
 	}
 	if xdgDir, ok := sanitizeSensitiveBaseDir(rawXDG); ok {
-		magpieXDG := filepath.Join(xdgDir, "magpie")
-		if !slices.Contains(out, magpieXDG) {
-			out = append(out, magpieXDG)
+		for _, rel := range []string{
+			filepath.Join("magpie"),
+			filepath.Join("git", "credentials"),
+			filepath.Join("gh", "hosts.yml"),
+		} {
+			candidate := filepath.Join(xdgDir, rel)
+			if !slices.Contains(out, candidate) {
+				out = append(out, candidate)
+			}
 		}
 	}
 	return out
