@@ -874,15 +874,15 @@ To bump a pinned runtime version (e.g., Codex, Claude Code, or Antigravity):
   source, package, shared Runtime, or generated Runner Gateway changes. Run `make check-scripts-heavy` only for installer,
   uninstaller, release generator, publish, or image paths;
   ordinary Computer tests, fixtures, documentation, and example configuration
-  do not require the full installer lifecycle gate. CI runs
-  `make check-computer-go` (the daemon's Go unit tests plus
-  `apps/desktop/scripts/build-daemon.mjs --all` and `--verify-teamhub-launcher`)
-  when `local-daemon/`
-  changes, and `check (computer-go-windows)` builds every daemon package for
-  Windows and tests only `cmd/linger-computer-launcher`, `cmd/linger-pi-launcher`, `cmd/linger-teamhub-launcher`, `internal/computercli`,
-  `internal/computerconfig`, `internal/localmodels`, and `internal/process`
-  there; other packages (`internal/uiruntime`, `internal/provider/native`, and
-  so on) are not tested on Windows in CI. The rest of `check-computer` stays
+  do not require the full installer lifecycle gate. CI splits
+  `make check-computer-go` into lint/race and unit checks for daemon changes.
+  `make check-desktop` builds the daemon with `build-daemon.mjs --all`.
+  The Windows `teamhub-cli-windows` job builds and runs the TeamHub launcher.
+  `check (computer-go-windows)` builds every daemon package for Windows and
+  runs selected tests there, including `cmd/linger-teamhub-launcher` and
+  `internal/localmodels`. Packages such as `internal/uiruntime` and
+  `internal/provider/native` get compile coverage only in that job.
+  The rest of `check-computer` stays
   local. CI does not replace the
   corresponding local verification.
 - When installer or lifecycle behavior changes, verify it under a temporary
