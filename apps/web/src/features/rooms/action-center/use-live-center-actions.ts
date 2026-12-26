@@ -485,24 +485,38 @@ export function useLiveCenterActions({
         return next;
       });
       const roomsKey = tenantRoomsQueryKey(tenantId);
-      const previousRooms =
-        queryClient?.getQueryData<TeamHubRoomPage>(roomsKey);
-      if (queryClient && previousRooms) {
-        queryClient.setQueryData<TeamHubRoomPage>(roomsKey, {
-          ...previousRooms,
-          items: previousRooms.items.map((item) =>
-            item.id === room.id
-              ? {
-                  ...item,
-                  read_through_room_seq: Math.max(
-                    item.read_through_room_seq,
-                    cursor,
-                  ),
-                  unread_mention_count: 0,
-                  unread_message_count: 0,
-                }
-              : item,
-          ),
+      let rollbackSnapshot:
+        | {
+            readonly latestRoomSeq: number;
+            readonly readThroughRoomSeq: number;
+            readonly unreadMentionCount: number;
+            readonly unreadMessageCount: number;
+          }
+        | undefined;
+      if (queryClient) {
+        queryClient.setQueryData<TeamHubRoomPage>(roomsKey, (current) => {
+          if (!current) return current;
+          let matched = false;
+          const items = current.items.map((item) => {
+            if (item.id !== room.id) return item;
+            matched = true;
+            rollbackSnapshot = {
+              latestRoomSeq: item.latest_room_seq,
+              readThroughRoomSeq: item.read_through_room_seq,
+              unreadMentionCount: item.unread_mention_count,
+              unreadMessageCount: item.unread_message_count,
+            };
+            return {
+              ...item,
+              read_through_room_seq: Math.max(
+                item.read_through_room_seq,
+                cursor,
+              ),
+              unread_mention_count: 0,
+              unread_message_count: 0,
+            };
+          });
+          return matched ? { ...current, items } : current;
         });
       }
       try {
@@ -516,8 +530,31 @@ export function useLiveCenterActions({
           });
         }
       } catch {
-        if (queryClient && previousRooms !== undefined) {
-          queryClient.setQueryData<TeamHubRoomPage>(roomsKey, previousRooms);
+        if (queryClient) {
+          if (rollbackSnapshot) {
+            const snapshot = rollbackSnapshot;
+            queryClient.setQueryData<TeamHubRoomPage>(roomsKey, (current) => {
+              if (!current) return current;
+              let changed = false;
+              const items = current.items.map((item) => {
+                if (item.id !== room.id) return item;
+                if (item.latest_room_seq > snapshot.latestRoomSeq) {
+                  return item;
+                }
+                changed = true;
+                return {
+                  ...item,
+                  read_through_room_seq: snapshot.readThroughRoomSeq,
+                  unread_mention_count: snapshot.unreadMentionCount,
+                  unread_message_count: snapshot.unreadMessageCount,
+                };
+              });
+              return changed ? { ...current, items } : current;
+            });
+          }
+          void queryClient.invalidateQueries({
+            queryKey: roomsKey,
+          });
         }
         setActionError(t(m.markAsReadFailed));
         options?.onFailed?.();

@@ -21,10 +21,16 @@ import {
   clearDesktopNotificationPauses,
   setDesktopNotificationPause,
 } from "@/features/rooms/desktop-notification-pause";
+import { beginTeamHubSignOut } from "@/features/teamhub/teamhub-authentication";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import subsessionZhCN from "@/i18n/locales/lingerx/subsession-notifications.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import {
+  ACCOUNT_PREFERENCE_KEY_PREFIXES,
+  clearAccountPreferenceKeys,
+  storedPreferenceKeys,
+} from "@/lib/local-preference-keys";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -297,7 +303,12 @@ describe("Sub-session completion notifications setting", () => {
     ).toBeVisible();
     expect(
       screen.getByText(
-        /Keep automatic background sub-tasks quiet when they finish or fail/u,
+        /Off by default to keep automatic background sub-tasks quiet/u,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        /Turn on to receive completion and failure notifications; approvals and questions always notify immediately/u,
       ),
     ).toBeVisible();
 
@@ -594,5 +605,200 @@ describe("Sub-session completion notifications setting", () => {
     expect(result.current.subsessionCompletionNotifications).toBe(false);
     expect(result.current.saveError).toBe(false);
     expect(result.current.saving).toBe(false);
+  });
+
+  it("does not resurrect localStorage or dispatch follow-up PUTs when an in-flight PUT resolves or rejects after sign-out", async () => {
+    stubNotification("granted");
+    const runtime = createTestTeamHubRuntime();
+    const pendingResolvers: Array<{
+      reject: (error: Error) => void;
+      resolve: (value: {
+        subsession_completion_notifications: boolean;
+      }) => void;
+    }> = [];
+
+    runtime.server
+      .on("GET", "/v0/account/notification-preferences", () => ({
+        subsession_completion_notifications: false,
+      }))
+      .on("PUT", "/v0/account/notification-preferences", () => {
+        return new Promise((resolve, reject) => {
+          pendingResolvers.push({ reject, resolve });
+        });
+      });
+
+    const { useAccountNotificationPreferences } =
+      await import("./notification-preferences");
+    const { renderHook } = await import("@testing-library/react");
+
+    // 1. In-flight PUT resolves AFTER sign-out clears localStorage, with a queued follow-up toggle.
+    const queryClientResolve = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result: res1, unmount: unmount1 } = renderHook(
+      () => useAccountNotificationPreferences("account-logout-resolve"),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClientResolve}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() =>
+      expect(res1.current.subsessionCompletionNotifications).toBe(false),
+    );
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = res1.current.setSubsessionCompletionNotifications(true);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(1));
+    act(() => {
+      p2 = res1.current.setSubsessionCompletionNotifications(false);
+    });
+
+    // Sign out clears account preferences and unmounts settings.
+    const endSignOut1 = beginTeamHubSignOut();
+    clearAccountPreferenceKeys();
+    queryClientResolve.clear();
+    unmount1();
+    endSignOut1();
+
+    expect(
+      storedPreferenceKeys([
+        ACCOUNT_PREFERENCE_KEY_PREFIXES.subsessionCompletionNotifications,
+      ]),
+    ).toEqual([]);
+
+    // Late resolution MUST NOT resurrect localStorage or dispatch a second PUT!
+    await act(async () => {
+      pendingResolvers[0]!.resolve({
+        subsession_completion_notifications: true,
+      });
+      await Promise.all([p1, p2]);
+    });
+    expect(pendingResolvers).toHaveLength(1);
+    expect(
+      storedPreferenceKeys([
+        ACCOUNT_PREFERENCE_KEY_PREFIXES.subsessionCompletionNotifications,
+      ]),
+    ).toEqual([]);
+
+    // 2. In-flight PUT rejects AFTER sign-out clears localStorage.
+    const queryClientReject = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result: res2, unmount: unmount2 } = renderHook(
+      () => useAccountNotificationPreferences("account-logout-reject"),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClientReject}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() =>
+      expect(res2.current.subsessionCompletionNotifications).toBe(false),
+    );
+
+    let p3!: Promise<void>;
+    act(() => {
+      p3 = res2.current.setSubsessionCompletionNotifications(true);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+
+    const endSignOut2 = beginTeamHubSignOut();
+    clearAccountPreferenceKeys();
+    queryClientReject.clear();
+    unmount2();
+    endSignOut2();
+
+    // Late rejection MUST NOT write rollback value back into localStorage!
+    await act(async () => {
+      pendingResolvers[1]!.reject(new Error("aborted on logout"));
+      await p3;
+    });
+    expect(
+      storedPreferenceKeys([
+        ACCOUNT_PREFERENCE_KEY_PREFIXES.subsessionCompletionNotifications,
+      ]),
+    ).toEqual([]);
+  });
+
+  it("aborts in-flight flush without resurrecting storage when accountId switches mid-flight", async () => {
+    stubNotification("granted");
+    const runtime = createTestTeamHubRuntime();
+    const pendingResolvers: Array<() => void> = [];
+
+    runtime.server
+      .on("GET", "/v0/account/notification-preferences", () => ({
+        subsession_completion_notifications: false,
+      }))
+      .on("PUT", "/v0/account/notification-preferences", () => {
+        return new Promise((resolve) => {
+          pendingResolvers.push(() =>
+            resolve({ subsession_completion_notifications: true }),
+          );
+        });
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { useAccountNotificationPreferences } =
+      await import("./notification-preferences");
+    const { renderHook } = await import("@testing-library/react");
+
+    const { rerender, result } = renderHook(
+      ({ accountId }: { accountId: string }) =>
+        useAccountNotificationPreferences(accountId),
+      {
+        initialProps: { accountId: "account-first" },
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              {children}
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() =>
+      expect(result.current.subsessionCompletionNotifications).toBe(false),
+    );
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.setSubsessionCompletionNotifications(true);
+    });
+    await waitFor(() => expect(pendingResolvers).toHaveLength(1));
+    act(() => {
+      p2 = result.current.setSubsessionCompletionNotifications(false);
+    });
+
+    // Switch account mid-flight and clear prior account's storage.
+    rerender({ accountId: "account-second" });
+    clearAccountPreferenceKeys();
+
+    await act(async () => {
+      pendingResolvers[0]!();
+      await Promise.all([p1, p2]);
+    });
+
+    // Prior account's storage must stay empty and no follow-up PUT should fire.
+    expect(pendingResolvers).toHaveLength(1);
+    expect(
+      localStorage.getItem(
+        `${ACCOUNT_PREFERENCE_KEY_PREFIXES.subsessionCompletionNotifications}account-first`,
+      ),
+    ).toBeNull();
   });
 });

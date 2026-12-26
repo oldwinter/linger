@@ -14,6 +14,10 @@ import {
 } from "react";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import {
+  subscribeTeamHubSignOut,
+  teamHubAuthenticationSignals,
+} from "@/features/teamhub/teamhub-authentication";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import {
@@ -85,7 +89,14 @@ function subscribeNotificationPreference(listener: () => void): () => void {
   return subscribePreferenceChange(PREFERENCE_CHANGED, listener);
 }
 
+let notificationPreferencesAuthEpoch = 0;
+
+subscribeTeamHubSignOut(() => {
+  notificationPreferencesAuthEpoch += 1;
+});
+
 interface PendingPreferenceSync {
+  readonly authEpoch: number;
   readonly baseline: boolean;
   desired: boolean;
   desiredSeq: number;
@@ -129,8 +140,14 @@ export function useAccountNotificationPreferences(accountId?: string) {
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribeAuth = teamHubAuthenticationSignals.subscribe((kind) => {
+      if (kind === "authentication-required" || kind === "authenticated") {
+        notificationPreferencesAuthEpoch += 1;
+      }
+    });
     return () => {
       mountedRef.current = false;
+      unsubscribeAuth();
     };
   }, []);
 
@@ -154,6 +171,7 @@ export function useAccountNotificationPreferences(accountId?: string) {
       enabled: canQuery,
       queryFn: async ({ signal }) => {
         if (!runtime) return DEFAULT_ACCOUNT_NOTIFICATION_PREFERENCES;
+        const requestAuthEpoch = notificationPreferencesAuthEpoch;
         try {
           const data = await teamHubData(
             runtime.client.api.GET("/v0/account/notification-preferences", {
@@ -165,9 +183,11 @@ export function useAccountNotificationPreferences(accountId?: string) {
           const currentConfirmed =
             confirmedByAccountRef.current.get(accountBucket);
           if (
-            !currentConfirmed ||
-            (inFlightCountRef.current === 0 &&
-              currentConfirmed.seq <= requestSeqRef.current)
+            notificationPreferencesAuthEpoch === requestAuthEpoch &&
+            activeAccountRef.current === accountId &&
+            (!currentConfirmed ||
+              (inFlightCountRef.current === 0 &&
+                currentConfirmed.seq <= requestSeqRef.current))
           ) {
             confirmedByAccountRef.current.set(accountBucket, {
               seq: requestSeqRef.current,
@@ -254,9 +274,15 @@ export function useAccountNotificationPreferences(accountId?: string) {
         return;
       }
 
+      const requestAuthEpoch = notificationPreferencesAuthEpoch;
+      const isStaleSession = () =>
+        notificationPreferencesAuthEpoch !== requestAuthEpoch ||
+        activeAccountRef.current !== targetAccountId;
+
       let sync = pendingSyncByAccountRef.current.get(accountBucket);
-      if (!sync) {
+      if (!sync || sync.authEpoch !== requestAuthEpoch) {
         sync = {
+          authEpoch: requestAuthEpoch,
           baseline,
           desired: next,
           desiredSeq: seq,
@@ -269,33 +295,34 @@ export function useAccountNotificationPreferences(accountId?: string) {
         sync.desiredSeq = seq;
       }
 
+      const activeSync = sync;
       const done = new Promise<void>((resolve) => {
-        sync.waiters.push({ resolve, seq });
+        activeSync.waiters.push({ resolve, seq });
       });
 
-      if (mountedRef.current && activeAccountRef.current === targetAccountId) {
+      if (mountedRef.current && !isStaleSession()) {
         setSaveError(false);
         setSaving(true);
       }
 
-      if (sync.flushing) {
+      if (activeSync.flushing) {
         await done;
         return;
       }
 
-      sync.flushing = true;
+      activeSync.flushing = true;
       inFlightCountRef.current += 1;
 
       const resolveWaitersUpTo = (upToSeq: number) => {
         const remaining: PendingPreferenceSync["waiters"] = [];
-        for (const waiter of sync.waiters) {
+        for (const waiter of activeSync.waiters) {
           if (waiter.seq <= upToSeq) {
             waiter.resolve();
           } else {
             remaining.push(waiter);
           }
         }
-        sync.waiters = remaining;
+        activeSync.waiters = remaining;
       };
 
       void (async () => {
@@ -304,9 +331,12 @@ export function useAccountNotificationPreferences(accountId?: string) {
           if (queryClient) {
             await queryClient.cancelQueries({ queryKey });
           }
-          while (sync.desiredSeq > lastSentSeq) {
-            const sentValue = sync.desired;
-            const sentSeq = sync.desiredSeq;
+          while (activeSync.desiredSeq > lastSentSeq) {
+            if (isStaleSession()) {
+              break;
+            }
+            const sentValue = activeSync.desired;
+            const sentSeq = activeSync.desiredSeq;
             lastSentSeq = sentSeq;
             try {
               const saved = await teamHubData(
@@ -314,6 +344,9 @@ export function useAccountNotificationPreferences(accountId?: string) {
                   body: { subsession_completion_notifications: sentValue },
                 }),
               );
+              if (isStaleSession()) {
+                break;
+              }
               const effective = Boolean(
                 saved?.subsession_completion_notifications,
               );
@@ -325,7 +358,7 @@ export function useAccountNotificationPreferences(accountId?: string) {
                   value: effective,
                 });
               }
-              if (sync.desiredSeq === sentSeq) {
+              if (activeSync.desiredSeq === sentSeq) {
                 writeCachedSubsessionCompletionNotifications(
                   targetAccountId,
                   effective,
@@ -336,6 +369,9 @@ export function useAccountNotificationPreferences(accountId?: string) {
                 );
               }
             } catch (error) {
+              if (isStaleSession()) {
+                break;
+              }
               if (error instanceof TeamHubError && error.status === 404) {
                 const latestConfirmed =
                   confirmedByAccountRef.current.get(accountBucket);
@@ -345,10 +381,10 @@ export function useAccountNotificationPreferences(accountId?: string) {
                     value: sentValue,
                   });
                 }
-              } else if (sync.desiredSeq === sentSeq) {
+              } else if (activeSync.desiredSeq === sentSeq) {
                 const rollback =
                   confirmedByAccountRef.current.get(accountBucket)?.value ??
-                  sync.baseline;
+                  activeSync.baseline;
                 writeCachedSubsessionCompletionNotifications(
                   targetAccountId,
                   rollback,
@@ -357,10 +393,7 @@ export function useAccountNotificationPreferences(accountId?: string) {
                   queryKey,
                   { subsession_completion_notifications: rollback },
                 );
-                if (
-                  mountedRef.current &&
-                  activeAccountRef.current === targetAccountId
-                ) {
+                if (mountedRef.current && !isStaleSession()) {
                   setSaveError(true);
                 }
               }
@@ -369,18 +402,19 @@ export function useAccountNotificationPreferences(accountId?: string) {
             }
           }
         } finally {
-          sync.flushing = false;
+          activeSync.flushing = false;
           inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-          const pendingWaiters = sync.waiters;
-          sync.waiters = [];
+          const pendingWaiters = activeSync.waiters;
+          activeSync.waiters = [];
           for (const waiter of pendingWaiters) {
             waiter.resolve();
           }
-          pendingSyncByAccountRef.current.delete(accountBucket);
           if (
-            mountedRef.current &&
-            activeAccountRef.current === targetAccountId
+            pendingSyncByAccountRef.current.get(accountBucket) === activeSync
           ) {
+            pendingSyncByAccountRef.current.delete(accountBucket);
+          }
+          if (mountedRef.current && !isStaleSession()) {
             setSaving(false);
           }
         }

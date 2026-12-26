@@ -197,6 +197,10 @@ const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
 const EMPTY_AGENTS: readonly TeamHubTenantAgent[] = [];
 const EMPTY_ATTENTION_ENTRIES = [] as const;
+const EMPTY_OPTIMISTIC_READ_WATERMARKS: ReadonlyMap<
+  string,
+  OptimisticRoomReadWatermark
+> = new Map();
 const RELATIVE_TIME_TICK_MS = 30_000;
 const INITIAL_CLOSED_LIMIT = 6;
 const CLOSED_PAGE_STEP = 10;
@@ -285,16 +289,33 @@ export function LiveCenterPanel({
     initialTarget.filter,
   );
   const [appliedSeq, setAppliedSeq] = useState(requestedSeq);
+  const [appliedTenantId, setAppliedTenantId] = useState(tenantId);
   const [filterOpen, setFilterOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [selectedTarget, setSelectedTarget] =
     useState<ActivityPopoverTarget | null>(null);
-  const [retainedReadNotification, setRetainedReadNotification] =
-    useState<RetainedReadNotification | null>(null);
-  const [selectedUnreadId, setSelectedUnreadId] = useState<string | null>(null);
-  const [optimisticReadWatermarks, setOptimisticReadWatermarks] = useState<
-    ReadonlyMap<string, OptimisticRoomReadWatermark>
-  >(() => new Map());
+  const [retainedReadState, setRetainedReadState] = useState<{
+    readonly notification: RetainedReadNotification | null;
+    readonly tenantId: string;
+  }>(() => ({ notification: null, tenantId }));
+  const retainedReadNotification =
+    retainedReadState.tenantId === tenantId
+      ? retainedReadState.notification
+      : null;
+  const [selectedUnreadState, setSelectedUnreadState] = useState<{
+    readonly id: string | null;
+    readonly tenantId: string;
+  }>(() => ({ id: null, tenantId }));
+  const selectedUnreadId =
+    selectedUnreadState.tenantId === tenantId ? selectedUnreadState.id : null;
+  const [optimisticReadState, setOptimisticReadState] = useState<{
+    readonly tenantId: string;
+    readonly watermarks: ReadonlyMap<string, OptimisticRoomReadWatermark>;
+  }>(() => ({ tenantId, watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS }));
+  const optimisticReadWatermarks =
+    optimisticReadState.tenantId === tenantId
+      ? optimisticReadState.watermarks
+      : EMPTY_OPTIMISTIC_READ_WATERMARKS;
   const [collapsedGroups, setCollapsedGroups] = useState<
     ReadonlySet<AgentSidebarGroupId>
   >(() => new Set<AgentSidebarGroupId>(["closed"]));
@@ -313,14 +334,31 @@ export function LiveCenterPanel({
   const lastOpenedItemIdRef = useRef<string | null>(null);
   const hasPopoverDraft = useActivityPopoverDraftLookup();
 
+  if (tenantId !== appliedTenantId) {
+    setAppliedTenantId(tenantId);
+    setSelectedTarget(null);
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
+    setOptimisticReadState({
+      tenantId,
+      watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS,
+    });
+  }
+
   if (requestedSeq !== appliedSeq) {
     const next = resolveLiveCenterTargetForTab(requestedTab);
     setAppliedSeq(requestedSeq);
     setView(next.view);
     setFilter(next.filter);
     setSelectedTarget(null);
-    setRetainedReadNotification(clearRetainedReadNotification());
-    setSelectedUnreadId(null);
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
   }
 
   useEffect(() => {
@@ -523,9 +561,13 @@ export function LiveCenterPanel({
   );
   useEffect(() => {
     if (activeOptimisticReadWatermarks !== optimisticReadWatermarks) {
-      setOptimisticReadWatermarks(activeOptimisticReadWatermarks);
+      setOptimisticReadState((current) =>
+        current.tenantId === tenantId
+          ? { tenantId, watermarks: activeOptimisticReadWatermarks }
+          : current,
+      );
     }
-  }, [activeOptimisticReadWatermarks, optimisticReadWatermarks]);
+  }, [activeOptimisticReadWatermarks, optimisticReadWatermarks, tenantId]);
   const unreadsModel = useMemo(
     () =>
       buildLiveCenterUnreadsModel({
@@ -534,6 +576,7 @@ export function LiveCenterPanel({
         query: filter.query,
         retainedRead: view === "unreads" ? retainedReadNotification : null,
         rooms,
+        tenantId,
       }),
     [
       activeOptimisticReadWatermarks,
@@ -541,27 +584,44 @@ export function LiveCenterPanel({
       model,
       retainedReadNotification,
       rooms,
+      tenantId,
       view,
     ],
   );
   useEffect(() => {
     if (unreadsModel.retainedReadSuperseded && retainedReadNotification) {
-      setRetainedReadNotification(clearRetainedReadNotification());
+      setRetainedReadState((current) =>
+        current.tenantId === tenantId
+          ? { notification: clearRetainedReadNotification(), tenantId }
+          : current,
+      );
     }
-  }, [retainedReadNotification, unreadsModel.retainedReadSuperseded]);
-  const handleSelectView = useCallback((nextView: LiveCenterView) => {
-    setView(nextView);
-    if (nextView !== "unreads") {
-      setRetainedReadNotification(clearRetainedReadNotification());
-      setSelectedUnreadId(null);
-    }
-  }, []);
+  }, [retainedReadNotification, tenantId, unreadsModel.retainedReadSuperseded]);
+  const handleSelectView = useCallback(
+    (nextView: LiveCenterView) => {
+      setView(nextView);
+      if (nextView !== "unreads") {
+        setRetainedReadState({
+          notification: clearRetainedReadNotification(),
+          tenantId,
+        });
+        setSelectedUnreadState({ id: null, tenantId });
+      }
+    },
+    [tenantId],
+  );
   const handleRefreshFeed = useCallback(async () => {
-    setRetainedReadNotification(clearRetainedReadNotification());
-    setSelectedUnreadId(null);
-    setOptimisticReadWatermarks(new Map());
+    setRetainedReadState({
+      notification: clearRetainedReadNotification(),
+      tenantId,
+    });
+    setSelectedUnreadState({ id: null, tenantId });
+    setOptimisticReadState({
+      tenantId,
+      watermarks: EMPTY_OPTIMISTIC_READ_WATERMARKS,
+    });
     await actions.handleRefreshAll();
-  }, [actions]);
+  }, [actions, tenantId]);
   const upNextAgentOptions = useMemo(() => {
     const registrationsById = new Map<string, TeamHubTenantAgent>();
     for (const registration of agentsQuery.data?.items ?? EMPTY_AGENTS) {
@@ -606,12 +666,16 @@ export function LiveCenterPanel({
 
   const handleSelectUnreadItem = useCallback(
     (item: UnreadNotificationItem) => {
+      const targetTenantId = tenantId;
       const transition = selectUnreadNotificationItem(
         retainedReadNotification,
         item,
       );
-      setRetainedReadNotification(transition.nextRetained);
-      setSelectedUnreadId(item.id);
+      setRetainedReadState({
+        notification: transition.nextRetained,
+        tenantId: targetTenantId,
+      });
+      setSelectedUnreadState({ id: item.id, tenantId: targetTenantId });
       if (item.popoverTarget && canFetch) {
         handleSelectTarget(item.popoverTarget);
       }
@@ -620,33 +684,56 @@ export function LiveCenterPanel({
         const watermark =
           transition.nextRetained?.watermark ??
           captureOptimisticRoomReadWatermark(roomToMark);
-        setOptimisticReadWatermarks((current) => {
-          const next = new Map(current);
+        setOptimisticReadState((current) => {
+          const base =
+            current.tenantId === targetTenantId
+              ? current.watermarks
+              : EMPTY_OPTIMISTIC_READ_WATERMARKS;
+          const next = new Map(base);
           next.set(roomToMark.id, watermark);
-          return next;
+          return { tenantId: targetTenantId, watermarks: next };
         });
         if (runtime) {
           void actions.handleMarkRoomRead(roomToMark, {
             onFailed: () => {
-              setOptimisticReadWatermarks((current) => {
-                if (current.get(roomToMark.id) !== watermark) return current;
-                const next = new Map(current);
+              setOptimisticReadState((current) => {
+                if (
+                  current.tenantId !== targetTenantId ||
+                  current.watermarks.get(roomToMark.id) !== watermark
+                ) {
+                  return current;
+                }
+                const next = new Map(current.watermarks);
                 next.delete(roomToMark.id);
-                return next;
+                return { tenantId: targetTenantId, watermarks: next };
               });
-              setRetainedReadNotification((current) =>
-                clearRetainedReadNotificationForRoom(
-                  current,
+              setRetainedReadState((current) => {
+                if (current.tenantId !== targetTenantId) return current;
+                const nextNotification = clearRetainedReadNotificationForRoom(
+                  current.notification,
                   roomToMark.id,
                   watermark,
-                ),
-              );
+                );
+                return nextNotification === current.notification
+                  ? current
+                  : {
+                      notification: nextNotification,
+                      tenantId: targetTenantId,
+                    };
+              });
             },
           });
         }
       }
     },
-    [actions, canFetch, handleSelectTarget, retainedReadNotification, runtime],
+    [
+      actions,
+      canFetch,
+      handleSelectTarget,
+      retainedReadNotification,
+      runtime,
+      tenantId,
+    ],
   );
 
   const handleClosePopover = useCallback(

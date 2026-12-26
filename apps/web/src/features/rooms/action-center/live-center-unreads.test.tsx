@@ -1,23 +1,27 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouInbox,
   TeamHubRoomListItem,
+  TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { tenantRoomsQueryKey } from "../room-queries";
 import type { TenantRunningTask } from "../use-room-activity";
 import { buildAnotherMeTreeModel } from "../side-chat/another-me-channels-lingerx/another-me-tree-model";
 import {
@@ -33,6 +37,8 @@ import {
   reconcileOptimisticRoomReads,
   selectUnreadNotificationItem,
 } from "./live-center-unreads";
+import { useLiveCenterActions } from "./use-live-center-actions";
+import type { NeedsYouInboxController } from "./use-needs-you-inbox";
 
 const TENANT_ID = "tenant-unreads";
 
@@ -455,6 +461,59 @@ describe("live center unreads model state machine", () => {
     // Clicking the restored unread row triggers a fresh mark-read retry.
     const retry = selectUnreadNotificationItem(null, afterRollback.items[0]!);
     expect(retry.shouldMarkRead).toBe(true);
+  });
+
+  it("ignores a retained read snapshot from another tenant as defense in depth", () => {
+    const roomTenantA = makeRoom("room_tenant_a", {
+      name: "Workspace A Secret Room",
+      tenant_id: "tenant-a",
+      unread_message_count: 1,
+    });
+    const roomTenantB = makeRoom("room_tenant_b", {
+      name: "Workspace B Public Room",
+      tenant_id: "tenant-b",
+      unread_message_count: 1,
+    });
+    const modelA = buildLiveCenterModel({
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: makeInbox(),
+      nowMs: Date.parse("2026-12-26T09:30:00Z"),
+      rooms: [roomTenantA],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+    const initialA = buildLiveCenterUnreadsModel({
+      model: modelA,
+      retainedRead: null,
+      rooms: [roomTenantA],
+      tenantId: "tenant-a",
+    });
+    const clickA = selectUnreadNotificationItem(null, initialA.items[0]!);
+    expect(clickA.nextRetained?.snapshot.room?.tenant_id).toBe("tenant-a");
+
+    const modelB = buildLiveCenterModel({
+      failedRoomIds: [],
+      filter: DEFAULT_LIVE_CENTER_FILTER,
+      inbox: makeInbox(),
+      nowMs: Date.parse("2026-12-26T09:30:00Z"),
+      rooms: [roomTenantB],
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [],
+    });
+    const unreadsB = buildLiveCenterUnreadsModel({
+      model: modelB,
+      retainedRead: clickA.nextRetained,
+      rooms: [roomTenantB],
+      tenantId: "tenant-b",
+    });
+    expect(unreadsB.retainedReadSuperseded).toBe(true);
+    expect(unreadsB.items.map((item) => item.id)).toEqual([
+      "fyi_room:room_tenant_b",
+    ]);
+    expect(unreadsB.badgeCount).toBe(1);
   });
 
   it("pins waiting_for_approval sub-tasks above ordinary running tasks in Live Center", () => {
@@ -890,5 +949,253 @@ describe("LiveCenterPanel Unreads tab UI integration", () => {
     expect(
       screen.getByTestId("live-center-unread-item-fyi_room:room_fyi_b"),
     ).toHaveAttribute("data-retained-read", "true");
+  });
+
+  it("resets retainedReadNotification, selectedUnreadId, and optimisticReadWatermarks across tenant switches without leaking Workspace A rooms into Workspace B", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantA = "tenant-alpha";
+    const tenantB = "tenant-beta";
+    const roomA = makeRoom("room_alpha", {
+      latest_message: {
+        author: {
+          display_name: "Helper A",
+          id: "actor_agent_a",
+          kind: "agent",
+          tenant_id: tenantA,
+        },
+        created_at: "2026-12-26T09:20:00Z",
+        id: "msg_alpha",
+        raw_message: "Confidential Alpha payload",
+        room_seq: 5,
+      },
+      name: "Alpha Secret Room",
+      tenant_id: tenantA,
+      unread_message_count: 2,
+      updated_at: "2026-12-26T09:20:00Z",
+    });
+    const roomB = makeRoom("room_beta", {
+      latest_message: {
+        author: {
+          display_name: "Helper B",
+          id: "actor_agent_b",
+          kind: "agent",
+          tenant_id: tenantB,
+        },
+        created_at: "2026-12-26T09:15:00Z",
+        id: "msg_beta",
+        raw_message: "Beta team update",
+        room_seq: 5,
+      },
+      name: "Beta General Room",
+      tenant_id: tenantB,
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:15:00Z",
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => makeInbox())
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("PUT", "/v0/rooms/{roomId}/read-state", ({ body, params }) => {
+        const payload = (body ?? {}) as { through_room_seq?: number };
+        return {
+          read_through_room_seq: payload.through_room_seq ?? 5,
+          room_id: params.roomId ?? "",
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const renderForTenant = (
+      activeTenantId: string,
+      tenantRooms: TeamHubRoomListItem[],
+    ) => (
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveCenterPanel
+              failedRoomIds={[]}
+              rooms={tenantRooms}
+              runningRoomIds={[]}
+              tenantId={activeTenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const { rerender } = render(renderForTenant(tenantA, [roomA]));
+
+    const unreadsTab = await screen.findByTestId("live-center-tab-unreads");
+    await waitFor(() => expect(unreadsTab).toHaveTextContent("Unreads1"));
+    fireEvent.click(unreadsTab);
+
+    // Click Alpha room -> retained read and selected in Tenant A.
+    fireEvent.click(
+      screen.getByTestId("live-center-unread-select-fyi_room:room_alpha"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("live-center-unread-item-fyi_room:room_alpha"),
+      ).toHaveAttribute("data-retained-read", "true"),
+    );
+    expect(
+      screen.getByTestId("live-center-unread-item-fyi_room:room_alpha"),
+    ).toHaveAttribute("data-selected", "true");
+
+    // Switch tenant WITHOUT remounting LiveCenterPanel (same instance as ActionCenterDrawer):
+    // Tenant A's retained room/preview MUST NOT leak into Tenant B (neither on frame 1 nor after load)!
+    rerender(renderForTenant(tenantB, [roomB]));
+
+    expect(
+      screen.queryByTestId("live-center-unread-item-fyi_room:room_alpha"),
+    ).toBeNull();
+    expect(screen.queryByText("Alpha Secret Room")).toBeNull();
+    expect(screen.queryByText("Confidential Alpha payload")).toBeNull();
+    expect(unreadsTab).toHaveTextContent("Unreads1");
+    const betaRow = await screen.findByTestId(
+      "live-center-unread-item-fyi_room:room_beta",
+    );
+    expect(
+      screen.queryByTestId("live-center-unread-item-fyi_room:room_alpha"),
+    ).toBeNull();
+    expect(screen.queryByText("Alpha Secret Room")).toBeNull();
+    expect(betaRow).not.toHaveAttribute("data-retained-read", "true");
+    expect(betaRow).not.toHaveAttribute("data-selected", "true");
+
+    // Switching back to Tenant A (where roomA is already read) must NOT resurrect the stale retained item.
+    rerender(
+      renderForTenant(tenantA, [
+        {
+          ...roomA,
+          read_through_room_seq: 5,
+          unread_mention_count: 0,
+          unread_message_count: 0,
+        },
+      ]),
+    );
+    expect(
+      screen.queryByTestId("live-center-unread-item-fyi_room:room_alpha"),
+    ).toBeNull();
+  });
+
+  it("rolls back only the failed room in the workspace rooms QueryClient cache without clobbering concurrent room mark-read updates", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectRoomA!: (error: Error) => void;
+    const roomA = makeRoom("room_cache_a", {
+      latest_room_seq: 5,
+      name: "Room A",
+      read_through_room_seq: 3,
+      unread_mention_count: 1,
+      unread_message_count: 2,
+    });
+    const roomB = makeRoom("room_cache_b", {
+      latest_room_seq: 8,
+      name: "Room B",
+      read_through_room_seq: 6,
+      unread_mention_count: 0,
+      unread_message_count: 2,
+    });
+
+    runtime.server.on(
+      "PUT",
+      "/v0/rooms/{roomId}/read-state",
+      ({ body, params }) => {
+        const payload = (body ?? {}) as { through_room_seq?: number };
+        const roomId = params.roomId ?? "";
+        if (roomId === "room_cache_a") {
+          return new Promise((_resolve, reject) => {
+            rejectRoomA = reject;
+          });
+        }
+        return {
+          read_through_room_seq: payload.through_room_seq ?? 8,
+          room_id: roomId,
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const roomsKey = tenantRoomsQueryKey(TENANT_ID);
+    queryClient.setQueryData<TeamHubRoomPage>(roomsKey, {
+      items: [roomA, roomB],
+      page: { has_more: false },
+    });
+
+    const inbox: NeedsYouInboxController = {
+      data: makeInbox(),
+      error: null,
+      isAvailable: true,
+      isLoading: false,
+      isRefreshing: false,
+      pendingKeys: new Set<string>(),
+      refresh: vi.fn(async () => undefined),
+      resumeWorkItem: vi.fn(async () => undefined),
+      sendTerminalReply: vi.fn(async () => undefined),
+      snoozeItem: vi.fn(async () => undefined),
+      unsnoozeItem: vi.fn(async () => undefined),
+    };
+
+    const { result } = renderHook(() =>
+      useLiveCenterActions({
+        canFetch: true,
+        inbox,
+        markIgnoredTask: vi.fn(),
+        queryClient,
+        refetchWorkItems: vi.fn(async () => undefined),
+        runtime,
+        tenantId: TENANT_ID,
+        unignoreTask: vi.fn(),
+      }),
+    );
+
+    // 1. Start slow PUT for Room A (optimistically marks Room A read).
+    const onFailedA = vi.fn();
+    let promiseA!: Promise<void>;
+    act(() => {
+      promiseA = result.current.handleMarkRoomRead(roomA, {
+        onFailed: onFailedA,
+      });
+    });
+    await waitFor(() => expect(typeof rejectRoomA).toBe("function"));
+
+    // 2. While Room A PUT is still in flight, mark Room B read and let it succeed.
+    await act(async () => {
+      await result.current.handleMarkRoomRead(roomB);
+    });
+    const afterB = queryClient.getQueryData<TeamHubRoomPage>(roomsKey);
+    expect(
+      afterB?.items.find((r) => r.id === "room_cache_b")?.unread_message_count,
+    ).toBe(0);
+
+    // 3. Reject Room A PUT: ONLY Room A rolls back; Room B MUST stay read (0 unread)!
+    await act(async () => {
+      rejectRoomA(new Error("room A failed"));
+      await promiseA;
+    });
+    expect(onFailedA).toHaveBeenCalledTimes(1);
+
+    const afterAFailed = queryClient.getQueryData<TeamHubRoomPage>(roomsKey);
+    const cachedA = afterAFailed?.items.find((r) => r.id === "room_cache_a");
+    const cachedB = afterAFailed?.items.find((r) => r.id === "room_cache_b");
+    expect(cachedA?.unread_message_count).toBe(2);
+    expect(cachedA?.unread_mention_count).toBe(1);
+    expect(cachedA?.read_through_room_seq).toBe(3);
+    expect(cachedB?.unread_message_count).toBe(0);
+    expect(cachedB?.read_through_room_seq).toBe(8);
   });
 });

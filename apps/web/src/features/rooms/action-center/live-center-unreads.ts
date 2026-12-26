@@ -351,6 +351,7 @@ export function buildLiveCenterUnreadsModel({
   query = "",
   retainedRead,
   rooms,
+  tenantId,
 }: {
   readonly model: LiveCenterModel;
   readonly optimisticReadWatermarks?: ReadonlyMap<
@@ -360,6 +361,7 @@ export function buildLiveCenterUnreadsModel({
   readonly query?: string;
   readonly retainedRead: RetainedReadNotification | null;
   readonly rooms: readonly TeamHubRoomListItem[];
+  readonly tenantId?: string;
 }): LiveCenterUnreadsModel {
   const normalizedQuery = query.trim().toLowerCase();
   const roomsById = new Map<string, TeamHubRoomListItem>();
@@ -682,6 +684,10 @@ export function buildLiveCenterUnreadsModel({
   //    the stale read snapshot.
   let retainedReadSuperseded = false;
   if (retainedRead && !retainedRead.snapshot.actionable) {
+    const retainedTenantId = retainedRead.snapshot.room?.tenant_id;
+    const mismatchedTenant = Boolean(
+      tenantId && retainedTenantId && retainedTenantId !== tenantId,
+    );
     const retainedRoomId =
       retainedRead.roomId ??
       retainedRead.snapshot.room?.id ??
@@ -693,7 +699,7 @@ export function buildLiveCenterUnreadsModel({
     );
     const supersededByLiveFyi = Boolean(liveSameRoomFyi);
 
-    if (supersededByActionable || supersededByLiveFyi) {
+    if (mismatchedTenant || supersededByActionable || supersededByLiveFyi) {
       retainedReadSuperseded = true;
     } else {
       const retainedEntry: UnreadNotificationItem = {
