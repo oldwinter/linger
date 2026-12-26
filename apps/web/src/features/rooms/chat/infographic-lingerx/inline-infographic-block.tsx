@@ -53,7 +53,12 @@ type ViewMode = "diagram" | "source";
 type RenderState =
   | { readonly kind: "error" }
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly svg: string };
+  | {
+      readonly kind: "ready";
+      readonly svg: string;
+      readonly source: string;
+      readonly theme: InfographicSurfaceTheme;
+    };
 
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 5;
@@ -97,7 +102,7 @@ export function InlineInfographicBlock({
   const viewportRef = useRef<HTMLDivElement>(null);
   const fullscreenOpenerRef = useRef<HTMLButtonElement>(null);
   const lastRenderedCodeRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
+  const copyRef = useRef<AbortController | null>(null);
   const dragOriginRef = useRef<{
     panX: number;
     panY: number;
@@ -106,12 +111,23 @@ export function InlineInfographicBlock({
     startY: number;
   } | null>(null);
 
+  // The last successful graphic stays visible while the next one renders.
+  // Only a result for the current input can be exported or manipulated.
+  const isReady = state.kind === "ready" && state.source === code.trim();
+  const canExport = isReady && state.theme === surfaceTheme;
+
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+    if (!canExport) setPngCopied(false);
+    return () => copyRef.current?.abort();
+  }, [canExport]);
+
+  useEffect(() => {
+    if (!isReady) setFullscreenOpen(false);
+    if (!isReady || mode !== "diagram") {
+      dragOriginRef.current = null;
+      setDragging(false);
+    }
+  }, [isReady, mode]);
 
   useEffect(() => {
     if (!pngCopied) return;
@@ -175,7 +191,12 @@ export function InlineInfographicBlock({
           return;
         }
         lastRenderedCodeRef.current = trimmed;
-        setState({ kind: "ready", svg: sanitized });
+        setState({
+          kind: "ready",
+          source: trimmed,
+          svg: sanitized,
+          theme: surfaceTheme,
+        });
       } catch {
         if (cancelled || controller.signal.aborted) return;
         // PM-009 Pitfall 3: never flash error state while streaming partial DSL.
@@ -227,29 +248,30 @@ export function InlineInfographicBlock({
   }, [mode, state, streaming]);
 
   const handleDownloadSvg = useCallback(() => {
-    if (state.kind !== "ready") return;
+    if (!canExport) return;
     downloadInfographicSvg(state.svg, "infographic.svg");
-  }, [state]);
+  }, [canExport, state]);
 
   const handleCopyPng = useCallback(() => {
-    if (state.kind !== "ready") return;
+    if (!canExport) return;
     // Invoke synchronously inside onClick before any await to preserve Safari user activation.
+    copyRef.current?.abort();
+    copyRef.current = new AbortController();
     copyOrDownloadInfographicPng({
-      onCopied: () => {
-        if (mountedRef.current) setPngCopied(true);
-      },
+      onCopied: () => setPngCopied(true),
+      signal: copyRef.current.signal,
       svg: state.svg,
       theme: surfaceTheme,
     });
-  }, [state, surfaceTheme]);
+  }, [canExport, state, surfaceTheme]);
 
   // Attach a non-passive wheel listener so Ctrl/Cmd + wheel can prevent
   // browser page-zoom while leaving plain vertical wheel scrolling untouched.
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport) return;
+    if (!viewport || !isReady) return;
     const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey) return;
+      if ((!event.ctrlKey && !event.metaKey) || event.deltaY === 0) return;
       event.preventDefault();
       const factor =
         event.deltaY < 0 ? CARD_WHEEL_ZOOM_IN : CARD_WHEEL_ZOOM_OUT;
@@ -257,10 +279,10 @@ export function InlineInfographicBlock({
     };
     viewport.addEventListener("wheel", onWheel, { passive: false });
     return () => viewport.removeEventListener("wheel", onWheel);
-  }, [mode, state.kind]);
+  }, [mode, isReady]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || state.kind !== "ready") return;
+    if (event.button !== 0 || !isReady || dragOriginRef.current) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     dragOriginRef.current = {
       panX: pan.x,
@@ -293,7 +315,6 @@ export function InlineInfographicBlock({
     }
   };
 
-  const isReady = state.kind === "ready";
   const showCalmFallback = !streaming && state.kind === "error";
   const showSource = mode === "source" || showCalmFallback;
   const isTransformed = zoom !== 1 || pan.x !== 0 || pan.y !== 0;
@@ -416,6 +437,7 @@ export function InlineInfographicBlock({
               <button
                 aria-label={t(m.downloadSvg)}
                 className="message-code-action-btn"
+                disabled={!canExport}
                 onClick={handleDownloadSvg}
                 title={t(m.downloadSvg)}
                 type="button"
@@ -426,6 +448,7 @@ export function InlineInfographicBlock({
                 aria-label={t(pngCopied ? m.copiedPng : m.copyPng)}
                 className="message-code-action-btn"
                 data-copied={pngCopied ? "true" : undefined}
+                disabled={!canExport}
                 onClick={handleCopyPng}
                 title={t(pngCopied ? m.copiedPng : m.copyPng)}
                 type="button"
@@ -469,6 +492,7 @@ export function InlineInfographicBlock({
             isReady && (dragging ? "cursor-grabbing" : "cursor-grab"),
           )}
           data-testid="infographic-viewport"
+          onLostPointerCapture={handlePointerUp}
           onPointerCancel={handlePointerUp}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -520,8 +544,9 @@ export function InlineInfographicBlock({
         </div>
       )}
 
-      {fullscreenOpen && state.kind === "ready" ? (
+      {fullscreenOpen && isReady ? (
         <InfographicFullscreenModal
+          canExport={canExport}
           onClose={() => setFullscreenOpen(false)}
           onCopyPng={handleCopyPng}
           onDownloadSvg={handleDownloadSvg}

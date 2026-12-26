@@ -964,4 +964,154 @@ describe("Infographic LingerX (A11)", () => {
       });
     });
   });
+  describe("Live preview updates and cancellation", () => {
+    const props = { copied: false, lineCount: 10, onCopy: vi.fn() };
+    const open = () =>
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Open fullscreen infographic preview",
+        }),
+      );
+    const download = "Download infographic SVG";
+    async function setup() {
+      serveInfographicRuntime(() => SAMPLE_SVG);
+      const view = render(
+        <InlineInfographicBlock {...props} code={SAMPLE_VALID_DSL} />,
+      );
+      await screen.findByRole("button", { name: download });
+      return view;
+    }
+    it("keeps the fullscreen zoom during theme-only redraws", async () => {
+      const themes: string[] = [];
+      serveInfographicRuntime((request) => {
+        themes.push(request.theme);
+        return SAMPLE_SVG;
+      });
+      render(<InlineInfographicBlock {...props} code={SAMPLE_VALID_DSL} />);
+      await screen.findByRole("button", { name: download });
+      open();
+      fireEvent.wheel(screen.getByTestId("infographic-fullscreen-stage"), {
+        deltaY: -100,
+      });
+      const dialog = screen.getByRole("dialog");
+      const pct = screen.getByTestId("infographic-fullscreen-zoom-pct");
+      expect(pct).toHaveTextContent("105%");
+      document.documentElement.dataset.theme = "dark";
+      await waitFor(() => expect(themes).toEqual(["light", "dark"]));
+      expect(screen.getByRole("dialog")).toBe(dialog);
+      expect(pct).toHaveTextContent("105%");
+    });
+    it("does not export a previous revision or reopen its modal while rendering new source", async () => {
+      const { rerender } = await setup();
+      open();
+      rerender(
+        <InlineInfographicBlock
+          {...props}
+          code={SAMPLE_VALID_DSL.replace("Design", "Plan")}
+        />,
+      );
+      expect(screen.queryAllByRole("button", { name: download })).toHaveLength(
+        0,
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await screen.findByRole("button", { name: download });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    it.each([false, true])(
+      "ignores horizontal wheel and releases cancelled drags (fullscreen %s)",
+      async (fullscreen) => {
+        await setup();
+        if (fullscreen) open();
+        const stage = screen.getByTestId(
+          fullscreen ? "infographic-fullscreen-stage" : "infographic-viewport",
+        );
+        const label = screen.getByTestId(
+          fullscreen
+            ? "infographic-fullscreen-zoom-pct"
+            : "infographic-zoom-pct",
+        );
+        fireEvent.wheel(stage, { ctrlKey: !fullscreen, deltaX: 15, deltaY: 0 });
+        expect(label).toHaveTextContent("100%");
+        const canvas = stage.querySelector<HTMLElement>(
+          '[aria-label="Rendered infographic"]',
+        )!;
+        const transform = canvas.style.transform;
+        fireEvent.pointerDown(stage, {
+          button: 0,
+          pointerId: 3,
+          clientX: 0,
+          clientY: 0,
+        });
+        fireEvent.pointerDown(stage, {
+          button: 0,
+          pointerId: 4,
+          clientX: 0,
+          clientY: 0,
+        });
+        fireEvent.pointerMove(stage, {
+          pointerId: 4,
+          clientX: 15,
+          clientY: 12,
+        });
+        expect(canvas.style.transform).toBe(transform);
+        fireEvent.lostPointerCapture(stage, { pointerId: 3 });
+        fireEvent.pointerMove(stage, {
+          pointerId: 3,
+          clientX: 15,
+          clientY: 12,
+        });
+        expect(canvas.style.transform).toBe(transform);
+        fireEvent.pointerDown(stage, {
+          button: 0,
+          pointerId: 4,
+          clientX: 0,
+          clientY: 0,
+        });
+        fireEvent.pointerCancel(stage, { pointerId: 4 });
+        fireEvent.pointerMove(stage, {
+          pointerId: 4,
+          clientX: 17,
+          clientY: 15,
+        });
+        expect(canvas.style.transform).toBe(transform);
+      },
+    );
+    it("drops a pending PNG fallback when the preview unmounts", async () => {
+      const { unmount } = await setup();
+      let finish!: () => void;
+      vi.stubGlobal("ClipboardItem", undefined);
+      vi.stubGlobal(
+        "Image",
+        class {
+          onload!: () => void;
+          set src(_url: string) {
+            finish = () => this.onload();
+          }
+        },
+      );
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+        fillRect: vi.fn(),
+        drawImage: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+      vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(
+        (callback) => callback(new Blob(["png"], { type: "image/png" })),
+      );
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-png");
+      const downloadSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => {});
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy infographic as 2x PNG" }),
+      );
+      unmount();
+      await act(async () => {
+        finish();
+      });
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(getToastsSnapshot()).toHaveLength(0);
+    });
+  });
 });

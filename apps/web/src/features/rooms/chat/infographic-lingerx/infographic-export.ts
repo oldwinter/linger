@@ -180,6 +180,7 @@ export interface CopyOrDownloadPngParams {
   readonly onCopied?: () => void;
   readonly onError?: () => void;
   readonly onFallbackDownloaded?: () => void;
+  readonly signal?: AbortSignal;
   readonly svg: string;
   readonly theme: InfographicSurfaceTheme;
 }
@@ -196,14 +197,20 @@ export function copyOrDownloadInfographicPng({
   onCopied,
   onError,
   onFallbackDownloaded,
+  signal,
   svg,
   theme,
 }: CopyOrDownloadPngParams): void {
+  if (signal?.aborted) return;
   const pngBlobPromise = rasterizeInfographicPngBlob(svg, theme, 2);
+  // Clipboard permission can stay pending longer than image decoding.
+  // Observe an early rejection now, keeping the original promise for fallback.
+  void pngBlobPromise.catch(() => {});
 
   const fallbackDownload = () => {
     void pngBlobPromise.then(
       (blob) => {
+        if (signal?.aborted) return;
         downloadInfographicPngBlob(blob, "infographic@2x.png");
         showToast({
           message: translate(m.downloadedPngFallback),
@@ -212,6 +219,7 @@ export function copyOrDownloadInfographicPng({
         onFallbackDownloaded?.();
       },
       () => {
+        if (signal?.aborted) return;
         showToast({
           message: translate(m.exportFailed),
           tone: "danger",
@@ -230,6 +238,7 @@ export function copyOrDownloadInfographicPng({
       const clipboardItem = new ClipboardItem({ "image/png": pngBlobPromise });
       void navigator.clipboard.write([clipboardItem]).then(
         () => {
+          if (signal?.aborted) return;
           showToast({
             message: translate(m.copiedPng),
             tone: "success",
