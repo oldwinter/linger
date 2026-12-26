@@ -12,8 +12,15 @@ import {
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { ToastViewport } from "@/components/ui/toast";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/bootstrap-queries";
+import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
+import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
+import {
+  beginTeamHubSignOut,
+  teamHubAuthenticationSignals,
+} from "@/features/teamhub/teamhub-authentication";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLibraryGalleryItem,
@@ -23,7 +30,12 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { blobToPngBlob, copyImageBlobToClipboard } from "./gallery-clipboard";
 import { LibraryGalleryView } from "./gallery-page";
+import {
+  buildGallerySearchParams,
+  parseGalleryUrlState,
+} from "./gallery-url-state";
 
 vi.mock(
   "@/features/rooms/files/artifact-preview-loader",
@@ -35,30 +47,39 @@ vi.mock(
     return {
       ...actual,
       loadArtifactPreview: vi.fn(
-        async ({ versionId }: { versionId: string }) => ({
-          blob: new Blob(["png-bytes"], { type: "image/png" }),
-          decision: { kind: "image" as const },
-          dispose: vi.fn(),
-          objectUrl: `blob:gallery-${versionId}`,
-          version: {
-            created_at: "2026-12-25T10:00:00Z",
-            created_by: {
-              display_name: "Linger",
-              id: "agent-1",
-              kind: "agent" as const,
-              tenant_id: "tenant-northstar",
+        async ({
+          knownVersion,
+          versionId,
+        }: {
+          knownVersion?: { filename?: string; media_type?: string };
+          versionId: string;
+        }) => {
+          const mediaType = knownVersion?.media_type ?? "image/png";
+          return {
+            blob: new Blob(["image-bytes"], { type: mediaType }),
+            decision: { kind: "image" as const },
+            dispose: vi.fn(),
+            objectUrl: `blob:gallery-${versionId}`,
+            version: {
+              created_at: "2026-12-25T10:00:00Z",
+              created_by: {
+                display_name: "Linger",
+                id: "agent-1",
+                kind: "agent" as const,
+                tenant_id: "tenant-northstar",
+              },
+              document_id: `doc-${versionId}`,
+              filename: knownVersion?.filename ?? `${versionId}.png`,
+              id: versionId,
+              media_type: mediaType,
+              representation_format: "binary",
+              sha256: "a".repeat(64),
+              size_bytes: 11,
+              source: "agent_publication" as const,
+              version_number: 1,
             },
-            document_id: `doc-${versionId}`,
-            filename: `${versionId}.png`,
-            id: versionId,
-            media_type: "image/png",
-            representation_format: "binary",
-            sha256: "a".repeat(64),
-            size_bytes: 9,
-            source: "agent_publication" as const,
-            version_number: 1,
-          },
-        }),
+          };
+        },
       ),
       triggerArtifactDownload: vi.fn(),
     };
@@ -97,6 +118,7 @@ function makeGalleryItem(
 function renderGallery(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath = "/t/tenant-northstar/library?tab=gallery",
+  tenantId = "tenant-northstar",
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -118,7 +140,7 @@ function renderGallery(
           display_name: "Alice",
           id: "actor-alice",
           kind: "human",
-          tenant_id: "tenant-northstar",
+          tenant_id: tenantId,
         },
       ],
     },
@@ -128,7 +150,7 @@ function renderGallery(
       {
         element: (
           <div data-testid="library-document-scroll">
-            <LibraryGalleryView tenantId="tenant-northstar" />
+            <LibraryGalleryView tenantId={tenantId} />
           </div>
         ),
         path: "/t/:tenantId/library",
@@ -141,24 +163,28 @@ function renderGallery(
     { initialEntries: [initialPath] },
   );
 
-  render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <RouterProvider router={router} />
+        <ToastViewport />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  return { queryClient, router };
+  return { queryClient, router, view };
 }
 
 describe("LibraryGalleryView", () => {
   beforeEach(() => {
     artifactPreviewCache.clear();
+    clearToasts();
   });
 
   afterEach(() => {
+    clearToasts();
     resetLanguageForTest();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("defaults to AI generated, prevents first-frame duplicate pagination, and switches to All images", async () => {
@@ -215,6 +241,7 @@ describe("LibraryGalleryView", () => {
         observedCalls.push({ cursor, origin });
         if (origin === "all") {
           return {
+            hidden_count: 0,
             items: [genItem, uploadedItem],
             page: { has_more: false },
             rooms: [
@@ -224,6 +251,7 @@ describe("LibraryGalleryView", () => {
           };
         }
         return {
+          hidden_count: 0,
           items: [genItem],
           page: { has_more: true, next_cursor: "cursor-page-2" },
           rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
@@ -239,6 +267,10 @@ describe("LibraryGalleryView", () => {
       expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
       // First-frame guard blocked premature cursor-page-2 fetch!
       expect(observedCalls).toEqual([{ cursor: null, origin: "generated" }]);
+      // Hidden pill stays absent when hidden_count === 0.
+      expect(
+        screen.queryByTestId("gallery-hidden-toggle"),
+      ).not.toBeInTheDocument();
 
       // Switching to All images reloads with origin=all and displays both images.
       fireEvent.click(screen.getByRole("tab", { name: "All images" }));
@@ -273,6 +305,7 @@ describe("LibraryGalleryView", () => {
     const deletedIds: string[] = [];
 
     runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 0,
       items: [item1, item2],
       page: { has_more: false },
       rooms: [
@@ -298,6 +331,15 @@ describe("LibraryGalleryView", () => {
 
     const cards = await screen.findAllByTestId("gallery-card");
     expect(cards).toHaveLength(2);
+    // Target-scoped aria-label on per-image hide & jump controls.
+    expect(within(cards[0]!).getByTestId("gallery-card-hide")).toHaveAttribute(
+      "aria-label",
+      "Remove poster-01.png from gallery",
+    );
+    expect(within(cards[0]!).getByTestId("gallery-card-jump")).toHaveAttribute(
+      "aria-label",
+      "Back to Shared Studio",
+    );
 
     // Open Lightbox on card 1.
     fireEvent.click(
@@ -373,6 +415,7 @@ describe("LibraryGalleryView", () => {
             return teamHubErrorResponse(503, "UNAVAILABLE", "offline");
           }
           return {
+            hidden_count: 0,
             items: [page2],
             page: { has_more: false },
             rooms: [
@@ -382,6 +425,7 @@ describe("LibraryGalleryView", () => {
           };
         }
         return {
+          hidden_count: 0,
           items: [page1],
           page: { has_more: true, next_cursor: "c2" },
           rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
@@ -413,6 +457,7 @@ describe("LibraryGalleryView", () => {
     const runtime = createTestTeamHubRuntime();
     let cleared = false;
     runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: cleared ? 1 : 0,
       items: cleared ? [] : [makeGalleryItem(1)],
       page: { has_more: false },
       rooms: cleared
@@ -444,6 +489,7 @@ describe("LibraryGalleryView", () => {
       "\u4f60\u5728\u5bf9\u8bdd\u91cc\u8ba9\u52a9\u624b\u753b\u7684\u56fe\uff0c\u4f1a\u81ea\u52a8\u6574\u7406\u5230\u8fd9\u91cc\u3002",
     );
   });
+
   it("rolls back only the failed hide after a later hide succeeds", async () => {
     const runtime = createTestTeamHubRuntime();
     const images = [makeGalleryItem(1), makeGalleryItem(2), makeGalleryItem(3)];
@@ -553,5 +599,760 @@ describe("LibraryGalleryView", () => {
     expect(
       await screen.findByRole("button", { name: "Inspect artwork-2.png" }),
     ).toBeVisible();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Group 1: Soft-hide 5s Undo Toast, explicit error surfacing, & cross-tenant / logout isolation
+  // ---------------------------------------------------------------------------
+  it("shows a 5s Undo toast on single soft-hide, restores on click, and surfaces restore failures explicitly", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const item1 = makeGalleryItem(1, { filename: "sunset.png" });
+    const item2 = makeGalleryItem(2, { filename: "forest.png" });
+    const hiddenSet = new Set<string>();
+    const restoreCalls: Array<{ tenantId: string; versionId: string }> = [];
+    let failRestore = false;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const all = [item1, item2];
+        const hiddenOnly = query.get("hidden_only") === "true";
+        const visible = all.filter((it) =>
+          hiddenOnly
+            ? hiddenSet.has(it.document_version_id)
+            : !hiddenSet.has(it.document_version_id),
+        );
+        return {
+          hidden_count: hiddenSet.size,
+          items: visible,
+          page: { has_more: false },
+          rooms: [
+            {
+              id: "room-studio",
+              image_count: visible.length,
+              name: "Shared Studio",
+            },
+          ],
+          total_count: visible.length,
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      ({ params }) => {
+        hiddenSet.add(params.documentVersionId!);
+        return undefined;
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+      ({ params }) => {
+        restoreCalls.push({
+          tenantId: params.tenantId!,
+          versionId: params.documentVersionId!,
+        });
+        if (failRestore) {
+          return teamHubErrorResponse(500, "INTERNAL", "restore failed");
+        }
+        hiddenSet.delete(params.documentVersionId!);
+        return {
+          document_version_id: params.documentVersionId!,
+          restored: true,
+        };
+      },
+    );
+
+    renderGallery(runtime);
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+
+    // Soft-hide sunset.png -> 5s Undo toast appears and Hidden (1) pill surfaces.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove sunset.png from gallery" }),
+    );
+    await waitFor(() => {
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
+    });
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    expect(undoBtn).toBeVisible();
+    const undoToastRecord = getToastsSnapshot().find(
+      (toast) => toast.action?.label === "Undo",
+    );
+    expect(undoToastRecord?.durationMs).toBe(5_000);
+    expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+      "Hidden (1)",
+    );
+
+    // Clicking Undo restores sunset.png and hides the Hidden pill once hidden_count returns to 0.
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      expect(restoreCalls).toEqual([
+        { tenantId: "tenant-northstar", versionId: "ver-1" },
+      ]);
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("gallery-hidden-toggle"),
+      ).not.toBeInTheDocument();
+    });
+
+    // When /restore fails, explicit error alert & danger toast are surfaced (never swallowed).
+    failRestore = true;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove forest.png from gallery" }),
+    );
+    const secondUndoBtn = await screen.findByRole("button", { name: "Undo" });
+    fireEvent.click(secondUndoBtn);
+    const errorBanner = await screen.findByTestId("gallery-restore-error");
+    expect(errorBanner).toHaveTextContent(
+      "Could not restore image to gallery. Try again.",
+    );
+  });
+
+  it("blocks Tenant A's Undo callback after switching tenants or signing out", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantAItem = makeGalleryItem(1, { filename: "tenant-a.png" });
+    const tenantBItem = makeGalleryItem(2, { filename: "tenant-b.png" });
+    const restoreCalls: Array<{ tenantId: string; versionId: string }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ params }) => ({
+        hidden_count: 0,
+        items: [params.tenantId === "tenant-a" ? tenantAItem : tenantBItem],
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+        total_count: 1,
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      () => undefined,
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+      ({ params }) => {
+        restoreCalls.push({
+          tenantId: params.tenantId!,
+          versionId: params.documentVersionId!,
+        });
+        return {
+          document_version_id: params.documentVersionId!,
+          restored: true,
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [],
+      },
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-a" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-a/library?tab=gallery"] },
+    );
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+          <ToastViewport />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("gallery-card")).toBeVisible();
+    // Open Lightbox on Tenant A so we can verify tenant switch also resets lightbox.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Inspect tenant-a.png" }),
+    );
+    expect(await screen.findByTestId("gallery-lightbox-close")).toBeVisible();
+
+    // Hide tenant-a.png and capture the Undo toast action callback before switching tenants.
+    fireEvent.click(screen.getByTestId("gallery-lightbox-hide"));
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+      ).toBe(true);
+    });
+    const capturedTenantAUndo = getToastsSnapshot().find(
+      (toast) => toast.action?.label === "Undo",
+    )?.action?.onClick;
+    expect(capturedTenantAUndo).toBeTypeOf("function");
+
+    // Re-render directly with tenant-b to simulate switching tenants.
+    const routerB = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-b" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-b/library?tab=gallery"] },
+    );
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={routerB} />
+          <ToastViewport />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Tenant A's Undo toast was dismissed automatically and lightbox closed.
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+      ).toBe(false);
+    });
+    expect(
+      screen.queryByTestId("gallery-lightbox-close"),
+    ).not.toBeInTheDocument();
+
+    // Even invoking the stale captured callback directly MUST NOT issue /restore!
+    act(() => {
+      capturedTenantAUndo?.();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(restoreCalls).toEqual([]);
+
+    // Now hide tenant-b.png, trigger explicit sign-out + session-expired signal, and verify Undo is blocked!
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Remove tenant-b.png from gallery",
+      }),
+    );
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+      ).toBe(true);
+    });
+    const capturedTenantBUndo = getToastsSnapshot().find(
+      (toast) => toast.action?.label === "Undo",
+    )?.action?.onClick;
+
+    const endSignOut = beginTeamHubSignOut();
+    try {
+      teamHubAuthenticationSignals.publish(
+        "authentication-required",
+        "session-expired",
+      );
+      await waitFor(() => {
+        expect(
+          getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+        ).toBe(false);
+      });
+      act(() => {
+        capturedTenantBUndo?.();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(restoreCalls).toEqual([]);
+    } finally {
+      endSignOut();
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Group 2: hidden_only=true view, cursor isolation, single restore, & bulk restore-all lock
+  // ---------------------------------------------------------------------------
+  it("isolates normal vs hidden cursors, restores single hidden items, and locks bulk restore-all against double-clicks", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const visibleItem = makeGalleryItem(1, { filename: "visible-1.png" });
+    const hiddenItem1 = makeGalleryItem(2, { filename: "hidden-1.png" });
+    const hiddenItem2 = makeGalleryItem(3, { filename: "hidden-2.png" });
+    const hiddenPage2Item = makeGalleryItem(4, { filename: "hidden-3.png" });
+
+    let hiddenItems = [hiddenItem1, hiddenItem2];
+    const requestedQueries: Array<{
+      cursor: string | null;
+      hiddenOnly: string | null;
+    }> = [];
+    let restoreAllCallCount = 0;
+    let resolveRestoreAll!: (value: { restored_count: number }) => void;
+    let failRestoreAll = true;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const hiddenOnly = query.get("hidden_only");
+        const cursor = query.get("cursor");
+        requestedQueries.push({ cursor, hiddenOnly });
+
+        if (hiddenOnly === "true") {
+          if (cursor === "hidden-cursor-2") {
+            return {
+              hidden_count: hiddenItems.length + 1,
+              items: [hiddenPage2Item],
+              page: { has_more: false },
+              rooms: [
+                { id: "room-studio", image_count: 1, name: "Shared Studio" },
+              ],
+              total_count: hiddenItems.length + 1,
+            };
+          }
+          return {
+            hidden_count: hiddenItems.length + (hiddenItems.length > 0 ? 1 : 0),
+            items: hiddenItems,
+            page:
+              hiddenItems.length > 0
+                ? { has_more: true, next_cursor: "hidden-cursor-2" }
+                : { has_more: false },
+            rooms: [
+              {
+                id: "room-studio",
+                image_count: hiddenItems.length,
+                name: "Shared Studio",
+              },
+            ],
+            total_count: hiddenItems.length + (hiddenItems.length > 0 ? 1 : 0),
+          };
+        }
+
+        return {
+          hidden_count: hiddenItems.length,
+          items: [visibleItem],
+          page: { has_more: true, next_cursor: "visible-cursor-2" },
+          rooms: [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+          total_count: 2,
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+      ({ params }) => {
+        hiddenItems = hiddenItems.filter(
+          (item) => item.document_version_id !== params.documentVersionId,
+        );
+        return {
+          document_version_id: params.documentVersionId!,
+          restored: true,
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/gallery/restore-all",
+      async () => {
+        restoreAllCallCount += 1;
+        if (failRestoreAll) {
+          failRestoreAll = false;
+          return teamHubErrorResponse(503, "UNAVAILABLE", "temporary error");
+        }
+        return new Promise<{ restored_count: number }>((resolve) => {
+          resolveRestoreAll = resolve;
+        });
+      },
+    );
+
+    const { router } = renderGallery(runtime);
+
+    // Normal view loads with visible cursor and surfaces Hidden (2) pill without data-voice-risk.
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+    const hiddenToggle = screen.getByTestId("gallery-hidden-toggle");
+    expect(hiddenToggle).toHaveTextContent("Hidden (2)");
+    expect(hiddenToggle).toHaveAttribute("aria-pressed", "false");
+    expect(hiddenToggle).not.toHaveAttribute("data-voice-risk");
+
+    // Switch to Hidden view -> URL gains hidden=1 and hidden_only=true starts fresh with cursor=null (never visible-cursor-2!).
+    fireEvent.click(hiddenToggle);
+    await waitFor(() => {
+      expect(router.state.location.search).toContain("hidden=1");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(
+      requestedQueries.find((entry) => entry.hiddenOnly === "true"),
+    ).toEqual({ cursor: null, hiddenOnly: "true" });
+
+    // Load page 2 inside hidden view uses hidden-cursor-2.
+    fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(3);
+    });
+    expect(requestedQueries).toContainEqual({
+      cursor: "hidden-cursor-2",
+      hiddenOnly: "true",
+    });
+
+    // Per-image Restore button carries target-scoped aria-label and omits data-voice-risk.
+    const restoreSingleBtn = screen.getByRole("button", {
+      name: "Restore hidden-1.png to gallery",
+    });
+    expect(restoreSingleBtn).not.toHaveAttribute("data-voice-risk");
+    fireEvent.click(restoreSingleBtn);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", {
+          name: "Restore hidden-1.png to gallery",
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    // First bulk Restore all fails -> surfaces explicit inline error alert and stays in hidden view.
+    const restoreAllBtn = screen.getByTestId("gallery-restore-all-button");
+    expect(restoreAllBtn).not.toHaveAttribute("data-voice-risk");
+    fireEvent.click(restoreAllBtn);
+    expect(
+      await screen.findByTestId("gallery-restore-error"),
+    ).toHaveTextContent("Could not restore hidden images. Try again.");
+    expect(restoreAllCallCount).toBe(1);
+
+    // Second bulk Restore all: rapid double-click fires ONLY ONE network request thanks to inFlightRef lock!
+    fireEvent.click(restoreAllBtn);
+    fireEvent.click(restoreAllBtn);
+    await waitFor(() => {
+      expect(restoreAllCallCount).toBe(2);
+    });
+
+    // Resolve restore-all -> transitions cleanly back to normal view (hidden param cleared).
+    hiddenItems = [];
+    await act(async () => {
+      resolveRestoreAll({ restored_count: 2 });
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).not.toContain("hidden=1");
+      expect(
+        screen.queryByTestId("gallery-hidden-banner"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Group 3: Lightbox JPEG / WebP / PNG Clipboard Copy + Safari sync gesture + cleanup
+  // ---------------------------------------------------------------------------
+  it("copies PNG directly, transcodes JPEG and WebP to PNG with resource cleanup, preserves Safari sync gesture, and falls back cleanly", async () => {
+    // 1. PNG passthrough returns original Blob without touching canvas/bitmap.
+    const pngInput = new Blob(["png-data"], { type: "image/png" });
+    expect(await blobToPngBlob(pngInput)).toBe(pngInput);
+
+    // 2. JPEG transcoding via createImageBitmap closes bitmap even on success and failure.
+    const closeSpy = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({
+        close: closeSpy,
+        height: 120,
+        width: 160,
+      })),
+    );
+    const drawImageSpy = vi.fn();
+    let shouldFailToBlob = false;
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(
+      (tagName: string) => {
+        if (tagName === "canvas") {
+          return {
+            getContext: () => ({ drawImage: drawImageSpy }),
+            height: 0,
+            toBlob: (cb: BlobCallback, mime?: string) => {
+              cb(
+                shouldFailToBlob
+                  ? null
+                  : new Blob(["converted-png"], { type: mime ?? "image/png" }),
+              );
+            },
+            width: 0,
+          } as unknown as HTMLCanvasElement;
+        }
+        return origCreateElement(tagName);
+      },
+    );
+
+    const jpegOut = await blobToPngBlob(
+      new Blob(["jpeg-raw"], { type: "image/jpeg" }),
+    );
+    expect(jpegOut.type).toBe("image/png");
+    expect(drawImageSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    shouldFailToBlob = true;
+    await expect(
+      blobToPngBlob(new Blob(["webp-raw"], { type: "image/webp" })),
+    ).rejects.toThrow("canvas_to_blob_failed");
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    shouldFailToBlob = false;
+
+    // 3. Fallback to HTMLImageElement + URL.createObjectURL when createImageBitmap is unavailable,
+    //    ALWAYS revoking object URL on both success and decode error.
+    vi.stubGlobal("createImageBitmap", undefined);
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:temp-webp");
+    const revokeObjectUrlSpy = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+
+    let failHtmlImage = false;
+    class FakeImage {
+      naturalHeight = 90;
+      naturalWidth = 120;
+      onerror: (() => void) | null = null;
+      onload: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => {
+          if (failHtmlImage) this.onerror?.();
+          else this.onload?.();
+        });
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+
+    const webpOut = await blobToPngBlob(
+      new Blob(["webp-raw"], { type: "image/webp" }),
+    );
+    expect(webpOut.type).toBe("image/png");
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:temp-webp");
+
+    failHtmlImage = true;
+    await expect(
+      blobToPngBlob(new Blob(["corrupt"], { type: "image/webp" })),
+    ).rejects.toThrow("image_decode_failed");
+    expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(2);
+    failHtmlImage = false;
+
+    // 4. Safari sync Promise-valued ClipboardItem gesture + fallback when Promise items are rejected.
+    const writtenItems: Array<Record<string, unknown>> = [];
+    let rejectPromiseValueOnce = false;
+    class MockClipboardItem {
+      readonly data: Record<string, unknown>;
+      constructor(data: Record<string, unknown>) {
+        if (
+          rejectPromiseValueOnce &&
+          data["image/png"] &&
+          typeof (data["image/png"] as Promise<unknown>).then === "function"
+        ) {
+          rejectPromiseValueOnce = false;
+          throw new TypeError("Promise-valued ClipboardItem unsupported");
+        }
+        this.data = data;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", MockClipboardItem);
+    const writeSpy = vi.fn(async (items: MockClipboardItem[]) => {
+      writtenItems.push(items[0]!.data);
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: writeSpy },
+    });
+
+    // Synchronous call before deferred blob resolves (Safari user gesture preservation).
+    let resolveDeferredBlob!: (blob: Blob) => void;
+    const deferredBlob = new Promise<Blob>((resolve) => {
+      resolveDeferredBlob = resolve;
+    });
+    const syncCopyPromise = copyImageBlobToClipboard(deferredBlob);
+    // navigator.clipboard.write MUST already be called synchronously before deferredBlob resolves!
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writtenItems[0]?.["image/png"]).toBeInstanceOf(Promise);
+    resolveDeferredBlob(new Blob(["webp-bytes"], { type: "image/webp" }));
+    await syncCopyPromise;
+    const resolvedPngFromSafariItem = (await writtenItems[0]![
+      "image/png"
+    ]) as Blob;
+    expect(resolvedPngFromSafariItem.type).toBe("image/png");
+
+    // Fallback path: browser rejects Promise-valued ClipboardItem -> awaits PNG Blob and retries!
+    rejectPromiseValueOnce = true;
+    await copyImageBlobToClipboard(
+      Promise.resolve(new Blob(["jpeg-bytes"], { type: "image/jpeg" })),
+    );
+    expect(writeSpy).toHaveBeenCalledTimes(2);
+    expect(writtenItems[1]?.["image/png"]).toBeInstanceOf(Blob);
+    expect((writtenItems[1]?.["image/png"] as Blob).type).toBe("image/png");
+
+    // 5. End-to-end Lightbox Copy button with a WebP item + clipboard denial feedback.
+    const runtime = createTestTeamHubRuntime();
+    const webpItem = makeGalleryItem(9, {
+      filename: "hero.webp",
+      media_type: "image/webp",
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 0,
+      items: [webpItem],
+      page: { has_more: false },
+      rooms: [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+      total_count: 1,
+    }));
+
+    renderGallery(runtime);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Inspect hero.webp" }),
+    );
+    await waitFor(() => {
+      expect(loadArtifactPreview).toHaveBeenCalled();
+    });
+    fireEvent.click(screen.getByTestId("gallery-lightbox-copy"));
+    expect(
+      await screen.findByTestId("gallery-lightbox-copy-status"),
+    ).toHaveTextContent("Image copied to clipboard.");
+
+    // Clipboard denial surfaces clear inline alert & danger toast with zero unhandled rejections.
+    writeSpy.mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+    fireEvent.click(screen.getByTestId("gallery-lightbox-copy"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("gallery-lightbox-copy-status"),
+      ).toHaveTextContent("Could not copy image. Try downloading instead.");
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Group 4: Bidirectional URL useSearchParams persistence, sanitization & Back navigation
+  // ---------------------------------------------------------------------------
+  it("sanitizes invalid URL params, persists filters preserving tab=gallery, and restores state on Back navigation", async () => {
+    // Pure URL parser sanitization against invalid & prototype-polluting inputs.
+    expect(
+      parseGalleryUrlState(
+        new URLSearchParams(
+          "tab=gallery&origin=__proto__&room=constructor&q=%20hello%00world%20&hidden=nope",
+        ),
+      ),
+    ).toEqual({
+      hiddenOnly: false,
+      origin: "generated",
+      query: "helloworld",
+      roomId: "",
+    });
+    expect(
+      parseGalleryUrlState(
+        new URLSearchParams("tab=gallery&room=__proto__&origin=all&hidden=1"),
+      ),
+    ).toEqual({
+      hiddenOnly: true,
+      origin: "all",
+      query: "",
+      roomId: "",
+    });
+    expect(
+      buildGallerySearchParams(new URLSearchParams("tab=gallery&extra=keep"), {
+        hiddenOnly: true,
+        origin: "all",
+        query: "poster",
+        roomId: "room-posters",
+      }).toString(),
+    ).toBe(
+      "tab=gallery&extra=keep&origin=all&room=room-posters&q=poster&hidden=1",
+    );
+
+    // Interactive router round-trip: filters -> URL -> jump to conversation -> Back preserves all filters!
+    const runtime = createTestTeamHubRuntime();
+    const posterItem = makeGalleryItem(1, {
+      filename: "retro-poster.png",
+      message_id: "msg-retro-1",
+      origin: "uploaded",
+      room_id: "room-posters",
+      room_name: "Poster Lab",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 1,
+      items: [posterItem],
+      page: { has_more: false },
+      rooms: [
+        { id: "room-studio", image_count: 1, name: "Shared Studio" },
+        { id: "room-posters", image_count: 1, name: "Poster Lab" },
+      ],
+      total_count: 1,
+    }));
+
+    const { router } = renderGallery(
+      runtime,
+      "/t/tenant-northstar/library?tab=gallery&origin=invalid&room=__proto__",
+    );
+
+    expect(await screen.findByTestId("gallery-card")).toBeVisible();
+    // Invalid origin fell back to generated tab cleanly.
+    expect(screen.getByRole("tab", { name: "AI generated" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // Apply origin=all, hidden=1, then wait for hidden view rooms to load before picking room & search.
+    fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+    fireEvent.click(screen.getByTestId("gallery-hidden-toggle"));
+    expect(await screen.findByTestId("gallery-hidden-banner")).toBeVisible();
+    expect(await screen.findByTestId("gallery-card")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Filter by conversation" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Poster Lab (1)" }),
+    );
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "retro" },
+    });
+
+    await waitFor(() => {
+      const params = new URLSearchParams(router.state.location.search);
+      expect(params.get("tab")).toBe("gallery");
+      expect(params.get("origin")).toBe("all");
+      expect(params.get("room")).toBe("room-posters");
+      expect(params.get("q")).toBe("retro");
+      expect(params.get("hidden")).toBe("1");
+    });
+
+    // Jump to conversation pushes history entry.
+    const filteredCard = await screen.findByTestId("gallery-card");
+    fireEvent.click(within(filteredCard).getByTestId("gallery-card-jump"));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-posters/chat",
+      );
+    });
+
+    // Navigate Back -> exact origin, room, q, and hidden state are restored!
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/library",
+      );
+      const params = new URLSearchParams(router.state.location.search);
+      expect(params.get("tab")).toBe("gallery");
+      expect(params.get("origin")).toBe("all");
+      expect(params.get("room")).toBe("room-posters");
+      expect(params.get("q")).toBe("retro");
+      expect(params.get("hidden")).toBe("1");
+    });
+    expect(screen.getByRole("tab", { name: "All images" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("gallery-hidden-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("retro");
   });
 });

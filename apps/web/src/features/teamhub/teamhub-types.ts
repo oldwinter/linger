@@ -841,3 +841,7 @@ export type TeamHubLibraryGalleryClearRequest =
   components["schemas"]["LibraryGalleryClearRequest"];
 export type TeamHubLibraryGalleryClearResult =
   components["schemas"]["LibraryGalleryClearResult"];
+export type TeamHubLibraryGalleryRestoreResult =
+  components["schemas"]["LibraryGalleryRestoreResult"];
+export type TeamHubLibraryGalleryRestoreAllResult =
+  components["schemas"]["LibraryGalleryRestoreAllResult"];
