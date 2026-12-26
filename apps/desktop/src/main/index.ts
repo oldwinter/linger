@@ -107,7 +107,12 @@ import { IMsgRpc } from "./imsg-rpc.js";
 import { IMsgRuntime } from "./imsg-runtime.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
-import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
+import {
+  buildV2HealthProbes,
+  resolveActiveDaemonExecutable,
+  resolveEffectiveAppVersion,
+  resolveEffectiveBundleRelease,
+} from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { storageHosts } from "./vault-mirror-storage.js";
@@ -370,25 +375,36 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const effectiveShellDaemonPathRef: { current: string } = {
     current: shellDaemonPath,
   };
-  const activeDaemonExecutable = async (): Promise<string> => {
-    if (process.env.LINGER_COMPUTER_DAEMON) {
-      return path.resolve(process.env.LINGER_COMPUTER_DAEMON);
-    }
-    const bundled = await bundleStoreRef.current?.currentDaemonExecutable();
-    return bundled ?? effectiveShellDaemonPathRef.current;
-  };
-  const activeAppVersion = async (): Promise<string> => {
-    const release = await bundleStoreRef.current
-      ?.currentRelease()
-      .catch(() => undefined);
-    return release?.appVersion ?? shellVersion;
-  };
+  const isLocalServerMode = async (): Promise<boolean> =>
+    (await localServer.hasLocalInstance(config.get())) ||
+    (!app.isPackaged && process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1");
+  const activeDaemonExecutable = async (): Promise<string> =>
+    resolveActiveDaemonExecutable({
+      isLocalMode: isLocalServerMode,
+      shellVersion,
+      shellDaemonPath: effectiveShellDaemonPathRef.current,
+      readRelease: () =>
+        bundleStoreRef.current?.currentRelease() ?? Promise.resolve(undefined),
+      readBundledDaemonExecutable: () =>
+        bundleStoreRef.current?.currentDaemonExecutable() ??
+        Promise.resolve(undefined),
+    });
+  const activeAppVersion = async (): Promise<string> =>
+    resolveEffectiveAppVersion({
+      isLocalMode: isLocalServerMode,
+      shellVersion,
+      readCurrentVersion: async () =>
+        (await bundleStoreRef.current?.currentRelease())?.appVersion,
+    });
   const activeReleaseChannel = async (): Promise<
     SetupTelemetryChannel | undefined
   > => {
-    const release = await bundleStoreRef.current
-      ?.currentRelease()
-      .catch(() => undefined);
+    const release = await resolveEffectiveBundleRelease({
+      isLocalMode: isLocalServerMode,
+      shellVersion,
+      readRelease: () =>
+        bundleStoreRef.current?.currentRelease() ?? Promise.resolve(undefined),
+    });
     return release?.channel;
   };
   const effectiveRuntimeRefs: StagedRuntimeEnvRefs = {
@@ -447,7 +463,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const needsSetup = !config.get().computerId;
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
-  const tray = new TrayModule({ quit: () => void requestQuit() });
+  const tray = new TrayModule({
+    quit: () => void requestQuit(),
+    isLocalMode: isLocalServerMode,
+  });
   const mobileCompanionRef: { current?: MobileCompanionModule } = {};
   const dockVisibilityRef: { current?: DockVisibilityLingerxModule } = {};
   const windows: WindowManagerModule = new WindowManagerModule({
@@ -701,11 +720,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           relaunch: () => lifecycle.requestRestart({ detachDaemon: false }),
         }
       : undefined;
+  const coldStartLocalMode = await isLocalServerMode();
   const { initialDaemon, initialCliNodePath } =
     await resolveStartupDaemonContext({
       home: activeLocalHome,
       stagedRuntime,
       shellVersion,
+      isLocalMode: coldStartLocalMode,
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       execPath: process.execPath,
@@ -831,10 +852,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ? rawCheckInterval
       : undefined;
 
-  const isLocalServerMode = async (): Promise<boolean> =>
-    (await localServer.hasLocalInstance()) ||
-    (!app.isPackaged && process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1");
-
   const bundleStore = new BundleStoreModule({
     home: () => localServer.home,
     seedDirectory,
@@ -873,20 +890,23 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               : undefined,
           background,
         });
-        return { failed: updater.state().kind === "failed" };
+        return { failed: updater.lastCheckFailed() };
       }
-      await updater.check();
-      return { failed: updater.state().kind === "failed" };
+      await updater.check({ background });
+      return { failed: updater.lastCheckFailed() };
     },
-    onManifestMissing: async () => {
+    onManifestMissing: async ({ background }) => {
       // Schema 2 release channels remain the fallback when a Schema 3 app-
       // manifest is missing, including `latest`'s Shell manifest at
       // `latest/download/manifest.json`.
-      await updater.check();
-      return { failed: updater.state().kind === "failed" };
+      await updater.check({ background });
+      return { failed: updater.lastCheckFailed() };
     },
     onCompatibleManifest: () => {
       updater.clearFailure();
+    },
+    onPromoteManualCheck: () => {
+      updater.promoteActiveCheck();
     },
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
@@ -956,6 +976,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
 
   const releaseOrchestrator = new ReleaseOrchestratorModule({
     deferStartupRecovery: true,
+    isLocalMode: isLocalServerMode,
     naturalIdleMode: true,
     isRollbackInProgress: () => updater.isRollingBack(),
     activeOperations: () =>
@@ -1135,6 +1156,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       syncAboutPanelVersion(app, effectiveVersion, shellVersion);
     });
   });
+  bus.on("server.changed", () => {
+    // Defer one microtask so LocalServerModule's synchronous server.changed
+    // listener updates config.localServer before activeAppVersion() checks it.
+    queueMicrotask(() => {
+      void activeAppVersion().then((effectiveVersion) => {
+        syncAboutPanelVersion(app, effectiveVersion, shellVersion);
+      });
+    });
+  });
   bus.on("computer.failed", (reason) => {
     if (reason && healthWatchdog.isObserving()) {
       void healthWatchdog.recordCrash("computer-daemon", reason);
@@ -1307,9 +1337,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             }),
         })
       : undefined;
-  const fetchWithSession = (url: string, signal?: AbortSignal) =>
+  const fetchWithSession = (
+    url: string,
+    signal?: AbortSignal,
+    init?: { readonly method?: string },
+  ) =>
     (windows.webContents()?.session ?? session.defaultSession).fetch(url, {
       credentials: "include",
+      ...(init?.method ? { method: init.method } : {}),
       signal,
     });
   const workspaceGrants = new WorkspaceGrantsModule({
@@ -1497,6 +1532,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // Electron's count badge exists on macOS and Linux only.
       ...(process.platform === "win32" ? {} : { badge: app }),
       shellVersion,
+      isLocalMode: isLocalServerMode,
       ...(desktopPermissions ? { permissions: desktopPermissions } : {}),
       tray,
       driverUpdater,
@@ -1513,6 +1549,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         resolveServerUrl: () => config.get().serverUrl,
         fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
+        openExternal,
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
@@ -1607,11 +1644,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   if (lifecycle.shouldAbortStart()) return;
   // Tasks run in the app, so quitting takes this computer offline; every
   // user-initiated quit path (Tray, Cmd+Q, Dock, App menu) confirms when
-  // tasks are actively running or a V2 update is transitioning, while
-  // automatic updater/uninstaller/CLI `--quit` exits proceed without blocking.
+  // tasks are actively running, a V2 update is transitioning, or a staged
+  // shell update is waiting to apply on quit, while automatic
+  // updater/uninstaller/CLI `--quit` exits proceed without blocking.
   const quitGuard = createQuitGuard({
     isBusy: () =>
       status.current().tone === "busy" || releaseOrchestrator.isTransitioning(),
+    getWaitingShellVersion: () => updater.waitingApplyVersionOnQuit(),
     isAutomaticQuit: () => lifecycle.shouldAbortStart(),
     confirmBusyQuit: createDesktopBusyQuitConfirm({
       dialog,
@@ -1626,6 +1665,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
+      if (stopReason === "quit") updater.prepareQuit();
       return stopReason;
     },
     reportShutdownCause: forQuit(config, webSessionCookie, lifecycle, log),
@@ -1683,6 +1723,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         timeoutMs: budgetMs,
       });
     },
+    applyWaitingUpdateOnQuit: () =>
+      updater.applyWaitingOnQuit({ relaunch: lifecycle.shouldRelaunch() }),
     requestAppQuit: () => app.quit(),
     relaunchIfNeeded: async () => {
       if (lifecycle.shouldRelaunch()) await relaunchApp();
@@ -1702,7 +1744,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   app.on("before-quit", (event) => {
     quitGuard.handleBeforeQuit(event);
   });
-
   try {
     await host.start();
     if (lifecycle.shouldAbortStart()) return;

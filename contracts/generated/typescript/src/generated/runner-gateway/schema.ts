@@ -7918,6 +7918,11 @@ export const runnerGatewayEnvelopeSchema = {
               minimum: -1,
               maximum: 86400,
             },
+            is_final: {
+              type: "boolean",
+              description:
+                "True for finals, false for previews. Presence negotiates loop feedback with this Agent.",
+            },
             audio_wav_base64: {
               type: "string",
               minLength: 1,
@@ -7959,6 +7964,11 @@ export const runnerGatewayEnvelopeSchema = {
             text: {
               type: "string",
               maxLength: 200000,
+            },
+            loop_detected: {
+              type: "boolean",
+              description:
+                "A guarded preview needs a fresh final decode. Only send to Agents that supplied is_final.",
             },
             language: {
               type: "string",

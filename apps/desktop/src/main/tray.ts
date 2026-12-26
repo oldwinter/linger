@@ -110,6 +110,9 @@ declare const __DESKTOP_VERSION__: string | undefined;
 export interface TrayOptions {
   // Owned by the app lifecycle.
   readonly quit: () => void;
+  // Whether local server mode is active; when false (remote server), local
+  // V2 bundle/orchestrator update states and install actions are ignored.
+  readonly isLocalMode?: () => Promise<boolean> | boolean;
   // Linux-only probe for a registered StatusNotifierHost; defaults to
   // probing org.kde.StatusNotifierWatcher over the session D-Bus.
   readonly probeLinuxTray?: typeof probeLinuxStatusNotifierHost;
@@ -211,6 +214,8 @@ export class TrayModule implements Module, DesktopTrayHost {
   #lastMenuSignature: string | undefined;
   #lastUpdateSignature: string | undefined;
   #started = false;
+  #localMode = true;
+  #localModeSeq = 0;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
   #resourceHealthTimer: NodeJS.Timeout | undefined;
@@ -325,6 +330,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("gateway-mode.changed", () => {
         void this.#refreshGatewayStatus().finally(() => this.#refresh());
       }),
+      ctx.bus.on("server.changed", () => this.#syncLocalMode(true)),
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("pocket-handoff.updated", () => this.#refresh()),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
@@ -349,6 +355,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       },
     );
     this.#startResourceHealthPolling();
+    this.#syncLocalMode(false);
     this.#refresh();
   }
 
@@ -715,15 +722,44 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
   }
 
+  #resolveLocalMode(): Promise<boolean> | boolean {
+    return this.#options.isLocalMode ? this.#options.isLocalMode() : true;
+  }
+
+  #syncLocalMode(refreshAfter: boolean): void {
+    const seq = ++this.#localModeSeq;
+    const result = this.#resolveLocalMode();
+    if (typeof result === "boolean") {
+      this.#localMode = result;
+      if (refreshAfter) this.#refresh();
+      return;
+    }
+    void result
+      .then((localMode) => {
+        if (!this.#started || seq !== this.#localModeSeq) return;
+        this.#localMode = Boolean(localMode);
+        this.#refresh();
+      })
+      .catch((error) => {
+        this.#ctx?.log.warn("tray.local_mode_check_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
   #mergedUpdateState(): TrayUpdateState {
     const shellRawState = this.#ctx!.get<UpdaterModule>("Updater").state();
-    const bundleUpdater = this.#optional<BundleUpdaterModule>("BundleUpdater");
+    const localMode = this.#localMode;
+    const bundleUpdater = localMode
+      ? this.#optional<BundleUpdaterModule>("BundleUpdater")
+      : undefined;
+    const orchestrator = localMode
+      ? this.#optional<ReleaseOrchestratorModule>("ReleaseOrchestrator")
+      : undefined;
     return toTrayUpdateState(
       mergeDesktopUpdateState({
         shellState: shellUpdateView(shellRawState),
-        orchestratorState: this.#optional<ReleaseOrchestratorModule>(
-          "ReleaseOrchestrator",
-        )?.state(),
+        orchestratorState: orchestrator?.state(),
         bundleState: bundleUpdater?.state(),
         bundleLastCheckSucceeded: bundleUpdater?.lastCheckSucceeded(),
         hasCustomV2Feed: Boolean(
@@ -1354,12 +1390,25 @@ export class TrayModule implements Module, DesktopTrayHost {
         );
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
-        void installDesktopUpdate({
-          updater,
-          orchestrator,
-          bundleUpdater,
-          userInitiated: true,
-        });
+        const runInstall = (localMode: boolean): Promise<void> => {
+          if (!this.#started) return Promise.resolve();
+          this.#localMode = localMode;
+          return installDesktopUpdate({
+            updater,
+            ...(localMode ? { orchestrator, bundleUpdater } : {}),
+            userInitiated: true,
+          });
+        };
+        const resolved = this.#resolveLocalMode();
+        const pending =
+          typeof resolved === "boolean"
+            ? runInstall(resolved)
+            : resolved.then((localMode) => runInstall(Boolean(localMode)));
+        void pending.catch((error: unknown) =>
+          ctx.log.warn("tray.update_install_failed", {
+            error: String(error),
+          }),
+        );
         break;
       }
       case "install-update-now": {
@@ -1369,13 +1418,26 @@ export class TrayModule implements Module, DesktopTrayHost {
         );
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
-        void installDesktopUpdate({
-          updater,
-          orchestrator,
-          bundleUpdater,
-          force: true,
-          userInitiated: true,
-        });
+        const runInstallNow = (localMode: boolean): Promise<void> => {
+          if (!this.#started) return Promise.resolve();
+          this.#localMode = localMode;
+          return installDesktopUpdate({
+            updater,
+            ...(localMode ? { orchestrator, bundleUpdater } : {}),
+            force: true,
+            userInitiated: true,
+          });
+        };
+        const resolved = this.#resolveLocalMode();
+        const pending =
+          typeof resolved === "boolean"
+            ? runInstallNow(resolved)
+            : resolved.then((localMode) => runInstallNow(Boolean(localMode)));
+        void pending.catch((error: unknown) =>
+          ctx.log.warn("tray.update_install_failed", {
+            error: String(error),
+          }),
+        );
         break;
       }
       case "cancel-update-wait": {
@@ -1386,17 +1448,35 @@ export class TrayModule implements Module, DesktopTrayHost {
         cancelWaitingDesktopUpdate({ updater, orchestrator });
         break;
       }
-      case "check-update":
+      case "check-update": {
         this.#openApp();
         ctx.bus.emit("update.open_panel", {
           source: "tray",
           checkStarted: true,
         });
-        void checkDesktopUpdates({
-          updater: ctx.get<UpdaterModule>("Updater"),
-          bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
-        });
+        const runCheck = (localMode: boolean): Promise<void> => {
+          if (!this.#started) return Promise.resolve();
+          this.#localMode = localMode;
+          return checkDesktopUpdates({
+            updater: ctx.get<UpdaterModule>("Updater"),
+            ...(localMode
+              ? {
+                  bundleUpdater:
+                    this.#optional<BundleUpdaterModule>("BundleUpdater"),
+                }
+              : {}),
+          });
+        };
+        const resolved = this.#resolveLocalMode();
+        const pending =
+          typeof resolved === "boolean"
+            ? runCheck(resolved)
+            : resolved.then((localMode) => runCheck(Boolean(localMode)));
+        void pending.catch((error: unknown) =>
+          ctx.log.warn("tray.update_check_failed", { error: String(error) }),
+        );
         break;
+      }
       case "drain-background-engine":
         this.#optional<DeferredBackgroundUpgradeCoordinator>(
           "DeferredBackgroundUpgrade",

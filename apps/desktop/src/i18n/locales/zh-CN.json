@@ -63,6 +63,9 @@
     "ok": "好",
     "quit": "退出",
     "quitAndStop": "退出并停止任务",
+    "quitAndUpdate": "退出并安装更新",
+    "quitAndUpdateConfirm": "退出 LingerX、停止正在运行的任务并安装 v{version}？",
+    "quitAndUpdateConfirmDetail": "退出时会自动完成 v{version} 的安装，下次打开即为新版本。在你重新打开 LingerX 之前，来自手机或网页的任务都无法在这台电脑上运行。",
     "quitConfirm": "要退出 LingerX 并停止正在运行的任务吗？",
     "quitConfirmDetail": "退出将关闭 LingerX、停止这台电脑上正在进行的任务、卸载本地模型，并停止本地网页端与移动端伴侣服务。被停止的任务在你重新打开 LingerX 时不会自动恢复。如需保持服务在后台运行，请关闭或最小化窗口而不是退出。",
     "restartAndStop": "重启并停止任务",
@@ -1503,8 +1506,8 @@
     "unreadMentions": {
       "other": "{count} 项待处理"
     },
-    "updateCheckFailed": "检查更新失败：{reason}",
-    "updateFailed": "更新失败：{reason}",
+    "updateCheckFailed": "检查更新失败",
+    "updateFailed": "更新失败",
     "updateServices": "更新服务",
     "viewAllNeedsYou": "在实时中心查看全部待办…",
     "viewAllRunning": "在实时中心查看全部运行中…",
