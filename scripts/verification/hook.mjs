@@ -5,6 +5,7 @@ import {
   lstatSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   writeFileSync,
   unlinkSync,
@@ -34,6 +35,16 @@ const isBareRepo = rawIsBare.trim() === "true";
 const headLogPath = resolve(rawHeadLogPath.trim());
 process.chdir(root);
 
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+const canonicalRoot = canonicalPath(root);
+const HEX_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const HEAD_REFLOG_LINE_RE =
   /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [^\t\r\n]+(?:\t([^\r\n]*))?$/;
 
@@ -213,47 +224,164 @@ function reflogSnapshot(head) {
   };
 }
 
+function isFastForwardReflogAction(subject) {
+  return /^(?:pull|merge)\b.*: Fast-forward$/.test(subject);
+}
+
 function isReadOnlyReflogAction(subject) {
   return (
     subject.startsWith("checkout: moving from ") ||
     subject.startsWith("reset: moving to ") ||
-    /^(?:pull|merge)\b.*: Fast-forward$/.test(subject)
+    isFastForwardReflogAction(subject)
   );
 }
 
-function isReadOnlyHeadMove(initial, current) {
-  if (!initial || typeof initial !== "object") return false;
-  if (initial.dirty !== false || current.dirty !== false) return false;
-  if (initial.reflogEnabled !== true || current.reflogEnabled !== true)
-    return false;
-  if (
-    typeof initial.head !== "string" ||
-    !initial.head ||
-    typeof current.head !== "string" ||
-    !current.head
-  )
-    return false;
+function isRemoteFetchReflogAction(subject) {
+  return /^(?:fetch|pull)\b.*: (?:fast-forward|forced-update|storing head)$/.test(
+    subject,
+  );
+}
+
+function listOtherWorktreeBranches() {
+  const result = gitStatus("worktree", "list", "--porcelain");
+  if (result.status !== 0) return null;
+  const branches = new Set();
+  let currentPath = "";
+  let currentBranch = "";
+  const flush = () => {
+    if (
+      currentPath &&
+      currentBranch &&
+      canonicalPath(currentPath) !== canonicalRoot
+    ) {
+      branches.add(currentBranch);
+    }
+    currentPath = "";
+    currentBranch = "";
+  };
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) {
+      flush();
+    } else if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length);
+    } else if (line.startsWith("branch ")) {
+      currentBranch = line.slice("branch ".length);
+    }
+  }
+  flush();
+  return [...branches].sort();
+}
+
+function readRefsSnapshot(head) {
+  const otherWorktreeBranches = listOtherWorktreeBranches();
+  if (!otherWorktreeBranches) return null;
+  const otherSet = new Set(otherWorktreeBranches);
+  const result = gitStatus(
+    "for-each-ref",
+    "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)",
+    "refs/heads",
+    "refs/tags",
+    "refs/stash",
+    "refs/remotes",
+  );
+  if (result.status !== 0) return null;
+  const localRefs = Object.create(null);
+  const knownTips = new Set([head]);
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const [refname, oid, objType, peeledOid, peeledType] = line.split("\t");
+    if (!refname || !oid) continue;
+    const isLocalRef =
+      refname.startsWith("refs/heads/") ||
+      refname.startsWith("refs/tags/") ||
+      refname === "refs/stash";
+    if (isLocalRef && !otherSet.has(refname)) {
+      localRefs[refname] = oid;
+    }
+    if (refname !== "refs/stash") {
+      if (objType === "commit") {
+        knownTips.add(oid);
+      } else if (objType === "tag" && peeledType === "commit" && peeledOid) {
+        knownTips.add(peeledOid);
+      }
+    }
+  }
+  return {
+    otherWorktreeBranches,
+    localRefs,
+    knownTips: [...knownTips].sort(),
+  };
+}
+
+function isValidStringArray(value) {
+  return (
+    Array.isArray(value) && value.every((entry) => typeof entry === "string")
+  );
+}
+
+function isValidOidArray(value) {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => typeof entry === "string" && HEX_OID_RE.test(entry))
+  );
+}
+
+function isValidRefMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value).every(
+    ([refname, oid]) =>
+      typeof refname === "string" &&
+      Boolean(refname) &&
+      typeof oid === "string" &&
+      HEX_OID_RE.test(oid),
+  );
+}
+
+function isAncestor(ancestor, descendant) {
+  if (ancestor === descendant) return true;
+  return (
+    gitStatus("merge-base", "--is-ancestor", ancestor, descendant).status === 0
+  );
+}
+
+function readTopReflogEntry(refname) {
+  if (gitStatus("reflog", "exists", refname).status !== 0) return null;
+  const result = gitStatus(
+    "log",
+    "-z",
+    "-g",
+    "-n",
+    "1",
+    "--date=raw",
+    "--format=%H%x09%gd%x09%gs",
+    refname,
+  );
+  if (result.status !== 0) return null;
+  return parseGitLogReflogEntries(result.stdout)[0] ?? null;
+}
+
+function validateHeadReflogMoves(initial, current) {
   if (
     !Number.isSafeInteger(initial.reflogCount) ||
     initial.reflogCount < 1 ||
     !Number.isSafeInteger(current.reflogCount) ||
     current.reflogCount < 1
   )
-    return false;
+    return null;
   if (
     typeof initial.reflogTop !== "string" ||
     !initial.reflogTop ||
     typeof current.reflogTop !== "string" ||
     !current.reflogTop
   )
-    return false;
+    return null;
   if (
     typeof initial.reflogFormat !== "string" ||
     initial.reflogFormat !== current.reflogFormat
   )
-    return false;
+    return null;
   const delta = current.reflogCount - initial.reflogCount;
-  if (delta < 0) return false;
+  if (delta < 0) return null;
 
   if (current.reflogFormat === "files") {
     if (
@@ -262,44 +390,45 @@ function isReadOnlyHeadMove(initial, current) {
       typeof current.reflogDigest !== "string" ||
       !current.reflogDigest
     )
-      return false;
+      return null;
     const initialTop = parseHeadLogLine(initial.reflogTop);
     const currentTop = parseHeadLogLine(current.reflogTop);
     if (initialTop?.head !== initial.head || currentTop?.head !== current.head)
-      return false;
+      return null;
     if (delta === 0) {
-      return (
-        current.head === initial.head &&
+      return current.head === initial.head &&
         current.digest === initial.digest &&
         current.reflogTop === initial.reflogTop &&
         current.reflogDigest === initial.reflogDigest
-      );
+        ? []
+        : null;
     }
     const entries = readFilesHeadReflog();
-    if (!entries || entries.length !== current.reflogCount) return false;
-    if (entries[entries.length - 1].raw !== current.reflogTop) return false;
-    if (entries[initial.reflogCount - 1].raw !== initial.reflogTop)
-      return false;
+    if (!entries || entries.length !== current.reflogCount) return null;
+    if (entries[entries.length - 1].raw !== current.reflogTop) return null;
+    if (entries[initial.reflogCount - 1].raw !== initial.reflogTop) return null;
     if (hashReflogPrefix(entries, initial.reflogCount) !== initial.reflogDigest)
-      return false;
+      return null;
+    const moves = [];
     for (let i = initial.reflogCount; i < entries.length; i += 1) {
-      if (entries[i].oldHead !== entries[i - 1].head) return false;
-      if (!isReadOnlyReflogAction(entries[i].subject)) return false;
+      if (entries[i].oldHead !== entries[i - 1].head) return null;
+      if (!isReadOnlyReflogAction(entries[i].subject)) return null;
+      moves.push(entries[i]);
     }
-    return true;
+    return moves;
   }
 
   if (
     !initial.reflogTop.startsWith(initial.head + "\t") ||
     !current.reflogTop.startsWith(current.head + "\t")
   )
-    return false;
+    return null;
   if (delta === 0) {
-    return (
-      current.head === initial.head &&
+    return current.head === initial.head &&
       current.digest === initial.digest &&
       current.reflogTop === initial.reflogTop
-    );
+      ? []
+      : null;
   }
   const limit = delta + 1;
   const entries = parseGitLogReflogEntries(
@@ -314,21 +443,181 @@ function isReadOnlyHeadMove(initial, current) {
       "HEAD",
     ),
   );
-  if (entries.length !== limit) return false;
+  if (entries.length !== limit) return null;
   if (entries[0].raw !== current.reflogTop || entries[0].head !== current.head)
-    return false;
+    return null;
   if (
     entries[delta].raw !== initial.reflogTop ||
     entries[delta].head !== initial.head
   )
+    return null;
+  const moves = entries.slice(0, delta);
+  return moves.every((entry) => isReadOnlyReflogAction(entry.subject))
+    ? moves
+    : null;
+}
+
+function isAllowedFastForwardBranchMove(
+  refname,
+  initialSha,
+  currentSha,
+  current,
+  headMoves,
+) {
+  if (!refname.startsWith("refs/heads/")) return false;
+  if (!current.headSymref || refname !== current.headSymref) return false;
+  if (typeof initialSha !== "string" || typeof currentSha !== "string")
     return false;
-  return entries
-    .slice(0, delta)
-    .every((entry) => isReadOnlyReflogAction(entry.subject));
+  if (currentSha !== current.head || !headMoves.length) return false;
+  const ffMoves = headMoves.filter((entry) =>
+    isFastForwardReflogAction(entry.subject),
+  );
+  if (!ffMoves.length) return false;
+  if (current.reflogFormat === "files") {
+    let tip = initialSha;
+    for (const entry of ffMoves) {
+      if (entry.oldHead === tip) tip = entry.head;
+    }
+    if (tip !== currentSha) return false;
+  } else if (!ffMoves.some((entry) => entry.head === currentSha)) {
+    return false;
+  }
+  if (!isAncestor(initialSha, currentSha)) return false;
+  const refTop = readTopReflogEntry(refname);
+  return Boolean(
+    refTop &&
+    refTop.head === currentSha &&
+    isFastForwardReflogAction(refTop.subject),
+  );
+}
+
+function validateLocalRefs(initial, current, headMoves) {
+  const ignoredBranches = new Set([
+    ...initial.otherWorktreeBranches,
+    ...current.otherWorktreeBranches,
+  ]);
+  const allRefs = new Set([
+    ...Object.keys(initial.localRefs),
+    ...Object.keys(current.localRefs),
+  ]);
+  for (const refname of allRefs) {
+    if (ignoredBranches.has(refname)) continue;
+    const initialSha = Object.hasOwn(initial.localRefs, refname)
+      ? initial.localRefs[refname]
+      : undefined;
+    const currentSha = Object.hasOwn(current.localRefs, refname)
+      ? current.localRefs[refname]
+      : undefined;
+    if (initialSha === currentSha) continue;
+    if (
+      !isAllowedFastForwardBranchMove(
+        refname,
+        initialSha,
+        currentSha,
+        current,
+        headMoves,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isReachableFromTips(shas, tips) {
+  if (!shas.length) return true;
+  if (!tips.length) return false;
+  const result = spawnSync("git", ["rev-list", "-n", "1", "--stdin"], {
+    encoding: "utf8",
+    input: [...shas, "--not", ...tips].join("\n") + "\n",
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  return result.status === 0 && result.stdout.trim() === "";
+}
+
+function isReachableFromVerifiedRemote(sha) {
+  const result = gitStatus(
+    "for-each-ref",
+    "--contains",
+    sha,
+    "--format=%(refname)%09%(objectname)%09%(symref)",
+    "refs/remotes",
+  );
+  if (result.status !== 0) return false;
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const [refname, tipOid, symref] = line.split("\t");
+    if (!refname || !tipOid || symref || !refname.startsWith("refs/remotes/"))
+      continue;
+    const top = readTopReflogEntry(refname);
+    if (top && top.head === tipOid && isRemoteFetchReflogAction(top.subject)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function areCommitsReachableFromTrustedTips(visitedHeads, initialKnownTips) {
+  const initialTipSet = new Set(initialKnownTips);
+  const unchecked = [...new Set(visitedHeads)].filter(
+    (sha) => !initialTipSet.has(sha),
+  );
+  if (!unchecked.length) return true;
+  if (isReachableFromTips(unchecked, initialKnownTips)) return true;
+  for (const sha of unchecked) {
+    if (unchecked.length > 1 && isReachableFromTips([sha], initialKnownTips)) {
+      continue;
+    }
+    if (!isReachableFromVerifiedRemote(sha)) return false;
+  }
+  return true;
+}
+
+function isReadOnlyHeadMove(initial, current) {
+  if (!initial || typeof initial !== "object") return false;
+  if (initial.dirty !== false || current.dirty !== false) return false;
+  if (initial.reflogEnabled !== true || current.reflogEnabled !== true)
+    return false;
+  if (
+    typeof initial.head !== "string" ||
+    !HEX_OID_RE.test(initial.head) ||
+    typeof current.head !== "string" ||
+    !HEX_OID_RE.test(current.head)
+  )
+    return false;
+  if (
+    typeof initial.headSymref !== "string" ||
+    typeof current.headSymref !== "string" ||
+    !isValidStringArray(initial.otherWorktreeBranches) ||
+    !isValidStringArray(current.otherWorktreeBranches) ||
+    !isValidRefMap(initial.localRefs) ||
+    !isValidRefMap(current.localRefs) ||
+    !isValidOidArray(initial.knownTips) ||
+    !initial.knownTips.length
+  )
+    return false;
+  const headMoves = validateHeadReflogMoves(initial, current);
+  if (!headMoves) return false;
+  if (!validateLocalRefs(initial, current, headMoves)) return false;
+  if (!headMoves.length) return true;
+  return areCommitsReachableFromTrustedTips(
+    headMoves.map((entry) => entry.head),
+    initial.knownTips,
+  );
 }
 
 function snapshot(includeReflog = false) {
-  const head = git("rev-parse", "HEAD").trim();
+  const [rawHead, rawSymref = ""] = git(
+    "rev-parse",
+    "HEAD",
+    "--symbolic-full-name",
+    "HEAD",
+  )
+    .trimEnd()
+    .split(/\r?\n/);
+  const head = rawHead.trim();
+  const symref = rawSymref.trim();
+  const headSymref = symref.startsWith("refs/heads/") ? symref : "";
   const diff = git(
     "diff",
     "--no-ext-diff",
@@ -365,7 +654,13 @@ function snapshot(includeReflog = false) {
     head,
     dirty,
     digest: hash.digest("hex"),
-    ...(includeReflog && !dirty ? reflogSnapshot(head) : {}),
+    ...(includeReflog && !dirty
+      ? {
+          headSymref,
+          ...reflogSnapshot(head),
+          ...(readRefsSnapshot(head) ?? {}),
+        }
+      : {}),
   };
 }
 

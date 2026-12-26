@@ -1137,6 +1137,351 @@ it(
 );
 
 it(
+  "blocks Stop on branch-ref, tag, stash, and plumbing commit mutations",
+  { timeout: 25000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-plumbing-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+      git(repo, "checkout", "-qb", "other-branch");
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'other';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "other branch commit");
+      git(repo, "checkout", "-q", "main");
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'main-2';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "main second commit");
+
+      const fabricateCommit = (label: string) => {
+        const tree = git(repo, "rev-parse", "HEAD^{tree}").trim();
+        const parent = git(repo, "rev-parse", "HEAD").trim();
+        return git(
+          repo,
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit-tree",
+          tree,
+          "-p",
+          parent,
+          "-m",
+          label,
+        ).trim();
+      };
+
+      let expectedBlocks = 0;
+
+      // 1. Exact Codex R3 P1 repro: commit-tree + update-ref refs/heads/plumb + checkout plumb + checkout main.
+      expect(
+        run({
+          session_id: "plumb-checkout-return",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const plumbSha = fabricateCommit("plumb-checkout-return");
+      git(repo, "update-ref", "refs/heads/plumb", plumbSha);
+      git(repo, "checkout", "-q", "plumb");
+      git(repo, "checkout", "-q", "main");
+      expect(
+        run({ session_id: "plumb-checkout-return", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 2. Plumbing branch creation without checking out the branch (delta === 0).
+      expect(
+        run({
+          session_id: "plumb-no-checkout",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const plumbNoCoSha = fabricateCommit("plumb-no-checkout");
+      git(repo, "update-ref", "refs/heads/plumb-no-co", plumbNoCoSha);
+      expect(
+        run({ session_id: "plumb-no-checkout", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 3. Fabricated commit checked out directly on detached HEAD without changing refs/heads/*.
+      expect(
+        run({
+          session_id: "plumb-detach-only",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const detachedFabSha = fabricateCommit("plumb-detach-only");
+      git(repo, "checkout", "-q", "--detach", detachedFabSha);
+      expect(
+        run({ session_id: "plumb-detach-only", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+      git(repo, "checkout", "-q", "main");
+
+      // 4. Spoofed remote-tracking ref via update-ref + detached checkout must fail closed.
+      expect(
+        run({
+          session_id: "spoofed-remote-ref",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const spoofedRemoteSha = fabricateCommit("spoofed-remote");
+      git(repo, "update-ref", "refs/remotes/origin/spoof", spoofedRemoteSha);
+      git(repo, "checkout", "-q", "--detach", spoofedRemoteSha);
+      expect(
+        run({ session_id: "spoofed-remote-ref", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+      git(repo, "checkout", "-q", "main");
+      git(repo, "update-ref", "-d", "refs/remotes/origin/spoof");
+
+      // 5. Tag mutation during the session (git tag / update-ref refs/tags/...).
+      expect(
+        run({ session_id: "tag-mutation", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      git(repo, "tag", "session-tag", "HEAD");
+      expect(
+        run({ session_id: "tag-mutation", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 6. Stash mutation (refs/stash) leaving the working tree clean must fail closed.
+      expect(
+        run({ session_id: "stash-mutation", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'stashed';\n",
+      );
+      git(
+        repo,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "stash",
+        "push",
+        "-q",
+      );
+      expect(
+        run({ session_id: "stash-mutation", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 7. Mutating a non-checked-out local branch (git branch -f) must fail closed.
+      expect(
+        run({
+          session_id: "branch-force-move",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "branch", "-f", "other-branch", "HEAD");
+      expect(
+        run({ session_id: "branch-force-move", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      // 8. Rewriting the checked-out local branch via reset --hard HEAD~1 must fail closed.
+      expect(
+        run({
+          session_id: "branch-reset-back",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "branch-reset-back", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expectedBlocks += 1;
+
+      expect(readFileSync(calls, "utf8")).toBe(
+        "verify:quick\n".repeat(expectedBlocks),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "allows Stop on clean read-only worktrees across sibling worktree commits, git fetch, and fast-forward pull",
+  { timeout: 25000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-multi-wt-fetch-"));
+    try {
+      const {
+        calls,
+        repo: upstream,
+        git,
+        commit,
+        run,
+      } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\nif [ ! -d node_modules ]; then\n  echo "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\n  exit 1\nfi\n',
+      );
+      git(upstream, "checkout", "-qb", "pr-existing");
+      writeFileSync(
+        join(upstream, "src/app.ts"),
+        "export const value = 'pr-existing';\n",
+      );
+      git(upstream, "add", "src/app.ts");
+      commit(upstream, "pr existing");
+      git(upstream, "checkout", "-q", "main");
+
+      // Clone upstream so we can exercise real git fetch and git pull --ff-only.
+      const clone = join(root, "clone");
+      git(root, "clone", "-q", upstream, clone);
+
+      // Pre-existing sibling worktree checked out on its own branch before SessionStart.
+      const siblingExisting = join(root, "sibling-existing");
+      git(
+        clone,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "sibling-existing-branch",
+        siblingExisting,
+        "main",
+      );
+
+      // Clean read-only detached review worktree without node_modules.
+      const reviewWt = join(root, "review-wt");
+      git(clone, "worktree", "add", "-q", "--detach", reviewWt, "main");
+      expect(existsSync(join(reviewWt, "node_modules"))).toBe(false);
+
+      expect(
+        run(
+          { session_id: "multi-wt-review", hook_event_name: "SessionStart" },
+          reviewWt,
+        ),
+      ).toEqual({});
+
+      // 1. Pre-existing sibling commits on its own branch while review worktree switches HEADs.
+      writeFileSync(
+        join(siblingExisting, "src/app.ts"),
+        "export const value = 'sibling-existing-commit';\n",
+      );
+      git(siblingExisting, "add", "src/app.ts");
+      commit(siblingExisting, "sibling existing work");
+
+      // 2. A new sibling worktree is created during the session and commits on its branch.
+      const siblingNew = join(root, "sibling-new");
+      git(
+        clone,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "sibling-new-branch",
+        siblingNew,
+        "main",
+      );
+      writeFileSync(
+        join(siblingNew, "src/app.ts"),
+        "export const value = 'sibling-new-commit';\n",
+      );
+      git(siblingNew, "add", "src/app.ts");
+      commit(siblingNew, "sibling new work");
+
+      // 3. The pre-existing sibling worktree is removed before Stop while keeping its branch.
+      git(clone, "worktree", "remove", siblingExisting);
+
+      // Review worktree switches detached HEADs and calls Stop -> must remain unblocked.
+      git(reviewWt, "checkout", "-q", "--detach", "origin/pr-existing");
+      expect(
+        run(
+          { session_id: "multi-wt-review", hook_event_name: "Stop" },
+          reviewWt,
+        ),
+      ).toEqual({});
+      git(reviewWt, "switch", "-q", "--detach", "main");
+      expect(
+        run(
+          { session_id: "multi-wt-review", hook_event_name: "Stop" },
+          reviewWt,
+        ),
+      ).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+
+      // 4. Clean read-only git fetch + checkout --detach origin/<new-pr-branch>.
+      git(upstream, "checkout", "-qb", "upstream-pr-new");
+      writeFileSync(
+        join(upstream, "src/app.ts"),
+        "export const value = 'upstream-pr-new';\n",
+      );
+      git(upstream, "add", "src/app.ts");
+      commit(upstream, "upstream pr new");
+      git(upstream, "checkout", "-q", "main");
+
+      git(reviewWt, "fetch", "-q", "origin");
+      git(reviewWt, "checkout", "-q", "--detach", "origin/upstream-pr-new");
+      expect(
+        run(
+          { session_id: "multi-wt-review", hook_event_name: "Stop" },
+          reviewWt,
+        ),
+      ).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+
+      // 5. Clean read-only git pull --ff-only advancing main on primary clone.
+      expect(
+        run(
+          { session_id: "pull-ff-clone", hook_event_name: "SessionStart" },
+          clone,
+        ),
+      ).toEqual({});
+      writeFileSync(
+        join(upstream, "src/app.ts"),
+        "export const value = 'upstream-main-2';\n",
+      );
+      git(upstream, "add", "src/app.ts");
+      commit(upstream, "upstream main 2");
+
+      git(clone, "pull", "--ff-only", "-q");
+      expect(
+        run({ session_id: "pull-ff-clone", hook_event_name: "Stop" }, clone),
+      ).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
   "allows Stop on a modified worktree once verification passes and deduplicates repeats",
   { timeout: 15000 },
   () => {
