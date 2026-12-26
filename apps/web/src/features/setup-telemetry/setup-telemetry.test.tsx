@@ -293,9 +293,13 @@ describe("SetupTelemetryRuntime", () => {
   });
 
   it("calls respond('share') once, shows 2.5s porcelain confirmation toast, and unmounts cleanly", async () => {
+    let accept!: () => void;
+    const response = new Promise<void>((resolve) => {
+      accept = resolve;
+    });
     const api: DesktopSetupTelemetryApi = {
       getState: vi.fn(async () => ({ eligible: true })),
-      respond: vi.fn(async () => {}),
+      respond: vi.fn(() => response),
     };
     installDesktopTelemetry(api);
 
@@ -316,21 +320,56 @@ describe("SetupTelemetryRuntime", () => {
 
     expect(api.respond).toHaveBeenCalledTimes(1);
     expect(api.respond).toHaveBeenCalledWith("share");
-    expect(screen.getByTestId("setup-telemetry-toast")).toHaveTextContent(
-      "Thanks — anonymous setup shared",
-    );
 
     await act(async () => {
       vi.advanceTimersByTime(150);
     });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    await act(async () => accept());
+    expect(screen.getByTestId("setup-telemetry-toast")).toHaveTextContent(
+      "Thanks for choosing to share",
+    );
 
     await act(async () => {
-      vi.advanceTimersByTime(2_500);
+      vi.advanceTimersByTime(2_499);
+    });
+    expect(screen.getByRole("status")).toBeVisible();
+    await act(async () => {
+      vi.advanceTimersByTime(1);
     });
     expect(
       screen.queryByTestId("setup-telemetry-toast"),
     ).not.toBeInTheDocument();
+  });
+
+  it("closes without a success toast when the desktop rejects sharing", async () => {
+    const api: DesktopSetupTelemetryApi = {
+      getState: vi.fn(async () => ({ eligible: true })),
+      respond: vi.fn(async () => {
+        throw new Error("Desktop unavailable");
+      }),
+    };
+    installDesktopTelemetry(api);
+    render(<SetupTelemetryRuntime />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(api.respond).toHaveBeenCalledOnce();
+    expect(api.respond).toHaveBeenCalledWith("share");
   });
 
   it("calls respond('dismiss') once with no toast on No thanks / Close / Escape", async () => {

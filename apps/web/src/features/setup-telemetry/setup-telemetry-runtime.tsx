@@ -66,7 +66,6 @@ export function SetupTelemetryRuntime() {
   const [showSharedToast, setShowSharedToast] = useState(false);
   const respondedRef = useRef(false);
   const closeTimerRef = useRef<number | undefined>(undefined);
-  const toastTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (!api) return;
@@ -132,12 +131,17 @@ export function SetupTelemetryRuntime() {
       if (closeTimerRef.current !== undefined) {
         window.clearTimeout(closeTimerRef.current);
       }
-      if (toastTimerRef.current !== undefined) {
-        window.clearTimeout(toastTimerRef.current);
-      }
     },
     [],
   );
+
+  useEffect(() => {
+    if (!showSharedToast) return;
+    const timer = window.setTimeout(() => {
+      setShowSharedToast(false);
+    }, SHARED_TOAST_MS);
+    return () => window.clearTimeout(timer);
+  }, [showSharedToast]);
 
   const finish = useCallback(
     (decision: "share" | "dismiss") => {
@@ -146,19 +150,17 @@ export function SetupTelemetryRuntime() {
       setEligible(false);
       setClosing(true);
       if (api) {
-        void api.respond(decision).catch(() => undefined);
+        void api
+          .respond(decision)
+          .then(() => {
+            if (decision === "share") setShowSharedToast(true);
+          })
+          .catch(() => undefined);
       }
       closeTimerRef.current = window.setTimeout(() => {
         setOpen(false);
         setClosing(false);
       }, CLOSE_ANIMATION_MS);
-
-      if (decision === "share") {
-        setShowSharedToast(true);
-        toastTimerRef.current = window.setTimeout(() => {
-          setShowSharedToast(false);
-        }, SHARED_TOAST_MS);
-      }
     },
     [api],
   );
