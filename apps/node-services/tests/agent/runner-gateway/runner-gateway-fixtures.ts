@@ -85,11 +85,13 @@ export const authenticatedPrincipal = () => ({
 
 export class RecordingPeer implements RunnerGatewayPeer {
   readonly sent: AgentToDaemonEnvelope[] = [];
+  readonly allSent: AgentToDaemonEnvelope[] = [];
   readonly registrationSnapshots: RuntimeRegistrationSnapshot[] = [];
   readonly closed: Array<{ code: number; reason: string }> = [];
   onClose?: () => void;
 
   async send(envelope: AgentToDaemonEnvelope): Promise<void> {
+    this.allSent.push(envelope);
     // A current Computer gets runner.reconciled after every reconnect and a
     // Registration snapshot after every hello; the WebSocket tests assert
     // them, these tests inspect the commands around them.

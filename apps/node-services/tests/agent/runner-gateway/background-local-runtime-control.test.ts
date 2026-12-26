@@ -106,7 +106,7 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
         "utf8",
       ),
     ) as { readonly version: string };
-    expect(computerPkg.version).toBe("0.87.0");
+    expect(computerPkg.version).toBe("0.88.0");
 
     const gateway = createTestRunnerGateway();
     const peer = new RecordingPeer();
@@ -135,7 +135,7 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
       peer,
       {
         ...hello(),
-        daemon_version: computerPkg.version,
+        daemon_version: "0.87.0",
         runtimes: ["pi"],
         runtime_diagnostics: diags,
       },

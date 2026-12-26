@@ -19,7 +19,10 @@ import {
 } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { AgentRunnerDesiredState } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { RemoteCodexProvider } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
-import { LocalRuntimeAuthenticationRequiredError } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  LocalRuntimeAdmissionUnavailableError,
+  LocalRuntimeAuthenticationRequiredError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
 import {
   createTestRunnerGateway,
   testRegistrationId,
@@ -40,9 +43,11 @@ type AgentRunnerOutcome = Extract<
 
 class RecordingPeer implements RunnerGatewayPeer {
   readonly sent: AgentToDaemonEnvelope[] = [];
+  readonly allSent: AgentToDaemonEnvelope[] = [];
   readonly closed: Array<{ code: number; reason: string }> = [];
 
   async send(envelope: AgentToDaemonEnvelope): Promise<void> {
+    this.allSent.push(envelope);
     // Every hello gets a Registration snapshot; these tests inspect the
     // desired-state commands around it.
     if (envelope.type === "runtime.registration.snapshot") return;
@@ -437,8 +442,137 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     const ensure = await vi.waitFor(() =>
       requireCommand(peer, "agent_runner.ensure"),
     );
+    const registrationSnapshotIndex = Math.max(
+      ...peer.allSent.reduce<number[]>((indices, frame, index) => {
+        if (frame.type === "runtime.registration.snapshot") indices.push(index);
+        return indices;
+      }, []),
+    );
+    const ensureIndex = peer.allSent.findIndex(
+      (frame) => frame.type === "agent_runner.ensure",
+    );
+    expect(registrationSnapshotIndex).toBeGreaterThanOrEqual(0);
+    expect(registrationSnapshotIndex).toBeLessThan(ensureIndex);
     await acknowledgeReady(connection, ensure);
     await expect(readiness).resolves.toBe(1);
+  });
+
+  it("releases the diagnostics barrier on timeout and reports the real missing placement", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      initialRuntimeDiagnosticsSyncTimeoutMs: 20,
+    });
+    placeAgent(gateway, placement({ runtime: { type: "antigravity" } }));
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+
+    await expect(
+      gateway.ensureReadyLocalAgentRunner(
+        localRequirement("agent-reviewer", { runtimeType: "antigravity" }),
+      ),
+    ).rejects.toBeInstanceOf(LocalRuntimeAdmissionUnavailableError);
+    expect(peer.closed).toHaveLength(0);
+    connection.disconnect();
+  });
+
+  it("treats omitted pending as legacy only before an explicit true", async () => {
+    const frame = (revision: number, pending?: boolean) => ({
+      type: "runner.runtime_diagnostics" as const,
+      protocol_version: "2" as const,
+      runner_id: "computer-local",
+      sent_at: `2026-07-30T00:00:0${revision}.000Z`,
+      revision,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      ...(pending === undefined
+        ? {}
+        : { runtime_diagnostics_pending: pending }),
+    });
+
+    const legacyGateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+    });
+    placeAgent(legacyGateway, placement({ agentId: "agent-legacy-undefined" }));
+    const legacyPeer = new RecordingPeer();
+    const legacyConnection = await legacyGateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      legacyPeer,
+    );
+    const legacyReadiness = legacyGateway.ensureReadyLocalAgentRunner(
+      localRequirement("agent-legacy-undefined"),
+    );
+    await legacyConnection.receive(frame(1));
+    const legacyEnsure = await vi.waitFor(() =>
+      requireCommand(legacyPeer, "agent_runner.ensure"),
+    );
+    await acknowledgeReady(legacyConnection, legacyEnsure);
+    await expect(legacyReadiness).resolves.toBe(1);
+    legacyConnection.disconnect();
+
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    placeAgent(gateway, placement({ agentId: "agent-codex" }));
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+    await connection.receive(frame(1, true));
+    const readiness = gateway.ensureReadyLocalAgentRunner(
+      localRequirement("agent-codex", { runtimeType: "codex" }),
+    );
+    await connection.receive(frame(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
+      false,
+    );
+    await connection.receive(frame(3, false));
+    const ensure = await vi.waitFor(() =>
+      requireCommand(peer, "agent_runner.ensure"),
+    );
+    await acknowledgeReady(connection, ensure);
+    await expect(readiness).resolves.toBe(1);
+    connection.disconnect();
+  });
+
+  it("does not arm the initial diagnostics barrier for the previous release", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    placeAgent(gateway, placement({ agentId: "agent-legacy" }));
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "0.87.0",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+    const ensure = await vi.waitFor(() =>
+      requireCommand(peer, "agent_runner.ensure"),
+    );
+    await acknowledgeReady(connection, ensure);
+    connection.disconnect();
   });
 
   it("completes Local Agent readiness only after the Daemon confirms the Agent Runner", async () => {

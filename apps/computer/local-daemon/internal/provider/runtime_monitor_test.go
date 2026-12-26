@@ -1730,6 +1730,62 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	}
 }
 
+func TestRuntimeMonitorBackfillWaitsForRefreshAllowed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var allowed atomic.Bool
+	var discoverCalls atomic.Int32
+	var completionCalls atomic.Int32
+	completed := make(chan struct{})
+	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+		Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true,
+	}}}
+
+	monitorDone := make(chan error, 1)
+	go func() {
+		monitorDone <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			BackfillRuntimes:      []string{"codex"},
+			Discovery:             DiscoveryOptions{PreferredRuntime: "pi"},
+			RefreshInterval:       5 * time.Millisecond,
+			FullRefreshEveryTicks: 100,
+			RefreshAllowed: func() bool {
+				return allowed.Load()
+			},
+			Discover: func(_ context.Context, _ DiscoveryOptions) (DiscoveryResult, error) {
+				discoverCalls.Add(1)
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+					{Type: "codex", Status: "ready", Protocol: "app-server"},
+					{Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true},
+				}}, nil
+			},
+			OnChanged: func(DiscoveryResult) error { return nil },
+			OnBackfillComplete: func() {
+				if completionCalls.Add(1) == 1 {
+					close(completed)
+				}
+			},
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if got := discoverCalls.Load(); got != 0 {
+		t.Fatalf("discover calls while refresh disallowed = %d, want 0", got)
+	}
+	allowed.Store(true)
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		t.Fatal("backfill did not complete after RefreshAllowed became true")
+	}
+	cancel()
+	if err := <-monitorDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
+	}
+	if got := completionCalls.Load(); got != 1 {
+		t.Fatalf("completion calls = %d, want 1", got)
+	}
+}
+
 func TestRuntimeMonitorDebouncesTransientNotInstalledForReadyRuntime(t *testing.T) {
 	// Simulate a CLI executable that existed when initial ready state was probed,
 	// then briefly disappears (e.g. during self-update) and comes back, vs staying

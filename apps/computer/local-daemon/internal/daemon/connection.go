@@ -802,10 +802,10 @@ func (d *Daemon) updateRuntimeInventory(
 		return nil
 	}
 	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load(), d.dshRuntime.Load(), d.runtimeCommands.Load())
-	if len(payload) == 0 && reportPending && len(rawDiagnostics) > 0 {
+	if diagnosticsPayloadEmpty(payload) && reportPending && !diagnosticsPayloadEmpty(rawDiagnostics) {
 		payload = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(rawDiagnostics))
 	}
-	if len(payload) == 0 {
+	if diagnosticsPayloadEmpty(payload) {
 		// RuntimeDiagnostics requires minItems: 1 on the wire; when only
 		// unsupported runtimes (such as dsh before dsh_runtime negotiation)
 		// exist, skip emitting an empty diagnostics frame.
@@ -1360,7 +1360,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	latestRev := d.diagnosticsRevision
 	pendingBackfill := d.startupBackfillPending.Load()
 	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false, false, false)
-	if len(helloFiltered) == 0 && len(d.runtimeDiagnostics) > 0 {
+	if diagnosticsPayloadEmpty(helloFiltered) && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 	}
 	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth, allowDSHRuntime, allowRuntimeCommands)
@@ -1370,7 +1370,8 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		postWelcomeDiag,
 	)
 	dshSyncNeeded := allowDSHRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
-	needPublish := (len(postWelcomeDiag) > 0 &&
+	postWelcomeDiagEmpty := diagnosticsPayloadEmpty(postWelcomeDiag)
+	needPublish := (!postWelcomeDiagEmpty &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
 			dshSyncNeeded ||
@@ -1379,13 +1380,14 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
 		reportByokDisplayName != nil
-	if len(postWelcomeDiag) == 0 && len(d.runtimeDiagnostics) > 0 {
+	if postWelcomeDiagEmpty && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
+		postWelcomeDiagEmpty = diagnosticsPayloadEmpty(postWelcomeDiag)
 	}
 	// The wire contract requires at least one runtime diagnostic. A Computer
 	// with no diagnostics has nothing safe to publish during stream activation,
 	// even when a feature flag would otherwise force an update.
-	if len(postWelcomeDiag) == 0 && len(d.runtimeDiagnostics) == 0 {
+	if postWelcomeDiagEmpty {
 		needPublish = false
 	}
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
@@ -1500,6 +1502,18 @@ func firstRuntimeDiagnosticCheckedAt(raw json.RawMessage) time.Time {
 		return diagnostics[0].CheckedAt.UTC()
 	}
 	return time.Time{}
+}
+
+func diagnosticsPayloadEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var diagnostics []json.RawMessage
+	if err := json.Unmarshal(trimmed, &diagnostics); err != nil {
+		return false
+	}
+	return len(diagnostics) == 0
 }
 
 func dshOnlyLegacyHelloDiagnostic(checkedAt time.Time) json.RawMessage {
