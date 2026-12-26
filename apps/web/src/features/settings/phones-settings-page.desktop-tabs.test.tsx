@@ -7,6 +7,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import type { DesktopMobileCompanionState } from "./desktop-mobile-companion";
 import { PhonesSettingsPage } from "./phones-settings-page";
 
 const local = "Local Companion";
@@ -26,35 +27,52 @@ function renderDesktopPhones(
     links_off: false,
   }));
   const run = vi.fn();
+  let pushState: ((next: DesktopMobileCompanionState) => void) | undefined;
+  const unsubscribe = vi.fn(() => {
+    pushState = undefined;
+  });
+  const companionState = {
+    running: false,
+    hostId: "demo-host",
+    hostName: "Demo Mac",
+    addresses: { lan: [], tailscale: [] },
+    config: {
+      enabled: false,
+      port: 48210,
+      tls: true,
+      advertiseMdns: false,
+    },
+    devices: options.companionDevices ?? [],
+  } as unknown as DesktopMobileCompanionState;
   defineGlobalProperty(window, "lingerDesktop", {
     value: {
       platform,
       mobileCompanion: {
-        getState: async () => ({
-          running: false,
-          hostName: "Demo Mac",
-          addresses: { lan: [], tailscale: [] },
-          config: {
-            enabled: false,
-            port: 48210,
-            tls: true,
-            advertiseMdns: false,
+        getState: async () => companionState,
+        onState: vi.fn(
+          (callback: (next: DesktopMobileCompanionState) => void) => {
+            pushState = callback;
+            return unsubscribe;
           },
-          devices: options.companionDevices ?? [],
-        }),
-        onState: () => () => undefined,
+        ),
         run,
       },
     },
   });
-  render(
+  const rendered = render(
     <QueryClientProvider client={new QueryClient()}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <PhonesSettingsPage />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  return { runtime, run };
+  return {
+    runtime,
+    run,
+    unmount: rendered.unmount,
+    pushState: (next: DesktopMobileCompanionState) => pushState?.(next),
+    unsubscribe,
+  };
 }
 
 it("keeps one current Phones button across focus and repeated activation on macOS Desktop", async () => {
@@ -112,7 +130,12 @@ it("shows channel counts and links an empty local companion state to relay devic
   expect(relayCount).toHaveTextContent("2");
   expect(relayCount).toHaveAttribute("data-tab-count", "relay");
   expect(
-    await screen.findByText("2 device(s) are paired through Remote Relay."),
+    group.getByRole("button", {
+      name: "Remote Relay (Away from Wi-Fi) (2 paired devices)",
+    }),
+  ).toBeVisible();
+  expect(
+    await screen.findByText("2 devices are paired through Remote Relay."),
   ).toBeVisible();
 
   fireEvent.click(screen.getByRole("button", { name: "View Remote Relay →" }));
@@ -121,4 +144,69 @@ it("shows channel counts and links an empty local companion state to relay devic
   });
   expect(relay).toHaveAttribute("aria-current", "page");
   expect(run).not.toHaveBeenCalled();
+});
+
+it.each([
+  [1, "1 device is paired through Remote Relay."],
+  [2, "2 devices are paired through Remote Relay."],
+] as const)(
+  "uses the English plural form for %d relay devices",
+  async (count, hint) => {
+    renderDesktopPhones("linux", {
+      relayItems: Array.from({ length: count }, (_, index) => ({
+        id: `relay-${String(index)}`,
+      })),
+    });
+    expect(await screen.findByText(hint)).toBeVisible();
+  },
+);
+
+it("shows the local count, accepts pushed state, and unsubscribes on unmount", async () => {
+  const device = (deviceId: string) => ({
+    deviceId,
+    deviceName: "Demo Phone",
+    platform: "ios",
+    createdAt: "2026-12-26T00:00:00Z",
+    lastSeenAt: "2026-12-26T00:00:00Z",
+    sessionMode: "dedicated" as const,
+    activeSse: false,
+    activeConnections: 0,
+  });
+  const { pushState, unsubscribe, unmount } = renderDesktopPhones("linux", {
+    companionDevices: [device("local-1")],
+  });
+  const localCount = await screen.findByTestId("desktop-tab-count-companion");
+  expect(localCount).toHaveTextContent("1");
+  expect(
+    screen.getByRole("tab", {
+      name: "Local Companion (1 paired device)",
+      selected: true,
+    }),
+  ).toBeVisible();
+
+  pushState?.({
+    running: false,
+    hostId: "demo-host",
+    hostName: "Demo Mac",
+    addresses: { lan: [], tailscale: [] },
+    config: {
+      enabled: false,
+      port: 48210,
+      tls: true,
+      advertiseMdns: false,
+    },
+    devices: [device("local-1"), device("local-2")],
+  } as unknown as DesktopMobileCompanionState);
+  expect(
+    await screen.findByTestId("desktop-tab-count-companion"),
+  ).toHaveTextContent("2");
+  expect(
+    screen.getByRole("tab", {
+      name: "Local Companion (2 paired devices)",
+      selected: true,
+    }),
+  ).toBeVisible();
+
+  unmount();
+  expect(unsubscribe).toHaveBeenCalledTimes(2);
 });

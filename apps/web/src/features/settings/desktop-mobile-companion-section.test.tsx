@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import type {
@@ -263,10 +264,10 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
 
     const firstCopy = screen.getByRole("button", {
-      name: `Copy address ${first}`,
+      name: `Copy Address ${first}`,
     });
     const secondCopy = screen.getByRole("button", {
-      name: `Copy address ${second}`,
+      name: `Copy Address ${second}`,
     });
     await act(async () => {
       fireEvent.click(firstCopy);
@@ -274,10 +275,10 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
     expect(writeText).toHaveBeenCalledWith(first);
     expect(
-      screen.getByRole("button", { name: `Copied address ${first}` }),
+      screen.getByRole("button", { name: `Copied ${first}` }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: `Copy address ${second}` }),
+      screen.getByRole("button", { name: `Copy Address ${second}` }),
     ).toBeVisible();
 
     await act(async () => {
@@ -286,7 +287,48 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
     expect(writeText).toHaveBeenLastCalledWith(second);
     expect(
-      screen.getByRole("button", { name: `Copied address ${second}` }),
+      screen.getByRole("button", { name: `Copied ${second}` }),
     ).toBeVisible();
+  });
+
+  it("keeps zh-CN copy button labels consistent with their visible names", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const writeText = vi.fn(async () => undefined);
+      defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+      const address = "https://192.168.10.20:48210";
+      render(
+        <DesktopMobileCompanionSection
+          bridge={createBridge(
+            makeCompanionState({ reachableUrls: [address] }),
+          )}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const copyButton = screen.getByRole("button", {
+        name: `\u590d\u5236\u5730\u5740 ${address}`,
+      });
+      expect(copyButton).toHaveTextContent("\u590d\u5236\u5730\u5740");
+      expect(copyButton.getAttribute("aria-label")).toContain(
+        "\u590d\u5236\u5730\u5740",
+      );
+
+      await act(async () => {
+        fireEvent.click(copyButton);
+        await Promise.resolve();
+      });
+      const copiedButton = screen.getByRole("button", {
+        name: `\u5df2\u590d\u5236 ${address}`,
+      });
+      expect(copiedButton).toHaveTextContent("\u5df2\u590d\u5236");
+      expect(copiedButton.getAttribute("aria-label")).toContain(
+        "\u5df2\u590d\u5236",
+      );
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

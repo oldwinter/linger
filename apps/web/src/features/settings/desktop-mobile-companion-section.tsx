@@ -896,7 +896,7 @@ export function DesktopMobileCompanionSection({
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>
                       {t(ux.relayPairedHint, {
-                        count: String(relayPairedCount),
+                        count: relayPairedCount,
                       })}
                     </span>
                     <Button
