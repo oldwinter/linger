@@ -1456,12 +1456,15 @@ export function LocalQueueBar({
 
   const exitEditingRuntime = useCallback(() => {
     updateLocalQueueRuntimeState(scope, (current) =>
-      current.editingItemId === null && current.editingDraft === ""
+      current.editingItemId === null &&
+      current.editingDraft === "" &&
+      current.editingSessionId === undefined
         ? current
         : {
             ...current,
             editingDraft: "",
             editingItemId: null,
+            editingSessionId: undefined,
           },
     );
   }, [scope]);
@@ -1473,12 +1476,15 @@ export function LocalQueueBar({
       );
       if (!originQueueScope) return;
       updateLocalQueueRuntimeState(originQueueScope, (current) =>
-        current.editingItemId === null && current.editingDraft === ""
+        current.editingItemId === null &&
+        current.editingDraft === "" &&
+        current.editingSessionId === undefined
           ? current
           : {
               ...current,
               editingDraft: "",
               editingItemId: null,
+              editingSessionId: undefined,
             },
       );
     },
@@ -2768,6 +2774,7 @@ export function LocalQueueBar({
       ...current,
       editingDraft: "",
       editingItemId: null,
+      editingSessionId: undefined,
     }));
   }
 
@@ -2782,6 +2789,7 @@ export function LocalQueueBar({
         ...current,
         editingDraft: "",
         editingItemId: null,
+        editingSessionId: undefined,
       }));
     } else if (saved.reason === "storage_error") {
       setQueueError({ message: t(m.queueStorageError), scopeKey });
@@ -3094,6 +3102,8 @@ export function LocalQueueBar({
                             ...current,
                             editingDraft: event.target.value,
                             editingItemId: item.id,
+                            editingSessionId:
+                              current.editingSessionId ?? item.id,
                           }))
                         }
                         onKeyDown={handleEditKeyDown}
