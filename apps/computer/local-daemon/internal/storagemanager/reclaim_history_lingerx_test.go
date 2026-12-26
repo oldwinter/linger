@@ -488,7 +488,8 @@ func TestHistoryReclaimContextViewsProjectionsLegacyAndProtectedArtifacts(t *tes
 	viewMigrated := mkContextView("hash_migrated_001")
 	viewUnmigrated := mkContextView("hash_unmigrated_002")
 	t.Cleanup(func() {
-		for _, root := range []string{viewMigrated, viewUnmigrated} {
+		// Read-only projections retain their modes in the temporary Trash or quarantine.
+		for _, root := range []string{stateDir, homeDir} {
 			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 				if err == nil && d.IsDir() {
 					_ = os.Chmod(p, 0o700)
@@ -1313,5 +1314,297 @@ func TestProbeGitFileOutsideStateRootFailsClosed(t *testing.T) {
 	}
 	if v := verifyCleanGitWorktree(context.Background(), wtInState, stateDir); v.Clean {
 		t.Fatalf("linked worktree with missing back-pointer MUST fail closed, got %+v", v)
+	}
+}
+
+func TestHistoryReclaimProtectsActiveHashedAgentPaths(t *testing.T) {
+	now := time.Now()
+	for _, source := range []string{"operation", "resident"} {
+		t.Run(source, func(t *testing.T) {
+			state := t.TempDir()
+			agent := "agent-running"
+			rel := "tenants/t1/agents/" + stableShortAgentHash(agent, 48) + "/rooms/r1/tasks/workitem_keep"
+			task := filepath.Join(state, "task-workspaces", rel)
+			cache := filepath.Join(task, "node_modules")
+			if err := os.MkdirAll(cache, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cache, "dep.js"), []byte("live"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			setTreeModTime(t, task, now.Add(-30*24*time.Hour))
+			deps := Dependencies{StateDirectory: state, HomeDirectory: t.TempDir()}
+			if source == "operation" {
+				deps.ActiveOperations = func() []ActiveOperation { return []ActiveOperation{{AgentID: agent}} }
+			} else {
+				deps.LiveResidents = func() []LiveResident { return []LiveResident{{AgentID: agent}} }
+			}
+			svc := NewService(deps)
+			preview, err := svc.PreviewHistoryReclaim(t.Context(), 14)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if preview.ArchivedTasks.ProtectedCount != 1 || preview.StaleCaches.CacheDirCount != 0 {
+				t.Error("preview offered an active agent's task")
+			}
+			for _, cat := range []CleanupCategory{CategoryTaskWorkspacesStaleCaches, CategoryTaskWorkspacesArchived} {
+				res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{
+					Categories: []CleanupCategory{cat}, IdleDays: 14, SelectedItemIDs: []string{rel},
+				})
+				if err != nil || res.SkippedActiveItems != 1 {
+					t.Errorf("%s: skipped %d active items, err=%v", cat, res.SkippedActiveItems, err)
+				}
+				if _, err := os.Stat(cache); err != nil {
+					t.Errorf("%s: %v", cat, err)
+				}
+				if cat == CategoryTaskWorkspacesStaleCaches {
+					if err := os.MkdirAll(cache, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					setTreeModTime(t, task, now.Add(-30*24*time.Hour))
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryReclaimPreservesLocalOnlyGitContent(t *testing.T) {
+	root := t.TempDir()
+	_, clone := createSeededGitWorktrees(t, root)
+	t.Run("ignored file", func(t *testing.T) {
+		dir := clone("wt-ignored")
+		if err := os.WriteFile(filepath.Join(dir, ".git", "info", "exclude"), []byte("notes.md\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("only copy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if verifyCleanGitWorktree(t.Context(), dir, root).Clean {
+			t.Fatal("ignored local file was treated as backed up")
+		}
+	})
+	t.Run("shared worktree metadata", func(t *testing.T) {
+		dir := clone("wt-parent")
+		runTestGit(t, dir, "worktree", "add", "--detach", filepath.Join(root, "linked"), "HEAD")
+		if verifyCleanGitWorktree(t.Context(), dir, root).Clean {
+			t.Fatal("clone still owns another worktree")
+		}
+	})
+	t.Run("unpushed branch", func(t *testing.T) {
+		dir := clone("wt-branch")
+		runTestGit(t, dir, "checkout", "-b", "unfinished")
+		runTestGit(t, dir, "commit", "--allow-empty", "-m", "local work")
+		runTestGit(t, dir, "checkout", "main")
+		if verifyCleanGitWorktree(t.Context(), dir, root).Clean {
+			t.Fatal("standalone clone has unpublished history on another branch")
+		}
+	})
+}
+
+func TestHistoryReclaimFailsClosedOnUnavailableContextSnapshot(t *testing.T) {
+	state := t.TempDir()
+	view := filepath.Join(state, "context-views", "old")
+	memory := filepath.Join(view, "workspace", "memory")
+	if err := os.MkdirAll(memory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memory, "notes.md"), []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTreeModTime(t, view, time.Now().Add(-30*24*time.Hour))
+	svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir(),
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) { return nil, errors.New("unavailable") },
+	})
+	preview, err := svc.PreviewHistoryReclaim(t.Context(), 14)
+	if err != nil || !preview.Incomplete || len(preview.ContextViews.Items) != 0 {
+		t.Errorf("preview did not mark failed snapshot: %v", err)
+	}
+	res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryContextViewsReclaimable}, IdleDays: 14, SelectedItemIDs: []string{"cv_cache:old"},
+	})
+	if err != nil || len(res.Errors) == 0 {
+		t.Errorf("missing failed category: %v", err)
+	}
+	if _, err := os.Stat(memory); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoryQuarantinePreservesManifestNamedPayload(t *testing.T) {
+	state := t.TempDir()
+	path := filepath.Join(state, quarantineManifestFileName)
+	if err := os.WriteFile(path, []byte("user notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest, err := moveToSoftQuarantine(state, path, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(dest); err != nil || string(content) != "user notes" {
+		t.Fatalf("lost payload: %q (%v)", content, err)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(dest), quarantineManifestFileName))
+	var record quarantineManifest
+	if err != nil || json.Unmarshal(data, &record) != nil || record.OriginalPath != path || record.ItemName != filepath.Base(dest) {
+		t.Fatal("missing recovery record")
+	}
+}
+
+func TestHistoryReclaimProtectsBoundPreviousContext(t *testing.T) {
+	state := t.TempDir()
+	view := filepath.Join(state, "context-views", "old")
+	workspace := filepath.Join(view, "workspace")
+	previous := filepath.Join(workspace, "playground", previousContextDirName)
+	if err := os.MkdirAll(previous, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previous, "notes.md"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTreeModTime(t, view, time.Now().Add(-30*24*time.Hour))
+	bound := ""
+	svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir(),
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{WorkspacePath: workspace, VisibleWorkspacePath: bound}}, nil
+		},
+	})
+	oldPreview, err := svc.PreviewHistoryReclaim(t.Context(), 14)
+	if err != nil || len(oldPreview.ContextViews.Items) != 1 {
+		t.Fatalf("expected previous context: %+v %v", oldPreview.ContextViews, err)
+	}
+	bound = t.TempDir()
+	id := oldPreview.ContextViews.Items[0].ID
+	res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryContextViewsReclaimable}, IdleDays: 14, SelectedItemIDs: []string{id}, ExplicitItemIDs: []string{id},
+	})
+	if err != nil || res.SkippedItems == 0 {
+		t.Errorf("should have skipped the rebound workspace: %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(previous); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoryReclaimPreservesRetainedPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions")
+	}
+	for _, mode := range []HistoryReclaimMode{HistoryReclaimModeTrash, HistoryReclaimModePermanent} {
+		t.Run(string(mode), func(t *testing.T) {
+			state := t.TempDir()
+			view := filepath.Join(state, "context-views", "old")
+			parent := filepath.Join(view, "workspace", ".agents")
+			cache := filepath.Join(parent, "skills")
+			if err := os.MkdirAll(cache, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			original := filepath.Join(state, "retained")
+			if err := os.WriteFile(original, []byte("keep"), 0o400); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(original, filepath.Join(cache, "linked")); err != nil {
+				t.Fatal(err)
+			}
+			setTreeModTime(t, view, time.Now().Add(-30*24*time.Hour))
+			if err := os.Chmod(parent, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+			svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir()})
+			res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{Categories: []CleanupCategory{CategoryContextViewsReclaimable}, IdleDays: 14, SelectedItemIDs: []string{"cv_cache:old"}, Mode: mode, ConfirmPermanent: true})
+			if err != nil || len(res.Errors) > 0 {
+				t.Fatalf("%v %v", err, res.Errors)
+			}
+			if _, err := os.Stat(cache); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cache retained: %v", err)
+			}
+			for path, want := range map[string]os.FileMode{original: 0o400, parent: 0o500} {
+				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+					t.Errorf("%s mode changed, want %v", filepath.Base(path), want)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryReclaimProtectsActiveContextHashWithoutRecord(t *testing.T) {
+	state := t.TempDir()
+	key := "exec-current"
+	hash := stableShortAgentHash(key, 32)
+	view := filepath.Join(state, "context-views", hash)
+	cache := filepath.Join(view, "workspace", "memory")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "notes.md"), []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTreeModTime(t, view, time.Now().Add(-30*24*time.Hour))
+	svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir(), ActiveContextKeys: func() []string { return []string{key} }})
+	preview, err := svc.PreviewHistoryReclaim(t.Context(), 14)
+	if err != nil || preview.ContextViews.ProtectedCount != 1 {
+		t.Errorf("active view offered for cleanup: %+v (%v)", preview.ContextViews, err)
+	}
+	res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{Categories: []CleanupCategory{CategoryContextViewsReclaimable}, IdleDays: 14, SelectedItemIDs: []string{"cv_cache:" + hash}})
+	if err != nil || res.SkippedActiveItems != 1 {
+		t.Errorf("active view not skipped: %+v (%v)", res, err)
+	}
+	if _, err := os.Stat(cache); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoryReclaimRechecksLegacyFilesAfterActivityRead(t *testing.T) {
+	state := t.TempDir()
+	view := filepath.Join(state, "context-views", "old")
+	playground := filepath.Join(view, "workspace", "playground")
+	if err := os.MkdirAll(playground, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(playground, "notes.md")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTreeModTime(t, view, time.Now().Add(-30*24*time.Hour))
+	var calls atomic.Int32
+	svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir(),
+		ActiveOperations: func() []ActiveOperation {
+			if calls.Add(1) == 2 {
+				if err := os.WriteFile(path, []byte("new notes"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return nil
+		},
+	})
+	res, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{Categories: []CleanupCategory{CategoryContextViewsReclaimable}, IdleDays: 14, ExplicitItemIDs: []string{"cv_legacy:old"}, Mode: HistoryReclaimModePermanent, ConfirmPermanent: true})
+	if err != nil || res.FreedBytes != 0 || res.SkippedActiveItems != 1 {
+		t.Errorf("recent file was not skipped: %+v (%v)", res, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "new notes" {
+		t.Fatalf("lost updated document: %q, %v", got, err)
+	}
+}
+
+func TestHistoryReclaimMovesExactFileName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows trims trailing spaces")
+	}
+	state := t.TempDir()
+	path := filepath.Join(state, "notes")
+	for _, name := range []string{path, path + " "} {
+		if err := os.WriteFile(name, []byte(filepath.Base(name)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := moveToTrashOrQuarantine(t.Context(), state, t.TempDir(), path+" ", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(out.Destination); err != nil || string(got) != "notes " {
+		t.Fatalf("moved a different item: %q, %v", got, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
 	}
 }
