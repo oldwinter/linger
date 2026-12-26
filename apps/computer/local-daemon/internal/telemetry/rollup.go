@@ -469,7 +469,7 @@ WHERE day >= ?
 		} else {
 			r.resolved = normalizeRollupEngine(r.modelID, r.storedEngine, "")
 		}
-		r.legacyProxy = r.resolved == "proxy" && canonicalizeKnownProviderEngine(r.storedEngine) == ""
+		r.legacyProxy = r.resolved == "proxy" && strings.EqualFold(strings.TrimSpace(r.storedEngine), "local")
 		if !r.legacyProxy && isConcreteRollupEngine(r.resolved) {
 			if concreteEngines[r.modelID] == nil {
 				concreteEngines[r.modelID] = make(map[string]struct{})
