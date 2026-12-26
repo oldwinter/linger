@@ -1157,27 +1157,49 @@ export class HerdrCoreUxV3Service {
   async getArchiveConversation(
     id: string,
     limit: number,
+    before?: number,
   ): Promise<Record<string, unknown> | null> {
     const entry = await this.getArchiveEntry(id);
     if (!entry) return null;
     const safeLimit = Math.min(200, Math.max(1, limit || 60));
     const items: Record<string, unknown>[] = [];
-    if (entry.source_path) {
-      const rawBuf = await readRegularNoFollowBounded(
+    let start = 0;
+    let end = 0;
+    if (entry.source_path && before !== 0) {
+      // A bounded, read-only window ending at the exclusive byte cursor.
+      // Decode complete JSONL records only. Stable offsets survive page overlap.
+      const window = await readRegularNoFollowBounded(
         entry.source_path,
-        64 * 1024,
+        1024 * 1024,
+        before ?? Number.MAX_SAFE_INTEGER,
       );
-      if (rawBuf) {
-        const lines = rawBuf.toString("utf8").split("\n");
-        for (let i = 0; i < lines.length && items.length < safeLimit; i += 1) {
-          const line = lines[i]?.trim();
-          if (!line || !line.startsWith("{")) continue;
+      if (window) {
+        const { buf, offset } = window;
+        end = offset + buf.length;
+        let right = buf.length;
+        start = offset;
+        while (right > 0) {
+          const newline = buf.lastIndexOf(10, right - 1);
+          const left = newline + 1;
+          if (left === 0 && offset !== 0) {
+            // Carry the leading partial record into the next page.
+            start = right >= buf.length - 1 ? offset : offset + right + 1;
+            break;
+          }
+          const recordEnd = right;
+          const line = buf.toString("utf8", left, right).trim();
+          right = newline;
+          if (!line.startsWith("{")) continue;
           try {
             const parsed = JSON.parse(line) as Record<string, unknown>;
             const rawText = extractPastLineText(parsed);
             if (!rawText) continue;
+            if (items.length === safeLimit) {
+              start = offset + recordEnd + 1;
+              break;
+            }
             items.push({
-              id: `arc.${i}`,
+              id: `arc.${offset + left}`,
               kind: parsed.type === "user" ? "user" : "assistant",
               time:
                 typeof parsed.timestamp === "string"
@@ -1186,12 +1208,19 @@ export class HerdrCoreUxV3Service {
               text: redactSensitiveText(rawText),
             });
           } catch {
-            // Skip malformed JSONL line.
+            // Skip malformed JSONL lines without losing the byte boundary.
           }
         }
+        items.reverse();
       }
     }
-    if (items.length === 0 && entry.preview) {
+    if (
+      items.length === 0 &&
+      entry.preview &&
+      before === undefined &&
+      start === 0
+    ) {
+      end = 1;
       items.push({
         id: "snapshot.0",
         kind: "assistant",
@@ -1203,9 +1232,9 @@ export class HerdrCoreUxV3Service {
       supported: items.length > 0,
       ...(entry.agent ? { agent: entry.agent } : {}),
       ...(entry.session_id ? { session_id: entry.session_id } : {}),
-      start: 0,
-      end: items.length,
-      has_more: false,
+      start,
+      end,
+      has_more: start > 0,
       items,
     };
   }
@@ -1485,7 +1514,7 @@ export class HerdrCoreUxV3Service {
     );
     if (!headBuf) return null;
 
-    const meta = extractPastSessionMetadata(agent, relPath, headBuf);
+    const meta = extractPastSessionMetadata(agent, relPath, headBuf.buf);
     const id = `ps-${createHash("sha256")
       .update(`${agent}|${fullPath}`)
       .digest("hex")
@@ -2521,7 +2550,8 @@ function stripInternalArchive(
 async function readRegularNoFollowBounded(
   fullPath: string,
   maxBytes: number,
-): Promise<Buffer | null> {
+  before?: number,
+): Promise<{ buf: Buffer; offset: number } | null> {
   try {
     const linfo = await lstat(fullPath);
     if (!linfo.isFile() || linfo.isSymbolicLink()) return null;
@@ -2538,11 +2568,12 @@ async function readRegularNoFollowBounded(
       ) {
         return null;
       }
-      const cap = Math.min(maxBytes, finfo.size);
-      if (cap <= 0) return Buffer.alloc(0);
+      const end = Math.min(before ?? finfo.size, finfo.size);
+      const cap = Math.min(maxBytes, end);
+      const offset = before === undefined ? 0 : end - cap;
       const buf = Buffer.alloc(cap);
-      const { bytesRead } = await fh.read(buf, 0, cap, 0);
-      return buf.subarray(0, bytesRead);
+      const { bytesRead } = await fh.read(buf, 0, cap, offset);
+      return { buf: buf.subarray(0, bytesRead), offset };
     } finally {
       await fh.close();
     }

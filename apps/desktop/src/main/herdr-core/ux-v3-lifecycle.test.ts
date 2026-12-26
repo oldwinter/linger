@@ -165,3 +165,113 @@ it("reports branch launch failure when the core is unavailable", async () => {
     await bridge.stop();
   }
 });
+
+it("pages the read-only archive backwards in bytes over the local bridge", async () => {
+  const { stateDir } = setup();
+  const dir = path.join(stateDir, ".claude", "projects", "demo");
+  mkdirSync(dir, { recursive: true });
+  const line = (text: string) =>
+    JSON.stringify({
+      type: "user",
+      cwd: stateDir,
+      sessionId: "page-test",
+      message: { role: "user", content: text },
+    }) + "\n";
+  const first = line("First \u2603");
+  const middle = line("Middle");
+  const content = first + middle + line("Last");
+  const source = path.join(dir, "page-test.jsonl");
+  writeFileSync(source, content);
+  const bridge = new HerdrCoreLocalBridge({
+    uxStateDir: stateDir,
+    uxHomeDir: stateDir,
+    detectorDeps: {
+      platform: process.platform,
+      env: {},
+      isExecutable: () => false,
+      isSocket: () => false,
+      readFile: () => null,
+    },
+  });
+  try {
+    const port = await bridge.start();
+    const headers = { Authorization: `Bearer ${bridge.token()}` };
+    const { entries } = await bridge.uxV3().listArchive();
+    const id = entries.find((e) => e.session_id === "page-test")!.id;
+    const url = `http://127.0.0.1:${port}/herdr-core/archive/conversation?id=${id}&limit=2`;
+    const last = await (await fetch(url, { headers })).json();
+    expect(last).toMatchObject({
+      start: Buffer.byteLength(first),
+      end: Buffer.byteLength(content),
+      has_more: true,
+      items: [{ text: "Middle" }, { text: "Last" }],
+    });
+    const older = await (
+      await fetch(url + "&before=" + Buffer.byteLength(first), { headers })
+    ).json();
+    expect(older).toMatchObject({
+      start: 0,
+      end: Buffer.byteLength(first),
+      has_more: false,
+      items: [{ text: "First \u2603" }],
+    });
+    expect(
+      await (await fetch(url + "&before=0", { headers })).json(),
+    ).toMatchObject({ items: [] });
+    expect((await fetch(url + "&before=-1", { headers })).status).toBe(400);
+    expect(readFileSync(source, "utf8")).toBe(content);
+  } finally {
+    await bridge.stop();
+  }
+});
+
+it("captures a preview from the active conversation for desktop archive requests with only terminal metadata", async () => {
+  const { stateDir } = setup();
+  const bridge = new HerdrCoreLocalBridge({
+    uxStateDir: stateDir,
+    uxHomeDir: stateDir,
+    detectorDeps: {
+      platform: process.platform,
+      env: {},
+      isExecutable: () => false,
+      isSocket: () => false,
+      readFile: () => null,
+    },
+    requestDaemon: async () => ({
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          supported: true,
+          agent: "claude",
+          session_id: "s-one",
+          items: [{ kind: "user", text: "Last saved line" }],
+        },
+      },
+    }),
+  });
+  try {
+    const port = await bridge.start();
+    const headers = {
+      Authorization: `Bearer ${bridge.token()}`,
+      "Content-Type": "application/json",
+    };
+    const url = `http://127.0.0.1:${port}/herdr-core/archive`;
+    const result = await (
+      await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ address: "a", title: "Demo", cwd: stateDir }),
+      })
+    ).json();
+    expect(result).toMatchObject({
+      entry: {
+        session_id: "s-one",
+        agent: "claude",
+        preview: "Last saved line",
+      },
+    });
+  } finally {
+    await bridge.stop();
+  }
+});

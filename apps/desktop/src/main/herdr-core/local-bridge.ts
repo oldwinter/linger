@@ -44,6 +44,7 @@ import {
   FEATURE_HERDR_CORE_SLEEP_V1,
   HerdrCoreUxV3Service,
   hasActiveTerminalChild,
+  isValidSafeSessionId,
   resolveReopenArgv,
   VALID_ARCHIVE_ID_RE,
 } from "./ux-v3.js";
@@ -2938,8 +2939,30 @@ export class HerdrCoreLocalBridge {
         );
         return true;
       }
+      // The Web archive action sends terminal metadata only. Capture the
+      // active session once instead of consulting the live pane during replay.
+      const page =
+        !body.data.session_id && !body.data.preview && !body.data.agent
+          ? await fetchConversationV2FromDaemon(
+              { address, limit: 10 },
+              this.#options.requestDaemon,
+            )
+          : undefined;
+      const last =
+        page?.supported && Array.isArray(page.items)
+          ? (page.items.at(-1) as { text?: unknown } | undefined)
+          : undefined;
       const created = await this.#uxV3.createArchive({
         address,
+        ...(typeof last?.text === "string" ? { preview: last.text } : {}),
+        ...(page?.supported &&
+        typeof page.session_id === "string" &&
+        isValidSafeSessionId(page.session_id)
+          ? { session_id: page.session_id }
+          : {}),
+        ...(page?.supported && typeof page.agent === "string"
+          ? { agent: page.agent }
+          : {}),
         ...(typeof body.data.name === "string" ? { name: body.data.name } : {}),
         ...(typeof body.data.title === "string"
           ? { title: body.data.title }
@@ -2978,7 +3001,18 @@ export class HerdrCoreLocalBridge {
         return true;
       }
       const limit = parsePositiveInt(query.get("limit"), 60, 1, 200);
-      const page = await this.#uxV3.getArchiveConversation(id, limit);
+      const before = parseOptionalNonNegativeInt(query.get("before"));
+      if (before === null) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "before must be a non-negative integer.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const page = await this.#uxV3.getArchiveConversation(id, limit, before);
       if (!page) {
         writeError(
           res,
