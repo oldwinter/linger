@@ -223,14 +223,16 @@ type Session struct {
 	cancel context.CancelCauseFunc
 	closed chan struct{}
 
-	out    chan []byte
-	urgent chan []byte
+	out       chan []byte
+	urgent    chan []byte
+	suspendCh chan struct{}
 
 	mu               sync.Mutex
 	nextStreamID     uint32
 	streams          map[uint32]*clientStream
 	closing          bool
 	closeErr         error
+	suspended        bool
 	pending          bool
 	confirmationCode string
 	approvedCh       chan struct{}
@@ -358,6 +360,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		closed:           make(chan struct{}),
 		out:              make(chan []byte, sendQueueDepth),
 		urgent:           make(chan []byte, sendQueueDepth),
+		suspendCh:        make(chan struct{}, 1),
 		nextStreamID:     1,
 		streams:          make(map[uint32]*clientStream),
 		pending:          welcome.Type == "pending",
@@ -470,6 +473,41 @@ func (s *Session) RTT() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastRTT
+}
+
+// SetSuspended pauses periodic Noise_XK keepalive pings while suspended (for
+// example during Android Doze or iOS backgrounding) and resumes them promptly
+// on foreground return without triggering a stale keepalive timeout.
+func (s *Session) SetSuspended(suspended bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := s.suspended != suspended
+	s.suspended = suspended
+	if suspended {
+		// Clear any in-flight ping timestamp so prolonged OS sleep never causes
+		// a false keepalive timeout upon resume.
+		s.pendingPingAt = time.Time{}
+	}
+	s.mu.Unlock()
+	if !changed {
+		return
+	}
+	select {
+	case s.suspendCh <- struct{}{}:
+	default:
+	}
+}
+
+// Suspended reports whether periodic keepalives are currently paused.
+func (s *Session) Suspended() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspended
 }
 
 // Ping sends a control-stream ping immediately and starts a live RTT timer.
@@ -590,13 +628,55 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 }
 
 func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var tickC <-chan time.Time
+
+	startTicker := func() {
+		if ticker == nil {
+			ticker = time.NewTicker(interval)
+			tickC = ticker.C
+		}
+	}
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickC = nil
+		}
+	}
+	defer stopTicker()
+
+	wasSuspended := s.Suspended()
+	if !wasSuspended {
+		startTicker()
+	}
+
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-s.suspendCh:
+			if s.Suspended() {
+				stopTicker()
+				wasSuspended = true
+				continue
+			}
+			if wasSuspended {
+				s.mu.Lock()
+				s.pendingPingAt = time.Time{}
+				s.mu.Unlock()
+				wasSuspended = false
+				startTicker()
+				_ = s.Ping(s.ctx)
+			} else {
+				startTicker()
+			}
+		case <-tickC:
+			if s.Suspended() {
+				stopTicker()
+				wasSuspended = true
+				continue
+			}
 			if timeout > 0 {
 				s.mu.Lock()
 				timedOut := !s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout

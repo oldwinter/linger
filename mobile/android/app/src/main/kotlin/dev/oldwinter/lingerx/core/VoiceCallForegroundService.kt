@@ -1,0 +1,440 @@
+package dev.oldwinter.lingerx.core
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.KeyEvent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import dev.oldwinter.lingerx.MainActivity
+import dev.oldwinter.lingerx.R
+import java.lang.ref.WeakReference
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Callback interface implemented by [LingerAppViewModel] so [VoiceCallForegroundService]
+ * quick actions and Bluetooth headset media buttons control the live voice session without
+ * holding a strong reference to any Activity or ViewModel.
+ */
+interface VoiceCallControlCallbacks {
+    fun onToggleMuteFromService()
+    fun onToggleSpeakerFromService()
+    fun onEndCallFromService()
+}
+
+/**
+ * Leak-free singleton control bridge between [VoiceCallForegroundService] and the active
+ * voice session owner. Holds ONLY a [WeakReference] to registered callbacks and dispatches
+ * every action onto Android's Main looper.
+ */
+object VoiceCallControlBridge {
+    private val callbacksRef = AtomicReference<WeakReference<VoiceCallControlCallbacks>?>(null)
+
+    fun register(callbacks: VoiceCallControlCallbacks) {
+        callbacksRef.set(WeakReference(callbacks))
+    }
+
+    fun unregister(callbacks: VoiceCallControlCallbacks) {
+        val current = callbacksRef.get()
+        if (current?.get() === callbacks) {
+            callbacksRef.compareAndSet(current, null)
+        }
+    }
+
+    internal fun clearForTests() {
+        callbacksRef.set(null)
+    }
+
+    internal fun dispatchToggleMute(dispatcher: ((() -> Unit) -> Unit)? = null) {
+        invokeOnMain(dispatcher) { it.onToggleMuteFromService() }
+    }
+
+    internal fun dispatchToggleSpeaker(dispatcher: ((() -> Unit) -> Unit)? = null) {
+        invokeOnMain(dispatcher) { it.onToggleSpeakerFromService() }
+    }
+
+    internal fun dispatchEndCall(dispatcher: ((() -> Unit) -> Unit)? = null) {
+        invokeOnMain(dispatcher) { it.onEndCallFromService() }
+    }
+
+    private fun invokeOnMain(
+        dispatcher: ((() -> Unit) -> Unit)?,
+        action: (VoiceCallControlCallbacks) -> Unit,
+    ) {
+        val runBlock = {
+            val target = callbacksRef.get()?.get()
+            if (target != null) {
+                runCatching { action(target) }
+            }
+        }
+        if (dispatcher != null) {
+            dispatcher(runBlock)
+            return
+        }
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            runBlock()
+        } else {
+            Handler(mainLooper).post(runBlock)
+        }
+    }
+}
+
+/**
+ * Microphone foreground service providing uninterrupted lock-screen voice call continuity:
+ * - Low-importance silent ongoing call channel (`linger_voice_call`) so state refreshes never chime;
+ * - `NotificationCompat.CallStyle.forOngoingCall` displaying only sanitized caller/room name
+ *   (never chat text or captions) with Mute/Unmute, Speaker/Earpiece, and End Call actions;
+ * - Lightweight platform [MediaSession] active strictly during the live call so Bluetooth earbuds
+ *   (`KEYCODE_HEADSETHOOK` / `KEYCODE_MEDIA_PLAY_PAUSE`) toggle microphone mute cleanly;
+ * - Graceful Android 14+ degradation if `ForegroundServiceStartNotAllowedException` or
+ *   `SecurityException` is raised.
+ */
+class VoiceCallForegroundService : Service() {
+
+    private var mediaSession: MediaSession? = null
+    private var inForeground: Boolean = false
+    private var lastState: VoiceCallNotificationState = VoiceCallNotificationState(active = false)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
+        if (!VoiceCallServicePolicy.isValidInternalAction(action)) {
+            if (!inForeground) {
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
+
+        when (action) {
+            ACTION_START_OR_UPDATE -> {
+                val fallbackCaller = getString(R.string.voice_call_notif_fallback_caller)
+                val incoming = VoiceCallServicePolicy.normalize(
+                    state = VoiceCallNotificationState(
+                        active = true,
+                        callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty(),
+                        muted = intent.getBooleanExtra(EXTRA_MUTED, false),
+                        speakerOn = intent.getBooleanExtra(EXTRA_SPEAKER_ON, true),
+                        connected = intent.getBooleanExtra(EXTRA_CONNECTED, false),
+                        reconnecting = intent.getBooleanExtra(EXTRA_RECONNECTING, false),
+                    ),
+                    fallbackCallerName = fallbackCaller,
+                )
+                lastState = incoming
+                ensureNotificationChannel(this)
+                val notification = buildCallNotification(incoming)
+                if (!enterOrUpdateForeground(notification)) {
+                    stopCallService(startId)
+                    return START_NOT_STICKY
+                }
+                ensureMediaSession()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_MUTE -> {
+                VoiceCallControlBridge.dispatchToggleMute()
+                if (!inForeground) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_SPEAKER -> {
+                VoiceCallControlBridge.dispatchToggleSpeaker()
+                if (!inForeground) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+
+            ACTION_END_CALL -> {
+                VoiceCallControlBridge.dispatchEndCall()
+                stopCallService(startId)
+                return START_NOT_STICKY
+            }
+
+            ACTION_STOP -> {
+                stopCallService(startId)
+                return START_NOT_STICKY
+            }
+
+            else -> return START_NOT_STICKY
+        }
+    }
+
+    override fun onDestroy() {
+        releaseMediaSession()
+        inForeground = false
+        lastState = VoiceCallNotificationState(active = false)
+        super.onDestroy()
+    }
+
+    private fun enterOrUpdateForeground(notification: Notification): Boolean {
+        if (inForeground) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            runCatching { nm?.notify(NOTIFICATION_ID, notification) }
+            return true
+        }
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        val started = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
+        }.getOrDefault(false)
+        if (started) {
+            inForeground = true
+        }
+        return started
+    }
+
+    private fun stopCallService(startId: Int? = null) {
+        releaseMediaSession()
+        if (inForeground) {
+            inForeground = false
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        }
+        lastState = VoiceCallNotificationState(active = false)
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
+    }
+
+    private fun ensureMediaSession() {
+        if (mediaSession != null) return
+        runCatching {
+            val session = MediaSession(this, MEDIA_SESSION_TAG)
+            session.setCallback(
+                object : MediaSession.Callback() {
+                    override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                        val keyEvent = IntentCompat.getParcelableExtra(
+                            mediaButtonIntent,
+                            Intent.EXTRA_KEY_EVENT,
+                            KeyEvent::class.java,
+                        ) ?: return super.onMediaButtonEvent(mediaButtonIntent)
+                        if (VoiceCallServicePolicy.shouldToggleMuteForMediaKey(
+                                keyCode = keyEvent.keyCode,
+                                action = keyEvent.action,
+                                repeatCount = keyEvent.repeatCount,
+                            )
+                        ) {
+                            VoiceCallControlBridge.dispatchToggleMute()
+                            return true
+                        }
+                        return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                },
+                Handler(Looper.getMainLooper()),
+            )
+            val playbackState = PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY_PAUSE)
+                .setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
+                .build()
+            session.setPlaybackState(playbackState)
+            session.isActive = true
+            mediaSession = session
+        }
+    }
+
+    private fun releaseMediaSession() {
+        val session = mediaSession ?: return
+        mediaSession = null
+        runCatching { session.isActive = false }
+        runCatching { session.release() }
+    }
+
+    private fun buildCallNotification(state: VoiceCallNotificationState): Notification {
+        val actionState = VoiceCallServicePolicy.resolveActionState(state)
+        val person = Person.Builder()
+            .setName(state.callerName)
+            .setImportant(true)
+            .build()
+
+        val endPendingIntent = buildServiceActionPendingIntent(ACTION_END_CALL, REQ_END_CALL)
+        val mutePendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_MUTE, REQ_TOGGLE_MUTE)
+        val speakerPendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_SPEAKER, REQ_TOGGLE_SPEAKER)
+        val contentPendingIntent = buildOpenVoicePendingIntent()
+
+        val statusText = when (actionState.statusKind) {
+            VoiceCallStatusKind.CONNECTING -> getString(R.string.voice_live_status_connecting)
+            VoiceCallStatusKind.RECONNECTING -> getString(R.string.voice_live_status_reconnecting)
+            VoiceCallStatusKind.MUTED -> getString(R.string.voice_status_muted)
+            VoiceCallStatusKind.LIVE -> getString(R.string.voice_call_notif_ongoing_status)
+        }
+        val muteLabel = getString(
+            if (actionState.muteActionShowsUnmute) R.string.voice_call_notif_unmute_action else R.string.voice_mute,
+        )
+        val muteIcon = if (actionState.muteActionShowsUnmute) R.drawable.ic_town_mic else R.drawable.ic_town_mic_off
+        val speakerLabel = getString(
+            if (actionState.speakerActionShowsEarpiece) R.string.voice_call_notif_earpiece_action else R.string.voice_speaker,
+        )
+        val speakerIcon = if (actionState.speakerActionShowsEarpiece) R.drawable.ic_town_speaker_off else R.drawable.ic_town_speaker
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_town_phone)
+            .setContentTitle(state.callerName)
+            .setContentText(statusText)
+            .setContentIntent(contentPendingIntent)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endPendingIntent))
+            .addAction(muteIcon, muteLabel, mutePendingIntent)
+            .addAction(speakerIcon, speakerLabel, speakerPendingIntent)
+            .build()
+    }
+
+    private fun buildServiceActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, VoiceCallForegroundService::class.java).apply {
+            this.action = action
+            setPackage(packageName)
+        }
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun buildOpenVoicePendingIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            setPackage(packageName)
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_VOICE, true)
+            putExtra(EXTRA_OPEN_VOICE_NONCE, internalContentNonce)
+        }
+        return PendingIntent.getActivity(
+            this,
+            REQ_CONTENT,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    companion object {
+        const val CHANNEL_ID: String = "linger_voice_call"
+        const val NOTIFICATION_ID: Int = 4310
+
+        const val ACTION_START_OR_UPDATE: String = "dev.oldwinter.lingerx.voice.CALL_START_OR_UPDATE"
+        const val ACTION_TOGGLE_MUTE: String = "dev.oldwinter.lingerx.voice.CALL_TOGGLE_MUTE"
+        const val ACTION_TOGGLE_SPEAKER: String = "dev.oldwinter.lingerx.voice.CALL_TOGGLE_SPEAKER"
+        const val ACTION_END_CALL: String = "dev.oldwinter.lingerx.voice.CALL_END"
+        const val ACTION_STOP: String = "dev.oldwinter.lingerx.voice.CALL_STOP"
+
+        const val EXTRA_CALLER_NAME: String = "dev.oldwinter.lingerx.voice.EXTRA_CALLER_NAME"
+        const val EXTRA_MUTED: String = "dev.oldwinter.lingerx.voice.EXTRA_MUTED"
+        const val EXTRA_SPEAKER_ON: String = "dev.oldwinter.lingerx.voice.EXTRA_SPEAKER_ON"
+        const val EXTRA_CONNECTED: String = "dev.oldwinter.lingerx.voice.EXTRA_CONNECTED"
+        const val EXTRA_RECONNECTING: String = "dev.oldwinter.lingerx.voice.EXTRA_RECONNECTING"
+        const val EXTRA_OPEN_VOICE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE"
+        private const val EXTRA_OPEN_VOICE_NONCE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE_NONCE"
+
+        private const val MEDIA_SESSION_TAG: String = "LingerXVoiceCall"
+        private const val REQ_CONTENT: Int = 4311
+        private const val REQ_END_CALL: Int = 4312
+        private const val REQ_TOGGLE_MUTE: Int = 4313
+        private const val REQ_TOGGLE_SPEAKER: Int = 4314
+
+        private val internalContentNonce: String = generateNonce()
+
+        private fun generateNonce(): String {
+            val bytes = ByteArray(24)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun hasValidOpenVoiceIntent(intent: Intent?): Boolean {
+            if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE, false) != true) return false
+            val candidate = intent.getStringExtra(EXTRA_OPEN_VOICE_NONCE).orEmpty()
+            if (candidate.isEmpty()) return false
+            return MessageDigest.isEqual(
+                candidate.toByteArray(Charsets.UTF_8),
+                internalContentNonce.toByteArray(Charsets.UTF_8),
+            )
+        }
+
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val app = context.applicationContext
+            val mgr = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                app.getString(R.string.voice_call_notif_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = app.getString(R.string.voice_call_notif_channel_desc)
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+            }
+            mgr.createNotificationChannel(channel)
+        }
+
+        /**
+         * Starts or updates the ongoing voice call foreground service safely.
+         * On Android 14+ (API 34+), requires `RECORD_AUDIO` before launching a
+         * `microphone` FGS (gracefully no-ops in Demo preview without mic permission).
+         */
+        fun startOrUpdate(
+            context: Context,
+            state: VoiceCallNotificationState,
+            isInitialStart: Boolean,
+        ) {
+            val app = context.applicationContext
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val micGranted = ContextCompat.checkSelfPermission(
+                    app,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!micGranted) return
+            }
+            val intent = Intent(app, VoiceCallForegroundService::class.java).apply {
+                action = ACTION_START_OR_UPDATE
+                setPackage(app.packageName)
+                putExtra(EXTRA_CALLER_NAME, state.callerName)
+                putExtra(EXTRA_MUTED, state.muted)
+                putExtra(EXTRA_SPEAKER_ON, state.speakerOn)
+                putExtra(EXTRA_CONNECTED, state.connected)
+                putExtra(EXTRA_RECONNECTING, state.reconnecting)
+            }
+            runCatching {
+                if (isInitialStart) {
+                    ContextCompat.startForegroundService(app, intent)
+                } else {
+                    app.startService(intent)
+                }
+            }
+        }
+
+        /** Stops the foreground service safely from both foreground and background contexts. */
+        fun stop(context: Context) {
+            val app = context.applicationContext
+            runCatching {
+                app.stopService(Intent(app, VoiceCallForegroundService::class.java))
+            }
+        }
+    }
+}

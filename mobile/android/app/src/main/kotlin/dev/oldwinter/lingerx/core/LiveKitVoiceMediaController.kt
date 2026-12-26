@@ -523,6 +523,7 @@ class LiveKitVoiceMediaController(
     private var refreshJob: Job? = null
     private var microphoneJob: Job? = null
     private var meterActive: Boolean = true
+    private var proximityForceEarpiece: Boolean = false
 
     private var savedAudioMode: Int? = null
     private var savedSpeakerphoneOn: Boolean? = null
@@ -736,8 +737,19 @@ class LiveKitVoiceMediaController(
             demoController.setSpeakerOn(enabled)
             return
         }
-        applySpeakerRouting(activeRoom, enabled)
+        applySpeakerRouting(activeRoom, effectiveSpeakerOn())
     }
+
+    override fun setProximityEarpieceOverride(forceEarpiece: Boolean) {
+        checkMediaThread()
+        if (proximityForceEarpiece == forceEarpiece) return
+        proximityForceEarpiece = forceEarpiece
+        if (usingDemo) return
+        applySpeakerRouting(activeRoom, effectiveSpeakerOn())
+    }
+
+    private fun effectiveSpeakerOn(): Boolean =
+        if (proximityForceEarpiece) false else _state.value.speakerOn
 
     override fun setCaptionsVisible(visible: Boolean) {
         checkMediaThread()
@@ -902,7 +914,7 @@ class LiveKitVoiceMediaController(
                 }
 
                 if (generationCounter.get() != gen || activeRoom !== room) return
-                applySpeakerRouting(room, _state.value.speakerOn)
+                applySpeakerRouting(room, effectiveSpeakerOn())
                 val enabled = room.localParticipant.setMicrophoneEnabled(!_state.value.muted)
                 if (generationCounter.get() != gen || activeRoom !== room) return
                 if (!enabled && !_state.value.muted) {
@@ -1017,7 +1029,7 @@ class LiveKitVoiceMediaController(
             }
 
             is RoomEvent.Reconnected -> {
-                applySpeakerRouting(room, _state.value.speakerOn)
+                applySpeakerRouting(room, effectiveSpeakerOn())
                 _state.update { st ->
                     st.copy(
                         connected = true,
@@ -1361,6 +1373,7 @@ class LiveKitVoiceMediaController(
         }
         cancelRealJobsOnly()
         releaseActiveRoom()
+        proximityForceEarpiece = false
         restoreAudioManagerState()
         activeSession = null
         activeRoute = null
@@ -1463,6 +1476,7 @@ class LiveKitVoiceMediaController(
                     devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 } else {
                     devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }

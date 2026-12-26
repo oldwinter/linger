@@ -1,0 +1,350 @@
+package relaytransport
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/flynn/noise"
+)
+
+func dialInMemorySessionWithKeepalive(
+	t *testing.T,
+	interval, timeout time.Duration,
+	replyPongs *atomic.Bool,
+	pingCount *atomic.Int32,
+	pingCh chan struct{},
+) (*Session, func()) {
+	t.Helper()
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientWire, srvWire := newInMemoryWirePair()
+
+	type serverResult struct {
+		recv *noise.CipherState
+		send *noise.CipherState
+		err  error
+	}
+	resCh := make(chan serverResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		first, err := srvWire.Read(ctx)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if err := srvWire.Write(ctx, second); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		third, err := srvWire.Read(ctx)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		_, rCipher, sCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_suspend"})
+		welcomeCT, err := sCipher.Encrypt(nil, nil, welcomeRaw)
+		if err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		if err := srvWire.Write(ctx, welcomeCT); err != nil {
+			resCh <- serverResult{err: err}
+			return
+		}
+		resCh <- serverResult{recv: rCipher, send: sCipher}
+	}()
+
+	sess, err := Dial(context.Background(), DialConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Wire:              clientWire,
+		KeepaliveInterval: interval,
+		KeepaliveTimeout:  timeout,
+	})
+	if err != nil {
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("Dial in-memory: %v", err)
+	}
+	res := <-resCh
+	if res.err != nil {
+		_ = sess.Close()
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("server handshake: %v", res.err)
+	}
+
+	srvDone := make(chan struct{})
+	var sendMu sync.Mutex
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, readErr := srvWire.Read(context.Background())
+			if readErr != nil {
+				return
+			}
+			pt, decErr := res.recv.Decrypt(nil, nil, ct)
+			if decErr != nil {
+				return
+			}
+			f, frameErr := DecodeFrame(pt)
+			if frameErr != nil {
+				return
+			}
+			if f.Stream == ControlStream && f.Kind == FrameControl {
+				var ctrl ControlMessage
+				if json.Unmarshal(f.Payload, &ctrl) == nil && ctrl.Type == "ping" {
+					if pingCount != nil {
+						pingCount.Add(1)
+					}
+					if pingCh != nil {
+						select {
+						case pingCh <- struct{}{}:
+						default:
+						}
+					}
+					if replyPongs == nil || replyPongs.Load() {
+						pongBytes, _ := json.Marshal(ControlMessage{Type: "pong"})
+						encoded, _ := EncodeFrame(FrameControl, ControlStream, pongBytes)
+						sendMu.Lock()
+						outCT, encErr := res.send.Encrypt(nil, nil, encoded)
+						if encErr == nil {
+							_ = srvWire.Write(context.Background(), outCT)
+						}
+						sendMu.Unlock()
+					}
+				}
+			}
+		}
+	}()
+
+	cleanup := func() {
+		srvWire.Close(CloseNormal, "")
+		_ = sess.Close()
+		<-srvDone
+	}
+	return sess, cleanup
+}
+
+func TestSessionSetSuspendedPausesAndResumesKeepalives(t *testing.T) {
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+	var pings atomic.Int32
+	pingCh := make(chan struct{}, 32)
+
+	sess, cleanup := dialInMemorySessionWithKeepalive(
+		t,
+		20*time.Millisecond,
+		60*time.Millisecond,
+		&replyPongs,
+		&pings,
+		pingCh,
+	)
+	defer cleanup()
+
+	// Wait for at least one active keepalive ping before suspending.
+	select {
+	case <-pingCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for initial keepalive ping")
+	}
+
+	// Suspend and allow any single in-flight ping already queued to drain.
+	sess.SetSuspended(true)
+	if !sess.Suspended() {
+		t.Fatal("expected sess.Suspended() == true")
+	}
+	time.Sleep(35 * time.Millisecond)
+	baseline := pings.Load()
+
+	// Sleep across 6 keepalive intervals (and > 2x keepalive timeout):
+	// 0 keepalive frames must be emitted and the session must stay open.
+	time.Sleep(130 * time.Millisecond)
+	if got := pings.Load(); got != baseline {
+		t.Fatalf("keepalive emitted %d frames while suspended (baseline=%d, got=%d)", got-baseline, baseline, got)
+	}
+	if err := sess.Err(); err != nil {
+		t.Fatalf("session closed unexpectedly while suspended: %v", err)
+	}
+
+	// Drain channel, resume, and verify prompt liveness keepalive + healthy session.
+	for len(pingCh) > 0 {
+		<-pingCh
+	}
+	sess.SetSuspended(false)
+	if sess.Suspended() {
+		t.Fatal("expected sess.Suspended() == false after resume")
+	}
+	select {
+	case <-pingCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for resumed liveness keepalive ping")
+	}
+	// Let subsequent ticks run to ensure no false timeout fires after resume.
+	time.Sleep(80 * time.Millisecond)
+	if err := sess.Err(); err != nil {
+		t.Fatalf("session closed unexpectedly after resume: %v", err)
+	}
+}
+
+func TestSessionSetSuspendedNoFalseTimeoutAfterSilentSleep(t *testing.T) {
+	var replyPongs atomic.Bool
+	replyPongs.Store(false) // Initially withhold pong to simulate a ping sent right before OS Doze.
+	var pings atomic.Int32
+	pingCh := make(chan struct{}, 32)
+
+	sess, cleanup := dialInMemorySessionWithKeepalive(
+		t,
+		25*time.Millisecond,
+		70*time.Millisecond,
+		&replyPongs,
+		&pings,
+		pingCh,
+	)
+	defer cleanup()
+
+	// Wait for one unanswered ping, then suspend immediately before timeout expires.
+	select {
+	case <-pingCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for pre-suspend ping")
+	}
+	sess.SetSuspended(true)
+
+	// Stay suspended far longer than KeepaliveTimeout.
+	time.Sleep(150 * time.Millisecond)
+	if err := sess.Err(); err != nil {
+		t.Fatalf("session falsely timed out while suspended: %v", err)
+	}
+
+	// Peer becomes responsive again on resume: stale pendingPingAt must be reset so
+	// the resumed session does not falsely time out before the new pong arrives.
+	replyPongs.Store(true)
+	sess.SetSuspended(false)
+	time.Sleep(110 * time.Millisecond)
+	if err := sess.Err(); err != nil {
+		t.Fatalf("session falsely timed out after resuming from sleep: %v", err)
+	}
+}
+
+func TestSessionCloseWhileSuspendedExitsCleanlyWithoutDeadlock(t *testing.T) {
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+
+	for i := range 6 {
+		sess, cleanup := dialInMemorySessionWithKeepalive(
+			t,
+			15*time.Millisecond,
+			45*time.Millisecond,
+			&replyPongs,
+			nil,
+			nil,
+		)
+		sess.SetSuspended(true)
+		time.Sleep(10 * time.Millisecond)
+
+		closed := make(chan struct{})
+		go func() {
+			cleanup()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: Close() deadlocked while session was suspended", i)
+		}
+		select {
+		case <-sess.Closed():
+		default:
+			t.Fatalf("round %d: session.Closed() not closed after Close()", i)
+		}
+	}
+}
+
+func TestTransportSetSuspendedPropagatesToActiveAndNewSessions(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+	srv := gw.start(t)
+
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{srv.URL},
+		KeepaliveInterval: 20 * time.Millisecond,
+		KeepaliveTimeout:  80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Suspend before first dial -> newly installed session inherits suspended state.
+	tr.SetSuspended(true)
+	if !tr.Suspended() {
+		t.Fatal("expected tr.Suspended() == true")
+	}
+	sess, err := tr.EnsureConnected(t.Context())
+	if err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+	if !sess.Suspended() {
+		t.Fatal("expected newly installed session to inherit Transport suspended state")
+	}
+
+	// Resume propagates to live session.
+	tr.SetSuspended(false)
+	if tr.Suspended() || sess.Suspended() {
+		t.Fatalf("expected resumed transport and session, got tr=%v sess=%v", tr.Suspended(), sess.Suspended())
+	}
+
+	// Re-suspending propagates again.
+	tr.SetSuspended(true)
+	if !sess.Suspended() {
+		t.Fatal("expected active session to become suspended when Transport.SetSuspended(true) is called")
+	}
+}

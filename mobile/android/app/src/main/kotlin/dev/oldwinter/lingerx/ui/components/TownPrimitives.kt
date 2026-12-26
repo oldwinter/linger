@@ -1167,10 +1167,10 @@ fun TownFilterChip(
     ) {
         Row(
             modifier = Modifier
-                .height(32.dp)
+                .heightIn(min = 32.dp)
                 .clip(shape)
                 .background(bg)
-                .padding(horizontal = 11.dp),
+                .padding(horizontal = 11.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {

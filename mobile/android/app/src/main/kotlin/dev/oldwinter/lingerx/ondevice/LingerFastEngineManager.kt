@@ -44,9 +44,16 @@ class LingerFastEngineManager(
     private val bridge: LingerInferNativeBridge = AndroidLingerInferNativeBridge(),
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val htpRuntimeDirProvider: () -> String? = { null },
+    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val thermalProbeTtlMs: Long = ThermalProbeCache.DEFAULT_TTL_MS,
 ) : OnDeviceInferenceEngine {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val thermalProbeCache = ThermalProbeCache(
+        ttlMs = thermalProbeTtlMs,
+        nowMs = nowMsProvider,
+        probe = { hardwareProvider().thermalStatus },
+    )
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "linger-fast-ggml").apply {
             isDaemon = true
@@ -691,7 +698,7 @@ class LingerFastEngineManager(
 
     private fun emitMemoryProtectionHudUpdate(trimStateLabel: String) {
         val listener = hudTelemetryListener.get() ?: return
-        val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+        val thermal = thermalProbeCache.get()
         val base = lastEmittedHud.get() ?: LiveInferenceHudSample(
             phase = if (generating.get()) HudSamplePhase.DECODE else HudSamplePhase.IDLE,
             contextCapacityTokens = loadedContextTokens,
@@ -850,7 +857,7 @@ class LingerFastEngineManager(
             }
 
             override fun onHudSample(sampleJson: String) {
-                val thermal = runCatching { hardwareProvider().thermalStatus }.getOrDefault("nominal")
+                val thermal = thermalProbeCache.get()
                 val parsed = parseHudSample(sampleJson, thermal) ?: return
                 lastHud = parsed
                 lastEmittedHud.set(parsed)

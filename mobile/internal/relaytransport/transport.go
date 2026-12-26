@@ -147,6 +147,7 @@ type Transport struct {
 	upgradeCount          int
 	downgradeCount        int
 	updatedAt             time.Time
+	suspended             bool
 	closed                bool
 }
 
@@ -348,6 +349,31 @@ func (t *Transport) Session() *Session {
 		return nil
 	}
 	return sess
+}
+
+// SetSuspended pauses or resumes keepalive pings on the active Noise_XK session
+// and propagates the state to any session installed while suspended.
+func (t *Transport) SetSuspended(suspended bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.suspended = suspended
+	sess := t.session
+	t.mu.Unlock()
+	if sess != nil {
+		sess.SetSuspended(suspended)
+	}
+}
+
+// Suspended reports whether this transport is currently suspended.
+func (t *Transport) Suspended() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.suspended
 }
 
 // SetPreferredRoute updates the preferred route tier for subsequent dials.
@@ -989,11 +1015,15 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 		t.lastTransition = &evCopy
 	}
 
+	suspended := t.suspended
 	routeCb := t.onRouteChanged
 	eventCb := t.onRouteEvent
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
 
+	if suspended {
+		sess.SetSuspended(true)
+	}
 	if old != nil && old != sess {
 		go func() { _ = old.Close() }()
 	}

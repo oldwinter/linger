@@ -14,7 +14,9 @@ import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import android.provider.Settings
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -88,10 +90,13 @@ import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricLock
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.LockScreenVoicePolicy
 import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.VoiceCallForegroundService
+import dev.oldwinter.lingerx.core.VoiceCallServicePolicy
 import dev.oldwinter.lingerx.core.botWorkspace
 import dev.oldwinter.lingerx.core.canWriteRoom
 import dev.oldwinter.lingerx.core.restricted
@@ -221,6 +226,17 @@ class MainActivity : FragmentActivity() {
             val uxPrefs by viewModel.uxPrefs.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
             val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
+            val hasActiveVoiceCall = VoiceCallServicePolicy.isCallActive(state, voiceState)
+            val allowOverLockScreen = LockScreenVoicePolicy.shouldShowOverLockScreen(
+                hasActiveVoiceCall = hasActiveVoiceCall,
+                isVoiceScreenVisible = state.route is AppRoute.Voice,
+                isBiometricLocked = state.core.biometricLocked,
+                isRestricted = state.restricted,
+            )
+
+            LaunchedEffect(allowOverLockScreen) {
+                applyLockScreenVoiceExposure(allowOverLockScreen)
+            }
 
             LaunchedEffect(osDark) {
                 // Never fall into demo on cold start (#620): an unpaired device
@@ -511,11 +527,30 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (VoiceCallForegroundService.hasValidOpenVoiceIntent(intent)) {
+            viewModel.resumeVoice()
+        }
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
         if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
         else tap.deepLinkUri?.let(viewModel::handleDeepLink)
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
+    }
+
+    private fun applyLockScreenVoiceExposure(allow: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(allow)
+            setTurnScreenOn(allow)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (allow) {
+                window.addFlags(flags)
+            } else {
+                window.clearFlags(flags)
+            }
+        }
     }
 
     override fun onUserInteraction() {

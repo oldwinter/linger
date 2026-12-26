@@ -247,6 +247,8 @@ type AppStore struct {
 	cacheStore           *cache.Store
 	browser              *discovery.Browser
 	browserCancel        context.CancelFunc
+	discoveryWanted      bool
+	discoveryParentCtx   context.Context
 	discovered           []discovery.DiscoveredHost
 	companionStatus      *api.CompanionStatus
 	identity             *api.CurrentIdentity
@@ -1134,19 +1136,51 @@ func (s *AppStore) SetOnline(online bool) {
 	s.notify()
 }
 
-// SetSuspended propagates OS background/sleep transitions to the SSE engine and biometric lock.
+// SetSuspended propagates OS background/sleep transitions to the SSE engine,
+// Noise_XK relay transport keepalives, mDNS discovery browser, and biometric lock.
 func (s *AppStore) SetSuspended(suspended bool) {
+	var (
+		cancelBrowser     context.CancelFunc
+		restartBrowser    *discovery.Browser
+		restartBrowserCtx context.Context
+	)
 	s.mu.Lock()
 	s.suspended = suspended
 	stream := s.stream
 	client := s.client
 	sessCtx := s.connSessionCtx
+	if suspended {
+		cancelBrowser = s.browserCancel
+		s.browserCancel = nil
+	} else if s.discoveryWanted && s.browserCancel == nil && s.browser != nil {
+		parent := s.discoveryParentCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		if parent.Err() == nil {
+			ctx, cancel := context.WithCancel(parent)
+			s.browserCancel = cancel
+			restartBrowser = s.browser
+			restartBrowserCtx = ctx
+		}
+	}
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
+	if cancelBrowser != nil {
+		cancelBrowser()
+	}
+	if restartBrowser != nil {
+		go func() {
+			_ = restartBrowser.Run(restartBrowserCtx)
+		}()
+	}
 	if stream != nil {
 		stream.SetSuspended(suspended)
+	}
+	if client != nil {
+		client.SetSuspended(suspended)
 	}
 	if !suspended && client != nil {
 		if sessCtx == nil {
@@ -1159,9 +1193,15 @@ func (s *AppStore) SetSuspended(suspended bool) {
 }
 
 // StartDiscovery begins LAN mDNS browsing for _linger._tcp.local. hosts.
+// If the app is currently suspended, browsing is deferred until SetSuspended(false).
 func (s *AppStore) StartDiscovery(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	s.mu.Lock()
-	if s.browserCancel != nil {
+	s.discoveryWanted = true
+	s.discoveryParentCtx = parent
+	if s.suspended || s.browserCancel != nil || parent.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -1175,15 +1215,24 @@ func (s *AppStore) StartDiscovery(parent context.Context) {
 	}()
 }
 
-// StopDiscovery stops the background mDNS browser.
+// StopDiscovery stops the background mDNS browser and clears desired discovery state.
 func (s *AppStore) StopDiscovery() {
 	s.mu.Lock()
+	s.discoveryWanted = false
+	s.discoveryParentCtx = nil
 	cancel := s.browserCancel
 	s.browserCancel = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// DiscoveryActive reports whether the mDNS LAN browser is currently running.
+func (s *AppStore) DiscoveryActive() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.browserCancel != nil
 }
 
 // InjectDiscoveredHosts injects hosts into discovery state (used by UI tests and preview harnesses).
@@ -1420,7 +1469,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.phase = PhaseConnecting
 				s.transientError = ""
 				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": pendingCode})
+				suspended := s.suspended
 				s.mu.Unlock()
+				if suspended {
+					client.SetSuspended(true)
+				}
 				s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 				s.notify()
 				connCancel()
@@ -1439,7 +1492,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.client = client
 	s.syncClientRouteLocked(client)
+	suspended := s.suspended
 	s.mu.Unlock()
+	if suspended {
+		client.SetSuspended(true)
+	}
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if asyncAfterPair {

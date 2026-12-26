@@ -130,6 +130,7 @@ fun VoiceScreen(
     onRetry: () -> Unit = {},
     voicePackState: VoicePackUiState = VoicePackUiState(),
     voicePackActions: VoicePackActions = VoicePackActions(),
+    flipMutedHint: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -212,6 +213,7 @@ fun VoiceScreen(
         liveState.phase == VoiceSessionPhase.ERROR ->
             stringResource(R.string.voice_live_status_error)
         liveState.phase == VoiceSessionPhase.CONNECTED -> when {
+            liveState.muted && flipMutedHint -> stringResource(R.string.voice_flip_muted_status)
             liveState.muted -> stringResource(R.string.voice_status_muted)
             liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
             liveState.localSpeaking -> stringResource(R.string.voice_live_status_you_speaking)

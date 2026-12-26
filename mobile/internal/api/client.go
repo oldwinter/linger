@@ -534,6 +534,21 @@ func (c *Client) CloseIdleConnections() {
 	c.transport.CloseIdleConnections()
 }
 
+// SetSuspended propagates OS background/sleep transitions to the underlying
+// Noise_XK relay transport (pausing keepalive wakeups) and drops idle HTTP
+// connections while suspended.
+func (c *Client) SetSuspended(suspended bool) {
+	if c == nil {
+		return
+	}
+	if c.relayTransport != nil {
+		c.relayTransport.SetSuspended(suspended)
+	}
+	if suspended && c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+}
+
 // Close releases idle HTTP connections and terminates any live Noise_XK Relay session.
 func (c *Client) Close() error {
 	if c == nil {
