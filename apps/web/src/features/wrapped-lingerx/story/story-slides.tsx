@@ -185,8 +185,11 @@ function AnimatedCount({
 }) {
   const spanRef = useRef<HTMLSpanElement>(null);
   const fmtRef = useRef(fmt);
-  fmtRef.current = fmt;
   const initial = prefersReducedMotion() || privacy ? to : 0;
+
+  useEffect(() => {
+    fmtRef.current = fmt;
+  }, [fmt]);
 
   useEffect(() => {
     const el = spanRef.current;
@@ -3242,6 +3245,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-finale-close"
+              data-voice-close
               onClick={onClose}
               type="button"
             >
@@ -3256,6 +3260,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-copy-png"
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => void handleCopy()}
               type="button"
@@ -3266,6 +3271,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-save-png"
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => void handleSave()}
               type="button"
@@ -3289,6 +3295,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-finale-close"
+              data-voice-close
               onClick={onClose}
               type="button"
             >
@@ -3297,6 +3304,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-copy-png"
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => void handleCopy()}
               type="button"
@@ -3307,6 +3315,7 @@ export function HorizonCardStage({
             <button
               className="lxw-h-pill-btn"
               data-testid="wrapped-story-save-png"
+              data-voice-risk="never"
               disabled={busy}
               onClick={() => void handleSave()}
               type="button"
