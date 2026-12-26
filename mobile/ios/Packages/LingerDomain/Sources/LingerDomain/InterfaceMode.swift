@@ -241,6 +241,11 @@ public extension CoreScopeDTO {
     }
 
     func draftTarget(owner: String) -> String {
+        // A saved profile ID can be reused for another endpoint. A new visit
+        // to the same partition must still recover drafts while offline.
+        if !demoMode, let workspaceScope, !workspaceScope.isEmpty {
+            return localKey("workspace", workspaceScope, owner)
+        }
         let hostId = activeHost?.id ?? ""
         let resolvedTenant: String
         if let tid = tenantId, !tid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
