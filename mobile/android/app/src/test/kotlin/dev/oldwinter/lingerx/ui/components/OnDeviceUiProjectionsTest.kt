@@ -1,0 +1,704 @@
+package dev.oldwinter.lingerx.ui.components
+
+import dev.oldwinter.lingerx.core.InterfaceMode
+import dev.oldwinter.lingerx.core.NativePackInstallSource
+import dev.oldwinter.lingerx.core.NativePackPhase
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
+import dev.oldwinter.lingerx.ondevice.DeviceHardwareProfile
+import dev.oldwinter.lingerx.ondevice.DownloadPhase
+import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
+import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
+import dev.oldwinter.lingerx.ondevice.HudSamplePhase
+import dev.oldwinter.lingerx.ondevice.LiveInferenceHudSample
+import dev.oldwinter.lingerx.ondevice.LocalChatMessage
+import dev.oldwinter.lingerx.ondevice.LocalChatSession
+import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
+import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
+import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
+import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
+import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
+import dev.oldwinter.lingerx.ondevice.OnDeviceSettingsConfig
+import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
+import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.file.Files
+import javax.xml.parsers.DocumentBuilderFactory
+
+class OnDeviceUiProjectionsTest {
+
+    private fun gib(count: Long): Long = count * 1024L * 1024L * 1024L
+
+    private fun parseStringsXml(relativePath: String): Map<String, String> {
+        val candidates = listOf(
+            File(relativePath),
+            File("app/$relativePath"),
+            File("mobile/android/app/$relativePath"),
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate $relativePath from cwd=${File(".").absolutePath}")
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val nodes = doc.getElementsByTagName("string")
+        val result = LinkedHashMap<String, String>()
+        for (i in 0 until nodes.length) {
+            val el = nodes.item(i)
+            val name = el.attributes?.getNamedItem("name")?.nodeValue ?: continue
+            result[name] = el.textContent.orEmpty()
+        }
+        return result
+    }
+
+    @Test
+    fun `Simple mode strings across EN and zh-rCN contain zero forbidden geek jargon and zero legacy mode names`() {
+        val enStrings = parseStringsXml("src/main/res/values/strings_ondevice.xml")
+        val zhStrings = parseStringsXml("src/main/res/values-zh-rCN/strings_ondevice.xml")
+
+        val simpleModeKeys = listOf(
+            // Hardware Health Card (Simple)
+            "ondevice_hw_card_title",
+            "ondevice_hw_tier_flagship",
+            "ondevice_hw_tier_high_mem",
+            "ondevice_hw_tier_standard",
+            "ondevice_hw_tier_constrained",
+            "ondevice_hw_simple_line1_flagship",
+            "ondevice_hw_simple_line1_high_mem",
+            "ondevice_hw_simple_line1_standard",
+            "ondevice_hw_simple_line1_constrained",
+            "ondevice_hw_simple_line2_storage",
+            "ondevice_hw_simple_line2_thermal",
+            "ondevice_hw_simple_pack_cta",
+            "ondevice_hw_simple_pack_ready",
+            "ondevice_hw_simple_pack_busy",
+            "ondevice_hw_simple_pack_install_ready",
+            "ondevice_hw_simple_pack_permission",
+            "ondevice_hw_simple_pack_retry",
+            // Model Center (Simple)
+            "ondevice_filter_fits",
+            "ondevice_filter_all",
+            "ondevice_scenario_fast_light",
+            "ondevice_scenario_vision_ocr",
+            "ondevice_scenario_flagship",
+            "ondevice_scenario_ultra_35b",
+            "ondevice_fluency_silky",
+            "ondevice_fluency_smooth",
+            "ondevice_fluency_usable",
+            "ondevice_fluency_slow",
+            "ondevice_fluency_too_large",
+            "ondevice_fidelity_high_pick",
+            "ondevice_fidelity_multimodal_pick",
+            "ondevice_fidelity_ultra_preview",
+            "ondevice_fidelity_imported",
+            "ondevice_more_versions_show",
+            "ondevice_more_versions_hide",
+            "ondevice_model_simple_meta_fmt",
+            "ondevice_model_simple_vision_meta_fmt",
+            "ondevice_model_35b_12gb_simple_note",
+            "ondevice_model_35b_8gb_simple_note",
+            "ondevice_model_phase2_simple_note",
+            "ondevice_dl_stage_weights",
+            "ondevice_dl_stage_verifying",
+            "ondevice_dl_stage_ready",
+            "ondevice_dl_simple_progress_fmt",
+            "ondevice_dl_simple_eta_fmt",
+            "ondevice_dl_checksum_failed_simple",
+            "ondevice_dl_failed_simple",
+            "ondevice_dl_cancel_confirm_title",
+            "ondevice_dl_cancel_confirm_body",
+            "ondevice_dl_cancel_confirm_btn",
+            // Preflight (Simple)
+            "ondevice_preflight_title",
+            "ondevice_preflight_subtitle",
+            "ondevice_preflight_checking",
+            "ondevice_preflight_storage_title",
+            "ondevice_preflight_speed_title_simple",
+            "ondevice_preflight_speed_fast_simple",
+            "ondevice_preflight_speed_moderate_simple",
+            "ondevice_preflight_speed_untested_simple",
+            "ondevice_preflight_power_title",
+            "ondevice_preflight_power_ok",
+            "ondevice_preflight_battery_low_fmt",
+            "ondevice_preflight_thermal_hot",
+            "ondevice_preflight_ram_warn_title",
+            "ondevice_preflight_ram_warn_simple",
+            "ondevice_preflight_network_title",
+            "ondevice_preflight_network_wifi",
+            "ondevice_preflight_network_metered",
+            "ondevice_preflight_network_blocked",
+            // Live HUD & Load Stages (Simple)
+            "ondevice_hud_simple_offline",
+            "ondevice_hud_simple_thermal",
+            "ondevice_hud_simple_loading",
+            "ondevice_hud_simple_generating",
+            "ondevice_hud_simple_no_model",
+            "ondevice_load_stage_reading",
+            "ondevice_load_stage_accel",
+            "ondevice_load_stage_memory",
+            "ondevice_chat_metrics_simple_done",
+            "ondevice_chat_empty_simple_ready_tip",
+            "ondevice_chat_empty_simple_import_btn",
+            "ondevice_chat_source_switch_stopped",
+            // Composer Thinking & VLM (Simple)
+            "ondevice_thinking_capsule_prefix",
+            "ondevice_thinking_off",
+            "ondevice_thinking_light",
+            "ondevice_thinking_standard",
+            "ondevice_thinking_deep",
+            "ondevice_vlm_res_256",
+            "ondevice_vlm_res_512",
+            "ondevice_vlm_res_1024",
+            "ondevice_vlm_res_label",
+            "ondevice_vlm_image_copy_error",
+            "ondevice_vlm_image_too_large",
+            "ondevice_vlm_image_invalid",
+            // Boundary & Status Notice
+            "ondevice_boundary_note",
+            "ondevice_status_notice_storage_simple",
+            "ondevice_edge_card_sub",
+            "ondevice_edge_boundary_badge",
+        )
+
+        for (key in simpleModeKeys) {
+            val enVal = enStrings[key]
+            val zhVal = zhStrings[key]
+            assertNotNull("Missing EN key $key", enVal)
+            assertNotNull("Missing ZH key $key", zhVal)
+            val enHits = OnDeviceUiProjections.findForbiddenSimpleJargon(enVal!!)
+            val zhHits = OnDeviceUiProjections.findForbiddenSimpleJargon(zhVal!!)
+            assertTrue("EN Simple key '$key' leaked jargon $enHits in: $enVal", enHits.isEmpty())
+            assertTrue("ZH Simple key '$key' leaked jargon $zhHits in: $zhVal", zhHits.isEmpty())
+        }
+
+        // Verify sanitized model names leak ZERO technical jargon in Simple mode.
+        for (model in OnDeviceModelCatalog.curatedModels) {
+            val simpleName = OnDeviceUiProjections.sanitizeSimpleModelName(model.displayName)
+            val hits = OnDeviceUiProjections.findForbiddenSimpleJargon(simpleName)
+            assertTrue("Sanitized name '$simpleName' leaked jargon $hits", hits.isEmpty())
+        }
+
+        // Verify neither locale hardcodes legacy Chinese mode labels.
+        val legacyModeNames = listOf("\u6781\u7B80\u6A21\u5F0F", "\u4E13\u5BB6\u6A21\u5F0F")
+        for ((k, v) in enStrings + zhStrings) {
+            for (legacy in legacyModeNames) {
+                assertFalse("Key '$k' must not hardcode legacy mode label '$legacy'", v.contains(legacy))
+            }
+        }
+    }
+
+    @Test
+    fun `Hardware health card projects flagship Dimensity, Vulkan fallback, and API below 29 accurately`() {
+        val flagshipHw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(9),
+            socModel = "MT6993",
+            isMediaTek = true,
+            isDimensityFlagship = true,
+            dimensityTier = "9500",
+            hasSme2 = true,
+            hasI8mm = true,
+            hasDotProd = true,
+            vulkanSupported = true,
+            vulkanBlacklisted = false,
+            totalStorageBytes = gib(512),
+            availableStorageBytes = gib(180),
+            ufsSequentialReadMbPerSec = 3850.0,
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val notInstalledPack = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        val proj = OnDeviceUiProjections.projectHardwareHealth(flagshipHw, notInstalledPack)
+        assertEquals(OnDeviceUiProjections.HardwareHealthTier.FLAGSHIP, proj.tier)
+        assertEquals("Dimensity 9500", proj.socDisplayLabel)
+        assertEquals(listOf("Vulkan", "SME2", "i8mm", "dotprod"), proj.isaBadges)
+        assertEquals(OnDeviceUiProjections.UfsSpeedTier.FAST_UFS4, proj.ufsTier)
+        assertTrue(proj.showInferPackCtaInSimple)
+        assertFalse(proj.vulkanSafeFallbackNotice)
+        assertFalse(proj.apiBelowMinNotice)
+
+        val installedPack = notInstalledPack.copy(
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+        )
+        val readyProj = OnDeviceUiProjections.projectHardwareHealth(flagshipHw, installedPack)
+        assertTrue(readyProj.inferPackReady)
+        assertFalse(readyProj.showInferPackCtaInSimple)
+
+        val fallbackHw = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            socModel = "SM8850",
+            isQualcomm = true,
+            isSnapdragonFlagship = true,
+            hexagonHtpGeneration = "v81",
+            vulkanSupported = true,
+            vulkanBlacklisted = true,
+            androidApiLevel = 28,
+            supportsFastGgmlEngine = false,
+        )
+        val fallbackProj = OnDeviceUiProjections.projectHardwareHealth(fallbackHw, notInstalledPack)
+        assertTrue(fallbackProj.vulkanSafeFallbackNotice)
+        assertTrue(fallbackProj.apiBelowMinNotice)
+        assertFalse(fallbackProj.showInferPackCtaInSimple)
+        assertTrue(fallbackProj.isaBadges.contains("Vulkan Safe"))
+        assertTrue(fallbackProj.isaBadges.contains("HTP v81"))
+    }
+
+    @Test
+    fun `5-tier fluency and Q4-first honesty behave accurately across 8GB, 12GB, and 16GB devices`() {
+        val spark4b = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+        val minicpmV = OnDeviceModelCatalog.findById("minicpm-v-4.7-1b-q4km")!!
+        val minicpm5 = OnDeviceModelCatalog.findById("minicpm5-15b-a2.5b-q4")!!
+        val qwen35b = OnDeviceModelCatalog.findById("qwen4-35b-a3b-q4")!!
+
+        val phone8Gb = DeviceHardwareProfile(totalRamBytes = gib(8), availableRamBytes = gib(4))
+        val phone12Gb = DeviceHardwareProfile(totalRamBytes = gib(12), availableRamBytes = gib(6))
+        val phone16Gb = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            ufsSequentialReadMbPerSec = 3600.0,
+        )
+
+        // 8 GB phone: Spark 4B & MiniCPM-V fit; 35B Q4 is TOO_LARGE and explicitly blocked.
+        val card8Spark = OnDeviceUiProjections.projectModelCard(spark4b, phone8Gb)
+        val card8Vlm = OnDeviceUiProjections.projectModelCard(minicpmV, phone8Gb)
+        val card8Qwen35 = OnDeviceUiProjections.projectModelCard(qwen35b, phone8Gb)
+        assertTrue(card8Spark.fitsThisPhone)
+        assertTrue(card8Vlm.fitsThisPhone)
+        assertEquals(OnDeviceUiProjections.FluencyTier.TOO_LARGE, card8Qwen35.fluency)
+        assertTrue(card8Qwen35.blockOnLowRam8Gb)
+        assertFalse(card8Qwen35.show12GbElasticStreamingNotice)
+
+        // 12 GB phone: 35B Q4 stays Q4 with honest ~33-36 GB / >=40 GB notice and 12 GB streaming window.
+        val card12Mini15 = OnDeviceUiProjections.projectModelCard(minicpm5, phone12Gb)
+        val card12Qwen35 = OnDeviceUiProjections.projectModelCard(qwen35b, phone12Gb)
+        assertEquals(OnDeviceUiProjections.FluencyTier.USABLE, card12Mini15.fluency)
+        assertEquals(OnDeviceUiProjections.FluencyTier.SLOW, card12Qwen35.fluency)
+        assertTrue(card12Qwen35.show12GbElasticStreamingNotice)
+        assertEquals("~33–36 GB", card12Qwen35.expectedStorageSummaryGb)
+        assertEquals(40, card12Qwen35.recommendedFreeStorageGb)
+
+        // 16 GB flagship + fast UFS: 35B Q4 is SMOOTH.
+        val card16Qwen35 = OnDeviceUiProjections.projectModelCard(qwen35b, phone16Gb)
+        assertEquals(OnDeviceUiProjections.FluencyTier.SMOOTH, card16Qwen35.fluency)
+        assertFalse(card16Qwen35.show12GbElasticStreamingNotice)
+        assertFalse(card16Qwen35.blockOnLowRam8Gb)
+
+        // Simple mode hides secondary variants behind disclosure while showing primary Q4 recommendations.
+        val simpleDefault = OnDeviceUiProjections.filterAndGroupModels(
+            models = OnDeviceModelCatalog.curatedModels,
+            hardware = phone12Gb,
+            filter = OnDeviceUiProjections.ModelCatalogFilter.FITS_PHONE,
+            showSecondaryInSimple = false,
+            interfaceMode = InterfaceMode.SIMPLE,
+        ).flatMap { it.second }
+        assertTrue(simpleDefault.any { it.spec.id == "spark-x2.6-4b-q4km" })
+        assertTrue(simpleDefault.any { it.spec.id == "minicpm-v-4.7-1b-q4km" })
+        assertTrue(simpleDefault.none { it.isSecondaryVariant })
+        assertTrue(simpleDefault.all { it.fitsThisPhone })
+        val fits8Gb = OnDeviceUiProjections.filterAndGroupModels(
+            models = OnDeviceModelCatalog.curatedModels,
+            hardware = phone8Gb,
+            filter = OnDeviceUiProjections.ModelCatalogFilter.FITS_PHONE,
+            showSecondaryInSimple = false,
+            interfaceMode = InterfaceMode.SIMPLE,
+        ).flatMap { it.second }
+        assertTrue("8 GB Fits-this-phone must exclude TOO_LARGE 35B model", fits8Gb.none { it.spec.id == "qwen4-35b-a3b-q4" })
+        assertTrue(
+            OnDeviceUiProjections.countHiddenSecondaryModels(
+                OnDeviceModelCatalog.curatedModels,
+                phone12Gb,
+                OnDeviceUiProjections.ModelCatalogFilter.FITS_PHONE,
+            ) > 0,
+        )
+    }
+
+    @Test
+    fun `Download progress and 3-part preflight projections classify stages, checksum errors, and guardrails`() {
+        val downloading = ModelDownloadProgress(
+            modelId = "minicpm-v-4.7-1b-q4km",
+            phase = DownloadPhase.DOWNLOADING,
+            downloadedBytes = 850L * 1024L * 1024L,
+            totalBytes = 1700L * 1024L * 1024L,
+            bytesPerSecond = 25L * 1024L * 1024L,
+            etaSeconds = 34L,
+            completedArtifactCount = 0,
+            totalArtifactCount = 2,
+            verifyingChecksum = false,
+        )
+        val dlProj = OnDeviceUiProjections.projectDownloadProgress(downloading)
+        assertEquals(OnDeviceUiProjections.DownloadStageKind.DOWNLOADING_WEIGHTS, dlProj.stage)
+        assertEquals(1, dlProj.activeArtifactIndex)
+        assertEquals(2, dlProj.totalArtifacts)
+        assertEquals(50, dlProj.percent)
+        assertEquals("34s", dlProj.etaLabel)
+        assertEquals("25 MB/s", dlProj.expertSpeedLabel)
+
+        val verifying = downloading.copy(verifyingChecksum = true)
+        assertEquals(
+            OnDeviceUiProjections.DownloadStageKind.VERIFYING_INTEGRITY,
+            OnDeviceUiProjections.projectDownloadProgress(verifying).stage,
+        )
+
+        val checksumErr = ModelDownloadProgress(
+            modelId = "spark-x2.6-4b-q4km",
+            phase = DownloadPhase.FAILED,
+            errorMessage = "SHA-256 verification failed; purged corrupt file",
+        )
+        val errProj = OnDeviceUiProjections.projectDownloadProgress(checksumErr)
+        assertEquals(OnDeviceUiProjections.DownloadStageKind.FAILED_CHECKSUM, errProj.stage)
+        assertTrue(errProj.isChecksumFailure)
+
+        val preflightResult = DownloadPreflightResult(
+            allowed = false,
+            requiredFreeBytes = gib(8),
+            availableFreeBytes = gib(20),
+            blockReason = "Wi-Fi-only downloads enabled",
+            ufsAdvisory = "Below 2500 MB/s",
+        )
+        val preflightProj = OnDeviceUiProjections.projectPreflight(
+            result = preflightResult,
+            hardware = DeviceHardwareProfile(ufsSequentialReadMbPerSec = 1600.0),
+            isMeteredNetwork = true,
+            wifiOnlyEnabled = true,
+        )
+        assertTrue(preflightProj.storageOk)
+        assertEquals(OnDeviceUiProjections.UfsSpeedTier.GOOD_UFS3, preflightProj.ufsTier)
+        assertTrue(preflightProj.isMeteredNetwork)
+        assertTrue(preflightProj.wifiOnlyEnabled)
+        assertFalse(preflightProj.allowed)
+    }
+
+    @Test
+    fun `Live HUD projections format real-time samples, idle metrics fallback, thermal pacing, and staged load`() {
+        val hwWarm = DeviceHardwareProfile(
+            totalRamBytes = gib(12),
+            availableRamBytes = gib(6),
+            thermalStatus = "fair",
+            vulkanSupported = true,
+            hasSme2 = true,
+        )
+        val liveState = OnDeviceUiState(
+            hardware = hwWarm,
+            loadedModelId = "spark-x2.6-4b-q4km",
+            activeEngineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            activeBackendLabel = "Vulkan + SME2",
+            liveHud = LiveInferenceHudSample(
+                phase = HudSamplePhase.DECODE,
+                ttftMs = 420L,
+                prefillTokPerSec = 285.4,
+                decodeTokPerSec = 26.8,
+                promptTokens = 512,
+                generatedTokens = 128,
+                contextCapacityTokens = 8192,
+                rssMb = 3680,
+                kvCacheMb = 320,
+                activeBackendDetail = "Vulkan + SME2",
+                thermalStatus = "fair",
+                flashMoeCacheHitRate = 0.87,
+            ),
+        )
+
+        // Simple mode detects warm thermal state and shows auto-pacing reassurance.
+        assertEquals(
+            OnDeviceUiProjections.LiveHudSimpleStatus.THERMAL_PACING,
+            OnDeviceUiProjections.projectLiveHudSimple(liveState),
+        )
+
+        // Expert mode exposes exact tabular telemetry & MoE hit-rate %.
+        val expert = OnDeviceUiProjections.projectLiveHudExpert(liveState)
+        assertEquals("0.42s", expert.ttftLabel)
+        assertEquals("285.4", expert.prefillTokSecLabel)
+        assertEquals("26.8", expert.decodeTokSecLabel)
+        assertEquals("Vulkan + SME2", expert.backendPill)
+        assertEquals(3680, expert.rssMb)
+        assertEquals(320, expert.kvCacheMb)
+        assertEquals(640, expert.contextUsedTokens)
+        assertEquals(8192, expert.contextCapacityTokens)
+        assertEquals(87, expert.flashMoeHitRatePct)
+        assertTrue(expert.hasTelemetrySample)
+
+        // Idle fallback to last assistant message metrics when liveHud is null.
+        val idleSession = LocalChatSession(
+            id = "local_chat_1",
+            title = "Test",
+            createdAtMs = 1L,
+            updatedAtMs = 2L,
+            messages = listOf(
+                LocalChatMessage(
+                    id = "a1",
+                    role = "assistant",
+                    content = "Hello",
+                    metrics = LocalInferenceMetrics(
+                        ttftMs = 310L,
+                        prefillTokensPerSecond = 210.0,
+                        tokensPerSecond = 22.5,
+                        rssMb = 3100,
+                        kvCacheMb = 240,
+                        backendLabel = "LiteRT GPU",
+                    ),
+                ),
+            ),
+        )
+        val idleState = OnDeviceUiState(
+            hardware = DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal"),
+            loadedModelId = "spark-x2.6-4b-q4km",
+            sessions = listOf(idleSession),
+            activeSessionId = "local_chat_1",
+            liveHud = null,
+        )
+        val idleExpert = OnDeviceUiProjections.projectLiveHudExpert(idleState)
+        assertEquals("0.31s", idleExpert.ttftLabel)
+        assertEquals("210.0", idleExpert.prefillTokSecLabel)
+        assertEquals("22.5", idleExpert.decodeTokSecLabel)
+        assertEquals("LiteRT GPU", idleExpert.backendPill)
+        assertNull(idleExpert.flashMoeHitRatePct)
+
+        // Staged model load progression.
+        assertEquals(OnDeviceUiProjections.ModelLoadStage.READING_WEIGHTS, OnDeviceUiProjections.resolveLoadStage(200L))
+        assertEquals(OnDeviceUiProjections.ModelLoadStage.INITIALIZING_ACCELERATOR, OnDeviceUiProjections.resolveLoadStage(1800L))
+        assertEquals(OnDeviceUiProjections.ModelLoadStage.PREPARING_MEMORY, OnDeviceUiProjections.resolveLoadStage(3200L))
+    }
+
+    @Test
+    fun `Thinking depth and VLM vision visibility and resolution tiers map cleanly to B2 contracts`() {
+        val visionState = OnDeviceUiState(
+            config = OnDeviceSettingsConfig(
+                activeSource = LocalExecutionSource.ON_DEVICE_LITERT,
+                selectedModelId = "minicpm-v-4.7-1b-q4km",
+                thinkingEffort = ThinkingEffort.HIGH,
+                visionResolution = 1024,
+            ),
+        )
+        assertTrue(OnDeviceUiProjections.activeModelSupportsVision(visionState))
+        assertFalse(OnDeviceUiProjections.activeModelSupportsThinking(visionState))
+        assertEquals(ThinkingEffort.HIGH, OnDeviceUiProjections.resolveEffectiveThinkingEffort(visionState))
+
+        val sparkState = OnDeviceUiState(
+            config = OnDeviceSettingsConfig(
+                activeSource = LocalExecutionSource.ON_DEVICE_LITERT,
+                selectedModelId = "spark-x2.6-4b-q4km",
+                thinkingEffort = ThinkingEffort.LOW,
+            ),
+        )
+        assertFalse(OnDeviceUiProjections.activeModelSupportsVision(sparkState))
+        assertTrue(OnDeviceUiProjections.activeModelSupportsThinking(sparkState))
+        assertEquals(ThinkingEffort.LOW, OnDeviceUiProjections.resolveEffectiveThinkingEffort(sparkState))
+
+        val serverState = visionState.copy(
+            config = visionState.config.copy(activeSource = LocalExecutionSource.LOCAL_OPENAI_SERVER),
+        )
+        assertFalse(OnDeviceUiProjections.activeModelSupportsVision(serverState))
+        assertFalse(OnDeviceUiProjections.activeModelSupportsThinking(serverState))
+
+        // Resolution tier normalization (256 / 512 / 1024)
+        assertEquals(
+            OnDeviceUiProjections.VisionResolutionTier.STANDARD_256,
+            OnDeviceUiProjections.VisionResolutionTier.fromEdge(256),
+        )
+        assertEquals(
+            OnDeviceUiProjections.VisionResolutionTier.BALANCED_512,
+            OnDeviceUiProjections.VisionResolutionTier.fromEdge(512),
+        )
+        assertEquals(
+            OnDeviceUiProjections.VisionResolutionTier.HD_OCR_1024,
+            OnDeviceUiProjections.VisionResolutionTier.fromEdge(1024),
+        )
+
+        // Legacy enableThinking fallback
+        val legacyOff = OnDeviceUiState(
+            config = OnDeviceSettingsConfig(enableThinking = false, thinkingEffort = null),
+        )
+        val legacyOn = OnDeviceUiState(
+            config = OnDeviceSettingsConfig(enableThinking = true, thinkingEffort = null),
+        )
+        assertEquals(ThinkingEffort.NONE, OnDeviceUiProjections.resolveEffectiveThinkingEffort(legacyOff))
+        assertEquals(ThinkingEffort.MEDIUM, OnDeviceUiProjections.resolveEffectiveThinkingEffort(legacyOn))
+    }
+
+    @Test
+    fun `copyStreamToLocalImageCache enforces 16MiB bound, non-empty, valid bounds, and cleans temp files on failure`() {
+        val dir = Files.createTempDirectory("linger-vlm-img-test").toFile()
+        try {
+            // 1. Oversize stream (> cap) is aborted and temp file is deleted.
+            val overLimitBytes = ByteArray(1024 + 64) { 0x42 }
+            val tooLarge = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(overLimitBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/jpeg",
+                maxEdge = 512,
+                maxBytes = 1024L,
+                boundsDecoder = { 640 to 480 },
+            )
+            assertEquals(PickedImageCopyResult.TooLarge, tooLarge)
+            assertEquals("Oversize failure must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+            assertEquals(16L * 1024L * 1024L, MAX_PICKED_IMAGE_BYTES)
+
+            // 2. Zero-byte stream is rejected and temp file is deleted.
+            val emptyRes = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(ByteArray(0)),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 512,
+                boundsDecoder = { 640 to 480 },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, emptyRes)
+            assertEquals("Empty stream failure must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+
+            // 3. Invalid/non-image file (zero or null bounds) is rejected and temp file is deleted.
+            val bogusBytes = "not a real image".toByteArray()
+            val badBounds = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(bogusBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { null },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, badBounds)
+            assertEquals("Invalid image bounds must leave 0 temp files", 0, dir.listFiles()?.size ?: 0)
+
+            val zeroBounds = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(bogusBytes),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { 0 to 0 },
+            )
+            assertEquals(PickedImageCopyResult.InvalidImage, zeroBounds)
+            assertEquals(0, dir.listFiles()?.size ?: 0)
+
+            // 4. Valid image succeeds and preserves cached file.
+            val validPayload = ByteArray(256) { (it % 127).toByte() }
+            val ok = copyStreamToLocalImageCache(
+                input = ByteArrayInputStream(validPayload),
+                cacheImagesDir = dir,
+                mimeType = "image/png",
+                maxEdge = 1024,
+                boundsDecoder = { 1024 to 768 },
+            )
+            assertTrue("Expected Success, got $ok", ok is PickedImageCopyResult.Success)
+            val saved = File((ok as PickedImageCopyResult.Success).attachment.path)
+            assertTrue(saved.isFile)
+            assertEquals(256L, saved.length())
+            assertEquals("image/png", ok.attachment.mimeType)
+            assertEquals(1024, ok.attachment.maxEdge)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `VLM attachment eviction and vision-loss cleanup delete unsent temp files while preserving history`() {
+        val dir = Files.createTempDirectory("linger-vlm-evict-test").toFile()
+        try {
+            val files = (1..5).map { idx ->
+                File(dir, "img_$idx.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            }
+            val atts = files.map { LocalImageAttachment(path = it.absolutePath, mimeType = "image/jpeg", maxEdge = 512) }
+
+            // Mark img_1 as referenced in persisted chat history so cleanup must never delete it.
+            val historySessions = listOf(
+                LocalChatSession(
+                    id = "local_chat_h1",
+                    title = "History",
+                    createdAtMs = 1L,
+                    updatedAtMs = 2L,
+                    messages = listOf(
+                        LocalChatMessage(
+                            id = "u1",
+                            role = "user",
+                            content = "Saved",
+                            imageAttachments = listOf(atts[0]),
+                        ),
+                    ),
+                ),
+            )
+            val referenced = OnDeviceUiProjections.collectReferencedHistoryImagePaths(historySessions)
+
+            // Append 5th image over 4-image cap -> img_1 is evicted from pending list, but kept on disk because in history.
+            val (retained1, evicted1) = OnDeviceUiProjections.appendPendingAttachmentBounded(
+                current = atts.take(4),
+                added = atts[4],
+                maxCount = 4,
+            )
+            assertEquals(4, retained1.size)
+            assertEquals(listOf(atts[0]), evicted1)
+            OnDeviceUiProjections.deleteUnreferencedCachedImages(evicted1, referenced, retained1.map { it.path }.toSet())
+            assertTrue("History-referenced image must not be deleted", files[0].exists())
+
+            // Now clear all remaining unsent images (simulating switch to non-vision model) -> img_2..img_5 deleted!
+            val deleted = OnDeviceUiProjections.deleteUnreferencedCachedImages(retained1, referenced)
+            assertEquals(4, deleted)
+            assertTrue("History image remains intact", files[0].exists())
+            for (i in 1..4) {
+                assertFalse("Unsent temp file img_${i + 1} must be deleted", files[i].exists())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Preflight projection gates one-time cellular override on battery thermal storage and flags TOO_LARGE RAM`() {
+        val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+        val phone4Gb = DeviceHardwareProfile(
+            totalRamBytes = gib(4),
+            availableRamBytes = gib(2),
+            batteryPercent = 10,
+            charging = false,
+            thermalStatus = "nominal",
+        )
+        // Metered + Wi-Fi-only + low battery -> cellular override MUST be disabled!
+        val blockedResult = DownloadPreflightResult(
+            allowed = false,
+            requiredFreeBytes = gib(6),
+            availableFreeBytes = gib(20),
+            blockReason = "Battery is low (10%)",
+            storageOk = true,
+            wifiBlocked = true,
+            batteryOk = false,
+            thermalOk = true,
+        )
+        val blockedProj = OnDeviceUiProjections.projectPreflight(
+            result = blockedResult,
+            hardware = phone4Gb,
+            isMeteredNetwork = true,
+            wifiOnlyEnabled = true,
+            spec = spark,
+        )
+        assertFalse("Cellular override must stay disabled when battery guard fails", blockedProj.canOverrideMeteredOnce)
+        assertTrue("4 GB phone must trigger TOO_LARGE RAM advisory for Spark 4B", blockedProj.isTooLargeForRam)
+
+        // Metered + Wi-Fi-only only (storage, battery, thermal all OK) -> one-time cellular override allowed!
+        val wifiOnlyBlocked = DownloadPreflightResult(
+            allowed = false,
+            requiredFreeBytes = gib(6),
+            availableFreeBytes = gib(20),
+            blockReason = "Wi-Fi-only downloads enabled",
+            storageOk = true,
+            wifiBlocked = true,
+            batteryOk = true,
+            thermalOk = true,
+        )
+        val okOverrideProj = OnDeviceUiProjections.projectPreflight(
+            result = wifiOnlyBlocked,
+            hardware = DeviceHardwareProfile(totalRamBytes = gib(12), batteryPercent = 80, thermalStatus = "nominal"),
+            isMeteredNetwork = true,
+            wifiOnlyEnabled = true,
+            spec = spark,
+        )
+        assertTrue(okOverrideProj.canOverrideMeteredOnce)
+        assertFalse(okOverrideProj.isTooLargeForRam)
+
+        // P3-1 statusNotice jargon detection
+        assertTrue(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Storage speed 900 MB/s below 2500 MB/s for MoE"))
+        assertFalse(OnDeviceUiProjections.statusNoticeContainsTechnicalJargon("Ready to chat offline"))
+    }
+}

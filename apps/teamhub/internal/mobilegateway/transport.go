@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,6 +282,9 @@ func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([
 	if idle > 0 && idle < pongTimeout {
 		pongTimeout = idle
 	}
+	// The spare becomes an active wire after its first frame. Restore its
+	// asynchronous Ping handler when the idle read ends.
+	activePing := w.conn.PingHandler()
 	w.conn.SetPingHandler(func(data string) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -294,7 +296,7 @@ func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([
 		}
 		return err
 	})
-	defer w.conn.SetPingHandler(nil)
+	defer w.conn.SetPingHandler(activePing)
 
 	afterDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -511,74 +513,9 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 	}
 }
 
-var virtualNonLanInterfacePrefixes = []string{
-	"utun",
-	"tun",
-	"tap",
-	"awdl",
-	"llw",
-	"bridge",
-	"br-",
-	"anpi",
-	"docker",
-	"veth",
-	"virbr",
-	"vmnet",
-	"vmenet",
-	"vboxnet",
-	"cni",
-	"podman",
-	"tailscale",
-	"wg",
-}
-
-func isVirtualOrNonLanInterface(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, prefix := range virtualNonLanInterfacePrefixes {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 type namedInterfaceAddr struct {
 	ifaceName string
 	addr      net.Addr
-}
-
-// lanURLs lists ws:// origins on every direct IPv4 address of this machine:
-// RFC 1918 LAN addresses on physical interfaces first, then RFC 6598
-// shared/overlay addresses (100.64.0.0/10, such as Tailscale).
-func lanURLs(port int) []string {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return []string{}
-	}
-	var named []namedInterfaceAddr
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		ifaceAddrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range ifaceAddrs {
-			named = append(named, namedInterfaceAddr{ifaceName: iface.Name, addr: addr})
-		}
-	}
-	return directURLsFromNamedAddrs(named, port)
-}
-
-func isCGNATIPv4(ip net.IP) bool {
-	ip4 := ip.To4()
-	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
-}
-
-func isBenchmarkOrProxyTunIPv4(ip net.IP) bool {
-	ip4 := ip.To4()
-	return ip4 != nil && ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
 }
 
 func directURLsFromAddrs(addrs []net.Addr, port int) []string {
@@ -590,71 +527,14 @@ func directURLsFromAddrs(addrs []net.Addr, port int) []string {
 }
 
 func directURLsFromNamedAddrs(addrs []namedInterfaceAddr, port int) []string {
-	lan := []string{}
-	overlay := []string{}
-	seen := map[string]struct{}{}
-	portStr := strconv.Itoa(port)
-	for _, entry := range addrs {
-		ipNet, ok := entry.addr.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		ip := ipNet.IP.To4()
-		if ip == nil || isBenchmarkOrProxyTunIPv4(ip) {
-			continue
-		}
-		private := ip.IsPrivate()
-		cgnat := !private && isCGNATIPv4(ip)
-		if !private && !cgnat {
-			continue
-		}
-		if private && isVirtualOrNonLanInterface(entry.ifaceName) {
-			continue
-		}
-		host := ip.String()
-		if _, dup := seen[host]; dup {
-			continue
-		}
-		seen[host] = struct{}{}
-		origin := "ws://" + net.JoinHostPort(host, portStr)
-		if private {
-			lan = append(lan, origin)
-		} else {
-			overlay = append(overlay, origin)
-		}
-	}
-	return append(lan, overlay...)
+	return directURLsFromNamedAddrsLingerx(addrs, port)
 }
 
 // classifyDirectAddresses splits ws://host:port direct endpoints into private
 // LAN (RFC 1918) and shared overlay (RFC 6598 100.64.0.0/10, such as Tailscale)
 // IPv4 host addresses, preserving order and deduplicating hosts.
 func classifyDirectAddresses(endpoints []string) ([]string, []string) {
-	lan := []string{}
-	tailscale := []string{}
-	seen := map[string]struct{}{}
-	for _, raw := range endpoints {
-		parsed, err := url.Parse(raw)
-		if err != nil {
-			continue
-		}
-		ip := net.ParseIP(parsed.Hostname()).To4()
-		if ip == nil {
-			continue
-		}
-		host := ip.String()
-		if _, dup := seen[host]; dup {
-			continue
-		}
-		seen[host] = struct{}{}
-		switch {
-		case ip.IsPrivate():
-			lan = append(lan, host)
-		case isCGNATIPv4(ip):
-			tailscale = append(tailscale, host)
-		}
-	}
-	return lan, tailscale
+	return classifyDirectEndpointURLsLingerx(endpoints)
 }
 
 type relayMessage struct {

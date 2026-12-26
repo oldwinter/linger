@@ -10,6 +10,7 @@ import {
   type ExecutionContextRef,
 } from "../../../src/agent/executor/context-ref.js";
 import {
+  createTeamHubRuntimeStateClient,
   TeamHubRuntimeStateError,
   type RuntimeContext,
   type RuntimeSession,
@@ -506,6 +507,154 @@ describe("TeamHub Context Runtime state", () => {
       }
     },
   );
+
+  describe("slash steer enqueue recovery", () => {
+    const messageSteer = {
+      input_id: "input-goal",
+      sequence: "9",
+      source_kind: "inbox" as const,
+      source_inbox_id: "room:one",
+      status: "steering" as const,
+      steer_group_id: "steer-goal",
+      payload: {
+        messageId: "input-goal",
+        rawMessage: "Ship it",
+        segments: [{ type: "text", content: "Ship it" }],
+        runtimeDirectives: { commands: ["goal"], prompt_body: "Ship it" },
+      },
+    };
+
+    it("waits for a read started after each failure before retrying the same group", async () => {
+      let pending: Promise<void> | undefined;
+      let attempts = 0;
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        if (++attempts <= 3) return new Response(null, { status: 503 });
+        if (attempts <= 6) throw new DOMException("Timed out", "TimeoutError");
+        return Response.json({ run_id: "run-goal" });
+      });
+      const { enqueueSteer } = createTeamHubRuntimeStateClient({
+        baseUrl: "https://teamhub.invalid",
+        serviceToken: "test",
+        fetch,
+      });
+      const { state } = await terminalFixture({
+        enqueueSteer,
+        getWorkState: async () => {
+          await pending;
+          const queued = attempts === 7;
+          return {
+            has_pending_work: true,
+            has_queued_runs: queued,
+            message_steers: queued ? [] : [messageSteer],
+          };
+        },
+      });
+      try {
+        for (const status of [503, null]) {
+          const [steer] = state.takeMessageSteers!();
+          expect(steer?.message.runtimeDirectives).toEqual(
+            messageSteer.payload.runtimeDirectives,
+          );
+          let release!: () => void;
+          pending = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const earlier = state.refreshWorkState!();
+          await expect(
+            state.enqueueSteer(steer!.groupId, [steer!.message]),
+          ).rejects.toMatchObject({ status });
+          expect(state.takeMessageSteers!()).toEqual([]);
+          release();
+          await earlier;
+          expect(state.takeMessageSteers!()).toEqual([]);
+          const invalidated = state.refreshWorkState!();
+          state.noteQueuedRun!();
+          await invalidated;
+          expect(state.hasQueuedRuns()).toBe(true);
+          expect(state.takeMessageSteers!()).toEqual([]);
+          await state.refreshWorkState!();
+        }
+        const [retry] = state.takeMessageSteers!();
+        expect(retry?.message.runtimeDirectives).toEqual(
+          messageSteer.payload.runtimeDirectives,
+        );
+        expect(state.takeMessageSteers!()).toEqual([]);
+        await state.enqueueSteer(retry!.groupId, [retry!.message]);
+        expect(state.takeMessageSteers!()).toEqual([]);
+        expect(fetch).toHaveBeenCalledTimes(7);
+        const bodies = fetch.mock.calls.map(([, init]) => init?.body);
+        expect(new Set(bodies).size).toBe(1);
+        expect(JSON.parse(bodies[0] as string)).toMatchObject({
+          group_id: messageSteer.steer_group_id,
+        });
+      } finally {
+        await state.close();
+      }
+    });
+
+    const unavailable = new TeamHubRuntimeStateError(503, "Unavailable");
+    const plain = { ...messageSteer.payload, runtimeDirectives: undefined };
+    const other = {
+      ...plain,
+      runtimeDirectives: { runtime: "antigravity", commands: ["goal"] },
+    };
+    it.each([
+      ["consumed", {}, null, unavailable],
+      ["assigned", {}, { local_run_id: "run-other" }, unavailable],
+      ["other inbox", {}, { source_inbox_id: "room:two" }, unavailable],
+      ["other input", {}, { input_id: "other" }, unavailable],
+      ["ordinary text", { payload: plain }, {}, unavailable],
+      ["other runtime", { payload: other }, {}, unavailable],
+      ["changed command owner", {}, { payload: other }, unavailable],
+      [
+        "already assigned",
+        { local_run_id: "prior-run" },
+        { local_run_id: undefined },
+        unavailable,
+      ],
+      [
+        "permanent",
+        {},
+        {},
+        new TeamHubRuntimeStateError(503, "Not retryable", undefined, false),
+      ],
+      ["aborted", {}, {}, new DOMException("Stopped", "AbortError")],
+    ] as const)(
+      "does not redispatch a failed enqueue (%s)",
+      async (_, before, after, error) => {
+        const initial = { ...messageSteer, ...before };
+        let changed = false;
+        const { state } = await terminalFixture({
+          getWorkState: async () => ({
+            has_pending_work: true,
+            has_queued_runs: changed && after === null,
+            message_steers: !changed
+              ? [initial]
+              : after
+                ? [{ ...initial, ...after }]
+                : [],
+          }),
+          enqueueSteer: async () => {
+            throw error;
+          },
+        });
+        try {
+          const steer = state.takeMessageSteers!()[0]!;
+          await expect(
+            state.enqueueSteer(steer.groupId, [steer.message]),
+          ).rejects.toBe(error);
+          // Another read can supersede an eligible retry before the executor takes it.
+          await state.refreshWorkState!();
+          changed = true;
+          await state.refreshWorkState!();
+          expect(state.takeMessageSteers!()).toEqual([]);
+          expect(state.hasQueuedRuns()).toBe(after === null);
+        } finally {
+          await state.close();
+        }
+      },
+    );
+  });
 
   it("hands each Message steer of a work-state read out once", async () => {
     const steer = (groupId: string, runId?: string) => ({

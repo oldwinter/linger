@@ -127,10 +127,6 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	if runOrcaList == nil {
 		runOrcaList = defaultRunOrcaAccountList
 	}
-	runCLIUsage := opts.RunCLIUsage
-	if runCLIUsage == nil {
-		runCLIUsage = defaultRunAntigravityCLIUsage
-	}
 	readIdentity := opts.ReadIdentity
 	return &AntigravityAccountInspector{
 		envFn:        opts.Environment,
@@ -139,7 +135,7 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 		resolveOrca:  resolveOrca,
 		runOrcaList:  runOrcaList,
 		resolveCLI:   opts.ResolveCLI,
-		runCLIUsage:  runCLIUsage,
+		runCLIUsage:  opts.RunCLIUsage,
 		probeNative:  opts.ProbeNative,
 		readIdentity: readIdentity,
 		logger:       opts.Logger,
@@ -154,14 +150,18 @@ func (i *AntigravityAccountInspector) currentTime() time.Time {
 }
 
 func (i *AntigravityAccountInspector) runCLIQuota(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
-	if i == nil || i.runCLIUsage == nil {
-		return defaultRunAntigravityCLIUsage(ctx, executable, env)
+	run := localworkspace.RunBoundedAntigravityUsageCommand
+	if i != nil && i.runCLIUsage != nil {
+		run = i.runCLIUsage
 	}
-	return i.runCLIUsage(ctx, executable, env)
-}
-
-func defaultRunAntigravityCLIUsage(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
-	return localworkspace.RunBoundedAntigravityUsageCommand(ctx, executable, env)
+	probeCtx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
+	defer cancel()
+	raw, err := run(probeCtx, executable, env)
+	// Process teardown can finish after the deadline even on a clean exit.
+	if probeCtx.Err() != nil {
+		return nil, probeCtx.Err()
+	}
+	return raw, err
 }
 
 func (i *AntigravityAccountInspector) log() *slog.Logger {
@@ -195,7 +195,11 @@ func (i *AntigravityAccountInspector) Inspect(
 	if err := ctx.Err(); err != nil {
 		return AntigravityStatusSnapshot{}, err
 	}
-	return i.inspect(ctx, env, false)
+	snapshot, err := i.inspect(ctx, env, false)
+	if ctx.Err() != nil {
+		return AntigravityStatusSnapshot{}, ctx.Err()
+	}
+	return snapshot, err
 }
 
 func (i *AntigravityAccountInspector) inspect(ctx context.Context, env map[string]string, quotaOnly bool) (AntigravityStatusSnapshot, error) {
@@ -264,7 +268,7 @@ func (i *AntigravityAccountInspector) enrichSnapshotWithLiveCLIQuota(
 	now := i.currentTime()
 	if existing := snap.quotaBySubject[subject]; existing != nil && existing.UpdatedAt > 0 {
 		at := time.UnixMilli(existing.UpdatedAt)
-		if !at.After(now) && now.Sub(at) < antigravityQuotaFreshness {
+		if !at.After(now) && now.Sub(at) < antigravityQuotaFreshness && existing.hasCompleteQuotaWindows(now) {
 			return
 		}
 	}
@@ -285,9 +289,7 @@ func (i *AntigravityAccountInspector) enrichSnapshotWithLiveCLIQuota(
 		loginSource = localworkspace.AntigravityStorageKeychain
 	}
 	probeEnv := buildAntigravityCLIUsageEnv(env, loginSource)
-	cliCtx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
-	raw, err := i.runCLIQuota(cliCtx, executable, probeEnv)
-	cancel()
+	raw, err := i.runCLIQuota(ctx, executable, probeEnv)
 	if err != nil || ctx.Err() != nil {
 		return
 	}

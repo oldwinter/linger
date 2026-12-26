@@ -7,6 +7,7 @@ import {
   Cancel01Icon,
   CheckmarkCircle02Icon,
   ClipboardCopyIcon,
+  Clock01Icon,
   Delete02Icon,
   RefreshIcon,
   SentIcon,
@@ -14,7 +15,9 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -69,21 +72,61 @@ import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card
 import { PaneHealthBanner } from "./alma-ux-lingerx/pane-health-banner";
 import { parsePrompt } from "./alma-ux-lingerx/prompt-parser";
 import { detectInteractiveSlashCommand } from "./alma-ux-lingerx/session-health-helpers";
+import { hasRewindFeature } from "./alma-ux-lingerx/wave-3a-capabilities";
+import { hasWave3BFeature } from "./alma-ux-lingerx/wave-3b-helpers";
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { TerminalConversation } from "./terminal-conversation";
 import {
   reportsCodingAssistant,
+  terminalCurrentCwd,
   terminalDisplayName,
   terminalStatusWord,
 } from "./tree";
 import type {
+  HerdrCoreBranchResponse,
   HerdrCoreConversation,
   HerdrCoreConversationItem,
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
 } from "./types";
+
+const LazyRewindConfirmDialog = lazy(() =>
+  import("./alma-ux-lingerx/rewind-branch-dialogs").then((mod) => ({
+    default: mod.RewindConfirmDialog,
+  })),
+);
+const LazyBranchSessionDialog = lazy(() =>
+  import("./alma-ux-lingerx/rewind-branch-dialogs").then((mod) => ({
+    default: mod.BranchSessionDialog,
+  })),
+);
+const LazyScheduledSendPopover = lazy(() =>
+  import("./alma-ux-lingerx/scheduled-send-popover").then((mod) => ({
+    default: mod.ScheduledSendPopover,
+  })),
+);
+const LazyPermissionModePill = lazy(() =>
+  import("./alma-ux-lingerx/permission-model-pills").then((mod) => ({
+    default: mod.PermissionModePill,
+  })),
+);
+const LazyAgentModelCatalogPill = lazy(() =>
+  import("./alma-ux-lingerx/permission-model-pills").then((mod) => ({
+    default: mod.AgentModelCatalogPill,
+  })),
+);
+const LazyRecapStrip = lazy(() =>
+  import("./alma-ux-lingerx/quiet-ai-assist").then((mod) => ({
+    default: mod.RecapStrip,
+  })),
+);
+const LazyQuickReplyChips = lazy(() =>
+  import("./alma-ux-lingerx/quiet-ai-assist").then((mod) => ({
+    default: mod.QuickReplyChips,
+  })),
+);
 import { useHerdrClipboard } from "./use-herdr-clipboard";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
@@ -175,6 +218,7 @@ interface TerminalLightViewProps {
   readonly onJumpToQuoteSource?: (item: FileQuoteItem) => void;
   readonly onSwitchToLiveTerminal?: () => void;
   readonly onReconnect?: () => void;
+  readonly onJumpToTerminal?: (address: string) => void;
 }
 
 interface ActionFeedback {
@@ -197,6 +241,7 @@ export const TerminalLightView = memo(function TerminalLightView({
   onJumpToQuoteSource,
   onSwitchToLiveTerminal,
   onReconnect,
+  onJumpToTerminal,
 }: TerminalLightViewProps) {
   const t = useT();
   const simple = Boolean(useHerdrInterfaceMode()?.simple);
@@ -229,6 +274,21 @@ export const TerminalLightView = memo(function TerminalLightView({
     readonly toolId: string;
     readonly role?: string;
   } | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<{
+    readonly item: HerdrCoreConversationItem;
+    readonly triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [branchTarget, setBranchTarget] = useState<{
+    readonly item: HerdrCoreConversationItem;
+    readonly triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [createdBranch, setCreatedBranch] =
+    useState<HerdrCoreBranchResponse | null>(null);
+  const [scheduledSendState, setScheduledSendState] = useState<{
+    readonly open: boolean;
+    readonly triggerEl: HTMLElement | null;
+  }>({ open: false, triggerEl: null });
+  const [scheduledSendCount, setScheduledSendCount] = useState(0);
 
   const [lines, setLines] = useState(120);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -315,6 +375,11 @@ export const TerminalLightView = memo(function TerminalLightView({
   useEffect(() => {
     setLightboxImage(null);
     setActiveSubagent(null);
+    setRewindTarget(null);
+    setBranchTarget(null);
+    setCreatedBranch(null);
+    setScheduledSendState({ open: false, triggerEl: null });
+    setScheduledSendCount(0);
     pendingPrependScrollRef.current = null;
   }, [
     client.computerId,
@@ -323,6 +388,89 @@ export const TerminalLightView = memo(function TerminalLightView({
     terminal.created_ms,
     v2.sessionGeneration,
   ]);
+
+  const terminalCwd = terminalCurrentCwd(terminal);
+  const wave3BCapable = hasWave3BFeature(status);
+  const showPermissionPill = Boolean(
+    wave3BCapable && isLive && typeof client.setPermissionMode === "function",
+  );
+  const showModelCatalogPill = Boolean(
+    wave3BCapable && typeof client.listModels === "function",
+  );
+  const showScheduledSend = Boolean(
+    wave3BCapable &&
+    isLive &&
+    canWrite &&
+    typeof client.listScheduledSends === "function" &&
+    typeof client.putScheduledSend === "function",
+  );
+  const showRecapStrip = Boolean(
+    wave3BCapable && isLive && typeof client.getRecap === "function",
+  );
+  const showQuickReplies = Boolean(
+    wave3BCapable &&
+    isLive &&
+    canWrite &&
+    !isBlocked &&
+    !isWorking &&
+    (statusWord === "done" || statusWord === "idle") &&
+    typeof client.suggestReplies === "function",
+  );
+  const quickReplyTurnKey = `${terminal.address}:${String(terminal.created_ms ?? "")}:${String(terminal.turn ?? 0)}:${String(v2.items.length)}`;
+  const rewindCapable =
+    hasRewindFeature(status) && typeof client.listRewindPoints === "function";
+  const branchCapable =
+    hasRewindFeature(status) && typeof client.branchSession === "function";
+  const rewindPointsQuery = useQuery({
+    queryKey: [
+      "herdr-core",
+      "rewind-points",
+      client.computerId,
+      client.transportMode,
+      terminal.address,
+      terminalCwd,
+      v2.sessionGeneration,
+      v2.items.length,
+    ],
+    enabled: Boolean(v2.isV2Active && rewindCapable),
+    queryFn: ({ signal }) =>
+      client.listRewindPoints!(
+        {
+          address: terminal.address,
+          ...(terminalCwd ? { cwd: terminalCwd } : {}),
+        },
+        signal,
+      ),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const rewindPointMessageIdsKey = (rewindPointsQuery.data?.points ?? [])
+    .map((pt) => pt.message_id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0)
+    .join("\0");
+  const rewindPointMessageIds = useMemo(
+    () =>
+      rewindPointMessageIdsKey
+        ? new Set(rewindPointMessageIdsKey.split("\0"))
+        : undefined,
+    [rewindPointMessageIdsKey],
+  );
+
+  const handleRequestRewind = useCallback(
+    (item: HerdrCoreConversationItem, triggerEl: HTMLElement) => {
+      setBranchTarget(null);
+      setRewindTarget({ item, triggerEl });
+    },
+    [],
+  );
+  const handleRequestBranch = useCallback(
+    (item: HerdrCoreConversationItem, triggerEl: HTMLElement) => {
+      setRewindTarget(null);
+      setBranchTarget({ item, triggerEl });
+    },
+    [],
+  );
 
   const pendingSubagentIdsKey = v2.pendingSubagents
     .map((s) => s.tool_id)
@@ -936,6 +1084,18 @@ export const TerminalLightView = memo(function TerminalLightView({
         setLightboxImage(null);
         return;
       }
+      if (rewindTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRewindTarget(null);
+        return;
+      }
+      if (branchTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        setBranchTarget(null);
+        return;
+      }
       if (activeSubagent) {
         event.preventDefault();
         event.stopPropagation();
@@ -966,7 +1126,14 @@ export const TerminalLightView = memo(function TerminalLightView({
     };
     rootEl.addEventListener("keydown", onKeyDown);
     return () => rootEl.removeEventListener("keydown", onKeyDown);
-  }, [actionsMenuOpen, activeSubagent, confirmingKill, lightboxImage]);
+  }, [
+    actionsMenuOpen,
+    activeSubagent,
+    branchTarget,
+    confirmingKill,
+    lightboxImage,
+    rewindTarget,
+  ]);
 
   return (
     <div
@@ -1192,14 +1359,59 @@ export const TerminalLightView = memo(function TerminalLightView({
         </div>
       </div>
 
-      {/* v2 Context Usage & Model Light Pill */}
-      {v2.isV2Active && v2.settings ? (
-        <ConversationContextPill settings={v2.settings} simple={simple} />
+      {/* v2 Context Usage + Wave 3B Permission Mode & Agent Model Catalog Pills */}
+      {(v2.isV2Active && v2.settings) ||
+      showPermissionPill ||
+      showModelCatalogPill ? (
+        <div
+          className="flex min-w-0 flex-wrap items-center gap-1.5"
+          data-testid="herdr-light-metadata-bar"
+        >
+          {showPermissionPill ? (
+            <Suspense fallback={null}>
+              <LazyPermissionModePill
+                canWrite={canWrite}
+                client={client}
+                onError={(errText) =>
+                  showTransientFeedback({ tone: "danger", text: errText })
+                }
+                settingsPermissionMode={v2.settings?.permission_mode}
+                simple={simple}
+                terminal={terminal}
+              />
+            </Suspense>
+          ) : null}
+          {showModelCatalogPill ? (
+            <Suspense fallback={null}>
+              <LazyAgentModelCatalogPill
+                client={client}
+                currentModel={v2.settings?.model}
+                cwd={terminalCwd || undefined}
+                onSwitchToLiveTerminal={onSwitchToLiveTerminal}
+                simple={simple}
+                terminal={terminal}
+                v2Agent={v2.agent}
+              />
+            </Suspense>
+          ) : null}
+          {v2.isV2Active && v2.settings ? (
+            <ConversationContextPill
+              hideModel={showModelCatalogPill}
+              hidePermission={showPermissionPill}
+              settings={v2.settings}
+              simple={simple}
+            />
+          ) : null}
+        </div>
       ) : null}
 
-      {/* Pane health banner (disconnected / usage_limit) */}
+      {/* Pane health banner (disconnected / usage_limit + opt-in auto-resume) */}
       {isLive ? (
         <PaneHealthBanner
+          address={terminal.address}
+          canWrite={canWrite}
+          client={client}
+          createdMs={terminal.created_ms}
           health={terminal.health}
           onReconnect={
             onReconnect ??
@@ -1209,7 +1421,20 @@ export const TerminalLightView = memo(function TerminalLightView({
               onRefreshList();
             })
           }
+          status={status}
         />
+      ) : null}
+
+      {/* Wave 3B quiet return recap strip (lazy GET /recap) */}
+      {showRecapStrip ? (
+        <Suspense fallback={null}>
+          <LazyRecapStrip
+            address={terminal.address}
+            client={client}
+            createdMs={terminal.created_ms}
+            enabled={showRecapStrip}
+          />
+        </Suspense>
       ) : null}
 
       {/* Incomplete screen notice */}
@@ -1310,6 +1535,7 @@ export const TerminalLightView = memo(function TerminalLightView({
                 {v2.items.length > 0 || optimisticBubbles.length > 0 ? (
                   <ConversationV2Timeline
                     agent={v2.agent}
+                    canBranchTurns={branchCapable}
                     client={client}
                     fallbackTimestampMs={
                       terminal.status_ms ?? terminal.created_ms
@@ -1319,8 +1545,15 @@ export const TerminalLightView = memo(function TerminalLightView({
                     liveStartIndex={v2.liveStartIndex}
                     onInspectSubagent={handleInspectSubagent}
                     onOpenLightbox={handleOpenLightbox}
+                    onRequestBranch={
+                      branchCapable ? handleRequestBranch : undefined
+                    }
+                    onRequestRewind={
+                      rewindCapable ? handleRequestRewind : undefined
+                    }
                     optimisticBubbles={optimisticBubbles}
                     pendingSubagentIds={pendingSubagentIds}
+                    rewindPointMessageIds={rewindPointMessageIds}
                     settledItems={v2.settledItems}
                     simple={simple}
                   />
@@ -1552,6 +1785,46 @@ export const TerminalLightView = memo(function TerminalLightView({
         </div>
       ) : null}
 
+      {/* Branch created notification banner with 1-click jump */}
+      {createdBranch ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2.5 py-1.5 text-xs text-[var(--app-status-success-text)]"
+          data-testid="herdr-branch-created-banner"
+          role="status"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={13} />
+            <span className="truncate">{t(ux.branchSuccessFeedback)}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            {createdBranch.new_address && onJumpToTerminal ? (
+              <Button
+                data-testid="herdr-branch-jump-btn"
+                onClick={() => {
+                  const addr = createdBranch.new_address!;
+                  setCreatedBranch(null);
+                  onJumpToTerminal(addr);
+                }}
+                size="compact"
+                tone="primary"
+                type="button"
+              >
+                {t(ux.branchJumpAction)}
+              </Button>
+            ) : null}
+            <button
+              aria-label={t(m.dismissNotice)}
+              className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+              data-voice-close=""
+              onClick={() => setCreatedBranch(null)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Action delivery feedback / stale turn conflict / error */}
       {feedback ? (
         <div
@@ -1676,6 +1949,23 @@ export const TerminalLightView = memo(function TerminalLightView({
             </div>
           ) : null}
 
+          {/* Wave 3B Quick Reply Chips (idle/done turns only, never while blocked) */}
+          {showQuickReplies ? (
+            <Suspense fallback={null}>
+              <LazyQuickReplyChips
+                address={terminal.address}
+                client={client}
+                createdMs={terminal.created_ms}
+                enabled={showQuickReplies}
+                onFillDraft={(replyText) => {
+                  setPrompt(replyText);
+                  replyRef.current?.focus();
+                }}
+                turnKey={quickReplyTurnKey}
+              />
+            </Suspense>
+          ) : null}
+
           <form className="flex flex-col gap-1.5" onSubmit={handleSend}>
             {detectedSlashCommand && onSwitchToLiveTerminal ? (
               <InteractiveSlashBridgeNotice
@@ -1712,20 +2002,56 @@ export const TerminalLightView = memo(function TerminalLightView({
                 <span>{isBlocked ? t(m.sendReply) : t(m.sendPrompt)}</span>
               </Button>
             </div>
-            {hasConversation || assistantPrompt ? (
-              <p className="px-0.5 text-[11px] text-muted-foreground">
-                {t(m.conversationScope)}
-              </p>
-            ) : isBlocked ? (
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
-                <input
-                  checked={bypassTurnCheck}
-                  className="size-3 rounded border-border"
-                  onChange={(event) => setBypassTurnCheck(event.target.checked)}
-                  type="checkbox"
-                />
-                <span>{t(m.forceWhenBlocked)}</span>
-              </label>
+            {hasConversation ||
+            assistantPrompt ||
+            isBlocked ||
+            showScheduledSend ? (
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                {hasConversation || assistantPrompt ? (
+                  <p className="min-w-0 px-0.5 text-[11px] text-muted-foreground">
+                    {t(m.conversationScope)}
+                  </p>
+                ) : isBlocked ? (
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input
+                      checked={bypassTurnCheck}
+                      className="size-3 rounded border-border"
+                      onChange={(event) =>
+                        setBypassTurnCheck(event.target.checked)
+                      }
+                      type="checkbox"
+                    />
+                    <span>{t(m.forceWhenBlocked)}</span>
+                  </label>
+                ) : (
+                  <span />
+                )}
+                {showScheduledSend ? (
+                  <Button
+                    aria-label={t(ux.scheduledSendTrigger)}
+                    data-testid="herdr-scheduled-send-trigger"
+                    disabled={busyAction !== null}
+                    onClick={(event) =>
+                      setScheduledSendState({
+                        open: true,
+                        triggerEl: event.currentTarget,
+                      })
+                    }
+                    size="compact"
+                    title={t(ux.scheduledSendTrigger)}
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={Clock01Icon} size={12} />
+                    <span>{t(ux.scheduledSendTrigger)}</span>
+                    {scheduledSendCount > 0 ? (
+                      <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
+                        {scheduledSendCount}
+                      </span>
+                    ) : null}
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </form>
         </div>
@@ -1735,6 +2061,77 @@ export const TerminalLightView = memo(function TerminalLightView({
         image={lightboxImage}
         onClose={handleCloseLightbox}
       />
+
+      {rewindTarget ? (
+        <Suspense fallback={null}>
+          <LazyRewindConfirmDialog
+            address={terminal.address}
+            client={client}
+            cwd={terminalCwd || undefined}
+            messageId={rewindTarget.item.id}
+            onClose={() => setRewindTarget(null)}
+            onRewound={(_result, rewoundPrompt) => {
+              if (rewoundPrompt) {
+                setPrompt(rewoundPrompt);
+              }
+              showTransientFeedback(
+                { tone: "success", text: t(ux.rewindSuccessFeedback) },
+                4_000,
+              );
+              void v2.refresh();
+              void rewindPointsQuery.refetch();
+              onRefreshList();
+              replyRef.current?.focus();
+            }}
+            open
+            promptText={rewindTarget.item.text}
+            simple={simple}
+            triggerEl={rewindTarget.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+
+      {branchTarget ? (
+        <Suspense fallback={null}>
+          <LazyBranchSessionDialog
+            address={terminal.address}
+            client={client}
+            messageId={branchTarget.item.id}
+            onBranched={(result) => {
+              setCreatedBranch(result);
+              onRefreshList();
+            }}
+            onClose={() => setBranchTarget(null)}
+            open
+            promptText={branchTarget.item.text}
+            simple={simple}
+            triggerEl={branchTarget.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+
+      {scheduledSendState.open ? (
+        <Suspense fallback={null}>
+          <LazyScheduledSendPopover
+            address={terminal.address}
+            client={client}
+            initialDraft={prompt}
+            onClose={() =>
+              setScheduledSendState({ open: false, triggerEl: null })
+            }
+            onQueueCountChange={setScheduledSendCount}
+            onScheduled={(item) => {
+              if (item.text.trim() === prompt.trim()) {
+                setPrompt("");
+              }
+              onRefreshList();
+            }}
+            open
+            simple={simple}
+            triggerEl={scheduledSendState.triggerEl}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 });

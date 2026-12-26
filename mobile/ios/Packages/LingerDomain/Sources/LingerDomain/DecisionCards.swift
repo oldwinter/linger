@@ -355,11 +355,79 @@ public struct RuntimePermissionPayload: Equatable, Sendable {
     public let script: RuntimePermissionScriptModel?
     public let computerApp: RuntimePermissionComputerAppModel?
 
+    public init(
+        kind: String = "",
+        tool: String = "",
+        title: String = "",
+        rationale: String = "",
+        input: String = "",
+        cwd: String? = nil,
+        patch: String? = nil,
+        page: RuntimePermissionPageModel? = nil,
+        screenshot: RuntimePermissionScreenshotModel? = nil,
+        script: RuntimePermissionScriptModel? = nil,
+        computerApp: RuntimePermissionComputerAppModel? = nil
+    ) {
+        self.kind = kind
+        self.tool = tool
+        self.title = title
+        self.rationale = rationale
+        self.input = input
+        self.cwd = cwd
+        self.patch = patch
+        self.page = page
+        self.screenshot = screenshot
+        self.script = script
+        self.computerApp = computerApp
+    }
+
     public var hasExpandableDetails: Bool {
         if let patch, !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        if let script, (!script.path.isEmpty || !script.body.isEmpty) { return true }
+        if let script, (!script.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !script.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { return true }
         if !rationale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        return !input.isEmpty && (input.contains("\n") || input.count > 48)
+        let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmedInput.isEmpty && (trimmedInput.contains("\n") || trimmedInput.count > 48)
+    }
+
+    public var everydayDetails: EverydayRuntimePermissionDetails {
+        let trimmedTool = tool.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedPatch = patch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedRationale = rationale.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasScript = script.map {
+            !$0.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? false
+        return EverydayRuntimePermissionDetails(
+            tool: trimmedTool,
+            input: trimmedInput,
+            cwd: trimmedCwd,
+            patch: trimmedPatch,
+            rationale: trimmedRationale,
+            hasScript: hasScript
+        )
+    }
+}
+
+public struct EverydayRuntimePermissionDetails: Equatable, Sendable {
+    public let tool: String
+    public let input: String
+    public let cwd: String
+    public let patch: String
+    public let rationale: String
+    public let hasScript: Bool
+
+    public var hasTechnicalDetails: Bool {
+        !tool.isEmpty || !input.isEmpty || !cwd.isEmpty || !patch.isEmpty || hasScript || !rationale.isEmpty
+    }
+
+    public var hasCommandOrCwdBox: Bool {
+        !input.isEmpty || !cwd.isEmpty
+    }
+
+    public var isFileChangeSummary: Bool {
+        !patch.isEmpty
     }
 }
 

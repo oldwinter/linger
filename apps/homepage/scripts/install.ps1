@@ -214,6 +214,7 @@ public static extern IntPtr SendMessageTimeoutW(
         $mirrorUrl = $env:LINGERX_MIRROR_URL.TrimEnd('/')
     }
 
+    $cleanVer = ''
     $metadataUrl = $releasesUrl + '/latest.json'
     if (-not [string]::IsNullOrEmpty($env:LINGERX_VERSION)) {
         $cleanVer = $env:LINGERX_VERSION
@@ -261,6 +262,9 @@ public static extern IntPtr SendMessageTimeoutW(
         $version = [string]$meta.version
         if ($version -cnotmatch '\A\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?\z') {
             throw ("Release metadata returned invalid version: " + $version)
+        }
+        if ($cleanVer -and $version -cne $cleanVer) {
+            throw ("Requested v" + $cleanVer + " but release metadata returned v" + $version)
         }
         $assetUrl = [string]$meta.windows_x86_64_url
         if ([string]::IsNullOrEmpty($assetUrl)) {

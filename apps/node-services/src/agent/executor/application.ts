@@ -12,6 +12,7 @@ import {
   createBuiltinAgentFeatures,
   type BuiltinFeatureServices,
 } from "../agent-features/builtin.js";
+import { RearviewLedger } from "../agent-features/rearview-lingerx/ledger.js";
 import type { AgentContextHost } from "./workspace.js";
 import {
   createContextRuntimeActivator,
@@ -336,6 +337,8 @@ export interface AgentManagerApplicationOptions {
   readonly agentMemoryFileStore?: AgentMemoryFileStore;
   /** Independent sidecar soul-growth service; off when absent. */
   readonly soulGrowth?: BuiltinFeatureServices["soulGrowth"];
+  /** Local zero-privacy Rearview trail ledger directory; off when absent. */
+  readonly rearviewDir?: string;
 }
 
 export interface ContextAgentManagerApplication {
@@ -682,11 +685,15 @@ export const createAgentManagerApplication = (
         })
       : undefined;
   const userMemories = createUserMemoryTracker();
+  const rearviewLedger = options.rearviewDir
+    ? new RearviewLedger({ directory: options.rearviewDir })
+    : undefined;
   // One explicit builtin assembly for the whole process: shared clients,
   // Coordinators, and budgets are bound here, never per Context.
   const features = createBuiltinAgentFeatures({
     services: {
       logger: createAgentLogger({ component: "agent-features" }),
+      ...(rearviewLedger ? { rearview: { ledger: rearviewLedger } } : {}),
       ...(runWakes ? { runWakes } : {}),
       ...(options.flashback ? { flashback: options.flashback } : {}),
       ...(options.proactive ? { proactive: options.proactive } : {}),
@@ -1008,6 +1015,7 @@ export const createAgentManagerApplication = (
       // lifecycle bindings come down; a terminal forwarded during close still
       // resolves through the stopped-wake semantics.
       await agentMemoryServices?.close();
+      await rearviewLedger?.close();
       unsubscribeLocalComputerReady?.();
       unsubscribeLocalComputerReady = undefined;
       sessionRevisions.clear();

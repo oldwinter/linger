@@ -62,6 +62,7 @@ type RelayPairingPayload struct {
 	Relay     string          `json:"relay,omitempty"`
 	Relays    []RelayEndpoint `json:"relays,omitempty"`
 	LAN       []string        `json:"lan,omitempty"`
+	VPN       []string        `json:"vpn,omitempty"`
 }
 
 // PublicKeyBytes decodes the 32-byte X25519 computer static public key.
@@ -146,26 +147,64 @@ func (p RelayPairingPayload) RelayStaticPublicKeys() map[string]string {
 
 // LANEndpoints returns direct RFC 1918 / loopback LAN Noise WebSocket URLs.
 func (p RelayPairingPayload) LANEndpoints() []string {
-	var out []string
+	out := []string{}
+	seen := map[string]struct{}{}
 	for _, raw := range p.LAN {
 		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 		if trimmed == "" || isTailscaleHostURL(trimmed) {
 			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
 		out = append(out, trimmed)
 	}
 	return out
 }
 
 // TailscaleEndpoints returns direct RFC 6598 (100.64.0.0/10) or *.ts.net Noise
-// WebSocket URLs from the pairing payload's lan list.
+// WebSocket URLs from the pairing payload's lan or vpn lists.
 func (p RelayPairingPayload) TailscaleEndpoints() []string {
-	var out []string
-	for _, raw := range p.LAN {
+	out := []string{}
+	seen := map[string]struct{}{}
+	for _, raw := range append(append([]string{}, p.LAN...), p.VPN...) {
 		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-		if trimmed != "" && isTailscaleHostURL(trimmed) {
-			out = append(out, trimmed)
+		if trimmed == "" || !isTailscaleHostURL(trimmed) {
+			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// VPNEndpoints returns direct virtual LAN (EasyTier, ZeroTier, WireGuard,
+// NetBird, Nebula, or host-configured) Noise WebSocket URLs from the optional
+// vpn list, excluding Tailscale URLs and any URL already present in lan.
+func (p RelayPairingPayload) VPNEndpoints() []string {
+	lanSet := map[string]struct{}{}
+	for _, ep := range p.LANEndpoints() {
+		lanSet[ep] = struct{}{}
+	}
+	out := []string{}
+	seen := map[string]struct{}{}
+	for _, raw := range p.VPN {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" || isTailscaleHostURL(trimmed) {
+			continue
+		}
+		if _, inLAN := lanSet[trimmed]; inLAN {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
 	}
 	return out
 }
@@ -281,8 +320,28 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 		cleanLAN = append(cleanLAN, trimmed)
 	}
 	payload.LAN = cleanLAN
-	if len(payload.RelayURLs()) == 0 && len(payload.LAN) == 0 {
-		return RelayPairingPayload{}, errors.New("discovery: relay pairing URI has no relay or LAN endpoints")
+	var cleanVPN []string
+	if len(payload.VPN) > 0 {
+		cleanVPN = make([]string, 0, len(payload.VPN))
+		seenVPN := make(map[string]struct{}, len(payload.VPN))
+		for _, ep := range payload.VPN {
+			trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
+			if trimmed == "" {
+				continue
+			}
+			if err := ValidateRelayURL(trimmed); err != nil {
+				return RelayPairingPayload{}, err
+			}
+			if _, dup := seenVPN[trimmed]; dup {
+				continue
+			}
+			seenVPN[trimmed] = struct{}{}
+			cleanVPN = append(cleanVPN, trimmed)
+		}
+	}
+	payload.VPN = cleanVPN
+	if len(payload.RelayURLs()) == 0 && len(payload.LAN) == 0 && len(payload.VPN) == 0 {
+		return RelayPairingPayload{}, errors.New("discovery: relay pairing URI has no relay, LAN, or virtual LAN endpoints")
 	}
 	return payload, nil
 }
@@ -320,7 +379,26 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 			return "", err
 		}
 	}
-	if len(p.RelayURLs()) == 0 && len(p.LAN) == 0 {
+	if len(p.VPN) > 0 {
+		cleanVPN := make([]string, 0, len(p.VPN))
+		seenVPN := make(map[string]struct{}, len(p.VPN))
+		for _, ep := range p.VPN {
+			trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
+			if trimmed == "" {
+				continue
+			}
+			if err := ValidateRelayURL(trimmed); err != nil {
+				return "", err
+			}
+			if _, dup := seenVPN[trimmed]; dup {
+				continue
+			}
+			seenVPN[trimmed] = struct{}{}
+			cleanVPN = append(cleanVPN, trimmed)
+		}
+		p.VPN = cleanVPN
+	}
+	if len(p.RelayURLs()) == 0 && len(p.LAN) == 0 && len(p.VPN) == 0 {
 		return "", errors.New("discovery: relay pairing payload requires at least one endpoint")
 	}
 	raw, err := json.Marshal(p)
@@ -404,16 +482,7 @@ func validateAndNormalizeRelayEndpoint(r *RelayEndpoint) error {
 }
 
 func isTailscaleHostURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if strings.HasSuffix(host, ".ts.net") {
-		return true
-	}
-	ip := net.ParseIP(host).To4()
-	return ip != nil && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127
+	return relaytransport.IsTailscaleEndpointURL(raw)
 }
 
 // PrimaryURL builds the primary HTTP(S) base URL for this pairing payload.

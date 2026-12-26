@@ -1,3 +1,5 @@
+import type { QuitApplyResult } from "./quit-update-apply.js";
+
 export interface QuitEvent {
   preventDefault(): void;
 }
@@ -10,6 +12,7 @@ export type QuitShutdownStage =
   | "stop_local_models"
   | "stop_host"
   | "stop_local_services"
+  | "apply_waiting_update"
   | "relaunch"
   | "timeout";
 
@@ -128,8 +131,11 @@ export function createQuitDeadlineBudget(
 
 export interface QuitGuardOptions {
   readonly isBusy: () => boolean;
+  readonly getWaitingShellVersion?: () => string | undefined;
   readonly isAutomaticQuit: () => boolean;
-  readonly confirmBusyQuit: () => Promise<boolean>;
+  readonly confirmBusyQuit: (options?: {
+    readonly waitingShellVersion?: string;
+  }) => Promise<boolean>;
   // Busy-quit task cancellation: notifies the live Daemon to prepare its
   // structured stop-tasks shutdown reason and cancels active Room Runs WITHOUT
   // terminating the Daemon yet, so `stopLocalModels` can reuse the live Daemon.
@@ -163,6 +169,10 @@ export interface QuitGuardOptions {
   // windows and terminated the Daemon. Only invoked when stopReason === "quit",
   // and guaranteed its reserved `localServicesMs` budget.
   readonly stopLocalServices?: (budgetMs: number) => Promise<void>;
+  // Applies a staged shell update waiting for explicit quit after local
+  // models, daemon tasks, and local services have stopped. Returns
+  // "deferred-external" when a detached Windows helper owns relaunch.
+  readonly applyWaitingUpdateOnQuit?: () => Promise<QuitApplyResult>;
   readonly requestAppQuit: () => void;
   readonly relaunchIfNeeded: () => void | Promise<void>;
   readonly exitApp: () => void;
@@ -194,18 +204,27 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
   const requestQuit = async (): Promise<void> => {
     if (quitting || confirming) return;
     let shouldStopTasks = false;
-    if (options.isBusy() && !options.isAutomaticQuit()) {
+    const isBusy = options.isBusy();
+    const waitingShellVersion = options.getWaitingShellVersion?.();
+    if (
+      (isBusy || waitingShellVersion !== undefined) &&
+      !options.isAutomaticQuit()
+    ) {
       confirming = true;
       let proceed: boolean;
       try {
-        proceed = await options.confirmBusyQuit();
+        proceed = await options.confirmBusyQuit(
+          waitingShellVersion !== undefined
+            ? { waitingShellVersion }
+            : undefined,
+        );
       } catch {
         return;
       } finally {
         confirming = false;
       }
       if (!proceed || quitting) return;
-      shouldStopTasks = true;
+      shouldStopTasks = isBusy;
     }
     confirmed = true;
     stopTasksOnQuit = shouldStopTasks;
@@ -222,7 +241,11 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
       event.preventDefault();
       return;
     }
-    if (!automatic && !confirmed && options.isBusy()) {
+    if (
+      !automatic &&
+      !confirmed &&
+      (options.isBusy() || options.getWaitingShellVersion?.() !== undefined)
+    ) {
       event.preventDefault();
       void requestQuit();
       return;
@@ -491,18 +514,42 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
         if (exited) return;
       }
 
-      const relaunchBudget = tightHostOnlyOverride
-        ? deadline.remainingMs()
-        : boundedTotal
-          ? deadline.allocate(effectiveBudgets.relaunchMs, safetyReserve)
-          : effectiveBudgets.relaunchMs;
-      const relaunchStageTimeout =
-        boundedTotal && !tightHostOnlyOverride ? relaunchBudget : undefined;
-      await runStageWithBudget(
-        "relaunch",
-        () => options.relaunchIfNeeded(),
-        relaunchStageTimeout,
-      );
+      let skipRelaunch = false;
+      if (stopReason === "quit" && options.applyWaitingUpdateOnQuit) {
+        const applyWaitingUpdate = options.applyWaitingUpdateOnQuit;
+        const applyBudget = boundedTotal
+          ? deadline.allocate(
+              Math.max(effectiveBudgets.relaunchMs, 10_000),
+              safetyReserve,
+            )
+          : undefined;
+        await runStageWithBudget(
+          "apply_waiting_update",
+          async () => {
+            const result = await applyWaitingUpdate();
+            if (result === "deferred-external") {
+              skipRelaunch = true;
+            }
+          },
+          applyBudget,
+        );
+        if (exited) return;
+      }
+
+      if (!skipRelaunch) {
+        const relaunchBudget = tightHostOnlyOverride
+          ? deadline.remainingMs()
+          : boundedTotal
+            ? deadline.allocate(effectiveBudgets.relaunchMs, safetyReserve)
+            : effectiveBudgets.relaunchMs;
+        const relaunchStageTimeout =
+          boundedTotal && !tightHostOnlyOverride ? relaunchBudget : undefined;
+        await runStageWithBudget(
+          "relaunch",
+          () => options.relaunchIfNeeded(),
+          relaunchStageTimeout,
+        );
+      }
     };
 
     void runShutdown().finally(finishExit);

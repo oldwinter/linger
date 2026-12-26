@@ -659,6 +659,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-ephemeral-chat.yaml#/stream'
+  /v0/tenants/{tenantId}/prompt-optimize:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-prompt-optimize.yaml#/optimize'
   /v0/tenants/{tenantId}/another-me:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -6324,7 +6328,7 @@ paths:
     get:
       tags: [Documents]
       operationId: listLibraryGalleryImages
-      summary: List cross-conversation raster images visible to the current Human in one Tenant.
+      summary: List cross-conversation raster images visible or soft-hidden for the current Human in one Tenant.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
@@ -6337,9 +6341,10 @@ paths:
         - name: q
           in: query
           schema: { type: string, maxLength: 200 }
+        - { name: hidden_only, in: query, schema: { type: boolean, default: false } }
       responses:
         '200':
-          description: Paginated accessible conversation images excluding per-account soft-hidden items.
+          description: Paginated accessible conversation images filtered by visibility and hidden state for the current Account.
           content:
             application/json:
               schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryPage' }
@@ -6370,6 +6375,25 @@ paths:
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/restore-all:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    post:
+      tags: [Documents]
+      operationId: restoreAllLibraryGalleryImages
+      summary: Restore all soft-hidden gallery images for the current Account in one Tenant.
+      responses:
+        '200':
+          description: Count of currently accessible gallery images restored for the current Account.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryRestoreAllResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
   /v0/tenants/{tenantId}/library/gallery/{documentVersionId}:
     parameters:
       - name: tenantId
@@ -6387,6 +6411,29 @@ paths:
       responses:
         '204':
           description: Image hidden from the caller's gallery.
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore:
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: documentVersionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    post:
+      tags: [Documents]
+      operationId: restoreLibraryGalleryImage
+      summary: Restore one soft-hidden image version to the current Account's gallery.
+      responses:
+        '200':
+          description: Restoration result indicating whether the soft-hide entry existed and was removed.
+          content:
+            application/json:
+              schema: { $ref: '../components/room-documents.yaml#/components/schemas/LibraryGalleryRestoreResult' }
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
@@ -8804,6 +8851,26 @@ paths:
           description: The meeting no longer shows in this Human's Meetings.
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/CaptureSessionId'
+    post:
+      tags: [Personal Wiki]
+      operationId: regenerateMeetingSummary
+      summary: Queue regeneration of an unavailable meeting summary for the authenticated Human.
+      description: Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+      responses:
+        '200':
+          description: Updated summary lifecycle state for this meeting.
+          content:
+            application/json:
+              schema: { $ref: '../components/memory-browser.yaml#/components/schemas/MeetingSummaryRegenerateResult' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/tenants/{tenantId}/personal-profile:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -9328,6 +9395,16 @@ paths:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
   /v0/tenants/{tenantId}/wrapped:
     $ref: '../paths/teamhub-public-wrapped-lingerx.yaml#/tenantWrappedSummary'
+  /v0/tenants/{tenantId}/ops-canvas/snapshot:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasSnapshot'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfter'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfterRule'
+  /v0/tenants/{tenantId}/ops-canvas/layout:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasLayout'
+  /v0/tenants/{tenantId}/ops-canvas/export.canvas:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasExport'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

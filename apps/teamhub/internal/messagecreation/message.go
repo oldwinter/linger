@@ -168,6 +168,10 @@ type Message struct {
 	LocalRunID string
 	// MentionEveryone is true when a Human broadcast @everyone in a Group Room.
 	MentionEveryone bool
+	// RuntimeDirectives carries normalized runtime slash-command directives JSON.
+	RuntimeDirectives json.RawMessage
+	// CancelGoal is true on a steer Message requesting soft-cancellation of a Goal Run.
+	CancelGoal bool
 }
 
 type actorRef struct {
