@@ -1,5 +1,6 @@
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -49,18 +50,22 @@ export function WorkItemSpecialistBadge({
       )}
       data-delegated-specialist={specialist.id}
       title={t(m.delegatedSpecialistTitle, {
-        coordinator: item.created_by?.display_name ?? "",
-        specialist: specialist.display_name,
+        coordinator: item.created_by
+          ? actorDisplayName(item.created_by, t)
+          : "",
+        specialist: actorDisplayName(specialist, t),
       })}
     >
       <ActorAvatar
         actorId={specialist.id}
         kind={specialist.kind}
-        name={specialist.display_name}
+        name={actorDisplayName(specialist, t)}
         size="micro"
       />
       <span className="truncate">
-        {t(m.executingAgent, { name: specialist.display_name })}
+        {t(m.executingAgent, {
+          name: actorDisplayName(specialist, t),
+        })}
       </span>
     </span>
   );
