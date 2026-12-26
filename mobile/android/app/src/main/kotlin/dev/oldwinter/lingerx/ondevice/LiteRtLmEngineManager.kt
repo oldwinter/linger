@@ -34,19 +34,25 @@ data class EngineLoadResult(
     val activeBackendLabel: String,
     val usedFallbackCpu: Boolean,
     val initMs: Long,
+    val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LITERT_LM,
 )
 
 data class GenerationChunkCallbacks(
     val onTextDelta: (String) -> Unit,
     val onThinkingDelta: (String) -> Unit = {},
     val onToolEvent: (LocalToolCallEvent) -> Unit = {},
+    val onHudSample: (LiveInferenceHudSample) -> Unit = {},
 )
 
 /**
- * Abstraction over native LiteRT-LM execution so controllers and loopback servers
- * can be unit-tested deterministically on the JVM without loading Android JNI `.so`s.
+ * Multi-engine SPI v2 abstraction over on-device inference runtimes (LiteRT-LM, Linger Fast GGML,
+ * and [OnDeviceEngineRouter]) so controllers and loopback servers can be unit-tested
+ * deterministically on the JVM without loading Android JNI `.so` libraries.
  */
 interface OnDeviceInferenceEngine : Closeable {
+    val engineFamily: OnDeviceEngineFamily
+        get() = OnDeviceEngineFamily.LITERT_LM
+
     val loadedModelId: String?
     val loadedModelName: String?
     val activeBackendLabel: String
@@ -59,6 +65,17 @@ interface OnDeviceInferenceEngine : Closeable {
         cpuThreads: Int,
     ): EngineLoadResult
 
+    suspend fun loadBundle(
+        bundle: EngineModelBundle,
+        options: EngineLoadOptions,
+    ): EngineLoadResult = loadModel(
+        spec = bundle.spec,
+        modelFile = bundle.primaryFile,
+        accelerator = options.accelerator,
+        maxContextTokens = options.maxContextTokens,
+        cpuThreads = options.cpuThreads,
+    )
+
     suspend fun generateChatTurn(
         sessionId: String,
         historyBeforePrompt: List<LocalChatMessage>,
@@ -68,6 +85,30 @@ interface OnDeviceInferenceEngine : Closeable {
         enableLocalTools: Boolean,
         callbacks: GenerationChunkCallbacks,
     ): LocalInferenceMetrics
+
+    suspend fun generateChatTurnV2(
+        sessionId: String,
+        historyBeforePrompt: List<LocalChatMessage>,
+        userPrompt: String,
+        systemInstruction: String,
+        thinkingEffort: ThinkingEffort,
+        enableLocalTools: Boolean,
+        images: List<LocalImageAttachment> = emptyList(),
+        temperature: Float? = null,
+        topP: Float? = null,
+        maxTokens: Int? = null,
+        callbacks: GenerationChunkCallbacks,
+    ): LocalInferenceMetrics = generateChatTurn(
+        sessionId = sessionId,
+        historyBeforePrompt = historyBeforePrompt,
+        userPrompt = userPrompt,
+        systemInstruction = systemInstruction,
+        enableThinking = thinkingEffort != ThinkingEffort.NONE,
+        enableLocalTools = enableLocalTools,
+        callbacks = callbacks,
+    )
+
+    suspend fun setVisionResolution(maxEdge: Int): Boolean = false
 
     /**
      * Stateless single-turn completion used by the optional in-app OpenAI loopback server
@@ -149,6 +190,9 @@ class LiteRtLmEngineManager(
 
     private val generating = AtomicBoolean(false)
     private val cancelSeq = AtomicLong(0L)
+
+    override val engineFamily: OnDeviceEngineFamily
+        get() = OnDeviceEngineFamily.LITERT_LM
 
     override val loadedModelId: String?
         get() = loadedSpec?.id
@@ -395,11 +439,11 @@ class LiteRtLmEngineManager(
 
         val sampler = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.7)
         val toolProviders = if (enableTools) {
-            LocalDeviceTools(
+            LocalDeviceToolRegistry(
                 hardwareProvider = hardwareProvider,
                 localNotesProvider = localNotesProvider,
                 onToolEvent = onToolEvent,
-            ).toToolProviders()
+            ).toLiteRtToolProviders()
         } else {
             emptyList()
         }

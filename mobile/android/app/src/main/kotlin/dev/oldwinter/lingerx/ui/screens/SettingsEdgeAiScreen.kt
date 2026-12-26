@@ -106,6 +106,12 @@ fun SettingsEdgeAiScreen(
             SettingsDepthCard(
                 title = stringResource(R.string.ondevice_edge_card_title),
                 subtitle = stringResource(R.string.ondevice_edge_card_sub),
+                trailingHeader = {
+                    TownBadge(
+                        label = stringResource(R.string.ondevice_edge_boundary_badge),
+                        dotColor = colors.infoDot,
+                    )
+                },
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

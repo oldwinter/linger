@@ -1,5 +1,13 @@
 package dev.oldwinter.lingerx.core
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsModifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import dev.oldwinter.lingerx.ui.components.interfaceLayoutCardSemantics
+import dev.oldwinter.lingerx.ui.components.interfaceLayoutPillSemantics
+import dev.oldwinter.lingerx.ui.screens.resolveLiveApprovalsEmptyActions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -36,6 +44,111 @@ class InterfaceModeTest {
     }
 
     @Test
+    fun zeroMigrationLegacySharedPreferencesJsonDeserialization() {
+        // Legacy persisted JSON payloads stored under SharedPreferences("interface_modes_v1")
+        // with raw enum names "SIMPLE" / "EXPERT" and historical graduation fields must decode cleanly.
+        val legacySimpleJson =
+            """{"choice":"SIMPLE","upgraded":false,"activeDays":[20450,20451,20452,20453,20454],"operations":{"20454":3},"lastAction":"TERMINAL","explored":false,"prompted":false}"""
+        val decodedSimple = CoreBridgeJson.decodeFromString<ModeHistory>(legacySimpleJson)
+        assertEquals(InterfaceMode.SIMPLE, decodedSimple.mode)
+        val simpleSession = ModeSession("device", decodedSimple, { day }) {}
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, simpleSession.policy)
+        assertNull(simpleSession.invitation())
+        assertFalse(simpleSession.canShowGraduationPrompt)
+        assertFalse(simpleSession.canShowPreviewBanner)
+
+        val legacyExpertJson =
+            """{"choice":"EXPERT","upgraded":true,"activeDays":[],"operations":{},"explored":true,"prompted":true}"""
+        val decodedExpert = CoreBridgeJson.decodeFromString<ModeHistory>(legacyExpertJson)
+        assertEquals(InterfaceMode.EXPERT, decodedExpert.mode)
+        val expertSession = ModeSession("device", decodedExpert, { day }) {}
+        assertEquals(InterfaceLayoutPolicy.ENGINEERING, expertSession.policy)
+    }
+
+    @Test
+    fun declarativeLayoutPolicyCapabilities() {
+        val everyday = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE)
+        assertEquals(InterfaceMode.SIMPLE, everyday.mode)
+        assertEquals(InterfaceLayoutKind.EVERYDAY, everyday.layoutKind)
+        assertTrue(everyday.isEveryday)
+        assertFalse(everyday.isEngineering)
+        assertFalse(everyday.showTerminals)
+        assertFalse(everyday.showWorkspaceBrowser)
+        assertFalse(everyday.showChatStatusTelemetry)
+        assertFalse(everyday.showContextTelemetryMenu)
+        assertFalse(everyday.showHardwareTelemetry)
+        assertFalse(everyday.showRawCodeDiffs)
+        assertFalse(everyday.showRawCliToolTraces)
+        assertTrue(everyday.simplifyApprovalCards)
+        assertTrue(everyday.showLibraryAndAutomations)
+        assertTrue(everyday.showPendingApprovals)
+        assertFalse(everyday.showGraduationPrompts)
+        assertFalse(everyday.showPreviewBanner)
+
+        val engineering = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT)
+        assertEquals(InterfaceMode.EXPERT, engineering.mode)
+        assertEquals(InterfaceLayoutKind.ENGINEERING, engineering.layoutKind)
+        assertTrue(engineering.isEngineering)
+        assertFalse(engineering.isEveryday)
+        assertTrue(engineering.showTerminals)
+        assertTrue(engineering.showWorkspaceBrowser)
+        assertTrue(engineering.showChatStatusTelemetry)
+        assertTrue(engineering.showContextTelemetryMenu)
+        assertTrue(engineering.showHardwareTelemetry)
+        assertTrue(engineering.showRawCodeDiffs)
+        assertTrue(engineering.showRawCliToolTraces)
+        assertFalse(engineering.simplifyApprovalCards)
+        assertTrue(engineering.showLibraryAndAutomations)
+        assertTrue(engineering.showPendingApprovals)
+        assertFalse(engineering.showGraduationPrompts)
+        assertFalse(engineering.showPreviewBanner)
+    }
+
+    @Test
+    fun symmetricHotSwitchPersistsDirectlyAndNeverActivatesPreviewOrGraduation() {
+        var disk = ModeHistory()
+        var saves = 0
+        val session = ModeSession("phone", disk, { day }) {
+            disk = it
+            saves++
+        }
+        assertEquals(InterfaceMode.SIMPLE, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, session.policy)
+        assertFalse(session.preview)
+        assertFalse(session.canShowPreviewBanner)
+        assertFalse(session.canShowGraduationPrompt)
+
+        // Toggle Everyday -> Engineering
+        assertEquals(InterfaceMode.EXPERT, session.toggleMode())
+        assertEquals(InterfaceMode.EXPERT, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.ENGINEERING, session.policy)
+        assertEquals(InterfaceMode.EXPERT, disk.mode)
+        assertFalse(session.preview)
+        assertEquals(1, saves)
+
+        // Toggle Engineering -> Everyday
+        assertEquals(InterfaceMode.SIMPLE, session.toggleMode())
+        assertEquals(InterfaceMode.SIMPLE, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, session.policy)
+        assertEquals(InterfaceMode.SIMPLE, disk.mode)
+        assertFalse(session.preview)
+        assertEquals(2, saves)
+    }
+
+    @Test
+    fun graduationExamPromptsRemainSuppressedEvenAfterHeavyUsage() {
+        var history = ModeHistory()
+        repeat(6) { idx ->
+            history = history.active(day + idx).completed(day + idx, terminal)
+        }
+        val session = ModeSession("phone", history, { day + 5 }) {}
+        assertNull(session.invitation())
+        assertFalse(session.canShowGraduationPrompt)
+        assertFalse(session.canShowPreviewBanner)
+        assertFalse(session.preview)
+    }
+
+    @Test
     fun upgradeIncludesExistingAccountsOnlyAndSupportsOldHostProfiles() {
         val next = studio.copy(id = "office", accountId = "sam")
         val legacy = legacyOwners(listOf(studio, next, HostProfileDto(id = "old")))
@@ -61,37 +174,6 @@ class InterfaceModeTest {
         assertNotEquals(draft(online), draft(otherAccount))
         assertNotEquals(draft(online), draft(online.copy(tenantId = "two")))
         assertNull(CoreScopeDto().modeAccount())
-    }
-
-    @Test
-    fun fiveDistinctDaysOfferOnlyPassiveExplorationAndDoNotSpendInvitation() {
-        var history = ModeHistory()
-        repeat(4) { history = history.active(day + it).active(day + it) }
-        assertFalse(history.canExplore)
-        history = history.active(day + 40)
-        assertTrue(history.canExplore)
-        assertNull(history.invitation(day + 40))
-        val session = ModeSession("phone", history, { day + 41 }) {}
-        session.explored()
-        session.completed(routine)
-        assertFalse(session.history.canExplore)
-        assertTrue(session.simple)
-        assertFalse(session.history.prompted)
-        val later = session.history.completed(day + 42, terminal).completed(day + 42, jury)
-        assertEquals(jury, later.invitation(day + 42))
-    }
-
-    @Test
-    fun sevenLocalCalendarDaysIncludeDaySixAndExcludeDaySevenAcrossYearEnd() {
-        val first = ModeHistory().completed(day - 6, routine)
-        assertNull(first.invitation(day))
-        val twice = first.completed(day, routine)
-        assertNull(twice.invitation(day))
-        val enough = twice.completed(day, terminal)
-        assertEquals(terminal, enough.invitation(day))
-        assertNull(enough.invitation(day + 1))
-        assertNull(enough.invitation(day - 1))
-        assertEquals(setOf(day, day + 1), enough.completed(day + 1, jury).operations.keys)
     }
 
     @Test
@@ -158,63 +240,6 @@ class InterfaceModeTest {
     }
 
     @Test
-    fun previewAndReturnDoNotSaveAndShowingOnceSurvivesRestart() {
-        val ready = ModeHistory().completed(day - 1, routine).completed(day, jury).completed(day, terminal)
-        var disk = ready
-        var saves = 0
-        val session = ModeSession("phone", ready, { day }) { disk = it; saves++ }
-        session.previewExpert()
-        assertTrue(session.preview)
-        assertFalse(session.simple)
-        assertTrue(ModeSession("phone", disk) {}.simple)
-        session.returnToSimple()
-        assertEquals(0, saves)
-        session.shown()
-        session.shown()
-        assertEquals(1, saves)
-        assertTrue(disk.operations.isEmpty())
-        val restarted = ModeSession("phone", disk, { day }) {}
-        repeat(10) { restarted.completed(jury) }
-        assertNull(restarted.invitation())
-        assertFalse(restarted.history.canExplore)
-    }
-
-    @Test
-    fun decliningOrManuallySwitchingBackSilencesBothDiscoveryPaths() {
-        for (initial in listOf(ModeHistory(), ModeHistory(choice = InterfaceMode.EXPERT))) {
-            val session = ModeSession("phone", initial) {}
-            session.choose(InterfaceMode.SIMPLE)
-            var saved = session.history
-            repeat(10) { saved = saved.active(day + it).completed(day + it, terminal) }
-            assertFalse(saved.canExplore)
-            assertNull(saved.invitation(day + 9))
-            assertTrue(saved.operations.isEmpty())
-        }
-    }
-
-    @Test
-    fun inviteWaitsForForegroundHistoryWithoutActivityOrPendingDecisions() {
-        val idle = LingerUiState(core = paired)
-        assertTrue(idle.canInvite())
-        assertFalse(idle.copy(route = AppRoute.RoomChat("r")).canInvite())
-        assertFalse(idle.copy(route = AppRoute.Main(RootTab.MORE)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(suspended = true)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(online = false)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(biometricLocked = true)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(phase = "reconnecting")).canInvite())
-        assertFalse(idle.copy(core = paired.copy(blockedTerminalCount = 1)).canInvite())
-        assertFalse(idle.copy(liveScope = LiveScopeDto(activeRuns = listOf(RoomRunStatusDto()))).canInvite())
-        val pending = listOf(PendingDecisionDto(roomId = "elsewhere"))
-        val busy = idle.copy(
-            core = paired.copy(pendingDecisionCount = 1),
-            roomsScope = RoomsScopeDto(pendingDecisions = pending),
-            liveScope = LiveScopeDto(pendingDecisions = pending, blockedTerminals = listOf(BlockedTerminalDto())),
-        )
-        assertFalse(busy.canInvite())
-        assertEquals(2, busy.pendingCount())
-    }
-
-    @Test
     fun stableDestinationsAndLegacyLinksInBothModes() {
         assertEquals(listOf(RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY, RootTab.MORE), rootDestinations)
         assertEquals(listOf(RootTab.ROOMS, RootTab.LIVE, RootTab.WORK, RootTab.LIBRARY, RootTab.MORE),
@@ -224,5 +249,204 @@ class InterfaceModeTest {
             assertTrue(active.index in 0..4)
         }
         assertEquals(AppRoute.Main(RootTab.FEED), LingerUiState().route)
+    }
+
+    @Test
+    fun everydayModeExcludesBlockedTerminalsFromOverviewAndPendingCount() {
+        val term = BlockedTerminalDto(
+            id = "term_1",
+            address = "herdr://term_1",
+            computerId = "comp_1",
+            computerName = "Studio Mac",
+            name = "Gradle build",
+            snoozed = false,
+        )
+        val liveOnlyTerminal = LiveScopeDto(
+            blockedTerminals = listOf(term),
+            needsYouAvailable = true,
+            needsYouCounts = NeedsYouInboxCountsDto(needsYou = 1),
+        )
+        val everydayProjection = dev.oldwinter.lingerx.ui.screens.projectLiveOverview(
+            scope = liveOnlyTerminal,
+            includeTerminals = false,
+        )
+        assertTrue(everydayProjection.terminals.isEmpty())
+        assertEquals(0, everydayProjection.needs)
+        assertTrue(everydayProjection.isEmpty)
+
+        val engineeringProjection = dev.oldwinter.lingerx.ui.screens.projectLiveOverview(
+            scope = liveOnlyTerminal,
+            includeTerminals = true,
+        )
+        assertEquals(1, engineeringProjection.terminals.size)
+        assertEquals(1, engineeringProjection.needs)
+        assertFalse(engineeringProjection.isEmpty)
+
+        val stateWithTerminalAndDecision = LingerUiState(
+            core = paired.copy(
+                pendingDecisionCount = 1,
+                blockedTerminalCount = 2,
+                needsYouAvailable = true,
+                needsYouCounts = NeedsYouInboxCountsDto(needsYou = 3),
+            ),
+            liveScope = liveOnlyTerminal.copy(
+                pendingDecisions = listOf(PendingDecisionDto(roomId = "room_1")),
+                needsYouCounts = NeedsYouInboxCountsDto(needsYou = 3),
+            ),
+        )
+        assertEquals(1, stateWithTerminalAndDecision.pendingCount(includeTerminals = false))
+        assertEquals(3, stateWithTerminalAndDecision.pendingCount(includeTerminals = true))
+    }
+
+    @Test
+    fun everydayRuntimePermissionDetailsTrimWhitespaceAndRenderCwdIndependently() {
+        // (a) Empty/whitespace input + non-empty cwd renders cwd independently.
+        val cwdOnly = DecisionCardPayload.RuntimePermission(
+            kind = "shell",
+            tool = "  ",
+            title = "Run check",
+            rationale = "",
+            input = "   \n  ",
+            cwd = "  /workspace/mobile  ",
+            patch = null,
+        )
+        val cwdDetails = cwdOnly.everydayDetails
+        assertTrue(cwdDetails.hasTechnicalDetails)
+        assertTrue(cwdDetails.hasCommandOrCwdBox)
+        assertEquals("", cwdDetails.input)
+        assertEquals("/workspace/mobile", cwdDetails.cwd)
+        assertEquals("", cwdDetails.tool)
+        assertFalse(cwdDetails.isFileChangeSummary)
+
+        // (b) Whitespace-only tool/input/cwd/patch/rationale hides View details cleanly.
+        val whitespaceOnly = DecisionCardPayload.RuntimePermission(
+            kind = "shell",
+            tool = " \t\n ",
+            title = "Run check",
+            rationale = "  \n ",
+            input = "   \n\t  ",
+            cwd = " \t ",
+            patch = "   \n ",
+        )
+        val emptyDetails = whitespaceOnly.everydayDetails
+        assertFalse(emptyDetails.hasTechnicalDetails)
+        assertFalse(emptyDetails.hasCommandOrCwdBox)
+        assertFalse(emptyDetails.isFileChangeSummary)
+        assertFalse(whitespaceOnly.hasExpandableDetails)
+    }
+
+    @Test
+    fun interfaceLayoutSemanticsPlacesClickableOutsideClearAndSetSemantics() {
+        var cardClicks = 0
+        val selectedCardModifier = Modifier.interfaceLayoutCardSemantics(
+            title = "Everyday Mode",
+            summary = "Calm workspace",
+            isSelected = true,
+            currentBadgeLabel = "Current",
+            onClick = { cardClicks++ },
+        )
+        val cardElements = selectedCardModifier.foldIn(mutableListOf<Modifier.Element>()) { acc, el ->
+            acc.apply { add(el) }
+        }
+        val cardClickableIdx = cardElements.indexOfFirst { it::class.simpleName?.contains("Clickable") == true }
+        val cardClearIdx = cardElements.indexOfFirst { it is SemanticsModifier }
+        assertTrue("Expected Clickable modifier element in card chain: $cardElements", cardClickableIdx >= 0)
+        assertTrue("Expected ClearAndSetSemantics modifier element in card chain: $cardElements", cardClearIdx >= 0)
+        assertTrue(
+            "Clickable ($cardClickableIdx) must precede ClearAndSetSemantics ($cardClearIdx) so OnClick/RequestFocus stay exposed",
+            cardClickableIdx < cardClearIdx,
+        )
+        val selectedCardConfig = (cardElements[cardClearIdx] as SemanticsModifier).semanticsConfiguration
+        assertTrue(selectedCardConfig.isClearingSemantics)
+        assertEquals(Role.RadioButton, selectedCardConfig.getOrNull(SemanticsProperties.Role))
+        assertEquals(true, selectedCardConfig.getOrNull(SemanticsProperties.Selected))
+        assertEquals("Current", selectedCardConfig.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals(listOf("Everyday Mode. Calm workspace"), selectedCardConfig.getOrNull(SemanticsProperties.ContentDescription))
+
+        val unselectedCardModifier = Modifier.interfaceLayoutCardSemantics(
+            title = "Engineering Mode",
+            summary = "Full workspace",
+            isSelected = false,
+            currentBadgeLabel = "Current",
+            onClick = {},
+        )
+        val unselectedCardConfig = unselectedCardModifier
+            .foldIn(mutableListOf<Modifier.Element>()) { acc, el -> acc.apply { add(el) } }
+            .filterIsInstance<SemanticsModifier>()
+            .single()
+            .semanticsConfiguration
+        assertTrue(unselectedCardConfig.isClearingSemantics)
+        assertEquals(false, unselectedCardConfig.getOrNull(SemanticsProperties.Selected))
+        assertNull(unselectedCardConfig.getOrNull(SemanticsProperties.StateDescription))
+
+        var pillClicks = 0
+        val pillModifier = Modifier.interfaceLayoutPillSemantics(
+            shortLabel = "Everyday",
+            switchA11y = "Switch to Engineering Mode",
+            onClick = { pillClicks++ },
+        )
+        val pillElements = pillModifier.foldIn(mutableListOf<Modifier.Element>()) { acc, el ->
+            acc.apply { add(el) }
+        }
+        val pillClickableIdx = pillElements.indexOfFirst { it::class.simpleName?.contains("Clickable") == true }
+        val pillClearIdx = pillElements.indexOfFirst { it is SemanticsModifier }
+        assertTrue("Expected Clickable modifier element in pill chain: $pillElements", pillClickableIdx >= 0)
+        assertTrue("Expected ClearAndSetSemantics modifier element in pill chain: $pillElements", pillClearIdx >= 0)
+        assertTrue(
+            "Clickable ($pillClickableIdx) must precede ClearAndSetSemantics ($pillClearIdx) so OnClick/RequestFocus stay exposed",
+            pillClickableIdx < pillClearIdx,
+        )
+        val pillConfig = (pillElements[pillClearIdx] as SemanticsModifier).semanticsConfiguration
+        assertTrue(pillConfig.isClearingSemantics)
+        assertEquals(Role.Button, pillConfig.getOrNull(SemanticsProperties.Role))
+        assertEquals("Everyday", pillConfig.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals(listOf("Switch to Engineering Mode"), pillConfig.getOrNull(SemanticsProperties.ContentDescription))
+        assertEquals(0, cardClicks)
+        assertEquals(0, pillClicks)
+    }
+
+    @Test
+    fun liveApprovalsEmptyAndSnoozedClearHideOpenAllTerminalsInEverydayMode() {
+        // Empty inbox state: Everyday Mode hides "Open all terminals", Engineering Mode shows it.
+        val everydayEmpty = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE).showTerminals,
+            isEmpty = true,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 0,
+        )
+        assertFalse(everydayEmpty.showEmptyOpenAllTerminalsAction)
+        assertFalse(everydayEmpty.showSnoozedClearOpenAllTerminalsAction)
+
+        val engineeringEmpty = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT).showTerminals,
+            isEmpty = true,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 0,
+        )
+        assertTrue(engineeringEmpty.showEmptyOpenAllTerminalsAction)
+        assertFalse(engineeringEmpty.showSnoozedClearOpenAllTerminalsAction)
+
+        // Snoozed-only state ("live_clear"): Everyday Mode hides CTA, Engineering Mode preserves it.
+        val everydaySnoozed = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE).showTerminals,
+            isEmpty = false,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 1,
+        )
+        assertFalse(everydaySnoozed.showEmptyOpenAllTerminalsAction)
+        assertFalse(everydaySnoozed.showSnoozedClearOpenAllTerminalsAction)
+
+        val engineeringSnoozed = resolveLiveApprovalsEmptyActions(
+            showTerminals = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT).showTerminals,
+            isEmpty = false,
+            visibleDecisionsCount = 0,
+            visibleTerminalsCount = 0,
+            snoozedCount = 1,
+        )
+        assertFalse(engineeringSnoozed.showEmptyOpenAllTerminalsAction)
+        assertTrue(engineeringSnoozed.showSnoozedClearOpenAllTerminalsAction)
     }
 }

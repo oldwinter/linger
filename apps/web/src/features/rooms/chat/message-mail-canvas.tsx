@@ -1,6 +1,7 @@
 import {
   AlertCircleIcon,
   ArrowDown01Icon,
+  ArrowExpand01Icon,
   Mail01Icon,
   Cancel01Icon,
   HelpCircleIcon,
@@ -34,10 +35,8 @@ import { useMailCanvasSend } from "../documents/canvas/canvas-mail-send";
 import { chatMessages } from "./chat.messages";
 
 /**
- * A mail canvas in the timeline stays a compact porcelain card: brand icon,
- * subject, recipients, Edit draft, and Send / Don't send. The subject toggles the inline editor. Edit draft
- * opens the draft in the Room side panel, whose saves sync back
- * here automatically; anything that is not a mail canvas renders `fallback`.
+ * The subject toggles the inline editor. The side panel remains available
+ * for viewing read-only and sent messages, and syncs draft saves to the card.
  */
 export function MessageMailCanvas({
   documentId,
@@ -61,7 +60,8 @@ export function MessageMailCanvas({
   const recipientText = to
     ? t(chatMessages.emailTo, { recipients: to })
     : t(chatMessages.emailNoRecipients);
-  const draft =
+  const editableDraft =
+    mail.canEdit &&
     !mail.busy &&
     mail.status !== "sent" &&
     mail.status !== "declined" &&
@@ -73,7 +73,7 @@ export function MessageMailCanvas({
         <MailCardHeader
           appKey={mail.mail.target ?? "gmail"}
           action={
-            draft || tenantId ? (
+            editableDraft || tenantId ? (
               <button
                 type="button"
                 className="card-hero-badge cursor-pointer text-app-ink hover:bg-muted"
@@ -81,8 +81,14 @@ export function MessageMailCanvas({
                 aria-label={t(chatMessages.openInSidePanel)}
                 title={t(chatMessages.openInSidePanel)}
               >
-                <Icon icon={PencilEdit01Icon} size={12} />
-                {t(cardsMessages.editDraft)}
+                {editableDraft ? (
+                  <>
+                    <Icon icon={PencilEdit01Icon} size={12} />
+                    {t(cardsMessages.editDraft)}
+                  </>
+                ) : (
+                  <Icon icon={ArrowExpand01Icon} size={14} />
+                )}
               </button>
             ) : null
           }

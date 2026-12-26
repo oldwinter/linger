@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -52,6 +52,12 @@ import {
   useUpdatePrivacyPolicyMutation,
 } from "./queries";
 import { SavingsCockpitCard } from "./savings-cockpit-card";
+
+const LazyRearviewLedgerCard = lazy(() =>
+  import("@/features/rearview-lingerx/rearview-card").then((module) => ({
+    default: module.RearviewLedgerCard,
+  })),
+);
 
 export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
@@ -590,6 +596,10 @@ export function PrivacyRouterPage({
           </div>
         </div>
       )}
+
+      <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
+        <LazyRearviewLedgerCard tenantId={resolvedTenantId} />
+      </Suspense>
 
       <LocalCredentialVaultSection
         highlight={highlightVault}

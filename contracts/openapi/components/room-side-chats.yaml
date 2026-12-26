@@ -151,6 +151,13 @@ components:
           maxLength: 120
         archived:
           type: boolean
+        archive_if_idle:
+          type: boolean
+          description: >-
+            Send true on its own to archive an active standard Side Chat only
+            if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread
+            messages, visible work, unresolved failures or an ineligible chat.
+            Do not retry as an unconditional archive on older servers.
         promote:
           type: boolean
           description: >-

@@ -549,10 +549,7 @@ export class PairingManager {
       // so a failed write can never leak an undelivered pairing into live maps
       // or subsequent flush()/revoke retries, while preserving any pre-existing
       // pending revoke snapshot flags.
-      const priorDevicesPending = this.#devicesPersistPending;
-      const priorSessionsPending = this.#sessionsPersistPending;
       let devicesWritten = false;
-      let sessionsWritten = false;
       try {
         this.#persistDevices([...this.#devices.values(), deviceRecord]);
         devicesWritten = true;
@@ -560,12 +557,9 @@ export class PairingManager {
           ...this.#sessions.entries(),
           [deviceId, sessionRecord],
         ]);
-        sessionsWritten = true;
       } catch (error) {
-        this.#devices.delete(deviceId);
-        this.#sessions.delete(deviceId);
-        this.#rotationGrace.delete(deviceId);
-
+        // Sessions are written last. Only the devices file can have been
+        // replaced here, and both live maps still hold the prior state.
         if (devicesWritten) {
           this.#devicesPersistPending = true;
           try {
@@ -574,20 +568,6 @@ export class PairingManager {
           } catch {
             // Keep #devicesPersistPending set so a later flush/retry removes the partial record.
           }
-        } else {
-          this.#devicesPersistPending = priorDevicesPending;
-        }
-
-        if (sessionsWritten) {
-          this.#sessionsPersistPending = true;
-          try {
-            this.#persistSessions();
-            this.#sessionsPersistPending = false;
-          } catch {
-            // Keep #sessionsPersistPending set so a later flush/retry removes the partial record.
-          }
-        } else {
-          this.#sessionsPersistPending = priorSessionsPending;
         }
 
         if (
@@ -772,15 +752,25 @@ export class PairingManager {
   updateDeviceSession(deviceId: string, sessionCookie: string): void {
     const existing = this.#sessions.get(deviceId);
     if (!existing || !sessionCookie) return;
-    if (existing.session_cookie === sessionCookie) return;
-    this.#sessions.set(deviceId, {
-      ...existing,
-      session_cookie: sessionCookie,
-      updated_at: new Date(this.#now()).toISOString(),
-    });
-    this.#sessionsPersistPending = true;
-    this.#persistSessions();
-    this.#sessionsPersistPending = false;
+    if (existing.session_cookie !== sessionCookie) {
+      this.#sessions.set(deviceId, {
+        ...existing,
+        session_cookie: sessionCookie,
+        updated_at: new Date(this.#now()).toISOString(),
+      });
+      this.#sessionsPersistPending = true;
+    }
+    if (!this.#sessionsPersistPending) return;
+    try {
+      this.#flushSessions();
+    } catch {
+      // TeamHub already refreshed the live session. Let the gateway finish
+      // the response and retry the snapshot on the next refresh or flush.
+      this.#options.log?.warn("companion.session_refresh_persist_failed", {
+        device_id: deviceId,
+      });
+      return;
+    }
     this.#options.log?.info("companion.session_refreshed", {
       device_id: deviceId,
     });
@@ -902,8 +892,7 @@ export class PairingManager {
     }
     if (this.#sessionsPersistPending) {
       try {
-        this.#persistSessions();
-        this.#sessionsPersistPending = false;
+        this.#flushSessions();
       } catch (error) {
         persistError ??=
           error instanceof Error ? error : new Error(String(error));
@@ -982,6 +971,11 @@ export class PairingManager {
     writeAtomicPrivateJson(path.join(this.#directory, DEVICES_FILE), {
       devices: [...devices],
     });
+  }
+
+  #flushSessions(): void {
+    this.#persistSessions();
+    this.#sessionsPersistPending = false;
   }
 
   #persistSessions(

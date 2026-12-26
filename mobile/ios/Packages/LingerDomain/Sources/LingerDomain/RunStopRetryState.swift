@@ -217,6 +217,20 @@ public struct RunStopRetryState: Equatable, Sendable {
     }
 }
 
+extension RoomRunStatusDTO {
+    fileprivate var runCreatedDate: Date? { Self.parseRunTimestamp(createdAt) }
+    public var runUpdatedDate: Date? { Self.parseRunTimestamp(updatedAt) }
+
+    private static func parseRunTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed)
+    }
+}
+
 /// Deterministically selects the active Run to stop for `roomId`, staying resilient
 /// during compaction-to-followup overlap where a replied active run coexists with
 /// a newly started unreplied active run.
@@ -232,12 +246,13 @@ public func selectActiveStopTargetRun(runs: [RoomRunStatusDTO], roomId: String) 
         if lhs.replied != rhs.replied {
             return lhs.replied && !rhs.replied
         }
-        if lhs.createdAt != rhs.createdAt {
-            return lhs.createdAt < rhs.createdAt
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return lhs.updatedAt < rhs.updatedAt
-        }
+        // RFC 3339 timestamps from the bridge have variable fractional precision.
+        let leftCreated = lhs.runCreatedDate ?? .distantPast
+        let rightCreated = rhs.runCreatedDate ?? .distantPast
+        if leftCreated != rightCreated { return leftCreated < rightCreated }
+        let leftUpdated = lhs.runUpdatedDate ?? .distantPast
+        let rightUpdated = rhs.runUpdatedDate ?? .distantPast
+        if leftUpdated != rightUpdated { return leftUpdated < rightUpdated }
         if lhs.eventOrdinal != rhs.eventOrdinal {
             return lhs.eventOrdinal < rhs.eventOrdinal
         }

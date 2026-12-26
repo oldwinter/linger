@@ -1794,6 +1794,24 @@ func (q *Queries) GetLatestAgentRuntimeActivityEvent(ctx context.Context, arg Ge
 	return i, err
 }
 
+const getLatestAgentRuntimeGoalStateEventForRun = `-- name: GetLatestAgentRuntimeGoalStateEventForRun :one
+SELECT event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = $1::text
+  AND event.event_type = 'status.changed'
+  AND event.payload ? 'goal_state'
+ORDER BY event.event_ordinal DESC
+LIMIT 1
+`
+
+// Latest status.changed event payload carrying a goal_state object for one Run.
+func (q *Queries) GetLatestAgentRuntimeGoalStateEventForRun(ctx context.Context, localRunID string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getLatestAgentRuntimeGoalStateEventForRun, localRunID)
+	var payload []byte
+	err := row.Scan(&payload)
+	return payload, err
+}
+
 const getLocalComputerKitUpdateSnapshot = `-- name: GetLocalComputerKitUpdateSnapshot :one
 SELECT snapshot,observed_at
 FROM local_computer_kit_update_snapshots
@@ -3505,6 +3523,44 @@ func (q *Queries) ListExternalDeliveryRoutineRunsForMessages(ctx context.Context
 	for rows.Next() {
 		var i ListExternalDeliveryRoutineRunsForMessagesRow
 		if err := rows.Scan(&i.RoutineRunID, &i.MessageID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLatestAgentRuntimeGoalStateEventsByRunIDs = `-- name: ListLatestAgentRuntimeGoalStateEventsByRunIDs :many
+SELECT DISTINCT ON (event.local_run_id)
+       event.local_run_id,
+       event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = ANY($1::text[])
+  AND event.event_type = 'status.changed'
+  AND event.payload ? 'goal_state'
+ORDER BY event.local_run_id, event.event_ordinal DESC
+`
+
+type ListLatestAgentRuntimeGoalStateEventsByRunIDsRow struct {
+	LocalRunID string `json:"local_run_id"`
+	Payload    []byte `json:"payload"`
+}
+
+// Latest status.changed event payload carrying goal_state per Run ID so Room
+// Run status reads hydrate Active Goal Bar state across reloads.
+func (q *Queries) ListLatestAgentRuntimeGoalStateEventsByRunIDs(ctx context.Context, runIds []string) ([]ListLatestAgentRuntimeGoalStateEventsByRunIDsRow, error) {
+	rows, err := q.db.Query(ctx, listLatestAgentRuntimeGoalStateEventsByRunIDs, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLatestAgentRuntimeGoalStateEventsByRunIDsRow{}
+	for rows.Next() {
+		var i ListLatestAgentRuntimeGoalStateEventsByRunIDsRow
+		if err := rows.Scan(&i.LocalRunID, &i.Payload); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
