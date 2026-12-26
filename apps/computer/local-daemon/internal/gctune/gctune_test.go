@@ -265,6 +265,231 @@ func TestProcsMaxCapAndWideLingerCoalescing(t *testing.T) {
 	}
 }
 
+func TestProcsActivationGenerationIsolatesStaleWideTokens(t *testing.T) {
+	newTrackedCtrl := func(linger time.Duration) (
+		ctrl *procsController,
+		getCurrent func() int,
+		getRecorded func() []int,
+	) {
+		var (
+			mu       sync.Mutex
+			current  = 12
+			recorded []int
+		)
+		setMaxProcs := func(n int) int {
+			mu.Lock()
+			defer mu.Unlock()
+			prev := current
+			if n > 0 {
+				current = n
+				recorded = append(recorded, n)
+			}
+			return prev
+		}
+		getCurrent = func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return current
+		}
+		getRecorded = func() []int {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(recorded)
+		}
+		ctrl = newProcsController(linger, setMaxProcs, func(string) (string, bool) {
+			return "", false
+		})
+		return ctrl, getCurrent, getRecorded
+	}
+
+	t.Run("restarted session re-applies cap and ignores stale done while new Wide is active", func(t *testing.T) {
+		ctrl, getCurrent, _ := newTrackedCtrl(30 * time.Millisecond)
+
+		restore1 := ctrl.activate(MaxProcs)
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("session 1 activate: GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+
+		// Acquire Wide() in session 1 and stop WITHOUT calling done1 yet.
+		done1 := ctrl.wide()
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("session 1 Wide(): GOMAXPROCS = %d, want 12", got)
+		}
+		restore1()
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("session 1 restore: GOMAXPROCS = %d, want 12", got)
+		}
+
+		// Start session 2: MaxProcs=4 MUST be immediately re-applied even though done1 is uncalled.
+		restore2 := ctrl.activate(MaxProcs)
+		defer restore2()
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("session 2 activate did not re-apply cap: GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+
+		// Acquire Wide() in session 2, then call stale done1() twice.
+		done2 := ctrl.wide()
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("session 2 Wide(): GOMAXPROCS = %d, want 12", got)
+		}
+		done1()
+		done1()
+
+		ctrl.mu.Lock()
+		wc := ctrl.wideCount
+		timer := ctrl.wideTimer
+		ctrl.mu.Unlock()
+		if wc != 1 {
+			t.Fatalf("stale done1() mutated session 2 wideCount to %d, want 1", wc)
+		}
+		if timer != nil {
+			t.Fatal("stale done1() scheduled a linger timer during active session 2 Wide()")
+		}
+
+		// Wait past linger: GOMAXPROCS must remain wide while done2 is still active.
+		time.Sleep(80 * time.Millisecond)
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("stale done1() caused premature narrow while done2 active: GOMAXPROCS = %d, want 12", got)
+		}
+
+		// Releasing done2 (and double-calling it) narrows back to MaxProcs after linger.
+		done2()
+		done2()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for getCurrent() != MaxProcs && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("after done2() + linger, GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+
+		// Calling stale restore1() must not disturb session 2.
+		restore1()
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("stale restore1() disturbed session 2: GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+	})
+
+	t.Run("stale done with no active Wide in restarted session is strict no-op", func(t *testing.T) {
+		ctrl, getCurrent, getRecorded := newTrackedCtrl(30 * time.Millisecond)
+
+		restore1 := ctrl.activate(MaxProcs)
+		done1 := ctrl.wide()
+		restore1()
+
+		restore2 := ctrl.activate(MaxProcs)
+		defer restore2()
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("session 2 activate: GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+
+		beforeHistory := getRecorded()
+		done1()
+		done1()
+
+		ctrl.mu.Lock()
+		wc := ctrl.wideCount
+		timer := ctrl.wideTimer
+		ctrl.mu.Unlock()
+		if wc != 0 || timer != nil {
+			t.Fatalf("stale done1() corrupted idle session 2 state: wideCount=%d timerNonNil=%v", wc, timer != nil)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		if afterHistory := getRecorded(); !slices.Equal(afterHistory, beforeHistory) {
+			t.Fatalf("stale done1() caused stray GOMAXPROCS calls: before=%v after=%v", beforeHistory, afterHistory)
+		}
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("session 2 GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+
+		// Fresh Wide() in session 2 still works normally.
+		done2 := ctrl.wide()
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("session 2 fresh Wide(): GOMAXPROCS = %d, want 12", got)
+		}
+		done2()
+		done2()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for getCurrent() != MaxProcs && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := getCurrent(); got != MaxProcs {
+			t.Fatalf("session 2 fresh Wide() failed to re-narrow: GOMAXPROCS = %d, want %d", got, MaxProcs)
+		}
+	})
+
+	t.Run("real Start/Wide/Stop/Start cycle isolates stale Wide tokens", func(t *testing.T) {
+		t.Setenv(envGCTune, "")
+		t.Setenv(envMaxProcs, "")
+		t.Setenv(envGOGC, "")
+		t.Setenv(envGoMemLimit, "")
+		t.Setenv(envDaemonMemLimit, "")
+
+		origProcs := runtime.GOMAXPROCS(0)
+		stop1 := Start(Options{TickInterval: 50 * time.Millisecond})
+		done1 := Wide()
+		if origProcs > MaxProcs {
+			if got := runtime.GOMAXPROCS(0); got != origProcs {
+				done1()
+				stop1()
+				t.Fatalf("session 1 Wide(): GOMAXPROCS = %d, want %d", got, origProcs)
+			}
+		}
+		stop1()
+		if got := runtime.GOMAXPROCS(0); got != origProcs {
+			t.Fatalf("after stop1: GOMAXPROCS = %d, want %d", got, origProcs)
+		}
+
+		stop2 := Start(Options{TickInterval: 50 * time.Millisecond})
+		defer stop2()
+		if origProcs > MaxProcs {
+			if got := runtime.GOMAXPROCS(0); got != MaxProcs {
+				t.Fatalf("session 2 Start() did not re-apply cap: GOMAXPROCS = %d, want %d", got, MaxProcs)
+			}
+		}
+		done2 := Wide()
+		done1()
+		done1()
+		if origProcs > MaxProcs {
+			if got := runtime.GOMAXPROCS(0); got != origProcs {
+				done2()
+				t.Fatalf("stale done1() disturbed session 2 Wide(): GOMAXPROCS = %d, want %d", got, origProcs)
+			}
+			defaultProcs.mu.Lock()
+			wc := defaultProcs.wideCount
+			defaultProcs.mu.Unlock()
+			if wc != 1 {
+				done2()
+				t.Fatalf("stale done1() mutated defaultProcs.wideCount to %d, want 1", wc)
+			}
+		}
+		done2()
+		done2()
+	})
+
+	t.Run("concurrent stale done callbacks across rapid restarts are race-free", func(t *testing.T) {
+		ctrl, getCurrent, _ := newTrackedCtrl(5 * time.Millisecond)
+		var wg sync.WaitGroup
+		for range 12 {
+			restore := ctrl.activate(MaxProcs)
+			done := ctrl.wide()
+			wg.Add(1)
+			go func(stale func()) {
+				defer wg.Done()
+				time.Sleep(2 * time.Millisecond)
+				stale()
+				stale()
+			}(done)
+			restore()
+		}
+		wg.Wait()
+		if got := getCurrent(); got != 12 {
+			t.Fatalf("after concurrent restart stress, GOMAXPROCS = %d, want 12", got)
+		}
+	})
+}
+
 func TestProcsRespectsSmallHostAndEnvOverrides(t *testing.T) {
 	t.Run("host with <= 4 cores is a no-op", func(t *testing.T) {
 		cur := 4

@@ -25,6 +25,7 @@ type procsController struct {
 	mu          sync.Mutex
 	active      bool
 	narrowed    bool
+	activation  uint64
 	narrowProcs int
 	wideProcs   int
 	wideCount   int
@@ -73,6 +74,10 @@ func (c *procsController) activate(maxProcs int) (restore func()) {
 		return func() {}
 	}
 	c.mu.Lock()
+	if c.active {
+		c.mu.Unlock()
+		return func() {}
+	}
 	current := c.setMaxProcs(0)
 	if current <= maxProcs {
 		c.mu.Unlock()
@@ -82,31 +87,32 @@ func (c *procsController) activate(maxProcs int) (restore func()) {
 		c.wideTimer.Stop()
 		c.wideTimer = nil
 	}
+	c.activation++
+	activation := c.activation
 	c.active = true
 	c.narrowProcs = maxProcs
 	c.wideProcs = current
+	c.wideCount = 0
 	c.wideGen++
-	if c.wideCount == 0 {
-		c.setMaxProcs(maxProcs)
-		c.narrowed = true
-	} else {
-		c.narrowed = false
-	}
+	c.setMaxProcs(maxProcs)
+	c.narrowed = true
 	c.mu.Unlock()
 
 	return sync.OnceFunc(func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if !c.active || c.activation != activation {
+			return
+		}
 		if c.wideTimer != nil {
 			c.wideTimer.Stop()
 			c.wideTimer = nil
 		}
-		c.wideGen++
-		if !c.active {
-			return
-		}
+		c.activation++
 		c.active = false
 		c.narrowed = false
+		c.wideCount = 0
+		c.wideGen++
 		c.setMaxProcs(current)
 	})
 }
@@ -117,6 +123,7 @@ func (c *procsController) wide() (done func()) {
 		c.mu.Unlock()
 		return func() {}
 	}
+	activation := c.activation
 	c.wideCount++
 	c.wideGen++
 	if c.wideTimer != nil {
@@ -132,10 +139,13 @@ func (c *procsController) wide() (done func()) {
 	return sync.OnceFunc(func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if !c.active || c.activation != activation {
+			return
+		}
 		if c.wideCount > 0 {
 			c.wideCount--
 		}
-		if c.wideCount > 0 || !c.active {
+		if c.wideCount > 0 {
 			return
 		}
 		c.wideGen++
@@ -143,7 +153,7 @@ func (c *procsController) wide() (done func()) {
 		c.wideTimer = time.AfterFunc(c.linger, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if !c.active || c.wideCount > 0 || c.wideGen != gen || c.narrowed {
+			if !c.active || c.activation != activation || c.wideCount > 0 || c.wideGen != gen || c.narrowed {
 				return
 			}
 			c.setMaxProcs(c.narrowProcs)
