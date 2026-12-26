@@ -7,7 +7,7 @@ import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client
 import {
   buildMetrics,
   installComputerProbes,
-  observeModelErrors,
+  runWithModelErrorObservation,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -139,15 +139,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
   const harness = new RoomDocumentE2EHarnessClient(request);
   const fixture = await harness.reset();
   const tenantId = fixture.tenant_id;
-  const pageErrors: string[] = [];
-  const checkConsole = await observeModelErrors(page);
-  page.on("pageerror", (error) => pageErrors.push(error.message));
-
-  let originalRuntime: TenantAgentRecord["runtime"] | undefined;
-  let patchedRevision: number | undefined;
-  let testFailed = false;
-
-  try {
+  await runWithModelErrorObservation(page, {}, async ({ addCleanup }) => {
     await harness.connectOwnerComputer();
     await installComputerProbes(page, tenantId);
     await signIn(page);
@@ -167,7 +159,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
     expect(official?.runtime.placement?.runtime_type).toBe("codex");
     const placement = official!.runtime.placement!;
     const computerId = placement.computer_id;
-    originalRuntime = official!.runtime;
+    const originalRuntime = official!.runtime;
 
     const computersResponse = await page.request.get(
       `/v0/tenants/${tenantId}/local-computers`,
@@ -201,7 +193,17 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
     );
     expect(patchResponse.ok(), await patchResponse.text()).toBe(true);
     const patchedAgent = (await patchResponse.json()) as TenantAgentRecord;
-    patchedRevision = patchedAgent.configuration_revision;
+    const patchedRevision = patchedAgent.configuration_revision;
+    addCleanup("restoreAgentRuntime", async () => {
+      await page.request
+        .patch(`/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`, {
+          data: {
+            expected_configuration_revision: patchedRevision,
+            runtime: originalRuntime,
+          },
+        })
+        .catch(() => undefined);
+    });
     expect(patchedAgent.runtime.reasoning_effort).toBe("xhigh");
 
     const directRoomResponse = await page.request.post(
@@ -497,27 +499,5 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
       await expect(runtimeConfig).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
       await expect(agentInfoPanel).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
     });
-
-    await checkConsole();
-    expect(pageErrors).toEqual([]);
-  } catch (error) {
-    testFailed = true;
-    throw error;
-  } finally {
-    await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
-    const postDrainPageErrors = [...pageErrors];
-    if (originalRuntime !== undefined && patchedRevision !== undefined) {
-      await page.request
-        .patch(`/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`, {
-          data: {
-            expected_configuration_revision: patchedRevision,
-            runtime: originalRuntime,
-          },
-        })
-        .catch(() => undefined);
-    }
-    if (!testFailed) {
-      expect(postDrainPageErrors).toEqual([]);
-    }
-  }
+  });
 });

@@ -13,6 +13,7 @@ import {
   isRouteLifecycleTerminationError,
   observeModelErrors,
   parseErrorCodeFromBody,
+  runWithModelErrorObservation,
 } from "../../e2e/local-model-test-support";
 
 type RoutePredicate = (url: URL) => boolean;
@@ -21,10 +22,18 @@ type RouteHandler = (route: Route) => Promise<void> | void;
 interface FakeFrameControl {
   detach: () => void;
   frame: Frame;
+  setUrl: (nextUrl: string) => void;
+}
+
+interface FakePageOptions {
+  routeError?: Error;
+  unrouteAllHandler?: (helpers: {
+    emitPageError: (error: Error) => void;
+  }) => Promise<void> | void;
 }
 
 interface FakePageHarness {
-  createFrame: (parent?: Frame | null) => FakeFrameControl;
+  createFrame: (parent?: Frame | null, initialUrl?: string) => FakeFrameControl;
   dispatchRoute: (options: {
     abortError?: Error;
     beforeFetch?: () => Promise<void> | void;
@@ -37,6 +46,7 @@ interface FakePageHarness {
     fulfillError?: Error;
     method?: string;
     redirectTarget?: { bodyText: string; status: number; url: string };
+    redirectedFrom?: Request | null;
     responseUrl?: string;
     status: number;
     textError?: Error;
@@ -52,52 +62,94 @@ interface FakePageHarness {
   emitClose: () => void;
   emitConsoleError: (url: string, text: string, args?: unknown[]) => void;
   emitFrameDetached: (frame: Frame) => void;
-  emitFrameNavigated: (frame?: Frame) => void;
+  emitFrameNavigated: (frame?: Frame, nextUrl?: string) => void;
   emitNavigationRequest: (
     url: string,
     frame?: Frame,
-  ) => { fail: () => void; finish: () => void; request: Request };
+  ) => {
+    commit: (status?: number) => void;
+    fail: () => void;
+    finish: () => void;
+    request: Request;
+    respond: (status?: number) => void;
+  };
   emitPageError: (error: Error) => void;
+  emitRequest: (options: {
+    frame?: Frame;
+    isNavigationRequest?: boolean;
+    method?: string;
+    redirectedFrom?: Request | null;
+    url: string;
+  }) => Request;
+  emitRequestFailed: (request: Request) => void;
   emitResponse: (options: {
     bodyText?: string;
     method?: string;
+    redirectedFrom?: Request | null;
     request?: Request;
     requestUrl?: string;
     status: number;
     textError?: Error;
     url: string;
   }) => void;
+  emitSpaPushState: (nextUrl: string, frame?: Frame) => void;
+  getListenerStats: () => {
+    activeCount: number;
+    offCount: number;
+    onCount: number;
+    routeCount: number;
+  };
   mainFrame: Frame;
   page: Page;
   setClosed: (closed: boolean) => void;
 }
 
-function createFakePage(): FakePageHarness {
-  const closeListeners = new Set<(page: Page) => void>();
-  const consoleListeners = new Set<(message: ConsoleMessage) => void>();
-  const frameDetachedListeners = new Set<(frame: Frame) => void>();
-  const frameNavigatedListeners = new Set<(frame: Frame) => void>();
-  const pageErrorListeners = new Set<(error: Error) => void>();
-  const requestFailedListeners = new Set<(request: Request) => void>();
-  const requestFinishedListeners = new Set<(request: Request) => void>();
-  const requestListeners = new Set<(request: Request) => void>();
-  const responseListeners = new Set<(response: Response) => void>();
+function createFakePage(options: FakePageOptions = {}): FakePageHarness {
+  const listenersByEvent = new Map<string, Set<(...args: unknown[]) => void>>();
+  const frameControls = new WeakMap<Frame, FakeFrameControl>();
   const routes: Array<{ handler: RouteHandler; predicate: RoutePredicate }> =
     [];
   let closed = false;
+  let onCount = 0;
+  let offCount = 0;
 
-  const createFrame = (parent: Frame | null = null): FakeFrameControl => {
+  const getEventSet = (event: string) => {
+    let set = listenersByEvent.get(event);
+    if (!set) {
+      set = new Set();
+      listenersByEvent.set(event, set);
+    }
+    return set;
+  };
+
+  const emit = (event: string, ...args: unknown[]) => {
+    const set = listenersByEvent.get(event);
+    if (!set) return;
+    for (const listener of [...set]) listener(...args);
+  };
+
+  const createFrame = (
+    parent: Frame | null = null,
+    initialUrl = "http://127.0.0.1:3008/start",
+  ): FakeFrameControl => {
     let detached = false;
+    let currentUrl = initialUrl;
     const frame = {
       isDetached: () => detached,
       parentFrame: () => parent,
+      url: () => currentUrl,
     } as unknown as Frame;
-    return {
+    const control: FakeFrameControl = {
       detach: () => {
         detached = true;
       },
       frame,
+      setUrl: (nextUrl: string) => {
+        currentUrl = nextUrl;
+      },
     };
+    frameControls.set(frame, control);
+    return control;
   };
 
   const mainFrameControl = createFrame(null);
@@ -105,75 +157,18 @@ function createFakePage(): FakePageHarness {
 
   const page = {
     isClosed: vi.fn(() => closed),
-    on: vi.fn((event: string, listener: (...args: never[]) => void) => {
-      switch (event) {
-        case "close":
-          closeListeners.add(listener as (p: Page) => void);
-          break;
-        case "console":
-          consoleListeners.add(listener as (message: ConsoleMessage) => void);
-          break;
-        case "framedetached":
-          frameDetachedListeners.add(listener as (frame: Frame) => void);
-          break;
-        case "framenavigated":
-          frameNavigatedListeners.add(listener as (frame: Frame) => void);
-          break;
-        case "pageerror":
-          pageErrorListeners.add(listener as (error: Error) => void);
-          break;
-        case "request":
-          requestListeners.add(listener as (request: Request) => void);
-          break;
-        case "requestfailed":
-          requestFailedListeners.add(listener as (request: Request) => void);
-          break;
-        case "requestfinished":
-          requestFinishedListeners.add(listener as (request: Request) => void);
-          break;
-        case "response":
-          responseListeners.add(listener as (response: Response) => void);
-          break;
-      }
+    on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      onCount += 1;
+      getEventSet(event).add(listener);
       return page;
     }),
-    off: vi.fn((event: string, listener: (...args: never[]) => void) => {
-      switch (event) {
-        case "close":
-          closeListeners.delete(listener as (p: Page) => void);
-          break;
-        case "console":
-          consoleListeners.delete(
-            listener as (message: ConsoleMessage) => void,
-          );
-          break;
-        case "framedetached":
-          frameDetachedListeners.delete(listener as (frame: Frame) => void);
-          break;
-        case "framenavigated":
-          frameNavigatedListeners.delete(listener as (frame: Frame) => void);
-          break;
-        case "pageerror":
-          pageErrorListeners.delete(listener as (error: Error) => void);
-          break;
-        case "request":
-          requestListeners.delete(listener as (request: Request) => void);
-          break;
-        case "requestfailed":
-          requestFailedListeners.delete(listener as (request: Request) => void);
-          break;
-        case "requestfinished":
-          requestFinishedListeners.delete(
-            listener as (request: Request) => void,
-          );
-          break;
-        case "response":
-          responseListeners.delete(listener as (response: Response) => void);
-          break;
-      }
+    off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      offCount += 1;
+      listenersByEvent.get(event)?.delete(listener);
       return page;
     }),
     route: vi.fn(async (predicate: RoutePredicate, handler: RouteHandler) => {
+      if (options.routeError) throw options.routeError;
       routes.push({ handler, predicate });
     }),
     unroute: vi.fn(
@@ -189,11 +184,38 @@ function createFakePage(): FakePageHarness {
         }
       },
     ),
+    unrouteAll: vi.fn(async () => {
+      if (options.unrouteAllHandler) {
+        await options.unrouteAllHandler({ emitPageError });
+      }
+      routes.length = 0;
+    }),
   } as unknown as Page;
+
+  const createRequest = ({
+    frame = mainFrame,
+    isNavigationRequest = false,
+    method = "GET",
+    redirectedFrom = null,
+    url,
+  }: {
+    frame?: Frame;
+    isNavigationRequest?: boolean;
+    method?: string;
+    redirectedFrom?: Request | null;
+    url: string;
+  }): Request =>
+    ({
+      frame: () => frame,
+      isNavigationRequest: () => isNavigationRequest,
+      method: () => method,
+      redirectedFrom: () => redirectedFrom,
+      url: () => url,
+    }) as unknown as Request;
 
   const emitClose = () => {
     closed = true;
-    for (const listener of closeListeners) listener(page);
+    emit("close", page);
   };
 
   const emitConsoleError = (
@@ -207,43 +229,43 @@ function createFakePage(): FakePageHarness {
       text: () => text,
       type: () => "error",
     } as unknown as ConsoleMessage;
-    for (const listener of consoleListeners) listener(message);
+    emit("console", message);
   };
 
   const emitFrameDetached = (frame: Frame) => {
-    for (const listener of frameDetachedListeners) listener(frame);
+    frameControls.get(frame)?.detach();
+    emit("framedetached", frame);
   };
 
-  const emitFrameNavigated = (frame: Frame = mainFrame) => {
-    for (const listener of frameNavigatedListeners) listener(frame);
+  const emitFrameNavigated = (frame: Frame = mainFrame, nextUrl?: string) => {
+    if (nextUrl) frameControls.get(frame)?.setUrl(nextUrl);
+    emit("framenavigated", frame);
   };
 
-  const emitNavigationRequest = (url: string, frame: Frame = mainFrame) => {
-    const request = {
-      frame: () => frame,
-      isNavigationRequest: () => true,
-      method: () => "GET",
-      url: () => url,
-    } as unknown as Request;
-    for (const listener of requestListeners) listener(request);
-    return {
-      fail: () => {
-        for (const listener of requestFailedListeners) listener(request);
-      },
-      finish: () => {
-        for (const listener of requestFinishedListeners) listener(request);
-      },
-      request,
-    };
+  const emitSpaPushState = (nextUrl: string, frame: Frame = mainFrame) => {
+    emitFrameNavigated(frame, nextUrl);
   };
 
-  const emitPageError = (error: Error) => {
-    for (const listener of pageErrorListeners) listener(error);
+  const emitRequest = (reqOptions: {
+    frame?: Frame;
+    isNavigationRequest?: boolean;
+    method?: string;
+    redirectedFrom?: Request | null;
+    url: string;
+  }) => {
+    const request = createRequest(reqOptions);
+    emit("request", request);
+    return request;
+  };
+
+  const emitRequestFailed = (request: Request) => {
+    emit("requestfailed", request);
   };
 
   const emitResponse = ({
     bodyText = "",
     method = "GET",
+    redirectedFrom = null,
     request,
     requestUrl,
     status,
@@ -252,6 +274,7 @@ function createFakePage(): FakePageHarness {
   }: {
     bodyText?: string;
     method?: string;
+    redirectedFrom?: Request | null;
     request?: Request;
     requestUrl?: string;
     status: number;
@@ -260,12 +283,11 @@ function createFakePage(): FakePageHarness {
   }) => {
     const req =
       request ??
-      ({
-        frame: () => mainFrame,
-        isNavigationRequest: () => false,
-        method: () => method,
-        url: () => requestUrl ?? url,
-      } as unknown as Request);
+      createRequest({
+        method,
+        redirectedFrom,
+        url: requestUrl ?? url,
+      });
     const res = {
       ok: () => status >= 200 && status < 300,
       request: () => req,
@@ -276,7 +298,34 @@ function createFakePage(): FakePageHarness {
       },
       url: () => url,
     } as unknown as Response;
-    for (const listener of responseListeners) listener(res);
+    emit("response", res);
+  };
+
+  const emitNavigationRequest = (url: string, frame: Frame = mainFrame) => {
+    const request = emitRequest({
+      frame,
+      isNavigationRequest: true,
+      url,
+    });
+    const respond = (status = 200) => {
+      emitResponse({ bodyText: "<html></html>", request, status, url });
+    };
+    const finish = () => {
+      emit("requestfinished", request);
+    };
+    const fail = () => {
+      emit("requestfailed", request);
+    };
+    const commit = (status = 200) => {
+      respond(status);
+      emitFrameNavigated(frame, url);
+      finish();
+    };
+    return { commit, fail, finish, request, respond };
+  };
+
+  const emitPageError = (error: Error) => {
+    emit("pageerror", error);
   };
 
   const dispatchRoute = async ({
@@ -291,6 +340,7 @@ function createFakePage(): FakePageHarness {
     fulfillError,
     method = "GET",
     redirectTarget,
+    redirectedFrom = null,
     responseUrl,
     status,
     textError,
@@ -307,17 +357,18 @@ function createFakePage(): FakePageHarness {
     fulfillError?: Error;
     method?: string;
     redirectTarget?: { bodyText: string; status: number; url: string };
+    redirectedFrom?: Request | null;
     responseUrl?: string;
     status: number;
     textError?: Error;
     url: string;
   }) => {
-    const request = {
-      frame: () => frame,
-      isNavigationRequest: () => false,
-      method: () => method,
-      url: () => url,
-    } as unknown as Request;
+    const request = createRequest({
+      frame,
+      method,
+      redirectedFrom,
+      url,
+    });
     let aborted = false;
     let fellBack = false;
     let fulfilled = false;
@@ -353,11 +404,11 @@ function createFakePage(): FakePageHarness {
         if (fallbackError) throw fallbackError;
         fellBack = true;
       },
-      fetch: async (options?: Parameters<Route["fetch"]>[0]) => {
-        fetchOptions = options;
+      fetch: async (fetchOpts?: Parameters<Route["fetch"]>[0]) => {
+        fetchOptions = fetchOpts;
         if (beforeFetch) await beforeFetch();
         if (fetchError) throw fetchError;
-        if (redirectTarget && options?.maxRedirects !== 0) {
+        if (redirectTarget && fetchOpts?.maxRedirects !== 0) {
           activeStatus = redirectTarget.status;
           activeBodyText = redirectTarget.bodyText;
           activeResponseUrl = redirectTarget.url;
@@ -404,6 +455,19 @@ function createFakePage(): FakePageHarness {
     };
   };
 
+  const getListenerStats = () => {
+    let activeCount = 0;
+    for (const set of listenersByEvent.values()) {
+      activeCount += set.size;
+    }
+    return {
+      activeCount,
+      offCount,
+      onCount,
+      routeCount: routes.length,
+    };
+  };
+
   return {
     createFrame,
     dispatchRoute,
@@ -413,7 +477,11 @@ function createFakePage(): FakePageHarness {
     emitFrameNavigated,
     emitNavigationRequest,
     emitPageError,
+    emitRequest,
+    emitRequestFailed,
     emitResponse,
+    emitSpaPushState,
+    getListenerStats,
     mainFrame,
     page,
     setClosed: (next: boolean) => {
@@ -425,6 +493,7 @@ function createFakePage(): FakePageHarness {
 const POLICY_URL =
   "http://127.0.0.1:3008/v0/tenants/tenant_acme/enterprise/security-policy";
 const SESSION_URL = "http://127.0.0.1:3008/v0/session";
+const SESSION_RETRY_URL = "http://127.0.0.1:3008/v0/session?retry=1";
 const UNRELATED_AUTH_URL = "http://127.0.0.1:3008/auth/external-login";
 const ROLLBACK_URL =
   "http://127.0.0.1:3008/v0/tenants/tenant_acme/local-computers/cmp_1/local-health/rollback";
@@ -449,12 +518,17 @@ describe("parseErrorCodeFromBody", () => {
 });
 
 describe("observeModelErrors", () => {
-  it("verifies buffered enterprise 404 body even when Chromium evicts CDP response body during corroborated page navigation", async () => {
+  it("verifies buffered enterprise 404 body even when Chromium evicts CDP response body during corroborated document navigation", async () => {
     const harness = createFakePage();
     const checkConsole = await observeModelErrors(harness.page);
 
     const { fulfilled, request } = await harness.dispatchRoute({
-      beforeFulfill: () => harness.emitFrameNavigated(),
+      beforeFulfill: () => {
+        const nav = harness.emitNavigationRequest(
+          "http://127.0.0.1:3008/t/acme/settings/models",
+        );
+        nav.commit();
+      },
       bodyText: JSON.stringify({
         error: { code: "ENTERPRISE_MODE_DISABLED" },
       }),
@@ -464,8 +538,6 @@ describe("observeModelErrors", () => {
     });
     expect(fulfilled).toBe(false);
 
-    // Chromium delivered the response and emitted the 404 console error for
-    // this exact Request before navigation evicted its CDP body cache.
     harness.emitResponse({
       request,
       status: 404,
@@ -480,6 +552,7 @@ describe("observeModelErrors", () => {
     );
 
     await expect(checkConsole()).resolves.toBeUndefined();
+    expect(harness.getListenerStats().activeCount).toBe(0);
   });
 
   it("reconciles initial /v0/session 401 and synthetic rollback 409 when drift is expected", async () => {
@@ -504,6 +577,12 @@ describe("observeModelErrors", () => {
       url: SESSION_URL,
     });
     expect(secondSession.fellBack).toBe(true);
+    harness.emitResponse({
+      bodyText: JSON.stringify({ id: "sess_1" }),
+      request: secondSession.request,
+      status: 200,
+      url: SESSION_URL,
+    });
 
     harness.emitResponse({
       bodyText: JSON.stringify({ error: { code: "MANUAL_DRIFT_DETECTED" } }),
@@ -517,16 +596,111 @@ describe("observeModelErrors", () => {
     );
 
     await expect(checkConsole()).resolves.toBeUndefined();
+    expect(harness.getListenerStats().activeCount).toBe(0);
+  });
+
+  it("drains delayed fallback responses arriving after route.fallback resolves and catches second 401 and 500", async () => {
+    for (const scenario of [
+      {
+        code: "UNAUTHENTICATED",
+        expectedMatch: /HTTP_401:UNAUTHENTICATED/,
+        status: 401,
+      },
+      {
+        code: "INTERNAL_ERROR",
+        expectedMatch: /HTTP_500:INTERNAL_ERROR/,
+        status: 500,
+      },
+    ]) {
+      const harness = createFakePage();
+      const checkConsole = await observeModelErrors(harness.page, {
+        fallbackDrainTimeoutMs: 500,
+      });
+
+      await harness.dispatchRoute({
+        bodyText: JSON.stringify({ error: { code: "UNAUTHENTICATED" } }),
+        status: 401,
+        url: SESSION_URL,
+      });
+      harness.emitConsoleError(
+        SESSION_URL,
+        "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+      );
+
+      // Second /v0/session falls back; route.fallback() resolves immediately
+      // while the browser response arrives asynchronously after checkConsole starts.
+      const fallbackSession = await harness.dispatchRoute({
+        bodyText: JSON.stringify({ error: { code: scenario.code } }),
+        status: scenario.status,
+        url: SESSION_URL,
+      });
+      expect(fallbackSession.fellBack).toBe(true);
+
+      const checkPromise = checkConsole();
+      setTimeout(() => {
+        harness.emitResponse({
+          bodyText: JSON.stringify({ error: { code: scenario.code } }),
+          request: fallbackSession.request,
+          status: scenario.status,
+          url: SESSION_URL,
+        });
+        harness.emitConsoleError(
+          SESSION_URL,
+          `Failed to load resource: the server responded with a status of ${scenario.status}`,
+        );
+      }, 15);
+
+      await expect(checkPromise).rejects.toThrow(scenario.expectedMatch);
+      expect(harness.getListenerStats().activeCount).toBe(0);
+    }
+  });
+
+  it("fails with fallback_drain_timeout when a fallback request never settles and settles cleanly on requestfailed", async () => {
+    const timeoutHarness = createFakePage();
+    const checkTimeout = await observeModelErrors(timeoutHarness.page, {
+      fallbackDrainTimeoutMs: 30,
+    });
+
+    const unsettled = await timeoutHarness.dispatchRoute({
+      bodyText: "",
+      method: "POST",
+      status: 200,
+      url: SESSION_URL,
+    });
+    expect(unsettled.fellBack).toBe(true);
+    await expect(checkTimeout()).rejects.toThrow(/fallback_drain_timeout/);
+    expect(timeoutHarness.getListenerStats().activeCount).toBe(0);
+
+    const failedHarness = createFakePage();
+    const checkFailed = await observeModelErrors(failedHarness.page, {
+      fallbackDrainTimeoutMs: 500,
+    });
+    const abortedFallback = await failedHarness.dispatchRoute({
+      bodyText: "",
+      method: "POST",
+      status: 0,
+      url: SESSION_URL,
+    });
+    expect(abortedFallback.fellBack).toBe(true);
+    const checkPromise = checkFailed();
+    setTimeout(() => {
+      failedHarness.emitRequestFailed(abortedFallback.request);
+    }, 10);
+    await expect(checkPromise).resolves.toBeUndefined();
+    expect(failedHarness.getListenerStats().activeCount).toBe(0);
   });
 
   it("does not allow a buffered initial /v0/session 401 lost before browser delivery to mask a later same-URL HTTP 500", async () => {
     const harness = createFakePage();
     const checkConsole = await observeModelErrors(harness.page);
 
-    // Initial /v0/session 401 is buffered in Node, then aborted by corroborated
-    // navigation before Chromium ever receives a response for it.
     const initialSession = await harness.dispatchRoute({
-      beforeFulfill: () => harness.emitFrameNavigated(),
+      beforeFulfill: () => {
+        const nav = harness.emitNavigationRequest(
+          "http://127.0.0.1:3008/login-next",
+        );
+        nav.commit();
+      },
       bodyText: JSON.stringify({ error: { code: "UNAUTHENTICATED" } }),
       fulfillError: new Error("Navigation interrupted: net::ERR_ABORTED"),
       status: 401,
@@ -534,7 +708,6 @@ describe("observeModelErrors", () => {
     });
     expect(initialSession.fulfilled).toBe(false);
 
-    // Later same-URL /v0/session falls back and hits HTTP 500.
     const fallbackSession = await harness.dispatchRoute({
       bodyText: JSON.stringify({ error: { code: "INTERNAL_ERROR" } }),
       status: 500,
@@ -567,8 +740,6 @@ describe("observeModelErrors", () => {
     });
     expect(initialSession.fulfilled).toBe(true);
 
-    // Without a browser-delivered response for that Request, a later same-URL
-    // zero-arg console error must remain unconsumed and fail loudly.
     harness.emitConsoleError(
       SESSION_URL,
       "Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
@@ -695,6 +866,27 @@ describe("observeModelErrors", () => {
     }
   });
 
+  it("records route.abort failures as abort_failed instead of swallowing them", async () => {
+    const harness = createFakePage();
+    const checkConsole = await observeModelErrors(harness.page);
+
+    const result = await harness.dispatchRoute({
+      abortError: new Error("Protocol error (Fetch.failRequest): bad state"),
+      beforeFetch: () => {
+        const nav = harness.emitNavigationRequest("http://127.0.0.1:3008/next");
+        nav.commit();
+      },
+      bodyText: "",
+      fetchError: new Error("Navigation interrupted: net::ERR_ABORTED"),
+      status: 0,
+      url: POLICY_URL,
+    });
+    expect(result.aborted).toBe(false);
+    expect(result.settlementCount).toBe(1);
+
+    await expect(checkConsole()).rejects.toThrow(/abort_failed/);
+  });
+
   it("never treats double handling or bare request abort without corroborated navigation/closure as benign", async () => {
     for (const message of [
       "Route is already handled!",
@@ -740,7 +932,6 @@ describe("observeModelErrors", () => {
       await expect(checkFallback()).rejects.toThrow(/fallback_failed/);
     }
 
-    // Even when the page closes or navigates, Route is already handled must fail.
     const closedHarness = createFakePage();
     const checkClosed = await observeModelErrors(closedHarness.page);
     closedHarness.emitClose();
@@ -753,7 +944,59 @@ describe("observeModelErrors", () => {
     await expect(checkClosed()).rejects.toThrow(/fulfill_failed/);
   });
 
-  it("ignores Playwright lifecycle errors during route.fetch only when corroborated by closure or in-flight navigation", async () => {
+  it("does not allow failed document navigation or SPA pushState to corroborate a later bare net::ERR_ABORTED", async () => {
+    // 1. A failed navigation request during route.fetch must NOT corroborate a bare abort.
+    const failedNavHarness = createFakePage();
+    const checkFailedNav = await observeModelErrors(failedNavHarness.page);
+
+    await failedNavHarness.dispatchRoute({
+      beforeFetch: () => {
+        const nav = failedNavHarness.emitNavigationRequest(
+          "http://127.0.0.1:3008/unreachable",
+        );
+        nav.fail();
+      },
+      bodyText: "",
+      fetchError: new Error("net::ERR_ABORTED"),
+      status: 0,
+      url: POLICY_URL,
+    });
+    await expect(checkFailedNav()).rejects.toThrow(/fetch_failed/);
+
+    // 2. A same-document SPA pushState (framenavigated with no navigation request)
+    // must NOT corroborate a bare abort on the open document.
+    const spaHarness = createFakePage();
+    const checkSpa = await observeModelErrors(spaHarness.page);
+
+    await spaHarness.dispatchRoute({
+      beforeFetch: () => {
+        spaHarness.emitSpaPushState("http://127.0.0.1:3008/t/acme/rooms/1");
+      },
+      bodyText: "",
+      fetchError: new Error("net::ERR_ABORTED"),
+      status: 0,
+      url: POLICY_URL,
+    });
+    await expect(checkSpa()).rejects.toThrow(/fetch_failed/);
+
+    const spaFulfillHarness = createFakePage();
+    const checkSpaFulfill = await observeModelErrors(spaFulfillHarness.page);
+
+    await spaFulfillHarness.dispatchRoute({
+      beforeFulfill: () => {
+        spaFulfillHarness.emitSpaPushState(
+          "http://127.0.0.1:3008/t/acme/settings/models",
+        );
+      },
+      bodyText: JSON.stringify({ enabled: false }),
+      fulfillError: new Error("Navigation interrupted: net::ERR_ABORTED"),
+      status: 200,
+      url: POLICY_URL,
+    });
+    await expect(checkSpaFulfill()).rejects.toThrow(/fulfill_failed/);
+  });
+
+  it("ignores Playwright lifecycle errors during route.fetch only when corroborated by closure or committed/active document navigation", async () => {
     for (const message of [
       "Target page, context or browser has been closed",
       "Request context disposed",
@@ -772,8 +1015,6 @@ describe("observeModelErrors", () => {
       await expect(checkConsole()).resolves.toBeUndefined();
     }
 
-    // Corroborated navigation during route.fetch allows net::ERR_ABORTED,
-    // while a later request on the quiescent open page still fails on bare abort.
     const navHarness = createFakePage();
     const checkNav = await observeModelErrors(navHarness.page);
 
@@ -782,8 +1023,7 @@ describe("observeModelErrors", () => {
         const nav = navHarness.emitNavigationRequest(
           "http://127.0.0.1:3008/next",
         );
-        navHarness.emitFrameNavigated();
-        nav.finish();
+        nav.commit();
       },
       bodyText: "",
       fetchError: new Error("Navigation interrupted: net::ERR_ABORTED"),
@@ -887,7 +1127,6 @@ describe("observeModelErrors", () => {
     const harness = createFakePage();
     const checkConsole = await observeModelErrors(harness.page);
 
-    // /v0/session responds with a 302 redirect to an unrelated URL that returns 401.
     const redirected = await harness.dispatchRoute({
       bodyText: "",
       redirectTarget: {
@@ -901,9 +1140,9 @@ describe("observeModelErrors", () => {
     expect(redirected.fetchOptions).toEqual({ maxRedirects: 0 });
     expect(redirected.fulfilled).toBe(true);
 
-    // Browser follows the 302 to the unrelated URL and receives 401.
     harness.emitResponse({
       bodyText: JSON.stringify({ error: { code: "UNAUTHENTICATED" } }),
+      redirectedFrom: redirected.request,
       status: 401,
       url: UNRELATED_AUTH_URL,
     });
@@ -912,7 +1151,61 @@ describe("observeModelErrors", () => {
       "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
     );
 
-    await expect(checkConsole()).rejects.toThrow(/HTTP_401:UNAUTHENTICATED/);
+    await expect(checkConsole()).rejects.toThrow(
+      /HTTP_401:redirected:UNAUTHENTICATED/,
+    );
+  });
+
+  it("rejects a redirected 302 -> /v0/session?retry=1 typed 401 via redirectedFrom on both route and response paths", async () => {
+    // 1. Redirected request enters page.route handler
+    const routeHarness = createFakePage();
+    const checkRoute = await observeModelErrors(routeHarness.page);
+
+    const first = await routeHarness.dispatchRoute({
+      bodyText: "",
+      status: 302,
+      url: SESSION_URL,
+    });
+    expect(first.fetchOptions).toEqual({ maxRedirects: 0 });
+
+    await routeHarness.dispatchRoute({
+      bodyText: JSON.stringify({ error: { code: "UNAUTHENTICATED" } }),
+      redirectedFrom: first.request,
+      status: 401,
+      url: SESSION_RETRY_URL,
+    });
+    routeHarness.emitConsoleError(
+      SESSION_RETRY_URL,
+      "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    );
+
+    await expect(checkRoute()).rejects.toThrow(
+      /HTTP_401:redirected:UNAUTHENTICATED/,
+    );
+
+    // 2. Redirected request arrives directly on page.on("response")
+    const responseHarness = createFakePage();
+    const checkResponse = await observeModelErrors(responseHarness.page);
+
+    const initial = await responseHarness.dispatchRoute({
+      bodyText: "",
+      status: 302,
+      url: SESSION_URL,
+    });
+    responseHarness.emitResponse({
+      bodyText: JSON.stringify({ error: { code: "UNAUTHENTICATED" } }),
+      redirectedFrom: initial.request,
+      status: 401,
+      url: SESSION_RETRY_URL,
+    });
+    responseHarness.emitConsoleError(
+      SESSION_RETRY_URL,
+      "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    );
+
+    await expect(checkResponse()).rejects.toThrow(
+      /HTTP_401:redirected:UNAUTHENTICATED/,
+    );
   });
 
   it("rejects a 401 whose response URL differs from /v0/session even if a redirect was followed downstream", async () => {
@@ -957,8 +1250,6 @@ describe("observeModelErrors", () => {
       url: POLICY_URL,
     });
 
-    // Wait a tick so the route handler registers in inFlightRoutes, then invoke
-    // checkConsole() while the route is still draining.
     await Promise.resolve();
     const checkPromise = checkConsole();
     releaseFetch();
@@ -970,52 +1261,172 @@ describe("observeModelErrors", () => {
     expect(specPageErrors).toEqual(["Uncaught TypeError: drain crash"]);
   });
 
-  it("catches a post-drain pageerror when specs assert pageErrors after draining routes", async () => {
-    const harness = createFakePage();
-    const specPageErrors: string[] = [];
-    const checkConsole = await observeModelErrors(harness.page);
-    harness.page.on("pageerror", (error) => specPageErrors.push(error.message));
-
-    let releaseDrain!: () => void;
-    const drainGate = new Promise<void>((resolve) => {
-      releaseDrain = resolve;
+  it("detaches every registered listener symmetrically when setup rejects or dispose runs on early test failure", async () => {
+    // 1. Setup failure (page.route rejects)
+    const failingSetupHarness = createFakePage({
+      routeError: new Error("Protocol error: route registration failed"),
     });
-    const unrouteAll = async () => {
-      await drainGate;
-      harness.emitPageError(new Error("Uncaught ReferenceError: late drain"));
-    };
-
-    const runSpec = async () => {
-      let testFailed = false;
-      try {
-        await checkConsole();
-        expect(specPageErrors).toEqual([]);
-      } catch (error) {
-        testFailed = true;
-        throw error;
-      } finally {
-        const drainPromise = unrouteAll();
-        releaseDrain();
-        await drainPromise;
-        const postDrainPageErrors = [...specPageErrors];
-        if (!testFailed) {
-          expect(postDrainPageErrors, postDrainPageErrors.join("\n")).toEqual(
-            [],
-          );
-        }
-      }
-    };
-
-    await expect(runSpec()).rejects.toThrow(
-      /Uncaught ReferenceError: late drain/,
+    await expect(observeModelErrors(failingSetupHarness.page)).rejects.toThrow(
+      /route registration failed/,
     );
-    expect(specPageErrors).toEqual(["Uncaught ReferenceError: late drain"]);
+    const setupStats = failingSetupHarness.getListenerStats();
+    expect(setupStats.onCount).toBeGreaterThan(0);
+    expect(setupStats.offCount).toBe(setupStats.onCount);
+    expect(setupStats.activeCount).toBe(0);
+    expect(setupStats.routeCount).toBe(0);
+
+    // 2. Early test failure (caller calls dispose() without calling checkConsole())
+    const earlyFailureHarness = createFakePage();
+    const checkConsole = await observeModelErrors(earlyFailureHarness.page);
+    expect(earlyFailureHarness.getListenerStats().activeCount).toBeGreaterThan(
+      0,
+    );
+    await checkConsole.dispose();
+    await checkConsole.dispose(); // idempotent
+    const disposeStats = earlyFailureHarness.getListenerStats();
+    expect(disposeStats.offCount).toBe(disposeStats.onCount);
+    expect(disposeStats.activeCount).toBe(0);
+    expect(disposeStats.routeCount).toBe(0);
+  });
+});
+
+describe("runWithModelErrorObservation", () => {
+  it("catches a post-drain pageerror emitted during page.unrouteAll and detaches all listeners", async () => {
+    const harness = createFakePage({
+      unrouteAllHandler: async ({ emitPageError }) => {
+        await Promise.resolve();
+        emitPageError(new Error("Uncaught ReferenceError: late drain"));
+      },
+    });
+
+    const ranCleanup: string[] = [];
+    await expect(
+      runWithModelErrorObservation(harness.page, {}, async ({ addCleanup }) => {
+        addCleanup("restore", () => {
+          ranCleanup.push("restore");
+        });
+      }),
+    ).rejects.toThrow(/Uncaught ReferenceError: late drain/);
+
+    expect(ranCleanup).toEqual(["restore"]);
+    const stats = harness.getListenerStats();
+    expect(stats.offCount).toBe(stats.onCount);
+    expect(stats.activeCount).toBe(0);
+    expect(stats.routeCount).toBe(0);
+  });
+
+  it("detaches all listeners symmetrically on setup failure and early test failure", async () => {
+    const setupHarness = createFakePage({
+      routeError: new Error("route setup boom"),
+    });
+    await expect(
+      runWithModelErrorObservation(setupHarness.page, {}, async () => {
+        throw new Error("should not run");
+      }),
+    ).rejects.toThrow(/route setup boom/);
+    expect(setupHarness.getListenerStats()).toMatchObject({
+      activeCount: 0,
+      routeCount: 0,
+    });
+    expect(setupHarness.getListenerStats().offCount).toBe(
+      setupHarness.getListenerStats().onCount,
+    );
+
+    const earlyHarness = createFakePage();
+    await expect(
+      runWithModelErrorObservation(earlyHarness.page, {}, async () => {
+        throw new Error("early assertion failure");
+      }),
+    ).rejects.toThrow(/early assertion failure/);
+    expect(earlyHarness.getListenerStats()).toMatchObject({
+      activeCount: 0,
+      routeCount: 0,
+    });
+    expect(earlyHarness.getListenerStats().offCount).toBe(
+      earlyHarness.getListenerStats().onCount,
+    );
+  });
+
+  it("preserves primary test error and post-drain pageerror when cleanup fails while still running all remaining restores", async () => {
+    // 1. Primary test error preserved even when first cleanup task fails
+    const primaryHarness = createFakePage();
+    const primaryRestores: string[] = [];
+    await expect(
+      runWithModelErrorObservation(
+        primaryHarness.page,
+        {},
+        async ({ addCleanup }) => {
+          addCleanup("unsnooze:1", () => {
+            primaryRestores.push("unsnooze:1");
+            throw new Error("unsnooze 500");
+          });
+          addCleanup("unsnooze:2", () => {
+            primaryRestores.push("unsnooze:2");
+          });
+          addCleanup("standaloneServer.close", () => {
+            primaryRestores.push("standaloneServer.close");
+          });
+          throw new Error("primary test assertion failed");
+        },
+      ),
+    ).rejects.toThrow(/primary test assertion failed/);
+    expect(primaryRestores).toEqual([
+      "unsnooze:1",
+      "unsnooze:2",
+      "standaloneServer.close",
+    ]);
+    expect(primaryHarness.getListenerStats().activeCount).toBe(0);
+
+    // 2. Post-drain pageerror preserved even when first cleanup task fails
+    const drainHarness = createFakePage({
+      unrouteAllHandler: ({ emitPageError }) => {
+        emitPageError(new Error("Uncaught Error: post-drain"));
+      },
+    });
+    const drainRestores: string[] = [];
+    await expect(
+      runWithModelErrorObservation(
+        drainHarness.page,
+        {},
+        async ({ addCleanup }) => {
+          addCleanup("unsnooze:1", () => {
+            drainRestores.push("unsnooze:1");
+            throw new Error("unsnooze failed");
+          });
+          addCleanup("unsnooze:2", () => {
+            drainRestores.push("unsnooze:2");
+          });
+        },
+      ),
+    ).rejects.toThrow(/Uncaught Error: post-drain/);
+    expect(drainRestores).toEqual(["unsnooze:1", "unsnooze:2"]);
+    expect(drainHarness.getListenerStats().activeCount).toBe(0);
+
+    // 3. When primary and drain succeed, cleanup failure surfaces and still runs remaining restores
+    const cleanupHarness = createFakePage();
+    const cleanupRestores: string[] = [];
+    await expect(
+      runWithModelErrorObservation(
+        cleanupHarness.page,
+        {},
+        async ({ addCleanup }) => {
+          addCleanup("unsnooze:1", () => {
+            cleanupRestores.push("unsnooze:1");
+            throw new Error("unsnooze 503");
+          });
+          addCleanup("unsnooze:2", () => {
+            cleanupRestores.push("unsnooze:2");
+          });
+        },
+      ),
+    ).rejects.toThrow(/Cleanup failed after test: unsnooze:1: unsnooze 503/);
+    expect(cleanupRestores).toEqual(["unsnooze:1", "unsnooze:2"]);
+    expect(cleanupHarness.getListenerStats().activeCount).toBe(0);
   });
 });
 
 describe("isRouteLifecycleTerminationError", () => {
   it("requires corroborated closure or navigation and rejects double handling, bare aborts, and transport/protocol errors", () => {
-    // Uncorroborated errors never classify as benign lifecycle termination.
     expect(
       isRouteLifecycleTerminationError(
         new Error("Target page, context or browser has been closed"),
@@ -1036,7 +1447,6 @@ describe("isRouteLifecycleTerminationError", () => {
       isRouteLifecycleTerminationError(new Error("The request was aborted")),
     ).toBe(false);
 
-    // Double handling is never benign even with closure/navigation signals.
     expect(
       isRouteLifecycleTerminationError(new Error("Route is already handled"), {
         frameDetached: true,
@@ -1046,7 +1456,6 @@ describe("isRouteLifecycleTerminationError", () => {
       }),
     ).toBe(false);
 
-    // Closure errors require closure/detachment/teardown corroboration.
     expect(
       isRouteLifecycleTerminationError(
         new Error("Target page, context or browser has been closed"),
@@ -1064,7 +1473,6 @@ describe("isRouteLifecycleTerminationError", () => {
       }),
     ).toBe(false);
 
-    // Navigation errors require corroborated navigation or closure.
     expect(
       isRouteLifecycleTerminationError(
         new Error("Navigation interrupted: net::ERR_ABORTED"),
@@ -1077,7 +1485,6 @@ describe("isRouteLifecycleTerminationError", () => {
       }),
     ).toBe(true);
 
-    // Real backend transport and CDP protocol errors always fail.
     for (const message of [
       "connect ECONNREFUSED 127.0.0.1:8080",
       "socket hang up",

@@ -3,6 +3,7 @@ import {
   expect,
   type APIResponse,
   type ConsoleMessage,
+  type Download,
   type Frame,
   type Page,
   type Request,
@@ -111,6 +112,20 @@ export interface RouteLifecycleContext {
   settled?: boolean;
 }
 
+export interface ObserveModelErrorsOptions {
+  drift?: boolean;
+  fallbackDrainTimeoutMs?: number;
+}
+
+export interface ModelErrorChecker {
+  (): Promise<void>;
+  dispose: () => Promise<void>;
+}
+
+export interface ModelErrorObservationContext {
+  addCleanup: (name: string, task: () => Promise<void> | void) => void;
+}
+
 interface ObservedRejection {
   allowConsoleError: boolean;
   code: string;
@@ -123,6 +138,14 @@ interface RoutedExpectedRejection {
   entry: ObservedRejection;
   status: number;
 }
+
+interface PendingFallback {
+  promise: Promise<void>;
+  resolve: () => void;
+  url: string;
+}
+
+const DEFAULT_FALLBACK_DRAIN_TIMEOUT_MS = 5_000;
 
 function formatErrorDetail(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -199,37 +222,69 @@ function expectedCodeForUnexpectedStatus(path: string): string {
   return "OK";
 }
 
-function safePathname(url: string): string {
+function safeCall<T>(fn: () => T, fallback: T): T {
   try {
-    return new URL(url).pathname;
+    return fn();
   } catch {
-    return url;
+    return fallback;
   }
+}
+
+function safePathname(url: string): string {
+  return safeCall(() => new URL(url).pathname, url);
 }
 
 function isSameUrl(expectedUrl: string, actualUrl: string): boolean {
-  try {
-    return new URL(expectedUrl).href === new URL(actualUrl).href;
-  } catch {
-    return expectedUrl === actualUrl;
-  }
+  return safeCall(
+    () => new URL(expectedUrl).href === new URL(actualUrl).href,
+    expectedUrl === actualUrl,
+  );
 }
 
-function safeGetFrame(request: Request): Frame | null {
-  if (typeof request.frame !== "function") return null;
-  try {
-    return request.frame();
-  } catch {
-    return null;
-  }
+function sameDocumentUrl(firstUrl: string, secondUrl: string): boolean {
+  return safeCall(() => {
+    const first = new URL(firstUrl);
+    const second = new URL(secondUrl);
+    return (
+      first.origin === second.origin &&
+      first.pathname === second.pathname &&
+      first.search === second.search
+    );
+  }, firstUrl === secondUrl);
 }
 
-function safeGetParentFrame(frame: Frame): Frame | null {
-  if (typeof frame.parentFrame !== "function") return null;
-  try {
-    return frame.parentFrame();
-  } catch {
-    return null;
+const safeGetFrame = (request: Request): Frame | null =>
+  typeof request.frame === "function"
+    ? safeCall(() => request.frame(), null)
+    : null;
+
+const safeGetFrameUrl = (frame: Frame): string =>
+  typeof frame.url === "function" ? safeCall(() => frame.url(), "") : "";
+
+const safeGetParentFrame = (frame: Frame): Frame | null =>
+  typeof frame.parentFrame === "function"
+    ? safeCall(() => frame.parentFrame(), null)
+    : null;
+
+const safeIsNavigationRequest = (request: Request): boolean =>
+  typeof request.isNavigationRequest === "function"
+    ? safeCall(() => request.isNavigationRequest(), false)
+    : false;
+
+const safeRedirectedFrom = (request: Request): Request | null =>
+  typeof request.redirectedFrom === "function"
+    ? safeCall(() => request.redirectedFrom(), null)
+    : null;
+
+const isRedirectedRequest = (request: Request): boolean =>
+  safeRedirectedFrom(request) !== null;
+
+const isCommittableDocumentStatus = (status: number): boolean =>
+  status !== 204 && status !== 205 && (status < 300 || status >= 400);
+
+function pruneSet<T>(set: Set<T>, predicate: (item: T) => boolean) {
+  for (const item of set) {
+    if (predicate(item)) set.delete(item);
   }
 }
 
@@ -255,7 +310,13 @@ async function readErrorCodeOrUnreadable(
 // Chromium. Full-page navigations (page.goto / page.reload) or SPA query aborts
 // therefore cannot evict Chromium's CDP Network.getResponseBody cache before
 // the real server status and error code are verified.
-export async function observeModelErrors(page: Page, { drift = false } = {}) {
+export async function observeModelErrors(
+  page: Page,
+  {
+    drift = false,
+    fallbackDrainTimeoutMs = DEFAULT_FALLBACK_DRAIN_TIMEOUT_MS,
+  }: ObserveModelErrorsOptions = {},
+): Promise<ModelErrorChecker> {
   const errors: ConsoleMessage[] = [];
   const pageErrors: string[] = [];
   const rejections: Promise<ObservedRejection>[] = [];
@@ -263,30 +324,43 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
   const observedByRoute = new WeakSet<Request>();
   const routedRejections = new WeakMap<Request, RoutedExpectedRejection>();
   const routedUnexpectedFailures = new WeakSet<Request>();
-  const frameNavEpochs = new WeakMap<Frame, number>();
+  const fallbackRequests = new WeakSet<Request>();
+  const pendingFallbacks = new Map<Request, PendingFallback>();
+  const frameDocNavEpochs = new WeakMap<Frame, number>();
   const detachedFrames = new WeakSet<Frame>();
   const pendingNavRequests = new Set<Request>();
-  let navigationEpoch = 0;
+  const committingNavRequests = new Set<Request>();
+  const detachListeners: Array<() => void> = [];
+  let committedDocNavEpoch = 0;
   let pageClosed = typeof page.isClosed === "function" && page.isClosed();
   let login = true;
   let settled = false;
   let unrouted = false;
+  let disposed = false;
 
   const isPageClosed = () =>
     pageClosed || (typeof page.isClosed === "function" && page.isClosed());
 
-  const bumpFrameNavigation = (frame: Frame | null) => {
-    navigationEpoch += 1;
-    if (frame) {
-      frameNavEpochs.set(frame, (frameNavEpochs.get(frame) ?? 0) + 1);
-    }
+  const registerPendingFallback = (request: Request, url: string) => {
+    if (settled || pendingFallbacks.has(request)) return;
+    let resolveFallback!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveFallback = resolve;
+    });
+    pendingFallbacks.set(request, { promise, resolve: resolveFallback, url });
   };
 
-  const clearPendingNavigationsForFrame = (frame: Frame) => {
-    for (const req of pendingNavRequests) {
-      if (safeGetFrame(req) === frame) {
-        pendingNavRequests.delete(req);
-      }
+  const settlePendingFallback = (request: Request) => {
+    const entry = pendingFallbacks.get(request);
+    if (!entry) return;
+    pendingFallbacks.delete(request);
+    entry.resolve();
+  };
+
+  const bumpCommittedDocumentNavigation = (frame: Frame | null) => {
+    committedDocNavEpoch += 1;
+    if (frame) {
+      frameDocNavEpochs.set(frame, (frameDocNavEpochs.get(frame) ?? 0) + 1);
     }
   };
 
@@ -294,7 +368,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     const epochs = new Map<Frame, number>();
     let current = frame;
     while (current) {
-      epochs.set(current, frameNavEpochs.get(current) ?? 0);
+      epochs.set(current, frameDocNavEpochs.get(current) ?? 0);
       current = safeGetParentFrame(current);
     }
     return epochs;
@@ -318,7 +392,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
 
   const buildLifecycleContext = (
     requestFrame: Frame | null,
-    startNavEpoch: number,
+    startDocNavEpoch: number,
     startFrameEpochs: Map<Frame, number>,
   ): RouteLifecycleContext => {
     let frameDetached = false;
@@ -333,7 +407,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
           frameDetached = true;
         }
         if (
-          (frameNavEpochs.get(current) ?? 0) >
+          (frameDocNavEpochs.get(current) ?? 0) >
           (startFrameEpochs.get(current) ?? 0)
         ) {
           navigated = true;
@@ -345,7 +419,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
       }
     } else {
       navigated =
-        navigationEpoch > startNavEpoch || pendingNavRequests.size > 0;
+        committedDocNavEpoch > startDocNavEpoch || pendingNavRequests.size > 0;
     }
     return {
       frameDetached,
@@ -429,33 +503,91 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     );
   };
 
+  const matchDocumentNavigationRequest = (
+    pool: Set<Request>,
+    frame: Frame,
+    frameUrl: string,
+  ): Request[] => {
+    const matched: Request[] = [];
+    for (const navRequest of pool) {
+      const navFrame = safeGetFrame(navRequest);
+      if (navFrame !== null && navFrame !== frame) continue;
+      if (frameUrl && !sameDocumentUrl(frameUrl, navRequest.url())) continue;
+      matched.push(navRequest);
+    }
+    return matched;
+  };
+
   const onClose = () => {
     pageClosed = true;
   };
 
+  // Only confirm full document replacement when a real document navigation
+  // request matches this frame commit; same-document SPA pushState/replaceState
+  // fires framenavigated with no navigation request and must not corroborate aborts.
   const onFrameNavigated = (frame: Frame) => {
-    bumpFrameNavigation(frame);
-    clearPendingNavigationsForFrame(frame);
+    const frameUrl = safeGetFrameUrl(frame);
+    const matchedCommitting = matchDocumentNavigationRequest(
+      committingNavRequests,
+      frame,
+      frameUrl,
+    );
+    const matchedPending = matchDocumentNavigationRequest(
+      pendingNavRequests,
+      frame,
+      frameUrl,
+    );
+    if (matchedCommitting.length === 0 && matchedPending.length === 0) {
+      return;
+    }
+    for (const req of matchedCommitting) {
+      committingNavRequests.delete(req);
+      pendingNavRequests.delete(req);
+    }
+    for (const req of matchedPending) {
+      pendingNavRequests.delete(req);
+      committingNavRequests.delete(req);
+    }
+    bumpCommittedDocumentNavigation(frame);
   };
 
   const onFrameDetached = (frame: Frame) => {
     detachedFrames.add(frame);
-    bumpFrameNavigation(frame);
-    clearPendingNavigationsForFrame(frame);
+    pruneSet(pendingNavRequests, (req) => safeGetFrame(req) === frame);
+    pruneSet(committingNavRequests, (req) => safeGetFrame(req) === frame);
   };
 
   const onRequest = (request: Request) => {
-    if (
-      typeof request.isNavigationRequest === "function" &&
-      request.isNavigationRequest()
-    ) {
+    if (safeIsNavigationRequest(request)) {
       pendingNavRequests.add(request);
-      bumpFrameNavigation(safeGetFrame(request));
+    }
+    const predecessor = safeRedirectedFrom(request);
+    if (predecessor && fallbackRequests.has(predecessor)) {
+      fallbackRequests.add(request);
+      registerPendingFallback(request, request.url());
     }
   };
 
-  const onRequestEnd = (request: Request) => {
+  const onRequestFinished = (request: Request) => {
     pendingNavRequests.delete(request);
+  };
+
+  const onRequestFailed = (request: Request) => {
+    pendingNavRequests.delete(request);
+    committingNavRequests.delete(request);
+    settlePendingFallback(request);
+  };
+
+  const onDownload = (download: Download) => {
+    const downloadUrl =
+      typeof download.url === "function" ? download.url() : "";
+    if (!downloadUrl) return;
+    pruneSet(pendingNavRequests, (req) =>
+      sameDocumentUrl(req.url(), downloadUrl),
+    );
+    pruneSet(committingNavRequests, (req) =>
+      sameDocumentUrl(req.url(), downloadUrl),
+    );
   };
 
   const onConsole = (message: ConsoleMessage) => {
@@ -472,80 +604,54 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     const path = safePathname(url);
     const method = request.method();
     const requestFrame = safeGetFrame(request);
-    const startNavEpoch = navigationEpoch;
+    const startDocNavEpoch = committedDocNavEpoch;
     const startFrameEpochs = captureFrameEpochs(requestFrame);
     const getLifecycleContext = () =>
-      buildLifecycleContext(requestFrame, startNavEpoch, startFrameEpochs);
+      buildLifecycleContext(requestFrame, startDocNavEpoch, startFrameEpochs);
     let routeHandled = false;
-
-    const abortRouteOnce = async () => {
+    const settleRouteOnce = async (
+      action: () => Promise<void>,
+      failureCode: string,
+      expectedCode: string,
+      onError?: () => void,
+    ) => {
       if (routeHandled) return;
       routeHandled = true;
       try {
-        await route.abort();
-      } catch (abortError) {
+        await action();
+      } catch (routeError) {
+        onError?.();
         if (
-          isRouteLifecycleTerminationError(abortError, getLifecycleContext())
+          isRouteLifecycleTerminationError(routeError, getLifecycleContext())
         ) {
           return;
         }
         if (!settled) {
-          recordHandlerFailure(
-            url,
-            "abort_failed",
-            "ROUTE_ABORTED",
-            abortError,
-          );
+          recordHandlerFailure(url, failureCode, expectedCode, routeError);
         }
       }
     };
-
-    const fulfillRouteOnce = async (response: APIResponse) => {
-      if (routeHandled) return;
-      routeHandled = true;
-      try {
-        await route.fulfill({ response });
-      } catch (fulfillError) {
-        if (
-          isRouteLifecycleTerminationError(fulfillError, getLifecycleContext())
-        ) {
-          return;
-        }
-        if (!settled) {
-          recordHandlerFailure(
-            url,
-            "fulfill_failed",
-            "ROUTE_FULFILLED",
-            fulfillError,
-          );
-        }
-      }
-    };
+    const abortRouteOnce = () =>
+      settleRouteOnce(() => route.abort(), "abort_failed", "ROUTE_ABORTED");
+    const fulfillRouteOnce = (response: APIResponse) =>
+      settleRouteOnce(
+        () => route.fulfill({ response }),
+        "fulfill_failed",
+        "ROUTE_FULFILLED",
+      );
 
     if (settled || method !== "GET" || (path === "/v0/session" && !login)) {
       const fallbackTask = (async () => {
-        if (routeHandled) return;
-        routeHandled = true;
-        try {
-          await route.fallback();
-        } catch (fallbackError) {
-          if (
-            isRouteLifecycleTerminationError(
-              fallbackError,
-              getLifecycleContext(),
-            )
-          ) {
-            return;
-          }
-          if (!settled) {
-            recordHandlerFailure(
-              url,
-              "fallback_failed",
-              "ROUTE_FALLBACK",
-              fallbackError,
-            );
-          }
+        if (!settled) {
+          fallbackRequests.add(request);
+          registerPendingFallback(request, url);
         }
+        await settleRouteOnce(
+          () => route.fallback(),
+          "fallback_failed",
+          "ROUTE_FALLBACK",
+          () => settlePendingFallback(request),
+        );
       })();
       inFlightRoutes.add(fallbackTask);
       try {
@@ -581,9 +687,10 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
 
       const status = response.status();
       const responseUrl = response.url();
-      const sameUrl = isSameUrl(url, responseUrl);
+      const redirected =
+        !isSameUrl(url, responseUrl) || isRedirectedRequest(request);
 
-      if (!sameUrl) {
+      if (redirected) {
         if (status >= 400) {
           routedUnexpectedFailures.add(request);
           const parsed = await readErrorCodeOrUnreadable(response);
@@ -663,63 +770,64 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
 
   const onResponse = (response: Response) => {
     const request = response.request();
-    const routed = routedRejections.get(request);
-    if (routed) {
-      if (
-        response.status() === routed.status &&
-        isSameUrl(routed.entry.url, response.url())
-      ) {
-        routed.entry.allowConsoleError = true;
-      } else if (response.status() >= 400) {
-        const url = response.url();
-        recordUnexpectedResponse(
-          response,
-          url,
-          safePathname(url),
-          response.status(),
-        );
-      }
-      return;
-    }
-    if (observedByRoute.has(request)) {
-      if (response.status() >= 400 && !routedUnexpectedFailures.has(request)) {
-        const url = response.url();
-        recordUnexpectedResponse(
-          response,
-          url,
-          safePathname(url),
-          response.status(),
-        );
-      }
-      return;
-    }
-
-    const url = response.url();
-    const path = safePathname(url);
-    const method = request.method();
     const status = response.status();
-    if (!isSameUrl(request.url(), url)) {
-      if (status >= 400) {
-        recordUnexpectedResponse(response, url, path, status, "redirected");
+    if (
+      safeIsNavigationRequest(request) &&
+      isCommittableDocumentStatus(status)
+    ) {
+      committingNavRequests.add(request);
+    }
+
+    try {
+      const routed = routedRejections.get(request);
+      if (routed) {
+        if (
+          status === routed.status &&
+          isSameUrl(routed.entry.url, response.url())
+        ) {
+          routed.entry.allowConsoleError = true;
+        } else if (status >= 400) {
+          const url = response.url();
+          recordUnexpectedResponse(response, url, safePathname(url), status);
+        }
+        return;
       }
-      return;
-    }
+      if (observedByRoute.has(request)) {
+        if (status >= 400 && !routedUnexpectedFailures.has(request)) {
+          const url = response.url();
+          recordUnexpectedResponse(response, url, safePathname(url), status);
+        }
+        return;
+      }
 
-    const expected = classifyExpected(method, path, status, response.ok());
-    if (expected !== undefined) {
-      rejections.push(
-        readErrorCodeOrUnreadable(response).then((parsed) => ({
-          allowConsoleError: parsed.code === expected,
-          expected,
-          url,
-          ...parsed,
-        })),
-      );
-      return;
-    }
+      const url = response.url();
+      const path = safePathname(url);
+      const method = request.method();
+      if (!isSameUrl(request.url(), url) || isRedirectedRequest(request)) {
+        if (status >= 400) {
+          recordUnexpectedResponse(response, url, path, status, "redirected");
+        }
+        return;
+      }
 
-    if (status >= 400) {
-      recordUnexpectedResponse(response, url, path, status);
+      const expected = classifyExpected(method, path, status, response.ok());
+      if (expected !== undefined) {
+        rejections.push(
+          readErrorCodeOrUnreadable(response).then((parsed) => ({
+            allowConsoleError: parsed.code === expected,
+            expected,
+            url,
+            ...parsed,
+          })),
+        );
+        return;
+      }
+
+      if (status >= 400) {
+        recordUnexpectedResponse(response, url, path, status);
+      }
+    } finally {
+      settlePendingFallback(request);
     }
   };
 
@@ -729,67 +837,232 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     await page.unroute(isObservedRealEndpoint, onRoute).catch(() => undefined);
   };
 
-  page.on("close", onClose);
-  page.on("framenavigated", onFrameNavigated);
-  page.on("framedetached", onFrameDetached);
-  page.on("request", onRequest);
-  page.on("requestfinished", onRequestEnd);
-  page.on("requestfailed", onRequestEnd);
-  page.on("console", onConsole);
-  page.on("response", onResponse);
-  page.on("pageerror", onPageError);
-  await page.route(isObservedRealEndpoint, onRoute);
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    settled = true;
+    for (const entry of pendingFallbacks.values()) {
+      entry.resolve();
+    }
+    pendingFallbacks.clear();
+    pendingNavRequests.clear();
+    committingNavRequests.clear();
+    while (detachListeners.length > 0) {
+      const detach = detachListeners.pop();
+      detach?.();
+    }
+    await unrouteObserved();
+  };
 
-  return async () => {
+  try {
+    page.on("close", onClose);
+    detachListeners.push(() => page.off("close", onClose));
+    page.on("framenavigated", onFrameNavigated);
+    detachListeners.push(() => page.off("framenavigated", onFrameNavigated));
+    page.on("framedetached", onFrameDetached);
+    detachListeners.push(() => page.off("framedetached", onFrameDetached));
+    page.on("request", onRequest);
+    detachListeners.push(() => page.off("request", onRequest));
+    page.on("requestfinished", onRequestFinished);
+    detachListeners.push(() => page.off("requestfinished", onRequestFinished));
+    page.on("requestfailed", onRequestFailed);
+    detachListeners.push(() => page.off("requestfailed", onRequestFailed));
+    page.on("download", onDownload);
+    detachListeners.push(() => page.off("download", onDownload));
+    page.on("console", onConsole);
+    detachListeners.push(() => page.off("console", onConsole));
+    page.on("response", onResponse);
+    detachListeners.push(() => page.off("response", onResponse));
+    page.on("pageerror", onPageError);
+    detachListeners.push(() => page.off("pageerror", onPageError));
+    await page.route(isObservedRealEndpoint, onRoute);
+  } catch (setupError) {
+    unrouted = true;
+    await dispose();
+    throw setupError;
+  }
+
+  const drainPendingFallbacks = async () => {
+    if (pendingFallbacks.size === 0) return;
+    const pendingEntries = [...pendingFallbacks.values()];
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await unrouteObserved();
-      const settledRejections: ObservedRejection[] = [];
-      let processed = 0;
-      while (inFlightRoutes.size > 0 || processed < rejections.length) {
-        if (inFlightRoutes.size > 0) {
-          await Promise.all([...inFlightRoutes]);
-        }
-        if (processed < rejections.length) {
-          const batch = rejections.slice(processed);
-          processed = rejections.length;
-          settledRejections.push(...(await Promise.all(batch)));
-        }
-      }
-
-      for (const {
-        allowConsoleError,
-        code,
-        detail,
-        expected,
-        url,
-      } of settledRejections) {
-        const message = detail
-          ? `${safePathname(url)} (${detail})`
-          : safePathname(url);
-        expect(code, message).toBe(expected);
-        if (!allowConsoleError) continue;
-        const index = errors.findIndex(
-          (consoleMessage) =>
-            consoleMessage.location().url === url &&
-            consoleMessage.args().length === 0,
-        );
-        if (index !== -1) errors.splice(index, 1);
-      }
-      expect(drift, "Expected a manual drift rollback rejection").toBe(false);
-      expect(errors.map((message) => message.text())).toEqual([]);
-      expect(pageErrors).toEqual([]);
+      await Promise.race([
+        Promise.all(pendingEntries.map((entry) => entry.promise)),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, fallbackDrainTimeoutMs);
+        }),
+      ]);
     } finally {
-      settled = true;
-      page.off("close", onClose);
-      page.off("framenavigated", onFrameNavigated);
-      page.off("framedetached", onFrameDetached);
-      page.off("request", onRequest);
-      page.off("requestfinished", onRequestEnd);
-      page.off("requestfailed", onRequestEnd);
-      page.off("console", onConsole);
-      page.off("response", onResponse);
-      page.off("pageerror", onPageError);
-      await unrouteObserved();
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (timedOut && pendingFallbacks.size > 0) {
+      for (const entry of pendingFallbacks.values()) {
+        rejections.push(
+          Promise.resolve({
+            allowConsoleError: false,
+            code: "fallback_drain_timeout",
+            detail: `pending fallback response did not settle within ${fallbackDrainTimeoutMs}ms`,
+            expected: "FALLBACK_SETTLED",
+            url: entry.url,
+          }),
+        );
+        entry.resolve();
+      }
+      pendingFallbacks.clear();
     }
   };
+
+  const check: ModelErrorChecker = Object.assign(
+    async () => {
+      try {
+        await unrouteObserved();
+        const settledRejections: ObservedRejection[] = [];
+        let processed = 0;
+        while (
+          inFlightRoutes.size > 0 ||
+          pendingFallbacks.size > 0 ||
+          processed < rejections.length
+        ) {
+          if (inFlightRoutes.size > 0) {
+            await Promise.all([...inFlightRoutes]);
+          }
+          if (pendingFallbacks.size > 0) {
+            await drainPendingFallbacks();
+          }
+          if (processed < rejections.length) {
+            const batch = rejections.slice(processed);
+            processed = rejections.length;
+            settledRejections.push(...(await Promise.all(batch)));
+          }
+        }
+
+        for (const {
+          allowConsoleError,
+          code,
+          detail,
+          expected,
+          url,
+        } of settledRejections) {
+          const message = detail
+            ? `${safePathname(url)} (${detail})`
+            : safePathname(url);
+          expect(code, message).toBe(expected);
+          if (!allowConsoleError) continue;
+          const index = errors.findIndex(
+            (consoleMessage) =>
+              consoleMessage.location().url === url &&
+              consoleMessage.args().length === 0,
+          );
+          if (index !== -1) errors.splice(index, 1);
+        }
+        expect(drift, "Expected a manual drift rollback rejection").toBe(false);
+        expect(errors.map((message) => message.text())).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await dispose();
+      }
+    },
+    { dispose },
+  );
+
+  return check;
+}
+
+export async function runWithModelErrorObservation(
+  page: Page,
+  options: ObserveModelErrorsOptions,
+  run: (context: ModelErrorObservationContext) => Promise<void>,
+): Promise<void> {
+  const pageErrors: string[] = [];
+  const onPageError = (error: Error) => {
+    pageErrors.push(error.message);
+  };
+  const cleanupTasks: Array<{
+    name: string;
+    task: () => Promise<void> | void;
+  }> = [];
+
+  page.on("pageerror", onPageError);
+  let checkConsole: ModelErrorChecker | undefined;
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let drainError: unknown;
+  let hasDrainError = false;
+  const cleanupErrors: Array<{ error: unknown; name: string }> = [];
+
+  try {
+    checkConsole = await observeModelErrors(page, options);
+    await run({
+      addCleanup: (name, task) => {
+        cleanupTasks.push({ name, task });
+      },
+    });
+    await checkConsole();
+    expect(pageErrors, pageErrors.join("\n")).toEqual([]);
+  } catch (error) {
+    primaryError = error;
+    hasPrimaryError = true;
+  } finally {
+    if (checkConsole) {
+      try {
+        await checkConsole.dispose();
+      } catch (error) {
+        cleanupErrors.push({ error, name: "observeModelErrors.dispose" });
+      }
+    }
+    if (typeof page.unrouteAll === "function") {
+      try {
+        await page.unrouteAll({ behavior: "wait" });
+      } catch (error) {
+        if (
+          !isRouteLifecycleTerminationError(error, {
+            pageClosed: typeof page.isClosed === "function" && page.isClosed(),
+            settled: true,
+          })
+        ) {
+          cleanupErrors.push({ error, name: "page.unrouteAll" });
+        }
+      }
+    }
+
+    const postDrainPageErrors = [...pageErrors];
+    page.off("pageerror", onPageError);
+
+    if (!hasPrimaryError && postDrainPageErrors.length > 0) {
+      try {
+        expect(postDrainPageErrors, postDrainPageErrors.join("\n")).toEqual([]);
+      } catch (error) {
+        drainError = error;
+        hasDrainError = true;
+      }
+    }
+
+    for (const { name, task } of cleanupTasks) {
+      try {
+        await task();
+      } catch (error) {
+        cleanupErrors.push({ error, name });
+      }
+    }
+  }
+
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  if (hasDrainError) {
+    throw drainError;
+  }
+  if (cleanupErrors.length > 0) {
+    const summary = cleanupErrors
+      .map(({ error, name }) => `${name}: ${formatErrorDetail(error)}`)
+      .join("; ");
+    throw new Error(`Cleanup failed after test: ${summary}`, {
+      cause: cleanupErrors[0]?.error,
+    });
+  }
 }

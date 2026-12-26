@@ -10,7 +10,7 @@ import { RoomDocumentE2EHarnessClient as RealStackHarnessClient } from "./room-d
 import {
   buildMetrics,
   installComputerProbes,
-  observeModelErrors,
+  runWithModelErrorObservation,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -1160,283 +1160,266 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   test.setTimeout(120_000);
   await blockGoogleFonts(page);
 
-  const pageErrors: string[] = [];
-  const checkConsole = await observeModelErrors(page, { drift: true });
+  await runWithModelErrorObservation(
+    page,
+    { drift: true },
+    async ({ addCleanup }) => {
+      let baseOrigin = "";
+      let accountId = "acct_e2e_alice";
+      let tenantId = "tenant_e2e_1";
+      let computerId = "cmp_mac_e2e_1";
+      let computerName = "Mac Studio";
+      let directRoomPath = `/t/${tenantId}/rooms/room_direct_e2e_1/chat`;
 
-  page.on("pageerror", (error) => pageErrors.push(error.message));
+      if (STANDALONE_MODE) {
+        const standaloneServer = await startStandaloneStaticServer();
+        addCleanup("standaloneServer.close", () => standaloneServer.close());
+        baseOrigin = standaloneServer.baseURL;
+        await installStandaloneBaseTeamHubRoutes(page, {
+          accountId,
+          actorId: "actor_e2e_alice",
+          agentActorId: "actor_e2e_linger",
+          computerId,
+          computerName,
+          roomId: "room_direct_e2e_1",
+          tenantId,
+        });
+      } else {
+        const harness = new RealStackHarnessClient(request);
+        const fixture = await harness.resetAnsweredRoom();
+        tenantId = fixture.tenant_id;
+        await harness.connectOwnerComputer();
+        await installComputerProbes(page, tenantId);
+        await page.goto("/login");
+        await page.getByLabel("Email").fill("alice@example.com");
+        await page
+          .getByLabel("Password", { exact: true })
+          .fill("teamhub-dev-alice");
+        await page.getByRole("button", { name: "Log in", exact: true }).click();
+        await expect(page).toHaveURL(/\/t\/[^/]+\//);
 
-  let standaloneServer: { baseURL: string; close: () => Promise<void> } | null =
-    null;
-  const snoozed: string[] = [];
-  let baseOrigin = "";
-  let accountId = "acct_e2e_alice";
-  let tenantId = "tenant_e2e_1";
-  let computerId = "cmp_mac_e2e_1";
-  let computerName = "Mac Studio";
-  let directRoomPath = `/t/${tenantId}/rooms/room_direct_e2e_1/chat`;
+        // An outstanding decision intentionally suppresses the ambient notice.
+        const inbox = `/v0/tenants/${tenantId}/inbox/needs-you`;
+        const pending = await page.request.get(inbox);
+        expect(pending.ok()).toBe(true);
+        for (const decision of (await pending.json()).decisions) {
+          const itemId = decision.decision_id;
+          const response = await page.request.post(inbox + "/snooze", {
+            data: {
+              item_kind: "decision",
+              item_id: itemId,
+              snoozed_until: new Date(Date.now() + 3600_000).toISOString(),
+            },
+          });
+          expect(response.ok()).toBe(true);
+          addCleanup(`unsnooze:${itemId}`, async () => {
+            const unsnoozeResponse = await page.request.post(
+              `/v0/tenants/${tenantId}/inbox/needs-you/unsnooze`,
+              {
+                data: { item_kind: "decision", item_id: itemId },
+              },
+            );
+            expect(unsnoozeResponse.ok()).toBe(true);
+          });
+        }
+        expect(
+          (await (await page.request.get(inbox)).json()).counts.needs_you,
+        ).toBe(0);
 
-  let testFailed = false;
-  try {
-    if (STANDALONE_MODE) {
-      standaloneServer = await startStandaloneStaticServer();
-      baseOrigin = standaloneServer.baseURL;
-      await installStandaloneBaseTeamHubRoutes(page, {
-        accountId,
-        actorId: "actor_e2e_alice",
-        agentActorId: "actor_e2e_linger",
+        const meResp = await page.request.get("/v0/me");
+        const meBody = (await meResp.json()) as {
+          account?: { id?: string };
+        };
+        accountId = meBody.account?.id ?? accountId;
+
+        const compResp = await page.request.get(
+          `/v0/tenants/${tenantId}/local-computers`,
+        );
+        const compBody = (await compResp.json()) as {
+          items?: Array<{ computer_id: string; display_name: string }>;
+        };
+        if (compBody.items?.[0]) {
+          computerId = compBody.items[0].computer_id;
+          computerName = compBody.items[0].display_name;
+        }
+        directRoomPath = `/t/${tenantId}/rooms/${fixture.room_id}/chat`;
+      }
+
+      const state: CheckupScenarioState = {
+        appliedFindingIds: new Set(),
         computerId,
         computerName,
-        roomId: "room_direct_e2e_1",
+        daemonConfigGen: 4,
+        engineKind: "llamacpp",
+        manualDriftRemaining: true,
+        phase: "advisory",
+        snapshotId: "snap-e2e-1",
         tenantId,
-      });
-    } else {
-      const harness = new RealStackHarnessClient(request);
-      const fixture = await harness.resetAnsweredRoom();
-      tenantId = fixture.tenant_id;
-      await harness.connectOwnerComputer();
-      await installComputerProbes(page, tenantId);
-      await page.goto("/login");
-      await page.getByLabel("Email").fill("alice@example.com");
-      await page
-        .getByLabel("Password", { exact: true })
-        .fill("teamhub-dev-alice");
-      await page.getByRole("button", { name: "Log in", exact: true }).click();
-      await expect(page).toHaveURL(/\/t\/[^/]+\//);
+      };
+      const requests: { applyBodies: unknown[]; rollbackBodies: unknown[] } = {
+        applyBodies: [],
+        rollbackBodies: [],
+      };
+      await installCheckupRoutes(page, state, requests);
 
-      // An outstanding decision intentionally suppresses the ambient notice.
-      const inbox = `/v0/tenants/${tenantId}/inbox/needs-you`;
-      const pending = await page.request.get(inbox);
-      expect(pending.ok()).toBe(true);
-      for (const decision of (await pending.json()).decisions) {
-        const response = await page.request.post(inbox + "/snooze", {
-          data: {
-            item_kind: "decision",
-            item_id: decision.decision_id,
-            snoozed_until: new Date(Date.now() + 3600_000).toISOString(),
+      const modeStorageKey = `linger.interface.v1:${encodeURIComponent(accountId)}`;
+      const url = (path: string) => `${baseOrigin}${path}`;
+
+      await test.step("1. Simple Mode idle notice triggers in chat and opens zero-jargon modal in place", async () => {
+        await page.addInitScript(
+          ({ key, path }) => {
+            if (location.pathname !== path) return;
+            localStorage.setItem("linger.language", "en");
+            localStorage.setItem("linger.theme", "light");
+            localStorage.setItem(
+              key,
+              JSON.stringify({
+                actions: {},
+                days: [],
+                explored: true,
+                mode: "simple",
+                quiet: true,
+              }),
+            );
           },
-        });
-        expect(response.ok()).toBe(true);
-        snoozed.push(decision.decision_id);
-      }
-      expect(
-        (await (await page.request.get(inbox)).json()).counts.needs_you,
-      ).toBe(0);
+          { key: modeStorageKey, path: directRoomPath },
+        );
+        await page.goto(url(directRoomPath));
 
-      const meResp = await page.request.get("/v0/me");
-      const meBody = (await meResp.json()) as {
-        account?: { id?: string };
-      };
-      accountId = meBody.account?.id ?? accountId;
+        if (!STANDALONE_MODE) {
+          await expect(
+            page.getByRole("article").filter({ hasText: "Ready for checkup" }),
+          ).toBeVisible();
+        }
+        const notice = page.getByTestId("simple-mode-checkup-notice");
+        await expect(notice).toBeVisible({ timeout: 8_000 });
+        await assertViewportHealth(page);
 
-      const compResp = await page.request.get(
-        `/v0/tenants/${tenantId}/local-computers`,
-      );
-      const compBody = (await compResp.json()) as {
-        items?: Array<{ computer_id: string; display_name: string }>;
-      };
-      if (compBody.items?.[0]) {
-        computerId = compBody.items[0].computer_id;
-        computerName = compBody.items[0].display_name;
-      }
-      directRoomPath = `/t/${tenantId}/rooms/${fixture.room_id}/chat`;
-    }
+        await page.getByTestId("simple-notice-review-button").click();
+        const simpleView = page.getByTestId("checkup-simple-view");
+        await expect(simpleView).toBeVisible();
+        expect(page.url()).toContain(directRoomPath);
 
-    const state: CheckupScenarioState = {
-      appliedFindingIds: new Set(),
-      computerId,
-      computerName,
-      daemonConfigGen: 4,
-      engineKind: "llamacpp",
-      manualDriftRemaining: true,
-      phase: "advisory",
-      snapshotId: "snap-e2e-1",
-      tenantId,
-    };
-    const requests: { applyBodies: unknown[]; rollbackBodies: unknown[] } = {
-      applyBodies: [],
-      rollbackBodies: [],
-    };
-    await installCheckupRoutes(page, state, requests);
+        const simpleText = (await simpleView.textContent()) ?? "";
+        expect(simpleText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
+        expect(simpleText).not.toMatch(LEAKED_PLACEHOLDER_RE);
 
-    const modeStorageKey = `linger.interface.v1:${encodeURIComponent(accountId)}`;
-    const url = (path: string) => `${baseOrigin}${path}`;
+        await page.getByTestId("simple-view-technical-toggle").click();
+        await expect(page.getByTestId("checkup-expert-view")).toBeVisible();
+      });
 
-    await test.step("1. Simple Mode idle notice triggers in chat and opens zero-jargon modal in place", async () => {
-      await page.addInitScript(
-        ({ key, path }) => {
-          if (location.pathname !== path) return;
-          localStorage.setItem("linger.language", "en");
-          localStorage.setItem("linger.theme", "light");
-          localStorage.setItem(
-            key,
-            JSON.stringify({
-              actions: {},
-              days: [],
-              explored: true,
-              mode: "simple",
-              quiet: true,
-            }),
-          );
-        },
-        { key: modeStorageKey, path: directRoomPath },
-      );
-      await page.goto(url(directRoomPath));
+      await test.step("2. Expert Mode Settings > Models: inspect findings, apply tuning, and verify reload persistence", async () => {
+        await page.evaluate(
+          ({ key }) => {
+            localStorage.setItem(
+              key,
+              JSON.stringify({
+                actions: {},
+                days: [],
+                explored: true,
+                mode: "expert",
+                quiet: true,
+              }),
+            );
+          },
+          { key: modeStorageKey },
+        );
+        const modelsPath = `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`;
+        await page.goto(url(modelsPath));
 
-      if (!STANDALONE_MODE) {
+        const strip = page.getByTestId("local-model-checkup-strip");
+        await expect(strip).toBeVisible();
+        await assertViewportHealth(page);
+
+        await page.getByTestId("strip-open-checkup-button").click();
+        const expertView = page.getByTestId("checkup-expert-view");
+        await expect(expertView).toBeVisible();
+        await expect(page.getByTestId("expert-findings-list")).toBeVisible();
+        await expect(page.getByTestId("expert-sticky-apply-bar")).toBeVisible();
+
+        const expertText = (await expertView.textContent()) ?? "";
+        expect(expertText).not.toMatch(LEAKED_PLACEHOLDER_RE);
+
+        await page.getByTestId("expert-apply-selected-button").click();
+        await expect
+          .poll(() => requests.applyBodies.length, { timeout: 5_000 })
+          .toBe(1);
         await expect(
-          page.getByRole("article").filter({ hasText: "Ready for checkup" }),
+          page.getByTestId("checkup-verification-ledger"),
         ).toBeVisible();
-      }
-      const notice = page.getByTestId("simple-mode-checkup-notice");
-      await expect(notice).toBeVisible({ timeout: 8_000 });
-      await assertViewportHealth(page);
 
-      await page.getByTestId("simple-notice-review-button").click();
-      const simpleView = page.getByTestId("checkup-simple-view");
-      await expect(simpleView).toBeVisible();
-      expect(page.url()).toContain(directRoomPath);
+        // Reload page and confirm snapshot + 48h collecting verification persist.
+        await page.reload();
+        await expect(
+          page.getByTestId("local-model-checkup-strip"),
+        ).toBeVisible();
+        await page.goto(url(`${modelsPath}&checkup=open`));
+        await expect(
+          page.getByTestId("checkup-verification-ledger"),
+        ).toBeVisible();
+        await expect(
+          page.getByTestId("verification-rollback-button"),
+        ).toBeVisible();
+      });
 
-      const simpleText = (await simpleView.textContent()) ?? "";
-      expect(simpleText).not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
-      expect(simpleText).not.toMatch(LEAKED_PLACEHOLDER_RE);
+      await test.step("3. Simulated 48h regression -> one-click rollback hits 409 MANUAL_DRIFT_DETECTED -> resolve via skip_drifted_keys", async () => {
+        state.phase = "regressed";
+        await page.reload();
 
-      await page.getByTestId("simple-view-technical-toggle").click();
-      await expect(page.getByTestId("checkup-expert-view")).toBeVisible();
-    });
+        const strip = page.getByTestId("local-model-checkup-strip");
+        await expect(strip).toBeVisible();
+        await expect(page.getByTestId("strip-rollback-button")).toBeVisible();
 
-    await test.step("2. Expert Mode Settings > Models: inspect findings, apply tuning, and verify reload persistence", async () => {
-      await page.evaluate(
-        ({ key }) => {
-          localStorage.setItem(
-            key,
-            JSON.stringify({
-              actions: {},
-              days: [],
-              explored: true,
-              mode: "expert",
-              quiet: true,
-            }),
-          );
-        },
-        { key: modeStorageKey },
-      );
-      const modelsPath = `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`;
-      await page.goto(url(modelsPath));
+        await page.getByTestId("verification-rollback-button").click();
+        // Confirm initial rollback confirmation dialog.
+        const confirmRollbackBtn = page
+          .getByRole("dialog")
+          .last()
+          .getByRole("button", { name: /roll back|restore/i })
+          .last();
+        // First rollback returns 409 MANUAL_DRIFT_DETECTED -> drift resolution dialog appears.
 
-      const strip = page.getByTestId("local-model-checkup-strip");
-      await expect(strip).toBeVisible();
-      await assertViewportHealth(page);
+        await confirmRollbackBtn.click();
 
-      await page.getByTestId("strip-open-checkup-button").click();
-      const expertView = page.getByTestId("checkup-expert-view");
-      await expect(expertView).toBeVisible();
-      await expect(page.getByTestId("expert-findings-list")).toBeVisible();
-      await expect(page.getByTestId("expert-sticky-apply-bar")).toBeVisible();
+        const driftKeysList = page.getByTestId("manual-drift-keys-list");
+        await expect(driftKeysList).toBeVisible();
 
-      const expertText = (await expertView.textContent()) ?? "";
-      expect(expertText).not.toMatch(LEAKED_PLACEHOLDER_RE);
+        await expect(driftKeysList).toContainText("daemon.idle_unload_ttl_sec");
 
-      await page.getByTestId("expert-apply-selected-button").click();
-      await expect
-        .poll(() => requests.applyBodies.length, { timeout: 5_000 })
-        .toBe(1);
-      await expect(
-        page.getByTestId("checkup-verification-ledger"),
-      ).toBeVisible();
+        await page.getByTestId("rollback-skip-drifted-button").click();
+        await expect
+          .poll(() => requests.rollbackBodies.length, { timeout: 5_000 })
+          .toBe(2);
+        expect(
+          (requests.rollbackBodies[1] as { skip_drifted_keys?: boolean })
+            .skip_drifted_keys,
+        ).toBe(true);
+      });
 
-      // Reload page and confirm snapshot + 48h collecting verification persist.
-      await page.reload();
-      await expect(page.getByTestId("local-model-checkup-strip")).toBeVisible();
-      await page.goto(url(`${modelsPath}&checkup=open`));
-      await expect(
-        page.getByTestId("checkup-verification-ledger"),
-      ).toBeVisible();
-      await expect(
-        page.getByTestId("verification-rollback-button"),
-      ).toBeVisible();
-    });
+      await test.step("4. External BYOK read-only engine (Ollama) shows copyable command and zero Apply CTA", async () => {
+        state.phase = "external_readonly";
+        state.engineKind = "ollama";
+        await page.goto(
+          url(
+            `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`,
+          ),
+        );
 
-    await test.step("3. Simulated 48h regression -> one-click rollback hits 409 MANUAL_DRIFT_DETECTED -> resolve via skip_drifted_keys", async () => {
-      state.phase = "regressed";
-      await page.reload();
-
-      const strip = page.getByTestId("local-model-checkup-strip");
-      await expect(strip).toBeVisible();
-      await expect(page.getByTestId("strip-rollback-button")).toBeVisible();
-
-      await page.getByTestId("verification-rollback-button").click();
-      // Confirm initial rollback confirmation dialog.
-      const confirmRollbackBtn = page
-        .getByRole("dialog")
-        .last()
-        .getByRole("button", { name: /roll back|restore/i })
-        .last();
-      // First rollback returns 409 MANUAL_DRIFT_DETECTED -> drift resolution dialog appears.
-
-      await confirmRollbackBtn.click();
-
-      const driftKeysList = page.getByTestId("manual-drift-keys-list");
-      await expect(driftKeysList).toBeVisible();
-
-      await expect(driftKeysList).toContainText("daemon.idle_unload_ttl_sec");
-
-      await page.getByTestId("rollback-skip-drifted-button").click();
-      await expect
-        .poll(() => requests.rollbackBodies.length, { timeout: 5_000 })
-        .toBe(2);
-      expect(
-        (requests.rollbackBodies[1] as { skip_drifted_keys?: boolean })
-          .skip_drifted_keys,
-      ).toBe(true);
-    });
-
-    await test.step("4. External BYOK read-only engine (Ollama) shows copyable command and zero Apply CTA", async () => {
-      state.phase = "external_readonly";
-      state.engineKind = "ollama";
-      await page.goto(
-        url(
-          `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`,
-        ),
-      );
-
-      const strip = page.getByTestId("local-model-checkup-strip");
-      await expect(strip).toBeVisible();
-      await expect(
-        strip.locator('[data-checkup-state="external_readonly"]'),
-      ).toBeVisible();
-      await strip.getByRole("button", { name: /view report|open/i }).click();
-      await expect(page.getByTestId("checkup-expert-view")).toBeVisible();
-      await expect(page.getByTestId("checkup-expert-view")).toContainText(
-        "OLLAMA_NUM_PARALLEL=1",
-      );
-      await expect(
-        page.getByTestId("expert-apply-selected-button"),
-      ).toHaveCount(0);
-      await assertViewportHealth(page);
-    });
-
-    await checkConsole();
-    expect(pageErrors).toEqual([]);
-  } catch (error) {
-    testFailed = true;
-    throw error;
-  } finally {
-    await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
-    const postDrainPageErrors = [...pageErrors];
-    for (const item_id of snoozed) {
-      const response = await page.request.post(
-        `/v0/tenants/${tenantId}/inbox/needs-you/unsnooze`,
-        {
-          data: { item_kind: "decision", item_id },
-        },
-      );
-      expect(response.ok()).toBe(true);
-    }
-    if (standaloneServer) {
-      await standaloneServer.close();
-    }
-    if (!testFailed) {
-      expect(postDrainPageErrors).toEqual([]);
-    }
-  }
+        const strip = page.getByTestId("local-model-checkup-strip");
+        await expect(strip).toBeVisible();
+        await expect(
+          strip.locator('[data-checkup-state="external_readonly"]'),
+        ).toBeVisible();
+        await strip.getByRole("button", { name: /view report|open/i }).click();
+        await expect(page.getByTestId("checkup-expert-view")).toBeVisible();
+        await expect(page.getByTestId("checkup-expert-view")).toContainText(
+          "OLLAMA_NUM_PARALLEL=1",
+        );
+        await expect(
+          page.getByTestId("expert-apply-selected-button"),
+        ).toHaveCount(0);
+        await assertViewportHealth(page);
+      });
+    },
+  );
 });
