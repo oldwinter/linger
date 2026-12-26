@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -229,6 +230,9 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 	if !ok {
 		return Pack{}, fmt.Errorf("%w: root must be a JSON object", ErrInvalidPack)
 	}
+	if err := rejectJSONNulls(rootObj, "$"); err != nil {
+		return Pack{}, err
+	}
 	if err := scanForbiddenJSONKeys(rootObj, "$"); err != nil {
 		return Pack{}, err
 	}
@@ -250,6 +254,36 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 		return Pack{}, err
 	}
 	return pack, nil
+}
+
+func rejectJSONNulls(node any, path string) error {
+	switch typed := node.(type) {
+	case nil:
+		return fmt.Errorf("%w: %s must not be null", ErrInvalidPack, path)
+	case map[string]any:
+		for _, key := range sortedJSONKeys(typed) {
+			value := typed[key]
+			if err := rejectJSONNulls(value, path+"."+key); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, value := range typed {
+			if err := rejectJSONNulls(value, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func sortedJSONKeys(object map[string]any) []string {
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func validateRequiredJSONStructure(rootObj map[string]any) error {
@@ -319,6 +353,11 @@ func validateRequiredJSONStructure(rootObj map[string]any) error {
 				return fmt.Errorf("%w: rules_template missing required field %q", ErrInvalidPack, k)
 			}
 		}
+		if rawDebounce, exists := m["debounce_sec"]; exists {
+			if n, ok := rawDebounce.(json.Number); ok && n == "0" {
+				return fmt.Errorf("%w: rules_template.debounce_sec must be 1..300", ErrInvalidPack)
+			}
+		}
 	}
 	if checks, ok := rootObj["sample_checks"].([]any); ok {
 		for i, item := range checks {
@@ -339,7 +378,8 @@ func validateRequiredJSONStructure(rootObj map[string]any) error {
 func scanForbiddenJSONKeys(node any, path string) error {
 	switch typed := node.(type) {
 	case map[string]any:
-		for k, v := range typed {
+		for _, k := range sortedJSONKeys(typed) {
+			v := typed[k]
 			lower := strings.ToLower(strings.TrimSpace(k))
 			if forbiddenFieldNames[lower] {
 				return fmt.Errorf("%w: %s.%s", ErrForbiddenExecutableField, path, k)

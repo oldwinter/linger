@@ -631,3 +631,140 @@ func TestLingerPackDecodedScanBlocksJSONEscapesWindowsPathsAndConcurrentImport(t
 		}
 	})
 }
+
+func TestLingerPackRejectsJSONNullValues(t *testing.T) {
+	result, err := Export(context.Background(), ExportRequest{
+		PackID:      "null-check-pack",
+		Name:        "Null Check",
+		Description: "Validates JSON null handling.",
+		AuthorLabel: "security-test",
+		Persona: Persona{
+			DisplayName:  "Auditor",
+			RoleSummary:  "Checks malformed values.",
+			SystemPrompt: "Reject null values.",
+		},
+		SkillRefs: []SkillRef{{SkillSlug: "safe-skill", Required: true}},
+		RulesTemplate: &RulesTemplate{
+			Enabled:      false,
+			Instructions: "Keep disabled until explicitly enabled.",
+		},
+		SampleChecks: []SampleCheck{{Name: "sanity", Input: "Check this.", ExpectedContains: []string{"safe"}}},
+		Now:          time.Date(2026, 12, 25, 16, 30, 0, 0, time.UTC),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+
+	var base map[string]any
+	if err := json.Unmarshal(result.JSONBytes, &base); err != nil {
+		t.Fatalf("unmarshal exported JSON: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{
+			name: "root verification seal",
+			mutate: func(doc map[string]any) {
+				doc["verification_seal"] = nil
+			},
+		},
+		{
+			name: "skill ref required flag",
+			mutate: func(doc map[string]any) {
+				doc["skill_refs"].([]any)[0].(map[string]any)["required"] = nil
+			},
+		},
+		{
+			name: "rules template enabled flag",
+			mutate: func(doc map[string]any) {
+				doc["rules_template"].(map[string]any)["enabled"] = nil
+			},
+		},
+		{
+			name: "explicit zero debounce",
+			mutate: func(doc map[string]any) {
+				doc["rules_template"].(map[string]any)["debounce_sec"] = 0
+			},
+		},
+		{
+			name: "sample check expected terms",
+			mutate: func(doc map[string]any) {
+				doc["sample_checks"].([]any)[0].(map[string]any)["expected_contains"] = nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			docBytes, err := json.Marshal(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(docBytes, &doc); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(doc)
+			docBytes, err = json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseAndValidate(docBytes); !errors.Is(err, ErrInvalidPack) {
+				t.Fatalf("ParseAndValidate err=%v, want ErrInvalidPack", err)
+			}
+		})
+	}
+}
+
+func TestLingerPackImporterHistoryUsesLRU(t *testing.T) {
+	result, err := Export(context.Background(), ExportRequest{
+		PackID:      "lru-check-pack",
+		Name:        "LRU Check",
+		Description: "Validates importer history eviction.",
+		AuthorLabel: "security-test",
+		Persona: Persona{
+			DisplayName:  "Auditor",
+			RoleSummary:  "Checks import retries.",
+			SystemPrompt: "Stay deterministic.",
+		},
+		Now: time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+
+	importer := NewIdempotentImporter()
+	importer.maxHistory = 2
+	calls := 0
+	apply := func(_ context.Context, plan ImportPlan) (string, error) {
+		calls++
+		return plan.PackID + "-assistant", nil
+	}
+	applyOperation := func(operationID string) ImportOutcome {
+		t.Helper()
+		outcome, err := importer.Apply(context.Background(), result.JSONBytes, ImportRequest{
+			OperationID: operationID,
+			Confirmed:   true,
+		}, apply)
+		if err != nil {
+			t.Fatalf("Apply(%s): %v", operationID, err)
+		}
+		return outcome
+	}
+
+	applyOperation("op-a")
+	applyOperation("op-b")
+	if !applyOperation("op-a").Replayed {
+		t.Fatal("expected op-a retry to replay")
+	}
+	applyOperation("op-c")
+	if !applyOperation("op-a").Replayed {
+		t.Fatal("expected recently used op-a to remain in LRU history")
+	}
+	if applyOperation("op-b").Replayed {
+		t.Fatal("expected least recently used op-b to be evicted")
+	}
+	if calls != 4 {
+		t.Fatalf("apply function calls=%d, want 4", calls)
+	}
+}

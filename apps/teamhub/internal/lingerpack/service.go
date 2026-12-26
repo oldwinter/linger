@@ -406,10 +406,12 @@ func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportR
 
 	im.mu.Lock()
 	if prev, ok := im.history[plan.OperationID]; ok {
-		im.mu.Unlock()
 		if prev.ContentSHA256 != plan.ContentSHA256 {
+			im.mu.Unlock()
 			return ImportOutcome{}, fmt.Errorf("%w: operation_id %q already bound to a different pack digest", ErrInvalidPack, plan.OperationID)
 		}
+		im.touchHistoryLocked(plan.OperationID)
+		im.mu.Unlock()
 		prev.Replayed = true
 		return prev, nil
 	}
@@ -480,5 +482,16 @@ func (im *IdempotentImporter) recordHistoryLocked(opID string, outcome ImportOut
 		oldest := im.historyOrder[0]
 		im.historyOrder = im.historyOrder[1:]
 		delete(im.history, oldest)
+	}
+}
+
+func (im *IdempotentImporter) touchHistoryLocked(opID string) {
+	for i, existing := range im.historyOrder {
+		if existing != opID {
+			continue
+		}
+		copy(im.historyOrder[i:], im.historyOrder[i+1:])
+		im.historyOrder[len(im.historyOrder)-1] = opID
+		return
 	}
 }
