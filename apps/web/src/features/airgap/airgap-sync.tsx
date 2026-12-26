@@ -1,4 +1,3 @@
-import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 
 import { parseEnterpriseCustomRules } from "@/features/enterprise/enterprise-discovery";
@@ -7,62 +6,58 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
-import type {
-  AirgapEnforcementStatus,
-  AirgapSyncHandlers,
+import {
+  normalizeAirgapPatch,
+  type AirgapEnforcementStatus,
+  type AirgapSyncHandlers,
 } from "./airgap-types";
 
 export type { AirgapSyncHandlers };
 
+const DESKTOP_ENFORCEMENT_OPTIONS = {
+  includeDesktopProcesses: true,
+} as const;
+
 interface DesktopAirgapStatePayload {
-  readonly enabled: boolean;
+  readonly enabled?: boolean;
   readonly updatedAt?: string;
   readonly source?: string;
-  readonly blockedCount: number;
-  readonly enforcement: {
-    readonly desktop: AirgapEnforcementStatus;
-    readonly daemon: AirgapEnforcementStatus;
-    readonly teamhub: AirgapEnforcementStatus;
-    readonly nodeServices: AirgapEnforcementStatus;
-  };
+  readonly blockedCount?: number;
+  readonly enforcement?: Partial<{
+    readonly desktop: AirgapEnforcementStatus | null;
+    readonly daemon: AirgapEnforcementStatus | null;
+    readonly teamhub: AirgapEnforcementStatus | null;
+    readonly nodeServices: AirgapEnforcementStatus | null;
+  }> | null;
 }
 
 interface DesktopAirgapBridge {
-  getState: () => Promise<DesktopAirgapStatePayload>;
+  getState: () => Promise<DesktopAirgapStatePayload | null | undefined>;
   setEnabled: (
     enabled: boolean,
     source?: string,
-  ) => Promise<DesktopAirgapStatePayload>;
-  onState: (callback: (state: DesktopAirgapStatePayload) => void) => () => void;
+  ) => Promise<DesktopAirgapStatePayload | null | undefined>;
+  onState: (
+    callback: (state: DesktopAirgapStatePayload | null | undefined) => void,
+  ) => (() => void) | undefined;
 }
 
 function getDesktopAirgapBridge(): DesktopAirgapBridge | undefined {
   if (typeof window === "undefined") return undefined;
-  return (
+  const airgap = (
     window as Window & {
-      lingerDesktop?: { airgap?: DesktopAirgapBridge };
+      lingerDesktop?: { airgap?: Partial<DesktopAirgapBridge> };
     }
   ).lingerDesktop?.airgap;
-}
-
-function localAirgapPatch(
-  data: components["schemas"]["AirgapStatus"],
-): Partial<AirgapSyncHandlers> {
-  const enforcement = data.enforcement;
-  return {
-    available: true,
-    ...(typeof data.enabled === "boolean" ? { enabled: data.enabled } : {}),
-    updatedAt: data.updated_at,
-    source: data.source,
-    blockedCount: data.blocked_count ?? 0,
-    enforcement: {
-      ...(enforcement?.desktop ? { desktop: enforcement.desktop } : {}),
-      ...(enforcement?.daemon ? { daemon: enforcement.daemon } : {}),
-      // A legacy response cannot attest that a process is enforcing the policy.
-      teamhub: enforcement?.teamhub ?? "unreachable",
-      nodeServices: enforcement?.node_services ?? "unreachable",
-    },
-  };
+  if (
+    !airgap ||
+    typeof airgap.getState !== "function" ||
+    typeof airgap.setEnabled !== "function" ||
+    typeof airgap.onState !== "function"
+  ) {
+    return undefined;
+  }
+  return airgap as DesktopAirgapBridge;
 }
 
 function readTenantIdFromLocation(): string | undefined {
@@ -99,15 +94,8 @@ export default function AirgapSyncController({
   const available = Boolean(desktopBridge) || localHttpAvailable;
 
   const applyDesktopPayload = useCallback(
-    (payload: DesktopAirgapStatePayload) => {
-      onPatch({
-        available: true,
-        enabled: payload.enabled,
-        updatedAt: payload.updatedAt,
-        source: payload.source,
-        blockedCount: payload.blockedCount,
-        enforcement: payload.enforcement,
-      });
+    (payload: unknown) => {
+      onPatch(normalizeAirgapPatch(payload, DESKTOP_ENFORCEMENT_OPTIONS));
     },
     [onPatch],
   );
@@ -146,20 +134,19 @@ export default function AirgapSyncController({
     if (desktopBridge) {
       const [orgPolicyLocked, desktopResult] = await Promise.all([
         lockPromise,
-        desktopBridge.getState().catch(() => undefined),
+        desktopBridge.getState().then(
+          (payload) => ({ ok: true as const, payload }),
+          () => ({ ok: false as const }),
+        ),
       ]);
       if (refreshSeqRef.current !== seq) return;
       const patch: Partial<AirgapSyncHandlers> = {
         ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
-        ...(desktopResult
-          ? {
-              available: true,
-              enabled: desktopResult.enabled,
-              updatedAt: desktopResult.updatedAt,
-              source: desktopResult.source,
-              blockedCount: desktopResult.blockedCount,
-              enforcement: desktopResult.enforcement,
-            }
+        ...(desktopResult.ok
+          ? normalizeAirgapPatch(
+              desktopResult.payload,
+              DESKTOP_ENFORCEMENT_OPTIONS,
+            )
           : {}),
       };
       if (Object.keys(patch).length > 0) {
@@ -177,14 +164,15 @@ export default function AirgapSyncController({
     }
     const [orgPolicyLocked, localResult] = await Promise.all([
       lockPromise,
-      teamHubData(runtime.client.api.GET("/v0/local/airgap")).catch(
-        () => undefined,
+      teamHubData(runtime.client.api.GET("/v0/local/airgap")).then(
+        (payload) => ({ ok: true as const, payload }),
+        () => ({ ok: false as const }),
       ),
     ]);
     if (refreshSeqRef.current !== seq) return;
     const patch: Partial<AirgapSyncHandlers> = {
       ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
-      ...(localResult ? localAirgapPatch(localResult) : {}),
+      ...(localResult.ok ? normalizeAirgapPatch(localResult.payload) : {}),
     };
     if (Object.keys(patch).length > 0) {
       onPatch(patch);
@@ -241,7 +229,7 @@ export default function AirgapSyncController({
           ) {
             return;
           }
-          if (data) onPatch({ ...localAirgapPatch(data), error: null });
+          onPatch({ ...normalizeAirgapPatch(data), error: null });
         }
       } catch (error) {
         if (
@@ -281,7 +269,8 @@ export default function AirgapSyncController({
     if (!available) return;
     if (desktopBridge) {
       void refresh();
-      return desktopBridge.onState(applyDesktopPayload);
+      const unsubscribe = desktopBridge.onState(applyDesktopPayload);
+      return typeof unsubscribe === "function" ? unsubscribe : undefined;
     }
     if (!document.hidden) {
       void refresh();

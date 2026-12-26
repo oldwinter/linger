@@ -1,4 +1,11 @@
-import { act, render, renderHook } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -8,7 +15,12 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { AirgapCapsule } from "./airgap-capsule";
 import { AirgapProvider, useAirgap } from "./airgap-context";
+import {
+  normalizeAirgapEnforcement,
+  normalizeAirgapPatch,
+} from "./airgap-types";
 
 interface MockDesktopAirgapBridge {
   getState: ReturnType<typeof vi.fn>;
@@ -237,6 +249,251 @@ describe("Wave 1D C-09 AirgapSync visibility gating & unchanged-state dedup", ()
       onStateListener?.({ ...statePayload });
     });
     expect(consumerRenders).toBe(rendersAfterBoot);
+
+    view.unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("normalizes null, omitted, non-object, and partially invalid enforcement snapshots fail-closed", () => {
+    expect(
+      normalizeAirgapEnforcement(null, { includeDesktopProcesses: true }),
+    ).toEqual({
+      desktop: "unreachable",
+      daemon: "unreachable",
+      teamhub: "unreachable",
+      nodeServices: "unreachable",
+    });
+
+    expect(
+      normalizeAirgapEnforcement("active", { includeDesktopProcesses: true }),
+    ).toEqual({
+      desktop: "unreachable",
+      daemon: "unreachable",
+      teamhub: "unreachable",
+      nodeServices: "unreachable",
+    });
+
+    expect(
+      normalizeAirgapEnforcement(
+        {
+          desktop: "active",
+          daemon: null,
+          teamhub: "bogus",
+        },
+        { includeDesktopProcesses: true },
+      ),
+    ).toEqual({
+      desktop: "active",
+      daemon: "unreachable",
+      teamhub: "unreachable",
+      nodeServices: "unreachable",
+    });
+
+    expect(normalizeAirgapEnforcement(null)).toEqual({
+      teamhub: "unreachable",
+      nodeServices: "unreachable",
+    });
+
+    expect(
+      normalizeAirgapEnforcement({
+        desktop: null,
+        daemon: "unknown",
+        teamhub: "active",
+        node_services: "active",
+      }),
+    ).toEqual({
+      desktop: "unreachable",
+      daemon: "unreachable",
+      teamhub: "active",
+      nodeServices: "active",
+    });
+
+    expect(
+      normalizeAirgapPatch(null, { includeDesktopProcesses: true }),
+    ).toEqual({
+      available: true,
+      enforcement: {
+        desktop: "unreachable",
+        daemon: "unreachable",
+        teamhub: "unreachable",
+        nodeServices: "unreachable",
+      },
+    });
+
+    expect(
+      normalizeAirgapPatch(
+        {
+          enabled: true,
+          blockedCount: -7,
+          enforcement: null,
+        },
+        { includeDesktopProcesses: true },
+      ),
+    ).toEqual({
+      available: true,
+      enabled: true,
+      updatedAt: undefined,
+      source: undefined,
+      blockedCount: 0,
+      enforcement: {
+        desktop: "unreachable",
+        daemon: "unreachable",
+        teamhub: "unreachable",
+        nodeServices: "unreachable",
+      },
+    });
+  });
+
+  it("recovers safely when desktop IPC returns enforcement: null, omits enforcement, or pushes malformed payloads", async () => {
+    await import("./airgap-sync");
+    let onStateListener: ((payload: unknown) => void) | undefined;
+    const unsubscribe = vi.fn();
+    const bridge: MockDesktopAirgapBridge = {
+      getState: vi.fn(async () => ({
+        enabled: true,
+        blockedCount: 0,
+        enforcement: null,
+      })),
+      onState: vi.fn((listener: (payload: unknown) => void) => {
+        onStateListener = listener;
+        return unsubscribe;
+      }),
+      setEnabled: vi.fn(async (nextEnabled: boolean) => ({
+        enabled: nextEnabled,
+        enforcement: null,
+      })),
+    };
+    desktopWindow.lingerDesktop = { airgap: bridge };
+
+    let consumerRenders = 0;
+    function Consumer() {
+      const state = useAirgap();
+      consumerRenders += 1;
+      return (
+        <div>
+          <span data-testid="airgap-enabled">{String(state.enabled)}</span>
+          <span data-testid="airgap-unreachable">
+            {String(state.hasUnreachableProcess)}
+          </span>
+          <span data-testid="airgap-enforcement">
+            {JSON.stringify(state.enforcement)}
+          </span>
+          <AirgapCapsule tenantId="tenant_1" />
+        </div>
+      );
+    }
+
+    const view = render(
+      <MemoryRouter>
+        <AirgapProvider tenantId="tenant_1">
+          <Consumer />
+        </AirgapProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("airgap-enabled")).toHaveTextContent("true");
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("true");
+    expect(screen.getByTestId("airgap-enforcement")).toHaveTextContent(
+      JSON.stringify({
+        desktop: "unreachable",
+        daemon: "unreachable",
+        teamhub: "unreachable",
+        nodeServices: "unreachable",
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("airgap-unreachable-warning"),
+    ).toBeInTheDocument();
+
+    const rendersAfterNullEnforcement = consumerRenders;
+    act(() => {
+      onStateListener?.({
+        enabled: true,
+        blockedCount: 0,
+        enforcement: null,
+      });
+    });
+    expect(consumerRenders).toBe(rendersAfterNullEnforcement);
+
+    // Pushing null or undefined payload preserves enabled: true and stays unreachable.
+    act(() => {
+      onStateListener?.(null);
+      onStateListener?.(undefined);
+    });
+    expect(screen.getByTestId("airgap-enabled")).toHaveTextContent("true");
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("true");
+
+    // Partial missing subfields and invalid strings degrade fail-closed per process.
+    act(() => {
+      onStateListener?.({
+        enabled: true,
+        blockedCount: 4,
+        enforcement: {
+          desktop: "active",
+          daemon: "unexpected",
+          teamhub: "active",
+        },
+      });
+    });
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("true");
+    expect(screen.getByTestId("airgap-enforcement")).toHaveTextContent(
+      JSON.stringify({
+        desktop: "active",
+        daemon: "unreachable",
+        teamhub: "active",
+        nodeServices: "unreachable",
+      }),
+    );
+
+    // Omitted enforcement object also degrades all four desktop processes to unreachable.
+    act(() => {
+      onStateListener?.({ enabled: true });
+    });
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("true");
+    expect(screen.getByTestId("airgap-enforcement")).toHaveTextContent(
+      JSON.stringify({
+        desktop: "unreachable",
+        daemon: "unreachable",
+        teamhub: "unreachable",
+        nodeServices: "unreachable",
+      }),
+    );
+
+    // Normal enforced payload clears the unreachable warning.
+    act(() => {
+      onStateListener?.({
+        enabled: true,
+        blockedCount: 2,
+        enforcement: {
+          desktop: "active",
+          daemon: "active",
+          teamhub: "active",
+          nodeServices: "active",
+        },
+      });
+    });
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("false");
+    expect(
+      screen.queryByTestId("airgap-unreachable-warning"),
+    ).not.toBeInTheDocument();
+
+    // Toggling when setEnabled returns enforcement: null degrades safely without throwing.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("airgap-popover-toggle"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(bridge.setEnabled).toHaveBeenCalledWith(false, "topbar");
+    expect(screen.getByTestId("airgap-enabled")).toHaveTextContent("false");
+    expect(screen.getByTestId("airgap-unreachable")).toHaveTextContent("true");
 
     view.unmount();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
