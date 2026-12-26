@@ -107,13 +107,7 @@ interface ObservedRejection {
   url: string;
 }
 
-export function isRouteLifecycleTerminationError(
-  error: unknown,
-  page?: Pick<Page, "isClosed">,
-): boolean {
-  if (typeof page?.isClosed === "function" && page.isClosed()) {
-    return true;
-  }
+export function isRouteLifecycleTerminationError(error: unknown): boolean {
   const message =
     error instanceof Error
       ? error.message
@@ -214,7 +208,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
     const method = request.method();
     if (settled || method !== "GET" || (path === "/v0/session" && !login)) {
       await route.fallback().catch((error: unknown) => {
-        if (settled || isRouteLifecycleTerminationError(error, page)) return;
+        if (settled || isRouteLifecycleTerminationError(error)) return;
         throw error;
       });
       return;
@@ -226,7 +220,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
       try {
         response = await route.fetch();
       } catch (error) {
-        if (settled || isRouteLifecycleTerminationError(error, page)) {
+        if (settled || isRouteLifecycleTerminationError(error)) {
           await route.abort().catch(() => undefined);
           return;
         }
@@ -253,7 +247,7 @@ export async function observeModelErrors(page: Page, { drift = false } = {}) {
         try {
           parsed = parseErrorCodeFromBody(await response.text());
         } catch (error) {
-          if (settled || isRouteLifecycleTerminationError(error, page)) {
+          if (settled || isRouteLifecycleTerminationError(error)) {
             await route.abort().catch(() => undefined);
             return;
           }

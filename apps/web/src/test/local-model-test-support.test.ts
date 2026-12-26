@@ -397,19 +397,25 @@ describe("observeModelErrors", () => {
     }
   });
 
-  it("ignores route.fetch errors once page.isClosed() is true", async () => {
-    const harness = createFakePage();
-    const checkConsole = await observeModelErrors(harness.page);
+  it("strictly fails with fetch_failed on real transport errors even when page.isClosed() is true", async () => {
+    for (const message of [
+      "connect ECONNREFUSED 127.0.0.1:8080",
+      "ETIMEDOUT",
+      "socket hang up",
+    ]) {
+      const harness = createFakePage();
+      const checkConsole = await observeModelErrors(harness.page);
 
-    harness.setClosed(true);
-    const result = await harness.dispatchRoute({
-      bodyText: "",
-      fetchError: new Error("stream closed during teardown"),
-      status: 0,
-      url: POLICY_URL,
-    });
-    expect(result.aborted).toBe(true);
-    await expect(checkConsole()).resolves.toBeUndefined();
+      harness.setClosed(true);
+      const result = await harness.dispatchRoute({
+        bodyText: "",
+        fetchError: new Error(message),
+        status: 0,
+        url: POLICY_URL,
+      });
+      expect(result.aborted).toBe(true);
+      await expect(checkConsole()).rejects.toThrow(/fetch_failed/);
+    }
   });
 
   it("ignores lifecycle closure errors on route.fallback and expected-404 response.text without unhandled rejections", async () => {
@@ -473,42 +479,36 @@ describe("observeModelErrors", () => {
 
 describe("isRouteLifecycleTerminationError", () => {
   it("distinguishes Playwright lifecycle closures from real backend transport errors", () => {
-    const openPage = { isClosed: () => false };
-    const closedPage = { isClosed: () => true };
-
     expect(
       isRouteLifecycleTerminationError(
         new Error("Target page, context or browser has been closed"),
-        openPage,
       ),
     ).toBe(true);
     expect(
-      isRouteLifecycleTerminationError(
-        new Error("Request context disposed"),
-        openPage,
-      ),
+      isRouteLifecycleTerminationError(new Error("Request context disposed")),
+    ).toBe(true);
+    expect(
+      isRouteLifecycleTerminationError(new Error("Route is already handled")),
     ).toBe(true);
     expect(
       isRouteLifecycleTerminationError(
-        new Error("connect ECONNREFUSED 127.0.0.1:8080"),
-        closedPage,
+        new Error("Navigation interrupted: net::ERR_ABORTED"),
       ),
     ).toBe(true);
 
     expect(
       isRouteLifecycleTerminationError(
         new Error("connect ECONNREFUSED 127.0.0.1:8080"),
-        openPage,
       ),
     ).toBe(false);
-    expect(
-      isRouteLifecycleTerminationError(new Error("socket hang up"), openPage),
-    ).toBe(false);
-    expect(
-      isRouteLifecycleTerminationError(new Error("read ECONNRESET"), openPage),
-    ).toBe(false);
-    expect(
-      isRouteLifecycleTerminationError(new Error("ETIMEDOUT"), openPage),
-    ).toBe(false);
+    expect(isRouteLifecycleTerminationError(new Error("socket hang up"))).toBe(
+      false,
+    );
+    expect(isRouteLifecycleTerminationError(new Error("read ECONNRESET"))).toBe(
+      false,
+    );
+    expect(isRouteLifecycleTerminationError(new Error("ETIMEDOUT"))).toBe(
+      false,
+    );
   });
 });
