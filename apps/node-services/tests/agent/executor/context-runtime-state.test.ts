@@ -19,6 +19,50 @@ import type { Message } from "../../../src/agent/executor/types.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
 describe("TeamHub Context Runtime state", () => {
+  it.each(["wake", "trusted"] as const)(
+    "keeps a new %s visible when the previous unavailable settlement returns late",
+    async (source) => {
+      let settle!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      const { state } = await terminalFixture({
+        submitTrustedTurn: async () => ({ run_id: "new", created: true }),
+        failUnavailableWaiting: async () => {
+          await settled;
+          return {
+            skipped_running: false,
+            failed_run_ids: ["old"],
+            settled_steer_count: 0,
+            remaining_waiting_count: 0,
+            suspended: false,
+          };
+        },
+      });
+      try {
+        const pending = state.failUnavailableWaiting!({
+          minWaitMs: 0,
+          error: "Login required",
+          failure: { code: "authentication_required", runtime_type: "codex" },
+          allowedInputIds: ["old-input"],
+          suspendIfEmpty: false,
+        });
+        if (source === "wake") state.noteQueuedRun!();
+        else await state.enqueueTrustedTurn([message("new-input")]);
+        settle();
+        await pending;
+        expect(state.hasQueuedRuns()).toBe(true);
+        expect(state.hasPendingWork()).toBe(true);
+        if (source === "trusted") {
+          expect(await state.peekQueuedRun?.()).toMatchObject({ runId: "new" });
+        }
+      } finally {
+        settle();
+        await state.close();
+      }
+    },
+  );
+
   it.each(["trusted", "steer"] as const)(
     "retains the %s acceptance baseline across refresh failure and retry, but not a restart",
     async (kind) => {

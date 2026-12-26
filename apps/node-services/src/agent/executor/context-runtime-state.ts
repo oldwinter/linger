@@ -1377,6 +1377,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   > {
     this.#assertOpen();
     if (!this.#client.failUnavailableWaiting) return "unsupported";
+    const mark = this.#queuedWorkMark;
+    const seq = ++this.#workStateSeq;
     try {
       const result = await this.#client.failUnavailableWaiting(
         {
@@ -1401,7 +1403,17 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       );
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
-      if (result.remaining_waiting_count === 0) {
+      // A response can arrive after a new wake, trusted turn, or work-state
+      // refresh. Its empty snapshot covers only the work it settled.
+      const superseded =
+        mark !== this.#queuedWorkMark || seq < this.#appliedWorkStateSeq;
+      this.#appliedWorkStateSeq = Math.max(this.#appliedWorkStateSeq, seq);
+      for (const runId of result.failed_run_ids) {
+        this.#locallyQueuedRuns.delete(runId);
+        this.#acceptedAt.delete(runId);
+        if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
+      }
+      if (result.remaining_waiting_count === 0 && !superseded) {
         this.#hasQueuedRuns = false;
         this.#hasPendingWork = false;
         this.#nextQueuedRun = null;
