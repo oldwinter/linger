@@ -1,5 +1,5 @@
 import "@/app/library-surface.css";
-import { lazy, Suspense, useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import type {
@@ -81,8 +81,12 @@ export function DesktopUpdatesSettings() {
   const [saving, setSaving] = useState(false);
   const [acting, setActing] = useState(false);
   const [failed, setFailed] = useState(false);
+  const savingInFlightRef = useRef(false);
+  const actionInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     const settingsApi = bridges.settings;
     if (
       typeof settingsApi?.get !== "function" ||
@@ -136,6 +140,7 @@ export function DesktopUpdatesSettings() {
 
     return () => {
       active = false;
+      mountedRef.current = false;
       offSettings?.();
       offUpdate?.();
     };
@@ -149,27 +154,42 @@ export function DesktopUpdatesSettings() {
   }
 
   const toggle = (next: boolean) => {
+    if (savingInFlightRef.current) return;
+    savingInFlightRef.current = true;
     setFailed(false);
     setSaving(true);
     bridges.settings
       ?.set({ autoInstallUpdatesWhenIdle: next })
       .then((updated) => {
+        if (!mountedRef.current) return;
         if (typeof updated?.autoInstallUpdatesWhenIdle === "boolean") {
           setAutoInstall(updated.autoInstallUpdatesWhenIdle);
         } else {
           setAutoInstall(next);
         }
       })
-      .catch(() => setFailed(true))
-      .finally(() => setSaving(false));
+      .catch(() => {
+        if (mountedRef.current) setFailed(true);
+      })
+      .finally(() => {
+        savingInFlightRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      });
   };
 
   const runUpdateAction = (action: (() => Promise<void>) | undefined) => {
-    if (!action) return;
+    if (!action || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setFailed(false);
     setActing(true);
     void action()
-      .catch(() => undefined)
-      .finally(() => setActing(false));
+      .catch(() => {
+        if (mountedRef.current) setFailed(true);
+      })
+      .finally(() => {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) setActing(false);
+      });
   };
 
   const isWaiting = updateState?.kind === "waiting";

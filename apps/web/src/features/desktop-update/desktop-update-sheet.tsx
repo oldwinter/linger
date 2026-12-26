@@ -54,13 +54,15 @@ export interface DesktopUpdateSheetProps {
   readonly changelogLoading: boolean;
   readonly onClose: () => void;
   readonly onDismissRollback: () => void;
-  readonly onInstall: () => void;
+  readonly onInstall: () => void | Promise<boolean | void>;
   readonly onInstallNow?: () => void;
   readonly onCancelWait?: () => void;
   readonly onCancelDownload?: () => void;
   readonly onOpenDownloadPage?: () => void;
   readonly onRetryDownload?: () => void;
   readonly onCheck: () => void;
+  readonly actionBusy?: boolean;
+  readonly actionError?: string | null;
 }
 
 const MB = 1024 * 1024;
@@ -211,6 +213,8 @@ export function DesktopUpdateSheet({
   onOpenDownloadPage,
   onRetryDownload,
   onCheck,
+  actionBusy = false,
+  actionError = null,
 }: DesktopUpdateSheetProps) {
   const { language, t } = useTranslation();
   const isZh = language === "zh-CN";
@@ -699,6 +703,17 @@ export function DesktopUpdateSheet({
           ) : null
         ) : null}
 
+        {actionError ? (
+          <div
+            className="linger-upd-err-footnote"
+            data-testid="desktop-update-action-error"
+            role="alert"
+          >
+            <span aria-hidden="true" className="linger-upd-err-dot" />
+            <span>{actionError}</span>
+          </div>
+        ) : null}
+
         <div className="linger-upd-footer">
           {showCurrentVersionMeta ? (
             <span className="linger-upd-meta">
@@ -712,6 +727,7 @@ export function DesktopUpdateSheet({
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
                     data-voice-risk="never"
+                    disabled={actionBusy}
                     onClick={onCancelDownload}
                     type="button"
                   >
@@ -743,6 +759,7 @@ export function DesktopUpdateSheet({
                     className="linger-upd-btn linger-upd-btn-white"
                     data-autofocus-target={onInstallNow ? undefined : true}
                     data-voice-risk="never"
+                    disabled={actionBusy}
                     onClick={onCancelWait}
                     type="button"
                   >
@@ -764,6 +781,7 @@ export function DesktopUpdateSheet({
                     className="linger-upd-btn linger-upd-btn-primary"
                     data-autofocus-target
                     data-voice-risk="never"
+                    disabled={actionBusy}
                     onClick={onInstallNow}
                     type="button"
                   >
@@ -795,6 +813,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
+                  disabled={actionBusy}
                   onClick={() => {
                     onDismissRollback();
                     onCheck();
@@ -817,6 +836,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
+                  disabled={actionBusy}
                   onClick={onCheck}
                   type="button"
                 >
@@ -836,6 +856,7 @@ export function DesktopUpdateSheet({
                 {onOpenDownloadPage ? (
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
+                    disabled={actionBusy}
                     onClick={onOpenDownloadPage}
                     type="button"
                   >
@@ -847,6 +868,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
+                  disabled={actionBusy}
                   onClick={
                     hasStructuredDownloadError && onRetryDownload
                       ? onRetryDownload
@@ -875,13 +897,16 @@ export function DesktopUpdateSheet({
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
                   data-voice-risk="never"
+                  disabled={actionBusy}
                   onClick={() => {
-                    onInstall();
-                    if (
-                      !(state?.kind === "available" && state.downloadPending)
-                    ) {
-                      onClose();
-                    }
+                    const shouldClose = !(
+                      state?.kind === "available" && state.downloadPending
+                    );
+                    void Promise.resolve(onInstall()).then((ok) => {
+                      if (ok !== false && shouldClose) {
+                        onClose();
+                      }
+                    });
                   }}
                   type="button"
                 >
@@ -902,7 +927,10 @@ export function DesktopUpdateSheet({
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
                   data-voice-risk="never"
-                  onClick={onInstall}
+                  disabled={actionBusy}
+                  onClick={() => {
+                    void onInstall();
+                  }}
                   type="button"
                 >
                   {t(m.updateNow)}
@@ -932,6 +960,7 @@ export function DesktopUpdateSheet({
                 {!exactNotesBlock && onOpenDownloadPage ? (
                   <button
                     className="linger-upd-btn linger-upd-btn-white"
+                    disabled={actionBusy}
                     onClick={onOpenDownloadPage}
                     type="button"
                   >

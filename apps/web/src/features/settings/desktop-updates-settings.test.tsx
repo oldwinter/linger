@@ -422,7 +422,8 @@ describe("DesktopUpdatesSettings", () => {
     );
     expect(historyEl).not.toHaveTextContent("Automatic rollback recorded");
 
-    // Trigger rollback failure with a known code -> localized zh-CN copy wins over English result.message.
+    // Trigger rollback failure with a known code -> localized zh-CN copy wins over English result.message
+    // and renders strictly one role="alert" inside the open confirmation dialog.
     fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(
@@ -432,14 +433,114 @@ describe("DesktopUpdatesSettings", () => {
       within(dialog).getByTestId("desktop-updates-rollback-confirm-submit"),
     );
 
-    const feedback = await screen.findByTestId(
-      "desktop-updates-rollback-feedback",
+    const dialogError = await within(dialog).findByTestId(
+      "desktop-updates-rollback-dialog-error",
     );
-    expect(feedback).toHaveTextContent(
+    expect(dialogError).toHaveTextContent(
       zhCN.desktopUpdatesSettings.rollbackReasonActiveOps,
     );
-    expect(feedback).not.toHaveTextContent(
+    expect(dialogError).not.toHaveTextContent(
       "Hardcoded English active ops error should not shadow zh-CN.",
     );
+    expect(
+      screen.queryByTestId("desktop-updates-rollback-feedback"),
+    ).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("deduplicates same-tick double-clicks on rollback confirmation, keeps a single alert while dialog is open, and survives [null] history items", async () => {
+    let resolveRollback!: (result: {
+      readonly ok: false;
+      readonly code: "active_operations";
+      readonly message: string;
+    }) => void;
+    const rollbackToPreviousVersion = vi.fn(
+      () =>
+        new Promise<{
+          readonly ok: false;
+          readonly code: "active_operations";
+          readonly message: string;
+        }>((resolve) => {
+          resolveRollback = resolve;
+        }),
+    );
+
+    const reportWithNullHistory = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: null,
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+      },
+      history: [null, undefined],
+    } as unknown as DesktopUpdateGuardReport;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport: vi.fn(async () => reportWithNullHistory),
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    // [null, undefined] history entries normalize cleanly without crashing.
+    expect(
+      await screen.findByTestId("desktop-updates-history"),
+    ).toHaveTextContent("No automatic rollbacks recorded.");
+
+    fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByTestId("desktop-updates-rollback-confirm-checkbox"),
+    );
+    const submitBtn = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+
+    // Same-tick double-click (before React paints disabled) must send strictly
+    // one rollback IPC via the synchronous ref lock.
+    act(() => {
+      submitBtn.click();
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).toHaveBeenCalledTimes(1);
+    expect(submitBtn).toBeDisabled();
+
+    // Resolving with active_operations shows only the single dialog alert while open.
+    await act(async () => {
+      resolveRollback({
+        ok: false,
+        code: "active_operations",
+        message: "Active operations running",
+      });
+    });
+    expect(
+      await within(dialog).findByTestId(
+        "desktop-updates-rollback-dialog-error",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("desktop-updates-rollback-feedback"),
+    ).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+    // Closing the dialog preserves a single card-level alert.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      screen.getByTestId("desktop-updates-rollback-feedback"),
+    ).toHaveAttribute("role", "alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 });

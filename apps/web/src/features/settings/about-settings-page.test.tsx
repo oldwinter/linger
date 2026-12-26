@@ -1201,4 +1201,141 @@ describe("AboutSettingsPage", () => {
       );
     }
   });
+
+  it("discards stale out-of-order channel switch responses and deduplicates identical in-flight preference patches", async () => {
+    const baseInfo = sampleAboutInfo({ channel: "stable" });
+    let resolveDaily!: (info: DesktopAboutInfo) => void;
+    let resolveLatest!: (info: DesktopAboutInfo) => void;
+    const setPreferences = vi.fn((patch: DesktopUpdatePreferencesPatch) => {
+      if (patch.channel === "daily") {
+        return new Promise<DesktopAboutInfo>((resolve) => {
+          resolveDaily = resolve;
+        });
+      }
+      if (patch.channel === "latest") {
+        return new Promise<DesktopAboutInfo>((resolve) => {
+          resolveLatest = resolve;
+        });
+      }
+      return Promise.resolve(baseInfo);
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => baseInfo),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+    const channelGroup = await screen.findByRole("radiogroup", {
+      name: "Update channel",
+    });
+    const dailyRadio = within(channelGroup).getByRole("radio", {
+      name: "Daily",
+    });
+    const latestRadio = within(channelGroup).getByRole("radio", {
+      name: "Every version",
+    });
+
+    // Same-tick clicks before React commits disabled state: duplicate Daily is
+    // deduplicated, then Every version supersedes Daily.
+    act(() => {
+      dailyRadio.click();
+      dailyRadio.click();
+      latestRadio.click();
+    });
+    expect(setPreferences).toHaveBeenCalledTimes(2);
+    expect(setPreferences).toHaveBeenNthCalledWith(1, { channel: "daily" });
+    expect(setPreferences).toHaveBeenNthCalledWith(2, { channel: "latest" });
+    expect(dailyRadio).toBeDisabled();
+    expect(latestRadio).toBeDisabled();
+
+    // Newer Every version resolves first -> UI reflects Every version.
+    await act(async () => {
+      resolveLatest({ ...baseInfo, channel: "latest" });
+    });
+    expect(latestRadio).toHaveAttribute("aria-checked", "true");
+    expect(dailyRadio).toHaveAttribute("aria-checked", "false");
+
+    // Stale Daily response arrives late -> must NOT overwrite Every version.
+    await act(async () => {
+      resolveDaily({ ...baseInfo, channel: "daily" });
+    });
+    expect(latestRadio).toHaveAttribute("aria-checked", "true");
+    expect(dailyRadio).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("renders About cleanly without crashing when updateDiagnostics, paths, and time-machine history contain null values", async () => {
+    const nullishAboutInfo = {
+      ...sampleAboutInfo(),
+      updateDiagnostics: null,
+      paths: null,
+      rollbackNotice: null,
+    } as unknown as DesktopAboutInfo;
+
+    const getGuardReport = vi.fn(async () => ({
+      currentVersion: "0.3.12",
+      shellVersion: "0.3.12",
+      channel: "stable",
+      daemonTelemetry: null,
+      rollback: null,
+      history: [null],
+    }));
+
+    const check = vi.fn(async () => undefined);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => nullishAboutInfo),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => nullishAboutInfo),
+        getGuardReport,
+      },
+    };
+
+    renderAboutPage();
+
+    expect(await screen.findByText("v0.3.12")).toBeVisible();
+    expect(
+      await screen.findByTestId("desktop-updates-history"),
+    ).toHaveTextContent("No automatic rollbacks recorded.");
+
+    // Expanding technical details and triggering Check for updates must not throw.
+    fireEvent.click(screen.getByText("Technical & update diagnostics"));
+    expect(screen.getByText("Last update check")).toBeVisible();
+
+    const heroActions = screen.getByTestId("about-hero-actions");
+    fireEvent.click(
+      within(heroActions).getByRole("button", { name: "Check for updates" }),
+    );
+    await waitFor(() => expect(check).toHaveBeenCalledOnce());
+
+    // buildTroubleshootingSummary also handles null updateDiagnostics cleanly.
+    const summary = buildTroubleshootingSummary({
+      aboutInfo: nullishAboutInfo,
+      language: "en",
+    });
+    expect(summary).toContain("LingerX Desktop 0.3.12");
+  });
 });

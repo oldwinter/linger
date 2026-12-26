@@ -10,6 +10,7 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -27,6 +28,7 @@ import type {
   DesktopReleaseChannel,
   DesktopUpdateApi,
   DesktopUpdateCheckIntervalMinutes,
+  DesktopUpdateDiagnosticsSnapshot,
   DesktopUpdatePreferencesPatch,
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
@@ -150,7 +152,26 @@ function localizeDiagnosticStatus(
   messages: Readonly<Record<string, Parameters<Translate>[0]>>,
   t: Translate,
 ): string {
+  if (typeof value !== "string") return "";
   return Object.hasOwn(messages, value) ? t(messages[value]!) : value;
+}
+
+function readUpdateDiagnostics(
+  aboutInfo: DesktopAboutInfo | undefined,
+): DesktopUpdateDiagnosticsSnapshot | undefined {
+  if (!aboutInfo || !isRecord(aboutInfo.updateDiagnostics)) {
+    return undefined;
+  }
+  return aboutInfo.updateDiagnostics;
+}
+
+function readAboutPaths(
+  aboutInfo: DesktopAboutInfo | undefined,
+): DesktopAboutInfo["paths"] | undefined {
+  if (!aboutInfo || !isRecord(aboutInfo.paths)) {
+    return undefined;
+  }
+  return aboutInfo.paths;
 }
 
 export function formatDaemonStatus(
@@ -335,26 +356,30 @@ export function buildTroubleshootingSummary(params: {
             : updateState.kind;
       lines.push(`Update state: ${stateDetail}`);
     }
-    const diag = aboutInfo.updateDiagnostics;
-    if (diag.lastCheckedAt) {
+    const diag = readUpdateDiagnostics(aboutInfo);
+    if (diag?.lastCheckedAt) {
       lines.push(`Last update check: ${diag.lastCheckedAt}`);
     }
-    if (diag.consecutiveFailures > 0 || diag.lastError) {
+    const consecutiveFailures =
+      typeof diag?.consecutiveFailures === "number"
+        ? diag.consecutiveFailures
+        : 0;
+    if (consecutiveFailures > 0 || diag?.lastError) {
       const parts = [
-        `failures=${diag.consecutiveFailures}`,
-        diag.lastErrorCategory ? `category=${diag.lastErrorCategory}` : "",
-        diag.lastHttpStatus !== undefined
+        `failures=${consecutiveFailures}`,
+        diag?.lastErrorCategory ? `category=${diag.lastErrorCategory}` : "",
+        diag?.lastHttpStatus !== undefined
           ? `status=${diag.lastHttpStatus}`
           : "",
-        diag.lastErrorHost ? `host=${diag.lastErrorHost}` : "",
+        diag?.lastErrorHost ? `host=${diag.lastErrorHost}` : "",
       ].filter(Boolean);
       lines.push(
-        `Update diagnostics: ${parts.join(", ")}${diag.lastError ? ` — ${diag.lastError}` : ""}`,
+        `Update diagnostics: ${parts.join(", ")}${diag?.lastError ? ` — ${diag.lastError}` : ""}`,
       );
     }
-    if (aboutInfo.rollbackNotice) {
+    if (isRecord(aboutInfo.rollbackNotice)) {
       lines.push(
-        `Rollback notice: ${aboutInfo.rollbackNotice.fromVersion} -> ${aboutInfo.rollbackNotice.toVersion} (${aboutInfo.rollbackNotice.reason})`,
+        `Rollback notice: ${aboutInfo.rollbackNotice.fromVersion ?? ""} -> ${aboutInfo.rollbackNotice.toVersion ?? ""} (${aboutInfo.rollbackNotice.reason ?? ""})`,
       );
     }
   } else {
@@ -399,6 +424,12 @@ export function AboutSettingsPage() {
     readonly checkedAt: string;
   } | null>(null);
   const manualCheckInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prefsRequestSeqRef = useRef(0);
+  const prefsInFlightPatchRef = useRef<string | null>(null);
+  const aboutInfoSeqRef = useRef(0);
+  const actionInFlightRef = useRef(false);
+  const restartingRef = useRef(false);
   const latestUpdateStateRef = useRef<DesktopUpdateState | undefined>(
     undefined,
   );
@@ -419,22 +450,39 @@ export function AboutSettingsPage() {
   const linksHeadingId = useId();
 
   useEffect(() => {
+    mountedRef.current = true;
     const aboutApi = host.about;
     const updateApi = host.update;
     let active = true;
     let draftsSeeded = false;
 
     const refreshAbout = () => {
-      if (typeof aboutApi?.getInfo !== "function") return;
+      if (
+        typeof aboutApi?.getInfo !== "function" ||
+        prefsInFlightPatchRef.current !== null
+      ) {
+        return;
+      }
+      const seq = ++aboutInfoSeqRef.current;
       void aboutApi
         .getInfo()
         .then((next) => {
-          if (!active || !next) return;
+          if (!active || seq !== aboutInfoSeqRef.current || !isRecord(next)) {
+            return;
+          }
           setAboutInfo(next);
           if (!draftsSeeded) {
             draftsSeeded = true;
-            setMirrorDraft(next.updateMirrorUrl ?? "");
-            setFeedDraft(next.customUpdateFeedUrl ?? "");
+            setMirrorDraft(
+              typeof next.updateMirrorUrl === "string"
+                ? next.updateMirrorUrl
+                : "",
+            );
+            setFeedDraft(
+              typeof next.customUpdateFeedUrl === "string"
+                ? next.customUpdateFeedUrl
+                : "",
+            );
           }
         })
         .catch(() => undefined);
@@ -494,6 +542,7 @@ export function AboutSettingsPage() {
 
     return () => {
       active = false;
+      mountedRef.current = false;
       offState?.();
     };
   }, [host]);
@@ -509,44 +558,84 @@ export function AboutSettingsPage() {
     patch: DesktopUpdatePreferencesPatch,
   ) => {
     if (typeof host.update?.setPreferences !== "function") return;
+    const patchKey = JSON.stringify(patch);
+    if (prefsInFlightPatchRef.current === patchKey) return;
+    const seq = ++prefsRequestSeqRef.current;
+    aboutInfoSeqRef.current += 1;
+    prefsInFlightPatchRef.current = patchKey;
     setSavingPrefs(true);
     setPrefMessage(null);
     try {
       const updated = await host.update.setPreferences(patch);
-      setAboutInfo(updated);
-      if (patch.updateMirrorUrl !== undefined) {
-        setMirrorDraft(updated.updateMirrorUrl ?? "");
-      }
-      if (patch.updateFeedUrl !== undefined) {
-        setFeedDraft(updated.customUpdateFeedUrl ?? "");
+      if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
+      if (isRecord(updated)) {
+        setAboutInfo(updated);
+        if (patch.updateMirrorUrl !== undefined) {
+          setMirrorDraft(
+            typeof updated.updateMirrorUrl === "string"
+              ? updated.updateMirrorUrl
+              : "",
+          );
+        }
+        if (patch.updateFeedUrl !== undefined) {
+          setFeedDraft(
+            typeof updated.customUpdateFeedUrl === "string"
+              ? updated.customUpdateFeedUrl
+              : "",
+          );
+        }
       }
       setPrefMessage({ tone: "ok", text: t(m.savedFeedback) });
     } catch {
+      if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
       setPrefMessage({ tone: "error", text: t(m.savePreferencesFailed) });
     } finally {
-      setSavingPrefs(false);
+      if (seq === prefsRequestSeqRef.current) {
+        prefsInFlightPatchRef.current = null;
+        if (mountedRef.current) {
+          setSavingPrefs(false);
+        }
+      }
     }
   };
 
   const runUpdateAction = async (fn: (() => Promise<void>) | undefined) => {
-    if (!fn) return;
+    if (!fn || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setActionBusy(true);
     try {
       await fn();
       if (typeof host.about?.getInfo === "function") {
+        const seq = ++aboutInfoSeqRef.current;
         const refreshed = await host.about.getInfo().catch(() => undefined);
-        if (refreshed) setAboutInfo(refreshed);
+        if (
+          mountedRef.current &&
+          seq === aboutInfoSeqRef.current &&
+          isRecord(refreshed)
+        ) {
+          setAboutInfo(refreshed);
+        }
       }
     } catch {
       // Updater emits structured failed state via onState.
     } finally {
-      setActionBusy(false);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setActionBusy(false);
+      }
     }
   };
 
   const handleCheckForUpdates = async () => {
     const checkFn = host.update?.check;
-    if (!checkFn || manualChecking || updateState?.kind === "checking") return;
+    if (
+      !checkFn ||
+      manualCheckInFlightRef.current ||
+      manualChecking ||
+      updateState?.kind === "checking"
+    ) {
+      return;
+    }
     manualCheckInFlightRef.current = true;
     setManualChecking(true);
     setManualCheckResult(null);
@@ -555,13 +644,21 @@ export function AboutSettingsPage() {
       await checkFn();
       let refreshed: DesktopAboutInfo | undefined;
       if (typeof host.about?.getInfo === "function") {
-        refreshed = await host.about.getInfo().catch(() => undefined);
-        if (refreshed) setAboutInfo(refreshed);
+        const seq = ++aboutInfoSeqRef.current;
+        const nextInfo = await host.about.getInfo().catch(() => undefined);
+        if (
+          mountedRef.current &&
+          seq === aboutInfoSeqRef.current &&
+          isRecord(nextInfo)
+        ) {
+          refreshed = nextInfo;
+          setAboutInfo(refreshed);
+        }
       }
-      if (manualCheckInFlightRef.current) {
+      if (manualCheckInFlightRef.current && mountedRef.current) {
         const latest = latestUpdateStateRef.current;
         const checkedAt =
-          refreshed?.updateDiagnostics.lastCheckedAt ??
+          readUpdateDiagnostics(refreshed)?.lastCheckedAt ??
           new Date().toISOString();
         if (
           latest &&
@@ -584,8 +681,10 @@ export function AboutSettingsPage() {
     } catch {
       manualCheckInFlightRef.current = false;
     } finally {
-      setManualChecking(false);
-      setActionBusy(false);
+      if (mountedRef.current) {
+        setManualChecking(false);
+        setActionBusy(false);
+      }
     }
   };
 
@@ -658,17 +757,24 @@ export function AboutSettingsPage() {
   };
 
   const handleRestartApp = async () => {
-    if (typeof host.about?.restartApp !== "function") return;
+    if (restartingRef.current || typeof host.about?.restartApp !== "function") {
+      return;
+    }
+    restartingRef.current = true;
     setRestartFailed(false);
     setRestarting(true);
     try {
       const restarted = await host.about.restartApp();
-      if (restarted === false) {
+      if (restarted === false && mountedRef.current) {
         setRestarting(false);
       }
     } catch {
-      setRestarting(false);
-      setRestartFailed(true);
+      if (mountedRef.current) {
+        setRestarting(false);
+        setRestartFailed(true);
+      }
+    } finally {
+      restartingRef.current = false;
     }
   };
 
@@ -716,8 +822,10 @@ export function AboutSettingsPage() {
     updateState?.kind === "downloading" ||
     updateState?.kind === "ready" ||
     updateState?.kind === "waiting";
+  const updateDiagnostics = readUpdateDiagnostics(aboutInfo);
+  const aboutPaths = readAboutPaths(aboutInfo);
   const effectiveCheckedAt =
-    manualCheckResult?.checkedAt ?? aboutInfo?.updateDiagnostics.lastCheckedAt;
+    manualCheckResult?.checkedAt ?? updateDiagnostics?.lastCheckedAt;
   const formattedCheckedTime = formatTimeOnly(effectiveCheckedAt, locale);
 
   const updateStatusCopy = (() => {
@@ -774,27 +882,29 @@ export function AboutSettingsPage() {
     }
   })();
 
-  const pathRows = aboutInfo
+  const pathRows = aboutPaths
     ? [
         {
           key: "config" as const,
           label: t(m.pathConfig),
           hint: t(m.pathConfigHint),
-          value: aboutInfo.paths.userData,
+          value:
+            typeof aboutPaths.userData === "string" ? aboutPaths.userData : "",
         },
         {
           key: "logs" as const,
           label: t(m.pathLogs),
           hint: t(m.pathLogsHint),
-          value: aboutInfo.paths.logsDir,
+          value:
+            typeof aboutPaths.logsDir === "string" ? aboutPaths.logsDir : "",
         },
-        ...(aboutInfo.paths.localHome
+        ...(typeof aboutPaths.localHome === "string" && aboutPaths.localHome
           ? [
               {
                 key: "localHome" as const,
                 label: t(m.pathLocalHome),
                 hint: t(m.pathLocalHomeHint),
-                value: aboutInfo.paths.localHome,
+                value: aboutPaths.localHome,
               },
             ]
           : []),
@@ -802,7 +912,10 @@ export function AboutSettingsPage() {
           key: "updates" as const,
           label: t(m.pathUpdates),
           hint: t(m.pathUpdatesHint),
-          value: aboutInfo.paths.updatesDir,
+          value:
+            typeof aboutPaths.updatesDir === "string"
+              ? aboutPaths.updatesDir
+              : "",
         },
       ].filter((row) => Boolean(row.value))
     : [];
@@ -1721,11 +1834,11 @@ export function AboutSettingsPage() {
               <>
                 <DiagnosticItem
                   label={t(m.fieldShellVersion)}
-                  value={aboutInfo.shellVersion}
+                  value={aboutInfo.shellVersion || t(m.notAvailable)}
                 />
                 <DiagnosticItem
                   label={t(m.fieldAppVersion)}
-                  value={aboutInfo.appVersion}
+                  value={aboutInfo.appVersion || t(m.notAvailable)}
                 />
                 <DiagnosticItem
                   label={t(m.fieldChannel)}
@@ -1733,7 +1846,7 @@ export function AboutSettingsPage() {
                 />
                 <DiagnosticItem
                   label={t(m.fieldPlatform)}
-                  value={`${aboutInfo.platform} ${aboutInfo.arch} (${aboutInfo.osRelease})`}
+                  value={`${aboutInfo.platform ?? "—"} ${aboutInfo.arch ?? "—"} (${aboutInfo.osRelease ?? "—"})`}
                 />
                 <DiagnosticItem
                   label={t(m.fieldRuntimeVersions)}
@@ -1770,30 +1883,28 @@ export function AboutSettingsPage() {
                 <DiagnosticItem
                   label={t(m.fieldDaemonStatus)}
                   value={formatDaemonStatus(
-                    aboutInfo.daemonRuntime,
-                    aboutInfo.daemonBridge,
+                    aboutInfo.daemonRuntime ?? "",
+                    aboutInfo.daemonBridge ?? "",
                     language,
                     t,
                   )}
                 />
                 <DiagnosticItem
                   label={t(m.fieldActiveRuns)}
-                  value={String(aboutInfo.activeOperations)}
+                  value={String(aboutInfo.activeOperations ?? 0)}
                 />
                 <DiagnosticItem
                   label={t(m.fieldLastChecked)}
                   value={
-                    formatTimestamp(
-                      aboutInfo.updateDiagnostics.lastCheckedAt,
-                      locale,
-                    ) ?? t(m.notAvailable)
+                    formatTimestamp(updateDiagnostics?.lastCheckedAt, locale) ??
+                    t(m.notAvailable)
                   }
                 />
                 <DiagnosticItem
                   label={t(m.fieldLastSucceeded)}
                   value={
                     formatTimestamp(
-                      aboutInfo.updateDiagnostics.lastSucceededAt,
+                      updateDiagnostics?.lastSucceededAt,
                       locale,
                     ) ?? t(m.notAvailable)
                   }
@@ -1801,44 +1912,43 @@ export function AboutSettingsPage() {
                 <DiagnosticItem
                   label={t(m.fieldLastManifest)}
                   value={
-                    aboutInfo.updateDiagnostics.lastManifestUrl ??
-                    aboutInfo.updateFeedUrl
+                    updateDiagnostics?.lastManifestUrl ??
+                    aboutInfo.updateFeedUrl ??
+                    t(m.notAvailable)
                   }
                 />
                 <DiagnosticItem
                   label={t(m.fieldConsecutiveFailures)}
-                  value={String(
-                    aboutInfo.updateDiagnostics.consecutiveFailures,
-                  )}
+                  value={String(updateDiagnostics?.consecutiveFailures ?? 0)}
                 />
-                {aboutInfo.updateDiagnostics.lastError ? (
+                {updateDiagnostics?.lastError ? (
                   <DiagnosticItem
                     label={t(m.fieldLastError)}
                     value={[
                       formatLastErrorCategory(
-                        aboutInfo.updateDiagnostics.lastErrorCategory,
+                        updateDiagnostics.lastErrorCategory,
                         t,
                       ),
-                      aboutInfo.updateDiagnostics.lastHttpStatus !== undefined
-                        ? `HTTP ${aboutInfo.updateDiagnostics.lastHttpStatus}`
+                      updateDiagnostics.lastHttpStatus !== undefined
+                        ? `HTTP ${updateDiagnostics.lastHttpStatus}`
                         : undefined,
-                      aboutInfo.updateDiagnostics.lastErrorHost,
-                      aboutInfo.updateDiagnostics.lastError,
+                      updateDiagnostics.lastErrorHost,
+                      updateDiagnostics.lastError,
                     ]
                       .filter(Boolean)
                       .join(" · ")}
                   />
                 ) : null}
-                {aboutInfo.updateDiagnostics.lastUpdateInstall ? (
+                {isRecord(updateDiagnostics?.lastUpdateInstall) ? (
                   <DiagnosticItem
                     label={t(m.fieldLastInstalled)}
-                    value={`${aboutInfo.updateDiagnostics.lastUpdateInstall.version} (${
+                    value={`${updateDiagnostics.lastUpdateInstall.version ?? "—"} (${
                       formatTimestamp(
-                        aboutInfo.updateDiagnostics.lastUpdateInstall
-                          .installedAt,
+                        updateDiagnostics.lastUpdateInstall.installedAt,
                         locale,
                       ) ??
-                      aboutInfo.updateDiagnostics.lastUpdateInstall.installedAt
+                      updateDiagnostics.lastUpdateInstall.installedAt ??
+                      t(m.notAvailable)
                     })`}
                   />
                 ) : null}

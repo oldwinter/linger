@@ -5449,6 +5449,7 @@
     "useIMessage": "使用 iMessage"
   },
   "desktopUpdate": {
+    "actionFailed": "暂时无法执行该更新操作，请稍后重试。",
     "cancelDownload": "取消下载",
     "cancelWaiting": "取消等待",
     "checkAgain": "重新检查",
@@ -5458,6 +5459,7 @@
     "close": "关闭",
     "completedToast": "已更新至 LingerX {version}",
     "currentVersion": "当前 v{version}",
+    "deferredActionFailed": "暂时无法切换后台引擎，请稍后重试。",
     "deferredCancelDrainAction": "继续允许新任务",
     "deferredDrainAction": "当前任务完成后切换",
     "deferredDraining": "正在排空任务以切换后台引擎至 {version}…",

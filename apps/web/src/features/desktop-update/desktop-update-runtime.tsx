@@ -289,6 +289,14 @@ export function DesktopUpdateRuntime() {
     null,
   );
   const [sheetCheckedAt, setSheetCheckedAt] = useState<string | null>(null);
+  const [sheetActionBusy, setSheetActionBusy] = useState(false);
+  const [sheetActionError, setSheetActionError] = useState<string | null>(null);
+  const [deferredActionBusy, setDeferredActionBusy] = useState(false);
+  const [deferredActionError, setDeferredActionError] = useState<string | null>(
+    null,
+  );
+  const sheetActionInFlightRef = useRef(false);
+  const deferredActionInFlightRef = useRef(false);
   const sheetCheckTrackingRef = useRef(false);
   const runtimeMountedRef = useRef(false);
   const consumePendingInFlightRef = useRef(false);
@@ -506,6 +514,7 @@ export function DesktopUpdateRuntime() {
       const previousKind = stateRef.current?.kind;
       stateRef.current = next;
       setState(next);
+      setSheetActionError(null);
       if (next.kind === "checking") {
         setSheetCheckedAt(null);
       } else if (next.kind === "idle") {
@@ -555,6 +564,7 @@ export function DesktopUpdateRuntime() {
     const offDeferred = api.onDeferredBackgroundUpgrade?.((next) => {
       if (!active || !next || typeof next !== "object") return;
       setDeferredUpgrade(next);
+      setDeferredActionError(null);
       if (next.phase === "idle" || next.phase === "switching") {
         setConfirmForceSwitch(false);
       }
@@ -873,81 +883,148 @@ export function DesktopUpdateRuntime() {
     setOpen(false);
     setJustUpdatedVersion(null);
     setSheetCheckedAt(null);
+    setSheetActionError(null);
     sheetCheckTrackingRef.current = false;
   }, []);
-  const handleInstall = useCallback(() => {
-    void api?.install().catch(() => undefined);
-  }, [api]);
+  const runSheetAction = useCallback(
+    async (action: (() => Promise<void>) | undefined): Promise<boolean> => {
+      if (sheetActionInFlightRef.current || typeof action !== "function") {
+        return false;
+      }
+      sheetActionInFlightRef.current = true;
+      setSheetActionBusy(true);
+      setSheetActionError(null);
+      try {
+        await action();
+        return true;
+      } catch {
+        if (runtimeMountedRef.current) {
+          setSheetActionError(t(m.actionFailed));
+        }
+        return false;
+      } finally {
+        sheetActionInFlightRef.current = false;
+        if (runtimeMountedRef.current) {
+          setSheetActionBusy(false);
+        }
+      }
+    },
+    [t],
+  );
+  const runDeferredAction = useCallback(
+    async (action: (() => Promise<void>) | undefined): Promise<void> => {
+      if (deferredActionInFlightRef.current || typeof action !== "function") {
+        return;
+      }
+      deferredActionInFlightRef.current = true;
+      setDeferredActionBusy(true);
+      setDeferredActionError(null);
+      try {
+        await action();
+      } catch {
+        if (runtimeMountedRef.current) {
+          setDeferredActionError(t(m.deferredActionFailed));
+        }
+      } finally {
+        deferredActionInFlightRef.current = false;
+        if (runtimeMountedRef.current) {
+          setDeferredActionBusy(false);
+        }
+      }
+    },
+    [t],
+  );
+  const handleInstall = useCallback(
+    () => runSheetAction(api ? () => api.install() : undefined),
+    [api, runSheetAction],
+  );
   const handleInstallNow = useMemo(
     () =>
       typeof api?.installNow === "function"
         ? () => {
-            void api.installNow?.().catch(() => undefined);
+            void runSheetAction(() => api.installNow!());
           }
         : undefined,
-    [api],
+    [api, runSheetAction],
   );
   const handleCancelWait = useMemo(
     () =>
       typeof api?.cancelWait === "function"
         ? () => {
-            void api.cancelWait?.().catch(() => undefined);
+            void runSheetAction(() => api.cancelWait!());
           }
         : undefined,
-    [api],
+    [api, runSheetAction],
   );
   const handleCancelDownload = useMemo(
     () =>
       typeof api?.cancelDownload === "function"
         ? () => {
-            void api.cancelDownload?.().catch(() => undefined);
+            void runSheetAction(() => api.cancelDownload!());
           }
         : undefined,
-    [api],
+    [api, runSheetAction],
   );
   const handleOpenDownloadPage = useMemo(
     () =>
       typeof api?.openDownloadPage === "function"
         ? () => {
-            void api.openDownloadPage?.().catch(() => undefined);
+            void runSheetAction(() => api.openDownloadPage!());
           }
         : undefined,
-    [api],
+    [api, runSheetAction],
   );
   const handleCheck = useCallback(() => {
+    if (sheetActionInFlightRef.current || !api) return;
     setJustUpdatedVersion(null);
     sheetCheckTrackingRef.current = true;
-    void api?.check().catch(() => undefined);
-  }, [api]);
+    void runSheetAction(() => api.check());
+  }, [api, runSheetAction]);
   const handleRetryDownload = useCallback(() => {
+    if (sheetActionInFlightRef.current || !api) return;
     setJustUpdatedVersion(null);
     if (
       stateRef.current?.kind === "failed" &&
       stateRef.current.phase === "download" &&
-      typeof api?.download === "function"
+      typeof api.download === "function"
     ) {
-      void api.download().catch(() => undefined);
+      void runSheetAction(() => api.download!());
       return;
     }
     sheetCheckTrackingRef.current = true;
-    void api?.check().catch(() => undefined);
-  }, [api]);
+    void runSheetAction(() => api.check());
+  }, [api, runSheetAction]);
   const handleDismissRollback = useCallback(() => {
     setInfo((prev) => (prev ? { ...prev, rollbackNotice: undefined } : prev));
     void api?.dismissRollbackNotice?.().catch(() => undefined);
   }, [api]);
   const handleDrainBackgroundEngine = useCallback(() => {
+    if (deferredActionInFlightRef.current) return;
     setConfirmForceSwitch(false);
-    void api?.drainAndSwitchBackgroundEngine?.().catch(() => undefined);
-  }, [api]);
+    void runDeferredAction(
+      typeof api?.drainAndSwitchBackgroundEngine === "function"
+        ? () => api.drainAndSwitchBackgroundEngine!()
+        : undefined,
+    );
+  }, [api, runDeferredAction]);
   const handleCancelBackgroundEngineDrain = useCallback(() => {
+    if (deferredActionInFlightRef.current) return;
     setConfirmForceSwitch(false);
-    void api?.cancelBackgroundEngineDrain?.().catch(() => undefined);
-  }, [api]);
+    void runDeferredAction(
+      typeof api?.cancelBackgroundEngineDrain === "function"
+        ? () => api.cancelBackgroundEngineDrain!()
+        : undefined,
+    );
+  }, [api, runDeferredAction]);
   const handleForceSwitchBackgroundEngine = useCallback(() => {
+    if (deferredActionInFlightRef.current) return;
     setConfirmForceSwitch(false);
-    void api?.forceSwitchBackgroundEngine?.().catch(() => undefined);
-  }, [api]);
+    void runDeferredAction(
+      typeof api?.forceSwitchBackgroundEngine === "function"
+        ? () => api.forceSwitchBackgroundEngine!()
+        : undefined,
+    );
+  }, [api, runDeferredAction]);
   const handleOpenCompletedNotes = useCallback(() => {
     if (!activeCompletedUpdate) return;
     setJustUpdatedVersion(activeCompletedUpdate.version);
@@ -1226,7 +1303,7 @@ export function DesktopUpdateRuntime() {
                   aria-hidden="true"
                   className="linger-deferred-strip-dot"
                   data-tone={
-                    deferredUpgrade.phase === "failed"
+                    deferredUpgrade.phase === "failed" || deferredActionError
                       ? "error"
                       : deferredUpgrade.phase === "switching"
                         ? "active"
@@ -1272,6 +1349,7 @@ export function DesktopUpdateRuntime() {
                         <button
                           className="linger-deferred-strip-btn linger-deferred-strip-btn-danger"
                           data-testid="desktop-deferred-confirm-force"
+                          disabled={deferredActionBusy}
                           onClick={handleForceSwitchBackgroundEngine}
                           type="button"
                         >
@@ -1280,6 +1358,7 @@ export function DesktopUpdateRuntime() {
                         <button
                           className="linger-deferred-strip-btn"
                           data-testid="desktop-deferred-cancel-force"
+                          disabled={deferredActionBusy}
                           onClick={() => setConfirmForceSwitch(false)}
                           type="button"
                         >
@@ -1292,6 +1371,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-retry"
+                            disabled={deferredActionBusy}
                             onClick={handleDrainBackgroundEngine}
                             type="button"
                           >
@@ -1301,6 +1381,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-cancel-drain"
+                            disabled={deferredActionBusy}
                             onClick={handleCancelBackgroundEngineDrain}
                             type="button"
                           >
@@ -1310,6 +1391,7 @@ export function DesktopUpdateRuntime() {
                           <button
                             className="linger-deferred-strip-btn"
                             data-testid="desktop-deferred-drain"
+                            disabled={deferredActionBusy}
                             onClick={handleDrainBackgroundEngine}
                             type="button"
                           >
@@ -1319,6 +1401,7 @@ export function DesktopUpdateRuntime() {
                         <button
                           className="linger-deferred-strip-btn linger-deferred-strip-btn-muted"
                           data-testid="desktop-deferred-force"
+                          disabled={deferredActionBusy}
                           onClick={() => setConfirmForceSwitch(true)}
                           type="button"
                         >
@@ -1327,6 +1410,15 @@ export function DesktopUpdateRuntime() {
                       </>
                     )}
                   </div>
+                ) : null}
+                {deferredActionError ? (
+                  <span
+                    className="linger-deferred-strip-error"
+                    data-testid="desktop-deferred-action-error"
+                    role="alert"
+                  >
+                    {deferredActionError}
+                  </span>
                 ) : null}
               </div>
             );
@@ -1339,6 +1431,8 @@ export function DesktopUpdateRuntime() {
       {open ? (
         <Suspense fallback={null}>
           <LazyDesktopUpdateSheet
+            actionBusy={sheetActionBusy}
+            actionError={sheetActionError}
             changelogEntry={changelogEntry}
             changelogLoading={changelogLoading}
             checkedAt={sheetCheckedAt}

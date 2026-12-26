@@ -840,9 +840,11 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(stopAndUpdateBtn).toBeEnabled();
     expect(cancelWaitBtn).toBeEnabled();
     fireEvent.click(stopAndUpdateBtn);
+    await waitFor(() => expect(installNow).toHaveBeenCalledOnce());
+    await waitFor(() => expect(cancelWaitBtn).toBeEnabled());
     fireEvent.click(cancelWaitBtn);
-    expect(installNow).toHaveBeenCalledOnce();
-    expect(cancelWait).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelWait).toHaveBeenCalledOnce());
+    await waitFor(() => expect(stopAndUpdateBtn).toBeEnabled());
 
     // Shell downloading exposes Cancel Download alongside Hide.
     mock.push({
@@ -857,7 +859,7 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Cancel Download" }),
     );
-    expect(cancelDownload).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelDownload).toHaveBeenCalledOnce());
 
     // Service downloading (web/backend) hides shell-only Cancel Download.
     mock.push({
@@ -875,10 +877,12 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
 
     // Failed state wires Download in Browser alongside Try Again.
     mock.push({ kind: "failed", error: "network timeout" });
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Download in Browser" }),
-    );
-    expect(openDownloadPage).toHaveBeenCalledOnce();
+    const downloadInBrowserBtn = within(dialog).getByRole("button", {
+      name: "Download in Browser",
+    });
+    await waitFor(() => expect(downloadInBrowserBtn).toBeEnabled());
+    fireEvent.click(downloadInBrowserBtn);
+    await waitFor(() => expect(openDownloadPage).toHaveBeenCalledOnce());
 
     // Verify zh-CN translations render cleanly for waiting actions.
     await setLanguage("zh-CN");
@@ -1440,7 +1444,10 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       });
     });
     fireEvent.click(within(strip).getByTestId("desktop-deferred-cancel-drain"));
-    expect(cancelDrain).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelDrain).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(within(strip).getByTestId("desktop-deferred-force")).toBeEnabled(),
+    );
 
     // Force switch requires explicit two-step confirmation.
     fireEvent.click(within(strip).getByTestId("desktop-deferred-force"));
@@ -1927,18 +1934,17 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       zhCN.desktopUpdate.failedNetworkTitle,
     );
     expect(networkCallout).toHaveTextContent("84.2 / 193 MB");
-    fireEvent.click(
-      within(dialog).getByRole("button", {
-        name: zhCN.desktopUpdate.retryDownload,
-      }),
-    );
-    expect(download).toHaveBeenCalledOnce();
-    fireEvent.click(
-      within(dialog).getByRole("button", {
-        name: zhCN.desktopUpdate.openReleasePage,
-      }),
-    );
-    expect(openDownloadPage).toHaveBeenCalledOnce();
+    const retryBtn = within(dialog).getByRole("button", {
+      name: zhCN.desktopUpdate.retryDownload,
+    });
+    const releasePageBtn = within(dialog).getByRole("button", {
+      name: zhCN.desktopUpdate.openReleasePage,
+    });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(download).toHaveBeenCalledOnce());
+    await waitFor(() => expect(releasePageBtn).toBeEnabled());
+    fireEvent.click(releasePageBtn);
+    await waitFor(() => expect(openDownloadPage).toHaveBeenCalledOnce());
 
     // 4. Verification failure clearly distinguishes checksum/signature failure with Redownload CTA.
     mock.push({
@@ -2167,5 +2173,145 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(
       within(reopened).getByRole("button", { name: "Try Again" }),
     ).toBeVisible();
+  });
+
+  it("deduplicates concurrent waiting-sheet IPC actions with a synchronous lock, disables buttons while busy, and surfaces visible role=alert errors on IPC rejection", async () => {
+    let rejectInstallNow!: (err: Error) => void;
+    let rejectCancelWait!: (err: Error) => void;
+    const installNow = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectInstallNow = reject;
+        }),
+    );
+    const cancelWait = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectCancelWait = reject;
+        }),
+    );
+
+    installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.4.0",
+        scope: "backend",
+      },
+      changelog: SAMPLE_FEED,
+      installNow,
+      cancelWait,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    const stopAndUpdateBtn = within(dialog).getByRole("button", {
+      name: "Stop Tasks & Update Now",
+    });
+    const cancelWaitBtn = within(dialog).getByRole("button", {
+      name: "Cancel Waiting",
+    });
+
+    // Rapid same-tick double click + conflicting Cancel Waiting (before React
+    // paints disabled) must fire only 1 installNow IPC via the synchronous ref lock.
+    act(() => {
+      stopAndUpdateBtn.click();
+      stopAndUpdateBtn.click();
+      cancelWaitBtn.click();
+    });
+    expect(installNow).toHaveBeenCalledTimes(1);
+    expect(cancelWait).not.toHaveBeenCalled();
+    expect(stopAndUpdateBtn).toBeDisabled();
+    expect(cancelWaitBtn).toBeDisabled();
+
+    // IPC rejection surfaces a visible role=alert and re-enables controls for retry.
+    await act(async () => {
+      rejectInstallNow(new Error("IPC_DAEMON_BUSY"));
+    });
+    const alert = await within(dialog).findByTestId(
+      "desktop-update-action-error",
+    );
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert).toHaveTextContent(
+      "Could not complete this update action. Please try again.",
+    );
+    expect(stopAndUpdateBtn).toBeEnabled();
+    expect(cancelWaitBtn).toBeEnabled();
+
+    // Subsequent Cancel Waiting works once unlocked and also surfaces rejection errors.
+    fireEvent.click(cancelWaitBtn);
+    expect(cancelWait).toHaveBeenCalledTimes(1);
+    expect(cancelWaitBtn).toBeDisabled();
+    await act(async () => {
+      rejectCancelWait(new Error("IPC_DAEMON_BUSY"));
+    });
+    expect(
+      await within(dialog).findByTestId("desktop-update-action-error"),
+    ).toHaveAttribute("role", "alert");
+    expect(cancelWaitBtn).toBeEnabled();
+  });
+
+  it("locks deferred background engine strip IPC actions against concurrent clicks and surfaces a visible role=alert on rejection", async () => {
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+    let rejectDrain!: (err: Error) => void;
+    const drainAndSwitch = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDrain = reject;
+        }),
+    );
+    const forceSwitch = vi.fn(async () => {});
+
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getDeferredBackgroundUpgrade = vi.fn(async () => ({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.19",
+      targetVersion: "0.16.20",
+      activeOperations: 2,
+      activeModelInvokes: 0,
+      pendingComponents: ["daemon"],
+    }));
+    host.update.onDeferredBackgroundUpgrade = vi.fn(() => () => undefined);
+    host.update.drainAndSwitchBackgroundEngine = drainAndSwitch;
+    host.update.forceSwitchBackgroundEngine = forceSwitch;
+
+    render(<DesktopUpdateEntry />);
+    const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
+    const drainBtn = within(strip).getByTestId("desktop-deferred-drain");
+    const forceBtn = within(strip).getByTestId("desktop-deferred-force");
+
+    // Rapid same-tick double-click (before React paints disabled) must only
+    // dispatch one drain IPC via the synchronous ref lock.
+    act(() => {
+      drainBtn.click();
+      drainBtn.click();
+    });
+    expect(drainAndSwitch).toHaveBeenCalledTimes(1);
+    expect(drainBtn).toBeDisabled();
+    expect(forceBtn).toBeDisabled();
+
+    // Rejecting drain IPC surfaces a visible role=alert and re-enables strip buttons.
+    await act(async () => {
+      rejectDrain(new Error("IPC_DAEMON_BUSY"));
+    });
+    const errorEl = await within(strip).findByTestId(
+      "desktop-deferred-action-error",
+    );
+    expect(errorEl).toHaveAttribute("role", "alert");
+    expect(errorEl).toHaveTextContent(
+      "Could not switch the background engine right now. Please try again.",
+    );
+    expect(drainBtn).toBeEnabled();
+    expect(forceBtn).toBeEnabled();
+    expect(forceSwitch).not.toHaveBeenCalled();
   });
 });
