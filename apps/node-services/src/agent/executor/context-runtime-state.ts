@@ -1378,7 +1378,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#assertOpen();
     if (!this.#client.failUnavailableWaiting) return "unsupported";
     const mark = this.#queuedWorkMark;
-    const seq = ++this.#workStateSeq;
+    const appliedAtStart = this.#appliedWorkStateSeq;
     try {
       const result = await this.#client.failUnavailableWaiting(
         {
@@ -1403,17 +1403,25 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       );
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
-      // A response can arrive after a new wake, trusted turn, or work-state
-      // refresh. Its empty snapshot covers only the work it settled.
-      const superseded =
-        mark !== this.#queuedWorkMark || seq < this.#appliedWorkStateSeq;
-      this.#appliedWorkStateSeq = Math.max(this.#appliedWorkStateSeq, seq);
+      // A read started during the RPC can still see the pre-commit queue.
+      const refreshed = this.#appliedWorkStateSeq !== appliedAtStart;
+      this.#appliedWorkStateSeq = ++this.#workStateSeq;
       for (const runId of result.failed_run_ids) {
         this.#locallyQueuedRuns.delete(runId);
         this.#acceptedAt.delete(runId);
         if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
       }
-      if (result.remaining_waiting_count === 0 && !superseded) {
+      // Keep a refresh only if it observed work outside this settlement.
+      const newerWork =
+        mark !== this.#queuedWorkMark ||
+        (refreshed &&
+          (this.#nextQueuedRun !== null ||
+            this.#messageSteers.some(
+              ({ inputId }) =>
+                result.settled_steer_count === 0 ||
+                input.allowedInputIds?.includes(inputId) === false,
+            )));
+      if (result.remaining_waiting_count === 0 && !newerWork) {
         this.#hasQueuedRuns = false;
         this.#hasPendingWork = false;
         this.#nextQueuedRun = null;

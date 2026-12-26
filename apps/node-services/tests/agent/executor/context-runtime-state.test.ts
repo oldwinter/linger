@@ -1,5 +1,5 @@
 import * as agentLog from "../../../src/agent/observability/agent-log.js";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   createTeamHubContextRuntimeState,
@@ -16,20 +16,33 @@ import {
   type TeamHubRuntimeStateClient,
 } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import type { Message } from "../../../src/agent/executor/types.js";
+import { Deferred } from "../test-support/fake-activator.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
 describe("TeamHub Context Runtime state", () => {
-  it.each(["wake", "trusted"] as const)(
-    "keeps a new %s visible when the previous unavailable settlement returns late",
-    async (source) => {
-      let settle!: () => void;
-      const settled = new Promise<void>((resolve) => {
-        settle = resolve;
-      });
+  describe("unavailable settlement", () => {
+    type WorkState = Awaited<
+      ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
+    >;
+    const queued = (runId: string): WorkState => ({
+      has_queued_runs: true,
+      has_pending_work: true,
+      next_queued_run: { run_id: runId, initial_source_ids: ["room:room-1"] },
+    });
+
+    async function startSettlement() {
+      const receipt = new Deferred();
+      const getWorkState = vi
+        .fn<TeamHubRuntimeStateClient["getWorkState"]>()
+        .mockResolvedValue({ has_pending_work: false, has_queued_runs: false });
       const { state } = await terminalFixture({
-        submitTrustedTurn: async () => ({ run_id: "new", created: true }),
+        getWorkState,
+        submitTrustedTurn: vi
+          .fn<TeamHubRuntimeStateClient["submitTrustedTurn"]>()
+          .mockResolvedValueOnce({ run_id: "old", created: true })
+          .mockResolvedValueOnce({ run_id: "new", created: true }),
         failUnavailableWaiting: async () => {
-          await settled;
+          await receipt.promise;
           return {
             skipped_running: false,
             failed_run_ids: ["old"],
@@ -39,29 +52,136 @@ describe("TeamHub Context Runtime state", () => {
           };
         },
       });
-      try {
-        const pending = state.failUnavailableWaiting!({
-          minWaitMs: 0,
-          error: "Login required",
-          failure: { code: "authentication_required", runtime_type: "codex" },
-          allowedInputIds: ["old-input"],
-          suspendIfEmpty: false,
+      onTestFinished(() => state.close());
+      // Seed both the local acceptance and the server's queued preview.
+      await state.enqueueTrustedTurn([message("old-input")]);
+      expect(await state.peekQueuedRun!()).toEqual({
+        runId: "old",
+        sourceInboxIds: [],
+      });
+      getWorkState.mockResolvedValueOnce(queued("old"));
+      await state.refreshWorkState!();
+      expect(await state.peekQueuedRun!()).toEqual({
+        runId: "old",
+        sourceInboxIds: ["room:room-1"],
+      });
+      expect(state.acceptedInputPending!()).toBe(true);
+      getWorkState.mockClear();
+      const pending = state.failUnavailableWaiting!({
+        minWaitMs: 0,
+        error: "Login required",
+        failure: { code: "authentication_required", runtime_type: "codex" },
+        allowedInputIds: ["old-input"],
+        suspendIfEmpty: false,
+      });
+      onTestFinished(() => receipt.resolve());
+      return { state, getWorkState, receipt, pending };
+    }
+
+    it.each(["before", "after"] as const)(
+      "discards a pre-commit snapshot delivered %s the receipt",
+      async (order) => {
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        const read = new Deferred<WorkState>();
+        getWorkState.mockReturnValueOnce(read.promise);
+        const refresh = state.refreshWorkState!();
+        expect(getWorkState).toHaveBeenCalledOnce();
+        if (order === "before") {
+          read.resolve(queued("old"));
+          await refresh;
+        }
+        receipt.resolve();
+        await pending;
+        if (order === "after") {
+          read.resolve(queued("old"));
+          await refresh;
+        }
+        // Read the flags before peek can fetch another snapshot.
+        expect.soft(state.hasQueuedRuns()).toBe(false);
+        expect.soft(state.hasPendingWork()).toBe(false);
+        expect(state.acceptedInputPending!()).toBe(false);
+        expect(state.earliestAcceptedInputMs!()).toBeUndefined();
+        expect(await state.peekQueuedRun!()).toBeNull();
+      },
+    );
+
+    it.each(["wake", "trusted", "refresh"] as const)(
+      "keeps a new %s visible when the previous unavailable settlement returns late",
+      async (source) => {
+        const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+        onTestFinished(() => {
+          clock.mockRestore();
         });
-        if (source === "wake") state.noteQueuedRun!();
-        else await state.enqueueTrustedTurn([message("new-input")]);
-        settle();
+        const { state, getWorkState, receipt, pending } =
+          await startSettlement();
+        expect(state.earliestAcceptedInputMs!()).toBe(10);
+        clock.mockReturnValue(20);
+        if (source === "trusted") {
+          await state.enqueueTrustedTurn([message("new-input")]);
+        } else {
+          getWorkState.mockResolvedValueOnce(queued("new"));
+          if (source === "wake") state.noteQueuedRun!();
+          else await state.refreshWorkState!();
+        }
+        receipt.resolve();
         await pending;
         expect(state.hasQueuedRuns()).toBe(true);
         expect(state.hasPendingWork()).toBe(true);
-        if (source === "trusted") {
-          expect(await state.peekQueuedRun?.()).toMatchObject({ runId: "new" });
-        }
-      } finally {
-        settle();
-        await state.close();
-      }
-    },
-  );
+        expect(state.acceptedInputPending!()).toBe(source === "trusted");
+        expect(state.earliestAcceptedInputMs!()).toBe(
+          source === "trusted" ? 20 : undefined,
+        );
+        expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+        expect(getWorkState).toHaveBeenCalledTimes(
+          source === "trusted" ? 0 : 1,
+        );
+      },
+    );
+
+    it("keeps acceptance and permits a pending read when settlement fails", async () => {
+      const { state, getWorkState, receipt, pending } = await startSettlement();
+      const read = new Deferred<WorkState>();
+      getWorkState.mockReturnValueOnce(read.promise);
+      const refresh = state.refreshWorkState!();
+      const error = new TeamHubRuntimeStateError(503, "Unavailable");
+      receipt.reject(error);
+      await expect(pending).rejects.toBe(error);
+      expect(state.acceptedInputPending!()).toBe(true);
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "old" });
+      read.resolve(queued("new"));
+      await refresh;
+      expect(await state.peekQueuedRun!()).toMatchObject({ runId: "new" });
+    });
+
+    it("keeps a pending steer observed outside the settled inputs", async () => {
+      const { state, getWorkState, receipt, pending } = await startSettlement();
+      getWorkState.mockResolvedValueOnce({
+        has_queued_runs: false,
+        has_pending_work: true,
+        message_steers: [
+          {
+            input_id: "new-input",
+            sequence: "2",
+            source_kind: "inbox",
+            source_inbox_id: "room:room-1",
+            status: "steering",
+            steer_group_id: "new-group",
+            payload: { ...message("new-input") },
+          },
+        ],
+      });
+      await state.refreshWorkState!();
+      receipt.resolve();
+      await pending;
+      expect(state.hasPendingWork()).toBe(true);
+      expect(state.hasQueuedRuns()).toBe(false);
+      expect(state.acceptedInputPending!()).toBe(false);
+      expect(state.takeMessageSteers!()).toMatchObject([
+        { inputId: "new-input" },
+      ]);
+    });
+  });
 
   it.each(["trusted", "steer"] as const)(
     "retains the %s acceptance baseline across refresh failure and retry, but not a restart",
