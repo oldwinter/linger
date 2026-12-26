@@ -25,8 +25,8 @@ final class DesignSystemAndAssetsTests: XCTestCase {
         }
     }
 
-    func testAll58VectorIconsAndBrandAssetsLoadFromBundle() {
-        XCTAssertEqual(TownIconName.allCases.count, 58)
+    func testAllVectorIconsAndBrandAssetsLoadFromBundle() {
+        XCTAssertGreaterThanOrEqual(TownIconName.allCases.count, 63)
         for icon in TownIconName.allCases {
             let img = UIImage(named: icon.rawValue, in: TownL10n.resourceBundle, compatibleWith: nil)
             XCTAssertNotNil(img, "Missing compiled icon asset in bundle: \(icon.rawValue)")
