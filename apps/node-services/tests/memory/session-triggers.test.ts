@@ -514,4 +514,60 @@ describe("source-triggered Sessionly", () => {
     await restarted.poll(new Date("2026-09-20T10:00:00+08:00"));
     expect(load.mock.calls[0]?.[1]).toBe(at("10:00:00").toISOString());
   });
+
+  it.each([
+    { scan: "2026-09-20", previous: "2026-09-15", restart: true },
+    { scan: "2026-09-17", previous: "2026-09-17", restart: false },
+  ])(
+    "rechecks an old recording without replaying its sibling (restart=$restart)",
+    async ({ scan, previous, restart }) => {
+      store.cursor = {
+        activatedAt: at("08:00:00").toISOString(),
+        scannedAt: new Date(`${previous}T09:00:00+08:00`).toISOString(),
+      };
+      const captures = ["capture_1", "capture_2"].map((recordingId) => ({
+        ...target(),
+        recordingId,
+        version: `${recordingId}:hash`,
+      }));
+      let now = new Date(`${scan}T10:00:00+08:00`);
+      const dispatched: string[] = [];
+      const monitor = () =>
+        new SessionTriggerMonitor(
+          root,
+          store,
+          async ({ recordingId }) => {
+            const capture = captures.find(
+              (c) => c.recordingId === recordingId,
+            )!;
+            dispatched.push(capture.recordingId);
+            await complete(capture);
+          },
+          async (_now, since) =>
+            captures.filter(
+              (c) => Date.parse(c.messageCreatedAt) >= Date.parse(since),
+            ),
+          () => now,
+        );
+
+      const first = monitor();
+      vi.spyOn(fs, "readFile").mockRejectedValueOnce(
+        Object.assign(new Error("Checkpoint unavailable"), { code: "EIO" }),
+      );
+      await first.poll(now);
+      await first.idle();
+      expect(dispatched).toEqual(["capture_2"]);
+
+      const next = restart ? monitor() : first;
+      now = new Date(now.getTime() + 60_000);
+      await next.poll(now);
+      await next.idle();
+      expect(dispatched).toEqual(["capture_2", "capture_1"]);
+      expect(store.cursor?.scannedAt).toBe(now.toISOString());
+      now = new Date(now.getTime() + 60_000);
+      await next.poll(now);
+      await next.idle();
+      expect(dispatched).toEqual(["capture_2", "capture_1"]);
+    },
+  );
 });

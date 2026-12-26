@@ -111,6 +111,7 @@ export class SessionTriggerMonitor {
       ),
     ).toISOString();
     const candidates = await this.loadTargets(now, since);
+    let scannedThrough = now.getTime();
     for (const { recording, ...target } of candidates) {
       validateTarget(target);
       const key = targetKey(target);
@@ -123,6 +124,13 @@ export class SessionTriggerMonitor {
         else if (await isSessionTargetProcessed(this.dataRoot, target))
           processedVersion = target.version;
       } catch (error) {
+        // Both discovery queries include the lower bound. Revisit the earliest
+        // failed check without holding up other targets. A private question can
+        // surface a recording older than this scan, so never widen it past since.
+        scannedThrough = Math.min(
+          scannedThrough,
+          Math.max(Date.parse(since), Date.parse(target.messageCreatedAt)),
+        );
         writeMemoryLog(
           "memory.session_trigger_check_failed",
           { source: key, error },
@@ -231,7 +239,7 @@ export class SessionTriggerMonitor {
         });
       this.#running.set(key, execution);
     }
-    this.#scannedAt = now.toISOString();
+    this.#scannedAt = new Date(scannedThrough).toISOString();
     await this.store.saveCursor({
       activatedAt: this.#activatedAt!,
       scannedAt: this.#scannedAt,
