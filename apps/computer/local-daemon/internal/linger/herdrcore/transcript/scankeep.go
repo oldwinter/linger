@@ -41,10 +41,10 @@ type FileCheckpoint struct {
 
 	// In-memory last access timestamp and cached parsed items for fast
 	// incremental steady-state reads.
-	lastAccess   time.Time
-	pendingAskID string
-	awaitingLF   bool
-	items        []Item
+	lastAccess    time.Time
+	pendingAskID  string
+	openLineBytes int64 // consumed bytes of the EOF row still awaiting its LF
+	items         []Item
 }
 
 // ScanPlan describes the minimal byte range to read for a file after

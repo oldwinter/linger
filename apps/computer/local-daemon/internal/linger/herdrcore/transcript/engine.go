@@ -317,10 +317,29 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		return state, plan.PriorState.ParsedOffset, nil
 	}
 
-	var continuing bool
+	var continuing int64
 	if !plan.Reset && plan.PriorState != nil && plan.ReadFrom > 0 {
-		state.seedFromCheckpoint(plan.PriorState)
-		continuing = plan.PriorState.awaitingLF
+		continuing = plan.PriorState.openLineBytes
+		// The scanner's physical row cap includes the delimiter. If a late
+		// suffix can cross it, check only through the first possible overflow.
+		// A row that just became oversized must lose all its parsed effects.
+		room := maxLineBytes - continuing
+		if continuing > 0 && room >= 0 && plan.FileSize-plan.ReadFrom > room {
+			n, err := ScanLinesRange(ctx, f, plan.ReadFrom, plan.ReadFrom+room+1, func(start, next int64, _ []byte) bool {
+				if next-start > room {
+					plan.ReadFrom = 0
+					continuing = 0
+				}
+				return false
+			})
+			e.totalBytesScanned.Add(n)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if plan.ReadFrom > 0 {
+			state.seedFromCheckpoint(plan.PriorState)
+		}
 	}
 
 	// The scanner trims CR and LF and may report a skipped oversized row
@@ -336,19 +355,28 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 	// A writer may still be appending the last JSON object. Keep the file
 	// fingerprint at physical EOF but resume at the uncommitted record.
 	parsedEnd := plan.FileSize
-	awaitingLF := false
+	// Track the last row boundary even if an oversized, unterminated
+	// tail produces no callback. Its eventual LF still belongs to it.
+	openLineStart := plan.ReadFrom - continuing
 	feed := func(offset, nextOffset int64, line []byte) bool {
-		continued := continuing && offset == plan.ReadFrom
-		if nextOffset == plan.FileSize && last[0] != '\n' {
-			if !continued && line != nil && !json.Valid(line) {
+		continued := continuing > 0 && offset == plan.ReadFrom
+		if nextOffset < plan.FileSize {
+			openLineStart = nextOffset
+		} else if last[0] != '\n' && !continued {
+			openLineStart = offset
+			if line != nil && !json.Valid(line) {
 				parsedEnd = offset
 				return false
 			}
-			awaitingLF = true
 		}
 		// A complete EOF record was counted on the previous poll. Its
 		// trailing bytes through the first LF belong to that same row.
-		if !continued {
+		if continued {
+			// Match a cold scan's end cursor for every block from the EOF row.
+			for i := len(state.items) - 1; i >= 0 && state.items[i].ByteEnd == offset; i-- {
+				state.items[i].ByteEnd = nextOffset
+			}
+		} else {
 			state.feedLine(offset, nextOffset, line)
 		}
 		return true
@@ -359,7 +387,7 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		firstTruncLineNum := 0
 		scanLineNum := state.lineNum
 		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
-			if continuing && offset == plan.ReadFrom {
+			if continuing > 0 && offset == plan.ReadFrom {
 				return feed(offset, nextOffset, line)
 			}
 			if firstTruncOffset < 0 {
@@ -405,6 +433,10 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		s := state.settings
 		settingsPtr = &s
 	}
+	var openLineBytes int64
+	if last[0] != '\n' {
+		openLineBytes = parsedEnd - openLineStart
+	}
 	e.scanKeep.Save(&FileCheckpoint{
 		Path:          ref.FullPath,
 		Agent:         ref.Agent,
@@ -415,7 +447,7 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd strin
 		HeadSHA256:    plan.HeadSHA256,
 		TailSHA256:    plan.TailSHA256,
 		ParsedOffset:  parsedEnd,
-		awaitingLF:    awaitingLF,
+		openLineBytes: openLineBytes,
 		LineNum:       state.lineNum,
 		Todos:         state.todos,
 		Queued:        state.queued,

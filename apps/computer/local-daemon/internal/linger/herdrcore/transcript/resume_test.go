@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -220,6 +221,98 @@ func TestResumeAgyDelayedNewline(t *testing.T) {
 				if got.lineNum != 3 || len(got.items) != 3 || got.items[2].Text != "THIRD" {
 					t.Errorf("%s lineNum=%d items=%+v", mode, got.lineNum, got.items)
 				}
+			}
+		})
+	}
+}
+
+func TestResumeDelayedDelimiterMatchesColdPage(t *testing.T) {
+	const prefix = `{"type":"user","message":{"content":"first"}}` + "\n"
+	const template = `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"middle"}]},"metadata":"%s"}`
+	const last = `{"type":"user","message":{"content":"last"}}` + "\n"
+	for _, tc := range []struct {
+		size    int
+		splitCR bool
+	}{
+		{256, false},
+		{lineScanBufSize, true},
+		{maxLineBytes - 2, true},
+		{maxLineBytes - 1, false},
+		{maxLineBytes - 1, true},
+		{maxLineBytes, false},
+		{maxLineBytes, true},
+	} {
+		t.Run(fmt.Sprintf("size=%d/splitCR=%v", tc.size, tc.splitCR), func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "session.jsonl")
+			ref := SessionRef{Agent: AgentClaude, RootDir: dir, RelPath: filepath.Base(file), FullPath: file}
+			row := fmt.Sprintf(template, strings.Repeat("x", tc.size-len(fmt.Sprintf(template, ""))))
+			writeTestFixture(t, file, []byte(prefix+row))
+			opts := EngineOptions{HomeDir: dir, StateDir: t.TempDir()}
+			warm := NewEngine(opts)
+			read := func(e *Engine, o PageOptions) ConversationPage {
+				t.Helper()
+				p, err := e.readSessionRef(t.Context(), &ref, dir, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			appendText := func(s string) {
+				t.Helper()
+				if _, err := f.WriteString(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			initial := read(warm, PageOptions{})
+			if len(initial.Items) != 3 || initial.Items[2].Text != "middle" {
+				t.Fatal("complete EOF record missing")
+			}
+			physicalSize := tc.size + 1
+			if tc.splitCR {
+				appendText("\r")
+				read(warm, PageOptions{})
+				physicalSize++
+			}
+			scanned := warm.TotalBytesScanned()
+			appendText("\n" + last[:12])
+			partial := read(warm, PageOptions{Since: &initial.End})
+			if len(partial.Items) != 0 || partial.End != int64(len(prefix)+physicalSize) {
+				t.Fatalf("incorrect cursor on partial JSON: %+v", partial)
+			}
+			appendText(last[12:])
+			latest := read(warm, PageOptions{Since: &partial.End})
+			if len(latest.Items) != 1 || latest.Items[0].Text != "last" || latest.Start != partial.End {
+				t.Fatalf("bad catch-up after delayed LF: %+v", latest)
+			}
+			if physicalSize <= maxLineBytes && warm.TotalBytesScanned()-scanned > int64(2*(1+len(last))) {
+				t.Fatal("rescanned the prefix even though the terminated record still fits")
+			}
+			if err := warm.ScanKeep().Flush(); err != nil {
+				t.Fatal(err)
+			}
+			cold := NewEngine(opts)
+			before := PageOptions{Before: &latest.Start, Limit: 1}
+			got := read(warm, before)
+			want := "middle"
+			if physicalSize > maxLineBytes {
+				want = "first"
+			}
+			if len(got.Items) != 1 || got.Items[0].Text != want {
+				t.Fatalf("expected %q before %d, got %+v", want, latest.Start, got)
+			}
+			for _, page := range []PageOptions{before, {Since: &initial.Start, Limit: 2}, {Since: &initial.End}} {
+				if a, b := read(warm, page), read(cold, page); !reflect.DeepEqual(a, b) {
+					t.Fatalf("warm=%+v cold=%+v", a, b)
+				}
+			}
+			if a, b := warm.ScanKeep().entries[file].LineNum, cold.ScanKeep().entries[file].LineNum; a != b {
+				t.Fatalf("line count warm=%d cold=%d", a, b)
 			}
 		})
 	}
