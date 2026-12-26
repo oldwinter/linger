@@ -245,6 +245,50 @@ describe("browser-env-lingerx", () => {
     expect(screen.queryByText("legacy.org")).toBeNull();
   });
 
+  it.each([
+    ["BROWSER_ENV_NOT_FOUND", "default"],
+    ["PREVIEW_PARTITION_CLEAR_FAILED", "work"],
+    ["ENV_STOP_FAILED", "work"],
+  ] as const)(
+    "keeps the selected tab and sites in sync on %s",
+    async (code, selected) => {
+      const bridge = createEnvBridge();
+      const snapshot = await bridge.listEnvironments!();
+      vi.mocked(bridge.deleteEnvironment!).mockResolvedValueOnce({
+        ok: false,
+        code,
+        ...(code === "BROWSER_ENV_NOT_FOUND"
+          ? {
+              snapshot: {
+                ...snapshot,
+                environments: snapshot.environments.filter(
+                  (env) => env.isDefault,
+                ),
+              },
+            }
+          : {}),
+      });
+      (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
+      render(<OpenKitchenSessionsSection />);
+      fireEvent.click(await screen.findByTestId("browser-env-tab-work"));
+      await screen.findByText("github.com");
+      fireEvent.click(screen.getByTestId("browser-env-delete-button"));
+      const dialog = await screen.findByTestId("browser-env-delete-dialog");
+      fireEvent.click(within(dialog).getByTestId("browser-env-delete-confirm"));
+      await within(dialog).findByRole("alert");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(
+        screen
+          .getByTestId(`browser-env-tab-${selected}`)
+          .getAttribute("aria-selected"),
+      ).toBe("true");
+      expect(bridge.listProfileSites).toHaveBeenLastCalledWith(selected);
+      const work = selected === "work";
+      await screen.findByText(work ? "github.com" : "legacy.org");
+      expect(screen.queryByText(work ? "legacy.org" : "github.com")).toBeNull();
+    },
+  );
+
   it("switches environments, creates and deletes custom envs with confirmation, and isolates sites", async () => {
     const bridge = createEnvBridge();
     (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };

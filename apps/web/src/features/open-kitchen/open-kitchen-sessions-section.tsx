@@ -299,13 +299,17 @@ export function OpenKitchenSessionsSection({
     setErrorText(null);
     setStatusNotice(null);
     const res = await deleteBrowserEnvironment(envId);
-    if (res.snapshot) {
-      setEnvironments(res.snapshot.environments);
-    }
-    if (res.ok && res.snapshot) {
-      setSelectedEnvId("default");
-      setConfirmClearAll(false);
-      void refreshOpenKitchenSnapshot();
+    const snapshot = res.snapshot;
+    if (snapshot) {
+      setEnvironments(snapshot.environments);
+      // The pre-delete check may report an environment that was already removed.
+      if (!snapshot.environments.some((env) => env.id === envId)) {
+        setSelectedEnvId((current) =>
+          current === envId ? snapshot.defaultEnvId : current,
+        );
+        setConfirmClearAll(false);
+        void refreshOpenKitchenSnapshot();
+      }
     }
     return { ok: res.ok, code: res.code, error: res.error };
   }
