@@ -26772,10 +26772,23 @@ type LibraryGalleryOriginFilter string
 
 // LibraryGalleryPage defines model for LibraryGalleryPage.
 type LibraryGalleryPage struct {
-	Items      []LibraryGalleryItem        `json:"items"`
-	Page       PageMeta                    `json:"page"`
-	Rooms      []LibraryGalleryRoomSummary `json:"rooms"`
-	TotalCount int                         `json:"total_count"`
+	HiddenCount *int                        `json:"hidden_count,omitempty"`
+	Items       []LibraryGalleryItem        `json:"items"`
+	Page        PageMeta                    `json:"page"`
+	Rooms       []LibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                         `json:"total_count"`
+}
+
+// LibraryGalleryRestoreAllResult defines model for LibraryGalleryRestoreAllResult.
+type LibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// LibraryGalleryRestoreResult defines model for LibraryGalleryRestoreResult.
+type LibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
 }
 
 // LibraryGalleryRoomSummary defines model for LibraryGalleryRoomSummary.
@@ -40561,11 +40574,12 @@ type GetNeedsYouInboxParams struct {
 
 // ListLibraryGalleryImagesParams defines parameters for ListLibraryGalleryImages.
 type ListLibraryGalleryImagesParams struct {
-	Cursor *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
-	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
-	Origin *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
-	RoomId *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
-	Q      *string                     `form:"q,omitempty" json:"q,omitempty"`
+	Cursor     *string                     `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Origin     *LibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                         `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                     `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                       `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
 }
 
 // ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.

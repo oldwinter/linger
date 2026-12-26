@@ -70,7 +70,10 @@ WITH accessible_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NULL)
+          OR (sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -185,7 +188,10 @@ WITH accessible_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NULL)
+          OR (sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -279,7 +285,10 @@ WITH accessible_room_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NULL)
+          OR (sqlc.arg(hidden_only)::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -352,6 +361,219 @@ VALUES (
     sqlc.arg(document_version_id)::text
 )
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING;
+
+-- name: CountLibraryGalleryHiddenImages :one
+SELECT count(DISTINCT v.id)::bigint
+FROM gallery_hidden_items hidden
+JOIN document_versions v
+  ON v.id = hidden.document_version_id
+ AND v.tenant_id = hidden.tenant_id
+JOIN documents d
+  ON d.id = v.document_id
+ AND d.tenant_id = v.tenant_id
+ AND d.status = 'active'
+ AND d.purged_at IS NULL
+JOIN LATERAL resolve_human_document_access_v2(sqlc.arg(account_id)::text, d.id) access
+  ON access.tenant_id = v.tenant_id
+ AND access.can_read
+WHERE hidden.account_id = sqlc.arg(account_id)::text
+  AND hidden.tenant_id = sqlc.arg(tenant_id)::text
+  AND lower(split_part(v.media_type, ';', 1)) IN (
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/avif'
+  )
+  AND lower(v.filename) NOT LIKE '%.svg'
+  AND EXISTS (
+      SELECT 1
+      FROM messages m
+      JOIN rooms r
+        ON r.id = m.room_id
+       AND r.tenant_id = m.tenant_id
+       AND r.deletion_started_at IS NULL
+       AND r.deleted_at IS NULL
+      LEFT JOIN rooms parent_room
+        ON parent_room.id = r.parent_room_id
+       AND parent_room.tenant_id = r.tenant_id
+      JOIN active_room_members arm
+        ON arm.room_id = collaboration_membership_room_id(r.id)
+       AND arm.tenant_id = m.tenant_id
+       AND arm.actor_id = sqlc.arg(actor_id)::text
+      JOIN actors author
+        ON author.id = m.author_actor_id
+       AND author.tenant_id = m.tenant_id
+      WHERE m.tenant_id = v.tenant_id
+        AND m.message_kind = 'conversation'
+        AND m.attachments <> '[]'::jsonb
+        AND (
+            r.parent_room_id IS NULL
+            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.attachments) item(value)
+            WHERE item.value->>'document_id' = d.id
+              AND item.value->>'document_version_id' = v.id
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.segments) segment(value)
+            WHERE segment.value->>'document_id' = d.id
+              AND (
+                  (segment.value->>'type' = 'file'
+                   AND segment.value->>'document_version_id' = v.id)
+                  OR (segment.value->>'type' = 'document'
+                      AND segment.value->>'presentation' = 'card')
+              )
+        )
+  );
+
+-- name: CanRestoreGalleryDocumentVersion :one
+SELECT EXISTS (
+    SELECT 1
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    JOIN LATERAL resolve_human_document_access_v2(sqlc.arg(account_id)::text, d.id) access
+      ON access.tenant_id = v.tenant_id
+     AND access.can_read
+    WHERE v.id = sqlc.arg(document_version_id)::text
+      AND v.tenant_id = sqlc.arg(tenant_id)::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+      AND EXISTS (
+          SELECT 1
+          FROM messages m
+          JOIN rooms r
+            ON r.id = m.room_id
+           AND r.tenant_id = m.tenant_id
+           AND r.deletion_started_at IS NULL
+           AND r.deleted_at IS NULL
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = r.parent_room_id
+           AND parent_room.tenant_id = r.tenant_id
+          JOIN active_room_members arm
+            ON arm.room_id = collaboration_membership_room_id(r.id)
+           AND arm.tenant_id = m.tenant_id
+           AND arm.actor_id = sqlc.arg(actor_id)::text
+          JOIN actors author
+            ON author.id = m.author_actor_id
+           AND author.tenant_id = m.tenant_id
+          WHERE m.tenant_id = v.tenant_id
+            AND m.message_kind = 'conversation'
+            AND m.attachments <> '[]'::jsonb
+            AND (
+                r.parent_room_id IS NULL
+                OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(m.attachments) item(value)
+                WHERE item.value->>'document_id' = d.id
+                  AND item.value->>'document_version_id' = v.id
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(m.segments) segment(value)
+                WHERE segment.value->>'document_id' = d.id
+                  AND (
+                      (segment.value->>'type' = 'file'
+                       AND segment.value->>'document_version_id' = v.id)
+                      OR (segment.value->>'type' = 'document'
+                          AND segment.value->>'presentation' = 'card')
+                  )
+            )
+      )
+)::boolean;
+
+-- name: RestoreLibraryGalleryItem :execrows
+DELETE FROM gallery_hidden_items
+WHERE account_id = sqlc.arg(account_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND document_version_id = sqlc.arg(document_version_id)::text;
+
+-- name: RestoreAllLibraryGalleryItems :one
+WITH deleted AS (
+    DELETE FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = sqlc.arg(account_id)::text
+      AND hidden.tenant_id = sqlc.arg(tenant_id)::text
+    RETURNING hidden.document_version_id
+)
+SELECT count(DISTINCT v.id)::bigint
+FROM deleted del
+JOIN document_versions v
+  ON v.id = del.document_version_id
+ AND v.tenant_id = sqlc.arg(tenant_id)::text
+JOIN documents d
+  ON d.id = v.document_id
+ AND d.tenant_id = v.tenant_id
+ AND d.status = 'active'
+ AND d.purged_at IS NULL
+JOIN LATERAL resolve_human_document_access_v2(sqlc.arg(account_id)::text, d.id) access
+  ON access.tenant_id = v.tenant_id
+ AND access.can_read
+WHERE lower(split_part(v.media_type, ';', 1)) IN (
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/avif'
+)
+  AND lower(v.filename) NOT LIKE '%.svg'
+  AND EXISTS (
+      SELECT 1
+      FROM messages m
+      JOIN rooms r
+        ON r.id = m.room_id
+       AND r.tenant_id = m.tenant_id
+       AND r.deletion_started_at IS NULL
+       AND r.deleted_at IS NULL
+      LEFT JOIN rooms parent_room
+        ON parent_room.id = r.parent_room_id
+       AND parent_room.tenant_id = r.tenant_id
+      JOIN active_room_members arm
+        ON arm.room_id = collaboration_membership_room_id(r.id)
+       AND arm.tenant_id = m.tenant_id
+       AND arm.actor_id = sqlc.arg(actor_id)::text
+      JOIN actors author
+        ON author.id = m.author_actor_id
+       AND author.tenant_id = m.tenant_id
+      WHERE m.tenant_id = v.tenant_id
+        AND m.message_kind = 'conversation'
+        AND m.attachments <> '[]'::jsonb
+        AND (
+            r.parent_room_id IS NULL
+            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.attachments) item(value)
+            WHERE item.value->>'document_id' = d.id
+              AND item.value->>'document_version_id' = v.id
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.segments) segment(value)
+            WHERE segment.value->>'document_id' = d.id
+              AND (
+                  (segment.value->>'type' = 'file'
+                   AND segment.value->>'document_version_id' = v.id)
+                  OR (segment.value->>'type' = 'document'
+                      AND segment.value->>'presentation' = 'card')
+              )
+        )
+  );
 
 -- name: ClearLibraryGalleryItems :execrows
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)

@@ -5467,7 +5467,7 @@ export interface paths {
       };
       cookie?: never;
     };
-    /** List cross-conversation raster images visible to the current Human in one Tenant. */
+    /** List cross-conversation raster images visible or soft-hidden for the current Human in one Tenant. */
     get: operations["listLibraryGalleryImages"];
     put?: never;
     post?: never;
@@ -5496,6 +5496,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/library/gallery/restore-all": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore all soft-hidden gallery images for the current Account in one Tenant. */
+    post: operations["restoreAllLibraryGalleryImages"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}": {
     parameters: {
       query?: never;
@@ -5511,6 +5530,26 @@ export interface paths {
     post?: never;
     /** Soft-hide one image version from the current Account's gallery without deleting the source Message or Document. */
     delete: operations["hideLibraryGalleryImage"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore one soft-hidden image version to the current Account's gallery. */
+    post: operations["restoreLibraryGalleryImage"];
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -23156,6 +23195,7 @@ export interface components {
     LibraryGalleryPage: {
       items: components["schemas"]["LibraryGalleryItem"][];
       total_count: number;
+      hidden_count?: number;
       rooms: components["schemas"]["LibraryGalleryRoomSummary"][];
       page: components["schemas"]["PageMeta"];
     };
@@ -23165,6 +23205,13 @@ export interface components {
     };
     LibraryGalleryClearResult: {
       hidden_count: number;
+    };
+    LibraryGalleryRestoreAllResult: {
+      restored_count: number;
+    };
+    LibraryGalleryRestoreResult: {
+      document_version_id: components["schemas"]["Id"];
+      restored: boolean;
     };
     LibraryTrashDocument: {
       id: components["schemas"]["Id"];
@@ -40590,6 +40637,7 @@ export interface operations {
         origin?: components["schemas"]["LibraryGalleryOriginFilter"];
         room_id?: components["schemas"]["Id"];
         q?: string;
+        hidden_only?: boolean;
       };
       header?: never;
       path: {
@@ -40599,7 +40647,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Paginated accessible conversation images excluding per-account soft-hidden items. */
+      /** @description Paginated accessible conversation images filtered by visibility and hidden state for the current Account. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -40642,6 +40690,31 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  restoreAllLibraryGalleryImages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Count of currently accessible gallery images restored for the current Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryRestoreAllResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   hideLibraryGalleryImage: {
     parameters: {
       query?: never;
@@ -40660,6 +40733,32 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  restoreLibraryGalleryImage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Restoration result indicating whether the soft-hide entry existed and was removed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryGalleryRestoreResult"];
+        };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
