@@ -946,3 +946,110 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestOMLXEngineTelemetryAggregateAndSelectedStallTimeout(t *testing.T) {
+	t.Run("aggregate_honors_custom_and_default_stall_timeout", func(t *testing.T) {
+		makeModels := func(idleAge float64) []EngineModelTelemetry {
+			return []EngineModelTelemetry{{
+				ID:             "qwen35-9b:oq4e",
+				Engine:         EngineOMLX,
+				BaseURL:        "http://127.0.0.1:8000",
+				SlotsAvailable: true,
+				OMLX: &EngineOMLXModelTelemetry{
+					Activity: &OMLXActivitySnapshot{
+						ActiveRequests:         1,
+						GeneratingRequests:     1,
+						OldestActiveSeconds:    90,
+						LastActivityAgeSeconds: floatPtr(idleAge),
+					},
+				},
+			}}
+		}
+
+		// Custom 30s StallTimeout flags 35s idle age as stalled.
+		st30 := aggregateOMLXRuntimeStatus(nil, makeModels(35), 30*time.Second)
+		if st30 == nil || st30.Healthy || !st30.Stalled || st30.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("custom 30s timeout with 35s idle age = %+v, want stalled", st30)
+		}
+
+		// Custom 120s StallTimeout keeps 75s idle age healthy.
+		st120 := aggregateOMLXRuntimeStatus(nil, makeModels(75), 120*time.Second)
+		if st120 == nil || !st120.Healthy || st120.Stalled || st120.Reason != OMLXHealthReasonOK {
+			t.Fatalf("custom 120s timeout with 75s idle age = %+v, want healthy", st120)
+		}
+
+		// Non-positive StallTimeout falls back to defaultOMLXStallTimeout (60s).
+		stDefaultOK := aggregateOMLXRuntimeStatus(nil, makeModels(35), 0)
+		if stDefaultOK == nil || !stDefaultOK.Healthy || stDefaultOK.Stalled || stDefaultOK.Reason != OMLXHealthReasonOK {
+			t.Fatalf("default timeout with 35s idle age = %+v, want healthy", stDefaultOK)
+		}
+		stDefaultStalled := aggregateOMLXRuntimeStatus(nil, makeModels(65), 0)
+		if stDefaultStalled == nil || stDefaultStalled.Healthy || !stDefaultStalled.Stalled || stDefaultStalled.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("default timeout with 65s idle age = %+v, want stalled", stDefaultStalled)
+		}
+	})
+
+	t.Run("scrape_with_selected_omlx_honors_custom_stall_timeout", func(t *testing.T) {
+		var idleAge atomic.Int64
+		idleAge.Store(35)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"mlx-community/Qwen3.5-9B-oQ4e"}]}`))
+			case "/admin/api/activity":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active_requests":           1,
+					"generating":                1,
+					"oldest_active_seconds":     90,
+					"last_activity_age_seconds": float64(idleAge.Load()),
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		shortBackend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:      srv.URL,
+			StallTimeout: 30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend short: %v", err)
+		}
+		t.Cleanup(func() { _ = shortBackend.Close(context.Background()) })
+
+		longBackend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:      srv.URL,
+			StallTimeout: 120 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend long: %v", err)
+		}
+		t.Cleanup(func() { _ = longBackend.Close(context.Background()) })
+
+		lib := New(Options{Tool: nil})
+		t.Cleanup(lib.Close)
+
+		// 35s idle age stalls under 30s custom StallTimeout.
+		snapShort, err := lib.ScrapeEngineTelemetryWithSelectedOMLX(context.Background(), shortBackend)
+		if err != nil {
+			t.Fatalf("ScrapeEngineTelemetryWithSelectedOMLX short: %v", err)
+		}
+		if snapShort.OMLX == nil || snapShort.OMLX.Healthy || !snapShort.OMLX.Stalled || snapShort.OMLX.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("selected 30s StallTimeout with 35s idle age = %+v, want stalled", snapShort.OMLX)
+		}
+
+		// 75s idle age remains healthy under 120s custom StallTimeout.
+		idleAge.Store(75)
+		snapLong, err := lib.ScrapeEngineTelemetryWithSelectedOMLX(context.Background(), longBackend)
+		if err != nil {
+			t.Fatalf("ScrapeEngineTelemetryWithSelectedOMLX long: %v", err)
+		}
+		if snapLong.OMLX == nil || !snapLong.OMLX.Healthy || snapLong.OMLX.Stalled || snapLong.OMLX.Reason != OMLXHealthReasonOK {
+			t.Fatalf("selected 120s StallTimeout with 75s idle age = %+v, want healthy", snapLong.OMLX)
+		}
+	})
+}

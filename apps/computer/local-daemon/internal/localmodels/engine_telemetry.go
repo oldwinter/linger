@@ -581,7 +581,16 @@ func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBacke
 	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
 	snapshot.Models = merged
 
-	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged)
+	var omlxStallTimeout time.Duration
+	for _, backend := range omlxBackends {
+		if backend != nil {
+			if st := backend.Config().StallTimeout; st > 0 {
+				omlxStallTimeout = st
+				break
+			}
+		}
+	}
+	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged, omlxStallTimeout)
 	if l != nil {
 		snapshot.HostMemory = l.collectHostMemoryTelemetry(omlxBackends, merged)
 	}
@@ -1028,7 +1037,7 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 	}
 }
 
-func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []EngineModelTelemetry) *EngineOMLXRuntimeStatus {
+func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []EngineModelTelemetry, stallTimeout time.Duration) *EngineOMLXRuntimeStatus {
 	for i := range statuses {
 		if statuses[i].Healthy {
 			copied := statuses[i]
@@ -1044,6 +1053,9 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 	if len(statuses) > 0 {
 		copied := statuses[0]
 		return &copied
+	}
+	if stallTimeout <= 0 {
+		stallTimeout = defaultOMLXStallTimeout
 	}
 	var summary *EngineOMLXRuntimeStatus
 	for i := range models {
@@ -1075,7 +1087,7 @@ func aggregateOMLXRuntimeStatus(statuses []EngineOMLXRuntimeStatus, models []Eng
 			summary.Reason = OMLXHealthReasonOK
 		}
 	}
-	if summary != nil && summary.Healthy && summary.Activity != nil && isOMLXActivityExplicitlyStalled(*summary.Activity, defaultOMLXStallTimeout) {
+	if summary != nil && summary.Healthy && summary.Activity != nil && isOMLXActivityExplicitlyStalled(*summary.Activity, stallTimeout) {
 		summary.Stalled = true
 		summary.Healthy = false
 		summary.Reason = OMLXHealthReasonActivityStalled

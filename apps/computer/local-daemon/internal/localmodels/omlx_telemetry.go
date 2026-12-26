@@ -65,25 +65,28 @@ type OMLXStatsSnapshot struct {
 // oMLX's GET /admin/api/activity endpoint for secondary stall detection.
 //
 // OldestActiveSeconds preserves display/telemetry compatibility and may reflect
-// wall-clock elapsed request duration when oMLX does not report idle time.
-// LastActivityAgeSeconds is populated strictly when oMLX explicitly reports
-// idle time since the last token/activity for an executing request (never from
-// elapsed_seconds, duration_s, or waiting-queue entries).
+// wall-clock elapsed request duration or waiting-queue age when oMLX does not
+// report idle time. ExecutingOldestActiveSeconds isolates executing-request age
+// from waiting-queue entries for rollover detection when per-request buckets or
+// entries are present. LastActivityAgeSeconds is populated strictly when oMLX
+// explicitly reports idle time since the last token/activity for an executing
+// request (never from elapsed_seconds, duration_s, or waiting-queue entries).
 type OMLXActivitySnapshot struct {
-	WaitingRequests        int       `json:"waiting_requests"`
-	PrefillingRequests     int       `json:"prefilling_requests"`
-	GeneratingRequests     int       `json:"generating_requests"`
-	ActiveRequests         int       `json:"active_requests"`
-	OldestActiveSeconds    float64   `json:"oldest_active_seconds"`
-	LastActivityAgeSeconds *float64  `json:"last_activity_age_seconds,omitempty"`
-	CompletedRequests      uint64    `json:"completed_requests"`
-	TotalGeneratedTokens   uint64    `json:"total_generated_tokens"`
-	ModelMemoryUsed        uint64    `json:"model_memory_used,omitempty"`
-	ModelMemoryMax         uint64    `json:"model_memory_max,omitempty"`
-	MemorySoftBytes        uint64    `json:"memory_soft_bytes,omitempty"`
-	MemoryHardBytes        uint64    `json:"memory_hard_bytes,omitempty"`
-	MemoryPressureLevel    string    `json:"memory_pressure_level,omitempty"`
-	ObservedAt             time.Time `json:"observed_at"`
+	WaitingRequests              int       `json:"waiting_requests"`
+	PrefillingRequests           int       `json:"prefilling_requests"`
+	GeneratingRequests           int       `json:"generating_requests"`
+	ActiveRequests               int       `json:"active_requests"`
+	OldestActiveSeconds          float64   `json:"oldest_active_seconds"`
+	ExecutingOldestActiveSeconds *float64  `json:"-"`
+	LastActivityAgeSeconds       *float64  `json:"last_activity_age_seconds,omitempty"`
+	CompletedRequests            uint64    `json:"completed_requests"`
+	TotalGeneratedTokens         uint64    `json:"total_generated_tokens"`
+	ModelMemoryUsed              uint64    `json:"model_memory_used,omitempty"`
+	ModelMemoryMax               uint64    `json:"model_memory_max,omitempty"`
+	MemorySoftBytes              uint64    `json:"memory_soft_bytes,omitempty"`
+	MemoryHardBytes              uint64    `json:"memory_hard_bytes,omitempty"`
+	MemoryPressureLevel          string    `json:"memory_pressure_level,omitempty"`
+	ObservedAt                   time.Time `json:"observed_at"`
 }
 
 // OMLXHealthAssessment is the result of a two-level health evaluation combining
@@ -115,14 +118,19 @@ const omlxRolloverOldestDropThresholdSeconds = 1.0
 // OMLXStallDetector tracks consecutive /admin/api/activity polls to detect
 // wedged inference loops where /health still returns HTTP 200.
 type OMLXStallDetector struct {
-	mu                      sync.Mutex
-	stallTimeout            time.Duration
-	activeSince             time.Time
-	lastCompletedRequests   uint64
-	lastGeneratedTokens     uint64
-	lastOldestActiveSeconds float64
-	highestPhaseStage       int
-	hasProgressWatermark    bool
+	mu                            sync.Mutex
+	stallTimeout                  time.Duration
+	stalledElapsed                time.Duration
+	lastObserved                  time.Time
+	maxObserved                   time.Time
+	lastCompletedRequests         uint64
+	lastGeneratedTokens           uint64
+	lastOldestActiveSeconds       float64
+	highestPhaseStage             int
+	hasProgressWatermark          bool
+	rolloverArmed                 bool
+	preRolloverTokens             uint64
+	postRolloverMonotoneIncreases int
 }
 
 // NewOMLXStallDetector returns a detector that flags an inference loop as
@@ -131,7 +139,10 @@ func NewOMLXStallDetector(stallTimeout time.Duration) *OMLXStallDetector {
 	if stallTimeout <= 0 {
 		stallTimeout = defaultOMLXStallTimeout
 	}
-	return &OMLXStallDetector{stallTimeout: stallTimeout}
+	return &OMLXStallDetector{
+		stallTimeout:  stallTimeout,
+		rolloverArmed: true,
+	}
 }
 
 // sanitizeReportedIdleDuration converts an explicit idle-since-last-activity
@@ -152,6 +163,17 @@ func sanitizeReportedIdleDuration(raw *float64) (time.Duration, bool) {
 	return time.Duration(v * float64(time.Second)), true
 }
 
+func addClampedDuration(base, delta time.Duration) time.Duration {
+	if delta <= 0 {
+		return base
+	}
+	const maxSafe = time.Duration(math.MaxInt64 / 4)
+	if base >= maxSafe || delta >= maxSafe-base {
+		return maxSafe
+	}
+	return base + delta
+}
+
 func isOMLXActivityExplicitlyStalled(activity OMLXActivitySnapshot, stallTimeout time.Duration) bool {
 	if activity.ActiveRequests <= 0 {
 		return false
@@ -168,6 +190,10 @@ func cloneOMLXActivitySnapshot(src *OMLXActivitySnapshot) *OMLXActivitySnapshot 
 		return nil
 	}
 	copied := *src
+	if src.ExecutingOldestActiveSeconds != nil {
+		v := *src.ExecutingOldestActiveSeconds
+		copied.ExecutingOldestActiveSeconds = &v
+	}
 	if src.LastActivityAgeSeconds != nil {
 		v := *src.LastActivityAgeSeconds
 		copied.LastActivityAgeSeconds = &v
@@ -186,22 +212,66 @@ func omlxActivityPhaseStage(activity OMLXActivitySnapshot) int {
 	}
 }
 
-func (d *OMLXStallDetector) recordWatermarkLocked(activity OMLXActivitySnapshot, now time.Time) {
-	d.activeSince = now
-	d.lastCompletedRequests = activity.CompletedRequests
-	d.lastGeneratedTokens = activity.TotalGeneratedTokens
-	d.lastOldestActiveSeconds = sanitizeNonNegativeFloat(activity.OldestActiveSeconds)
-	d.highestPhaseStage = omlxActivityPhaseStage(activity)
-	d.hasProgressWatermark = true
+func omlxExecutingOldestActiveSeconds(activity OMLXActivitySnapshot, stage int) float64 {
+	if stage <= 0 {
+		return 0
+	}
+	if activity.ExecutingOldestActiveSeconds != nil {
+		return sanitizeNonNegativeFloat(*activity.ExecutingOldestActiveSeconds)
+	}
+	return sanitizeNonNegativeFloat(activity.OldestActiveSeconds)
+}
+
+func (d *OMLXStallDetector) syncClockLocked(now time.Time) {
+	d.lastObserved = now
+	if d.maxObserved.IsZero() || now.After(d.maxObserved) {
+		d.maxObserved = now
+	}
+}
+
+func (d *OMLXStallDetector) resetTimerLocked(now time.Time) {
+	d.stalledElapsed = 0
+	d.syncClockLocked(now)
+}
+
+func (d *OMLXStallDetector) advanceClockLocked(now time.Time) {
+	if d.lastObserved.IsZero() {
+		d.syncClockLocked(now)
+		return
+	}
+	switch {
+	case now.Before(d.lastObserved):
+		// Backward wall-clock step: do not advance stall time, and keep
+		// maxObserved at the prior high-water mark so a recovery jump forward
+		// does not fabricate the backward gap as stall time.
+		d.lastObserved = now
+	case d.lastObserved.Before(d.maxObserved) && !now.Before(d.maxObserved):
+		// Clock stepped back to or past maxObserved: only count elapsed time
+		// beyond the prior high-water clock.
+		d.stalledElapsed = addClampedDuration(d.stalledElapsed, now.Sub(d.maxObserved))
+		d.lastObserved = now
+		d.maxObserved = now
+	default:
+		d.stalledElapsed = addClampedDuration(d.stalledElapsed, now.Sub(d.lastObserved))
+		d.lastObserved = now
+		if now.After(d.maxObserved) {
+			d.maxObserved = now
+		}
+	}
 }
 
 func (d *OMLXStallDetector) resetLocked() {
-	d.activeSince = time.Time{}
+	d.stalledElapsed = 0
+	d.lastObserved = time.Time{}
+	d.maxObserved = time.Time{}
 	d.lastCompletedRequests = 0
 	d.lastGeneratedTokens = 0
 	d.lastOldestActiveSeconds = 0
 	d.highestPhaseStage = 0
 	d.hasProgressWatermark = false
+	d.rolloverArmed = true
+	d.preRolloverTokens = 0
+	d.postRolloverMonotoneIncreases = 0
 }
 
 // Observe updates stall tracking with a fresh activity sample and reports
@@ -227,83 +297,123 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	}
 
 	reportedIdle, hasIdleAge := sanitizeReportedIdleDuration(activity.LastActivityAgeSeconds)
-	curOldest := sanitizeNonNegativeFloat(activity.OldestActiveSeconds)
 	stage := omlxActivityPhaseStage(activity)
+	curExecOldest := omlxExecutingOldestActiveSeconds(activity, stage)
 
 	if !d.hasProgressWatermark {
-		d.recordWatermarkLocked(activity, now)
+		d.hasProgressWatermark = true
+		d.rolloverArmed = true
+		d.preRolloverTokens = 0
+		d.postRolloverMonotoneIncreases = 0
+		d.lastCompletedRequests = activity.CompletedRequests
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastOldestActiveSeconds = curExecOldest
+		d.highestPhaseStage = stage
+		d.lastObserved = now
+		d.maxObserved = now
 		// Only explicit idle age since last token/activity may trigger stall
 		// on the first poll; wall-clock OldestActiveSeconds must never false-kill
 		// a healthy long-running generation.
 		if hasIdleAge {
-			d.activeSince = now.Add(-reportedIdle)
+			d.stalledElapsed = reportedIdle
 			return reportedIdle >= stallTimeout, reportedIdle
 		}
+		d.stalledElapsed = 0
 		return false, 0
 	}
 
-	// Detect genuine work or back-to-back turn rollover across polls:
-	// - CompletedRequests strictly increases
-	// - TotalGeneratedTokens strictly increases (token emission) or drops from a
-	//   non-zero watermark once on turn turnover without an intervening idle poll
-	// - OldestActiveSeconds drops strictly by >1s from a positive watermark
-	//   (equal-token / equal-phase back-to-back turn rollover)
+	// Detect genuine work or bounded back-to-back turn rollover across polls:
+	// - CompletedRequests strictly increases (unambiguous completion; re-arms rollover)
+	// - TotalGeneratedTokens strictly increases (re-arms rollover once tokens
+	//   exceed the pre-rollover watermark or advance monotonically twice)
+	// - Executing-work rollover (TotalGeneratedTokens drops or executing oldest
+	//   age drops by >1s while stage > 0) is accepted at most once while
+	//   rolloverArmed is true so oscillating counters cannot mask stalls.
 	completedIncreased := activity.CompletedRequests > d.lastCompletedRequests
 	tokensIncreased := activity.TotalGeneratedTokens > d.lastGeneratedTokens
-	tokensRolledOver := d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
-	oldestActiveDropped := curOldest > 0 && d.lastOldestActiveSeconds > 0 &&
-		curOldest+omlxRolloverOldestDropThresholdSeconds < d.lastOldestActiveSeconds
-	workOrRollover := completedIncreased || tokensIncreased || tokensRolledOver || oldestActiveDropped
+	tokensDropped := stage > 0 && d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
+	oldestDropped := stage > 0 && curExecOldest > 0 && d.lastOldestActiveSeconds > 0 &&
+		curExecOldest+omlxRolloverOldestDropThresholdSeconds < d.lastOldestActiveSeconds
+
+	genuineWork := completedIncreased || tokensIncreased
+	rawRollover := !genuineWork && (tokensDropped || oldestDropped)
+	acceptedRollover := rawRollover && d.rolloverArmed
+
+	progressReset := false
+	switch {
+	case completedIncreased:
+		d.lastCompletedRequests = activity.CompletedRequests
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastOldestActiveSeconds = curExecOldest
+		d.highestPhaseStage = stage
+		d.rolloverArmed = true
+		d.preRolloverTokens = 0
+		d.postRolloverMonotoneIncreases = 0
+		progressReset = true
+
+	case tokensIncreased:
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		if !d.rolloverArmed {
+			d.postRolloverMonotoneIncreases++
+			if activity.TotalGeneratedTokens > d.preRolloverTokens || d.postRolloverMonotoneIncreases >= 2 {
+				d.rolloverArmed = true
+				d.preRolloverTokens = 0
+				d.postRolloverMonotoneIncreases = 0
+			}
+		}
+		if d.rolloverArmed && curExecOldest > 0 {
+			d.lastOldestActiveSeconds = curExecOldest
+		} else if curExecOldest > d.lastOldestActiveSeconds {
+			d.lastOldestActiveSeconds = curExecOldest
+		}
+		d.highestPhaseStage = stage
+		progressReset = true
+
+	case acceptedRollover:
+		d.rolloverArmed = false
+		d.preRolloverTokens = d.lastGeneratedTokens
+		d.postRolloverMonotoneIncreases = 0
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastOldestActiveSeconds = curExecOldest
+		d.highestPhaseStage = stage
+		progressReset = true
+
+	default:
+		if rawRollover {
+			// Rejected drop while disarmed: preserve token and age high-water
+			// marks so jumping back up cannot trigger a spurious increase.
+			d.postRolloverMonotoneIncreases = 0
+		}
+		if curExecOldest > d.lastOldestActiveSeconds {
+			d.lastOldestActiveSeconds = curExecOldest
+		}
+		// Monotonic forward phase-stage ratchet (waiting=0 -> prefilling=1 ->
+		// generating=2): each higher stage resets the timer at most once per
+		// active window until token emission, completion, or an accepted rollover
+		// resets the window.
+		if stage > d.highestPhaseStage {
+			d.highestPhaseStage = stage
+			progressReset = true
+		}
+	}
 
 	if hasIdleAge {
 		// Explicit executing-request idle age takes precedence over aggregate
 		// token/phase counters so healthy concurrent traffic cannot mask a
-		// wedged sibling request. Keep watermark counters aligned and anchor
-		// activeSince to now - reportedIdle so subsequent polls without
-		// last_activity_age_seconds continue seamlessly.
-		d.lastCompletedRequests = activity.CompletedRequests
-		d.lastGeneratedTokens = activity.TotalGeneratedTokens
-		if workOrRollover || curOldest > d.lastOldestActiveSeconds {
-			d.lastOldestActiveSeconds = curOldest
-		}
-		if workOrRollover {
-			d.highestPhaseStage = stage
-		} else if stage > d.highestPhaseStage {
-			d.highestPhaseStage = stage
-		}
-		d.activeSince = now.Add(-reportedIdle)
+		// wedged sibling request. Sync the clock so subsequent polls without
+		// last_activity_age_seconds continue seamlessly from reportedIdle.
+		d.stalledElapsed = reportedIdle
+		d.syncClockLocked(now)
 		return reportedIdle >= stallTimeout, reportedIdle
 	}
 
-	if workOrRollover {
-		d.recordWatermarkLocked(activity, now)
+	if progressReset {
+		d.resetTimerLocked(now)
 		return false, 0
 	}
 
-	// Monotonic forward phase-stage ratchet (waiting=0 -> prefilling=1 ->
-	// generating=2): each higher stage resets the timer at most once per active
-	// window until token emission, completion, or turn rollover resets the window.
-	// This prevents prefilling <-> generating flapping or concurrent arrivals
-	// without token progress from masking a wedged loop.
-	if stage > d.highestPhaseStage {
-		d.highestPhaseStage = stage
-		d.activeSince = now
-		if curOldest > d.lastOldestActiveSeconds {
-			d.lastOldestActiveSeconds = curOldest
-		}
-		return false, 0
-	}
-
-	if curOldest > d.lastOldestActiveSeconds {
-		d.lastOldestActiveSeconds = curOldest
-	}
-
-	if now.Before(d.activeSince) {
-		d.activeSince = now
-		return false, 0
-	}
-	elapsed := now.Sub(d.activeSince)
-	return elapsed >= stallTimeout, elapsed
+	d.advanceClockLocked(now)
+	return d.stalledElapsed >= stallTimeout, d.stalledElapsed
 }
 
 // Reset clears accumulated stall state.
@@ -804,13 +914,46 @@ type omlxActivityInFlightItem struct {
 	GeneratedTokens        *float64 `json:"generated_tokens"`
 }
 
-func firstNonEmptyTrimmed(values ...string) string {
-	for _, v := range values {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
+type omlxFlatRequestKind int
+
+const (
+	omlxFlatRequestUnknown omlxFlatRequestKind = iota
+	omlxFlatRequestWaiting
+	omlxFlatRequestPrefilling
+	omlxFlatRequestGenerating
+)
+
+// classifyOMLXFlatRequest inspects all populated status fields (state, status,
+// phase) so any waiting/queued/pending indicator takes precedence over generic
+// active/running labels and prevents waiting-queue ages from leaking into
+// executing-request stall telemetry.
+func classifyOMLXFlatRequest(state, status, phase string) (omlxFlatRequestKind, bool) {
+	fields := [3]string{
+		strings.ToLower(strings.TrimSpace(state)),
+		strings.ToLower(strings.TrimSpace(status)),
+		strings.ToLower(strings.TrimSpace(phase)),
+	}
+	for _, f := range fields {
+		switch f {
+		case "waiting", "queued", "pending":
+			return omlxFlatRequestWaiting, false
 		}
 	}
-	return ""
+	hasRunning := false
+	for _, f := range fields {
+		switch f {
+		case "generating", "decoding", "streaming":
+			return omlxFlatRequestGenerating, true
+		case "prefilling", "prefill":
+			return omlxFlatRequestPrefilling, true
+		case "running":
+			hasRunning = true
+		}
+	}
+	if hasRunning {
+		return omlxFlatRequestGenerating, true
+	}
+	return omlxFlatRequestUnknown, true
 }
 
 func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error) {
@@ -878,10 +1021,13 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		ObservedAt:         now,
 	}
 	var (
-		hasExecIdleAge bool
-		maxExecIdleAge float64
-		hasTopIdleAge  bool
-		topIdleAge     float64
+		hasExecIdleAge   bool
+		maxExecIdleAge   float64
+		hasTopIdleAge    bool
+		topIdleAge       float64
+		hasExecOldestAge bool
+		maxExecOldestAge float64
+		hasItemOldestAge bool
 	)
 	recordExecIdleAge := func(rawVal *float64) {
 		if rawVal == nil {
@@ -896,14 +1042,21 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			hasExecIdleAge = true
 		}
 	}
+	recordExecOldestAge := func(v float64) {
+		if !hasExecOldestAge || v > maxExecOldestAge {
+			maxExecOldestAge = v
+			hasExecOldestAge = true
+		}
+	}
 	observeItemAge := func(lastAge, elapsed, durationS *float64, executing bool) {
-		// Record explicit last_activity_age_seconds separately from wall-clock
-		// elapsed_seconds/duration_s, and only from executing requests (never
-		// waiting-queue entries) so a queued request waiting behind a healthy
-		// generation never triggers a false stall.
+		// Record explicit last_activity_age_seconds and executing-request ages
+		// separately from waiting-queue entries so a queued request waiting
+		// behind a healthy generation never triggers a false stall or rollover.
 		if lastAge != nil && !math.IsNaN(*lastAge) && !math.IsInf(*lastAge, 0) && *lastAge >= 0 {
+			hasItemOldestAge = true
 			if executing {
 				recordExecIdleAge(lastAge)
+				recordExecOldestAge(*lastAge)
 			}
 			if *lastAge > snap.OldestActiveSeconds {
 				snap.OldestActiveSeconds = *lastAge
@@ -912,12 +1065,20 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		}
 		if elapsed != nil {
 			v := sanitizeNonNegativeFloat(*elapsed)
+			hasItemOldestAge = true
+			if executing {
+				recordExecOldestAge(v)
+			}
 			if v > snap.OldestActiveSeconds {
 				snap.OldestActiveSeconds = v
 			}
 		}
 		if durationS != nil {
 			v := sanitizeNonNegativeFloat(*durationS)
+			hasItemOldestAge = true
+			if executing {
+				recordExecOldestAge(v)
+			}
 			if v > snap.OldestActiveSeconds {
 				snap.OldestActiveSeconds = v
 			}
@@ -948,15 +1109,13 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	if len(raw.Requests) > 0 {
 		listWaiting, listPrefilling, listGenerating := 0, 0, 0
 		for _, item := range raw.Requests {
-			state := strings.ToLower(firstNonEmptyTrimmed(item.State, item.Status, item.Phase))
-			executing := true
-			switch state {
-			case "waiting", "queued", "pending":
+			kind, executing := classifyOMLXFlatRequest(item.State, item.Status, item.Phase)
+			switch kind {
+			case omlxFlatRequestWaiting:
 				listWaiting++
-				executing = false
-			case "prefilling", "prefill":
+			case omlxFlatRequestPrefilling:
 				listPrefilling++
-			case "generating", "decoding", "running", "streaming":
+			case omlxFlatRequestGenerating:
 				listGenerating++
 			}
 			observeItemAge(item.LastActivityAgeSeconds, item.ElapsedSeconds, item.DurationS, executing)
@@ -1060,6 +1219,15 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		snap.PrefillingRequests == 0 &&
 		snap.GeneratingRequests == 0 &&
 		snap.ActiveRequests <= snap.WaitingRequests
+
+	switch {
+	case hasExecOldestAge:
+		v := maxExecOldestAge
+		snap.ExecutingOldestActiveSeconds = &v
+	case hasItemOldestAge:
+		zero := 0.0
+		snap.ExecutingOldestActiveSeconds = &zero
+	}
 
 	switch {
 	case hasExecIdleAge:
