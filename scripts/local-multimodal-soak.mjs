@@ -5,7 +5,7 @@
  * Exercises all 5 local Unified Gateway endpoints in continuous mixed rotation:
  *   1. POST /v1/chat/completions (streaming SSE + intentional mid-stream cancel)
  *   2. POST /v1/embeddings
- *   3. POST /v1/audio/transcriptions (json + verbose_json segments)
+ *   3. POST /v1/audio/transcriptions (JSON transcription)
  *   4. POST /v1/audio/speech (wav + streaming pcm)
  *   5. POST /v1/ocr (multipart/form-data + json base64 + raw image/*)
  *
@@ -37,6 +37,7 @@ const MIB = 1024 ** 2;
 const MAX_CORPUS_MANIFEST_BYTES = 1 * MIB;
 const MAX_OCR_CORPUS_IMAGE_BYTES = 12 * MIB;
 const MAX_ASR_CORPUS_AUDIO_BYTES = 25 * MIB;
+const MAX_RETAINED_CORPUS_BYTES = 64 * MIB;
 
 export const C9_2_SOAK_THRESHOLDS = Object.freeze({
   host24GiBCeilingBytes: 24 * GIB,
@@ -639,7 +640,12 @@ function sampleProcessTreeMetrics(rootPids) {
   }
 }
 
-async function readContainedCorpusFile(rootReal, relPath, maxBytes) {
+async function readContainedCorpusFile(
+  rootReal,
+  relPath,
+  maxBytes,
+  remaining = maxBytes,
+) {
   const trimmed = String(relPath ?? "").trim();
   if (!trimmed || path.isAbsolute(trimmed)) {
     throw new Error(`Corpus entry path must be relative: "${trimmed}"`);
@@ -667,7 +673,11 @@ async function readContainedCorpusFile(rootReal, relPath, maxBytes) {
       `Corpus file "${trimmed}" size (${info.size} bytes) must be within 1..${maxBytes} bytes`,
     );
   }
+  if (info.size > remaining)
+    throw new Error("Corpus exceeds aggregate byte budget");
   const buffer = await readFile(resolved);
+  if (buffer.length !== info.size)
+    throw new Error("Corpus file size changed during read");
   return { buffer, filename: path.basename(resolved) };
 }
 
@@ -675,7 +685,13 @@ async function readContainedCorpusFile(rootReal, relPath, maxBytes) {
  * Loads a labeled live OCR/ASR evaluation corpus from `<dir>/manifest.json`.
  * All file paths are strictly contained within `realpath(dir)` (symlink escape blocked).
  */
-export async function loadLabeledCorpus(corpusDir) {
+export async function loadLabeledCorpus(
+  corpusDir,
+  byteBudget = MAX_RETAINED_CORPUS_BYTES,
+) {
+  if (!Number.isSafeInteger(byteBudget) || byteBudget < 1)
+    throw new Error("Invalid corpus budget");
+  let remaining = Math.min(byteBudget, MAX_RETAINED_CORPUS_BYTES);
   const rootReal = await realpath(corpusDir);
   const manifestRes = await readContainedCorpusFile(
     rootReal,
@@ -707,7 +723,9 @@ export async function loadLabeledCorpus(corpusDir) {
         rootReal,
         item?.file,
         MAX_OCR_CORPUS_IMAGE_BYTES,
+        remaining,
       );
+      remaining -= buffer.length;
       const mimeType = detectImageMimeType(buffer);
       if (!mimeType) {
         throw new Error(
@@ -736,7 +754,13 @@ export async function loadLabeledCorpus(corpusDir) {
         rootReal,
         item?.file,
         MAX_ASR_CORPUS_AUDIO_BYTES,
+        remaining,
       );
+      remaining -= buffer.length;
+      if (!isValidWav(buffer))
+        throw new Error(
+          `Corpus asr[${i}] requires a valid PCM or float WAVE clip`,
+        );
       asr.push({
         id: String(item?.id ?? `asr-corpus-${i}`),
         filename,
@@ -979,9 +1003,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === "/v1/audio/speech" && req.method === "POST") {
       await readBody(req, 64 * 1024);
-      const wav = Buffer.alloc(64);
-      wav.write("RIFF", 0, "ascii");
-      wav.write("WAVE", 8, "ascii");
+      const wav = Buffer.from("${buildMinimalWavBuffer(0.02, 440, 24000).toString("base64")}", "base64");
       res.writeHead(200, { "Content-Type": "audio/wav", "X-Audio-Sample-Rate": "24000" });
       res.end(wav);
       return;
@@ -1414,7 +1436,7 @@ function buildAuthHeaders(apiKey, extra = {}) {
   return headers;
 }
 
-async function discoverModels(baseUrl, apiKey, overrides) {
+export async function discoverModels(baseUrl, apiKey, overrides) {
   const resp = await localFetch(`${baseUrl}/v1/models`, {
     headers: buildAuthHeaders(apiKey),
   });
@@ -1435,7 +1457,12 @@ async function discoverModels(baseUrl, apiKey, overrides) {
       overrides.asrModel ||
       byKind("audio_transcription", /funasr|sensevoice|whisper|asr/i),
     tts: overrides.ttsModel || byKind("audio_speech", /kokoro|tts|cosyvoice/i),
-    ocr: overrides.ocrModel || byKind("ocr", /ocr/i) || "",
+    ocr:
+      data.find(
+        (m) =>
+          m?.linger?.capabilities?.ocr === true &&
+          (!overrides.ocrModel || m.id === overrides.ocrModel),
+      )?.id ?? "",
   };
   return { models, initialChatState: chatModelState(data, models.chat) };
 }
@@ -1564,7 +1591,7 @@ async function runEmbeddingProbe(baseUrl, apiKey, model) {
   return { ok: valid, latencyMs };
 }
 
-async function runAsrProbe(
+export async function runAsrProbe(
   baseUrl,
   apiKey,
   model,
@@ -1577,7 +1604,7 @@ async function runAsrProbe(
   const started = performance.now();
   const form = new FormData();
   form.set("model", model);
-  form.set("response_format", "verbose_json");
+  form.set("response_format", "json");
   form.set(
     "file",
     new Blob([audioBuf], { type: "audio/wav" }),
@@ -1596,12 +1623,56 @@ async function runAsrProbe(
   const doc = await resp.json();
   const hasTextField = typeof doc?.text === "string";
   const text = hasTextField ? doc.text : "";
-  const hasSegments = Array.isArray(doc?.segments);
-  const requireNonEmptyText = Boolean(expectedText);
-  const ok =
-    hasTextField && hasSegments && (!requireNonEmptyText || text.length > 0);
-  const wer = expectedText ? computeWER(expectedText, text) : null;
+  const ok = hasTextField && (!expectedText || text.trim().length > 0);
+  const wer =
+    hasTextField && expectedText ? computeWER(expectedText, text) : null;
   return { ok, latencyMs, wer };
+}
+
+export function isValidWav(bytes) {
+  if (
+    !Buffer.isBuffer(bytes) ||
+    bytes.length < 44 ||
+    bytes.toString("latin1", 0, 4) !== "RIFF" ||
+    bytes.toString("latin1", 8, 12) !== "WAVE" ||
+    bytes.readUInt32LE(4) !== bytes.length - 8
+  )
+    return false;
+  let block = 0;
+  let samples = false;
+  for (let pos = 12; pos < bytes.length; ) {
+    if (pos + 8 > bytes.length) return false;
+    const kind = bytes.toString("latin1", pos, pos + 4);
+    const size = bytes.readUInt32LE(pos + 4);
+    pos += 8;
+    const next = pos + size + (size % 2);
+    if (next > bytes.length) return false;
+    if (kind === "fmt ") {
+      if (size < 16 || block) return false;
+      const format = bytes.readUInt16LE(pos);
+      const channels = bytes.readUInt16LE(pos + 2);
+      const sampleRate = bytes.readUInt32LE(pos + 4);
+      const bits = bytes.readUInt16LE(pos + 14);
+      block = bytes.readUInt16LE(pos + 12);
+      if (
+        !channels ||
+        !sampleRate ||
+        !block ||
+        !(
+          (format === 1 && [8, 16, 24, 32].includes(bits)) ||
+          (format === 3 && [32, 64].includes(bits))
+        ) ||
+        block !== (channels * bits) / 8 ||
+        bytes.readUInt32LE(pos + 8) !== sampleRate * block
+      )
+        return false;
+    } else if (kind === "data") {
+      if (!block || !size || size % block !== 0) return false;
+      samples = true;
+    }
+    pos = next;
+  }
+  return samples;
 }
 
 async function runTtsProbe(baseUrl, apiKey, model) {
@@ -1618,8 +1689,7 @@ async function runTtsProbe(baseUrl, apiKey, model) {
   const latencyMs = performance.now() - started;
   if (!resp.ok) return { ok: false, status: resp.status, latencyMs };
   const bytes = Buffer.from(await resp.arrayBuffer());
-  const validWav =
-    bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF";
+  const validWav = isValidWav(bytes);
   return { ok: validWav, latencyMs, bytes: bytes.length };
 }
 
@@ -1686,8 +1756,11 @@ async function runOcrProbe(
   const text = hasTextField ? doc.text : "";
   const requireNonEmptyText = Boolean(expectedText);
   const ok =
-    hasLines && hasTextField && (!requireNonEmptyText || text.length > 0);
-  const cer = expectedText ? computeCER(expectedText, text) : null;
+    hasLines &&
+    hasTextField &&
+    (!requireNonEmptyText || text.trim().length > 0);
+  const cer =
+    hasTextField && expectedText ? computeCER(expectedText, text) : null;
   return { ok, latencyMs, cer };
 }
 
@@ -1922,7 +1995,7 @@ export async function runMultimodalSoak(opts, deps = {}) {
         }
       }
 
-      // 3. Local ASR (verbose_json segments + WER when corpus/mock provides ground truth).
+      // 3. Local ASR (JSON text + WER when corpus/mock provides ground truth).
       if (models.asr) {
         asrTotal += 1;
         let wavBuf;
@@ -1950,10 +2023,10 @@ export async function runMultimodalSoak(opts, deps = {}) {
           expectedText,
           isMock,
         );
+        if (asrRes.wer !== null) asrWers.push(asrRes.wer);
         if (asrRes.ok) {
           asrOk += 1;
           asrLat.push(asrRes.latencyMs);
-          if (asrRes.wer !== null) asrWers.push(asrRes.wer);
         }
       }
 
@@ -1999,10 +2072,10 @@ export async function runMultimodalSoak(opts, deps = {}) {
           ocrEncodings[round % ocrEncodings.length],
           isMock,
         );
+        if (ocrRes.cer !== null) ocrCers.push(ocrRes.cer);
         if (ocrRes.ok) {
           ocrOk += 1;
           ocrLat.push(ocrRes.latencyMs);
-          if (ocrRes.cer !== null) ocrCers.push(ocrRes.cer);
         }
       }
 

@@ -22,6 +22,9 @@ import {
   sanitizeLedgerText,
   startSupervisedMockGateway,
   localFetch,
+  discoverModels,
+  runAsrProbe,
+  isValidWav,
   serializeLedger,
   writeLedger,
   validateLoopbackGatewayUrl,
@@ -134,18 +137,13 @@ async function startStubLiveGateway({
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
-          task: "transcribe",
-          language: "en",
           text: asrText,
-          segments: asrText ? [{ id: 0, start: 0, end: 1, text: asrText }] : [],
         }),
       );
       return;
     }
     if (req.url === "/v1/audio/speech" && req.method === "POST") {
-      const wav = Buffer.alloc(48);
-      wav.write("RIFF", 0, "ascii");
-      wav.write("WAVE", 8, "ascii");
+      const wav = buildMinimalWavBuffer();
       res.writeHead(200, { "Content-Type": "audio/wav" });
       res.end(wav);
       return;
@@ -993,5 +991,88 @@ describe("soak observations", () => {
       expect.objectContaining({ redirect: "error" }),
     );
     expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("soak sample contracts", () => {
+  it("only requests advertised OCR and accepts main's JSON transcription", async () => {
+    const request = vi.fn(async (url, init) => {
+      expect(init.redirect).toBe("error");
+      if (url.endsWith("/v1/models"))
+        return Response.json({
+          data: [
+            { id: "ocr-looking-name" },
+            {
+              id: "not-exposed",
+              linger: { kind: "ocr", capabilities: { ocr: false } },
+            },
+            {
+              id: "enabled",
+              linger: { kind: "ocr", capabilities: { ocr: true } },
+            },
+          ],
+        });
+      expect(init.body.get("response_format")).toBe("json");
+      return Response.json({ text: "unit test" });
+    });
+    vi.stubGlobal("fetch", request);
+    try {
+      const base = "http://127.0.0.1:8000";
+      expect((await discoverModels(base, "", {})).models.ocr).toBe("enabled");
+      expect(
+        (await discoverModels(base, "", { ocrModel: "ocr-looking-name" }))
+          .models.ocr,
+      ).toBe("");
+      const asr = await runAsrProbe(
+        base,
+        "",
+        "asr",
+        buildMinimalWavBuffer(),
+        "clip.wav",
+        0,
+        "unit test",
+        false,
+      );
+      expect(asr).toMatchObject({ ok: true, wer: 0 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("requires a complete WAVE format and aligned, nonempty sample data", () => {
+    const valid = buildMinimalWavBuffer();
+    expect(isValidWav(valid)).toBe(true);
+    expect(isValidWav(Buffer.from("RIFF0000WAVE"))).toBe(false);
+    expect(isValidWav(valid.subarray(0, valid.length - 1))).toBe(false);
+    const empty = Buffer.from(valid.subarray(0, 44));
+    empty.writeUInt32LE(36, 4);
+    empty.writeUInt32LE(0, 40);
+    expect(isValidWav(empty)).toBe(false);
+    const bad = Buffer.from(valid);
+    bad.writeUInt16LE(0, 22);
+    expect(isValidWav(bad)).toBe(false);
+  });
+
+  it("charges repeated samples to one aggregate byte budget", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "samples-"));
+    try {
+      const clip = buildMinimalWavBuffer();
+      await writeFile(path.join(dir, "clip.wav"), clip);
+      const sample = { file: "clip.wav", expectedText: "a" };
+      await writeFile(
+        path.join(dir, "manifest.json"),
+        JSON.stringify({ asr: [sample, sample] }),
+      );
+      await expect(loadLabeledCorpus(dir, clip.length)).rejects.toThrow(
+        /budget/,
+      );
+      expect((await loadLabeledCorpus(dir, clip.length * 2)).asr).toHaveLength(
+        2,
+      );
+      await writeFile(path.join(dir, "clip.wav"), Buffer.from("RIFF0000WAVE"));
+      await expect(loadLabeledCorpus(dir)).rejects.toThrow(/WAVE/);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
   });
 });
