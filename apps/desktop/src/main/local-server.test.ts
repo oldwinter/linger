@@ -121,14 +121,46 @@ import {
 const isWindowsHost = process.platform === "win32";
 vi.setConfig({ testTimeout: isWindowsHost ? 20_000 : 15_000 });
 
+// Restore a spy only when it is still installed on the target property so a
+// late finally block from a timed-out attempt cannot strip a retry's spy.
+const restoreSpyIfCurrent = <T extends object, K extends keyof T>(
+  owner: T,
+  key: K,
+  spy: MockInstance,
+): void => {
+  const current: unknown = owner[key];
+  if (current === spy) spy.mockRestore();
+};
+
+let activeFakeClock: symbol | undefined;
+
+const restoreActiveFakeClock = (): void => {
+  const hadOwnedClock = activeFakeClock !== undefined;
+  activeFakeClock = undefined;
+  if (hadOwnedClock || vi.isFakeTimers()) vi.useRealTimers();
+};
+
+afterEach(() => {
+  // A timeout can leave a test waiting on a deferred promise. Restore spies
+  // and fake timers before retries capture them as originals. Late finally
+  // blocks must only restore their own spies and clocks, never those of a
+  // new attempt.
+  vi.restoreAllMocks();
+  restoreActiveFakeClock();
+});
+
 // Fake timers that still advance with real time, for the installer stub's
 // subprocess; AbortSignal.timeout runs on them too, since the native one
 // uses a timer outside Vitest's fake clock.
-const fakeClock = () => {
-  vi.useFakeTimers({
+const fakeClock = (
+  options: Parameters<typeof vi.useFakeTimers>[0] = {
     shouldAdvanceTime: true,
     toFake: ["setTimeout", "clearTimeout", "Date"],
-  });
+  },
+) => {
+  const token = Symbol("fakeClock");
+  activeFakeClock = token;
+  vi.useFakeTimers(options);
   const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
     const controller = new AbortController();
     setTimeout(
@@ -138,8 +170,11 @@ const fakeClock = () => {
     return controller.signal;
   });
   return () => {
-    timeout.mockRestore();
-    vi.useRealTimers();
+    restoreSpyIfCurrent(AbortSignal, "timeout", timeout);
+    if (activeFakeClock === token) {
+      activeFakeClock = undefined;
+      if (vi.isFakeTimers()) vi.useRealTimers();
+    }
   };
 };
 
@@ -1062,7 +1097,7 @@ describe("LocalServerModule", () => {
       expect(lookup).not.toHaveBeenCalled();
       await f.host.stop("quit");
     } finally {
-      lookup.mockRestore();
+      restoreSpyIfCurrent(InstallerApi.prototype, "runtime", lookup);
     }
   });
 
@@ -1492,25 +1527,29 @@ describe("LocalServerModule", () => {
       flakyApi,
     );
     const warn = vi.spyOn(f.host.ctx.log, "warn");
-    await f.host.start();
-    await f.module.begin();
-    expect(pollCount).toBeGreaterThanOrEqual(4);
-    expect(f.module.status().phase).toBe("ready");
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.runtime_login_poll_failed",
-      expect.objectContaining({
-        runtime: "codex",
-        status: 504,
-        code: "RUNTIME_LOGIN_TIMEOUT",
-      }),
-    );
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.runtime_login_poll_failed",
-      expect.objectContaining({
-        runtime: "codex",
-      }),
-    );
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await f.module.begin();
+      expect(pollCount).toBeGreaterThanOrEqual(4);
+      expect(f.module.status().phase).toBe("ready");
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.runtime_login_poll_failed",
+        expect.objectContaining({
+          runtime: "codex",
+          status: 504,
+          code: "RUNTIME_LOGIN_TIMEOUT",
+        }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.runtime_login_poll_failed",
+        expect.objectContaining({
+          runtime: "codex",
+        }),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(f.host.ctx.log, "warn", warn);
+    }
   });
 
   it("names the runtime Auto chose, and installs another one instead", async () => {
@@ -2785,154 +2824,166 @@ describe("LocalServerModule", () => {
       const nodeDir = (home: string) =>
         path.join(home, "desktop", "node", `v${NODE_RUNTIME_VERSION}`);
       const warn = vi.spyOn(silentLog, "warn");
-      const f = fixture({}, {}, (home) =>
-        rmSync(nodeDir(home), { recursive: true, force: true }),
-      );
-      const installer = path.join(f.root, "installer");
-      writeFileSync(
-        path.join(installer, "distribution.json"),
-        JSON.stringify({
+      try {
+        const f = fixture({}, {}, (home) =>
+          rmSync(nodeDir(home), { recursive: true, force: true }),
+        );
+        const installer = path.join(f.root, "installer");
+        writeFileSync(
+          path.join(installer, "distribution.json"),
+          JSON.stringify({
+            platform: "win32",
+            arch: "x64",
+            nativeSources: [{ target: "win32-x64" }],
+          }),
+        );
+        const sharedNode = path.join(f.root, "shared", "node.exe");
+        if (mode === "tampered") {
+          mkdirSync(path.dirname(sharedNode), { recursive: true });
+          writeFileSync(sharedNode, "corrupted-bytes");
+        }
+        const bundle = path.join(installer, "native", "runtime-win32-x64");
+        mkdirSync(bundle, { recursive: true });
+        writeFileSync(
+          path.join(bundle, "manifest.json"),
+          JSON.stringify({
+            target: "win32-x64",
+            sourceArchiveSha256: "a".repeat(64),
+            layout: "archive",
+            node: {
+              version: NODE_RUNTIME_VERSION,
+              shared: true,
+              binary: "runtime/bin/node.exe",
+              sha256: "f".repeat(64),
+              bytes: 123,
+            },
+          }),
+        );
+        const fetchedUrls: string[] = [];
+        const fetchMock = vi.fn(async (input: string | URL | Request) => {
+          fetchedUrls.push(requestUrlText(input));
+          return new Response("missing", { status: 404 });
+        }) as unknown as typeof fetch;
+
+        const archive = sourceArchive(f.root);
+        mkdirSync(path.join(installer, "source"));
+        writeFileSync(
+          path.join(installer, "source", "linger.tar.gz"),
+          archive.bytes,
+        );
+
+        const module = new LocalServerModule({
+          home: f.home,
+          version: APP_VERSION,
+          installerDirectory: installer,
+          bundledNodePath: sharedNode,
           platform: "win32",
           arch: "x64",
-          nativeSources: [{ target: "win32-x64" }],
-        }),
-      );
-      const sharedNode = path.join(f.root, "shared", "node.exe");
-      if (mode === "tampered") {
-        mkdirSync(path.dirname(sharedNode), { recursive: true });
-        writeFileSync(sharedNode, "corrupted-bytes");
-      }
-      const bundle = path.join(installer, "native", "runtime-win32-x64");
-      mkdirSync(bundle, { recursive: true });
-      writeFileSync(
-        path.join(bundle, "manifest.json"),
-        JSON.stringify({
-          target: "win32-x64",
-          sourceArchiveSha256: "a".repeat(64),
-          layout: "archive",
-          node: {
-            version: NODE_RUNTIME_VERSION,
-            shared: true,
-            binary: "runtime/bin/node.exe",
-            sha256: "f".repeat(64),
-            bytes: 123,
+          freeBytes: 1,
+          checkPrivateLocation: async () => {},
+          sourceArchive: {
+            file: "source/linger.tar.gz",
+            sha256: archive.sha256,
           },
-        }),
-      );
-      const fetchedUrls: string[] = [];
-      const fetchMock = vi.fn(async (input: string | URL | Request) => {
-        fetchedUrls.push(requestUrlText(input));
-        return new Response("missing", { status: 404 });
-      }) as unknown as typeof fetch;
+          signIn: f.signIn,
+          fetch: fetchMock,
+        });
+        const host = testHost([
+          stubModule("WindowManager"),
+          stubModule("Enrollment"),
+          module,
+        ]);
+        await host.start();
+        await expect(module.begin()).rejects.toThrow();
+        await host.stop("quit");
 
-      const archive = sourceArchive(f.root);
-      mkdirSync(path.join(installer, "source"));
-      writeFileSync(
-        path.join(installer, "source", "linger.tar.gz"),
-        archive.bytes,
-      );
-
-      const module = new LocalServerModule({
-        home: f.home,
-        version: APP_VERSION,
-        installerDirectory: installer,
-        bundledNodePath: sharedNode,
-        platform: "win32",
-        arch: "x64",
-        freeBytes: 1,
-        checkPrivateLocation: async () => {},
-        sourceArchive: { file: "source/linger.tar.gz", sha256: archive.sha256 },
-        signIn: f.signIn,
-        fetch: fetchMock,
-      });
-      const host = testHost([
-        stubModule("WindowManager"),
-        stubModule("Enrollment"),
-        module,
-      ]);
-      await host.start();
-      await expect(module.begin()).rejects.toThrow();
-      await host.stop("quit");
-
-      expect(fetchedUrls.some((url) => url.includes("node-v"))).toBe(true);
-      expect(existsSync(path.join(nodeDir(f.home), "node.exe"))).toBe(false);
-      expect(existsSync(`${nodeDir(f.home)}.partial`)).toBe(false);
-      expect(warn).toHaveBeenCalledWith(
-        mode === "missing"
-          ? "local_server.shared_node_missing"
-          : "local_server.shared_node_failed",
-        expect.any(Object),
-      );
-      warn.mockRestore();
+        expect(fetchedUrls.some((url) => url.includes("node-v"))).toBe(true);
+        expect(existsSync(path.join(nodeDir(f.home), "node.exe"))).toBe(false);
+        expect(existsSync(`${nodeDir(f.home)}.partial`)).toBe(false);
+        expect(warn).toHaveBeenCalledWith(
+          mode === "missing"
+            ? "local_server.shared_node_missing"
+            : "local_server.shared_node_failed",
+          expect.any(Object),
+        );
+      } finally {
+        restoreSpyIfCurrent(silentLog, "warn", warn);
+      }
     }
   });
 
   it("checks once whether this computer can serve a local model", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" });
-    // The app's own Node runs the check; the Node runtime is not needed.
-    rmSync(path.join(f.home, "desktop", "node"), {
-      recursive: true,
-      force: true,
-    });
-    await f.host.start();
-    expect(f.module.status().localModels).toEqual({ state: "unchecked" });
-    f.module.inspect();
-    expect(f.module.status().localModels).toEqual({ state: "checking" });
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toEqual({
-        state: "checked",
-        eligible: true,
-        memoryBytes: 64 * 1024 ** 3,
-        diskFreeBytes: 200 * 1024 ** 3,
-        gpu: "RTX 4090",
-        model: {
-          name: "qwen3-8b",
-          downloadBytes: 6 * 1024 ** 3,
-          diskBytes: 1024 ** 2,
-          memoryBytes: 12 * 1024 ** 3,
-        },
-        recommendation: "local-models",
-      }),
-    );
-    expect(inspectArgs(f.home)).toEqual([
-      "--home",
-      f.home,
-      "--inspect",
-      "--inspect-target",
-      f.home,
-    ]);
-    // How long the check took, as the installer reported it.
-    expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
-      line: "Checked this computer in 1.5s.",
-    });
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" });
+      // The app's own Node runs the check; the Node runtime is not needed.
+      rmSync(path.join(f.home, "desktop", "node"), {
+        recursive: true,
+        force: true,
+      });
+      await f.host.start();
+      expect(f.module.status().localModels).toEqual({ state: "unchecked" });
+      f.module.inspect();
+      expect(f.module.status().localModels).toEqual({ state: "checking" });
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toEqual({
+          state: "checked",
+          eligible: true,
+          memoryBytes: 64 * 1024 ** 3,
+          diskFreeBytes: 200 * 1024 ** 3,
+          gpu: "RTX 4090",
+          model: {
+            name: "qwen3-8b",
+            downloadBytes: 6 * 1024 ** 3,
+            diskBytes: 1024 ** 2,
+            memoryBytes: 12 * 1024 ** 3,
+          },
+          recommendation: "local-models",
+        }),
+      );
+      expect(inspectArgs(f.home)).toEqual([
+        "--home",
+        f.home,
+        "--inspect",
+        "--inspect-target",
+        f.home,
+      ]);
+      // How long the check took, as the installer reported it.
+      expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
+        line: "Checked this computer in 1.5s.",
+      });
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("reports a failed check with its cause instead of a crash", async () => {
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "check-fails"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toEqual({ state: "unavailable" }),
-    );
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.inspect_failed",
-      expect.objectContaining({
-        error: "The installer could not check this computer",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
-      line: "The check failed: Unsupported or changed Codex provider configuration",
-    });
-    info.mockRestore();
-    warn.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "check-fails"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toEqual({ state: "unavailable" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.inspect_failed",
+        expect.objectContaining({
+          error: "The installer could not check this computer",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
+        line: "The check failed: Unsupported or changed Codex provider configuration",
+      });
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("counts the localmodels tool download while checking", async () => {
@@ -2975,31 +3026,34 @@ describe("LocalServerModule", () => {
 
   it("reports a computer too small for a local model", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "small-computer"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        reasons: [{ code: "facts-unavailable" }],
-        recommendation: "codex",
-      }),
-    );
-    expect(f.module.status().localModels).not.toHaveProperty("model");
-    // The page gets the code only; the tool's words go to the log.
-    expect(JSON.stringify(f.module.status())).not.toContain("nvidia-smi");
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({
-        eligible: false,
-        reasons: ["facts-unavailable: nvidia-smi was not found"],
-      }),
-    );
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "small-computer"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          reasons: [{ code: "facts-unavailable" }],
+          recommendation: "codex",
+        }),
+      );
+      expect(f.module.status().localModels).not.toHaveProperty("model");
+      // The page gets the code only; the tool's words go to the log.
+      expect(JSON.stringify(f.module.status())).not.toContain("nvidia-smi");
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({
+          eligible: false,
+          reasons: ["facts-unavailable: nvidia-smi was not found"],
+        }),
+      );
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("passes the resolved login-shell environment only to setup inspection and keeps it out of BYOK, setup server, and resume", async () => {
@@ -3233,45 +3287,48 @@ describe("LocalServerModule", () => {
   });
   it("forwards validated CUDA driver versions without leaking tool prose", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "old-driver"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        reasons: [
-          {
-            code: "cuda-driver-update-required",
-            detectedCudaVersion: "12.1",
-            requiredCudaVersion: "12.4",
-            driverVersion: "535.98",
-          },
-          {
-            code: "cuda-driver-version-unknown",
-            requiredCudaVersion: "12.4",
-          },
-        ],
-        recommendation: "codex",
-      }),
-    );
-    const serialized = JSON.stringify(f.module.status());
-    expect(serialized).not.toContain("invalid prose");
-    expect(serialized).not.toContain("Driver 535.98 supports CUDA 12.1");
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({
-        eligible: false,
-        reasons: [
-          "cuda-driver-update-required: Driver 535.98 supports CUDA 12.1; requires CUDA >= 12.4.",
-          "cuda-driver-version-unknown: Could not read driver CUDA version.",
-        ],
-      }),
-    );
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "old-driver"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          reasons: [
+            {
+              code: "cuda-driver-update-required",
+              detectedCudaVersion: "12.1",
+              requiredCudaVersion: "12.4",
+              driverVersion: "535.98",
+            },
+            {
+              code: "cuda-driver-version-unknown",
+              requiredCudaVersion: "12.4",
+            },
+          ],
+          recommendation: "codex",
+        }),
+      );
+      const serialized = JSON.stringify(f.module.status());
+      expect(serialized).not.toContain("invalid prose");
+      expect(serialized).not.toContain("Driver 535.98 supports CUDA 12.1");
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({
+          eligible: false,
+          reasons: [
+            "cuda-driver-update-required: Driver 535.98 supports CUDA 12.1; requires CUDA >= 12.4.",
+            "cuda-driver-version-unknown: Could not read driver CUDA version.",
+          ],
+        }),
+      );
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("forwards validated gpuVendor on gpu-unsupported without leaking tool prose", async () => {
@@ -3299,51 +3356,54 @@ describe("LocalServerModule", () => {
 
   it("holds a local model that needs free memory until a check finds it", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "low-memory"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        blockedNow: true,
-        freeMemory: {
-          ramAvailableBytes: 2899102924,
-          ramRequiredBytes: 13689304433,
-        },
-        model: { name: "qwen3-8b" },
-        reasons: [
-          {
-            code: "free-memory-required",
-            freeBytes: 2899102924,
-            requiredBytes: 13689304433,
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "low-memory"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          blockedNow: true,
+          freeMemory: {
+            ramAvailableBytes: 2899102924,
+            ramRequiredBytes: 13689304433,
           },
-        ],
-        recommendation: "codex",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({ eligible: false, blocked_now: true }),
-    );
-    // The person closed other programs and checks again.
-    rmSync(path.join(f.home, "low-memory"));
-    f.module.recheck();
-    expect(f.module.status().localModels).toEqual({ state: "checking" });
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: true,
-        model: { name: "qwen3-8b" },
-        recommendation: "local-models",
-      }),
-    );
-    expect(f.module.status().localModels).not.toHaveProperty("blockedNow");
-    expect(f.module.status().localModels).not.toHaveProperty("freeMemory");
-    info.mockRestore();
+          model: { name: "qwen3-8b" },
+          reasons: [
+            {
+              code: "free-memory-required",
+              freeBytes: 2899102924,
+              requiredBytes: 13689304433,
+            },
+          ],
+          recommendation: "codex",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({ eligible: false, blocked_now: true }),
+      );
+      // The person closed other programs and checks again.
+      rmSync(path.join(f.home, "low-memory"));
+      f.module.recheck();
+      expect(f.module.status().localModels).toEqual({ state: "checking" });
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: true,
+          model: { name: "qwen3-8b" },
+          recommendation: "local-models",
+        }),
+      );
+      expect(f.module.status().localModels).not.toHaveProperty("blockedNow");
+      expect(f.module.status().localModels).not.toHaveProperty("freeMemory");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("forwards sanitized memory upgrade reasons when a smaller local model fits right now", async () => {
@@ -4222,33 +4282,36 @@ describe("LocalServerModule", () => {
     });
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    await f.host.start();
-    await f.module.begin({ runtime: "claude" });
-    await waitForInstaller(() =>
-      expect(warn).toHaveBeenCalledWith("local_server.installer_stderr", {
-        line: "Something else",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      {
-        instance: "desktop",
-        config_ms: 1,
-        runtime_ms: 2,
-        local_models_ms: 3,
-        tool_ms: 4,
-        total_ms: 10,
-      },
-    );
-    expect(warn).not.toHaveBeenCalledWith(
-      "local_server.installer_stderr",
-      expect.objectContaining({
-        line: expect.stringContaining("runtime_lookup_timings"),
-      }),
-    );
-    info.mockRestore();
-    warn.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await f.module.begin({ runtime: "claude" });
+      await waitForInstaller(() =>
+        expect(warn).toHaveBeenCalledWith("local_server.installer_stderr", {
+          line: "Something else",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        {
+          instance: "desktop",
+          config_ms: 1,
+          runtime_ms: 2,
+          local_models_ms: 3,
+          tool_ms: 4,
+          total_ms: 10,
+        },
+      );
+      expect(warn).not.toHaveBeenCalledWith(
+        "local_server.installer_stderr",
+        expect.objectContaining({
+          line: expect.stringContaining("runtime_lookup_timings"),
+        }),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("enrolls this computer again, once, after the installer set the earlier Simplex data aside", async () => {
@@ -4641,37 +4704,43 @@ describe("LocalServerModule", () => {
     expect(f.module.status().keys).toEqual({ composio: false });
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    await f.module.begin({
-      runtime: "claude",
-      keys: { composio: "composio-1" },
-    });
-    // The keys go over stdin, never in the arguments.
-    const keysArgs = readFileSync(path.join(f.home, "keys-args.json"), "utf8");
-    expect(JSON.parse(keysArgs)).toEqual([
-      "--home",
-      f.home,
-      "--instance",
-      LOCAL_INSTANCE,
-      "--user-keys",
-    ]);
-    expect(
-      readFileSync(
-        path.join(f.home, "instances", LOCAL_INSTANCE, "user.env"),
+    try {
+      await f.module.begin({
+        runtime: "claude",
+        keys: { composio: "composio-1" },
+      });
+      // The keys go over stdin, never in the arguments.
+      const keysArgs = readFileSync(
+        path.join(f.home, "keys-args.json"),
         "utf8",
-      ),
-    ).toBe("COMPOSIO_API_KEY=composio-1\n");
-    expect(f.module.status().keys).toEqual({ composio: true });
-    // The finished installation does not carry them, so a new one runs.
-    expect(f.api.created).toHaveLength(1);
-    expect(f.module.status().phase).toBe("ready");
-    expect(info).toHaveBeenCalledWith("local_server.keys_saved", {
-      saved: ["COMPOSIO_API_KEY"],
-    });
-    const logged = JSON.stringify([info.mock.calls, warn.mock.calls]);
-    expect(logged).not.toContain("composio-1");
-    info.mockRestore();
-    warn.mockRestore();
-    await f.host.stop("quit");
+      );
+      expect(JSON.parse(keysArgs)).toEqual([
+        "--home",
+        f.home,
+        "--instance",
+        LOCAL_INSTANCE,
+        "--user-keys",
+      ]);
+      expect(
+        readFileSync(
+          path.join(f.home, "instances", LOCAL_INSTANCE, "user.env"),
+          "utf8",
+        ),
+      ).toBe("COMPOSIO_API_KEY=composio-1\n");
+      expect(f.module.status().keys).toEqual({ composio: true });
+      // The finished installation does not carry them, so a new one runs.
+      expect(f.api.created).toHaveLength(1);
+      expect(f.module.status().phase).toBe("ready");
+      expect(info).toHaveBeenCalledWith("local_server.keys_saved", {
+        saved: ["COMPOSIO_API_KEY"],
+      });
+      const logged = JSON.stringify([info.mock.calls, warn.mock.calls]);
+      expect(logged).not.toContain("composio-1");
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
 
     // Removing the Composio key keeps the voice keys a person put in
     // user.env by hand; without changes the finished
@@ -5082,7 +5151,7 @@ describe("LocalServerModule install location", () => {
       expect(f.module.status().phase).toBe("ready");
       expect(installerArgs(picked)).toContain(picked);
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       writeFileSync(path.join(f.home, "tool-ready"), "");
       await f.host.stop("quit");
     }
@@ -5739,21 +5808,26 @@ describe("LocalServerModule after a restart", () => {
       );
     });
     const info = vi.spyOn(silentLog, "info");
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    expect(info).toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      {
-        instance: LOCAL_INSTANCE,
-        config_ms: 1,
-        runtime_ms: 2,
-        local_models_ms: 3,
-        tool_ms: 4,
-        total_ms: 10,
-      },
-    );
-    info.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        {
+          instance: LOCAL_INSTANCE,
+          config_ms: 1,
+          runtime_ms: 2,
+          local_models_ms: 3,
+          tool_ms: 4,
+          total_ms: 10,
+        },
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("ignores malformed runtime lookup timings in a resume outcome", async () => {
@@ -5771,14 +5845,19 @@ describe("LocalServerModule after a restart", () => {
       );
     });
     const info = vi.spyOn(silentLog, "info");
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    expect(info).not.toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      expect.anything(),
-    );
-    info.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      expect(info).not.toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        expect.anything(),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("follows the origin the installer moved the services to", async () => {
@@ -7035,7 +7114,7 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       service.kill("SIGKILL");
     }
   });
@@ -7293,51 +7372,59 @@ describe("LocalServerModule after a restart", () => {
 
   it("leaves services a newer app unpacked on their source package", async () => {
     const warn = vi.spyOn(silentLog, "warn");
-    const root = tempDirectory();
-    const archive = sourceArchive(root);
-    const f = fixture(
-      {
-        sourceArchive: {
-          url: "https://cdn.example/linger.tar.gz",
-          sha256: archive.sha256,
+    try {
+      const root = tempDirectory();
+      const archive = sourceArchive(root);
+      const f = fixture(
+        {
+          sourceArchive: {
+            url: "https://cdn.example/linger.tar.gz",
+            sha256: archive.sha256,
+          },
+          fetch: async () => new Response(archive.bytes),
         },
-        fetch: async () => new Response(archive.bytes),
-      },
-      enrolled,
-      (home) => {
-        const sources = path.join(home, "desktop", "source");
-        unpackedSource(path.join(sources, "newer"));
-        writeFileSync(
-          path.join(home, "desktop", "local-server.json"),
-          JSON.stringify({
-            home,
-            repo: path.join(sources, "newer"),
-            origin: "http://localhost:3000",
-            version: "0.18.0",
-          }),
-        );
-      },
-    );
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    const newer = path.join(f.home, "desktop", "source", "newer");
-    const args = installerArgs(f.home);
-    expect(args[args.indexOf("--source-repo") + 1]).toBe(newer);
-    expect(f.showUpdating).not.toHaveBeenCalled();
-    expect(readdirSync(path.join(f.home, "desktop", "source"))).toEqual([
-      "newer",
-    ]);
-    expect(
-      JSON.parse(
-        readFileSync(path.join(f.home, "desktop", "local-server.json"), "utf8"),
-      ),
-    ).toMatchObject({ repo: newer, version: "0.18.0" });
-    expect(warn).toHaveBeenCalledWith("local_server.source_newer_than_app", {
-      installed: "0.18.0",
-      app: APP_VERSION,
-    });
-    warn.mockRestore();
-    await f.host.stop("quit");
+        enrolled,
+        (home) => {
+          const sources = path.join(home, "desktop", "source");
+          unpackedSource(path.join(sources, "newer"));
+          writeFileSync(
+            path.join(home, "desktop", "local-server.json"),
+            JSON.stringify({
+              home,
+              repo: path.join(sources, "newer"),
+              origin: "http://localhost:3000",
+              version: "0.18.0",
+            }),
+          );
+        },
+      );
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      const newer = path.join(f.home, "desktop", "source", "newer");
+      const args = installerArgs(f.home);
+      expect(args[args.indexOf("--source-repo") + 1]).toBe(newer);
+      expect(f.showUpdating).not.toHaveBeenCalled();
+      expect(readdirSync(path.join(f.home, "desktop", "source"))).toEqual([
+        "newer",
+      ]);
+      expect(
+        JSON.parse(
+          readFileSync(
+            path.join(f.home, "desktop", "local-server.json"),
+            "utf8",
+          ),
+        ),
+      ).toMatchObject({ repo: newer, version: "0.18.0" });
+      expect(warn).toHaveBeenCalledWith("local_server.source_newer_than_app", {
+        installed: "0.18.0",
+        app: APP_VERSION,
+      });
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("reports a failed restart", async () => {
@@ -7914,7 +8001,7 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -8421,7 +8508,7 @@ describe("LocalServerModule after a restart", () => {
       expect(fetchCalls).toBe(1);
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -8560,7 +8647,7 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -8696,8 +8783,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -8865,7 +8952,7 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -9016,8 +9103,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      warn.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -9146,8 +9233,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      warn.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -9315,7 +9402,7 @@ describe("LocalServerModule after a restart", () => {
           await f.host.stop("quit");
         }
       } finally {
-        info.mockRestore();
+        restoreSpyIfCurrent(silentLog, "info", info);
       }
     }
   });
@@ -9381,7 +9468,7 @@ describe("LocalServerModule after a restart", () => {
       } else {
         process.env.LINGER_LOCALMODELS_DEV_MODULE_DIR = prevDevModuleDir;
       }
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -9452,7 +9539,7 @@ describe("LocalServerModule after a restart", () => {
       expect(f.module.status().phase).toBe("ready");
       await f.host.stop("quit");
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -9886,8 +9973,8 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -10191,7 +10278,7 @@ describe("LocalServerModule after a restart", () => {
       expect(existsSync(v3Dir)).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -10272,7 +10359,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -10352,7 +10439,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(false);
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", removeSpy);
     }
   });
 
@@ -10424,7 +10511,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe("offline");
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -10465,7 +10552,7 @@ describe("LocalServerModule after a restart", () => {
         f.module.prepareUpdateTool(staged, c1.signal),
       ).rejects.toThrow();
     } finally {
-      stampSpy.mockRestore();
+      restoreSpyIfCurrent(verifiedStamps, "writeSettledStamps", stampSpy);
     }
     expect(existsSync(binaryDir)).toBe(false);
     expect(existsSync(stampFile)).toBe(false);
@@ -10489,7 +10576,11 @@ describe("LocalServerModule after a restart", () => {
         f.module.prepareUpdateTool(staged, c2.signal),
       ).rejects.toThrow();
     } finally {
-      installSpy.mockRestore();
+      restoreSpyIfCurrent(
+        teamhubBinaries,
+        "installTeamhubBinaries",
+        installSpy,
+      );
     }
     expect(existsSync(binaryDir)).toBe(false);
     expect(existsSync(stampFile)).toBe(false);
@@ -10701,7 +10792,7 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -10832,8 +10923,8 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", removeSpy);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -11058,7 +11149,7 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -12420,7 +12511,12 @@ describe("LocalServerModule owner account", () => {
         .spyOn(windowsPrivate, "windowsPrivatePath")
         .mockResolvedValue(undefined);
   });
-  afterEach(() => acl?.mockRestore());
+  afterEach(() => {
+    if (acl) {
+      restoreSpyIfCurrent(windowsPrivate, "windowsPrivatePath", acl);
+      acl = undefined;
+    }
+  });
 
   const ORIGIN = "http://localhost:3000";
   const enrolled = { serverUrl: ORIGIN, computerId: "cmp_1" };
@@ -12552,7 +12648,7 @@ describe("LocalServerModule owner account", () => {
       expect(fallback.signIn).toHaveBeenCalledOnce();
       await fallback.host.stop("quit");
     } finally {
-      loginSpy.mockRestore();
+      restoreSpyIfCurrent(InstallerApi.prototype, "login", loginSpy);
     }
   });
 
@@ -12624,7 +12720,7 @@ describe("LocalServerModule owner account", () => {
       expect(await f.module.servesWindow()).toBe(true);
       await f.host.stop("quit");
     } finally {
-      clock.mockRestore();
+      restoreSpyIfCurrent(Date, "now", clock);
     }
   });
 
@@ -12756,8 +12852,8 @@ describe("LocalServerModule owner account", () => {
       expect(logged).not.toContain(OWNER.password);
       expect(logged).not.toContain("my new password 3");
     } finally {
-      info.mockRestore();
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -12833,7 +12929,7 @@ describe("LocalServerModule owner account", () => {
       ]);
       expect(info).toHaveBeenCalledWith("local_server.account_email_synced");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -12892,7 +12988,7 @@ describe("LocalServerModule owner account", () => {
         updatedPassword,
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -12925,7 +13021,7 @@ describe("LocalServerModule owner account", () => {
       expect(logged).not.toContain(OWNER.password);
       expect(logged).not.toContain("my new password 3");
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -13002,15 +13098,7 @@ describe("legacyMigrationResult", () => {
 
 it("allows a slow installer runtime lookup and keeps the login deadline", async () => {
   // Native AbortSignal.timeout uses a timer outside Vitest's fake clock.
-  vi.useFakeTimers();
-  const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    const controller = new AbortController();
-    setTimeout(
-      () => controller.abort(new DOMException("timed out", "TimeoutError")),
-      ms,
-    );
-    return controller.signal;
-  });
+  const restoreClock = fakeClock({});
   try {
     const runtime = { setupChoice: "pi", environment: {} };
     const signals = new Map<string, AbortSignal>();
@@ -13095,8 +13183,7 @@ it("allows a slow installer runtime lookup and keeps the login deadline", async 
         "Checking the AI runtime on this computer did not finish in time.",
     });
   } finally {
-    timeout.mockRestore();
-    vi.useRealTimers();
+    restoreClock();
   }
 });
 
@@ -13499,7 +13586,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       ).length;
       expect(cpCountAfter).toBe(1);
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -13537,7 +13624,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.anything(),
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await remote.host.stop("quit");
       await dev.host.stop("quit");
     }
@@ -13619,10 +13706,9 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         existsSync(path.join(stagedRepo, ".simplexai-runtime/offline.partial")),
       ).toBe(false);
     } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
       await host.stop("quit");
     }
-
-    info.mockRestore();
   });
 
   it("never pre-fetches the model gateway on inspect(), checkByok() or listByokModels(); installs fetch it only when used", async () => {
@@ -13866,7 +13952,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.arrayContaining(["installer_runtime", "sign_in_as"]),
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -13969,7 +14055,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       ).toBe(true);
       expect(existsSync(`${stagedRepo}.partial`)).toBe(false);
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await host.stop("quit");
     }
   });
@@ -14017,7 +14103,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       expect(f.module.status().phase).toBe("idle");
       expect(f.module.status().refusal).toBeUndefined();
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -14088,7 +14174,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       // completes unquarantine instead of seeing a stale manifest.json.
       expect(existsSync(prebuiltDir)).toBe(false);
 
-      spy.mockRestore();
+      restoreSpyIfCurrent(teamhubBinaries, "installTeamhubBinaries", spy);
       await f.module.begin();
       expect(f.module.status().phase).toBe("ready");
       expect(existsSync(path.join(prebuiltDir, "teamhub"))).toBe(true);
@@ -14097,8 +14183,8 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.objectContaining({ target: "linux-x64" }),
       );
     } finally {
-      spy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(teamhubBinaries, "installTeamhubBinaries", spy);
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -15034,7 +15120,7 @@ describe("LocalServerModule setup sources", () => {
         error: "Command produced no output for 240 s",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -15070,7 +15156,7 @@ describe("LocalServerModule setup sources", () => {
         error: "enrollment refused",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -15123,7 +15209,7 @@ describe("LocalServerModule setup sources", () => {
         error: "Runtime login status failed",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -15271,5 +15357,125 @@ describe("LocalServerModule setup sources", () => {
         serverUrl: "https://remote.heylinger.com",
       }),
     ).toBe(false);
+  });
+});
+
+describe("spy and fake clock cleanup isolation", () => {
+  it("does not clobber a newer attempt's plain, prototype, or module-export spy when an earlier finally block settles late", async () => {
+    const originalInfo = silentLog.info;
+    const originalRemove = fsRetry.removeRetrying;
+    const originalLogin = InstallerApi.prototype.login;
+
+    let releaseFirstAttempt!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    const firstInfo = vi.spyOn(silentLog, "info");
+    const firstRemove = vi
+      .spyOn(fsRetry, "removeRetrying")
+      .mockResolvedValue(undefined);
+    const firstLogin = vi
+      .spyOn(InstallerApi.prototype, "login")
+      .mockResolvedValue({ email: "first@example.com", password: "first" });
+    const firstAttempt = (async () => {
+      try {
+        await firstGate;
+      } finally {
+        restoreSpyIfCurrent(silentLog, "info", firstInfo);
+        restoreSpyIfCurrent(fsRetry, "removeRetrying", firstRemove);
+        restoreSpyIfCurrent(InstallerApi.prototype, "login", firstLogin);
+      }
+    })();
+
+    // Simulate afterEach cleaning up after the first attempt timed out.
+    vi.restoreAllMocks();
+    expect(silentLog.info).toBe(originalInfo);
+    expect(fsRetry.removeRetrying).toBe(originalRemove);
+    expect(InstallerApi.prototype.login).toBe(originalLogin);
+
+    // Retry attempt installs fresh spies on the same properties.
+    const secondInfo = vi.spyOn(silentLog, "info");
+    const secondRemove = vi
+      .spyOn(fsRetry, "removeRetrying")
+      .mockResolvedValue(undefined);
+    const secondLogin = vi
+      .spyOn(InstallerApi.prototype, "login")
+      .mockResolvedValue({ email: "second@example.com", password: "second" });
+    expect(secondInfo).not.toBe(firstInfo);
+    expect(secondRemove).not.toBe(firstRemove);
+    expect(secondLogin).not.toBe(firstLogin);
+
+    try {
+      // Late finally from the timed-out first attempt runs while retry is active.
+      releaseFirstAttempt();
+      await firstAttempt;
+
+      expect(silentLog.info).toBe(secondInfo);
+      expect(fsRetry.removeRetrying).toBe(secondRemove);
+      expect(InstallerApi.prototype.login).toBe(secondLogin);
+      silentLog.info("retry.event");
+      await fsRetry.removeRetrying("/nonexistent/retry-path");
+      expect(secondInfo).toHaveBeenCalledWith("retry.event");
+      expect(secondRemove).toHaveBeenCalledWith("/nonexistent/retry-path");
+      expect(firstInfo).not.toHaveBeenCalled();
+      expect(firstRemove).not.toHaveBeenCalled();
+      expect(firstLogin).not.toHaveBeenCalled();
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", secondInfo);
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", secondRemove);
+      restoreSpyIfCurrent(InstallerApi.prototype, "login", secondLogin);
+    }
+
+    expect(silentLog.info).toBe(originalInfo);
+    expect(fsRetry.removeRetrying).toBe(originalRemove);
+    expect(InstallerApi.prototype.login).toBe(originalLogin);
+  });
+
+  it("does not restore real timers or strip AbortSignal.timeout when an earlier fakeClock finally block settles late", async () => {
+    const originalTimeout = AbortSignal.timeout;
+
+    let releaseFirstAttempt!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    const restoreFirstClock = fakeClock();
+    const firstTimeout = AbortSignal.timeout;
+    const firstAttempt = (async () => {
+      try {
+        await firstGate;
+      } finally {
+        restoreFirstClock();
+      }
+    })();
+
+    // Simulate afterEach cleaning up after the first attempt timed out.
+    vi.restoreAllMocks();
+    restoreActiveFakeClock();
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(AbortSignal.timeout).toBe(originalTimeout);
+
+    // Retry attempt installs a fresh fake clock.
+    const restoreSecondClock = fakeClock();
+    const secondTimeout = AbortSignal.timeout;
+    expect(vi.isFakeTimers()).toBe(true);
+    expect(secondTimeout).not.toBe(firstTimeout);
+
+    try {
+      // Late finally from the timed-out first attempt runs while retry is active.
+      releaseFirstAttempt();
+      await firstAttempt;
+
+      expect(vi.isFakeTimers()).toBe(true);
+      expect(AbortSignal.timeout).toBe(secondTimeout);
+      const signal = AbortSignal.timeout(5_000);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(signal.aborted).toBe(true);
+    } finally {
+      restoreSecondClock();
+    }
+
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(AbortSignal.timeout).toBe(originalTimeout);
   });
 });
