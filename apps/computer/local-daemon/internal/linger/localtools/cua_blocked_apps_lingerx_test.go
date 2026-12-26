@@ -941,7 +941,8 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 		}
 	}
 
-	// 4. Explicit pid, window_id, and element_token targeting a protected macOS app are hard-denied.
+	// 4. Explicit pid, window_id, element_token, and mixed allowed-pid + protected
+	//    selector payloads targeting a protected macOS app are ALL hard-denied.
 	for _, tc := range []struct {
 		tool string
 		args string
@@ -950,10 +951,15 @@ func TestCheckProtectedMacArgsFastBlocksProtectedAppsZeroUserRules(t *testing.T)
 		{tool: "get_window_state", args: `{"pid":779}`},
 		{tool: "get_window_state", args: `{"window_id":888}`},
 		{tool: "click", args: `{"element_token":"s1:1"}`},
+		{tool: "launch_app", args: `{"pid":778,"name":"System Settings"}`},
+		{tool: "run_script", args: `{"args":{"pid":778,"app":"Keychain Access"},"script":"cua.getApp(args.app)"}`},
+		{tool: "get_window_state", args: `{"pid":778,"window_id":888}`},
+		{tool: "click", args: `{"pid":778,"element_token":"s1:1"}`},
+		{tool: "bring_to_front", args: `{"pid":778,"app":"Keychain Access"}`},
 	} {
 		err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args))
 		if err == nil || !strings.Contains(err.Error(), permission.CodeCuaAppBlockedByUser) {
-			t.Fatalf("%s(%s) expected %s denial for protected pid/window/token, got %v", tc.tool, tc.args, permission.CodeCuaAppBlockedByUser, err)
+			t.Fatalf("%s(%s) expected %s denial for protected target/mixed payload, got %v", tc.tool, tc.args, permission.CodeCuaAppBlockedByUser, err)
 		}
 	}
 

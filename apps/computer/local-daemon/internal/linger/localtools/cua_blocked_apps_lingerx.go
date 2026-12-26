@@ -219,9 +219,18 @@ var protectedMacAppNameAliases = map[string]struct {
 	"\u901a\u77e5\u4e2d\u5fc3":             {bundleID: "com.apple.UserNotificationCenter", label: "Notification Center"},
 }
 
-func isProtectedMacAppTargetingTool(tool string) bool {
+func isProtectedMacAppLaunchOrControlTool(tool string) bool {
 	switch strings.ToLower(strings.TrimSpace(tool)) {
-	case "launch_app", "open_application", "focus_window", "bring_to_front", "activate_app", "quit_app", "close_app":
+	case "launch_app", "open_application", "activate_app", "quit_app", "close_app":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedMacWindowFocusTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "focus_window", "bring_to_front":
 		return true
 	default:
 		return false
@@ -259,77 +268,114 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 	if payload == nil {
 		return nil
 	}
-	checkMap := func(actionTool string, m map[string]any) error {
-		if m == nil {
-			return nil
+	checkPID := func(pid int) (resolvedAllowed bool, err error) {
+		if pid <= 0 {
+			return false, nil
 		}
-		for _, key := range []string{"bundle_id", "bundleId"} {
+		bundleID, appName, ok := pidAppIdentity(ctx, pid)
+		if !ok {
+			return false, nil
+		}
+		if permission.IsProtectedMacApp(bundleID) {
+			return false, op.blockedTargetError(&permission.Desktop{
+				BundleID: strings.TrimSpace(bundleID),
+				App:      firstNonEmptyCuaToken(appName, bundleID),
+			})
+		}
+		if pBundle, pLabel, matched := matchProtectedMacAppRef(appName); matched {
+			return false, op.blockedTargetError(&permission.Desktop{BundleID: pBundle, App: pLabel})
+		}
+		return true, nil
+	}
+	checkWindowID := func(wid int) (resolvedAllowed bool, err error) {
+		if wid <= 0 {
+			return false, nil
+		}
+		if ownerPID, found, ownerErr := windowOwnerPID(ctx, wid); ownerErr == nil && found && ownerPID > 0 {
+			return checkPID(ownerPID)
+		}
+		return false, nil
+	}
+	checkStringFields := func(m map[string]any, keys ...string) error {
+		for _, key := range keys {
 			if raw, ok := m[key].(string); ok {
 				if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
 					return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
 				}
 			}
 		}
-		// Only perform cached PID / window ownership checks when the call
-		// explicitly carries a pid, window_id, or element_token — never probe
-		// frontmost windows or app paths on generic name-only / no-target calls.
-		var pid int
-		if pids := positiveIntFields(m, "pid"); len(pids) > 0 {
-			pid = pids[0]
+		return nil
+	}
+	checkMap := func(actionTool string, m map[string]any) error {
+		if m == nil {
+			return nil
 		}
-		var wid int
-		if wids := positiveIntFields(m, "window_id", "windowId"); len(wids) > 0 {
-			wid = wids[0]
+		if err := checkStringFields(m, "bundle_id", "bundleId"); err != nil {
+			return err
 		}
-		if token, _ := m["element_token"].(string); strings.TrimSpace(token) != "" {
-			if key, ok := op.reads.window(token); ok {
-				if pid == 0 && key.pid > 0 {
-					pid = int(key.pid)
-				}
-				if wid == 0 && key.window > 0 {
-					wid = int(key.window)
-				}
-			}
-		}
-		if pid == 0 && wid > 0 {
-			if ownerPID, found, err := windowOwnerPID(ctx, wid); err == nil && found && ownerPID > 0 {
-				pid = ownerPID
-			}
-		}
+		// Independently validate EVERY explicit pid, window_id, and
+		// element_token present so an allowed pid can never mask a protected
+		// window_id or element_token — while still avoiding OS probes when none
+		// of those identity fields are present.
 		resolvedAllowedTarget := false
-		if pid > 0 {
-			if bundleID, appName, ok := pidAppIdentity(ctx, pid); ok {
-				if permission.IsProtectedMacApp(bundleID) {
-					return op.blockedTargetError(&permission.Desktop{BundleID: strings.TrimSpace(bundleID), App: firstNonEmptyCuaToken(appName, bundleID)})
-				}
-				if pBundle, pLabel, matched := matchProtectedMacAppRef(appName); matched {
-					return op.blockedTargetError(&permission.Desktop{BundleID: pBundle, App: pLabel})
-				}
+		for _, pid := range positiveIntFields(m, "pid") {
+			allowed, err := checkPID(pid)
+			if err != nil {
+				return err
+			}
+			if allowed {
 				resolvedAllowedTarget = true
 			}
 		}
-		// Never treat accessibility element labels (name/title/path on click,
-		// type_text, scroll, etc.) or actions targeting an already-resolved
-		// allowed pid/window as protected macOS application names.
-		if resolvedAllowedTarget {
-			return nil
+		for _, wid := range positiveIntFields(m, "window_id", "windowId") {
+			allowed, err := checkWindowID(wid)
+			if err != nil {
+				return err
+			}
+			if allowed {
+				resolvedAllowedTarget = true
+			}
 		}
-		if isProtectedMacAppTargetingTool(actionTool) {
-			for _, key := range []string{"name", "app", "app_name", "application", "title", "path", "launch_path"} {
-				if raw, ok := m[key].(string); ok {
-					if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
-						return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
+		if token, _ := m["element_token"].(string); strings.TrimSpace(token) != "" {
+			if key, ok := op.reads.window(token); ok {
+				if key.pid > 0 {
+					allowed, err := checkPID(int(key.pid))
+					if err != nil {
+						return err
+					}
+					if allowed {
+						resolvedAllowedTarget = true
+					}
+				}
+				if key.window > 0 {
+					allowed, err := checkWindowID(int(key.window))
+					if err != nil {
+						return err
+					}
+					if allowed {
+						resolvedAllowedTarget = true
 					}
 				}
 			}
-		} else if strings.EqualFold(strings.TrimSpace(actionTool), "run_script") {
-			for _, key := range []string{"app", "app_name", "application"} {
-				if raw, ok := m[key].(string); ok {
-					if bundleID, label, matched := matchProtectedMacAppRef(raw); matched {
-						return op.blockedTargetError(&permission.Desktop{BundleID: bundleID, App: label})
-					}
-				}
+		}
+		// Never short-circuit app-targeting selectors when an allowed pid is
+		// also supplied: mixed payloads like launch_app({pid: safari, name:
+		// "System Settings"}) or run_script({args: {pid: safari, app:
+		// "Keychain Access"}}) must still be hard-denied, while element-action
+		// labels (click/type_text/scroll) and allowed-app window titles remain
+		// unblocked.
+		switch {
+		case isProtectedMacAppLaunchOrControlTool(actionTool):
+			return checkStringFields(m, "name", "app", "app_name", "application", "path", "launch_path")
+		case isProtectedMacWindowFocusTool(actionTool):
+			if err := checkStringFields(m, "name", "app", "app_name", "application", "path", "launch_path"); err != nil {
+				return err
 			}
+			if !resolvedAllowedTarget {
+				return checkStringFields(m, "title")
+			}
+		case strings.EqualFold(strings.TrimSpace(actionTool), "run_script"):
+			return checkStringFields(m, "app", "app_name", "application")
 		}
 		return nil
 	}
