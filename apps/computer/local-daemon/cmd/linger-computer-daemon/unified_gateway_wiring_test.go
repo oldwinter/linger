@@ -278,6 +278,9 @@ func TestOCRGatewayAdapterLoopbackDescriptorSecurityAndEndToEnd(t *testing.T) {
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/status":
+			if r.URL.Query().Get("scope") != "ocr" {
+				t.Error("expected OCR-only status, full status may start the multimodal manager")
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ocr": map[string]any{

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net"
@@ -509,5 +510,56 @@ func TestAudioTranscriptionsVerboseJSONSegments(t *testing.T) {
 	if doc.Segments[0].ID != 0 || doc.Segments[0].Start != 0.4 || doc.Segments[0].Text != "connection timeout" ||
 		doc.Segments[1].ID != 1 || doc.Segments[1].End != 4.8 {
 		t.Fatalf("unexpected verbose_json segments: %+v", doc.Segments)
+	}
+}
+
+type countingOCRProvider struct {
+	fakeOCRProvider
+	probes atomic.Int32
+}
+
+func (p *countingOCRProvider) ListOCRModels(ctx context.Context) []ModelInfo {
+	p.probes.Add(1)
+	return p.fakeOCRProvider.ListOCRModels(ctx)
+}
+
+func TestCanonicalInferenceSkipsUnrelatedOCRProbes(t *testing.T) {
+	ocr := &countingOCRProvider{}
+	ocr.models = []ModelInfo{{ID: "ocr", Kind: ModelKindOCR, Installed: true, ServedModel: "shared"}}
+	svc, err := NewService(Options{
+		StateDirectory: t.TempDir(),
+		Catalog: &fakeCatalog{models: []ModelInfo{{
+			ID: "chat", State: "loaded", Installed: true, BaseURL: "http://127.0.0.1:8000/v1", ServedModel: "shared",
+		}}},
+		Speech: &fakeSpeechProvider{models: []ModelInfo{{
+			ID: "asr", Kind: ModelKindAudioTranscription, Installed: true,
+		}}},
+		OCR:                ocr,
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close(context.Background())
+	ocr.probes.Store(0)
+	chat, err := svc.prepareModel(t.Context(), "chat", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat.Release()
+	asr, err := svc.prepareAuxiliaryModel(t.Context(), "asr", CapabilityAudioTranscription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asr.Release()
+	if calls := ocr.probes.Load(); calls != 0 {
+		t.Fatalf("chat and ASR triggered %d unrelated local media status probes", calls)
+	}
+	// Alias resolution must still account for collisions across providers.
+	_, err = svc.prepareModel(t.Context(), "shared", nil)
+	var resolution *resolutionError
+	if !errors.As(err, &resolution) || resolution.Code != "ambiguous_model" {
+		t.Fatalf("expected ambiguous model, got %v", err)
 	}
 }

@@ -860,14 +860,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		"platform_supported":   runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"hardware_accel":       s.HardwareAccelStatus(),
 		"onnx":                 ox,
-		"ocr": map[string]any{
-			"installed":       ox.Installed && ox.OCRInstalled,
-			"engine_ready":    ox.Installed,
-			"model_installed": ox.OCRInstalled,
-			"running":         ox.Running,
-			"active_provider": ox.ActiveProvider,
-			"model":           ox.OCRModel,
-		},
+		"ocr":                  localMediaOCRStatus(ox),
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,
@@ -1252,9 +1245,26 @@ func (s *LocalMediaService) authorizeRequest(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(s.bearerToken)) == 1
 }
 
+func localMediaOCRStatus(ox multimodal.ONNXStatus) map[string]any {
+	return map[string]any{
+		"installed":       ox.Installed && ox.OCRInstalled,
+		"engine_ready":    ox.Installed,
+		"model_installed": ox.OCRInstalled,
+		"running":         ox.Running,
+		"active_provider": ox.ActiveProvider,
+		"model":           ox.OCRModel,
+	}
+}
+
 func (s *LocalMediaService) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for local media models.")
+		return
+	}
+	// Gateway catalog lookups only need ONNX availability. Full status
+	// also starts a manager command and probes unrelated engines.
+	if r.URL.Path == "/v1/local-media/status" && r.URL.Query().Get("scope") == "ocr" {
+		writeLocalMediaJSON(w, http.StatusOK, map[string]any{"ocr": localMediaOCRStatus(s.onnx.Status())})
 		return
 	}
 	writeLocalMediaJSON(w, http.StatusOK, s.StatusPayload())

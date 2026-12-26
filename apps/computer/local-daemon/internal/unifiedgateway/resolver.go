@@ -235,7 +235,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), reqID)
+	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, reqID), reqID)
 	if ambiguous {
 		return nil, &resolutionError{
 			Status:       400,
@@ -310,7 +310,7 @@ func (s *Service) prepareModelForEndpoint(
 	// alias fallback) and enforces exposure, capability, and strict stability of
 	// PiModel, path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
-		refreshed, ok, amb := FindCanonicalModel(s.listAllModels(ctx), canonicalID)
+		refreshed, ok, amb := FindCanonicalModel(s.listModelsForID(ctx, canonicalID), canonicalID)
 		if amb {
 			return ModelInfo{}, &resolutionError{
 				Status:       400,
@@ -612,7 +612,7 @@ func normalizeComparableEmbeddingsURL(raw string) string {
 	return trimmed
 }
 
-// prepareAuxiliaryModel resolves a local ASR or TTS model unambiguously,
+// prepareAuxiliaryModel resolves a local ASR, TTS, or OCR model unambiguously,
 // verifies capability and exposure both before and after acquiring its
 // per-model concurrency slot, and returns a release guard.
 func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, requiredCapability string) (*preparedModel, error) {
@@ -636,7 +636,7 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), reqID)
+	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, reqID), reqID)
 	if ambiguous {
 		return nil, &resolutionError{
 			Status:       400,
@@ -680,7 +680,7 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		return nil, err
 	}
 
-	refreshed, ok, amb := FindCanonicalModel(s.listAllModels(ctx), canonicalID)
+	refreshed, ok, amb := FindCanonicalModel(s.listModelsForID(ctx, canonicalID), canonicalID)
 	if amb {
 		releaseSlot()
 		return nil, &resolutionError{

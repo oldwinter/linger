@@ -1140,3 +1140,22 @@ func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
 		t.Fatalf("read_error reconciliation mismatch: %+v", rec)
 	}
 }
+
+func TestLocalMediaOCRStatusSkipsUnrelatedTelemetry(t *testing.T) {
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		EngineTelemetryScraper: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+			t.Error("OCR status must not trigger engine telemetry")
+			return localmodels.EngineTelemetrySnapshot{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close(context.Background())
+	rec := httptest.NewRecorder()
+	svc.handleModels(rec, httptest.NewRequest(http.MethodGet, "/v1/local-media/status?scope=ocr", nil))
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || len(payload) != 1 || payload["ocr"] == nil {
+		t.Fatalf("expected only OCR status, got %d fields, err=%v", len(payload), err)
+	}
+}

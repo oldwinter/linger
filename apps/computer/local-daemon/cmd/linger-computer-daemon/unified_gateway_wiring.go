@@ -844,7 +844,7 @@ func (a *ocrGatewayAdapter) ListOCRModels(ctx context.Context) []unifiedgateway.
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint+"/v1/local-media/status", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint+"/v1/local-media/status?scope=ocr", nil)
 	if err != nil {
 		return nil
 	}

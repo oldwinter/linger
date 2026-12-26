@@ -22,6 +22,13 @@ func (s *Service) listCatalogModels(ctx context.Context) []ModelInfo {
 // installed ASR models from SpeechProvider, TTS models from TTSProvider, and
 // local OCR models from OCRProvider.
 func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
+	return s.listModelsForID(ctx, "")
+}
+
+// A canonical match already wins over any alias. OCR is appended last and
+// deduplicated by ID, so probing its loopback endpoint cannot change that match.
+// Full listings and alias lookups still need all providers.
+func (s *Service) listModelsForID(ctx context.Context, requestedID string) []ModelInfo {
 	var out []ModelInfo
 	seen := make(map[string]struct{})
 	appendUnique := func(items []ModelInfo) {
@@ -55,7 +62,7 @@ func (s *Service) listAllModels(ctx context.Context) []ModelInfo {
 	if s.tts != nil {
 		appendUnique(s.tts.ListTTSModels(ctx))
 	}
-	if s.ocr != nil {
+	if _, known := seen[requestedID]; s.ocr != nil && !known {
 		appendUnique(s.ocr.ListOCRModels(ctx))
 	}
 	return out
@@ -102,7 +109,7 @@ func (s *Service) LoadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
+	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, id), id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
 	}
@@ -147,7 +154,7 @@ func (s *Service) UnloadModel(ctx context.Context, modelID string) error {
 	if id == "" || len(id) > maxModelIDBytes {
 		return &GatewayError{Code: "INVALID_MODEL_ID", Message: "Invalid model ID.", Status: 400}
 	}
-	model, found, ambiguous := ResolveUniqueModel(s.listAllModels(ctx), id)
+	model, found, ambiguous := ResolveUniqueModel(s.listModelsForID(ctx, id), id)
 	if ambiguous {
 		return &GatewayError{Code: "AMBIGUOUS_MODEL", Message: "Model ID matches multiple installed models.", Status: 400}
 	}
