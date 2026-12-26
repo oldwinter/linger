@@ -297,6 +297,41 @@ func TestGatewayProbeAndAirGapBlocking(t *testing.T) {
 	}
 }
 
+type icyFlushRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (w *icyFlushRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.onFlush()
+}
+
+func TestGatewayICYEventsReadyOnFirstFlush(t *testing.T) {
+	gw := &Gateway{baseCtx: t.Context(), hub: NewSessionEventHub(nil)}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v0/world-radio/icy-events?session_id=short", nil)
+	w := &icyFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	w.onFlush = func() {
+		// A short stream can finish before the connected flush returns.
+		w.onFlush = cancel
+		gw.hub.PublishICYTitle("short", ICYMetadata{StreamTitle: "Tokyo Midnight Jazz"})
+		gw.hub.ClearSession("short")
+	}
+
+	gw.handleICYEvents(w, req)
+	body := w.Body.String()
+	_, data, ok := strings.Cut(body, "event: icy_title\ndata: ")
+	if ctx.Err() != context.Canceled || !ok {
+		t.Fatalf("expected a flushed icy_title after connecting, got %q (%v)", body, ctx.Err())
+	}
+	var payload ICYTitlePayload
+	if err := json.Unmarshal([]byte(data), &payload); err != nil || payload.StreamTitle != "Tokyo Midnight Jazz" {
+		t.Fatalf("unexpected ICY title payload %q: %v", data, err)
+	}
+}
+
 func TestGatewayStreamICYDemuxSSEAndAirGapCutoff(t *testing.T) {
 	ledger := &networkactivity.Ledger{}
 	const metaInt = 32

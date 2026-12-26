@@ -451,7 +451,7 @@ function rebuildDocument(
   const normalizedTraits = assignUniqueTraitIds(nextTraits);
   const draft: ParsedTraitsDocument = {
     prefixBeforeSection: doc.prefixBeforeSection,
-    headingLine: doc.headingLine ?? EVOLVED_TRAITS_HEADING,
+    headingLine: doc.headingLine,
     traits: normalizedTraits,
     suffixAfterSection: doc.suffixAfterSection,
     contentHash: "",

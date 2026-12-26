@@ -3,6 +3,7 @@ package native
 import (
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -49,33 +50,72 @@ func (t *antigravityTurn) waitConfigOptions(sessionID string, wait time.Duration
 	}
 }
 
-func (t *antigravityTurn) hydrateSessionOptionsFromUpdates(
-	sessionID string,
-	offeredModels, offeredEfforts []string,
-	defaultModel, defaultEffort string,
-) ([]string, []string, string, string) {
-	if len(offeredModels) > 0 {
-		return offeredModels, offeredEfforts, defaultModel, defaultEffort
+// Keep the wire ID, immutable choices and applied value together across turns.
+// Older sessions without a selector accept the conventional thought_level ID.
+type antigravityEffortSelector struct {
+	id      string
+	values  []string
+	current string
+}
+
+func (s antigravityEffortSelector) refreshed(options []acpConfigOption) antigravityEffortSelector {
+	// A model switch or resume with no echoed value invalidates only the
+	// applied value. The session can still use its advertised selector.
+	s.current = ""
+	if s.id == "" {
+		s.id = "thought_level"
 	}
-	updated, ok := t.takeConfigOptions(sessionID)
+	if opt := antigravityConfigOption(options, "thought_level"); opt != nil {
+		if strings.TrimSpace(opt.ID) != "" && opt.ID != s.id {
+			s.id, s.values = opt.ID, nil
+		}
+		if values := opt.offeredValues(); len(values) > 0 {
+			s.values = values
+		}
+		s.current = opt.CurrentValue
+	}
+	return s
+}
+
+func (t *antigravityTurn) initialSessionOptions(session acpSession) (models, pairs []string, defaultModel string, effort antigravityEffortSelector) {
+	models, pairs = antigravitySessionModels(session)
+	defaultModel = acpConfigValue(session.ConfigOptions, "model")
+	effort = effort.refreshed(session.ConfigOptions)
+	if len(models) > 0 && len(effort.values) > 0 {
+		return models, pairs, defaultModel, effort
+	}
+	updated, ok := t.takeConfigOptions(session.SessionID)
 	if !ok {
-		return offeredModels, offeredEfforts, defaultModel, defaultEffort
+		return models, pairs, defaultModel, effort
 	}
-	if updatedModels := antigravityConfigOptionValues(updated, "model"); len(updatedModels) > 0 {
-		offeredModels = updatedModels
+	if len(models) == 0 {
+		models = antigravityConfigOptionValues(updated, "model")
 		if defaultModel == "" {
 			defaultModel = acpConfigValue(updated, "model")
 		}
 	}
-	if len(offeredEfforts) == 0 {
-		if updatedEfforts := antigravityConfigOptionValues(updated, "thought_level"); len(updatedEfforts) > 0 {
-			offeredEfforts = updatedEfforts
-			if defaultEffort == "" {
-				defaultEffort = acpConfigValue(updated, "thought_level")
-			}
+	if len(effort.values) == 0 {
+		if next := effort.refreshed(updated); len(next.values) > 0 || next.id != effort.id {
+			effort = next
 		}
 	}
-	return offeredModels, offeredEfforts, defaultModel, defaultEffort
+	return models, pairs, defaultModel, effort
+}
+
+func (t *antigravityTurn) configureEffort(started time.Time, sessionID string, effort antigravityEffortSelector, target string, explicit bool) *Outcome {
+	if explicit && len(effort.values) > 0 && !slices.Contains(effort.values, target) {
+		out := t.thinkingLevelNotOfferedOutcome(started, target, effort.values, "session_config", nil)
+		return &out
+	}
+	if _, err := t.configure(sessionID, effort.id, target); err != nil {
+		out := t.optionFailedOutcome(started, "thought_level", target, effort.values, nil, "", err)
+		return &out
+	}
+	t.proc.mu.Lock()
+	t.proc.effort.current = target
+	t.proc.explicitEffortSet = explicit
+	t.proc.mu.Unlock()
+	return nil
 }
 
 func (t *antigravityTurn) modelNotOfferedOutcome(

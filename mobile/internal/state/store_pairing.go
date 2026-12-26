@@ -403,6 +403,7 @@ func (s *AppStore) bestEffortRemoteUnpairInactive(ctx context.Context, host conf
 			RelaySPKIPins:         host.RelaySPKIPins,
 			RelayStaticPublicKeys: host.RelayStaticPublicKeys,
 			LANNoiseURLs:          host.LANNoiseURLs,
+			VPNNoiseURLs:          host.VPNNoiseURLs,
 			HostPublicKey:         host.HostPublicKey,
 			PhonePrivateKey:       noisePriv,
 			PreferredRoute:        host.EffectivePreferredRoute(),

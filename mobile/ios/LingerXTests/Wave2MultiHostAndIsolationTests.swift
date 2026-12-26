@@ -6,6 +6,57 @@ import XCTest
 
 @MainActor
 final class Wave2MultiHostAndIsolationTests: XCTestCase {
+    func testDifferentWorkspaceWithIdenticalProfileIDsRetiresPendingSend() throws {
+        let drafts = ScopedDraftsStore(secretStore: InMemorySecretStore(), debounceMs: 60_000)
+        let coordinator = AccountIsolationCoordinator(scopedDrafts: drafts, reviewEdits: ReviewEditsStore())
+        let host = HostProfileDTO(id: "preview_host", accountId: "account", tenantId: "tenant")
+        var core = CoreScopeDTO(activeHost: host, phase: "connected", online: true, tenantId: "tenant",
+                                identity: CurrentIdentityDTO(account: AccountRefDTO(id: "account")))
+        func key(_ core: CoreScopeDTO) throws -> String {
+            let owner = try XCTUnwrap(core.modeAccount())
+            return draftKey(target: core.draftTarget(owner: owner), roomId: "room", hostId: host.id)
+        }
+        let legacy = try key(core)
+        core.workspaceScope = "first"
+        core.workspaceGeneration = 1
+        core.workspaceVerified = true
+        let first = try key(core)
+        XCTAssertNotEqual(first, legacy)
+        let scope = core.identityScopeKey(nativeCoreActive: true)
+        coordinator.reconcile(with: scope, biometricLocked: false)
+        coordinator.cacheRoomMessages(["first-message"], roomId: "room")
+        coordinator.recordPendingApprovalState(decisionId: "request", state: "armed")
+        drafts.edit(key: first, text: "first draft")
+        let lateReceipt = drafts.beginSending(key: first)
+
+        core.workspaceScope = "second"
+        core.workspaceGeneration = 2
+        XCTAssertTrue(coordinator.reconcile(with: core.identityScopeKey(nativeCoreActive: true), biometricLocked: false))
+        XCTAssertTrue(coordinator.roomMessagesCache.isEmpty)
+        XCTAssertTrue(coordinator.pendingApprovalStates.isEmpty)
+        let second = try key(core)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(drafts.open(key: second), "")
+        drafts.edit(key: second, text: "second draft")
+        lateReceipt(true)
+        XCTAssertEqual(drafts.open(key: second), "second draft")
+
+        core.workspaceScope = "first"
+        core.workspaceGeneration = 3
+        core.workspaceVerified = false
+        core.identity = nil
+        core.online = false
+        let offline = core.identityScopeKey(nativeCoreActive: true)
+        XCTAssertEqual(scope.boundaryKey, offline.boundaryKey)
+        XCTAssertTrue(coordinator.reconcile(with: offline, biometricLocked: false))
+        XCTAssertEqual(try key(core), first)
+        XCTAssertEqual(drafts.open(key: first), "first draft")
+        drafts.beginSending(key: first)(true)
+        drafts.clearMemory()
+        XCTAssertEqual(drafts.open(key: first), "")
+        XCTAssertEqual(drafts.open(key: second), "second draft")
+    }
+
     func testCrossHostAndCrossAccountSwitchLeavesZeroResidualState() async {
         let secretStore = InMemorySecretStore()
         let coordinator = AccountIsolationCoordinator(

@@ -47,6 +47,11 @@
       "linger-production": "./dist/command-redaction.js",
       "default": "./src/command-redaction.ts"
     },
+    "./document-preview-url": {
+      "types": "./src/document-preview-url.ts",
+      "linger-production": "./dist/document-preview-url.js",
+      "default": "./src/document-preview-url.ts"
+    },
     "./executable-artifact": {
       "types": "./src/executable-artifact.ts",
       "linger-production": "./dist/executable-artifact.js",

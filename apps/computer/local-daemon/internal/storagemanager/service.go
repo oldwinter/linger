@@ -48,6 +48,10 @@ type Dependencies struct {
 	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
+	// History reclaim optional ViewStore hooks (Tier 2 safe reclaim).
+	ActiveContextKeys      func() []string
+	SharedTaskBoundTargets func(context.Context) (map[string]int, error)
+	UnlinkSharedTaskTarget func(ctx context.Context, removedTargetPath string) (UnlinkedSharedTaskLinksResult, error)
 }
 
 type inFlightScan struct {
@@ -71,8 +75,9 @@ type Service struct {
 
 	cleanupMu sync.Mutex
 
-	awMu      sync.Mutex
-	migrateMu sync.Mutex
+	awMu            sync.Mutex
+	migrateMu       sync.Mutex
+	historyPolicyMu sync.Mutex
 
 	// Unexported test hooks for deterministic fault/race injection.
 	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error

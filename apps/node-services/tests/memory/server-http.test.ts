@@ -57,6 +57,7 @@ async function startOn(host: HttpHost) {
 }
 
 const sampleParams: Readonly<Record<string, string>> = {
+  captureSessionId: `capture_${"a".repeat(24)}`,
   entryId: `memory_${"a".repeat(24)}`,
 };
 

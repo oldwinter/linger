@@ -11,6 +11,11 @@ import {
 export { hasZipSignature };
 
 import { DocumentNormalizationError } from "./document-normalizer.js";
+import {
+  decodeXmlEntitiesSafe,
+  MAX_WORKBOOK_TOTAL_CELLS,
+  resolveEffectiveSheetRange,
+} from "./document-normalizer-lingerx.js";
 
 interface WordExtractorInstance {
   extract(input: Buffer): Promise<{ getBody(): string }>;
@@ -45,21 +50,7 @@ export async function extractDocText(source: Uint8Array): Promise<string> {
 }
 
 export function decodeXmlEntities(value: string): string {
-  return value
-    .replace(/&#x([0-9a-fA-F]+);/gu, (_match, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isSafeInteger(code) ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#([0-9]+);/gu, (_match, decimal: string) => {
-      const code = Number(decimal);
-      return Number.isSafeInteger(code) ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&nbsp;/giu, " ")
-    .replace(/&quot;/gu, '"')
-    .replace(/&apos;/gu, "'")
-    .replace(/&lt;/gu, "<")
-    .replace(/&gt;/gu, ">")
-    .replace(/&amp;/gu, "&");
+  return decodeXmlEntitiesSafe(value);
 }
 
 export function escapeMarkdownTableCell(value: string): string {
@@ -110,21 +101,30 @@ export async function extractSpreadsheetMarkdown(
   try {
     const XLSX = await import("xlsx");
     const workbook = XLSX.read(source, { type: "array", cellNF: true });
+    let remainingCells = MAX_WORKBOOK_TOTAL_CELLS;
     return workbook.SheetNames.map((name) => {
       const sheet = workbook.Sheets[name]!;
-      if (!sheet["!ref"]) return "";
-      const range = XLSX.utils.decode_range(sheet["!ref"]);
-      if ((range.e.r - range.s.r + 1) * (range.e.c - range.s.c + 1) > 100_000) {
-        throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
-      }
+      const effective = resolveEffectiveSheetRange(
+        sheet,
+        XLSX.utils.decode_range,
+        XLSX.utils.encode_range,
+        XLSX.utils.decode_cell,
+        remainingCells,
+      );
+      if (!effective) return "";
+      remainingCells -= effective.cellCount;
       const rows = XLSX.utils.sheet_to_json<string[]>(sheet, {
         header: 1,
+        range: effective.range,
         raw: false,
         defval: "",
         blankrows: false,
       });
       if (!rows.length) return "";
-      const width = Math.max(...rows.map((row) => row.length));
+      let width = 0;
+      for (const row of rows) {
+        if (row.length > width) width = row.length;
+      }
       const lines = rows.map(
         (row) =>
           `| ${Array.from({ length: width }, (_, i) =>

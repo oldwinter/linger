@@ -1,5 +1,16 @@
-import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
-import { type Translate, translate } from "@/i18n/language";
+import {
+  channelDisplayName,
+  normalizeChannelProvider,
+} from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
+import type {
+  TeamHubRoomListItem,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
+import {
+  actorDisplayName,
+  agentDisplayName,
+} from "@/features/teamhub/starter-agent-text";
+import { type Translate, sourceTranslation, translate } from "@/i18n/language";
 
 import { workItemsMessages as m } from "./work-items.messages";
 
@@ -10,13 +21,75 @@ export interface WorkItemRoomOption {
   readonly label: string;
 }
 
+type WorkItemRoom = Pick<TeamHubRoomListItem, "id"> & {
+  readonly name?: string | null;
+} & Partial<Pick<TeamHubRoomListItem, "channel" | "direct_peer">>;
+
+export interface WorkItemRoomDisplayOptions {
+  readonly anotherMe?: {
+    readonly displayName?: string;
+    readonly roomId?: string;
+  };
+}
+
+function anotherMeRoomDisplayName(
+  room: WorkItemRoom,
+  options: WorkItemRoomDisplayOptions | undefined,
+  t: Translate,
+): string | undefined {
+  const anotherMeRoomId = options?.anotherMe?.roomId;
+  if (!anotherMeRoomId || room.id !== anotherMeRoomId) return undefined;
+  const configuredName = options?.anotherMe?.displayName;
+  if (configuredName?.trim()) return configuredName.trim();
+  if (room.direct_peer) {
+    const peerName = actorDisplayName(room.direct_peer, t).trim();
+    if (peerName) return peerName;
+  }
+  return "Another Me";
+}
+
+/** Returns the localized label used for a Work Item's source Room. */
+export function workItemRoomDisplayName(
+  room: WorkItemRoom,
+  t: Translate = translate,
+  options?: WorkItemRoomDisplayOptions,
+): string {
+  const anotherMeName = anotherMeRoomDisplayName(room, options, t);
+  if (anotherMeName) return anotherMeName;
+
+  if (room.direct_peer) {
+    const peerName = actorDisplayName(room.direct_peer, t).trim();
+    if (peerName) return peerName;
+  }
+
+  const name = typeof room.name === "string" ? room.name.trim() : "";
+  const provider = normalizeChannelProvider(room.channel);
+  if (provider) {
+    const sourceName = channelDisplayName(provider, sourceTranslation.t);
+    if (
+      !name ||
+      name === sourceName ||
+      (provider === "feishu" && name === "Feishu / Lark")
+    ) {
+      return channelDisplayName(provider, t);
+    }
+  }
+  return agentDisplayName(name, t).trim();
+}
+
 export function createWorkItemRoomFilterModel(
-  visibleRooms: Array<{ id: string; name: string }>,
+  visibleRooms: readonly WorkItemRoom[],
   items: TeamHubWorkItem[],
   t: Translate = translate,
+  options?: WorkItemRoomDisplayOptions,
 ) {
   const unknownRoomLabel = (id: string) => t(m.unknownRoom, { id });
-  const roomNames = new Map(visibleRooms.map((room) => [room.id, room.name]));
+  const roomNames = new Map(
+    visibleRooms.map((room) => [
+      room.id,
+      workItemRoomDisplayName(room, t, options),
+    ]),
+  );
   const originRoomIds = [
     ...new Set(
       items.flatMap((item) =>

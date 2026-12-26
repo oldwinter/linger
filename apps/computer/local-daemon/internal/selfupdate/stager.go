@@ -1,25 +1,19 @@
 package selfupdate
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
-	"github.com/simplexai-labs/linger/secguard-go/airgap"
-	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -100,8 +94,7 @@ func (s ScriptStager) client() *http.Client {
 	if s.HTTPClient != nil {
 		return s.HTTPClient
 	}
-	tr := airgap.GuardTransportInPlace(&http.Transport{Proxy: nil}, &networkactivity.Device, "updater", "app_update")
-	return &http.Client{Transport: tr}
+	return defaultUpdaterClient()
 }
 
 // Prepare downloads and verifies the app archive, then lets the installer
@@ -109,7 +102,7 @@ func (s ScriptStager) client() *http.Client {
 func (s ScriptStager) Prepare(ctx context.Context, request StageRequest) (*Prepared, error) {
 	ctx, cancel := context.WithTimeout(ctx, stageTimeout)
 	defer cancel()
-	if err := validateWebOrigin(request.WebOrigin); err != nil {
+	if err := validateStageRequest(request, false); err != nil {
 		return nil, &StageError{Stage: "verify", Err: err}
 	}
 	// Only this user can write the 0700 directory, so bash runs and the
@@ -140,6 +133,9 @@ func (s ScriptStager) Prepare(ctx context.Context, request StageRequest) (*Prepa
 // Activate runs the held installer in activate mode. It makes no network
 // requests; callers run it only after the daemon has drained.
 func (s ScriptStager) Activate(ctx context.Context, prepared *Prepared) error {
+	if prepared == nil || len(prepared.installer) == 0 {
+		return &StageError{Stage: "verify", Err: errors.New("no prepared installer to activate")}
+	}
 	ctx, cancel := context.WithTimeout(ctx, activateTimeout)
 	defer cancel()
 	directory, err := os.MkdirTemp("", "linger-computer-upgrade-")
@@ -164,40 +160,7 @@ func extractInstaller(archive string) ([]byte, error) {
 }
 
 func extractArchiveEntry(archive, targetEntry string, maxLen int64) ([]byte, error) {
-	file, err := os.Open(archive)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-	compressed, err := gzip.NewReader(file)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = compressed.Close() }()
-	reader := tar.NewReader(compressed)
-	for {
-		header, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			return nil, errors.New("app archive has no " + targetEntry)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if strings.TrimPrefix(header.Name, "./") != targetEntry {
-			continue
-		}
-		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxLen {
-			return nil, errors.New(targetEntry + " is not a regular file within the size limit")
-		}
-		data, err := io.ReadAll(io.LimitReader(reader, maxLen+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxLen {
-			return nil, errors.New(targetEntry + " exceeds size limit")
-		}
-		return data, nil
-	}
+	return extractArchiveEntryBounded(archive, targetEntry, maxLen)
 }
 
 // runInstaller writes verified installer bytes into directory, a 0700
@@ -217,12 +180,7 @@ func runInstaller(ctx context.Context, directory string, installer []byte, reque
 	command.WaitDelay = interruptGrace
 	stopResend := watchInstallerInterrupt(command)
 	defer stopResend()
-	command.Env = append(append(os.Environ(),
-		"LINGER_COMPUTER_INSTALL_STAGE_ONLY="+mode,
-		"LINGER_COMPUTER_DATA_DIR="+request.Root,
-		"LINGER_WEB_URL="+request.WebOrigin,
-		"LINGER_COMPUTER_APP_SHA256="+request.App.SHA256,
-	), environment...)
+	command.Env = buildInstallerEnv(os.Environ(), mode, request, environment...)
 	output := &tailWriter{limit: outputTailBytes}
 	command.Stdout = output
 	command.Stderr = output
