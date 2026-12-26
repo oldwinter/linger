@@ -57,12 +57,13 @@ type staticPrefixBundle struct {
 // RoomPrefixWarmupRequest holds the resolved Pi inputs for one detached
 // Layer-2 cold-Room ephemeral prefix warm-up turn.
 type RoomPrefixWarmupRequest struct {
-	Model        string
-	Effort       string
-	Engine       string
-	WorkingDir   string
-	SkillsDir    string
-	SystemPrompt string
+	Model         string
+	Effort        string
+	Engine        string
+	ContextWindow int
+	WorkingDir    string
+	SkillsDir     string
+	SystemPrompt  string
 }
 
 // PrefixWarmupRunner fetches deployment-level static system-prompt prefixes
@@ -89,6 +90,7 @@ type PrefixWarmupRunner struct {
 	ProbeEffortMeta      func(ctx context.Context, target localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta
 	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
 	RunRoomWarmup        func(ctx context.Context, profile native.Profile, opts native.PiPrefixWarmupOptions, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) (int, error)
+	RunOMLXRoomWarmup    func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error)
 }
 
 // Warmup fetches the deployment's static prefix bundle and runs one-shot
@@ -449,6 +451,44 @@ func (r *PrefixWarmupRunner) WarmupRoomPrefix(ctx context.Context, req RoomPrefi
 		WindowsGitBashPath:  activeGitBashPath,
 		LocalEngine:         req.Engine,
 	}
+	if native.IsOMLXLocalEngine(req.Engine) {
+		runOMLX := r.RunOMLXRoomWarmup
+		if runOMLX == nil {
+			runOMLX = native.WarmupPiOMLXPrefixWithResult
+		}
+		prompts := []string{""}
+		forkedGDN := localmodels.IsOMLXHybridGDNModel(req.Model)
+		if forkedGDN {
+			prompts = []string{"a", "b"}
+		}
+		warmedTokens := 0
+		for _, userPrompt := range prompts {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			entryProfile := profile
+			entryProfile.TaskID = "room-prefix-warmup"
+			omlxOpts := native.PiOMLXWarmupOptions{
+				ContextWindow:      req.ContextWindow,
+				DisableMicroPrefix: r.DisableMicroPrefix,
+				Effort:             req.Effort,
+				ScratchDir:         scratchDir,
+				SkillsDir:          req.SkillsDir,
+			}
+			if forkedGDN {
+				entryProfile.TaskID += ":" + userPrompt
+				omlxOpts.Prompt = userPrompt
+			}
+			tokens, err := runOMLX(ctx, entryProfile, req.WorkingDir, instructionsPath, req.Model, mcpConfig, omlxOpts)
+			if err != nil {
+				return 0, err
+			}
+			if tokens > warmedTokens {
+				warmedTokens = tokens
+			}
+		}
+		return warmedTokens, nil
+	}
 	pin := native.StrataPinSpec{
 		Name:                 "linger-room-ephemeral",
 		PrefillOnly:          true,
@@ -456,9 +496,11 @@ func (r *PrefixWarmupRunner) WarmupRoomPrefix(ctx context.Context, req RoomPrefi
 		RequireTransactional: true,
 	}
 	opts := native.PiPrefixWarmupOptions{
-		ScratchDir: scratchDir,
-		WorkDir:    req.WorkingDir,
-		SkillsDir:  req.SkillsDir,
+		ScratchDir:         scratchDir,
+		WorkDir:            req.WorkingDir,
+		SkillsDir:          req.SkillsDir,
+		ContextWindow:      req.ContextWindow,
+		DisableMicroPrefix: r.DisableMicroPrefix,
 	}
 	run := r.RunRoomWarmup
 	if run == nil {

@@ -166,15 +166,30 @@ func daemonStaticGuidesForOptions(hostAccess, runtimeType, goos string, serviceC
 	return guides
 }
 
+func assembleStaticSystemPromptSection(staticPart string, daemonStaticGuides []string) string {
+	return joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
+}
+
 // AssembleWarmupSystemPrompt combines a static system-prompt prefix from
 // Agent Service with the Daemon's static guides and terminates them with
 // StaticPrefixEndMarker so PolyStrata pins the exact byte prefix of real Runs.
 func AssembleWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
-	staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
+	staticSection := assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)
 	if staticSection == "" {
 		return ""
 	}
 	return staticSection + "\n\n" + StaticPrefixEndMarker
+}
+
+// AssembleOMLXWarmupSystemPrompt combines a static system-prompt prefix from
+// Agent Service with the Daemon's static guides without appending
+// StaticPrefixEndMarker so oMLX materializes its KV / GDN boundary on the exact
+// static byte slice emitted by assembleResolvedInstructions for live Runs.
+func AssembleOMLXWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
+	if before, _, hasMarker := strings.Cut(staticPart, StaticPrefixEndMarker); hasMarker {
+		staticPart = before
+	}
+	return assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)
 }
 
 func shellToolGuide(runtimeType, goos string, teamHubCLI, windowsGitBash bool) string {
