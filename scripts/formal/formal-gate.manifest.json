@@ -40,6 +40,8 @@
       "skill": ".agents/skills/document-durability",
       "script": ".agents/skills/document-durability/scripts/check.mjs",
       "config": ".agents/skills/document-durability/DocumentDurability.cfg",
+      "mutations": ".agents/skills/document-durability/mutations.json",
+      "runMutationsInDefaultGate": true,
       "expectedChecks": [
         "NoDeadlock",
         "CommittedEditsPreserved",
@@ -51,6 +53,8 @@
       "skill": ".agents/skills/runner-operation-lifecycle",
       "script": ".agents/skills/runner-operation-lifecycle/scripts/check.mjs",
       "config": ".agents/skills/runner-operation-lifecycle/RunnerOperationLifecycle.cfg",
+      "mutations": ".agents/skills/runner-operation-lifecycle/mutations.json",
+      "runMutationsInDefaultGate": false,
       "expectedChecks": [
         "NoDeadlock",
         "LeaseCountersConsistent",

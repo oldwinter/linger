@@ -1,26 +1,58 @@
 # Formal verification gate
 
-Run the repository-owned gate with `pnpm formal:check`.
+Run the repository-owned gate with `pnpm formal:check` (or `make check-formal`).
+Run the full non-vacuity mutation suite across all TLC models with
+`node scripts/formal/formal-gate.mjs --mutate` (or `make check-formal-mutate`).
 
-The gate runs two layers. The TLC scripts cover Document Durability and Runner
-Operation Lifecycle. Five repo-owned TLA-ts models cover host pressure
-cooldown and progress, T029 cooldown recovery, tenant library drops, retry
-dismissal. Every child must exit
-successfully, report the pinned
-checker version, report a non-empty state graph, and finish with no queued
-states. Skipped exports and incomplete coverage markers fail the gate.
+## Architecture
 
-Both layers use deterministic breadth-first exploration. TLC runs in the
-existing skill scripts. TLA-ts runs with `-noTE`, seed `20261219`, and
-fingerprint polynomial `29`. The TLA-ts models are small behavioral abstractions.
-Browser,
-network, database, and real service behavior remains covered by the focused
-tests and integration suites.
+The gate runs two layers with bounded parallelism (`Math.min(3, os.availableParallelism())`):
 
-The manifest pins TLC 1.7.4 and TLA-ts 0.0.22. The root workspace explicitly
-allows this exact TLA-ts release through the existing minimum-release-age
-exception because the formal gate depends on the current model-checker release.
+1. **Shared strict TLC runner** ([tlc-rules.mjs](./tlc-rules.mjs) + [tlc-runner.mjs](./tlc-runner.mjs)):
+   - Thin skill entrypoints under `.agents/skills/document-durability/scripts/check.mjs`
+     and `.agents/skills/runner-operation-lifecycle/scripts/check.mjs` delegate to
+     `tlc-runner.mjs` with pinned TLC v1.7.4 (`tla2tools.jar`, SHA-256 verified,
+     cached under `~/.cache/linger-formal-verification/`) and a private
+     `java.io.tmpdir` per invocation.
+   - Runs a **single-pass combined BFS** per model (`CHECK_DEADLOCK TRUE` plus
+     every `INVARIANT` and `PROPERTY` in `.cfg`, with `-coverage 0`). If a
+     counterexample occurs, the runner automatically falls back to per-check
+     isolation runs so every violated check prints its own `FAIL` and compact
+     state-diff trace.
+   - **Fail-closed 4-way verdicts** (`PASS` | `COUNTEREXAMPLE` | `UNCHECKED` | `ERROR`):
+     `PASS` requires the exact TLC completion line, parsed state counts with
+     `distinct >= 1` and `leftOnQueue === 0`, exit code `0`, zero hard error
+     lines or SANY parse errors, no simulation (`-simulate`) or depth-first
+     (`-dfid`) modes, no symmetry/constraint liveness soundness gaps, and a
+     non-empty config. Any shortfall exits `2` (`UNCHECKED` or `ERROR`).
+   - **Action-reachability gate**: parses TLC `-coverage 0` action hit counts
+     and fails closed if any unlisted top-level action has `0` transition hits.
+   - **Declarative non-vacuity mutations** (`mutations.json`): supports
+     `--counterexample` (default counterexample check) and `--mutate` (runs all
+     mutations in isolated temp copies and requires each to produce
+     `COUNTEREXAMPLE` on its exact expected violation). Default
+     `pnpm formal:check` also runs the fast `document-durability` mutation suite.
+2. **TLA-ts models**: Five repo-owned TLA-ts models cover host pressure
+   cooldown and progress, T029 cooldown recovery, tenant library drops, and
+   retry dismissal using `-noTE`, `-frame`, seed `20261219`, and fingerprint
+   polynomial `29`.
 
-The output includes checker versions, seeds, distinct and generated state
-counts, and a JSON report. Set `FORMAL_GATE_REPORT=path/to/report.json` or pass
-`--report path/to/report.json` to retain the report as a CI artifact.
+## Review Rubric & Attribution
+
+- Use [ATTACKING_RUBRIC.md](./ATTACKING_RUBRIC.md) for self-audits and blind
+  reviews of formal specs and diffs.
+- See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for MIT / Apache-2.0
+  methodology provenance and out-of-process verifier notices.
+
+## Manifest & Reports
+
+The manifest ([formal-gate.manifest.json](./formal-gate.manifest.json)) pins
+TLC `1.7.4` and TLA-ts `0.0.22`. The root workspace explicitly allows this exact
+TLA-ts release through the existing minimum-release-age exception because the
+formal gate depends on the current model-checker release.
+
+Output includes checker versions, seeds, distinct and generated state counts,
+queue emptiness (`left=0`), action coverage, mutation results, and a
+backward-compatible `FORMAL_GATE_REPORT` JSON line. Set
+`FORMAL_GATE_REPORT=path/to/report.json` or pass `--report path/to/report.json`
+to retain the report as a CI artifact.
