@@ -518,6 +518,7 @@ export function RoutineListRow({
                     ? "text-foreground hover:text-foreground/80"
                     : "text-muted-foreground hover:text-foreground",
                 )}
+                data-voice-readonly=""
                 onClick={() => setExpanded((current) => !current)}
                 title={
                   isSimple && !expanded
@@ -705,6 +706,7 @@ export function RoutineListRow({
                 <Link
                   aria-label={t(m.openSourceRoom, { name: context.roomName })}
                   className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:max-w-56"
+                  data-voice-readonly=""
                   to={roomChatHref}
                 >
                   <CompactRoomAvatar
@@ -833,6 +835,7 @@ export function RoutineListRow({
                 )}
                 className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-voice-close={expanded || undefined}
+                data-voice-readonly=""
                 onClick={() => setExpanded((current) => !current)}
                 title={t(expanded ? m.collapseAction : m.inspectAction)}
                 type="button"
@@ -847,6 +850,7 @@ export function RoutineListRow({
                 aria-label={actionLabel(t(rm.historyAction))}
                 className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-testid={`global-routine-history-${routine.id}`}
+                data-voice-readonly=""
                 onClick={() => onOpenHistory(routine)}
                 title={t(rm.historyAction)}
                 type="button"
@@ -884,6 +888,7 @@ export function RoutineListRow({
                 <button
                   aria-label={actionLabel(t(m.editAction))}
                   className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
+                  data-voice-readonly=""
                   disabled={deleting}
                   onClick={() => onEdit(routine)}
                   title={t(m.editAction)}
@@ -1322,6 +1327,7 @@ export function RoutineListRow({
             )}
             <Link
               className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-readonly=""
               title={t(m.openSourceRoom, { name: context.roomName })}
               to={roomChatHref}
             >
