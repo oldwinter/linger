@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 )
@@ -12,8 +13,15 @@ import (
 type piiRule struct {
 	name        string
 	pattern     *regexp.Regexp
+	findSpans   func(text string) [][2]int
 	replacement string
 }
+
+var (
+	webURLPattern          = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftps?)://[^\s"'` + "`" + `<>)\],;]+`)
+	windowsHostPathPattern = regexp.MustCompile(`(?i)(?:file://[^/\s"'` + "`" + `<>)\],;]*/*)?[a-z]:[\\/]+users[\\/]+[a-z0-9._-]+(?:[\\/]+[^\s"'` + "`" + `<>)\],;\\/]+)*[\\/]*`)
+	unixHostPathPattern    = regexp.MustCompile(`(?i)(?:file://[^/\s"'` + "`" + `<>)\],;]*)?(?:/+(?:users|home))/+[a-z0-9._-]+(?:/+[^\s"'` + "`" + `<>)\],;/]+)*/*`)
+)
 
 // Extra LingerPack-specific redaction rules layered cleanly on top of
 // agentpackage.RedactFiles / agentpackage.ScanContent to strip host paths,
@@ -25,13 +33,15 @@ var lingerPackPIIRules = []piiRule{
 		replacement: "[REDACTED:linger_internal_token]",
 	},
 	{
-		name:        "host_path_unix",
-		pattern:     regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s"'` + "`" + `<>)\],;]+)*`),
+		// Evaluate Windows paths before Unix paths so slash-normalized drive
+		// paths like c:/users/alice/.env redact the drive prefix too.
+		name:        "host_path_windows",
+		findSpans:   findWindowsHostPathSpans,
 		replacement: "[REDACTED:host_path]",
 	},
 	{
-		name:        "host_path_windows",
-		pattern:     regexp.MustCompile(`[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\[^\s"'` + "`" + `<>)\],;]+)*`),
+		name:        "host_path_unix",
+		findSpans:   findUnixHostPathSpans,
 		replacement: "[REDACTED:host_path]",
 	},
 	{
@@ -49,6 +59,147 @@ var lingerPackPIIRules = []piiRule{
 		pattern:     regexp.MustCompile(`\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b`),
 		replacement: "[REDACTED:private_ip]",
 	},
+}
+
+func (r piiRule) matchSpans(text string) [][2]int {
+	if r.findSpans != nil {
+		return r.findSpans(text)
+	}
+	raw := r.pattern.FindAllStringIndex(text, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	spans := make([][2]int, len(raw))
+	for i, loc := range raw {
+		spans[i] = [2]int{loc[0], loc[1]}
+	}
+	return spans
+}
+
+func replaceSpans(text string, spans [][2]int, replacement string) string {
+	var sb strings.Builder
+	sb.Grow(len(text))
+	cursor := 0
+	for _, sp := range spans {
+		if sp[0] < cursor {
+			continue
+		}
+		sb.WriteString(text[cursor:sp[0]])
+		sb.WriteString(replacement)
+		cursor = sp[1]
+	}
+	sb.WriteString(text[cursor:])
+	return sb.String()
+}
+
+func findWindowsHostPathSpans(text string) [][2]int {
+	raw := windowsHostPathPattern.FindAllStringIndex(text, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	spans := make([][2]int, 0, len(raw))
+	for _, loc := range raw {
+		start, end := loc[0], loc[1]
+		if hasFileSchemePrefix(text[start:end]) {
+			if start > 0 && isASCIILetterOrDigit(text[start-1]) {
+				continue
+			}
+			spans = append(spans, [2]int{start, end})
+			continue
+		}
+		if start > 0 && isWindowsDriveBoundaryBlocker(text[start-1]) {
+			continue
+		}
+		spans = append(spans, [2]int{start, end})
+	}
+	return spans
+}
+
+func findUnixHostPathSpans(text string) [][2]int {
+	raw := unixHostPathPattern.FindAllStringIndex(text, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	var webSpans [][]int
+	webSpansComputed := false
+	spans := make([][2]int, 0, len(raw))
+	for _, loc := range raw {
+		start, end := loc[0], loc[1]
+		match := text[start:end]
+		if hasFileSchemePrefix(match) {
+			if start > 0 && isASCIILetterOrDigit(text[start-1]) {
+				continue
+			}
+			spans = append(spans, [2]int{start, end})
+			continue
+		}
+		if !webSpansComputed {
+			webSpans = webURLPattern.FindAllStringIndex(text, -1)
+			webSpansComputed = true
+		}
+		if offsetInSpans(start, webSpans) {
+			continue
+		}
+		if start > 0 {
+			prev := text[start-1]
+			if isUnixPathContinuationByte(prev) {
+				continue
+			}
+			// Skip non-file URL authorities like ssh://users/alice or redis://home/0
+			// where "users"/"home" is the host rather than a local filesystem path.
+			if prev == ':' && strings.HasPrefix(match, "//") {
+				continue
+			}
+			// Defer c:/users/... to host_path_windows so ScanPack does not emit a
+			// duplicate host_path_unix finding for Windows drive paths.
+			if prev == ':' && hasUsersPathPrefix(match) && isWindowsDrivePrefix(text, start) {
+				continue
+			}
+		}
+		spans = append(spans, [2]int{start, end})
+	}
+	return spans
+}
+
+func hasFileSchemePrefix(s string) bool {
+	return len(s) >= len("file://") && strings.EqualFold(s[:len("file://")], "file://")
+}
+
+func hasUsersPathPrefix(s string) bool {
+	trimmed := strings.TrimLeft(s, "/")
+	return len(trimmed) >= len("users/") && strings.EqualFold(trimmed[:len("users/")], "users/")
+}
+
+func offsetInSpans(offset int, spans [][]int) bool {
+	for _, sp := range spans {
+		if offset >= sp[0] && offset < sp[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIILetterOrDigit(b byte) bool {
+	return isASCIILetter(b) || (b >= '0' && b <= '9')
+}
+
+func isWindowsDriveBoundaryBlocker(b byte) bool {
+	return isASCIILetterOrDigit(b) || b == '.' || b == '_' || b == '-'
+}
+
+func isUnixPathContinuationByte(b byte) bool {
+	return isWindowsDriveBoundaryBlocker(b) || b == '/' || b == '\\'
+}
+
+func isWindowsDrivePrefix(text string, slashIdx int) bool {
+	if slashIdx < 2 || text[slashIdx-1] != ':' || !isASCIILetter(text[slashIdx-2]) {
+		return false
+	}
+	return slashIdx == 2 || !isWindowsDriveBoundaryBlocker(text[slashIdx-3])
 }
 
 // RedactionEntry summarizes sanitized spans in one declarative field without
@@ -155,13 +306,13 @@ func redactFieldString(fieldPath, value string) (string, RedactionEntry) {
 	// Stage 2: LingerPack-specific host paths, emails, private hosts/IPs, and
 	// internal daemon/gateway context tokens.
 	for _, rule := range lingerPackPIIRules {
-		matches := rule.pattern.FindAllStringIndex(cur, -1)
-		if len(matches) == 0 {
+		spans := rule.matchSpans(cur)
+		if len(spans) == 0 {
 			continue
 		}
-		cur = rule.pattern.ReplaceAllString(cur, rule.replacement)
+		cur = replaceSpans(cur, spans, rule.replacement)
 		ruleSet[rule.name] = struct{}{}
-		totalCount += len(matches)
+		totalCount += len(spans)
 	}
 
 	rules := make([]string, 0, len(ruleSet))
@@ -195,7 +346,7 @@ func ScanPack(pack Pack) []ResidualFinding {
 			})
 		}
 		for _, rule := range lingerPackPIIRules {
-			if rule.pattern.MatchString(value) {
+			if len(rule.matchSpans(value)) > 0 {
 				findings = append(findings, ResidualFinding{
 					FieldPath: fieldPath,
 					Rule:      rule.name,
@@ -265,7 +416,7 @@ func ScanPackJSON(raw []byte) []ResidualFinding {
 		})
 	}
 	for _, rule := range lingerPackPIIRules {
-		if rule.pattern.MatchString(text) {
+		if len(rule.matchSpans(text)) > 0 {
 			findings = append(findings, ResidualFinding{
 				FieldPath: "pack.lingerpack.json",
 				Rule:      rule.name,
