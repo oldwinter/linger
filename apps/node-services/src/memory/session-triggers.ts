@@ -30,6 +30,7 @@ import { writeMemoryLog } from "./run-telemetry.js";
 import type { AnotherMeSubject } from "./types.js";
 
 export const ROOM_IDLE_MS = 10 * 60_000;
+const DISCOVERY_WINDOW_MS = 48 * 3_600_000;
 const MAX_QUEUED_TARGETS = 4;
 const MAX_INFLIGHT_TARGETS = 16;
 /** A version that fails this many runs is skipped until new activity. */
@@ -82,6 +83,15 @@ export type EnqueueRecordingOutcome = "enqueued" | "running" | "ready";
 export class SessionTriggerMonitor {
   readonly #pending = new Map<string, PendingSessionTrigger>();
   readonly #running = new Map<string, Promise<void>>();
+  readonly #checkFailures = new Map<
+    string,
+    {
+      version: string;
+      attempts: number;
+      firstFailedAt: number;
+      exhausted: boolean;
+    }
+  >();
   readonly #keyLane = createSubjectLane();
   onRecordingTitleChanged?: (source: RawSource) => void;
   #loaded = false;
@@ -107,22 +117,30 @@ export class SessionTriggerMonitor {
 
   async poll(now: Date): Promise<void> {
     await this.#load(now);
-    const since = new Date(
-      sessionTriggerScanSince(
-        {
-          activatedAt: this.#activatedAt!,
-          ...(this.#scannedAt ? { scannedAt: this.#scannedAt } : {}),
-        },
-        now,
-      ),
-    ).toISOString();
+    const sinceMs = sessionTriggerScanSince(
+      {
+        activatedAt: this.#activatedAt!,
+        ...(this.#scannedAt ? { scannedAt: this.#scannedAt } : {}),
+      },
+      now,
+    );
+    const since = new Date(sinceMs).toISOString();
     const candidates = await this.loadTargets(now, since);
     let scannedThrough = now.getTime();
+    const seenKeys = new Set<string>();
     for (const { recording, ...target } of candidates) {
       validateTarget(target);
       const key = sessionTriggerTargetKey(target);
+      seenKeys.add(key);
       await this.#keyLane(key, async () => {
         if (this.#running.has(key)) return;
+        const failedCheck = this.#checkFailures.get(key);
+        if (
+          failedCheck &&
+          failedCheck.version === target.version &&
+          failedCheck.exhausted
+        )
+          return;
         const existing = this.#pending.get(key);
         let processedVersion: string | undefined;
         try {
@@ -133,17 +151,40 @@ export class SessionTriggerMonitor {
             );
           else if (await isSessionTargetProcessed(this.dataRoot, target))
             processedVersion = target.version;
+          this.#checkFailures.delete(key);
         } catch (error) {
-          // Both discovery queries include the lower bound. Revisit the earliest
-          // failed check without holding up other targets. A private question can
-          // surface a recording older than this scan, so never widen it past since.
-          scannedThrough = Math.min(
-            scannedThrough,
-            Math.max(Date.parse(since), Date.parse(target.messageCreatedAt)),
-          );
+          const previous = this.#checkFailures.get(key);
+          const sameVersion = previous && previous.version === target.version;
+          const attempts = sameVersion ? previous.attempts + 1 : 1;
+          const firstFailedAt = sameVersion
+            ? previous.firstFailedAt
+            : now.getTime();
+          const exhausted =
+            attempts >= MAX_SESSION_TRIGGER_ATTEMPTS ||
+            now.getTime() - firstFailedAt >= DISCOVERY_WINDOW_MS;
+          this.#checkFailures.set(key, {
+            version: target.version,
+            attempts,
+            firstFailedAt,
+            exhausted,
+          });
+          if (!exhausted) {
+            // Both discovery queries include the lower bound. Revisit the earliest
+            // failed check without holding up other targets. A private question can
+            // surface a recording older than this scan, so never widen it past since.
+            scannedThrough = Math.min(
+              scannedThrough,
+              Math.max(sinceMs, Date.parse(target.messageCreatedAt)),
+            );
+          }
           writeMemoryLog(
             "memory.session_trigger_check_failed",
-            { source: key, error },
+            {
+              source: key,
+              attempts,
+              ...(exhausted ? { watermark_released: true } : {}),
+              error,
+            },
             "ERROR",
           );
           return;
@@ -195,6 +236,9 @@ export class SessionTriggerMonitor {
           this.#pending.set(key, pending);
         }
       });
+    }
+    for (const key of this.#checkFailures.keys()) {
+      if (!seenKeys.has(key)) this.#checkFailures.delete(key);
     }
     // A committed recording can remain in flight for the whole duration of
     // an older Wiki refresh. Keep its durable claim, but free the collection
@@ -292,6 +336,7 @@ export class SessionTriggerMonitor {
       };
       await this.store.savePending(key, pending);
       this.#pending.set(key, pending);
+      this.#checkFailures.delete(key);
       return "enqueued";
     });
   }
@@ -483,7 +528,10 @@ export function sessionTriggerScanSince(
 ): number {
   const activated = Date.parse(cursor.activatedAt);
   const scanned = Date.parse(cursor.scannedAt ?? cursor.activatedAt);
-  return Math.max(activated, Math.min(now.getTime() - 48 * 3_600_000, scanned));
+  return Math.max(
+    activated,
+    Math.min(now.getTime() - DISCOVERY_WINDOW_MS, scanned),
+  );
 }
 
 export async function isSessionTargetProcessed(
