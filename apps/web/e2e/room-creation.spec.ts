@@ -390,13 +390,11 @@ test("shares a frozen Room conversation with an anonymous reader and revokes acc
     await alice.page
       .getByRole("button", { name: "Share", exact: true })
       .click();
-    await dialog.getByRole("button", { name: "Revoke", exact: true }).click();
+    await dialog.getByRole("button", { name: /^Revoke\b/ }).click();
     await expect(
       dialog.getByText("Revoking permanently disables this shared link."),
     ).toBeVisible();
-    await dialog
-      .getByRole("button", { name: "Confirm revoke", exact: true })
-      .click();
+    await dialog.getByRole("button", { name: /^Confirm revoke\b/ }).click();
     await expect(dialog.getByText("Revoked", { exact: true })).toBeVisible();
     await viewer.reload();
     await expect(viewer.getByRole("alert")).toContainText(
