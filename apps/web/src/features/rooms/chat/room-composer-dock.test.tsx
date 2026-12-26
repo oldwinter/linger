@@ -492,6 +492,66 @@ describe("RoomComposerDock empty-catalog diagnostic localization", () => {
     );
   });
 
+  it("recovers Retry loading state cleanly when Promise.all([agentDirectory, agentAvailability]) rejects without unhandled rejections", async () => {
+    await setLanguage("zh-CN");
+    const { agent, room } = createAntigravityFixtures();
+    const state = projectDirectPeerState(
+      room,
+      [agent],
+      [
+        makeSnapshot({
+          error_code: "RUNTIME_PROXY_UNREACHABLE",
+          message: "Antigravity local proxy unreachable",
+        }),
+      ],
+    );
+
+    let rejectAvailability!: (reason?: unknown) => void;
+    const refetchDirectory = vi.fn(() => Promise.resolve({ data: [] }));
+    const refetchAvailability = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAvailability = reject;
+        }),
+    );
+    const onRetry = vi.fn(() =>
+      Promise.all([refetchDirectory(), refetchAvailability()]),
+    );
+
+    render(
+      <MemoryRouter>
+        <RoomComposerDock onRetry={onRetry} state={state}>
+          <div>Composer slot</div>
+        </RoomComposerDock>
+      </MemoryRouter>,
+    );
+
+    const retryBtn = screen.getByTestId("runtime-diagnostic-retry-button");
+    fireEvent.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(refetchDirectory).toHaveBeenCalledTimes(1);
+    expect(refetchAvailability).toHaveBeenCalledTimes(1);
+    expect(retryBtn).toBeDisabled();
+
+    // Duplicate click while Promise.all is pending is blocked.
+    fireEvent.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // Rejecting availability refetch must NOT stick the button in loading state.
+    rejectAvailability(new Error("transient network error"));
+    await waitFor(() => expect(retryBtn).not.toBeDisabled());
+    expect(retryBtn).not.toHaveAttribute("aria-busy");
+    expect(retryBtn).toHaveTextContent(zhDiag.retryAction);
+
+    // Subsequent retry works normally after rejection recovery.
+    refetchAvailability.mockImplementationOnce(() => Promise.resolve());
+    fireEvent.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+    expect(refetchDirectory).toHaveBeenCalledTimes(2);
+    expect(refetchAvailability).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(retryBtn).not.toBeDisabled());
+  });
+
   it("renders non-blocking dismissible warning notice for LKG stale state while keeping composer unblocked", async () => {
     await setLanguage("zh-CN");
     const { agent, room } = createAntigravityFixtures();

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -427,11 +428,31 @@ func isLoopbackProxyAlive(ctx context.Context, hostPort string) bool {
 	return alive
 }
 
+func lookupEnvFold(source map[string]string, name string) string {
+	if value, ok := source[name]; ok && value != "" {
+		return value
+	}
+	for key, value := range source {
+		if strings.EqualFold(key, name) && value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 // RuntimeProxyEnvironment returns Desktop's short-lived proxy overrides for
 // runtime children. Dynamic Desktop Bridge overrides take precedence over
 // startup LINGER_RUNTIME_*_PROXY environment variables. Detached jobs and
 // daemon HTTP clients must not inherit them.
 func RuntimeProxyEnvironment() map[string]string {
+	return RuntimeProxyEnvironmentFromEnv(nil)
+}
+
+// RuntimeProxyEnvironmentFromEnv returns Desktop's short-lived proxy overrides
+// for runtime children. Dynamic Desktop Bridge overrides take precedence over
+// LINGER_RUNTIME_*_PROXY values read from source (or os.Getenv when source is
+// nil).
+func RuntimeProxyEnvironmentFromEnv(source map[string]string) map[string]string {
 	overrides := make(map[string]string)
 	if active := runtimeProxyOverride.Load(); active != nil {
 		if active.HTTPSProxy != "" {
@@ -445,13 +466,19 @@ func RuntimeProxyEnvironment() map[string]string {
 		}
 		return overrides
 	}
-	if proxy := os.Getenv("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
+	lookup := os.Getenv
+	if source != nil {
+		lookup = func(key string) string {
+			return lookupEnvFold(source, key)
+		}
+	}
+	if proxy := lookup("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
 		overrides["HTTPS_PROXY"] = proxy
 	}
-	if proxy := os.Getenv("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
+	if proxy := lookup("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
 		overrides["HTTP_PROXY"] = proxy
 	}
-	if noProxy := os.Getenv("LINGER_RUNTIME_NO_PROXY"); noProxy != "" {
+	if noProxy := lookup("LINGER_RUNTIME_NO_PROXY"); noProxy != "" {
 		overrides["NO_PROXY"] = noProxy
 	}
 	return overrides
@@ -461,7 +488,18 @@ func RuntimeProxyEnvironment() map[string]string {
 // any dead loopback proxy (ECONNREFUSED) stripped so a closed Desktop relay
 // listener is never injected into runtime subprocesses.
 func ResolveHealthyRuntimeProxyEnvironment(ctx context.Context) map[string]string {
-	overrides := RuntimeProxyEnvironment()
+	overrides, _ := ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx, nil)
+	return overrides
+}
+
+// ResolveHealthyRuntimeProxyEnvironmentWithReport resolves runtime proxy
+// overrides from Desktop Bridge or source (falling back to process env when
+// source is nil), strips any dead loopback proxy (ECONNREFUSED), and returns
+// both the surviving proxy map and the deduplicated sorted list of stripped
+// loopback host:port targets.
+func ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx context.Context, source map[string]string) (map[string]string, []string) {
+	overrides := RuntimeProxyEnvironmentFromEnv(source)
+	var stripped []string
 	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY"} {
 		proxy := overrides[key]
 		hostPort, isLoopback := IsLoopbackProxyURL(proxy)
@@ -474,19 +512,30 @@ func ResolveHealthyRuntimeProxyEnvironment(ctx context.Context) map[string]strin
 				"proxy_host", hostPort,
 			)
 			delete(overrides, key)
+			if !slices.Contains(stripped, hostPort) {
+				stripped = append(stripped, hostPort)
+			}
 		}
 	}
-	return overrides
+	slices.Sort(stripped)
+	return overrides, stripped
 }
 
 // StripDeadLoopbackProxyFromEnv removes any dead loopback proxy entries
 // (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, case-insensitive) from env and reports
 // whether any entry was removed.
 func StripDeadLoopbackProxyFromEnv(ctx context.Context, env map[string]string) bool {
+	return len(StripDeadLoopbackProxyFromEnvWithReport(ctx, env)) > 0
+}
+
+// StripDeadLoopbackProxyFromEnvWithReport removes any dead loopback proxy
+// entries (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, case-insensitive) from env and
+// returns the deduplicated sorted list of stripped loopback host:port targets.
+func StripDeadLoopbackProxyFromEnvWithReport(ctx context.Context, env map[string]string) []string {
 	if len(env) == 0 {
-		return false
+		return nil
 	}
-	removed := false
+	var stripped []string
 	for key, val := range env {
 		upper := strings.ToUpper(key)
 		if upper != "HTTPS_PROXY" && upper != "HTTP_PROXY" && upper != "ALL_PROXY" {
@@ -502,8 +551,11 @@ func StripDeadLoopbackProxyFromEnv(ctx context.Context, env map[string]string) b
 				"proxy_host", hostPort,
 			)
 			delete(env, key)
-			removed = true
+			if !slices.Contains(stripped, hostPort) {
+				stripped = append(stripped, hostPort)
+			}
 		}
 	}
-	return removed
+	slices.Sort(stripped)
+	return stripped
 }

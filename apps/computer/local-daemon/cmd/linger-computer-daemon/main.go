@@ -48,6 +48,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/selfupdate"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 func main() {
@@ -1410,6 +1411,10 @@ func run(args []string) (resultErr error) {
 	}, controller.InterruptForUpdate)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	handleRuntimeProxyUpdate := func(override computerconfig.RuntimeProxyOverride) {
+		if airgap.Enabled() {
+			computerconfig.ClearRuntimeProxyOverride()
+			return
+		}
 		computerconfig.SetRuntimeProxyOverride(override)
 		slog.Info("desktop_bridge.runtime_proxy_updated",
 			"https_proxy", computerconfig.SanitizeProxyURLForLog(override.HTTPSProxy),
@@ -2564,16 +2569,20 @@ func runDeferredStartupMaintenance(ctx context.Context, operationTempBase, runti
 	if ctx.Err() != nil {
 		return
 	}
-	if removed, bytesFreed, err := localworkspace.PruneOperationTemps(operationTempBase, slog.Default()); err != nil {
-		slog.Warn("operation_temps.startup_prune_failed", "base", operationTempBase, "error", err)
+	if removed, bytesFreed, err := localworkspace.PruneOperationTempsContext(ctx, operationTempBase, slog.Default()); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("operation_temps.startup_prune_failed", "base", operationTempBase, "error", err)
+		}
 	} else if removed > 0 {
 		slog.Info("pruned abandoned Operation temp directories", "removed", removed, "bytes_freed", bytesFreed)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	if _, err := localworkspace.PruneRuntimeHomes(runtimeHomeRoot, localworkspace.DefaultRuntimeHomePruneOptions(), slog.Default()); err != nil {
-		slog.Warn("runtime_homes.startup_prune_failed", "root", runtimeHomeRoot, "error", err)
+	if _, err := localworkspace.PruneRuntimeHomesContext(ctx, runtimeHomeRoot, localworkspace.DefaultRuntimeHomePruneOptions(), slog.Default()); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("runtime_homes.startup_prune_failed", "root", runtimeHomeRoot, "error", err)
+		}
 	}
 	if ctx.Err() != nil {
 		return

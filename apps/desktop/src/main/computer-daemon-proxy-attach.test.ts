@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setDesktopAirgapEnabledFlag } from "./airgap-guard.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
@@ -111,6 +112,7 @@ function createTempDir(prefix: string): string {
 }
 
 afterEach(async () => {
+  setDesktopAirgapEnabledFlag(false);
   vi.useRealTimers();
   for (const server of openServers.splice(0)) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -256,7 +258,16 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
     const socketPath = desktopBridgeSocketPath(stateDir, {
       platform: "darwin",
     })!;
+    const socketDir = path.dirname(socketPath);
+    mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketDir, 0o700);
+    if (socketDir !== stateDir) {
+      tempDirs.push(socketDir);
+    }
     const tokenPath = desktopBridgeTokenPath(socketPath, stateDir);
+    const tokenDir = path.dirname(tokenPath);
+    mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+    chmodSync(tokenDir, 0o700);
     const bridgeToken =
       "deadbeef0123456789abcdef01234567deadbeef0123456789abcdef01234567";
     writeFileSync(tokenPath, `${bridgeToken}\n`, { mode: 0o600 });
@@ -389,9 +400,112 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
     );
   });
 
+  it("closes replacement runtime proxy listener on real child exit after airgap toggle", async () => {
+    const directory = createTempDir("linger-proxy-airgap-");
+    const computerDir = path.join(directory, "computer");
+    const { credentials, ctx } = createContextAndStores(directory);
+
+    const liveDaemonPid = 66118;
+    let spawnedChild: SocketFakeChild | undefined;
+
+    const spawn: ComputerDaemonOptions["spawn"] = (
+      _configFile,
+      env,
+      launchOptions,
+    ) => {
+      const child = new SocketFakeChild(liveDaemonPid, env, launchOptions);
+      const originalWrite = child.write.bind(child);
+      child.write = (line: string) => {
+        originalWrite(line);
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.type === "airgap.set" && typeof msg.id === "string") {
+          child.send({
+            type: "airgap.ack",
+            id: msg.id,
+            enabled: Boolean(msg.enabled),
+            blocked_count: 0,
+          });
+        }
+      };
+      spawnedChild = child;
+      return child;
+    };
+
+    const daemon = new ComputerDaemonModule({
+      spawn,
+      attachSocket: async () => undefined,
+      detachedSocket: true,
+      credentials,
+      directory: computerDir,
+      platform: "darwin",
+      env: { HOME: "/Users/me" },
+      resolveProxy: async () => "PROXY 127.0.0.1:7890",
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(spawnedChild).toBeDefined());
+
+    const initialProxyUrl = spawnedChild!.env.LINGER_RUNTIME_HTTPS_PROXY!;
+    const initialEndpoint = parseProxyHostPort(initialProxyUrl);
+    expect(
+      await canConnectTcp(initialEndpoint.host, initialEndpoint.port),
+    ).toBe(true);
+
+    // Enable airgap: initial proxy closes.
+    setDesktopAirgapEnabledFlag(true);
+    const onAck = await daemon.setAirgap(true, "test");
+    expect(onAck.acked).toBe(true);
+    expect(
+      await canConnectTcp(initialEndpoint.host, initialEndpoint.port),
+    ).toBe(false);
+
+    // Disable airgap: replacement proxy opens and is pushed over Desktop Bridge.
+    setDesktopAirgapEnabledFlag(false);
+    const offAck = await daemon.setAirgap(false, "test");
+    expect(offAck.acked).toBe(true);
+    await vi.waitFor(() =>
+      expect(
+        spawnedChild!.written.some(
+          (msg) => msg.type === "update_runtime_proxy",
+        ),
+      ).toBe(true),
+    );
+    const replacementMsg = spawnedChild!.written.find(
+      (msg) => msg.type === "update_runtime_proxy",
+    )!;
+    const replacementProxyUrl =
+      typeof replacementMsg.https_proxy === "string"
+        ? replacementMsg.https_proxy
+        : "";
+    expect(replacementProxyUrl).toMatch(
+      /^http:\/\/linger:[^@]+@127\.0\.0\.1:\d+$/,
+    );
+    expect(replacementProxyUrl).not.toBe(initialProxyUrl);
+    const replacementEndpoint = parseProxyHostPort(replacementProxyUrl);
+    expect(
+      await canConnectTcp(replacementEndpoint.host, replacementEndpoint.port),
+    ).toBe(true);
+
+    // Real child process exit MUST close the replacement proxy listener (zero leak).
+    spawnedChild!.emitProcessExit(0);
+    expect(
+      await canConnectTcp(replacementEndpoint.host, replacementEndpoint.port),
+    ).toBe(false);
+
+    await daemon.stop("quit");
+  });
+
   it("spawnDaemon separates socket connect timeout from real child process exit", async () => {
     const dir = createTempDir("linger-spawn-timeout-");
-    const socketPath = path.join(dir, "desktop-bridge.sock");
+    const socketPath = desktopBridgeSocketPath(dir, {
+      platform: "darwin",
+    })!;
+    const socketDir = path.dirname(socketPath);
+    mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketDir, 0o700);
+    if (socketDir !== dir) {
+      tempDirs.push(socketDir);
+    }
     const logPath = path.join(dir, "daemon.log");
     const scriptPath = path.join(dir, "slow-daemon");
     writeFileSync(scriptPath, "#!/bin/sh\nsleep 1.5\nexit 0\n");

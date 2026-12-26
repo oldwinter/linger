@@ -45,8 +45,8 @@ func TestAntigravityCatalogContractLock(t *testing.T) {
 			t.Fatal("contract violation: expected OpenViewStoreDeferredMaintenance() before desktopBridgeServer.Start()")
 		}
 		for _, heavyCall := range []string{
-			"PruneOperationTemps(",
-			"PruneRuntimeHomes(",
+			"PruneOperationTempsContext(",
+			"PruneRuntimeHomesContext(",
 			"RunStartupMaintenance(",
 		} {
 			idx := strings.Index(src, heavyCall)

@@ -57,8 +57,9 @@ func defaultProbeToolsNodePath() string {
 }
 
 type runtimeProbeReport struct {
-	Schema   string              `json:"schema"`
-	Runtimes []runtimeProbeEntry `json:"runtimes"`
+	Schema                      string              `json:"schema"`
+	Runtimes                    []runtimeProbeEntry `json:"runtimes"`
+	StrippedDeadLoopbackProxies []string            `json:"stripped_dead_loopback_proxies,omitempty"`
 }
 
 type runtimeProbeEntry struct {
@@ -176,14 +177,30 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 		return fmt.Errorf("probe-runtimes: %w", err)
 	}
 
+	// Mirror the resident daemon's runtime proxy path: strip dead loopback
+	// proxies from the runtime environment and merge healthy
+	// LINGER_RUNTIME_*_PROXY overrides (stripping any closed loopback relay).
+	strippedDeadProxies := computerconfig.StripDeadLoopbackProxyFromEnvWithReport(ctx, options.Environment)
+	proxyOverrides, strippedRuntimeProxies := computerconfig.ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx, environment)
+	for name, proxy := range proxyOverrides {
+		setEnvFold(options.Environment, name, proxy)
+	}
+	for _, hostPort := range strippedRuntimeProxies {
+		if !slices.Contains(strippedDeadProxies, hostPort) {
+			strippedDeadProxies = append(strippedDeadProxies, hostPort)
+		}
+	}
+	slices.Sort(strippedDeadProxies)
+
 	discovered, err := provider.Discover(ctx, options)
 	if err != nil {
 		return err
 	}
 
 	report := runtimeProbeReport{
-		Schema:   runtimeProbeSchema,
-		Runtimes: make([]runtimeProbeEntry, 0, len(discovered.Diagnostics)),
+		Schema:                      runtimeProbeSchema,
+		Runtimes:                    make([]runtimeProbeEntry, 0, len(discovered.Diagnostics)),
+		StrippedDeadLoopbackProxies: strippedDeadProxies,
 	}
 	var missingModels []string
 	for _, diagnostic := range discovered.Diagnostics {

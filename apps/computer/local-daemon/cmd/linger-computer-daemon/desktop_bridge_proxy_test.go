@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 type stubDesktopProxyStatusSource struct{}
@@ -120,5 +123,50 @@ func TestDesktopBridgeHandlesHelloAndUpdateRuntimeProxy(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for update_runtime_proxy callback")
+	}
+}
+
+func TestAirgapEnableClearsRuntimeProxyOverrideAndLoopbackCache(t *testing.T) {
+	prevAirgap := airgap.Enabled()
+	t.Cleanup(func() {
+		computerconfig.ClearRuntimeProxyOverride()
+		_, _ = airgap.SetEnabled(prevAirgap, "test-bridge-airgap-restore", false)
+	})
+	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", "")
+	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	proxyURL := "http://linger:tok@" + addr
+	computerconfig.SetRuntimeProxyOverride(computerconfig.RuntimeProxyOverride{
+		HTTPSProxy: proxyURL,
+		HTTPProxy:  proxyURL,
+	})
+	// Prime the 5s loopback liveness cache as alive.
+	if resolved := computerconfig.ResolveHealthyRuntimeProxyEnvironment(context.Background()); resolved["HTTPS_PROXY"] != proxyURL {
+		_ = ln.Close()
+		t.Fatalf("expected live override before airgap, got %+v", resolved)
+	}
+	_ = ln.Close()
+
+	ctrl := &controlController{}
+	if err := ctrl.applyAirgapFromDesktop(true, "test-desktop-airgap"); err != nil {
+		t.Fatalf("applyAirgapFromDesktop(true): %v", err)
+	}
+	if !airgap.Enabled() {
+		t.Fatal("expected airgap to be enabled")
+	}
+	if got := computerconfig.RuntimeProxyEnvironment(); len(got) != 0 {
+		t.Fatalf("expected RuntimeProxyOverride cleared when airgap enabled, got %+v", got)
+	}
+	// Also verify the cached-alive entry for addr was invalidated: if a fallback
+	// env var points to the now-closed addr, ResolveHealthyRuntimeProxyEnvironment
+	// must re-probe and strip it rather than trusting the stale cache.
+	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", proxyURL)
+	if resolved := computerconfig.ResolveHealthyRuntimeProxyEnvironment(context.Background()); resolved["HTTPS_PROXY"] != "" {
+		t.Fatalf("expected loopback liveness cache invalidated on airgap enable, got %+v", resolved)
 	}
 }

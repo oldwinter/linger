@@ -207,6 +207,11 @@ type ViewStore struct {
 	mu         sync.Mutex
 	closed     bool
 	// ensureMu serializes Ensure per Context, so one fetch serves concurrent
+	// contextDirMu serializes creation of a brand-new context hash directory +
+	// its initial .generation-* lease in materialize against empty-orphan
+	// deletion during asynchronous RunStartupMaintenance so concurrent Ensure
+	// calls never hit ENOENT on an empty context root.
+	contextDirMu sync.Mutex
 	// Operations of that Context, and tracks in-flight keys for hygiene.
 	ensureMu       sync.Mutex
 	ensureLocks    map[string]*sync.Mutex
@@ -710,6 +715,35 @@ func (s *ViewStore) RunStartupMaintenance(ctx context.Context) {
 	}
 }
 
+func (s *ViewStore) isContextHashInFlight(hashName string) bool {
+	s.ensureMu.Lock()
+	defer s.ensureMu.Unlock()
+	for key, count := range s.inFlightEnsure {
+		if count > 0 {
+			sum := sha256.Sum256([]byte(key))
+			if hex.EncodeToString(sum[:16]) == hashName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *ViewStore) isContextHashReferencedInDB(hashName string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
+	}
+	refs, err := loadReferencedContextViewHashes(s.db, filepath.Clean(s.root))
+	if err != nil {
+		// Fail closed when the database cannot be re-checked.
+		return true
+	}
+	_, referenced := refs[hashName]
+	return referenced
+}
+
 func (s *ViewStore) sweepContextViewsStartupSafe(ctx context.Context) (ContextViewsSweepReport, error) {
 	if ctx.Err() != nil {
 		return ContextViewsSweepReport{}, ctx.Err()
@@ -721,7 +755,18 @@ func (s *ViewStore) sweepContextViewsStartupSafe(ctx context.Context) (ContextVi
 	}
 	referencedHashes, refErr := loadReferencedContextViewHashes(s.db, filepath.Clean(s.root))
 	s.mu.Unlock()
-	return sweepContextViewsStartupWithRefs(s.root, s.logger, contextViewsSweepOptions{}, referencedHashes, refErr)
+	opts := contextViewsSweepOptions{
+		ctx: ctx,
+		withHashGuard: func(hashName string, sweep func(canRemoveEmptyOrphan bool)) {
+			s.contextDirMu.Lock()
+			defer s.contextDirMu.Unlock()
+			if ctx.Err() != nil || s.isContextHashInFlight(hashName) {
+				return
+			}
+			sweep(!s.isContextHashReferencedInDB(hashName))
+		},
+	}
+	return sweepContextViewsStartupWithRefs(s.root, s.logger, opts, referencedHashes, refErr)
 }
 
 const (
@@ -1687,14 +1732,18 @@ func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRec
 	var timing materializeTiming
 	contextDigest := sha256.Sum256([]byte(view.ExecutionContextKey))
 	contextRoot := filepath.Join(s.root, hex.EncodeToString(contextDigest[:16]))
+	s.contextDirMu.Lock()
 	if err := os.MkdirAll(contextRoot, 0o700); err != nil {
+		s.contextDirMu.Unlock()
 		return "", nil, timing, err
 	}
 	temporary, err := os.MkdirTemp(contextRoot, ".generation-*")
 	if err != nil {
+		s.contextDirMu.Unlock()
 		return "", nil, timing, err
 	}
 	lease, err := acquireGenerationLease(temporary)
+	s.contextDirMu.Unlock()
 	if err != nil {
 		_ = os.RemoveAll(temporary)
 		return "", nil, timing, err

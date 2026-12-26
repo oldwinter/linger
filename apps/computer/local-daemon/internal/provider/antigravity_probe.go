@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // Recheck only an unresolved wrapper fallback. Ask for empty sessions in
@@ -100,6 +101,14 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Open agy and sign in with Google, or set GEMINI_API_KEY, as the Computer user"}
 	}
 	if err != nil {
+		if errors.Is(err, airgap.ErrBlocked) {
+			logFailure("runner.runtime_auth.airgap_blocked")
+			return runtimeProbeOutcome{
+				Status:  "error",
+				Code:    airgap.ErrorCodeCloudModelBlocked,
+				Message: err.Error(),
+			}
+		}
 		if errors.Is(err, native.ErrAntigravityProbePrepare) {
 			logFailure("runner.runtime_auth.prepare_failed")
 			return runtimeProbeOutcome{

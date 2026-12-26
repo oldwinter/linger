@@ -278,7 +278,7 @@ function LocalRuntimeAttentionNotice({
     try {
       const result = onRetry();
       if (isPromiseLike(result)) {
-        void Promise.resolve(result).finally(finish);
+        void Promise.resolve(result).then(finish, finish);
         return;
       }
     } catch {

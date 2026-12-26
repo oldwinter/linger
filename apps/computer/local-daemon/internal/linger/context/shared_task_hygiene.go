@@ -405,8 +405,10 @@ func sqliteFootprintBytes(path string) int64 {
 }
 
 type contextViewsSweepOptions struct {
+	ctx             context.Context
 	now             func() time.Time
 	generationGrace time.Duration
+	withHashGuard   func(hashName string, sweep func(canRemoveEmptyOrphan bool))
 }
 
 // acquireGenerationLease takes an exclusive non-blocking OS file lock on
@@ -480,39 +482,49 @@ func sweepContextViewsStartupWithRefs(root string, logger *slog.Logger, opts con
 		return report, err
 	}
 	for _, hashName := range entries {
+		if opts.ctx != nil && opts.ctx.Err() != nil {
+			return report, opts.ctx.Err()
+		}
 		if !isHex32(hashName) {
 			continue
 		}
-		hashRoot, ok, openErr := openRealContextSubroot(viewRoot, hashName)
-		if openErr != nil || !ok {
-			continue
-		}
-		children, readErr := readRootDirNames(hashRoot)
-		if readErr == nil {
-			for _, childName := range children {
-				if !strings.HasPrefix(childName, ".generation-") || !isSingleContextSegment(childName) {
-					continue
-				}
-				if !canSweepGenerationDir(hashRoot, childName, now, grace) {
-					continue
-				}
-				if removed, rmErr := removeStagingDirInRoot(hashRoot, childName, 0); rmErr == nil && removed {
-					report.RemovedGenerations++
+		sweepOne := func(canRemoveEmptyOrphan bool) {
+			hashRoot, ok, openErr := openRealContextSubroot(viewRoot, hashName)
+			if openErr != nil || !ok {
+				return
+			}
+			children, readErr := readRootDirNames(hashRoot)
+			if readErr == nil {
+				for _, childName := range children {
+					if !strings.HasPrefix(childName, ".generation-") || !isSingleContextSegment(childName) {
+						continue
+					}
+					if !canSweepGenerationDir(hashRoot, childName, now, grace) {
+						continue
+					}
+					if removed, rmErr := removeStagingDirInRoot(hashRoot, childName, 0); rmErr == nil && removed {
+						report.RemovedGenerations++
+					}
 				}
 			}
-		}
-		_ = hashRoot.Close()
+			_ = hashRoot.Close()
 
-		// Only sweep strictly empty orphan hash directories when the DB query
-		// succeeded (fail-closed) and no row references this hash directory.
-		if refErr != nil {
-			continue
+			// Only sweep strictly empty orphan hash directories when the DB query
+			// succeeded (fail-closed) and no row references this hash directory.
+			if refErr != nil || !canRemoveEmptyOrphan {
+				return
+			}
+			if _, referenced := referencedHashes[hashName]; referenced {
+				return
+			}
+			if removed, _ := removeEmptyOrphanDirInRoot(viewRoot, hashName, 0); removed {
+				report.RemovedEmptyOrphans++
+			}
 		}
-		if _, referenced := referencedHashes[hashName]; referenced {
-			continue
-		}
-		if removed, _ := removeEmptyOrphanDirInRoot(viewRoot, hashName, 0); removed {
-			report.RemovedEmptyOrphans++
+		if opts.withHashGuard != nil {
+			opts.withHashGuard(hashName, sweepOne)
+		} else {
+			sweepOne(true)
 		}
 	}
 

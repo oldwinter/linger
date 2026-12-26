@@ -2682,6 +2682,7 @@ export class ComputerDaemonModule implements Module {
             launchEnv,
             gatewayOnly ? { gatewayOnly: true } : undefined,
           );
+      const childPid = positiveChildPid(child.pid);
       if (closeProxy) {
         if (child.onProcessExit) {
           const ownedClose = closeProxy;
@@ -2689,19 +2690,27 @@ export class ComputerDaemonModule implements Module {
           this.#activeProxy = {
             close: ownedClose,
             payload: proxyPayload ?? {},
-            ...(positiveChildPid(child.pid) !== undefined
-              ? { pid: positiveChildPid(child.pid) }
-              : {}),
+            ...(childPid !== undefined ? { pid: childPid } : {}),
           };
           previousProxy?.close();
           child.onProcessExit(() => {
-            if (this.#activeProxy?.close === ownedClose) {
+            if (
+              this.#activeProxy &&
+              (this.#activeProxy.close === ownedClose ||
+                (childPid !== undefined && this.#activeProxy.pid === childPid))
+            ) {
               this.#closeActiveProxy();
             }
           });
         } else {
           child.onExit(closeProxy);
         }
+      } else if (child.onProcessExit && childPid !== undefined) {
+        child.onProcessExit(() => {
+          if (this.#activeProxy?.pid === childPid) {
+            this.#closeActiveProxy();
+          }
+        });
       }
       closeProxy = undefined;
     } catch (error) {
@@ -2963,10 +2972,7 @@ export class ComputerDaemonModule implements Module {
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
       this.#attachedPid = undefined;
-      if (
-        reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON &&
-        !child.onProcessExit
-      ) {
+      if (reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON) {
         this.#closeActiveProxy();
       }
       this.#observedExecutablePath = undefined;

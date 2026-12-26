@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -39,6 +41,11 @@ var (
 	antigravityProbeCatalogRetryWait      = defaultAntigravityProbeCatalogRetry
 	antigravityProbeCatalogDynamicMaxWait = 10 * time.Second
 	antigravityProxyFallbackMinRemaining  = 10 * time.Second
+	antigravityLoopbackDialTimeout        = 150 * time.Millisecond
+	antigravityLoopbackDialContext        = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialer := net.Dialer{Timeout: antigravityLoopbackDialTimeout}
+		return dialer.DialContext(ctx, network, address)
+	}
 )
 
 // AntigravityCatalogFailureKind classifies why an authenticated `agy acp`
@@ -191,6 +198,11 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if airgap.Enabled() {
+		return result, airgap.NewCloudModelBlockedError(
+			"Air-Gapped Mode is active: Antigravity cloud probe is blocked.",
+		)
+	}
 	env := invocationEnvironment(inv)
 	sourceDir := localworkspace.AntigravityUserAppDataDir(env)
 	if sourceDir == "" {
@@ -221,6 +233,11 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		if pending := errors.Join(err, ctx.Err()); pending != nil {
 			return result.pendingFileChallenge(pending)
 		}
+		if airgap.Enabled() {
+			return result, airgap.NewCloudModelBlockedError(
+				"Air-Gapped Mode is active: Antigravity cloud probe is blocked.",
+			)
+		}
 		// Only an explicit ACP authentication challenge warrants a second
 		// empty session in a fresh file-backed home. Never retry a prompt.
 		effectiveSource = localworkspace.AntigravityStorageFileStore
@@ -228,26 +245,29 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		result.FileRetry = result.LoginSource == localworkspace.AntigravityStorageAPIKey
 	}
 	// Single immediate direct-connect self-heal retry when a dead loopback
-	// proxy caused agy acp to return an empty model catalog.
-	if err == nil && !result.AuthenticationRequired && !opts.SkipModelCatalog &&
+	// proxy caused agy acp to return an empty model catalog. Never run while
+	// Air-Gapped Mode is active (including if airgap was enabled mid-probe).
+	if err == nil && !airgap.Enabled() && !result.AuthenticationRequired && !opts.SkipModelCatalog &&
 		len(result.Models.Models) == 0 &&
 		result.CatalogFailure != nil && result.CatalogFailure.Kind == CatalogFailureProxyRefused &&
 		envHasLoopbackProxy(env) && antigravityHasRemainingBudget(ctx, antigravityProxyFallbackMinRemaining) {
-		cleanEnv := stripLoopbackProxyEnv(env)
-		cleanInv := inv.WithEnvironment(cleanEnv)
-		retryResult, retryErr := probeAntigravityLogin(ctx, cleanInv, opts, cleanEnv, identity, state, effectiveSource, nil)
-		if retryErr == nil && !retryResult.AuthenticationRequired && len(retryResult.Models.Models) > 0 {
-			slog.Info("runner.runtime_auth.proxy_fallback_recovered",
-				"runtime_type", "antigravity",
-				"models", len(retryResult.Models.Models),
-			)
-			if tryFile {
-				retryResult.FileRetry = retryResult.LoginSource == localworkspace.AntigravityStorageAPIKey
+		cleanEnv := stripLoopbackProxyEnv(ctx, env, result.CatalogFailure.Summary)
+		if len(cleanEnv) < len(env) && !airgap.Enabled() {
+			cleanInv := inv.WithEnvironment(cleanEnv)
+			retryResult, retryErr := probeAntigravityLogin(ctx, cleanInv, opts, cleanEnv, identity, state, effectiveSource, nil)
+			if retryErr == nil && !retryResult.AuthenticationRequired && len(retryResult.Models.Models) > 0 {
+				slog.Info("runner.runtime_auth.proxy_fallback_recovered",
+					"runtime_type", "antigravity",
+					"models", len(retryResult.Models.Models),
+				)
+				if tryFile {
+					retryResult.FileRetry = retryResult.LoginSource == localworkspace.AntigravityStorageAPIKey
+				}
+				return retryResult, nil
 			}
-			return retryResult, nil
-		}
-		if retryResult.AuthenticationRequired {
-			return retryResult, retryErr
+			if retryResult.AuthenticationRequired {
+				return retryResult, retryErr
+			}
 		}
 	}
 	return result, err
@@ -283,6 +303,11 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if airgap.Enabled() {
+		return result, airgap.NewCloudModelBlockedError(
+			"Air-Gapped Mode is active: Antigravity cloud probe is blocked.",
+		)
 	}
 	observer := newAntigravityUsageObserver()
 	proc, err := startACP(inv, workDir, nil, observer.handle, probeArgs...)
@@ -1436,24 +1461,45 @@ func classifyAntigravityEmptyCatalog(logFile, sanitizedStderr string, env map[st
 	}
 }
 
-func isLoopbackProxyValue(raw string) bool {
+func parseLoopbackProxyHostPort(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return false
+		return "", false
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed.Host == "" {
-		return false
+		return "", false
 	}
 	host := strings.TrimSpace(parsed.Hostname())
 	if host == "" {
-		return false
+		return "", false
 	}
-	if strings.EqualFold(host, "localhost") {
-		return true
+	isLoopback := strings.EqualFold(host, "localhost")
+	if !isLoopback {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			isLoopback = true
+		}
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if !isLoopback {
+		return "", false
+	}
+	port := parsed.Port()
+	if port == "" {
+		switch strings.ToLower(parsed.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h", "socks4", "socks":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(host), port), true
+}
+
+func isLoopbackProxyValue(raw string) bool {
+	_, ok := parseLoopbackProxyHostPort(raw)
+	return ok
 }
 
 func envHasLoopbackProxy(env map[string]string) bool {
@@ -1469,13 +1515,86 @@ func envHasLoopbackProxy(env map[string]string) bool {
 	return false
 }
 
-func stripLoopbackProxyEnv(env map[string]string) map[string]string {
+var refusedLoopbackDialPattern = regexp.MustCompile(`(?i)\bdial\s+tcp[46]?\s+(\[[^\]]+\]:\d+|[a-z0-9.-]+:\d+)`)
+
+func extractRefusedLoopbackHostPort(summary string) string {
+	match := refusedLoopbackDialPattern.FindStringSubmatch(summary)
+	if len(match) < 2 {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(match[1])
+	if err != nil || host == "" || port == "" {
+		return ""
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return ""
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(host), port)
+}
+
+func isLoopbackProxyDialRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "actively refused")
+}
+
+func isLoopbackHostPortAlive(ctx context.Context, hostPort string) bool {
+	if hostPort == "" {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, antigravityLoopbackDialTimeout)
+	defer cancel()
+	conn, err := antigravityLoopbackDialContext(probeCtx, "tcp", hostPort)
+	if err == nil {
+		_ = conn.Close()
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	return !isLoopbackProxyDialRefused(err)
+}
+
+// stripLoopbackProxyEnv removes ONLY dead or explicitly refused loopback proxy
+// entries from env, preserving any distinct live loopback proxy or non-loopback
+// proxy configured on another environment variable.
+func stripLoopbackProxyEnv(ctx context.Context, env map[string]string, failureSummary string) map[string]string {
 	cleaned := maps.Clone(env)
+	refusedHostPort := extractRefusedLoopbackHostPort(failureSummary)
+	aliveCache := map[string]bool{}
 	for key, val := range cleaned {
 		upper := strings.ToUpper(key)
 		switch upper {
 		case "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "LINGER_RUNTIME_HTTPS_PROXY", "LINGER_RUNTIME_HTTP_PROXY":
-			if isLoopbackProxyValue(val) {
+			hostPort, ok := parseLoopbackProxyHostPort(val)
+			if !ok {
+				continue
+			}
+			if refusedHostPort != "" && strings.EqualFold(hostPort, refusedHostPort) {
+				delete(cleaned, key)
+				continue
+			}
+			alive, checked := aliveCache[hostPort]
+			if !checked {
+				alive = isLoopbackHostPortAlive(ctx, hostPort)
+				aliveCache[hostPort] = alive
+			}
+			if !alive {
 				delete(cleaned, key)
 			}
 		}

@@ -727,6 +727,9 @@ func handleAirgapLine(line desktopLine, cb func(enabled bool, source string) err
 	} else {
 		_, err = airgap.SetEnabled(enabled, source, false)
 	}
+	if err == nil && enabled {
+		computerconfig.ClearRuntimeProxyOverride()
+	}
 	state := airgap.Snapshot()
 	errText := ""
 	if err != nil {
