@@ -1,0 +1,20 @@
+{
+  "liveCenterUnreads": {
+    "viewUnreads": "未读",
+    "listAria": "未读通知流（按最新时间优先排序）",
+    "emptyTitle": "全部已读",
+    "emptyDescription": "新的未读回复、提及、待审批与提问卡片会按最新时间优先显示在这里。",
+    "badgeRead": "已读",
+    "badgeNeedsApproval": "待你审批",
+    "badgeQuestion": "待你回答",
+    "badgeBlocked": "需要输入",
+    "badgeRunFailed": "运行失败",
+    "badgeDue": "即将到期",
+    "badgeUnreadMessages": {
+      "other": "{count} 条未读"
+    },
+    "retainedReadHint": "已标记为已读，阅读期间保留在原地",
+    "actionableBadgeLockHint": "完成处理或暂缓前计数保持不变",
+    "markAllRead": "全部已读"
+  }
+}

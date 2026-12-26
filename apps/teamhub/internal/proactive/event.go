@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/secguard-go/fence"
@@ -447,6 +448,46 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 				"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
 				"provider", provider, "channel_id", channelID, "thread_id", threadID)
 			return Outcome{Candidate: candidate, Skipped: "thread_muted", CoalescedCount: 1 + len(event.FollowUps)}, nil
+		}
+	}
+	// Background sub-session quiet gate: keep agent-spawned completion/error
+	// events out of noisy user alerts by default while preserving their history
+	// record and letting approvals/blocked terminals bypass unconditionally.
+	if event.Source == SourceHerdrCore && event.HerdrCore != nil {
+		eventKind := herdrCoreNotificationEventKind(event.Kind)
+		origin := notificationprefs.ClassifyHerdrCoreOrigin(event.HerdrCore.Labels, event.HerdrCore.Parent)
+		if !notificationprefs.IsMandatoryBypassEvent(eventKind) && origin == notificationprefs.OriginAgentSpawned {
+			// Fail open when no preference reader is wired or actor/account
+			// lookup fails so opted-in alerts are never silently dropped.
+			subsessionEnabled := true
+			if prefs := s.subsessionNotificationPrefs(); prefs != nil {
+				ownerActor, actorErr := queries.GetActor(ctx, store.GetActorParams{
+					ID:       owner.ActorID,
+					TenantID: owner.TenantID,
+				})
+				if actorErr != nil || !ownerActor.AccountID.Valid || strings.TrimSpace(ownerActor.AccountID.String) == "" {
+					s.log().WarnContext(ctx, "proactive.subsession_prefs_lookup_failed_fail_open",
+						"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID, "error", actorErr)
+					subsessionEnabled = true
+				} else {
+					subsessionEnabled = prefs.SubsessionCompletionNotificationsEnabled(ownerActor.AccountID.String)
+				}
+			}
+			decision := EvaluateHerdrCoreSubsessionPolicy(event, subsessionEnabled)
+			if decision.Suppress {
+				if err := record(ctx, queries, owner, candidate, false); err != nil {
+					return Outcome{}, err
+				}
+				s.log().InfoContext(ctx, "proactive.subsession_notification_suppressed",
+					"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+					"source", event.Source, "kind", event.Kind, "origin", origin,
+					"reason", decision.Reason)
+				return Outcome{
+					Candidate:      candidate,
+					Skipped:        string(decision.Reason),
+					CoalescedCount: 1 + len(event.FollowUps),
+				}, nil
+			}
 		}
 	}
 	triageFn := s.eventTriage()

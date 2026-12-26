@@ -353,6 +353,52 @@ describe("UX-SCOUT-01 Temporary Chat polish", () => {
     expect(writes).not.toHaveBeenCalled();
   });
 
+  it.each(["", "\n  "])(
+    "restores the exact draft and keeps complete history on Stop after %j",
+    async (partial) => {
+      const { open, server } = harness();
+      const controlled = createControlledStream();
+      const requests: unknown[] = [];
+      server.on("POST", path, ({ body }) => {
+        requests.push(body);
+        if (requests.length === 2) return controlled.response;
+        return done(requests.length === 1 ? "Prior answer" : "Next answer");
+      });
+
+      open();
+      await screen.findByText(/using a local model/);
+      ask("Prior turn");
+      await screen.findByText("Prior answer");
+      const draft = "  unfinished\nquestion  ";
+      ask(draft);
+      await waitFor(() => expect(requests).toHaveLength(2));
+      if (partial) {
+        await act(async () => {
+          controlled.pushDelta(partial);
+        });
+        await waitFor(() =>
+          expect(screen.queryByText("Answering…")).toBeNull(),
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+      expect(input()).toHaveValue(draft);
+      expect(screen.getByText("Generation stopped")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      fireEvent.click(sendButton());
+      await screen.findByText("Next answer");
+      expect(requests[2]).toEqual({
+        local_only: true,
+        model: "local",
+        messages: [
+          { content: "Prior turn", role: "user" },
+          { content: "Prior answer", role: "assistant" },
+          { content: draft.trim(), role: "user" },
+        ],
+      });
+    },
+  );
+
   it("pauses auto-scroll when scrolled up > 24px, reveals Scroll to bottom without voice-risk, and resumes auto-follow on click", async () => {
     expect(
       isTranscriptNearBottom({
@@ -552,6 +598,46 @@ describe("UX-SCOUT-01 Temporary Chat polish", () => {
       "Could not copy",
     );
   });
+
+  it.each(["success", "truncated"])(
+    "keeps focus on Cancel when the stream settles with %s",
+    async (outcome) => {
+      const { open, server } = harness();
+      const controlled = createControlledStream();
+      const post = vi.fn(() => controlled.response);
+      server.on("POST", path, post);
+      open();
+      await screen.findByText(/using a local model/);
+      ask("Question in flight");
+      await act(async () => {
+        controlled.pushDelta("Partial");
+      });
+      await screen.findByText("Partial");
+      fireEvent.click(clearButton());
+      const cancel = screen.getByTestId("temporary-chat-clear-cancel");
+      expect(document.activeElement).toBe(cancel);
+
+      await act(async () => {
+        if (outcome === "success") controlled.pushDone("Complete");
+        else controlled.close();
+      });
+      if (outcome === "success") await screen.findByText("Complete");
+      else
+        await waitFor(() => expect(input()).toHaveValue("Question in flight"));
+
+      expect(document.activeElement).toBe(cancel);
+      await act(async () => {
+        fireEvent.keyDown(input(), { key: "Enter" });
+      });
+      expect(post).toHaveBeenCalledTimes(1);
+      fireEvent.click(cancel);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      if (outcome === "truncated") expect(sendButton()).toBeEnabled();
+      await waitFor(() =>
+        expect(outcome === "truncated" ? input() : clearButton()).toHaveFocus(),
+      );
+    },
+  );
 
   it("disables Clear when empty and guards non-empty Clear with an accessible alertdialog", async () => {
     const { open, server } = harness();

@@ -412,6 +412,74 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
     },
   );
 
+  it("uses the resolved row target for duplicate event upgrade actions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const calls: string[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/routines/{routineId}/event-upgrade/apply",
+      ({ params }) => {
+        calls.push(params.routineId!);
+        return makeScheduledRoutine({ id: params.routineId! });
+      },
+    );
+    wrap(
+      runtime,
+      <ul>
+        {["Atlas", "Nova"].map((roomId) => (
+          <RoutineListRow
+            actionTarget={`Build watch · ${roomId}`}
+            client={runtime.client}
+            context={{
+              isArchived: false,
+              isDirect: false,
+              roomId,
+              roomName: roomId,
+            }}
+            deleting={false}
+            key={roomId}
+            nowMs={0}
+            onDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onOpenHistory={vi.fn()}
+            onRunNow={vi.fn()}
+            onToggle={vi.fn()}
+            routine={makeScheduledRoutine({
+              id: "rt-" + roomId,
+              room_id: roomId,
+              name: "Build watch",
+              event_upgrade_suggestion: SAMPLE_SUGGESTION,
+              event_upgrade_rollback_available: true,
+            })}
+            running={false}
+            showRoomBadge
+            tenantId={TENANT_ID}
+            toggling={false}
+          />
+        ))}
+      </ul>,
+    );
+    for (const action of [
+      "Switch to event trigger",
+      "Keep schedule, don't ask again",
+      "Roll back to schedule",
+    ]) {
+      for (const room of ["Atlas", "Nova"]) {
+        expect(
+          screen.getByRole("button", {
+            name: `${action} Build watch · ${room}`,
+          }),
+        ).toHaveTextContent(action);
+      }
+    }
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Switch to event trigger Build watch · Nova",
+      }),
+    );
+    await waitFor(() => expect(calls).toEqual(["rt-Nova"]));
+  });
+
   it("omits EventUpgradeAdvisorCard when a routine has no suggestion", () => {
     const runtime = createTestTeamHubRuntime();
     const routine = makeScheduledRoutine({

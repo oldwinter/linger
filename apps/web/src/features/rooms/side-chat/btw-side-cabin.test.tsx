@@ -164,6 +164,17 @@ describe("BtwSideCabin", () => {
     expect(postSpy).not.toHaveBeenCalled();
   });
 
+  it("does not attribute the unsent draft to its intended recipient", () => {
+    const { props } = renderCabin({ initialPrompt: "My question" });
+    const insert = screen.getByTestId("btw-send-to-composer");
+    expect(insert).toHaveAccessibleName("Send to composer");
+    expect(screen.getByTestId("btw-recap-and-steer")).toHaveAccessibleName(
+      "Recap & Steer",
+    );
+    fireEvent.click(insert);
+    expect(props.insertComposerDraft).toHaveBeenCalledWith("My question");
+  });
+
   it("inserts latest reply into main composer without auto-sending and degrades Recap & Steer when idle", async () => {
     writeBtwCabinSession(SCOPE, {
       cabinId: "room_btw_1",
@@ -179,6 +190,11 @@ describe("BtwSideCabin", () => {
     const insertComposerDraft = vi.fn().mockReturnValue(true);
 
     renderCabin({
+      agentMembers: [
+        { displayName: "Codex", id: "actor_agent_1" },
+        { displayName: "Reviewer", id: "actor_agent_2" },
+      ],
+      initialTargetAgentActorId: "actor_agent_2",
       client: runtime.client,
       insertComposerDraft,
       mainRunSteerable: null,
@@ -186,6 +202,12 @@ describe("BtwSideCabin", () => {
 
     await screen.findByText("Lead with the top two risks first.");
 
+    expect(screen.getByTestId("btw-send-to-composer")).toHaveAccessibleName(
+      "Send side cabin reply from Codex to draft",
+    );
+    expect(screen.getByTestId("btw-recap-and-steer")).toHaveAccessibleName(
+      "Recap and steer from Codex",
+    );
     fireEvent.click(screen.getByTestId("btw-send-to-composer"));
     expect(insertComposerDraft).toHaveBeenCalledWith(
       "Lead with the top two risks first.",

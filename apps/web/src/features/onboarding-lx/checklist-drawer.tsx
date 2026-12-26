@@ -21,6 +21,8 @@ import { Icon } from "@/components/ui/icon";
 import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
@@ -401,6 +403,14 @@ export function OnboardingLxChecklistDrawer() {
                   </span>
                 ) : (
                   <Button
+                    aria-label={
+                      compactAriaTarget(item.title)
+                        ? t(uxa.actionOnTarget, {
+                            action: item.actionLabel,
+                            target: compactAriaTarget(item.title),
+                          })
+                        : undefined
+                    }
                     className="shrink-0"
                     onClick={item.onAction}
                     size="compact"

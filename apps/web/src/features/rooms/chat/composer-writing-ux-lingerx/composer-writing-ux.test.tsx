@@ -59,6 +59,62 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the writing sheet active after dismissing a reply and pasting a document", async () => {
+    const ref = createRef<MessageComposerHandle>();
+    const onSend = vi.fn();
+    renderWithQuery(
+      <MessageComposer
+        ref={ref}
+        documentOptions={[
+          {
+            documentId: "document-plan",
+            name: "Plan",
+            tenantId: "tenant-1",
+            updatedAt: "2026-08-08T10:00:00Z",
+          },
+        ]}
+        documentOptionsReady
+        initialValue="Review old text today"
+        onSend={onSend}
+      />,
+    );
+    act(() => {
+      ref.current!.stageQuoteReply({
+        authorName: "Alex",
+        preview: "Notes",
+        quote: "> Notes",
+        sourceMessageId: "source",
+      });
+    });
+    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    const sheet = await screen.findByTestId<HTMLTextAreaElement>(
+      "composer-focus-sheet-textarea",
+    );
+    const dialog = screen.getByTestId("composer-focus-sheet");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Remove quote of/ }),
+    );
+    expect(sheet).toHaveFocus();
+    expect(sheet).toHaveValue("Review old text today");
+    expect(sheet.selectionStart).toBe(sheet.value.length);
+    sheet.setSelectionRange(7, 15);
+    fireEvent.paste(sheet, {
+      clipboardData: {
+        getData: () =>
+          window.location.origin + "/t/tenant-1/documents/document-plan",
+      },
+    });
+    expect(sheet).toHaveFocus();
+    expect(sheet).toHaveValue("Review @Plan today");
+    expect([sheet.selectionStart, sheet.selectionEnd]).toEqual([12, 12]);
+    fireEvent.keyDown(sheet, { key: "Escape" });
+    expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
+    expect(screen.getByLabelText("Message Room")).toHaveValue(
+      "Review @Plan today",
+    );
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("defaults to enter, switches to mod-enter, persists across remount, and updates send button tooltip", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     const firstRender = renderWithQuery(

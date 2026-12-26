@@ -92,6 +92,18 @@ func TestUnlinkAndPruneSharedTaskLinksForTargetProtectsRealFilesAndRepointedLink
 		store.ensureMu.Unlock()
 	}()
 
+	// A task can be recreated between the move and the registry cleanup.
+	if err := os.MkdirAll(removedTaskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.UnlinkAndPruneSharedTaskLinksForTarget(t.Context(), removedTaskDir)
+	if err != nil || restored.UnlinkedSymlinks != 0 || restored.PrunedRows != 0 {
+		t.Fatalf("lost restored task links: %+v (%v)", restored, err)
+	}
+	if err := os.Remove(removedTaskDir); err != nil {
+		t.Fatal(err)
+	}
+
 	report, err := store.UnlinkAndPruneSharedTaskLinksForTarget(context.Background(), removedTaskDir)
 	if err != nil {
 		t.Fatalf("UnlinkAndPruneSharedTaskLinksForTarget: %v", err)

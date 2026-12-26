@@ -12,6 +12,13 @@ import (
 )
 
 func TestParseACPAvailableCommands(t *testing.T) {
+	t.Run("keeps_valid_commands_beside_a_malformed_record", func(t *testing.T) {
+		raw := json.RawMessage(`[{"name":"plan"},{"name":"broken","input":42},{"name":"goal"}]`)
+		want := []RuntimeCommand{{Name: "plan"}, {Name: "goal"}}
+		if got := parseACPAvailableCommands(raw); !reflect.DeepEqual(got, want) {
+			t.Fatalf("commands = %+v, want %+v", got, want)
+		}
+	})
 	t.Run("valid_agy_payload_with_hints_normalization_and_dedup", func(t *testing.T) {
 		raw := json.RawMessage(`[
 			{"name": " goal ", "description": "  Run until done.  ", "input": {"hint": "  objective  "}},
@@ -242,6 +249,18 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 			t.Fatalf("probe.AvailableCommands = %#v, want %#v", probe.AvailableCommands, want)
 		}
 	})
+}
+
+func TestBYORACPProbeWaitsForSessionCommandsAfterUsage(t *testing.T) {
+	res, err := ProbeBYORACP(t.Context(), "gemini", byorHelperInvocation(t, map[string]string{
+		"BYOR_ACP_MODE": "commands_after_usage",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.AvailableCommands) != 2 || res.AvailableCommands[0].Name != "plan" {
+		t.Fatalf("usage settled before session commands: %+v", res.AvailableCommands)
+	}
 }
 
 func TestBYORACPProbePopulatesAvailableCommands(t *testing.T) {

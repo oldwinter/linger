@@ -21,6 +21,8 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   roomSnooze: "room-snooze.v1:",
   roomUnreadFilter: "room-unread-filter.v1:",
   sidebarStreamPreferences: "lingerx:sidebar-stream:v1:",
+  subsessionCompletionNotifications:
+    "lingerx:subsession-completion-notifications:v1:",
 } as const;
 
 /** Removes all account-scoped browser preference keys without importing feature hooks. */
@@ -32,9 +34,12 @@ export function clearAccountPreferenceKeys(): void {
  * This browser's stored keys whose names start with any of the prefixes.
  * Blocked or unavailable storage holds nothing.
  */
-export function storedPreferenceKeys(prefixes: readonly string[]): string[] {
+export function storedPreferenceKeys(
+  prefixes: readonly string[],
+  getStorage: () => Storage = () => window.localStorage,
+): string[] {
   try {
-    const storage = window.localStorage;
+    const storage = getStorage();
     const keys: string[] = [];
     for (let index = 0; index < storage.length; index += 1) {
       const key = storage.key(index);

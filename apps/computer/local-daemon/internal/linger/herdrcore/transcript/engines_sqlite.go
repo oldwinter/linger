@@ -58,7 +58,6 @@ func (e *Engine) readOpenCodeSQLite(
 	ctx context.Context,
 	ref *SessionRef,
 	cwd string,
-	imageURLBase string,
 ) (*parserState, int64, error) {
 	shadowDB, err := shadowCopySQLiteReadOnly(e.stateDir, ref.RootDir, ref.RelPath)
 	if err != nil {
@@ -70,7 +69,7 @@ func (e *Engine) readOpenCodeSQLite(
 	}
 	defer db.Close()
 
-	state := newParserState(AgentOpenCode, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images, imageURLBase)
+	state := newParserState(AgentOpenCode, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images)
 
 	// Detect schema version (v2 uses `session`/`message`/`part`, v1 uses `sessions`/`messages`).
 	if tableExists(ctx, db, "part") && tableExists(ctx, db, "message") {
@@ -226,7 +225,6 @@ func readOpenCodeV1(ctx context.Context, db *sql.DB, state *parserState, session
 func (e *Engine) readGrokSQLite(
 	ctx context.Context,
 	ref *SessionRef,
-	imageURLBase string,
 ) (*parserState, int64, error) {
 	shadowDB, err := shadowCopySQLiteReadOnly(e.stateDir, ref.RootDir, ref.RelPath)
 	if err != nil {
@@ -238,7 +236,7 @@ func (e *Engine) readGrokSQLite(
 	}
 	defer db.Close()
 
-	state := newParserState(AgentGrok, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images, imageURLBase)
+	state := newParserState(AgentGrok, ref.SessionID, e.homeDir, e.agyHomeDir, ref.FullPath, e.images)
 	if !tableExists(ctx, db, "messages") {
 		return state, 0, nil
 	}

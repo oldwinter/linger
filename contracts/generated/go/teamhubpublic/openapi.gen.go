@@ -15023,6 +15023,27 @@ func (e StudioLighting) Valid() bool {
 	}
 }
 
+// Defines values for SubsessionOrigin.
+const (
+	SubsessionOriginAgentSpawned  SubsessionOrigin = "agent_spawned"
+	SubsessionOriginUnknown       SubsessionOrigin = "unknown"
+	SubsessionOriginUserInitiated SubsessionOrigin = "user_initiated"
+)
+
+// Valid indicates whether the value is a known member of the SubsessionOrigin enum.
+func (e SubsessionOrigin) Valid() bool {
+	switch e {
+	case SubsessionOriginAgentSpawned:
+		return true
+	case SubsessionOriginUnknown:
+		return true
+	case SubsessionOriginUserInitiated:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SystemModelReasoningEffort.
 const (
 	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
@@ -16381,19 +16402,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
-	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
-	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
+	Allowed UrlPreviewFramingFraming = "allowed"
+	Refused UrlPreviewFramingFraming = "refused"
+	Unknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case UrlPreviewFramingFramingAllowed:
+	case Allowed:
 		return true
-	case UrlPreviewFramingFramingRefused:
+	case Refused:
 		return true
-	case UrlPreviewFramingFramingUnknown:
+	case Unknown:
 		return true
 	default:
 		return false
@@ -18029,6 +18050,57 @@ func (e WrappedArchetypeId) Valid() bool {
 	}
 }
 
+// Defines values for WrappedDeviceKind.
+const (
+	WrappedDeviceKindDesktop WrappedDeviceKind = "desktop"
+	WrappedDeviceKindLaptop  WrappedDeviceKind = "laptop"
+	WrappedDeviceKindMobile  WrappedDeviceKind = "mobile"
+	WrappedDeviceKindServer  WrappedDeviceKind = "server"
+)
+
+// Valid indicates whether the value is a known member of the WrappedDeviceKind enum.
+func (e WrappedDeviceKind) Valid() bool {
+	switch e {
+	case WrappedDeviceKindDesktop:
+		return true
+	case WrappedDeviceKindLaptop:
+		return true
+	case WrappedDeviceKindMobile:
+		return true
+	case WrappedDeviceKindServer:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WrappedModelFamily.
+const (
+	WrappedModelFamilyClaude WrappedModelFamily = "claude"
+	WrappedModelFamilyGemini WrappedModelFamily = "gemini"
+	WrappedModelFamilyLocal  WrappedModelFamily = "local"
+	WrappedModelFamilyOpenai WrappedModelFamily = "openai"
+	WrappedModelFamilyOther  WrappedModelFamily = "other"
+)
+
+// Valid indicates whether the value is a known member of the WrappedModelFamily enum.
+func (e WrappedModelFamily) Valid() bool {
+	switch e {
+	case WrappedModelFamilyClaude:
+		return true
+	case WrappedModelFamilyGemini:
+		return true
+	case WrappedModelFamilyLocal:
+		return true
+	case WrappedModelFamilyOpenai:
+		return true
+	case WrappedModelFamilyOther:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WrappedPaletteId.
 const (
 	WrappedPaletteCobalt  WrappedPaletteId = "cobalt"
@@ -18471,6 +18543,18 @@ type Account struct {
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
+}
+
+// AccountNotificationPreferences defines model for AccountNotificationPreferences.
+type AccountNotificationPreferences struct {
+	// SubsessionCompletionNotifications When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
+}
+
+// AccountNotificationPreferencesUpdateRequest defines model for AccountNotificationPreferencesUpdateRequest.
+type AccountNotificationPreferencesUpdateRequest struct {
+	// SubsessionCompletionNotifications Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
 }
 
 // AccountProfile defines model for AccountProfile.
@@ -36060,6 +36144,9 @@ type SideChatSummary struct {
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
 
+	// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+	SubsessionOrigin *SubsessionOrigin `json:"subsession_origin,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId           Id     `json:"tenant_id"`
 	Title              string `json:"title"`
@@ -36387,6 +36474,9 @@ type SubmitTeamBotKnowledgeContributionRequest struct {
 	Tags            *[]string `json:"tags,omitempty"`
 	Title           string    `json:"title"`
 }
+
+// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+type SubsessionOrigin string
 
 // SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
 type SystemModelReasoningEffort string
@@ -40245,6 +40335,13 @@ type WorkItemVersionRequest struct {
 	ExpectedVersion int64 `json:"expected_version"`
 }
 
+// WrappedAgentFlow defines model for WrappedAgentFlow.
+type WrappedAgentFlow struct {
+	Count    int    `json:"count"`
+	FromName string `json:"fromName"`
+	ToName   string `json:"toName"`
+}
+
 // WrappedAgentPair defines model for WrappedAgentPair.
 type WrappedAgentPair struct {
 	AgentA string `json:"agentA"`
@@ -40293,10 +40390,46 @@ type WrappedCrew struct {
 	TotalCollaborations int                      `json:"totalCollaborations"`
 }
 
+// WrappedDailyActivity defines model for WrappedDailyActivity.
+type WrappedDailyActivity struct {
+	AgentEvents int `json:"agentEvents"`
+
+	// Day Local calendar date (YYYY-MM-DD).
+	Day          string `json:"day"`
+	TotalEvents  int    `json:"totalEvents"`
+	UserMessages int    `json:"userMessages"`
+}
+
+// WrappedDevice defines model for WrappedDevice.
+type WrappedDevice struct {
+	Id string `json:"id"`
+
+	// Kind Hardware form factor for connected user devices.
+	Kind   WrappedDeviceKind `json:"kind"`
+	Label  string            `json:"label"`
+	Status string            `json:"status"`
+}
+
+// WrappedDeviceKind Hardware form factor for connected user devices.
+type WrappedDeviceKind string
+
 // WrappedDirectVsDelegated defines model for WrappedDirectVsDelegated.
 type WrappedDirectVsDelegated struct {
 	Delegated int `json:"delegated"`
 	Direct    int `json:"direct"`
+}
+
+// WrappedFamilyShareBucket defines model for WrappedFamilyShareBucket.
+type WrappedFamilyShareBucket struct {
+	Claude float64 `json:"claude"`
+	Gemini float64 `json:"gemini"`
+	Local  float64 `json:"local"`
+	Openai float64 `json:"openai"`
+	Other  float64 `json:"other"`
+
+	// Start Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period).
+	Start     string `json:"start"`
+	TotalRuns int    `json:"totalRuns"`
 }
 
 // WrappedFingerprint defines model for WrappedFingerprint.
@@ -40317,6 +40450,12 @@ type WrappedHighlightRoom struct {
 	Id           string   `json:"id"`
 	MessageCount int      `json:"messageCount"`
 	Title        string   `json:"title"`
+}
+
+// WrappedHighlightRoomDay defines model for WrappedHighlightRoomDay.
+type WrappedHighlightRoomDay struct {
+	Count int    `json:"count"`
+	Day   string `json:"day"`
 }
 
 // WrappedKnowledgeGrowth defines model for WrappedKnowledgeGrowth.
@@ -40345,6 +40484,27 @@ type WrappedLocalAutonomy struct {
 	TopModels          []WrappedTopModel      `json:"topModels"`
 }
 
+// WrappedMainModelDay defines model for WrappedMainModelDay.
+type WrappedMainModelDay struct {
+	Day string `json:"day"`
+
+	// Family Canonical model family grouping for Story Deck charts.
+	Family WrappedModelFamily `json:"family"`
+	Model  string             `json:"model"`
+}
+
+// WrappedMainModelRank defines model for WrappedMainModelRank.
+type WrappedMainModelRank struct {
+	Days int `json:"days"`
+
+	// Family Canonical model family grouping for Story Deck charts.
+	Family  WrappedModelFamily `json:"family"`
+	IsLocal bool               `json:"isLocal"`
+	Model   string             `json:"model"`
+	Runs    int                `json:"runs"`
+	Tokens  int64              `json:"tokens"`
+}
+
 // WrappedMeta defines model for WrappedMeta.
 type WrappedMeta struct {
 	ActiveDays        int             `json:"activeDays"`
@@ -40362,8 +40522,26 @@ type WrappedMeta struct {
 	Year        int           `json:"year"`
 }
 
+// WrappedModelFamily Canonical model family grouping for Story Deck charts.
+type WrappedModelFamily string
+
 // WrappedPaletteId Recommended spectral palette for the deterministic bespoke wallpaper.
 type WrappedPaletteId string
+
+// WrappedPeakWorkday defines model for WrappedPeakWorkday.
+type WrappedPeakWorkday struct {
+	AgentHours  float64                     `json:"agentHours"`
+	Day         string                      `json:"day"`
+	Segments    []WrappedPeakWorkdaySegment `json:"segments"`
+	TotalEvents int                         `json:"totalEvents"`
+}
+
+// WrappedPeakWorkdaySegment defines model for WrappedPeakWorkdaySegment.
+type WrappedPeakWorkdaySegment struct {
+	Count int     `json:"count"`
+	Hours float64 `json:"hours"`
+	Label string  `json:"label"`
+}
 
 // WrappedPeriod Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
 type WrappedPeriod string
@@ -40391,6 +40569,20 @@ type WrappedScoreAxes struct {
 	NightOwl        float64 `json:"nightOwl"`
 }
 
+// WrappedStoryData defines model for WrappedStoryData.
+type WrappedStoryData struct {
+	AgentFlows         []WrappedAgentFlow         `json:"agentFlows"`
+	DailyActivity      []WrappedDailyActivity     `json:"dailyActivity"`
+	Devices            []WrappedDevice            `json:"devices"`
+	EstimatedCostUsd   float64                    `json:"estimatedCostUsd"`
+	FamilyTimeline     []WrappedFamilyShareBucket `json:"familyTimeline"`
+	HighlightRoomDaily []WrappedHighlightRoomDay  `json:"highlightRoomDaily"`
+	MainModelDays      []WrappedMainModelDay      `json:"mainModelDays"`
+	MainModelRanking   []WrappedMainModelRank     `json:"mainModelRanking"`
+	PeakWorkday        *WrappedPeakWorkday        `json:"peakWorkday,omitempty"`
+	TotalTokens        int64                      `json:"totalTokens"`
+}
+
 // WrappedSummaryResponse defines model for WrappedSummaryResponse.
 type WrappedSummaryResponse struct {
 	Crew          WrappedCrew          `json:"crew"`
@@ -40398,6 +40590,7 @@ type WrappedSummaryResponse struct {
 	LocalAutonomy WrappedLocalAutonomy `json:"localAutonomy"`
 	Meta          WrappedMeta          `json:"meta"`
 	Rhythm        WrappedRhythm        `json:"rhythm"`
+	Story         *WrappedStoryData    `json:"story,omitempty"`
 }
 
 // WrappedTopAction defines model for WrappedTopAction.
@@ -41925,6 +42118,9 @@ type ChangeEmailJSONRequestBody = EmailChangeRequest
 
 // SetAccountGenerationLanguageJSONRequestBody defines body for SetAccountGenerationLanguage for application/json ContentType.
 type SetAccountGenerationLanguageJSONRequestBody = GenerationLanguageRequest
+
+// PutAccountNotificationPreferencesJSONRequestBody defines body for PutAccountNotificationPreferences for application/json ContentType.
+type PutAccountNotificationPreferencesJSONRequestBody = AccountNotificationPreferencesUpdateRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = PasswordChangeRequest

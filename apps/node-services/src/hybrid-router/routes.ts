@@ -2,6 +2,7 @@ import { isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
+import { isUnknownReferenceModelError } from "./hardening-lingerx.js";
 import type { HybridRouterRuntimeBridge } from "./runtime-bridge.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
@@ -43,7 +44,7 @@ function jsonError(
 ): Response {
   return Response.json(
     { error: { code, message: sanitizeRouterErrorMessage(message) } },
-    { status },
+    { status, headers: { "cache-control": "no-store" } },
   );
 }
 
@@ -66,6 +67,16 @@ function parseQueueEndpoint(
     typeof value.computer_id === "string" ? value.computer_id.trim() : "";
   const runtimeType =
     typeof value.runtime_type === "string" ? value.runtime_type.trim() : "";
+  if (value.model !== undefined && typeof value.model !== "string") {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "Invalid model queue endpoint",
+      ),
+    };
+  }
   const model =
     typeof value.model === "string" ? value.model.trim() : undefined;
   const supportedRuntimeTypes = new Set([
@@ -86,7 +97,8 @@ function parseQueueEndpoint(
     isDangerousKey(computerId) ||
     !supportedRuntimeTypes.has(runtimeType) ||
     (model !== undefined &&
-      (model.length > MAX_MODEL_ID_LENGTH ||
+      (model.length === 0 ||
+        model.length > MAX_MODEL_ID_LENGTH ||
         hasAsciiControlChars(model) ||
         isDangerousKey(model)))
   ) {
@@ -150,6 +162,20 @@ export function createHybridRouterApp(
   const prefix = basePrefix.replace(/\/+$/u, "");
   const app = new Hono();
 
+  app.use("*", async (context, next) => {
+    await next();
+    context.header("cache-control", "no-store");
+  });
+
+  app.notFound(() => jsonError(404, "not_found", "Route not found"));
+  app.onError((error) =>
+    jsonError(
+      500,
+      "hybrid_router_internal_error",
+      sanitizeRouterErrorMessage(error),
+    ),
+  );
+
   app.get(`${prefix}/overview`, async (context) => {
     try {
       const requestedModel = context.req.query("reference_model_id")?.trim();
@@ -206,9 +232,16 @@ export function createHybridRouterApp(
       await services.ledger.setDefaultReferenceModel(modelId);
       return context.json(services.ledger.getSnapshot(), 200);
     } catch (error) {
+      if (isUnknownReferenceModelError(error)) {
+        return jsonError(
+          400,
+          "invalid_reference_model",
+          sanitizeRouterErrorMessage(error),
+        );
+      }
       return jsonError(
-        400,
-        "invalid_reference_model",
+        500,
+        "savings_ledger_persist_failed",
         sanitizeRouterErrorMessage(error),
       );
     }
@@ -270,37 +303,51 @@ export function createHybridRouterApp(
       }
     }
 
-    const snapshot = services.runtimeBridge.updateAvailability({
-      ...(typeof body.localModelAvailable === "boolean"
-        ? { localModelAvailable: body.localModelAvailable }
-        : {}),
-      ...(typeof body.memoryArbiterYielded === "boolean"
-        ? { memoryArbiterYielded: body.memoryArbiterYielded }
-        : {}),
-      ...(typeof body.privacyAirlockEnabled === "boolean"
-        ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
-        : {}),
-      ...(body.activeLocalModelId === null ||
-      typeof body.activeLocalModelId === "string"
-        ? { activeLocalModelId: body.activeLocalModelId }
-        : {}),
-      ...(body.activeLocalModelBytes === null ||
-      typeof body.activeLocalModelBytes === "number"
-        ? { activeLocalModelBytes: body.activeLocalModelBytes }
-        : {}),
-    });
-    return context.json(snapshot, 200);
+    try {
+      const snapshot = services.runtimeBridge.updateAvailability({
+        ...(typeof body.localModelAvailable === "boolean"
+          ? { localModelAvailable: body.localModelAvailable }
+          : {}),
+        ...(typeof body.memoryArbiterYielded === "boolean"
+          ? { memoryArbiterYielded: body.memoryArbiterYielded }
+          : {}),
+        ...(typeof body.privacyAirlockEnabled === "boolean"
+          ? { privacyAirlockEnabled: body.privacyAirlockEnabled }
+          : {}),
+        ...(body.activeLocalModelId === null ||
+        typeof body.activeLocalModelId === "string"
+          ? { activeLocalModelId: body.activeLocalModelId }
+          : {}),
+        ...(body.activeLocalModelBytes === null ||
+        typeof body.activeLocalModelBytes === "number"
+          ? { activeLocalModelBytes: body.activeLocalModelBytes }
+          : {}),
+      });
+      return context.json(snapshot, 200);
+    } catch (error) {
+      return jsonError(
+        400,
+        "invalid_request",
+        sanitizeRouterErrorMessage(error),
+      );
+    }
   });
 
   app.get(`${prefix}/companion-health`, (context) => {
-    const rawComputerId = context.req.query("computer_id")?.trim();
-    const computerId =
-      rawComputerId &&
-      rawComputerId.length <= MAX_MODEL_ID_LENGTH &&
-      !hasAsciiControlChars(rawComputerId) &&
-      !isDangerousKey(rawComputerId)
-        ? rawComputerId
-        : undefined;
+    const rawComputerIdParam = context.req.query("computer_id");
+    let computerId: string | undefined;
+    if (rawComputerIdParam !== undefined) {
+      const trimmed = rawComputerIdParam.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_MODEL_ID_LENGTH ||
+        hasAsciiControlChars(trimmed) ||
+        isDangerousKey(trimmed)
+      ) {
+        return jsonError(400, "invalid_request", "Invalid computer_id");
+      }
+      computerId = trimmed;
+    }
     const memoryHealth = services.getMemoryCompanionHealth?.();
     const queueHealth = services.getModelQueueHealth?.(computerId);
     const payload: CompanionHealthSummary = {
@@ -346,7 +393,12 @@ export function createHybridRouterApp(
     const endpoint = parseQueueEndpoint(parsed.data);
     if (!endpoint.ok) return endpoint.response;
     const key = parsed.data.key.trim();
-    if (key.length === 0 || key.length > 256 || hasAsciiControlChars(key)) {
+    if (
+      key.length === 0 ||
+      key.length > 256 ||
+      hasAsciiControlChars(key) ||
+      isDangerousKey(key)
+    ) {
       return jsonError(400, "invalid_request", "Invalid model queue key");
     }
     const canceled = services.modelQueueControls.cancel(endpoint.endpoint, key);

@@ -37,6 +37,8 @@ import type {
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { isImeComposition } from "@/lib/ime";
 
 import {
@@ -1425,6 +1427,8 @@ export function LocalQueueBar({
     ? (items.find((item) => item.id === runtimeState.editingItemId) ?? null)
     : null;
   const editingItemId = editingItem ? editingItem.id : null;
+  const editingSessionId =
+    editingItemId && (runtimeState.editingSessionId ?? editingItemId);
   const editingOriginalBody = editingItem ? editingItem.body : "";
   const editingDraft = editingItemId ? runtimeState.editingDraft : "";
   const isEditing = editingItemId !== null;
@@ -1490,17 +1494,17 @@ export function LocalQueueBar({
     originalText: editingOriginalBody,
     scope: editRecoveryScope,
     targetAvailable: editingItem !== null,
-    targetId: editingItemId,
+    targetId: editingSessionId,
     targetKind: "queued_message",
   });
 
   useEffect(() => {
-    if (editingItemId && editTextareaRef.current) {
+    if (editingSessionId && editTextareaRef.current) {
       const el = editTextareaRef.current;
       el.focus({ preventScroll: true });
       el.setSelectionRange(el.value.length, el.value.length);
     }
-  }, [editingItemId]);
+  }, [editingSessionId]);
 
   const blockingRunState = useMemo(
     () =>
@@ -2754,6 +2758,7 @@ export function LocalQueueBar({
       ...current,
       editingDraft: item.body,
       editingItemId: item.id,
+      editingSessionId: item.id,
     }));
   }
 
@@ -3078,7 +3083,7 @@ export function LocalQueueBar({
                       className="rounded-lg bg-card/90 p-2"
                       data-local-queued-id={item.id}
                       data-testid={`local-queue-item-editing-${item.id}`}
-                      key={item.id}
+                      key={editingSessionId}
                     >
                       <textarea
                         aria-label={t(m.queueEditTextareaAria)}
@@ -3156,6 +3161,13 @@ export function LocalQueueBar({
                     <div className="flex shrink-0 items-center gap-1">
                       {!isPaused && !isEditing && agentWorking && canCompose ? (
                         <Button
+                          aria-label={
+                            compactAriaTarget(preview)
+                              ? t(uxa.steerQueuedMessageTarget, {
+                                  preview: compactAriaTarget(preview),
+                                })
+                              : undefined
+                          }
                           className="h-6 gap-1 px-1.5 text-[11px]"
                           data-testid={`local-queue-steer-${item.id}`}
                           data-voice-risk="never"
@@ -3173,7 +3185,13 @@ export function LocalQueueBar({
                         </Button>
                       ) : null}
                       <Button
-                        aria-label={t(m.queueEditItemAria)}
+                        aria-label={
+                          compactAriaTarget(preview)
+                            ? t(uxa.editQueuedMessageTarget, {
+                                preview: compactAriaTarget(preview),
+                              })
+                            : t(m.queueEditItemAria)
+                        }
                         className="size-6 text-app-muted hover:text-app-ink"
                         data-testid={`local-queue-edit-${item.id}`}
                         disabled={isThisDispatching || !canCompose}
@@ -3190,7 +3208,13 @@ export function LocalQueueBar({
                         />
                       </Button>
                       <Button
-                        aria-label={t(m.queueRemoveItemAria)}
+                        aria-label={
+                          compactAriaTarget(preview)
+                            ? t(uxa.removeQueuedMessageTarget, {
+                                preview: compactAriaTarget(preview),
+                              })
+                            : t(m.queueRemoveItemAria)
+                        }
                         className="size-6 text-app-muted hover:text-app-ink"
                         data-testid={`local-queue-remove-${item.id}`}
                         data-voice-risk="never"
@@ -3225,8 +3249,9 @@ export function LocalQueueBar({
               {visibleError}
             </span>
             <button
-              aria-label={t(m.queueCancelEditAction)}
+              aria-label={t(uxa.dismissQueueError)}
               className="shrink-0 rounded p-0.5 text-app-muted hover:text-app-ink"
+              data-voice-close=""
               onClick={() => setQueueError(null)}
               type="button"
             >

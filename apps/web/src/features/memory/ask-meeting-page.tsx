@@ -242,7 +242,11 @@ function AskMeetingPageContent({
             className="ui-field-control min-h-24 w-full resize-none"
             id={questionId}
             maxLength={1000}
-            onChange={(event) => setQuestion(event.target.value)}
+            onChange={(event) => {
+              seqRef.current += 1;
+              setAskError(false);
+              setQuestion(event.target.value);
+            }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) {
                 return;

@@ -4,7 +4,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import {
   isValidSkillName,
-  MAX_SKILL_DESCRIPTION_LENGTH,
+  limitSkillDescription,
   normalizeSkillSlug,
 } from "@/features/skills/skill-frontmatter";
 import {
@@ -283,11 +283,10 @@ export function serializeDraftToSkillMarkdown(
   t: Translate,
 ): string {
   const safeSlug = deriveValidSkillSlug(draft.slug || draft.title);
-  const safeDescription = sliceUnicodeCodePoints(
+  const safeDescription = limitSkillDescription(
     sanitizePromptMarkdownText(
       draft.summary || draft.title || t(m.defaultSkillSummary),
     ),
-    MAX_SKILL_DESCRIPTION_LENGTH,
   );
   const version = `1.0.${Math.max(0, Math.floor(draft.versionMinor))}`;
 

@@ -21,13 +21,16 @@ import { templateMessages } from "./fill-in-templates-lingerx/templates.messages
 import {
   lookupSkillToken,
   skillOptionIdentityKey,
+  type ComposerSlashBadge,
   type ComposerSlashCommand,
+  type ComposerSlashCommandSection,
   type MessageSkillOption,
   type MessageSkillQuery,
   type MessageSkillSource,
   type SkillSourceFilter,
   type SlashPickerItem,
 } from "./message-composer-references";
+import { runtimeSlashMessages } from "./runtime-slash-lingerx/runtime-slash.messages";
 
 const TemplatePicker = lazy(async () => ({
   default: (await import("./fill-in-templates-lingerx/template-picker"))
@@ -72,11 +75,37 @@ function skillRowIcon(source: MessageSkillSource | undefined) {
   return FileCodeIcon;
 }
 
+function commandSectionTitle(
+  section: ComposerSlashCommandSection | undefined,
+  roomActionsLabel: string,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (section) {
+    case "engine":
+      return t(runtimeSlashMessages.sectionEngineModes);
+    case "session":
+      return t(runtimeSlashMessages.sectionSessionShortcuts);
+    case "room":
+    default:
+      return roomActionsLabel;
+  }
+}
+
+function commandBadgeLabel(
+  badge: ComposerSlashBadge | undefined,
+  t: ReturnType<typeof useT>,
+): string | null {
+  if (badge === "quotaHeavy") return t(runtimeSlashMessages.badgeQuotaHeavy);
+  if (badge === "paidPlanOnly") return t(runtimeSlashMessages.badgePaidPlan);
+  return null;
+}
+
 /**
- * Unified `/` floating palette supporting:
- * - Compact Room actions menu when only slash commands match (e.g. `/btw`, `/jury`, `/skills`)
- * - Two-pane Skills & Room actions command palette with category filters,
- *   recent skills, local harness badges, command shortcuts, and a right-hand detail inspector.
+ * Unified `/` floating command palette supporting:
+ * - Compact single-section Room actions menu when only legacy room actions match
+ * - Grouped Raycast x Orca layered two-pane palette (Engine modes, Room actions,
+ *   Session shortcuts, Recent & Skills) with monochrome badges and right-hand
+ *   detail inspector that collapses cleanly to single column on mobile viewports.
  */
 export function ComposerSlashMenu({
   activeIndex,
@@ -160,13 +189,20 @@ export function ComposerSlashMenu({
     );
   }
 
+  const actionsHeading = sectionLabel ?? t(composerMessages.roomActions);
   const onlyCommands =
     !skillQuery &&
     items.length > 0 &&
     items.every((item) => item.kind === "command");
 
-  if (onlyCommands) {
-    const heading = sectionLabel ?? t(composerMessages.roomActions);
+  const hasLayeredRuntimeSections = items.some(
+    (item) =>
+      item.kind === "command" &&
+      (item.command.section === "engine" || item.command.section === "session"),
+  );
+
+  // Legacy single-section Room actions only (e.g. standalone composer with `/jury` or `/btw`).
+  if (onlyCommands && !hasLayeredRuntimeSections) {
     const selectedCommand =
       items[activeIndex]?.kind === "command"
         ? items[activeIndex].command
@@ -177,11 +213,11 @@ export function ComposerSlashMenu({
         data-composer-slash-menu="true"
       >
         <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
-          {heading}
+          {actionsHeading}
           {templateButton}
         </div>
         <div
-          aria-label={heading}
+          aria-label={actionsHeading}
           className="workspace-scrollbar max-h-60 overflow-y-auto p-1.5"
           id={listId}
           ref={listRef}
@@ -190,10 +226,12 @@ export function ComposerSlashMenu({
           {items.map((entry, index) => {
             if (entry.kind !== "command") return null;
             const { command } = entry;
+            const badgeText = commandBadgeLabel(command.badge, t);
             return (
               <button
                 aria-selected={index === activeIndex}
                 className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                data-voice-risk={command.voiceRisk}
                 id={`${listId}-${index}`}
                 key={command.id}
                 onClick={() => onSelectCommand(command)}
@@ -216,7 +254,11 @@ export function ComposerSlashMenu({
                     <span className="truncate text-xs font-medium text-app-muted">
                       {command.title}
                     </span>
-                    {command.shortcut ? (
+                    {badgeText ? (
+                      <span className="ml-auto shrink-0 rounded-full border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-app-muted">
+                        {badgeText}
+                      </span>
+                    ) : command.shortcut ? (
                       <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
                         {command.shortcut}
                       </kbd>
@@ -244,10 +286,17 @@ export function ComposerSlashMenu({
   const listboxLabel = scopedAgent
     ? t(composerMessages.skillsFor, { name: scopedAgent.display_name })
     : t(composerMessages.skillsAndCommandsLabel);
-  const actionsHeading = sectionLabel ?? t(composerMessages.roomActions);
-  const hasMultipleSections =
-    items.some((item) => item.kind === "skill" && item.section === "recent") ||
-    items.some((item) => item.kind === "command");
+
+  const distinctSectionKeys = new Set<string>();
+  for (const item of items) {
+    if (item.kind === "command") {
+      distinctSectionKeys.add(`command:${item.command.section ?? "room"}`);
+    } else {
+      distinctSectionKeys.add(item.section);
+    }
+  }
+  const showSectionHeaders =
+    distinctSectionKeys.size > 1 || hasLayeredRuntimeSections;
 
   let lastSectionKey: string | null = null;
 
@@ -256,7 +305,7 @@ export function ComposerSlashMenu({
       className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(44rem,100%,calc(100vw-2rem))] max-w-full flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
       data-composer-slash-menu="true"
     >
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           {scopedAgent ? (
             <>
@@ -318,7 +367,7 @@ export function ComposerSlashMenu({
         ) : null}
       </div>
 
-      <div className="grid min-h-0 flex-1 sm:grid-cols-[minmax(0,17rem)_minmax(0,1fr)]">
+      <div className="grid min-h-0 flex-1 sm:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
         <div
           aria-label={listboxLabel}
           className="workspace-scrollbar min-h-14 overflow-y-auto p-1.5 sm:border-r sm:border-app-border"
@@ -329,25 +378,33 @@ export function ComposerSlashMenu({
           {items.length > 0 ? (
             items.map((entry, index) => {
               const sectionKey =
-                entry.kind === "command" ? "command" : entry.section;
+                entry.kind === "command"
+                  ? `command:${entry.command.section ?? "room"}`
+                  : entry.section;
               const showSectionHeader =
-                hasMultipleSections && sectionKey !== lastSectionKey;
+                showSectionHeaders && sectionKey !== lastSectionKey;
               lastSectionKey = sectionKey;
 
               const sectionTitle =
-                sectionKey === "recent"
-                  ? t(composerMessages.recentSkills)
-                  : sectionKey === "command"
-                    ? actionsHeading
+                entry.kind === "command"
+                  ? commandSectionTitle(
+                      entry.command.section,
+                      actionsHeading,
+                      t,
+                    )
+                  : sectionKey === "recent"
+                    ? t(composerMessages.recentSkills)
                     : t(composerMessages.allSkillsHeading);
 
               if (entry.kind === "command") {
                 const { command } = entry;
+                const badgeText = commandBadgeLabel(command.badge, t);
                 return (
                   <div key={`cmd-${command.id}`}>
                     {showSectionHeader ? (
                       <div
-                        className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2"}`}
+                        className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2.5"}`}
+                        data-slash-section={command.section ?? "room"}
                         role="presentation"
                       >
                         {sectionTitle}
@@ -355,7 +412,10 @@ export function ComposerSlashMenu({
                     ) : null}
                     <button
                       aria-selected={index === activeIndex}
-                      className={`flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                      className={`flex min-h-10 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                      data-slash-command-id={command.id}
+                      data-slash-command-mode={command.mode ?? "action"}
+                      data-voice-risk={command.voiceRisk}
                       id={`${listId}-${index}`}
                       onClick={() => onSelectCommand(command)}
                       onMouseDown={(event) => event.preventDefault()}
@@ -377,7 +437,11 @@ export function ComposerSlashMenu({
                           <span className="truncate font-mono text-xs font-semibold text-app-ink">
                             {command.command}
                           </span>
-                          {command.shortcut ? (
+                          {badgeText ? (
+                            <span className="ml-auto shrink-0 rounded-full border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-app-muted">
+                              {badgeText}
+                            </span>
+                          ) : command.shortcut ? (
                             <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[10px] font-normal leading-none text-app-muted">
                               {command.shortcut}
                             </kbd>
@@ -400,7 +464,7 @@ export function ComposerSlashMenu({
                 <div key={`${entry.section}-${skillOptionIdentityKey(skill)}`}>
                   {showSectionHeader ? (
                     <div
-                      className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2"}`}
+                      className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2.5"}`}
                       role="presentation"
                     >
                       {sectionTitle}
@@ -514,31 +578,50 @@ export function ComposerSlashMenu({
               </div>
             </div>
           ) : selectedItem?.kind === "command" ? (
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <p className="font-mono text-sm font-semibold text-app-ink">
-                  {selectedItem.command.command}
+            <div className="flex h-full flex-col justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-mono text-sm font-semibold text-app-ink">
+                    {selectedItem.command.command}
+                  </p>
+                  <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-app-muted">
+                    {commandSectionTitle(
+                      selectedItem.command.section,
+                      actionsHeading,
+                      t,
+                    )}
+                  </span>
+                  {selectedItem.command.badge ? (
+                    <span className="rounded-full border border-app-border bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-muted">
+                      {commandBadgeLabel(selectedItem.command.badge, t)}
+                    </span>
+                  ) : null}
+                  {selectedItem.command.shortcut ? (
+                    <kbd className="ml-auto rounded-[5px] border border-app-border/80 bg-card px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
+                      {selectedItem.command.shortcut}
+                    </kbd>
+                  ) : null}
+                </div>
+                <p className="mt-1.5 text-xs font-medium text-app-muted">
+                  {selectedItem.command.title}
                 </p>
-                <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-app-muted">
-                  {actionsHeading}
-                </span>
-                {selectedItem.command.shortcut ? (
-                  <kbd className="ml-auto rounded-[5px] border border-app-border/80 bg-card px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
-                    {selectedItem.command.shortcut}
-                  </kbd>
+                <p className="mt-2.5 whitespace-pre-wrap text-sm leading-5 text-app-body">
+                  {selectedItem.command.description}
+                </p>
+                {selectedItem.command.hint ? (
+                  <div className="mt-3 rounded-lg border border-app-border/70 bg-app-surface px-2.5 py-2 text-xs leading-4 text-app-muted">
+                    <span className="font-medium text-app-ink">
+                      {t(runtimeSlashMessages.detailUsageLabel)}:{" "}
+                    </span>
+                    {selectedItem.command.hint}
+                  </div>
                 ) : null}
               </div>
-              <p className="mt-1 text-xs font-medium text-app-muted">
-                {selectedItem.command.title}
+              <p className="text-[11px] text-app-subtle">
+                {selectedItem.command.mode === "prefix"
+                  ? t(runtimeSlashMessages.detailPrefixInsertHint)
+                  : t(runtimeSlashMessages.detailActionRunHint)}
               </p>
-              <p className="mt-2.5 whitespace-pre-wrap text-sm leading-5 text-app-body">
-                {selectedItem.command.description}
-              </p>
-              {selectedItem.command.hint ? (
-                <p className="mt-3 text-xs text-app-subtle">
-                  {selectedItem.command.hint}
-                </p>
-              ) : null}
             </div>
           ) : (
             <p className="text-sm text-app-muted">

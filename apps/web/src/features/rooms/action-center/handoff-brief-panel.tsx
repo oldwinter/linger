@@ -17,6 +17,8 @@ import type {
 import { safeExternalHttpUrl } from "@/features/work-items/work-item-external-links";
 import type { Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
 
@@ -199,6 +201,13 @@ function AttemptCard({
       {unresolved ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
           <button
+            aria-label={
+              compactAriaTarget(attempt.title)
+                ? t(isSeen ? uxa.markUnseenTarget : uxa.markSeenTarget, {
+                    title: compactAriaTarget(attempt.title),
+                  })
+                : undefined
+            }
             className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
             onClick={onMarkSeen}
             type="button"
@@ -207,6 +216,13 @@ function AttemptCard({
             {isSeen ? t(m.markUnseen) : t(m.markSeen)}
           </button>
           <button
+            aria-label={
+              compactAriaTarget(attempt.title)
+                ? t(uxa.snoozeAttemptTarget, {
+                    title: compactAriaTarget(attempt.title),
+                  })
+                : undefined
+            }
             className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
             onClick={onSnooze}
             type="button"

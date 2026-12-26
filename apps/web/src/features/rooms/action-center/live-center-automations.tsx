@@ -266,10 +266,20 @@ function automationActionTargets(
   }
   // An identical schedule (or two paused rows) has no further public detail.
   // Keep the tie-break stable across list reorders without reading out IDs.
+  const taken = new Set(rows.map((row) => row.target));
   for (const group of collisions()) {
     group.sort((a, b) => a.entry.routine.id.localeCompare(b.entry.routine.id));
     group.forEach((row, index) => {
-      row.target += ` (${index + 1}/${group.length})`;
+      const position = `(${index + 1}/${group.length})`;
+      let target = `${row.target} ${position}`;
+      // A literal Room name like "Launch (1/2)" owns its suffix.
+      let prefix = "";
+      while (taken.has(target)) {
+        prefix += `${position} `;
+        target = prefix + row.target;
+      }
+      taken.add(target);
+      row.target = target;
       row.needsLabel = true;
     });
   }

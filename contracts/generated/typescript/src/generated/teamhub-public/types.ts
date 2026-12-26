@@ -379,6 +379,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/account/notification-preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the signed-in Account's notification preferences. */
+    get: operations["getAccountNotificationPreferences"];
+    /** Update the signed-in Account's notification preferences. */
+    put: operations["putAccountNotificationPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/account/password": {
     parameters: {
       query?: never;
@@ -13406,6 +13424,17 @@ export interface components {
       /** @description Restore a device's saved choice only if the Account has none. */
       only_if_unset?: boolean;
     };
+    AccountNotificationPreferences: {
+      /**
+       * @description When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+       * @default false
+       */
+      subsession_completion_notifications: boolean;
+    };
+    AccountNotificationPreferencesUpdateRequest: {
+      /** @description Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications. */
+      subsession_completion_notifications: boolean;
+    };
     PasswordChangeRequest: {
       current_password: string;
       /** @description 8-1024 UTF-8 bytes. TeamHub counts bytes; minLength and maxLength count characters, so they bound the byte rule only loosely. */
@@ -19257,6 +19286,11 @@ export interface components {
      * @enum {string}
      */
     SideChatRunState: "running" | "idle";
+    /**
+     * @description Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+     * @enum {string}
+     */
+    SubsessionOrigin: "agent_spawned" | "user_initiated" | "unknown";
     /** @description Summary of a parallel Side Chat or stealth /btw Side Cabin attached to a Room. Each owns an independent Meta Execution Context so it runs concurrently with the parent Room. */
     SideChatSummary: {
       id: components["schemas"]["Id"];
@@ -19274,6 +19308,8 @@ export interface components {
       forked_from_message_id?: components["schemas"]["Id"];
       /** @description Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links. */
       bound_work_item_id?: components["schemas"]["Id"];
+      /** @description Optional provenance indicating whether this Side Chat was started by an Agent (agent_spawned) or a Human (user_initiated). Omitted by older servers, which clients treat as unknown (fail-open). */
+      subsession_origin?: components["schemas"]["SubsessionOrigin"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];
@@ -28765,12 +28801,101 @@ export interface components {
       seed: number;
       recommendedPalette: components["schemas"]["WrappedPaletteId"];
     };
+    WrappedDailyActivity: {
+      /** @description Local calendar date (YYYY-MM-DD). */
+      day: string;
+      totalEvents: number;
+      userMessages: number;
+      agentEvents: number;
+    };
+    WrappedFamilyShareBucket: {
+      /** @description Period bucket key (YYYY-MM for year period or YYYY-MM-DD for 30d period). */
+      start: string;
+      totalRuns: number;
+      /** Format: double */
+      local: number;
+      /** Format: double */
+      claude: number;
+      /** Format: double */
+      openai: number;
+      /** Format: double */
+      gemini: number;
+      /** Format: double */
+      other: number;
+    };
+    /**
+     * @description Canonical model family grouping for Story Deck charts.
+     * @enum {string}
+     */
+    WrappedModelFamily: "local" | "claude" | "openai" | "gemini" | "other";
+    WrappedMainModelDay: {
+      day: string;
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+    };
+    WrappedMainModelRank: {
+      model: string;
+      family: components["schemas"]["WrappedModelFamily"];
+      isLocal: boolean;
+      days: number;
+      runs: number;
+      /** Format: int64 */
+      tokens: number;
+    };
+    /**
+     * @description Hardware form factor for connected user devices.
+     * @enum {string}
+     */
+    WrappedDeviceKind: "laptop" | "desktop" | "server" | "mobile";
+    WrappedDevice: {
+      id: string;
+      label: string;
+      kind: components["schemas"]["WrappedDeviceKind"];
+      status: string;
+    };
+    WrappedAgentFlow: {
+      fromName: string;
+      toName: string;
+      count: number;
+    };
+    WrappedHighlightRoomDay: {
+      day: string;
+      count: number;
+    };
+    WrappedPeakWorkdaySegment: {
+      label: string;
+      /** Format: double */
+      hours: number;
+      count: number;
+    };
+    WrappedPeakWorkday: {
+      day: string;
+      /** Format: double */
+      agentHours: number;
+      totalEvents: number;
+      segments: components["schemas"]["WrappedPeakWorkdaySegment"][];
+    };
+    WrappedStoryData: {
+      dailyActivity: components["schemas"]["WrappedDailyActivity"][];
+      familyTimeline: components["schemas"]["WrappedFamilyShareBucket"][];
+      mainModelDays: components["schemas"]["WrappedMainModelDay"][];
+      mainModelRanking: components["schemas"]["WrappedMainModelRank"][];
+      devices: components["schemas"]["WrappedDevice"][];
+      agentFlows: components["schemas"]["WrappedAgentFlow"][];
+      highlightRoomDaily: components["schemas"]["WrappedHighlightRoomDay"][];
+      peakWorkday?: components["schemas"]["WrappedPeakWorkday"];
+      /** Format: int64 */
+      totalTokens: number;
+      /** Format: double */
+      estimatedCostUsd: number;
+    };
     WrappedSummaryResponse: {
       meta: components["schemas"]["WrappedMeta"];
       rhythm: components["schemas"]["WrappedRhythm"];
       crew: components["schemas"]["WrappedCrew"];
       localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
       fingerprint: components["schemas"]["WrappedFingerprint"];
+      story?: components["schemas"]["WrappedStoryData"];
     };
     /**
      * @description Topology node category represented on the Agent Operations Canvas.
@@ -32520,6 +32645,55 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  putAccountNotificationPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AccountNotificationPreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved notification preferences for the signed-in Account. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AccountNotificationPreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      500: components["responses"]["InternalError"];
     };
   };
   changePassword: {

@@ -1,5 +1,6 @@
 import react from "@vitejs/plugin-react";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 
@@ -169,6 +170,25 @@ export function resolveDevelopmentProxy(
   };
 }
 
+export function webNoticeAssets(root: string) {
+  const notice = readFileSync(join(root, "NOTICE"), "utf8");
+  const assets = [{ fileName: "NOTICE", source: notice }];
+  // NOTICE covers all products. Only ship these Web licenses when referenced.
+  const references = new Set(notice.split(/[\s,`]+/));
+  for (const fileName of [
+    "third_party/licenses/alma-MIT.txt",
+    "third_party/licenses/antv-infographic-MIT.txt",
+  ]) {
+    if (references.has(fileName)) {
+      assets.push({
+        fileName,
+        source: readFileSync(join(root, fileName), "utf8"),
+      });
+    }
+  }
+  return assets;
+}
+
 export default defineConfig(({ command, mode }) => {
   const environment = loadEnv(mode, repositoryRoot, "");
   const configuredPort = Number(process.env.PORT ?? environment.PORT ?? 3000);
@@ -206,6 +226,11 @@ export default defineConfig(({ command, mode }) => {
               // Keep heavy lazy-only third-party ecosystems strictly isolated so
               // lightweight routes like room-chat never download editor,
               // terminal, WebRTC, PDF, emoji, motion, or Office bundles.
+              {
+                name: "agent-tower-3d-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]three[\\/]/,
+              },
               {
                 name: "mantine-vendor",
                 priority: 80,
@@ -435,11 +460,13 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       react(),
       {
-        name: "terminal-font-licenses",
+        name: "web-licenses",
         apply: "build",
         generateBundle() {
+          for (const asset of webNoticeAssets(repositoryRoot)) {
+            this.emitFile({ type: "asset", ...asset });
+          }
           for (const fileName of [
-            "NOTICE",
             "third_party/licenses/OFL-1.1.txt",
             "third_party/licenses/nerd-fonts-MIT.txt",
             "third_party/licenses/powerline-symbols.txt",

@@ -16,6 +16,7 @@ import {
   voiceClose,
   voiceNavigate,
   voiceOpenResult,
+  voiceRiskyTarget,
   voiceScroll,
   voiceOverlays,
   voiceScrollRegions,
@@ -232,6 +233,32 @@ describe("Voice Mode screen actions", () => {
     expect(voiceClose()).toBe(true);
     expect(closed).toHaveBeenCalledOnce();
   });
+  it("offers read-only controls without treating inline disclosures as panel dismissals", () => {
+    document.body.innerHTML = `
+      <aside data-voice-closable>
+        <button data-voice-readonly>Archived helpers</button>
+        <button data-voice-readonly>Hide summary</button>
+        <a href="/settings" data-voice-readonly>All permissions granted</a>
+        <button data-voice-risk="never">Restore Room</button>
+      </aside>`;
+    for (const node of document.querySelectorAll<HTMLElement>(
+      "aside, button, a",
+    )) {
+      node.getBoundingClientRect = () => new DOMRect(10, 10, 120, 32);
+    }
+    expect(collectVoiceElements().map(({ name }) => name)).toEqual([
+      "Archived helpers",
+      "Hide summary",
+      "All permissions granted",
+    ]);
+    for (const node of document.querySelectorAll<HTMLElement>(
+      "[data-voice-readonly]",
+    )) {
+      expect(voiceRiskyTarget(node, node.textContent)).toBe(false);
+    }
+    expect(voiceCanClose()).toBe(false);
+  });
+
   it("closes a docked side panel that marks itself closable, by its Hide button", () => {
     const panel = document.createElement("aside");
     panel.setAttribute("aria-label", "Panel sidebar");

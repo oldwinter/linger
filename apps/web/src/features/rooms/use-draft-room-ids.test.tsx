@@ -2,6 +2,9 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   clearRoomDrafts,
+  draftStorageEntries,
+  hasRoomDrafts,
+  readRoomComposerDraft,
   writeRoomComposerDraft,
   type RoomDraftScope,
 } from "./room-drafts";
@@ -19,7 +22,68 @@ function save(scope: RoomDraftScope, body: string) {
 }
 afterEach(() => {
   vi.restoreAllMocks();
+  clearRoomDrafts();
   localStorage.clear();
+});
+
+it("keeps failed writes in this tab by scope until a successful write or sign-out", () => {
+  const scopes = [
+    room,
+    { ...room, threadId: "reply" },
+    { ...room, roomId: "room-b" },
+    { ...room, tenantId: "tenant-b" },
+    { ...room, accountId: "account-b" },
+  ];
+  save(room, "older");
+  const key = localStorage.key(0)!;
+  const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Full", "QuotaExceededError");
+  });
+  scopes.forEach((scope, index) => save(scope, `draft ${index}`));
+  expect(draftStorageEntries()).toHaveLength(scopes.length);
+  scopes.forEach((scope, index) => {
+    expect(readRoomComposerDraft(scope).body).toBe(`draft ${index}`);
+  });
+  full.mockRestore();
+  save(room, "saved");
+  expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+    body: "saved",
+  });
+  localStorage.removeItem(key);
+  expect(readRoomComposerDraft(room).body).toBe("");
+  expect(hasRoomDrafts()).toBe(true);
+  clearRoomDrafts();
+  expect(hasRoomDrafts()).toBe(false);
+  for (const scope of scopes)
+    expect(readRoomComposerDraft(scope).body).toBe("");
+});
+
+it("keeps draft markers consistent across failed saves, re-scans and clears", () => {
+  const thread = { ...room, threadId: "reply" };
+  const { result, rerender } = renderHook(
+    ({ tenantId }) => useDraftRoomIds(room.accountId, tenantId),
+    { initialProps: room },
+  );
+  const unavailable = () => {
+    throw new DOMException("Storage unavailable", "QuotaExceededError");
+  };
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(unavailable);
+  act(() => save(thread, "reply"));
+  expect(result.current.has(room.roomId)).toBe(true);
+  rerender({ ...room, tenantId: "tenant-b" });
+  expect(result.current.size).toBe(0);
+  rerender(room);
+  expect(result.current.has(room.roomId)).toBe(true);
+  act(() => save(thread, ""));
+  expect(result.current.size).toBe(0);
+  expect(readRoomComposerDraft(thread).body).toBe("");
+  vi.restoreAllMocks();
+  act(() => save(room, "stored text"));
+  vi.spyOn(Storage.prototype, "removeItem").mockImplementation(unavailable);
+  act(() => save(room, ""));
+  expect(result.current.size).toBe(0);
+  expect(readRoomComposerDraft(room).body).toBe("");
+  expect(draftStorageEntries()).toEqual([]);
 });
 
 it("does no storage scan or sidebar update on repeated nonempty edits", () => {

@@ -491,7 +491,12 @@ func parseWindowsInternetSettingsProxy(enabled bool, proxyServer, proxyOverride 
 	}
 }
 
-func matchesProxyException(host string, exceptions []string) bool {
+func matchesProxyException(authority string, exceptions []string) bool {
+	// validateProxyRelayTarget only admits WSS DNS names, never IP literals.
+	host, port, _ := strings.Cut(authority, ":")
+	if port == "" {
+		port = "443"
+	}
 	normalizedHost := netaddr.NormalizeHost(host)
 	if normalizedHost == "" || len(exceptions) == 0 {
 		return false
@@ -501,12 +506,14 @@ func matchesProxyException(host string, exceptions []string) bool {
 		if pattern == "" || pattern == "<local>" {
 			continue
 		}
+		if name, requiredPort, scoped := strings.Cut(pattern, ":"); scoped {
+			if requiredPort != port {
+				continue
+			}
+			pattern = name
+		}
 		if pattern == "*" {
 			return true
-		}
-		// Strip optional ":port" suffix from non-IPv6 patterns.
-		if !strings.HasPrefix(pattern, "[") && strings.Count(pattern, ":") == 1 {
-			pattern, _, _ = strings.Cut(pattern, ":")
 		}
 		pattern = strings.TrimRight(pattern, ".")
 		if pattern == "" {
@@ -562,7 +569,7 @@ func resolveRelayProxy(ctx context.Context, targetURL *url.URL, getenv func(stri
 	if cfg.proxyURL == nil {
 		return nil, nil
 	}
-	if matchesProxyException(targetURL.Hostname(), cfg.exceptionsList) {
+	if matchesProxyException(targetURL.Host, cfg.exceptionsList) {
 		return nil, nil
 	}
 	return &resolvedRelayProxy{url: cfg.proxyURL, loopbackOnly: true}, nil

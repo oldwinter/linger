@@ -9,13 +9,12 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 
 import { editRecoveryLingerxMessages as m } from "./edit-recovery-lingerx.messages";
-import {
-  copyTextSynchronously,
-  type RecoveredEditDraftEntry,
-} from "./edit-target-recovery-store";
+import type { RecoveredEditDraftEntry } from "./edit-target-recovery-store";
 
 export interface RecoveredEditDraftBannerProps {
   readonly canCompose: boolean;
@@ -43,24 +42,27 @@ export function RecoveredEditDraftBanner({
   onDismissNotice,
 }: RecoveredEditDraftBannerProps) {
   const t = useT();
-  const [copiedEntryId, setCopiedEntryId] = useState<string | null>(null);
-  const copied = copiedEntryId === entry.id;
-  const copiedTimerRef = useRef<number | null>(null);
-
+  const [feedback, setFeedback] = useState<{ id: string; ok: boolean } | null>(
+    null,
+  );
+  const latestCopy = useRef(0);
+  const result = feedback?.id === entry.id ? feedback.ok : undefined;
   useEffect(() => {
-    return () => {
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
-    };
-  }, []);
+    if (!feedback) return;
+    const timer = window.setTimeout(
+      () => setFeedback(null),
+      COPIED_RESET_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
 
   if (entry.status === "auto_backfilled") {
     const noticeText =
-      entry.targetKind === "outbound_draft"
-        ? t(m.tier1NoticeOutbound)
-        : t(m.tier1NoticeRemoved);
+      entry.reason === "navigated"
+        ? t(m.tier1NoticeNavigated)
+        : entry.targetKind === "outbound_draft"
+          ? t(m.tier1NoticeOutbound)
+          : t(m.tier1NoticeRemoved);
 
     return (
       <section
@@ -103,30 +105,28 @@ export function RecoveredEditDraftBanner({
     ? entry.targetKind === "outbound_draft"
       ? t(m.tier2HeadingReadOnlyOutbound)
       : t(m.tier2HeadingReadOnlyRemoved)
-    : entry.targetKind === "outbound_draft"
-      ? t(m.tier2HeadingExistingDraftOutbound)
-      : t(m.tier2HeadingExistingDraftRemoved);
+    : entry.reason === "navigated"
+      ? t(m.tier2HeadingNavigated)
+      : entry.targetKind === "outbound_draft"
+        ? t(m.tier2HeadingExistingDraftOutbound)
+        : t(m.tier2HeadingExistingDraftRemoved);
 
   const sourceLabel =
     entry.targetKind === "outbound_draft"
       ? t(m.sourceOutboundLabel)
       : t(m.sourceQueuedLabel);
 
-  function handleCopyClick() {
-    // Must execute synchronously inside the click handler before any await.
-    const ok = copyTextSynchronously(entry.editedText);
-    if (ok) {
-      const activeEntryId = entry.id;
-      setCopiedEntryId(activeEntryId);
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopiedEntryId((current) =>
-          current === activeEntryId ? null : current,
-        );
-        copiedTimerRef.current = null;
-      }, COPIED_RESET_DELAY_MS);
+  async function handleCopyClick() {
+    const attempt = ++latestCopy.current;
+    setFeedback(null);
+    // Start the write within the click gesture, then wait for actual success.
+    try {
+      await writeClipboardText(entry.editedText);
+      if (attempt === latestCopy.current)
+        setFeedback({ id: entry.id, ok: true });
+    } catch {
+      if (attempt === latestCopy.current)
+        setFeedback({ id: entry.id, ok: false });
     }
   }
 
@@ -182,17 +182,23 @@ export function RecoveredEditDraftBanner({
           <Button
             className="h-7 gap-1 px-2.5 text-xs"
             data-testid="edit-recovery-copy"
-            onClick={handleCopyClick}
+            onClick={() => void handleCopyClick()}
             size="compact"
             tone={canCompose && onAppendToDraft ? "secondary" : "primary"}
             type="button"
           >
             <Icon
               aria-hidden="true"
-              icon={copied ? Tick02Icon : Copy01Icon}
+              icon={result ? Tick02Icon : Copy01Icon}
               size={12}
             />
-            <span>{copied ? t(m.copiedAction) : t(m.copyAction)}</span>
+            <span>
+              {result === undefined
+                ? t(m.copyAction)
+                : result
+                  ? t(m.copiedAction)
+                  : t(commonMessages.copyFailed)}
+            </span>
           </Button>
           <Button
             className="h-7 px-2.5 text-xs text-app-muted hover:text-app-ink"

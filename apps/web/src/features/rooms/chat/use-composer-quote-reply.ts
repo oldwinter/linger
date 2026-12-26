@@ -183,13 +183,17 @@ export function useComposerBlockQuote({
       if (current.current) setMessageError(t(m.quoteConflict));
       else if (validate(next)) {
         change(next);
-        draft.textareaRef.current?.focus({ preventScroll: true });
+        (draft.sheetTextareaRef.current ?? draft.textareaRef.current)?.focus({
+          preventScroll: true,
+        });
       }
     },
     remove() {
       if (!current.current || disabled || draft.submitting) return;
       change();
-      draft.textareaRef.current?.focus({ preventScroll: true });
+      (draft.sheetTextareaRef.current ?? draft.textareaRef.current)?.focus({
+        preventScroll: true,
+      });
     },
     clear() {
       if (current.current) change();

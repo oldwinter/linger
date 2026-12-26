@@ -243,7 +243,6 @@ export function ToolCliToolsPanel() {
   const [cancelledServerJobIds, setCancelledServerJobIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  const [pollResumeSeq, setPollResumeSeq] = useState(0);
   const [pendingUninstall, setPendingUninstall] =
     useState<ScopedUninstallTarget | null>(null);
   const [launchingTerminalToolId, setLaunchingTerminalToolId] = useState<
@@ -256,7 +255,7 @@ export function ToolCliToolsPanel() {
   const pollCursorRef = useRef<number>(0);
   const pollControllerRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<number | null>(null);
-  const lastPolledJobIdRef = useRef<string | null>(null);
+  const trackedJobIdRef = useRef<string | null>(null);
 
   const abortActivePoll = useCallback(() => {
     pollControllerRef.current?.abort();
@@ -343,7 +342,7 @@ export function ToolCliToolsPanel() {
     activeGenRef.current = connectionGen;
     abortActivePoll();
     pollCursorRef.current = 0;
-    lastPolledJobIdRef.current = null;
+    trackedJobIdRef.current = null;
     if (tenantId && computerId && !isOnline) {
       queryClient.removeQueries({
         queryKey: localCliToolsQueryKey(tenantId, computerId),
@@ -358,7 +357,6 @@ export function ToolCliToolsPanel() {
     setCancellingJobId(null);
     setCancelError(null);
     setCancelledServerJobIds(new Set());
-    setPollResumeSeq(0);
     setPendingUninstall(null);
     setLaunchingTerminalToolId(null);
     setTerminalDialog(null);
@@ -410,6 +408,7 @@ export function ToolCliToolsPanel() {
   const pollingJobId =
     activeJob &&
     !isActiveJobTerminal &&
+    activeJob.jobId !== cancellingJobId &&
     activeJob.connectionGen === connectionGen &&
     activeJob.computerId === computerId &&
     activeJob.tenantId === tenantId
@@ -419,7 +418,7 @@ export function ToolCliToolsPanel() {
   const stopPollingWithError = useEffectEvent(
     (error: unknown, shouldRefresh: boolean) => {
       abortActivePoll();
-      lastPolledJobIdRef.current = null;
+      trackedJobIdRef.current = null;
       setActionError(formatActionError(error, t));
       setActiveJob(null);
       setJobSnapshot(null);
@@ -434,10 +433,6 @@ export function ToolCliToolsPanel() {
 
     let cancelled = false;
     let consecutiveErrors = 0;
-    if (lastPolledJobIdRef.current !== pollingJobId) {
-      lastPolledJobIdRef.current = pollingJobId;
-      pollCursorRef.current = 0;
-    }
 
     const pollOnce = async () => {
       pollControllerRef.current?.abort();
@@ -553,7 +548,6 @@ export function ToolCliToolsPanel() {
     client.api,
     computerId,
     connectionGen,
-    pollResumeSeq,
     pollingJobId,
     tenantId,
   ]);
@@ -610,7 +604,7 @@ export function ToolCliToolsPanel() {
       );
       if (activeGenRef.current !== gen) return;
       setPendingUninstall(null);
-      lastPolledJobIdRef.current = null;
+      trackedJobIdRef.current = started.job_id;
       pollCursorRef.current = 0;
       const parsedStart = Date.parse(started.started_at);
       setJobSnapshot({
@@ -692,16 +686,10 @@ export function ToolCliToolsPanel() {
           return next;
         });
       }
-      if (isCancellingActiveJob) {
+      // The owner may have closed this drawer and opened another job
+      // while the daemon was waiting for the installer to exit.
+      if (trackedJobIdRef.current === targetJobId) {
         pollCursorRef.current = updated.next_cursor ?? fullLines.length;
-        setJobSnapshot({
-          ...updated,
-          log_lines: fullLines,
-        });
-        if (!isTerminal) {
-          setPollResumeSeq((n) => n + 1);
-        }
-      } else if (!activeJob) {
         setJobSnapshot({
           ...updated,
           log_lines: fullLines,
@@ -713,13 +701,10 @@ export function ToolCliToolsPanel() {
     } catch (error) {
       if (activeGenRef.current !== gen) return;
       const message = formatActionError(error, t, "cancel");
-      if (drawerIsOpen) {
+      if (drawerIsOpen && trackedJobIdRef.current === targetJobId) {
         setCancelError(message);
       } else {
         setActionError(message);
-      }
-      if (isCancellingActiveJob) {
-        setPollResumeSeq((n) => n + 1);
       }
     } finally {
       if (activeGenRef.current === gen) {
@@ -739,8 +724,9 @@ export function ToolCliToolsPanel() {
       return;
     }
     if (tool.active_job_id) {
-      lastPolledJobIdRef.current = null;
+      trackedJobIdRef.current = tool.active_job_id;
       pollCursorRef.current = 0;
+      setCancelError(null);
       setJobSnapshot(null);
       setActiveJob({
         action: "install",

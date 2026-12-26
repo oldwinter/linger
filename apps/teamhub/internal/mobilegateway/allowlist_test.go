@@ -91,6 +91,8 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 	}{
 		{"POST", "/v0/auth/login"},
 		{"POST", "/v0/account/password"},
+		{"GET", "/v0/account/notification-preferences"},
+		{"PUT", "/v0/account/notification-preferences"},
 		{"POST", "/v0/me/phone-pairings"},
 		{"GET", "/v0/me/phones"},
 		{"DELETE", "/v0/me/phones/phone_1"},

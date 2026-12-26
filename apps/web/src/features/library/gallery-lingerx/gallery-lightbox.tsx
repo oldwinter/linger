@@ -9,10 +9,19 @@ import {
   Download01Icon,
   EyeOffIcon,
   PencilEdit02Icon,
+  RotateLeft01Icon,
+  Tick02Icon,
   ZoomInIcon,
   ZoomOutIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -30,6 +39,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { copyImageBlobToClipboard } from "./gallery-clipboard";
 import { galleryLingerxMessages as m } from "./gallery-lingerx.messages";
 import { useGalleryImageBlob } from "./use-library-gallery";
 
@@ -60,6 +70,7 @@ export interface GalleryLightboxProps {
   readonly hasMore: boolean;
   readonly isFetchNextPageError: boolean;
   readonly items: readonly TeamHubLibraryGalleryItem[];
+  readonly mode?: "visible" | "hidden";
   readonly onAnnotateSubmit: (
     item: TeamHubLibraryGalleryItem,
     payload: AnnotationSubmitPayload,
@@ -68,6 +79,7 @@ export interface GalleryLightboxProps {
   readonly onHideItem: (item: TeamHubLibraryGalleryItem) => void;
   readonly onJumpToConversation: (item: TeamHubLibraryGalleryItem) => void;
   readonly onLoadMore: () => void;
+  readonly onRestoreItem?: (item: TeamHubLibraryGalleryItem) => void;
   readonly onSelectIndex: (index: number) => void;
   readonly revocationEpoch: number;
   readonly totalCount: number;
@@ -79,11 +91,13 @@ export function GalleryLightbox({
   hasMore,
   isFetchNextPageError,
   items,
+  mode = "visible",
   onAnnotateSubmit,
   onClose,
   onHideItem,
   onJumpToConversation,
   onLoadMore,
+  onRestoreItem,
   onSelectIndex,
   revocationEpoch,
   totalCount,
@@ -100,6 +114,19 @@ export function GalleryLightbox({
     null,
   );
   const [downloading, setDownloading] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<{
+    readonly status: "copied" | "failed";
+    readonly versionId: string;
+  } | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeVersionId = item?.document_version_id ?? null;
   const zoomMode =
@@ -235,33 +262,47 @@ export function GalleryLightbox({
     }
   }
 
-  async function handleCopy() {
+  function handleCopy() {
     if (!item) return;
-    try {
-      const blob =
-        image.blob ??
-        (
-          await client.downloadDocumentVersion(item.document_version_id, {
+    const targetVersionId = item.document_version_id;
+    // Start clipboard.write synchronously inside the click handler (before any
+    // await) so Safari/WebKit preserves user gesture activation while transcoding.
+    const sourceBlobPromise = image.blob
+      ? Promise.resolve(image.blob)
+      : client
+          .downloadDocumentVersion(targetVersionId, {
             expectedSizeBytes: item.size_bytes,
           })
-        ).blob;
-      if (
-        typeof navigator === "undefined" ||
-        !navigator.clipboard?.write ||
-        typeof ClipboardItem === "undefined"
-      ) {
-        throw new Error("clipboard_unavailable");
+          .then((result) => result.blob);
+
+    const scheduleFeedbackReset = () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
       }
-      const mimeType =
-        blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
-      await navigator.clipboard.write([
-        new ClipboardItem({ [mimeType]: blob }),
-      ]);
-      showToast({ message: t(m.copiedImageToast), tone: "success" });
-    } catch {
-      showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
-    }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        copyFeedbackTimerRef.current = null;
+        setCopyFeedback((current) =>
+          current?.versionId === targetVersionId ? null : current,
+        );
+      }, 3_000);
+    };
+
+    void copyImageBlobToClipboard(sourceBlobPromise).then(
+      () => {
+        setCopyFeedback({ status: "copied", versionId: targetVersionId });
+        scheduleFeedbackReset();
+        showToast({ message: t(m.copiedImageToast), tone: "success" });
+      },
+      () => {
+        setCopyFeedback({ status: "failed", versionId: targetVersionId });
+        scheduleFeedbackReset();
+        showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
+      },
+    );
   }
+
+  const activeCopyStatus =
+    copyFeedback?.versionId === activeVersionId ? copyFeedback.status : null;
 
   const displayTotal = Math.max(totalCount, items.length);
 
@@ -435,7 +476,29 @@ export function GalleryLightbox({
 
         {/* Bottom action bar */}
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-black/70 px-4 py-3 backdrop-blur-md">
-          <p className="text-xs text-white/65">{t(m.removeFromGalleryHint)}</p>
+          {activeCopyStatus === "copied" ? (
+            <p
+              className="text-xs font-medium text-white/90"
+              data-testid="gallery-lightbox-copy-status"
+              role="status"
+            >
+              {t(m.copiedImageToast)}
+            </p>
+          ) : activeCopyStatus === "failed" ? (
+            <p
+              className="text-xs font-medium !text-red-100"
+              data-testid="gallery-lightbox-copy-status"
+              role="alert"
+            >
+              {t(m.copyImageFailedToast)}
+            </p>
+          ) : (
+            <p className="text-xs text-white/65">
+              {mode === "hidden"
+                ? t(m.hiddenLightboxHint)
+                : t(m.removeFromGalleryHint)}
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               className="!border-white/15 !bg-white/15 !text-white hover:!bg-white/25"
@@ -486,27 +549,54 @@ export function GalleryLightbox({
             <Button
               className="!border-white/15 !bg-white/10 !text-white hover:!bg-white/20"
               data-testid="gallery-lightbox-copy"
-              onClick={() => void handleCopy()}
+              onClick={() => handleCopy()}
               size="compact"
               tone="ghost"
               type="button"
             >
-              <Icon icon={Copy01Icon} size={14} />
-              <span>{t(m.copyImage)}</span>
+              <Icon
+                icon={activeCopyStatus === "copied" ? Tick02Icon : Copy01Icon}
+                size={14}
+              />
+              <span>
+                {activeCopyStatus === "copied"
+                  ? t(m.copiedImage)
+                  : t(m.copyImage)}
+              </span>
             </Button>
-            <Button
-              className="!border-red-400/30 !bg-red-500/20 !text-red-100 hover:!bg-red-500/35"
-              data-testid="gallery-lightbox-hide"
-              data-voice-risk="never"
-              onClick={() => onHideItem(item)}
-              size="compact"
-              title={t(m.removeFromGalleryHint)}
-              tone="ghost"
-              type="button"
-            >
-              <Icon icon={EyeOffIcon} size={14} />
-              <span>{t(m.removeFromGallery)}</span>
-            </Button>
+            {mode === "hidden" && onRestoreItem ? (
+              <Button
+                aria-label={t(m.restoreImageToGalleryAria, {
+                  filename: item.filename,
+                })}
+                className="!border-white/15 !bg-white/15 !text-white hover:!bg-white/25"
+                data-testid="gallery-lightbox-restore"
+                onClick={() => onRestoreItem(item)}
+                size="compact"
+                tone="ghost"
+                type="button"
+              >
+                <Icon icon={RotateLeft01Icon} size={14} />
+                <span>{t(m.restoreToGallery)}</span>
+              </Button>
+            ) : (
+              <Button
+                aria-label={t(m.removeImageFromGalleryAria, {
+                  filename: item.filename,
+                })}
+                className="!border-red-400/30 !bg-red-500/20 !text-red-100 hover:!bg-red-500/35"
+                data-testid="gallery-lightbox-hide"
+                data-voice-risk="never"
+                onClick={() => onHideItem(item)}
+                size="compact"
+                title={t(m.removeFromGalleryHint)}
+                tone="ghost"
+                type="button"
+              >
+                <Icon icon={EyeOffIcon} size={14} />
+                <span>{t(m.removeFromGallery)}</span>
+              </Button>
+            )}
           </div>
         </footer>
       </ModalDialog>

@@ -24,6 +24,7 @@ import type {
   TeamHubMessage,
   TeamHubMessageAttachmentUpload,
   TeamHubMessageDeliveryMode,
+  TeamHubRuntimeDirectives,
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 
@@ -50,6 +51,7 @@ export interface RoomMessageSender {
     idempotencyKey: string;
     mentions: TeamHubActorRef[];
     mentionTokens?: Readonly<Record<string, string>>;
+    runtimeDirectives?: TeamHubRuntimeDirectives;
     skillReferences?: TeamHubMessageSkillReference[];
     contextMessageIds?: string[];
     voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
@@ -277,6 +279,9 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
       const messageInput = {
         ...content,
         ...(input.deliveryMode ? { delivery_mode: input.deliveryMode } : {}),
+        ...(input.runtimeDirectives
+          ? { runtime_directives: input.runtimeDirectives }
+          : {}),
         ...(input.voiceLiveTurn
           ? { voice_live_turn: input.voiceLiveTurn }
           : {}),

@@ -60,7 +60,7 @@ export function StorageHistoryReclaimPanel({
   const t = useT();
   const queryClient = useQueryClient();
 
-  const bridgeApi = api ?? getHistoryReclaimBridgeApi();
+  const bridgeApi = useMemo(() => api ?? getHistoryReclaimBridgeApi(), [api]);
   const summaryPreview = extractHistoryReclaimPreview(desktopSummary);
 
   const [overridePreview, setOverridePreview] =
@@ -88,6 +88,10 @@ export function StorageHistoryReclaimPanel({
 
   if (trackedTenantId !== tenantId) {
     setTrackedTenantId(tenantId);
+    setLoadingPreview(false);
+    setPolicyBusy(false);
+    setActionBusy(false);
+    setIdleDays(summaryPreview?.idleDays ?? 14);
     setOverridePreview(null);
     setReceipt(null);
     setErrorMessage(null);
@@ -193,22 +197,34 @@ export function StorageHistoryReclaimPanel({
   }
 
   async function handleChangeIdleDays(nextDays: HistoryReclaimIdleDays) {
-    if (nextDays === idleDays && preview) return;
+    if (
+      !bridgeApi ||
+      !daemonOnline ||
+      policyBusy ||
+      actionBusy ||
+      busy ||
+      (nextDays === idleDays && preview)
+    )
+      return;
     const reqSeq = ++previewRequestSeqRef.current;
     setIdleDays(nextDays);
     setErrorMessage(null);
     setSelectedArchivedIds(new Set());
     setSelectedContextIds(new Set());
-    if (!bridgeApi || !daemonOnline) return;
     setLoadingPreview(true);
     try {
       const fetched = await bridgeApi.fetchPreview(nextDays);
       if (reqSeq !== previewRequestSeqRef.current) return;
-      if (fetched) {
-        setOverridePreview(fetched);
+      if (!fetched || fetched.idleDays !== nextDays) {
+        setIdleDays(preview?.idleDays ?? idleDays);
+        setErrorMessage(t(m.errorLoad));
+        return;
       }
+      setOverridePreview(fetched);
+      setIdleDays(fetched.idleDays);
     } catch {
       if (reqSeq !== previewRequestSeqRef.current) return;
+      setIdleDays(preview?.idleDays ?? idleDays);
       setErrorMessage(t(m.errorLoad));
     } finally {
       if (reqSeq === previewRequestSeqRef.current) {
@@ -256,14 +272,22 @@ export function StorageHistoryReclaimPanel({
     readonly explicitItemIds?: readonly string[];
     readonly clearSelectionScope?: "archived_tasks" | "context_views";
   }) {
-    if (!bridgeApi || actionBusy || busy) return;
+    if (
+      !bridgeApi ||
+      !preview ||
+      loadingPreview ||
+      policyBusy ||
+      actionBusy ||
+      busy
+    )
+      return;
     const reqSeq = ++previewRequestSeqRef.current;
     setActionBusy(true);
     setErrorMessage(null);
     try {
       const res = await bridgeApi.executeReclaim({
         categories: params.categories,
-        idleDays,
+        idleDays: preview.idleDays,
         mode: params.mode,
         ...(params.confirmPermanent ? { confirmPermanent: true } : {}),
         ...(params.selectedItemIds && params.selectedItemIds.length > 0
@@ -407,7 +431,12 @@ export function StorageHistoryReclaimPanel({
   }
 
   const controlsDisabled =
-    busy || actionBusy || loadingPreview || !daemonOnline;
+    busy ||
+    actionBusy ||
+    policyBusy ||
+    loadingPreview ||
+    !daemonOnline ||
+    !bridgeApi;
   const stale = preview?.staleCaches;
   const staleHasWork = Boolean(
     stale &&
@@ -416,11 +445,12 @@ export function StorageHistoryReclaimPanel({
       stale.cleanWorktreeCount > 0 ||
       stale.cacheDirCount > 0),
   );
-  const receiptSkippedTotal = receipt
-    ? receipt.skippedActiveItems + receipt.skippedDirtyWorktrees
-    : 0;
+  const receiptSkippedTotal = receipt?.skippedItems ?? 0;
   const receiptHasWarnings = Boolean(
-    receipt && (receiptSkippedTotal > 0 || receipt.errors.length > 0),
+    receipt &&
+    (receiptSkippedTotal > 0 ||
+      receipt.errors.length > 0 ||
+      receipt.incomplete),
   );
 
   return (
@@ -460,7 +490,13 @@ export function StorageHistoryReclaimPanel({
                       : "text-muted-foreground hover:text-foreground",
                   )}
                   data-testid={`history-reclaim-threshold-${days}`}
-                  disabled={busy || actionBusy || !daemonOnline}
+                  disabled={
+                    busy ||
+                    actionBusy ||
+                    policyBusy ||
+                    !daemonOnline ||
+                    !bridgeApi
+                  }
                   key={days}
                   onClick={() => void handleChangeIdleDays(days)}
                   type="button"
@@ -519,6 +555,7 @@ export function StorageHistoryReclaimPanel({
                     ? t(m.receiptTitlePartial)
                     : t(m.receiptTitle)}
                 </div>
+                {receipt.incomplete ? <p>{t(m.errorLoad)}</p> : null}
                 {receipt.freedBytes > 0 || receipt.cleanedItems > 0 ? (
                   <p
                     className="tabular-nums"
@@ -684,7 +721,7 @@ export function StorageHistoryReclaimPanel({
                     : "border-border bg-muted",
                 )}
                 data-testid="history-reclaim-auto-hygiene-toggle"
-                disabled={controlsDisabled || policyBusy}
+                disabled={controlsDisabled}
                 onClick={() => void handleToggleAutoHygiene()}
                 role="switch"
                 type="button"

@@ -522,6 +522,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Mirrors the language the signed-in user selects in General settings for future Profile and Wiki generations.
+  - method: GET
+    path: /v0/account/notification-preferences
+    operation_id: getAccountNotificationPreferences
+    domain: account-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Reads the signed-in user's account-level notification preferences in Settings -> Notifications.
+  - method: PUT
+    path: /v0/account/notification-preferences
+    operation_id: putAccountNotificationPreferences
+    domain: account-profile
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Saves the signed-in user's account-level notification preferences toggled in Settings -> Notifications.
   - method: POST
     path: /v0/account/email
     operation_id: changeEmail

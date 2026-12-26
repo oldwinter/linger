@@ -1,0 +1,37 @@
+components:
+  schemas:
+    SubsessionOrigin:
+      type: string
+      enum:
+        - agent_spawned
+        - user_initiated
+        - unknown
+      description: >-
+        Structured provenance of a Side Chat or background sub-session.
+        agent_spawned indicates creation by an Agent; user_initiated indicates
+        creation by a Human; unknown fails open so alerts are never dropped.
+    AccountNotificationPreferences:
+      type: object
+      additionalProperties: false
+      required:
+        - subsession_completion_notifications
+      properties:
+        subsession_completion_notifications:
+          type: boolean
+          default: false
+          description: >-
+            When false (default), ordinary completion and failure notices for
+            agent-spawned background sub-sessions stay quiet so the main
+            conversation reports back; approvals, Needs You decisions, and
+            question cards always notify immediately across every channel.
+    AccountNotificationPreferencesUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - subsession_completion_notifications
+      properties:
+        subsession_completion_notifications:
+          type: boolean
+          description: >-
+            Whether ordinary completion and failure notices from agent-spawned
+            background sub-sessions should trigger user notifications.

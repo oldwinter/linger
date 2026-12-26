@@ -226,6 +226,13 @@ export function VoiceCallAudioPopover({
 
     const reposition = () => positionPopoverToAnchor(trigger, popover, align);
     reposition();
+    // Portaling moves the controls past unrelated actions in the tab order.
+    if (document.activeElement === trigger) {
+      const selected = popover.querySelector<HTMLButtonElement>(
+        'button[aria-pressed="true"]:enabled',
+      );
+      (selected ?? popover).focus({ preventScroll: true });
+    }
 
     let throttleTimer: number | undefined;
     const scheduleReposition = () => {
@@ -348,6 +355,7 @@ export function VoiceCallAudioPopover({
               onPointerDown={(event) => event.stopPropagation()}
               ref={popoverRef}
               role="dialog"
+              tabIndex={-1}
             >
               <div className="flex items-center justify-between gap-2 pb-2">
                 <span className="text-xs font-semibold text-app-ink">

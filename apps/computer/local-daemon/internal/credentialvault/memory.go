@@ -77,7 +77,7 @@ func (s *SecureBytes) Clear() {
 	if s == nil {
 		return
 	}
-	ZeroBytes(s.buf)
+	zeroFullSliceCapacity(s.buf)
 	s.buf = nil
 }
 
@@ -90,6 +90,8 @@ func (s *SecureBytes) GoString() string { return RedactedPlaceholder }
 type scrubberEntry struct {
 	raw       []byte
 	expiresAt time.Time
+	seq       uint64
+	isPrimary bool
 }
 
 const (
@@ -104,6 +106,7 @@ const (
 type SecretScrubber struct {
 	mu         sync.Mutex
 	entries    []scrubberEntry
+	nextSeq    uint64
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
@@ -139,15 +142,21 @@ func (s *SecretScrubber) Register(secret []byte) {
 
 	candidates := collectScrubVariants(secret)
 	exp := now.Add(s.ttl)
-	for _, cand := range candidates {
+	for idx, cand := range candidates {
+		isPrimary := idx == 0
 		if len(cand) < minScrubSecretBytes {
 			ZeroBytes(cand)
 			continue
 		}
 		updated := false
 		for i := range s.entries {
-			if string(s.entries[i].raw) == string(cand) {
+			if bytes.Equal(s.entries[i].raw, cand) {
+				s.nextSeq++
 				s.entries[i].expiresAt = exp
+				s.entries[i].seq = s.nextSeq
+				if isPrimary {
+					s.entries[i].isPrimary = true
+				}
 				updated = true
 				ZeroBytes(cand)
 				break
@@ -157,11 +166,15 @@ func (s *SecretScrubber) Register(secret []byte) {
 			continue
 		}
 		if len(s.entries) >= s.maxEntries {
-			ZeroBytes(s.entries[0].raw)
-			s.entries[0].raw = nil
-			s.entries = s.entries[1:]
+			var evicted bool
+			s.entries, evicted = evictScrubberEntryForInsert(s.entries, isPrimary)
+			if !evicted {
+				ZeroBytes(cand)
+				continue
+			}
 		}
-		s.entries = append(s.entries, scrubberEntry{raw: cand, expiresAt: exp})
+		s.nextSeq++
+		s.entries = append(s.entries, scrubberEntry{raw: cand, expiresAt: exp, seq: s.nextSeq, isPrimary: isPrimary})
 	}
 	// Keep longest secrets first so a shorter substring never leaves fragments.
 	sort.SliceStable(s.entries, func(i, j int) bool {
@@ -215,12 +228,12 @@ func collectScrubVariants(secret []byte) [][]byte {
 		variants = append(variants, []byte(cand))
 	}
 
+	add(rawStr)
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
 		encoded := enc.EncodeToString(secret)
 		add(encoded)
 		add(strings.TrimRight(encoded, "="))
 	}
-	add(rawStr)
 	queryEsc := url.QueryEscape(rawStr)
 	add(queryEsc)
 	add(strings.ReplaceAll(queryEsc, "+", "%20"))
@@ -268,6 +281,9 @@ func (s *SecretScrubber) ScrubString(text string) string {
 		}
 	}
 	if !strings.ContainsAny(out, "%&\\") {
+		if strings.Contains(out, "+") {
+			out = scrubEncodedEchoes(out, tokens, encodedQueryEcho)
+		}
 		return out
 	}
 	out = scrubEncodedEchoes(out, tokens, encodedEcho)

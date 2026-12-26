@@ -174,7 +174,7 @@ SELECT e.tenant_id, e.room_id, e.event_id, e.room_seq, e.occurred_at,
        m.id AS message_id, m.message_kind, m.mentioned_actor_ids,
        (author.kind = 'agent')::boolean AS from_agent,
        coalesce(r.direct_human_actor_id, '')::text AS direct_human_actor_id,
-       (m.author_actor_id = r.direct_agent_actor_id)::boolean AS from_direct_agent,
+       coalesce(m.author_actor_id = r.direct_agent_actor_id, false)::boolean AS from_direct_agent,
        coalesce((
            SELECT array_agg(d.decider_actor_id ORDER BY d.decider_actor_id) FROM decisions d
            JOIN actors human ON human.id = d.decider_actor_id AND human.kind = 'human'
@@ -195,11 +195,47 @@ SELECT e.tenant_id, e.room_id, e.event_id, e.room_seq, e.occurred_at,
            SELECT 1 FROM room_agent_runs run
            WHERE run.context_room_id = e.room_id AND run.status = 'running'
              AND NOT agent_local_run_replied(run.run_id)
-       )::boolean AS run_active
+       )::boolean AS run_active,
+       -- Provenance of a background sub-session or delegated task work Room so
+       -- mobile push applies the same quiet-by-default policy as desktop/web.
+       -- Side Chats derive provenance strictly from the actor that created the
+       -- Side Chat Room (never from an attached non-task Work Item); delegated
+       -- background Tasks derive provenance from their kind='task' work link.
+       -- Top-level direct/group Rooms leave this empty (never suppressed).
+       CASE
+           WHEN r.side_chat_of_room_id IS NOT NULL THEN
+               CASE
+                   WHEN room_creator.kind = 'agent' THEN 'agent_spawned'
+                   WHEN room_creator.kind = 'human' THEN 'user_initiated'
+                   ELSE 'unknown'
+               END
+           ELSE coalesce((
+               SELECT CASE
+                   WHEN wi.task_source_key LIKE 'task_delegation:%' OR wi.task_source_key LIKE 'agent_dispatch:%' THEN 'agent_spawned'
+                   WHEN wi_creator.kind = 'agent' THEN 'agent_spawned'
+                   WHEN wi_creator.kind = 'human' THEN 'user_initiated'
+                   ELSE 'unknown'
+               END
+               FROM work_item_room_links link
+               JOIN work_items wi
+                 ON wi.id = link.work_item_id
+                AND wi.tenant_id = link.tenant_id
+                AND wi.kind = 'task'
+               LEFT JOIN actors wi_creator
+                 ON wi_creator.id = wi.created_by_actor_id
+                AND wi_creator.tenant_id = wi.tenant_id
+               WHERE link.room_id = r.id
+                 AND link.tenant_id = r.tenant_id
+                 AND link.link_type = 'work'
+               ORDER BY link.created_at DESC
+               LIMIT 1
+           ), '')
+       END::text AS subsession_origin
 FROM room_events e
 JOIN messages m ON m.id = e.resource_id
 JOIN actors author ON author.id = m.author_actor_id
 JOIN rooms r ON r.id = e.room_id
+LEFT JOIN actors room_creator ON room_creator.id = r.created_by_actor_id AND room_creator.tenant_id = r.tenant_id
 LEFT JOIN rooms parent_room ON parent_room.id = r.parent_room_id AND parent_room.deleted_at IS NULL
 WHERE e.event_id = $1 AND e.event_type = 'message.created'
   AND r.deleted_at IS NULL
@@ -224,6 +260,7 @@ type GetMobilePushMessageRow struct {
 	DeciderActorIds    []string           `json:"decider_actor_ids"`
 	Superseded         bool               `json:"superseded"`
 	RunActive          bool               `json:"run_active"`
+	SubsessionOrigin   string             `json:"subsession_origin"`
 }
 
 // The facts a push job needs about one published Message: who wrote it and
@@ -248,6 +285,7 @@ func (q *Queries) GetMobilePushMessage(ctx context.Context, eventID string) (Get
 		&i.DeciderActorIds,
 		&i.Superseded,
 		&i.RunActive,
+		&i.SubsessionOrigin,
 	)
 	return i, err
 }

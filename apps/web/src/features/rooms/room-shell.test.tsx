@@ -59,21 +59,36 @@ import {
 } from "./chat/voice-mode/voice-ui-bridge";
 
 const mentionNotification = vi.hoisted(() => ({
+  lastProps: undefined as
+    | {
+        failedRoomIds?: readonly string[];
+        needsYouInbox?: unknown;
+        open: (roomId: string, messageId?: string) => void;
+        runningTasks?: readonly unknown[];
+        subsessionCompletionNotifications?: boolean;
+        subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
+      }
+    | undefined,
   open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
 }));
 
 vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: ({
-    open,
-  }: {
+  useRoomMentionNotifications: (props: {
+    failedRoomIds?: readonly string[];
+    needsYouInbox?: unknown;
     open: (roomId: string, messageId?: string) => void;
+    runningTasks?: readonly unknown[];
+    subsessionCompletionNotifications?: boolean;
+    subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
   }) => {
-    mentionNotification.open = open;
+    mentionNotification.open = props.open;
+    mentionNotification.lastProps = props;
   },
 }));
 
 afterEach(() => {
   mentionNotification.open = undefined;
+  mentionNotification.lastProps = undefined;
   vi.restoreAllMocks();
 });
 
@@ -321,6 +336,48 @@ describe("Room shell Account menu", () => {
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/rooms/room-all/chat",
     );
+  });
+
+  it("leaves the tower shortcut to Labs, Action Center, dialogs and editors when appropriate", async () => {
+    const { router, identity } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+    const shortcut = () =>
+      fireEvent.keyDown(window, { key: "O", metaKey: true, shiftKey: true });
+    const key = "linger.labs.v1:" + identity.account.id;
+    const previous = localStorage.getItem(key);
+    const layer = document.createElement("div");
+    document.body.append(layer);
+    try {
+      localStorage.removeItem(key);
+      expect(shortcut()).toBe(true);
+      localStorage.setItem(
+        key,
+        JSON.stringify({ enabled: { "live-studio": true } }),
+      );
+      layer.dataset.activityPopoverOpen = "true";
+      expect(shortcut()).toBe(true);
+      delete layer.dataset.activityPopoverOpen;
+      layer.setAttribute("role", "dialog");
+      layer.setAttribute("aria-modal", "true");
+      expect(shortcut()).toBe(true);
+      layer.removeAttribute("role");
+      layer.setAttribute("contenteditable", "");
+      layer.tabIndex = 0;
+      layer.focus();
+      expect(shortcut()).toBe(true);
+      layer.blur();
+      expect(router.state.location.pathname).toContain("room-all/chat");
+      expect(shortcut()).toBe(false);
+      await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
+      expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
+      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+    } finally {
+      layer.remove();
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
   });
 
   it("lets Settings › Shortcuts rehearse Cmd+K and Cmd+J without opening search or jumping", async () => {
@@ -1786,6 +1843,60 @@ describe("Room shell Tenant transition", () => {
 
     expect(screen.getByText("Shell content")).toBeVisible();
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
+  });
+
+  it("wires real side-chat and room subsession provenance, activity, and preferences into room notifications", async () => {
+    await renderAccountShell({
+      configureRuntime: (runtime) => {
+        runtime.server
+          .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+            items: [
+              {
+                created_at: "2026-12-26T08:00:00Z",
+                id: "sc_agent_bg",
+                run_state: "idle",
+                side_chat_of_room_id: "room-all",
+                subsession_origin: "agent_spawned",
+                tenant_id: "tenant-northstar",
+                title: "Agent Side Chat",
+                unread_message_count: 1,
+                updated_at: "2026-12-26T09:00:00Z",
+              },
+              {
+                created_at: "2026-12-26T08:00:00Z",
+                id: "sc_human_chat",
+                run_state: "idle",
+                side_chat_of_room_id: "room-all",
+                subsession_origin: "user_initiated",
+                tenant_id: "tenant-northstar",
+                title: "Human Side Chat",
+                unread_message_count: 1,
+                updated_at: "2026-12-26T09:00:00Z",
+              },
+            ],
+          }))
+          .on("GET", "/v0/account/notification-preferences", () => ({
+            subsession_completion_notifications: true,
+          }));
+      },
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    await waitFor(() => {
+      expect(
+        mentionNotification.lastProps?.subsessionOriginsByRoomId?.get(
+          "sc_agent_bg",
+        ),
+      ).toBe("agent_spawned");
+      expect(
+        mentionNotification.lastProps?.subsessionOriginsByRoomId?.get(
+          "sc_human_chat",
+        ),
+      ).toBe("user_initiated");
+      expect(
+        mentionNotification.lastProps?.subsessionCompletionNotifications,
+      ).toBe(true);
+    });
   });
 
   it("surfaces the on-demand critical memory alert in BOTH Everyday and Engineering modes without a full-width banner, and renders zero capsules when memory is normal", async () => {

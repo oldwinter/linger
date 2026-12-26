@@ -18,6 +18,8 @@ type fakePowerAwakeStatusSource struct {
 	modelInvokes int
 	gatewayReqs  int
 	busyModelIDs []string
+	herdrIDs     []string
+	herdrOnline  *bool
 	notifyCh     chan struct{}
 }
 
@@ -50,8 +52,46 @@ func (f *fakePowerAwakeStatusSource) LocalModelBusyIDs() []string {
 	defer f.mu.Unlock()
 	return slices.Clone(f.busyModelIDs)
 }
+func (f *fakePowerAwakeStatusSource) HerdrCoreWorkingIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.herdrIDs)
+}
+func (f *fakePowerAwakeStatusSource) HerdrCoreWatchOnline() *bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.herdrOnline == nil {
+		return nil
+	}
+	online := *f.herdrOnline
+	return &online
+}
 func (f *fakePowerAwakeStatusSource) StatusNotify() <-chan struct{} {
 	return f.notifyCh
+}
+
+func TestDesktopStatusCopiesAndComparesHerdrCoreFields(t *testing.T) {
+	online := true
+	src := &fakePowerAwakeStatusSource{
+		herdrIDs:    []string{"local/z", "local/a", "local/a"},
+		herdrOnline: &online,
+	}
+	status := buildDesktopStatus(src, desktopIdentity{})
+	if !slices.Equal(status.HerdrCoreWorkingIDs, []string{"local/a", "local/z"}) {
+		t.Fatalf("working IDs = %v", status.HerdrCoreWorkingIDs)
+	}
+	clone := cloneDesktopStatus(status)
+	if !desktopStatusEqual(status, clone) || clone.HerdrCoreWatchOnline == status.HerdrCoreWatchOnline {
+		t.Fatal("clone did not preserve independent herdr fields")
+	}
+	clone.HerdrCoreWorkingIDs[0] = "mutated"
+	if status.HerdrCoreWorkingIDs[0] != "local/a" {
+		t.Fatal("clone shared working IDs")
+	}
+	clone.HerdrCoreWatchOnline = nil
+	if desktopStatusEqual(status, clone) {
+		t.Fatal("desktopStatusEqual ignored herdr online change")
+	}
 }
 
 func TestDesktopStatusReportsExecutingSplitAndImmediateGatewayPush(t *testing.T) {

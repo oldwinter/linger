@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { queryOptions } from "@tanstack/react-query";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -29,6 +29,21 @@ export function localModelsStaticMetricsQueryKey(
     "local-models-static-metrics",
     computerId,
   ] as const;
+}
+
+export async function refreshLocalModelsStaticMetrics(
+  client: QueryClient,
+  tenantId: string,
+  computerId: string,
+) {
+  const filters = {
+    queryKey: localModelsStaticMetricsQueryKey(tenantId, computerId),
+    exact: true,
+  };
+  // Invalidation alone reuses an unfinished first read when there is no
+  // cached data. That read predates the action that just succeeded.
+  await client.cancelQueries(filters);
+  await client.invalidateQueries(filters);
 }
 
 /**

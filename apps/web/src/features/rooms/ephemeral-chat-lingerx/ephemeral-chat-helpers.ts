@@ -32,6 +32,7 @@ export type ChatSessionAction =
     }
   | {
       assistantTurn: TemporaryTurn | null;
+      draft: string;
       nextMessages: TemporaryTurn[];
       type: "stopStream";
     }
@@ -98,6 +99,7 @@ export function chatSessionReducer(
     case "stopStream":
       return {
         ...state,
+        draft: action.draft,
         error: undefined,
         messages: action.assistantTurn
           ? [...action.nextMessages, action.assistantTurn]

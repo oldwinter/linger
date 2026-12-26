@@ -30,6 +30,8 @@ import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { formatMomentTime } from "./moments-time";
@@ -850,7 +852,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                         {idea.status !== "promoted" &&
                         editingIdeaId !== idea.id ? (
                           <button
-                            aria-label={t(m.ideaEditButton)}
+                            aria-label={
+                              compactAriaTarget(idea.title)
+                                ? t(uxa.editIdeaTarget, {
+                                    title: compactAriaTarget(idea.title),
+                                  })
+                                : t(m.ideaEditButton)
+                            }
                             className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                             disabled={isCardBusy}
                             onClick={() => startEditingIdea(idea)}
@@ -860,7 +868,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                           </button>
                         ) : null}
                         <button
-                          aria-label={t(m.delete)}
+                          aria-label={
+                            compactAriaTarget(idea.title)
+                              ? t(uxa.deleteIdeaTarget, {
+                                  title: compactAriaTarget(idea.title),
+                                })
+                              : t(m.delete)
+                          }
                           className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                           data-voice-risk="never"
                           disabled={isCardBusy}
@@ -967,6 +981,16 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                       <div className="min-w-0 rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5">
                         <button
                           aria-expanded={expanded}
+                          aria-label={
+                            compactAriaTarget(idea.title)
+                              ? t(
+                                  expanded
+                                    ? uxa.collapseIdeaEvidenceTarget
+                                    : uxa.expandIdeaEvidenceTarget,
+                                  { title: compactAriaTarget(idea.title) },
+                                )
+                              : undefined
+                          }
                           className="flex w-full items-center justify-between gap-2 rounded-md text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() => toggleEvidence(idea.id)}
                           type="button"
@@ -1093,6 +1117,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                       <>
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
+                            aria-label={
+                              compactAriaTarget(idea.title)
+                                ? t(uxa.promoteIdeaTarget, {
+                                    title: compactAriaTarget(idea.title),
+                                  })
+                                : undefined
+                            }
                             className="rounded-lg"
                             disabled={isCardBusy}
                             onClick={() => setPromotingIdea(idea)}
@@ -1104,6 +1135,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                             {t(m.promoteToGoal)}
                           </Button>
                           <Button
+                            aria-label={
+                              compactAriaTarget(idea.title)
+                                ? t(uxa.runIdeaTarget, {
+                                    title: compactAriaTarget(idea.title),
+                                  })
+                                : undefined
+                            }
                             className="rounded-lg"
                             data-voice-risk="never"
                             disabled={isUpdating || isDeleting}
@@ -1123,6 +1161,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                         <div className="flex items-center gap-1">
                           {idea.status === "fresh" ? (
                             <button
+                              aria-label={
+                                compactAriaTarget(idea.title)
+                                  ? t(uxa.incubateIdeaTarget, {
+                                      title: compactAriaTarget(idea.title),
+                                    })
+                                  : undefined
+                              }
                               className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                               disabled={isCardBusy}
                               onClick={() =>
@@ -1134,6 +1179,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                             </button>
                           ) : (
                             <button
+                              aria-label={
+                                compactAriaTarget(idea.title)
+                                  ? t(uxa.moveIdeaFreshTarget, {
+                                      title: compactAriaTarget(idea.title),
+                                    })
+                                  : undefined
+                              }
                               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                               disabled={isCardBusy}
                               onClick={() =>
@@ -1147,7 +1199,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                           )}
                           {idea.status !== "dismissed" ? (
                             <button
-                              aria-label={t(m.dismissIdea)}
+                              aria-label={
+                                compactAriaTarget(idea.title)
+                                  ? t(uxa.dismissIdeaTarget, {
+                                      title: compactAriaTarget(idea.title),
+                                    })
+                                  : t(m.dismissIdea)
+                              }
                               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                               data-voice-risk="never"
                               disabled={isCardBusy}

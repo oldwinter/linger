@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,22 +146,57 @@ describe("Mobile 390px touch-reachable controls and viewport-clamped popovers", 
     expect(input).toHaveValue("Alice Chen");
   });
 
-  it("clamps critical ResourceHealthCapsule popover width inside narrow viewports", async () => {
+  it("fits the critical resource popover below its trigger and keeps keyboard access on resize", async () => {
+    const client = makeCriticalResourceClient();
     render(
       <MemoryRouter>
-        <ResourceHealthCapsule
-          client={makeCriticalResourceClient()}
-          compact
-          tenantId="tenant-northstar"
-        />
+        <div className="app-shell">
+          <ResourceHealthCapsule
+            client={client}
+            compact
+            tenantId="tenant-northstar"
+          />
+          <ResourceHealthCapsule client={client} tenantId="tenant-northstar" />
+        </div>
       </MemoryRouter>,
     );
 
-    const trigger = await screen.findByTestId("resource-health-capsule");
+    await waitFor(() =>
+      expect(screen.getAllByTestId("resource-health-capsule")).toHaveLength(2),
+    );
+    const triggers = screen.getAllByTestId("resource-health-capsule");
+    const trigger = triggers[0]!;
+    const wideTrigger = triggers[1]!;
     expect(trigger).toHaveClass("w-7", "h-7", "p-0");
+    const compactWidth = vi
+      .spyOn(trigger, "offsetWidth", "get")
+      .mockReturnValue(28);
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(320, 8, 28, 28),
+    );
+    trigger.focus();
     fireEvent.click(trigger);
     const popover = await screen.findByTestId("resource-health-popover");
     expect(popover).toHaveClass("max-w-[calc(100vw-24px)]");
+    expect(popover).toHaveClass("overflow-y-auto", "overscroll-contain");
+    expect(popover.style.maxHeight).toBe("calc(100dvh - 56px)");
+    expect(popover).toHaveFocus();
+
+    const viewAll = screen.getByTestId("popover-view-all");
+    const reveal = vi.spyOn(viewAll, "scrollIntoView");
+    viewAll.focus();
+    compactWidth.mockReturnValue(0);
+    vi.spyOn(wideTrigger, "offsetWidth", "get").mockReturnValue(120);
+    vi.spyOn(wideTrigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(680, 16, 120, 28),
+    );
+    fireEvent.resize(window);
+    expect(popover.style.maxHeight).toBe("calc(100dvh - 64px)");
+    expect(viewAll).toHaveFocus();
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+    fireEvent.keyDown(viewAll, { key: "Escape" });
+    await waitFor(() => expect(wideTrigger).toHaveFocus());
+    expect(popover).not.toBeInTheDocument();
   });
 
   it("reveals hover-only ReplyTelemetryFooter on touch devices with >= 32px hit targets", () => {

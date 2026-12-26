@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -18,9 +18,12 @@ import {
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { accountSettingsMessages as m } from "./account-settings.messages";
+import { useAccountNotificationPreferences } from "./notification-preferences";
 import { SettingRow } from "./settings-ui";
+import { subsessionNotificationsMessages as sm } from "./subsession-notifications.messages";
 
 const statusCopy: Record<DesktopNotificationPermission, Message<string>> = {
   denied: m.notificationsDenied,
@@ -52,6 +55,8 @@ export function DesktopNotificationsSettings({
 }) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const subsessionLabelId = useId();
+  const subsessionDescId = useId();
   const [permission, setPermission] = useState<DesktopNotificationPermission>(
     desktopNotificationPermission,
   );
@@ -61,6 +66,12 @@ export function DesktopNotificationsSettings({
     pauseUntil && isDesktopNotificationPaused(pauseUntil, new Date())
       ? pauseUntil
       : undefined;
+  const {
+    saveError: subsessionSaveError,
+    saving: subsessionSaving,
+    setSubsessionCompletionNotifications,
+    subsessionCompletionNotifications,
+  } = useAccountNotificationPreferences(accountId);
 
   async function enable() {
     setRequesting(true);
@@ -157,6 +168,73 @@ export function DesktopNotificationsSettings({
       )
     ) : null;
 
+  const subsessionToggleControl = (
+    <div
+      className={cn(
+        "flex items-start justify-between gap-4 border-t border-border/60 pt-3",
+        embedded ? "mt-3" : "mt-4",
+      )}
+      data-testid="subsession-completion-notifications-row"
+    >
+      <div className="min-w-0 flex-1">
+        <p
+          className={cn(
+            "font-medium text-foreground",
+            embedded ? "text-xs leading-5" : "text-sm leading-5",
+          )}
+          id={subsessionLabelId}
+        >
+          {t(sm.toggleLabel)}
+        </p>
+        <p
+          className="mt-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]"
+          id={subsessionDescId}
+        >
+          {t(sm.toggleDescription)}
+        </p>
+        {subsessionSaveError ? (
+          <p
+            className="mt-1 text-xs text-app-danger"
+            data-testid="subsession-completion-notifications-error"
+            role="alert"
+          >
+            {t(sm.saveFailed)}
+          </p>
+        ) : null}
+      </div>
+      <button
+        aria-checked={subsessionCompletionNotifications}
+        aria-describedby={subsessionDescId}
+        aria-labelledby={subsessionLabelId}
+        className={cn(
+          "relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+          subsessionCompletionNotifications
+            ? "bg-foreground"
+            : "bg-muted-foreground/30",
+        )}
+        data-testid="subsession-completion-notifications-switch"
+        disabled={subsessionSaving}
+        onClick={() =>
+          void setSubsessionCompletionNotifications(
+            !subsessionCompletionNotifications,
+          )
+        }
+        role="switch"
+        type="button"
+      >
+        <span
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none inline-block size-4 rounded-full bg-background shadow-xs transition-transform",
+            subsessionCompletionNotifications
+              ? "translate-x-4"
+              : "translate-x-0.5",
+          )}
+        />
+      </button>
+    </div>
+  );
+
   if (embedded) {
     return (
       <SettingRow
@@ -167,6 +245,7 @@ export function DesktopNotificationsSettings({
             <p className="mt-2 text-xs text-muted-foreground">
               {t(m.desktopNotificationsFooter)}
             </p>
+            {subsessionToggleControl}
           </>
         }
         label={t(m.desktopNotifications)}
@@ -189,6 +268,7 @@ export function DesktopNotificationsSettings({
       <p className="mt-2 text-xs text-muted-foreground">
         {t(m.desktopNotificationsFooter)}
       </p>
+      {subsessionToggleControl}
     </section>
   );
 }

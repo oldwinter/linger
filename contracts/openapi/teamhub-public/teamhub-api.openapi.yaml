@@ -372,6 +372,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadRequest'
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+  /v0/account/notification-preferences:
+    $ref: '../paths/teamhub-public-notification-preferences.yaml#/accountNotificationPreferences'
   /v0/account/password:
     post:
       tags: [Authentication]
