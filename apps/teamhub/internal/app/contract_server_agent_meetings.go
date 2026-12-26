@@ -125,6 +125,25 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 		return
 	}
+	if a.meetingWorkspace != nil {
+		if prepared, prepErr := a.meetingWorkspace.ValidateManualSummaryGeneration(
+			c.Request.Context(),
+			auth.TenantID,
+			auth.UserArtifactOwnerActorID,
+			input.CaptureId,
+			"",
+			"",
+			"",
+		); prepErr == nil {
+			_ = a.meetingWorkspace.CommitManualSummaryConfig(
+				c.Request.Context(),
+				auth.TenantID,
+				auth.UserArtifactOwnerActorID,
+				input.CaptureId,
+				prepared,
+			)
+		}
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.MeetingSummaryRegenerateResult{
 		CaptureId:     result.CaptureId,

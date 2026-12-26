@@ -93,6 +93,8 @@ meetingShare:
         {
           $ref: "../components/common.yaml#/components/responses/Unauthenticated",
         }
+      "403":
+        { $ref: "../components/common.yaml#/components/responses/Forbidden" }
       "404":
         { $ref: "../components/common.yaml#/components/responses/NotFound" }
 

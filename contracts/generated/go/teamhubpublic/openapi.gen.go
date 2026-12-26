@@ -31243,10 +31243,16 @@ type MeetingShareRequest struct {
 // MeetingShareResult defines model for MeetingShareResult.
 type MeetingShareResult struct {
 	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	CaptureSessionId Id                 `json:"capture_session_id"`
-	ExportedMarkdown string             `json:"exported_markdown"`
-	Format           MeetingShareFormat `json:"format"`
-	MemoIncluded     bool               `json:"memo_included"`
+	CaptureSessionId Id `json:"capture_session_id"`
+
+	// ExportedJson Structured JSON export payload populated when format is json.
+	ExportedJson     *map[string]interface{} `json:"exported_json,omitempty"`
+	ExportedMarkdown string                  `json:"exported_markdown"`
+	Format           MeetingShareFormat      `json:"format"`
+
+	// MemoExcludedFromSummary True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share.
+	MemoExcludedFromSummary *bool `json:"memo_excluded_from_summary,omitempty"`
+	MemoIncluded            bool  `json:"memo_included"`
 
 	// SharedMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SharedMessageId *Id    `json:"shared_message_id,omitempty"`

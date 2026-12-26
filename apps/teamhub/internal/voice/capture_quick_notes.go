@@ -142,29 +142,37 @@ func (s *Service) writeCaptureQuickNotes(ctx context.Context, captureID string, 
 	}
 	started := time.Now()
 	session := pending.CaptureSession
-	notes, err := s.composeCaptureQuickNotes(ctx, session, pending.OutputLanguage)
+	notes, memoFused, err := s.composeCaptureQuickNotes(ctx, session, pending.OutputLanguage)
 	if err != nil {
 		if !lastAttempt {
 			return err
 		}
 		s.logger.Error("give up recording quick notes", "capture_session_id", captureID, "duration_ms", time.Since(started).Milliseconds(), "error", err)
-		return s.settleCaptureQuickNotes(ctx, session, "failed", nil, "")
+		return s.settleCaptureQuickNotes(ctx, session, "failed", nil, "", false)
 	}
 	encoded, err := json.Marshal(notes)
 	if err != nil {
 		return err
 	}
-	s.logger.Info("recording quick notes written", "capture_session_id", captureID, "duration_ms", time.Since(started).Milliseconds(), "sections", len(notes.Sections))
-	return s.settleCaptureQuickNotes(ctx, session, "ready", encoded, notes.Title)
+	s.logger.Info("recording quick notes written", "capture_session_id", captureID, "duration_ms", time.Since(started).Milliseconds(), "sections", len(notes.Sections), "memo_fused", memoFused)
+	if err := s.settleCaptureQuickNotes(ctx, session, "ready", encoded, notes.Title, memoFused); err != nil {
+		return err
+	}
+	if s.meetingWorkspace != nil && memoFused {
+		if fErr := s.meetingWorkspace.RecordQuickNotesMemoFusion(ctx, session.TenantID, session.CreatedByActorID, session.ID, true); fErr != nil {
+			s.logger.Warn("record quick notes memo fusion flag", "capture_session_id", captureID, "error", fErr)
+		}
+	}
+	return nil
 }
 
-func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.CaptureSession, outputLanguage string) (voicequicknotes.Notes, error) {
+func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.CaptureSession, outputLanguage string) (voicequicknotes.Notes, bool, error) {
 	if s.quickNotes == nil {
-		return voicequicknotes.Notes{}, errors.New("no model writes recording quick notes")
+		return voicequicknotes.Notes{}, false, errors.New("no model writes recording quick notes")
 	}
 	transcript, err := s.quickNotesTranscript(ctx, session)
 	if err != nil {
-		return voicequicknotes.Notes{}, err
+		return voicequicknotes.Notes{}, false, err
 	}
 	owner := roomagent.ModelCallOwner{TenantID: session.TenantID, OwnerActorID: session.CreatedByActorID}
 	if fused, ok := s.quickNotes.(voicequicknotes.FusedWriter); ok && s.meetingWorkspace != nil {
@@ -174,7 +182,8 @@ func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.Ca
 			if strings.TrimSpace(wsCtx.EffectiveTranscript) != "" {
 				effectiveTranscript = wsCtx.EffectiveTranscript
 			}
-			return fused.WriteFused(ctx, owner, session.ID, voicequicknotes.WriteOptions{
+			memoFused := strings.TrimSpace(wsCtx.MemoMarkdown) != ""
+			notes, writeErr := fused.WriteFused(ctx, owner, session.ID, voicequicknotes.WriteOptions{
 				Transcript:             effectiveTranscript,
 				OutputLanguage:         outputLanguage,
 				MemoMarkdown:           wsCtx.MemoMarkdown,
@@ -182,12 +191,16 @@ func (s *Service) composeCaptureQuickNotes(ctx context.Context, session store.Ca
 				AutoFormatInstructions: wsCtx.AutoFormatInstructions,
 				AutoFormatVariables:    wsCtx.AutoFormatVariables,
 				LengthMode:             wsCtx.LengthMode,
+				MeetingTitle:           wsCtx.MeetingTitle,
 				MeetingDate:            session.CreatedAt.Time.UTC().Format(time.DateOnly),
+				DurationLabel:          wsCtx.DurationLabel,
 				Attendees:              wsCtx.Attendees,
 			})
+			return notes, memoFused, writeErr
 		}
 	}
-	return s.quickNotes.Write(ctx, owner, session.ID, transcript, outputLanguage)
+	notes, err := s.quickNotes.Write(ctx, owner, session.ID, transcript, outputLanguage)
+	return notes, false, err
 }
 
 func (s *Service) shouldAutoSummarize(ctx context.Context, tenantID, ownerActorID string) bool {
@@ -201,15 +214,21 @@ func (s *Service) shouldAutoSummarize(ctx context.Context, tenantID, ownerActorI
 	return enabled
 }
 
-// TriggerManualQuickNotes queues quick-notes generation for a finalized capture
-// even when auto_summarize_meetings is disabled or a prior run settled.
-func (s *Service) TriggerManualQuickNotes(ctx context.Context, captureID string) error {
+// TriggerManualQuickNotes queues quick-notes generation for a finalized,
+// authorized, non-hidden capture even when auto_summarize_meetings is disabled.
+func (s *Service) TriggerManualQuickNotes(ctx context.Context, tenantID, ownerActorID, captureID string) error {
 	if s.quickNotes == nil {
 		return nil
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
-		if _, err := q.ForceMarkCaptureQuickNotesPending(ctx, captureID); err != nil {
+		if _, err := q.ForceMarkCaptureQuickNotesPending(ctx, store.ForceMarkCaptureQuickNotesPendingParams{
+			ID:           captureID,
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 		return jobs.InsertTx(ctx, tx, CaptureQuickNotesArgs{CaptureSessionID: captureID}, nil)
@@ -230,10 +249,15 @@ func (s *Service) quickNotesTranscript(ctx context.Context, session store.Captur
 	return s.renderCaptureTranscript(ctx, session, session.UpdatedAt.Time)
 }
 
-func (s *Service) settleCaptureQuickNotes(ctx context.Context, session store.CaptureSession, state string, notes []byte, title string) error {
+func (s *Service) settleCaptureQuickNotes(ctx context.Context, session store.CaptureSession, state string, notes []byte, title string, memoFused bool) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		queries := s.queries.WithTx(tx)
-		status, err := queries.SettleCaptureQuickNotes(ctx, store.SettleCaptureQuickNotesParams{ID: session.ID, State: textValue(state), Notes: notes})
+		status, err := queries.SettleCaptureQuickNotesWithMemoFlag(ctx, store.SettleCaptureQuickNotesWithMemoFlagParams{
+			ID:        session.ID,
+			State:     textValue(state),
+			Notes:     notes,
+			MemoFused: memoFused,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

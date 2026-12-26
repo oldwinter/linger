@@ -114,6 +114,14 @@ func (a *App) shareMeetingSummary(c *gin.Context) {
 		ExportedMarkdown: result.ExportedMarkdown,
 		Format:           httpapi.MeetingShareFormat(result.Format),
 	}
+	if result.MemoExcludedFromSummary {
+		excluded := true
+		resp.MemoExcludedFromSummary = &excluded
+	}
+	if len(result.ExportedJSON) > 0 {
+		copied := result.ExportedJSON
+		resp.ExportedJson = &copied
+	}
 	if result.SharedMessageID != "" {
 		id := result.SharedMessageID
 		resp.SharedMessageId = &id
@@ -490,6 +498,8 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "MEETING_TRANSCRIPT_CONFLICT", "Meeting transcript changed on the server; refresh before editing")
 	case errors.Is(err, meetingworkspace.ErrTemplateSlugConflict):
 		a.writeError(c, http.StatusConflict, "TEMPLATE_SLUG_CONFLICT", "A summary template with this slug already exists")
+	case errors.Is(err, meetingworkspace.ErrMeetingNotEligible):
+		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):

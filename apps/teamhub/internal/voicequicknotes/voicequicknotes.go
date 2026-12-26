@@ -76,6 +76,7 @@ type WriteOptions struct {
 	LengthMode             meetingworkspace.LengthMode
 	MeetingTitle           string
 	MeetingDate            string
+	DurationLabel          string
 	Attendees              []string
 }
 
@@ -142,6 +143,7 @@ func (w modelWriter) WriteFused(ctx context.Context, owner roomagent.ModelCallOw
 		OutputLanguage:         opts.OutputLanguage,
 		MeetingTitle:           opts.MeetingTitle,
 		MeetingDate:            opts.MeetingDate,
+		DurationLabel:          opts.DurationLabel,
 		Attendees:              opts.Attendees,
 		MemoMarkdown:           opts.MemoMarkdown,
 		Transcript:             truncateTranscript(opts.Transcript),

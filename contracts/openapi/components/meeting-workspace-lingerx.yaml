@@ -113,9 +113,16 @@ components:
           maxLength: 200000
         memo_included:
           type: boolean
+        memo_excluded_from_summary:
+          type: boolean
+          description: True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share.
         exported_markdown:
           type: string
           maxLength: 320000
+        exported_json:
+          type: object
+          additionalProperties: true
+          description: Structured JSON export payload populated when format is json.
         format:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingShareFormat"
         shared_message_id:

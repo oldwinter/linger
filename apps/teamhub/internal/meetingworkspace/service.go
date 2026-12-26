@@ -23,12 +23,34 @@ import (
 const (
 	// MaxMemoRunes bounds an owner-private meeting memo.
 	MaxMemoRunes = 100_000
+	// MaxShareSummaryRunes bounds caller-supplied summary markdown on share.
+	MaxShareSummaryRunes = 200_000
+	// MaxShareTitleRunes bounds meeting share title length.
+	MaxShareTitleRunes = 240
 	// MaxAutoFormatInstructionRunes bounds custom Auto format instructions.
 	MaxAutoFormatInstructionRunes = 2_000
+	// MaxTemplateNameRunes bounds template English and zh-CN display names.
+	MaxTemplateNameRunes = 120
+	// MaxTemplateDescriptionRunes bounds template descriptions.
+	MaxTemplateDescriptionRunes = 500
 	// MaxTemplatePromptRunes bounds custom template prompt instructions.
 	MaxTemplatePromptRunes = 4_000
 	// MaxTemplateSections bounds sections per custom template.
 	MaxTemplateSections = 12
+	// MaxSectionKeyRunes bounds a template section key.
+	MaxSectionKeyRunes = 64
+	// MaxSectionHeadingRunes bounds a template section heading.
+	MaxSectionHeadingRunes = 120
+	// MaxSectionGuidanceRunes bounds a template section guidance string.
+	MaxSectionGuidanceRunes = 500
+	// MaxSpeakerDisplayNameRunes bounds a speaker display name.
+	MaxSpeakerDisplayNameRunes = 120
+	// MaxWikiContactIDRunes bounds a Personal Wiki contact page key.
+	MaxWikiContactIDRunes = 256
+	// MaxContactDocumentIDRunes bounds a Personal Wiki contact document ID.
+	MaxContactDocumentIDRunes = 128
+	// MaxCalendarSeriesIDRunes bounds a recurring calendar series ID.
+	MaxCalendarSeriesIDRunes = 256
 )
 
 var (
@@ -44,6 +66,8 @@ var (
 	ErrBuiltinTemplateImmutable = errors.New("built-in summary templates cannot be modified or deleted")
 	// ErrTemplateSlugConflict reports a duplicate custom template slug.
 	ErrTemplateSlugConflict = errors.New("summary template slug already exists")
+	// ErrMeetingNotEligible reports a capture that is not finalized or not eligible for regeneration.
+	ErrMeetingNotEligible = errors.New("meeting summary cannot be regenerated for this recording")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -165,13 +189,15 @@ type ShareInput struct {
 
 // ShareResult is the formatted output of a meeting share or export operation.
 type ShareResult struct {
-	CaptureSessionID string
-	Title            string
-	SummaryMarkdown  string
-	MemoIncluded     bool
-	ExportedMarkdown string
-	Format           string
-	SharedMessageID  string
+	CaptureSessionID        string
+	Title                   string
+	SummaryMarkdown         string
+	MemoIncluded            bool
+	MemoExcludedFromSummary bool
+	ExportedMarkdown        string
+	ExportedJSON            map[string]any
+	Format                  string
+	SharedMessageID         string
 }
 
 // SummaryGenerationContext carries fused generation settings for Quick Notes or
@@ -184,6 +210,8 @@ type SummaryGenerationContext struct {
 	AutoFormatVariables    []string
 	MemoMarkdown           string
 	EffectiveTranscript    string
+	MeetingTitle           string
+	DurationLabel          string
 	Attendees              []string
 }
 
@@ -284,9 +312,16 @@ func (s *Service) PutMemo(
 }
 
 // ShareMeetingSummary formats (and optionally publishes to a Room) a meeting
-// summary while enforcing hard private-memo isolation: memo_markdown is NEVER
-// read or appended unless input.IncludeMemo is explicitly true.
+// summary while enforcing hard private-memo isolation: when input.IncludeMemo
+// is false (default), neither raw memo_markdown nor any memo-fused summary or
+// quick notes are exported, guaranteeing zero raw or paraphrased memo leakage.
 func (s *Service) ShareMeetingSummary(ctx context.Context, input ShareInput) (ShareResult, error) {
+	if utf8.RuneCountInString(input.SummaryMarkdown) > MaxShareSummaryRunes {
+		return ShareResult{}, fmt.Errorf("%w: summary_markdown exceeds max length", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(input.Title) > MaxShareTitleRunes {
+		return ShareResult{}, fmt.Errorf("%w: title exceeds max length", ErrInvalidInput)
+	}
 	capture, err := s.authorizeCapture(ctx, input.TenantID, input.OwnerActorID, input.CaptureID)
 	if err != nil {
 		return ShareResult{}, err
@@ -300,26 +335,100 @@ func (s *Service) ShareMeetingSummary(ctx context.Context, input ShareInput) (Sh
 		return ShareResult{}, fmt.Errorf("%w: unsupported share format %q", ErrInvalidInput, input.Format)
 	}
 
+	cfgRow, cfgErr := s.queries.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
+		TenantID:         input.TenantID,
+		OwnerActorID:     input.OwnerActorID,
+		CaptureSessionID: input.CaptureID,
+	})
+	hasCfg := cfgErr == nil
+	if cfgErr != nil && !errors.Is(cfgErr, pgx.ErrNoRows) {
+		return ShareResult{}, fmt.Errorf("read meeting summary config: %w", cfgErr)
+	}
+
+	// Check whether any memo-fused summary risk exists for this capture without
+	// exposing raw memo bytes on the default share path.
+	memoRow, memoErr := s.queries.GetMeetingMemo(ctx, store.GetMeetingMemoParams{
+		TenantID:         input.TenantID,
+		OwnerActorID:     input.OwnerActorID,
+		CaptureSessionID: input.CaptureID,
+	})
+	if memoErr != nil && !errors.Is(memoErr, pgx.ErrNoRows) {
+		return ShareResult{}, fmt.Errorf("check meeting memo presence: %w", memoErr)
+	}
+	hasOwnerMemo := memoErr == nil && strings.TrimSpace(memoRow.MemoMarkdown) != ""
+	memorySummaryMemoFused := hasCfg && cfgRow.LastSummaryMemoFused
+
 	title := strings.TrimSpace(input.Title)
 	summary := strings.TrimSpace(input.SummaryMarkdown)
-	if summary == "" && s.loadMemorySummary != nil {
-		loadedTitle, loadedSummary, loadErr := s.loadMemorySummary(ctx, input.TenantID, input.OwnerActorID, input.CaptureID)
-		if loadErr == nil {
-			if title == "" {
-				title = strings.TrimSpace(loadedTitle)
+	memoExcludedFromSummary := false
+
+	if summary == "" {
+		if input.IncludeMemo {
+			// Explicit opt-in: caller explicitly authorized memo-fused summary.
+			if s.loadMemorySummary != nil {
+				loadedTitle, loadedSummary, loadErr := s.loadMemorySummary(ctx, input.TenantID, input.OwnerActorID, input.CaptureID)
+				if loadErr == nil {
+					if title == "" {
+						title = strings.TrimSpace(loadedTitle)
+					}
+					summary = strings.TrimSpace(loadedSummary)
+				}
 			}
-			summary = strings.TrimSpace(loadedSummary)
+			if summary == "" {
+				qnTitle, qnSummary := quickNotesFallbackSummary(capture.QuickNotes)
+				if title == "" {
+					title = qnTitle
+				}
+				summary = qnSummary
+			}
+		} else {
+			// HARD PRIVACY RED LINE (default include_memo=false):
+			// Never read or export a memo-fused Memory summary or memo-fused
+			// quick notes so LLM-paraphrased memo facts cannot leak to a Room.
+			if hasCfg && cfgRow.ShareSafeSummaryMarkdown.Valid && strings.TrimSpace(cfgRow.ShareSafeSummaryMarkdown.String) != "" {
+				summary = strings.TrimSpace(cfgRow.ShareSafeSummaryMarkdown.String)
+				if memorySummaryMemoFused || capture.QuickNotesMemoFused || hasOwnerMemo {
+					memoExcludedFromSummary = true
+				}
+			}
+			if summary == "" && !memorySummaryMemoFused && !hasOwnerMemo && s.loadMemorySummary != nil {
+				loadedTitle, loadedSummary, loadErr := s.loadMemorySummary(ctx, input.TenantID, input.OwnerActorID, input.CaptureID)
+				if loadErr == nil {
+					if title == "" {
+						title = strings.TrimSpace(loadedTitle)
+					}
+					summary = strings.TrimSpace(loadedSummary)
+				}
+			}
+			if summary == "" && !capture.QuickNotesMemoFused {
+				qnTitle, qnSummary := quickNotesFallbackSummary(capture.QuickNotes)
+				if title == "" {
+					title = qnTitle
+				}
+				summary = qnSummary
+			}
+			if summary == "" && (memorySummaryMemoFused || capture.QuickNotesMemoFused || hasOwnerMemo) {
+				// All cached summaries were memo-fused; derive strictly
+				// transcript-only share-safe recap with 0% memo input.
+				memoExcludedFromSummary = true
+				summary = s.buildTranscriptOnlyShareSummary(ctx, capture)
+			}
 		}
 	}
-	if summary == "" {
-		qnTitle, qnSummary := quickNotesFallbackSummary(capture.QuickNotes)
-		if title == "" {
-			title = qnTitle
+
+	if title == "" {
+		if !capture.QuickNotesMemoFused || input.IncludeMemo {
+			if qnTitle, _ := quickNotesFallbackSummary(capture.QuickNotes); qnTitle != "" {
+				title = qnTitle
+			}
 		}
-		summary = qnSummary
 	}
 	if title == "" {
-		title = "Meeting Summary"
+		if roomName := strings.TrimSpace(capture.RoomName); roomName != "" {
+			title = roomName
+		} else {
+			title = "Meeting Summary"
+		}
 	}
 
 	var exported strings.Builder
@@ -330,33 +439,44 @@ func (s *Service) ShareMeetingSummary(ctx context.Context, input ShareInput) (Sh
 		exported.WriteString(summary)
 	}
 
-	// HARD PRIVACY RED LINE: Never query or attach memo_markdown unless
-	// input.IncludeMemo was explicitly set to true by the caller.
 	memoIncluded := false
-	if input.IncludeMemo {
-		memo, memoErr := s.queries.GetMeetingMemo(ctx, store.GetMeetingMemoParams{
-			TenantID:         input.TenantID,
-			OwnerActorID:     input.OwnerActorID,
-			CaptureSessionID: input.CaptureID,
-		})
-		if memoErr != nil && !errors.Is(memoErr, pgx.ErrNoRows) {
-			return ShareResult{}, fmt.Errorf("read meeting memo for explicit share: %w", memoErr)
-		}
-		if memoErr == nil && strings.TrimSpace(memo.MemoMarkdown) != "" {
-			memoIncluded = true
-			exported.WriteString("\n\n## Private Memo\n\n")
-			exported.WriteString(strings.TrimSpace(memo.MemoMarkdown))
-		}
+	privateMemoBody := ""
+	if input.IncludeMemo && hasOwnerMemo {
+		memoIncluded = true
+		privateMemoBody = strings.TrimSpace(memoRow.MemoMarkdown)
+		exported.WriteString("\n\n## Private Memo\n\n")
+		exported.WriteString(privateMemoBody)
 	}
 
 	finalMarkdown := strings.TrimSpace(exported.String())
+	var exportedJSON map[string]any
+	if format == "json" {
+		exportedJSON = map[string]any{
+			"capture_session_id":         input.CaptureID,
+			"title":                      title,
+			"summary_markdown":           summary,
+			"memo_included":              memoIncluded,
+			"memo_excluded_from_summary": memoExcludedFromSummary,
+		}
+		if memoIncluded {
+			exportedJSON["private_memo_markdown"] = privateMemoBody
+		}
+		encoded, encErr := json.MarshalIndent(exportedJSON, "", "  ")
+		if encErr != nil {
+			return ShareResult{}, fmt.Errorf("encode meeting share json: %w", encErr)
+		}
+		finalMarkdown = string(encoded)
+	}
+
 	result := ShareResult{
-		CaptureSessionID: input.CaptureID,
-		Title:            title,
-		SummaryMarkdown:  summary,
-		MemoIncluded:     memoIncluded,
-		ExportedMarkdown: finalMarkdown,
-		Format:           format,
+		CaptureSessionID:        input.CaptureID,
+		Title:                   title,
+		SummaryMarkdown:         summary,
+		MemoIncluded:            memoIncluded,
+		MemoExcludedFromSummary: memoExcludedFromSummary,
+		ExportedMarkdown:        finalMarkdown,
+		ExportedJSON:            exportedJSON,
+		Format:                  format,
 	}
 
 	if roomID := strings.TrimSpace(input.TargetRoomID); roomID != "" {
@@ -371,6 +491,35 @@ func (s *Service) ShareMeetingSummary(ctx context.Context, input ShareInput) (Sh
 	}
 
 	return result, nil
+}
+
+// buildTranscriptOnlyShareSummary extracts a strictly transcript-derived bullet
+// summary from immutable voice_transcript_segments when all AI summaries are
+// memo-fused and the caller requested default share (include_memo=false).
+func (s *Service) buildTranscriptOnlyShareSummary(ctx context.Context, capture store.AuthorizeMeetingWorkspaceCaptureRow) string {
+	origRows, err := s.queries.ListMeetingOriginalTranscriptSegments(ctx, capture.ID)
+	if err != nil || len(origRows) == 0 {
+		return "Transcript-only summary is unavailable; regenerate without private memo or explicitly enable include_memo."
+	}
+	var out strings.Builder
+	out.WriteString("## Transcript Highlights (Private Memo Excluded)\n")
+	limit := min(len(origRows), 8)
+	for i := range limit {
+		text := strings.TrimSpace(origRows[i].Text)
+		if text == "" {
+			continue
+		}
+		out.WriteString("- ")
+		if origRows[i].SpeakerID.Valid {
+			if label := voicetranscription.SpeakerLabel(origRows[i].SpeakerID.String); label != "" {
+				out.WriteString(label)
+				out.WriteString(": ")
+			}
+		}
+		out.WriteString(text)
+		out.WriteString("\n")
+	}
+	return strings.TrimSpace(out.String())
 }
 
 // GetTranscript reads the meeting's effective revised transcript, immutable
@@ -491,8 +640,9 @@ type UpsertSpeakerInput struct {
 	SaveAsSelfProfile *bool
 }
 
-// UpsertSpeaker saves a meeting speaker binding and optionally updates the
-// actor-level "This is me" self speaker profile.
+// UpsertSpeaker saves a meeting speaker binding, validates tenant/owner
+// ownership of any linked Personal Wiki contact/document, and optionally
+// updates the actor-level "This is me" self speaker profile.
 func (s *Service) UpsertSpeaker(
 	ctx context.Context,
 	tenantID, ownerActorID, captureID string,
@@ -500,10 +650,18 @@ func (s *Service) UpsertSpeaker(
 ) (SpeakerBinding, *SelfSpeakerProfile, error) {
 	speakerID := strings.TrimSpace(input.SpeakerID)
 	displayName := strings.TrimSpace(input.DisplayName)
-	if !speakerIDPattern.MatchString(speakerID) || displayName == "" || utf8.RuneCountInString(displayName) > 120 {
+	wikiContactID := strings.TrimSpace(input.WikiContactID)
+	contactDocID := strings.TrimSpace(input.ContactDocumentID)
+	if !speakerIDPattern.MatchString(speakerID) || displayName == "" || utf8.RuneCountInString(displayName) > MaxSpeakerDisplayNameRunes {
 		return SpeakerBinding{}, nil, fmt.Errorf("%w: invalid speaker_id or display_name", ErrInvalidInput)
 	}
+	if utf8.RuneCountInString(wikiContactID) > MaxWikiContactIDRunes || utf8.RuneCountInString(contactDocID) > MaxContactDocumentIDRunes {
+		return SpeakerBinding{}, nil, fmt.Errorf("%w: wiki_contact_id or contact_document_id exceeds max length", ErrInvalidInput)
+	}
 	if _, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+		return SpeakerBinding{}, nil, err
+	}
+	if err := s.validateContactReferences(ctx, s.queries, tenantID, ownerActorID, wikiContactID, contactDocID); err != nil {
 		return SpeakerBinding{}, nil, err
 	}
 
@@ -527,8 +685,8 @@ func (s *Service) UpsertSpeaker(
 			CaptureSessionID:  captureID,
 			SpeakerID:         speakerID,
 			DisplayName:       displayName,
-			WikiContactID:     optionalText(input.WikiContactID),
-			ContactDocumentID: optionalText(input.ContactDocumentID),
+			WikiContactID:     optionalText(wikiContactID),
+			ContactDocumentID: optionalText(contactDocID),
 			IsSelf:            input.IsSelf,
 		})
 		if err != nil {
@@ -546,7 +704,7 @@ func (s *Service) UpsertSpeaker(
 			profile := &SelfSpeakerProfile{
 				DisplayName:      displayName,
 				DefaultSpeakerID: speakerID,
-				WikiContactID:    strings.TrimSpace(input.WikiContactID),
+				WikiContactID:    wikiContactID,
 			}
 			prefs.SelfSpeakerProfile = profile
 			if _, err := s.savePreferencesTx(ctx, q, tenantID, ownerActorID, prefs); err != nil {
@@ -617,6 +775,9 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 	}
 	if input.DefaultTemplateID != nil {
 		tplID := strings.TrimSpace(*input.DefaultTemplateID)
+		if tplID == "" || utf8.RuneCountInString(tplID) > 128 {
+			return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_template_id", ErrInvalidInput)
+		}
 		if _, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs); err != nil {
 			return WorkspacePreferences{}, fmt.Errorf("%w: unknown default_template_id %q", ErrInvalidInput, tplID)
 		}
@@ -650,8 +811,16 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 			if p.DefaultSpeakerID != "" && !speakerIDPattern.MatchString(p.DefaultSpeakerID) {
 				return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_speaker_id", ErrInvalidInput)
 			}
-			if utf8.RuneCountInString(p.DisplayName) > 120 {
-				return WorkspacePreferences{}, fmt.Errorf("%w: self speaker display_name too long", ErrInvalidInput)
+			if utf8.RuneCountInString(p.DisplayName) > MaxSpeakerDisplayNameRunes {
+				return WorkspacePreferences{}, fmt.Errorf("%w: self speaker display_name exceeds max length", ErrInvalidInput)
+			}
+			if utf8.RuneCountInString(p.WikiContactID) > MaxWikiContactIDRunes {
+				return WorkspacePreferences{}, fmt.Errorf("%w: self speaker wiki_contact_id exceeds max length", ErrInvalidInput)
+			}
+			if p.WikiContactID != "" {
+				if err := s.validateContactReferences(ctx, s.queries, tenantID, ownerActorID, p.WikiContactID, ""); err != nil {
+					return WorkspacePreferences{}, err
+				}
 			}
 			current.SelfSpeakerProfile = &p
 		}
@@ -719,18 +888,31 @@ type CreateTemplateInput struct {
 	IsFavorite         bool
 }
 
-// CreateTemplate validates and persists a custom summary template.
+// CreateTemplate validates all OpenAPI length bounds and variable allowlists,
+// then persists a custom summary template.
 func (s *Service) CreateTemplate(ctx context.Context, tenantID, ownerActorID string, input CreateTemplateInput) (Template, error) {
 	slug := strings.TrimSpace(strings.ToLower(input.Slug))
 	nameEn := strings.TrimSpace(input.NameEn)
-	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(nameEn) > 120 {
+	nameZhCN := strings.TrimSpace(input.NameZhCN)
+	descEn := strings.TrimSpace(input.DescriptionEn)
+	descZhCN := strings.TrimSpace(input.DescriptionZhCN)
+	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(nameEn) > MaxTemplateNameRunes {
 		return Template{}, fmt.Errorf("%w: invalid template slug or name_en", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(nameZhCN) > MaxTemplateNameRunes ||
+		utf8.RuneCountInString(descEn) > MaxTemplateDescriptionRunes ||
+		utf8.RuneCountInString(descZhCN) > MaxTemplateDescriptionRunes {
+		return Template{}, fmt.Errorf("%w: template name_zh_cn or description exceeds max length", ErrInvalidInput)
 	}
 	if IsBuiltinTemplate(slug) {
 		return Template{}, ErrTemplateSlugConflict
 	}
 	if len(input.Sections) > MaxTemplateSections || utf8.RuneCountInString(input.PromptInstructions) > MaxTemplatePromptRunes {
 		return Template{}, fmt.Errorf("%w: template sections or prompt_instructions exceed bounds", ErrInvalidInput)
+	}
+	sections, err := normalizeAndValidateSections(input.Sections)
+	if err != nil {
+		return Template{}, err
 	}
 	if err := ValidateTemplateVariables(input.PromptInstructions, input.AllowedVariables); err != nil {
 		return Template{}, err
@@ -742,7 +924,7 @@ func (s *Service) CreateTemplate(ctx context.Context, tenantID, ownerActorID str
 	if !ValidLengthMode(lengthMode) {
 		return Template{}, fmt.Errorf("%w: invalid default_length_mode %q", ErrInvalidInput, lengthMode)
 	}
-	sectionsJSON, err := json.Marshal(normalizeSections(input.Sections))
+	sectionsJSON, err := json.Marshal(sections)
 	if err != nil {
 		return Template{}, err
 	}
@@ -756,9 +938,9 @@ func (s *Service) CreateTemplate(ctx context.Context, tenantID, ownerActorID str
 		OwnerActorID:       ownerActorID,
 		Slug:               slug,
 		NameEn:             nameEn,
-		NameZhCn:           strings.TrimSpace(input.NameZhCN),
-		DescriptionEn:      strings.TrimSpace(input.DescriptionEn),
-		DescriptionZhCn:    strings.TrimSpace(input.DescriptionZhCN),
+		NameZhCn:           nameZhCN,
+		DescriptionEn:      descEn,
+		DescriptionZhCn:    descZhCN,
 		Sections:           sectionsJSON,
 		PromptInstructions: strings.TrimSpace(input.PromptInstructions),
 		AllowedVariables:   varsJSON,
@@ -810,25 +992,41 @@ func (s *Service) UpdateTemplate(ctx context.Context, tenantID, ownerActorID, te
 	}
 	if input.NameEn != nil {
 		v := strings.TrimSpace(*input.NameEn)
-		if v == "" || utf8.RuneCountInString(v) > 120 {
+		if v == "" || utf8.RuneCountInString(v) > MaxTemplateNameRunes {
 			return Template{}, fmt.Errorf("%w: invalid name_en", ErrInvalidInput)
 		}
 		existing.Name.En = v
 	}
 	if input.NameZhCN != nil {
-		existing.Name.ZhCN = strings.TrimSpace(*input.NameZhCN)
+		v := strings.TrimSpace(*input.NameZhCN)
+		if utf8.RuneCountInString(v) > MaxTemplateNameRunes {
+			return Template{}, fmt.Errorf("%w: name_zh_cn exceeds max length", ErrInvalidInput)
+		}
+		existing.Name.ZhCN = v
 	}
 	if input.DescriptionEn != nil {
-		existing.Description.En = strings.TrimSpace(*input.DescriptionEn)
+		v := strings.TrimSpace(*input.DescriptionEn)
+		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+			return Template{}, fmt.Errorf("%w: description_en exceeds max length", ErrInvalidInput)
+		}
+		existing.Description.En = v
 	}
 	if input.DescriptionZhCN != nil {
-		existing.Description.ZhCN = strings.TrimSpace(*input.DescriptionZhCN)
+		v := strings.TrimSpace(*input.DescriptionZhCN)
+		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+			return Template{}, fmt.Errorf("%w: description_zh_cn exceeds max length", ErrInvalidInput)
+		}
+		existing.Description.ZhCN = v
 	}
 	if input.Sections != nil {
 		if len(*input.Sections) > MaxTemplateSections {
 			return Template{}, fmt.Errorf("%w: too many sections", ErrInvalidInput)
 		}
-		existing.Sections = normalizeSections(*input.Sections)
+		secs, secErr := normalizeAndValidateSections(*input.Sections)
+		if secErr != nil {
+			return Template{}, secErr
+		}
+		existing.Sections = secs
 	}
 	if input.PromptInstructions != nil {
 		if utf8.RuneCountInString(*input.PromptInstructions) > MaxTemplatePromptRunes {
@@ -884,20 +1082,49 @@ func (s *Service) UpdateTemplate(ctx context.Context, tenantID, ownerActorID, te
 	return templateFromRow(updated)
 }
 
-// DeleteTemplate deletes a user-owned custom template and rejects built-in templates.
+// DeleteTemplate deletes a user-owned custom template and atomically cleans up
+// any dangling references in preferences, recurring series defaults, favorites,
+// and per-meeting summary configs. Built-in templates are immutable.
 func (s *Service) DeleteTemplate(ctx context.Context, tenantID, ownerActorID, templateID string) error {
 	if IsBuiltinTemplate(templateID) {
 		return ErrBuiltinTemplateImmutable
 	}
-	_, err := s.queries.DeleteMeetingSummaryTemplate(ctx, store.DeleteMeetingSummaryTemplateParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		ID:           templateID,
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		_, err := q.DeleteMeetingSummaryTemplate(ctx, store.DeleteMeetingSummaryTemplateParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			ID:           templateID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("delete custom template: %w", err)
+		}
+		if err := q.ResetDeletedTemplateFromPreferences(ctx, store.ResetDeletedTemplateFromPreferencesParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			TemplateID:   templateID,
+		}); err != nil {
+			return fmt.Errorf("clean template from preferences: %w", err)
+		}
+		if err := q.DeleteSeriesDefaultsForTemplate(ctx, store.DeleteSeriesDefaultsForTemplateParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			TemplateID:   templateID,
+		}); err != nil {
+			return fmt.Errorf("clean template from series defaults: %w", err)
+		}
+		if err := q.ResetSummaryConfigsForTemplate(ctx, store.ResetSummaryConfigsForTemplateParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			TemplateID:   templateID,
+		}); err != nil {
+			return fmt.Errorf("clean template from summary configs: %w", err)
+		}
+		return nil
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	return err
 }
 
 // SetTemplateFavorite toggles pin/favorite status on either a built-in or custom template.
@@ -932,7 +1159,7 @@ func (s *Service) SetTemplateFavorite(ctx context.Context, tenantID, ownerActorI
 func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, seriesID, templateID, lengthMode string) (SeriesTemplateDefault, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	templateID = strings.TrimSpace(templateID)
-	if seriesID == "" || utf8.RuneCountInString(seriesID) > 256 || templateID == "" {
+	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes || templateID == "" || utf8.RuneCountInString(templateID) > 128 {
 		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid calendar_series_id or template_id", ErrInvalidInput)
 	}
 	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
@@ -982,33 +1209,45 @@ func (s *Service) DeleteSeriesDefault(ctx context.Context, tenantID, ownerActorI
 }
 
 // PrepareManualSummaryResult reports the resolved template, length mode, and
-// memo-fusion status recorded before triggering manual summary generation.
+// memo-fusion status validated before triggering manual summary generation.
 type PrepareManualSummaryResult struct {
-	TemplateID string
-	LengthMode LengthMode
-	MemoFused  bool
+	TemplateID       string
+	LengthMode       LengthMode
+	CalendarSeriesID string
+	MemoFused        bool
 }
 
-// PrepareManualSummaryGeneration resolves template & length precedence
-// (explicit request > series default > workspace default > auto), validates
-// inputs, persists manual_requested_at to unlock meetings when
-// auto_summarize_meetings is false, and reports whether owner memo will be fused.
-func (s *Service) PrepareManualSummaryGeneration(
+// ValidateManualSummaryGeneration performs read-only authorization, finalized &
+// non-hidden checks, and template/length resolution without mutating state.
+// Explicit unknown template_id returns ErrInvalidInput, while a stale stored
+// preference gracefully falls back to "auto".
+func (s *Service) ValidateManualSummaryGeneration(
 	ctx context.Context,
 	tenantID, ownerActorID, captureID string,
 	templateID, lengthMode, calendarSeriesID string,
 ) (PrepareManualSummaryResult, error) {
-	if _, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+	capture, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
+	if err != nil {
 		return PrepareManualSummaryResult{}, err
+	}
+	if capture.IsHidden {
+		return PrepareManualSummaryResult{}, ErrNotFound
+	}
+	if capture.Status != "finalized" {
+		return PrepareManualSummaryResult{}, ErrMeetingNotEligible
 	}
 	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
 	if err != nil {
 		return PrepareManualSummaryResult{}, err
 	}
 
-	resolvedTemplateID := strings.TrimSpace(templateID)
+	explicitTemplateID := strings.TrimSpace(templateID)
+	resolvedTemplateID := explicitTemplateID
 	resolvedLengthMode := strings.TrimSpace(lengthMode)
 	seriesID := strings.TrimSpace(calendarSeriesID)
+	if utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
+		return PrepareManualSummaryResult{}, fmt.Errorf("%w: calendar_series_id exceeds max length", ErrInvalidInput)
+	}
 
 	if seriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
 		seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
@@ -1033,28 +1272,22 @@ func (s *Service) PrepareManualSummaryGeneration(
 	if resolvedTemplateID == "" {
 		resolvedTemplateID = "auto"
 	}
+
 	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, resolvedTemplateID, prefs.FavoriteTemplateIDs)
 	if err != nil {
-		return PrepareManualSummaryResult{}, fmt.Errorf("%w: unknown template_id %q", ErrInvalidInput, resolvedTemplateID)
+		if explicitTemplateID != "" {
+			return PrepareManualSummaryResult{}, fmt.Errorf("%w: unknown template_id %q", ErrInvalidInput, explicitTemplateID)
+		}
+		// Gracefully fall back to built-in "auto" if a persisted preference or
+		// series default referenced a deleted template.
+		tpl, _ = LookupBuiltinTemplate("auto")
 	}
+
 	if resolvedLengthMode == "" {
 		resolvedLengthMode = string(prefs.DefaultLengthMode)
 	}
 	if !ValidLengthMode(resolvedLengthMode) {
 		return PrepareManualSummaryResult{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, resolvedLengthMode)
-	}
-
-	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
-	if _, err := s.queries.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
-		TenantID:          tenantID,
-		OwnerActorID:      ownerActorID,
-		CaptureSessionID:  captureID,
-		TemplateID:        tpl.ID,
-		LengthMode:        resolvedLengthMode,
-		CalendarSeriesID:  optionalText(seriesID),
-		ManualRequestedAt: now,
-	}); err != nil {
-		return PrepareManualSummaryResult{}, fmt.Errorf("persist meeting summary config: %w", err)
 	}
 
 	memoFused := false
@@ -1068,15 +1301,68 @@ func (s *Service) PrepareManualSummaryGeneration(
 	}
 
 	return PrepareManualSummaryResult{
-		TemplateID: tpl.ID,
-		LengthMode: LengthMode(resolvedLengthMode),
-		MemoFused:  memoFused,
+		TemplateID:       tpl.ID,
+		LengthMode:       LengthMode(resolvedLengthMode),
+		CalendarSeriesID: seriesID,
+		MemoFused:        memoFused,
 	}, nil
 }
 
+// CommitManualSummaryConfig persists the validated manual summary options and
+// manual_requested_at timestamp after eligibility checks succeed.
+func (s *Service) CommitManualSummaryConfig(
+	ctx context.Context,
+	tenantID, ownerActorID, captureID string,
+	prepared PrepareManualSummaryResult,
+) error {
+	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	_, err := s.queries.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		CaptureSessionID:     captureID,
+		TemplateID:           prepared.TemplateID,
+		LengthMode:           string(prepared.LengthMode),
+		CalendarSeriesID:     optionalText(prepared.CalendarSeriesID),
+		ManualRequestedAt:    now,
+		LastSummaryMemoFused: prepared.MemoFused,
+	})
+	if err != nil {
+		return fmt.Errorf("persist meeting summary config: %w", err)
+	}
+	return nil
+}
+
+// PrepareManualSummaryGeneration validates and persists manual summary options
+// in one call for callers without an external pre-check step.
+func (s *Service) PrepareManualSummaryGeneration(
+	ctx context.Context,
+	tenantID, ownerActorID, captureID string,
+	templateID, lengthMode, calendarSeriesID string,
+) (PrepareManualSummaryResult, error) {
+	prepared, err := s.ValidateManualSummaryGeneration(ctx, tenantID, ownerActorID, captureID, templateID, lengthMode, calendarSeriesID)
+	if err != nil {
+		return PrepareManualSummaryResult{}, err
+	}
+	if err := s.CommitManualSummaryConfig(ctx, tenantID, ownerActorID, captureID, prepared); err != nil {
+		return PrepareManualSummaryResult{}, err
+	}
+	return prepared, nil
+}
+
+// RecordQuickNotesMemoFusion records whether the most recent summary/quick-notes
+// run fused owner memo_markdown so default sharing can isolate it.
+func (s *Service) RecordQuickNotesMemoFusion(ctx context.Context, tenantID, ownerActorID, captureID string, memoFused bool) error {
+	return s.queries.MarkMeetingSummaryMemoFused(ctx, store.MarkMeetingSummaryMemoFusedParams{
+		TenantID:             tenantID,
+		OwnerActorID:         ownerActorID,
+		CaptureSessionID:     captureID,
+		LastSummaryMemoFused: memoFused,
+	})
+}
+
 // ResolveQuickNotesContext resolves auto-summarize settings, owner private memo,
-// template, length mode, and revised transcript with speaker names for one
-// recording capture.
+// template, length mode, title, duration, and revised transcript with speaker
+// names for one recording capture.
 func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerActorID, captureID string) (SummaryGenerationContext, error) {
 	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
 	if err != nil {
@@ -1115,8 +1401,20 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 	}
 
 	effectiveTranscript := ""
+	meetingTitle := ""
+	durationLabel := ""
 	var attendees []string
 	if capture, authErr := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); authErr == nil {
+		if qnTitle, _ := quickNotesFallbackSummary(capture.QuickNotes); qnTitle != "" {
+			meetingTitle = qnTitle
+		} else if rn := strings.TrimSpace(capture.RoomName); rn != "" {
+			meetingTitle = rn
+		} else {
+			meetingTitle = "Meeting " + capture.CreatedAt.Time.UTC().Format(time.DateOnly)
+		}
+		if capture.TranscriptStartOffsetMs.Valid && capture.TranscriptEndOffsetMs.Valid && capture.TranscriptEndOffsetMs.Int64 > capture.TranscriptStartOffsetMs.Int64 {
+			durationLabel = formatDurationLabel(capture.TranscriptEndOffsetMs.Int64 - capture.TranscriptStartOffsetMs.Int64)
+		}
 		if ws, wsErr := s.buildTranscriptWorkspace(ctx, s.queries, capture, tenantID, ownerActorID); wsErr == nil {
 			if ws.HasEdits || len(ws.Speakers) > 0 {
 				effectiveTranscript = ws.RenderedMarkdown
@@ -1137,6 +1435,8 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 		AutoFormatVariables:    prefs.AutoFormatVariables,
 		MemoMarkdown:           memoMarkdown,
 		EffectiveTranscript:    effectiveTranscript,
+		MeetingTitle:           meetingTitle,
+		DurationLabel:          durationLabel,
 		Attendees:              attendees,
 	}, nil
 }
@@ -1155,6 +1455,39 @@ func (s *Service) ShouldAutoSummarize(ctx context.Context, tenantID, ownerActorI
 		return true, err
 	}
 	return row.AutoSummarizeMeetings, nil
+}
+
+func (s *Service) validateContactReferences(ctx context.Context, q *store.Queries, tenantID, ownerActorID, wikiContactID, contactDocID string) error {
+	var wikiPageDocID string
+	if wikiContactID != "" {
+		docID, err := q.VerifyOwnerWikiContact(ctx, store.VerifyOwnerWikiContactParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			PageKey:      wikiContactID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("verify wiki contact reference: %w", err)
+		}
+		wikiPageDocID = docID
+	}
+	if contactDocID != "" {
+		if _, err := q.VerifyOwnerContactDocument(ctx, store.VerifyOwnerContactDocumentParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			DocumentID:   contactDocID,
+		}); errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return fmt.Errorf("verify contact document reference: %w", err)
+		}
+		if wikiPageDocID != "" && wikiPageDocID != contactDocID {
+			return fmt.Errorf("%w: contact_document_id does not match wiki_contact_id", ErrInvalidInput)
+		}
+	}
+	return nil
 }
 
 func (s *Service) authorizeCapture(ctx context.Context, tenantID, ownerActorID, captureID string) (store.AuthorizeMeetingWorkspaceCaptureRow, error) {
@@ -1539,6 +1872,20 @@ func quickNotesFallbackSummary(raw []byte) (title string, summary string) {
 	return strings.TrimSpace(notes.Title), strings.TrimSpace(out.String())
 }
 
+func formatDurationLabel(durationMS int64) string {
+	if durationMS <= 0 {
+		return ""
+	}
+	totalSeconds := durationMS / 1000
+	hours := totalSeconds / 3600
+	minutes := (totalSeconds % 3600) / 60
+	seconds := totalSeconds % 60
+	if hours > 0 {
+		return fmt.Sprintf("%dh %02dm %02ds", hours, minutes, seconds)
+	}
+	return fmt.Sprintf("%dm %02ds", minutes, seconds)
+}
+
 func optionalText(v string) pgtype.Text {
 	trimmed := strings.TrimSpace(v)
 	if trimmed == "" {
@@ -1558,20 +1905,31 @@ func normalizeStringSlice(items []string) []string {
 	return out
 }
 
-func normalizeSections(items []TemplateSection) []TemplateSection {
+func normalizeAndValidateSections(items []TemplateSection) ([]TemplateSection, error) {
 	out := make([]TemplateSection, 0, len(items))
 	for _, item := range items {
 		key := strings.TrimSpace(item.Key)
 		headingEn := strings.TrimSpace(item.HeadingEn)
-		if key == "" || headingEn == "" {
-			continue
+		headingZhCN := strings.TrimSpace(item.HeadingZhCN)
+		guidance := strings.TrimSpace(item.Guidance)
+		if key == "" || utf8.RuneCountInString(key) > MaxSectionKeyRunes {
+			return nil, fmt.Errorf("%w: section key must be 1..%d characters", ErrInvalidInput, MaxSectionKeyRunes)
+		}
+		if headingEn == "" || utf8.RuneCountInString(headingEn) > MaxSectionHeadingRunes {
+			return nil, fmt.Errorf("%w: section heading_en must be 1..%d characters", ErrInvalidInput, MaxSectionHeadingRunes)
+		}
+		if utf8.RuneCountInString(headingZhCN) > MaxSectionHeadingRunes {
+			return nil, fmt.Errorf("%w: section heading_zh_cn exceeds max length", ErrInvalidInput)
+		}
+		if utf8.RuneCountInString(guidance) > MaxSectionGuidanceRunes {
+			return nil, fmt.Errorf("%w: section guidance exceeds max length", ErrInvalidInput)
 		}
 		out = append(out, TemplateSection{
 			Key:         key,
 			HeadingEn:   headingEn,
-			HeadingZhCN: strings.TrimSpace(item.HeadingZhCN),
-			Guidance:    strings.TrimSpace(item.Guidance),
+			HeadingZhCN: headingZhCN,
+			Guidance:    guidance,
 		})
 	}
-	return out
+	return out, nil
 }

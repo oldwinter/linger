@@ -31,9 +31,12 @@ func TestAnarlogMeetingWorkspaceMigrationUpAndDown(t *testing.T) {
 		"CREATE TABLE public.meeting_summary_templates",
 		"CREATE TABLE public.meeting_series_template_defaults",
 		"CREATE TABLE public.meeting_summary_configs",
+		"ADD COLUMN quick_notes_memo_fused boolean NOT NULL DEFAULT false",
 		"CREATE OR REPLACE VIEW memory_source.meeting_summary_inputs",
 		"owner_memo_markdown",
 		"auto_summarize_meetings",
+		"summary_template_sections",
+		"summary_template_prompt_instructions",
 	} {
 		if !strings.Contains(upPart, needle) {
 			t.Errorf("up migration missing %q", needle)
@@ -43,6 +46,7 @@ func TestAnarlogMeetingWorkspaceMigrationUpAndDown(t *testing.T) {
 	for _, needle := range []string{
 		"DROP VIEW memory_source.meeting_summary_inputs;",
 		"CREATE VIEW memory_source.meeting_summary_inputs AS",
+		"DROP COLUMN quick_notes_memo_fused;",
 		"DROP TABLE public.meeting_summary_configs;",
 		"DROP TABLE public.meeting_series_template_defaults;",
 		"DROP TABLE public.meeting_summary_templates;",

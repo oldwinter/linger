@@ -16,6 +16,7 @@ SELECT
     capture.id,
     capture.tenant_id,
     capture.room_id,
+    room.name AS room_name,
     capture.created_by_actor_id,
     capture.status,
     capture.transcript_start_offset_ms,
@@ -23,23 +24,31 @@ SELECT
     capture.requested_transcript_start_offset_ms,
     capture.quick_notes_state,
     capture.quick_notes,
+    capture.quick_notes_memo_fused,
     capture.created_at,
-    capture.updated_at
+    capture.updated_at,
+    EXISTS (
+        SELECT 1
+        FROM public.hidden_meetings hidden
+        WHERE hidden.tenant_id = capture.tenant_id
+          AND hidden.owner_actor_id = $1::text
+          AND hidden.capture_session_id = capture.id
+    )::boolean AS is_hidden
 FROM public.capture_sessions capture
 JOIN public.rooms room
   ON room.id = capture.room_id
  AND room.tenant_id = capture.tenant_id
  AND room.deleted_at IS NULL
-WHERE capture.id = $1::text
-  AND capture.tenant_id = $2::text
+WHERE capture.id = $2::text
+  AND capture.tenant_id = $3::text
   AND (
-      capture.created_by_actor_id = $3::text
+      capture.created_by_actor_id = $1::text
       OR EXISTS (
           SELECT 1
           FROM public.room_members membership
           WHERE membership.tenant_id = capture.tenant_id
             AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
-            AND membership.actor_id = $3::text
+            AND membership.actor_id = $1::text
             AND NOT EXISTS (
                 SELECT 1
                 FROM public.room_member_states departed
@@ -53,15 +62,16 @@ WHERE capture.id = $1::text
 `
 
 type AuthorizeMeetingWorkspaceCaptureParams struct {
+	OwnerActorID     string `json:"owner_actor_id"`
 	CaptureSessionID string `json:"capture_session_id"`
 	TenantID         string `json:"tenant_id"`
-	OwnerActorID     string `json:"owner_actor_id"`
 }
 
 type AuthorizeMeetingWorkspaceCaptureRow struct {
 	ID                               string             `json:"id"`
 	TenantID                         string             `json:"tenant_id"`
 	RoomID                           string             `json:"room_id"`
+	RoomName                         string             `json:"room_name"`
 	CreatedByActorID                 string             `json:"created_by_actor_id"`
 	Status                           string             `json:"status"`
 	TranscriptStartOffsetMs          pgtype.Int8        `json:"transcript_start_offset_ms"`
@@ -69,19 +79,22 @@ type AuthorizeMeetingWorkspaceCaptureRow struct {
 	RequestedTranscriptStartOffsetMs int64              `json:"requested_transcript_start_offset_ms"`
 	QuickNotesState                  pgtype.Text        `json:"quick_notes_state"`
 	QuickNotes                       []byte             `json:"quick_notes"`
+	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 	CreatedAt                        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                        pgtype.Timestamptz `json:"updated_at"`
+	IsHidden                         bool               `json:"is_hidden"`
 }
 
 // Authorizes a Human actor in tenant_id to access a capture session when they
 // created it or actively belong to its Room.
 func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg AuthorizeMeetingWorkspaceCaptureParams) (AuthorizeMeetingWorkspaceCaptureRow, error) {
-	row := q.db.QueryRow(ctx, authorizeMeetingWorkspaceCapture, arg.CaptureSessionID, arg.TenantID, arg.OwnerActorID)
+	row := q.db.QueryRow(ctx, authorizeMeetingWorkspaceCapture, arg.OwnerActorID, arg.CaptureSessionID, arg.TenantID)
 	var i AuthorizeMeetingWorkspaceCaptureRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.RoomID,
+		&i.RoomName,
 		&i.CreatedByActorID,
 		&i.Status,
 		&i.TranscriptStartOffsetMs,
@@ -89,8 +102,10 @@ func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg Auth
 		&i.RequestedTranscriptStartOffsetMs,
 		&i.QuickNotesState,
 		&i.QuickNotes,
+		&i.QuickNotesMemoFused,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.IsHidden,
 	)
 	return i, err
 }
@@ -279,17 +294,72 @@ func (q *Queries) DeleteMeetingSummaryTemplate(ctx context.Context, arg DeleteMe
 	return id, err
 }
 
-const forceMarkCaptureQuickNotesPending = `-- name: ForceMarkCaptureQuickNotesPending :one
-UPDATE public.capture_sessions
-SET quick_notes_state = 'pending',
-    quick_notes = NULL,
-    updated_at = clock_timestamp()
-WHERE id = $1::text
-RETURNING status
+const deleteSeriesDefaultsForTemplate = `-- name: DeleteSeriesDefaultsForTemplate :exec
+DELETE FROM public.meeting_series_template_defaults
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND template_id = $3::text
 `
 
-func (q *Queries) ForceMarkCaptureQuickNotesPending(ctx context.Context, id string) (string, error) {
-	row := q.db.QueryRow(ctx, forceMarkCaptureQuickNotesPending, id)
+type DeleteSeriesDefaultsForTemplateParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	TemplateID   string `json:"template_id"`
+}
+
+func (q *Queries) DeleteSeriesDefaultsForTemplate(ctx context.Context, arg DeleteSeriesDefaultsForTemplateParams) error {
+	_, err := q.db.Exec(ctx, deleteSeriesDefaultsForTemplate, arg.TenantID, arg.OwnerActorID, arg.TemplateID)
+	return err
+}
+
+const forceMarkCaptureQuickNotesPending = `-- name: ForceMarkCaptureQuickNotesPending :one
+UPDATE public.capture_sessions capture
+SET quick_notes_state = 'pending',
+    quick_notes = NULL,
+    quick_notes_memo_fused = false,
+    updated_at = clock_timestamp()
+WHERE capture.id = $1::text
+  AND capture.tenant_id = $2::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = $3::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND (
+      capture.created_by_actor_id = $3::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.actor_id = $3::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = capture.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+      )
+  )
+RETURNING capture.status
+`
+
+type ForceMarkCaptureQuickNotesPendingParams struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+// Strictly scoped to a finalized, non-hidden capture in tenant_id that the
+// caller owns or actively belongs to.
+func (q *Queries) ForceMarkCaptureQuickNotesPending(ctx context.Context, arg ForceMarkCaptureQuickNotesPendingParams) (string, error) {
+	row := q.db.QueryRow(ctx, forceMarkCaptureQuickNotesPending, arg.ID, arg.TenantID, arg.OwnerActorID)
 	var status string
 	err := row.Scan(&status)
 	return status, err
@@ -373,7 +443,7 @@ func (q *Queries) GetMeetingSeriesTemplateDefault(ctx context.Context, arg GetMe
 }
 
 const getMeetingSummaryConfig = `-- name: GetMeetingSummaryConfig :one
-SELECT tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, updated_at
+SELECT tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, last_summary_memo_fused, share_safe_summary_markdown, updated_at
 FROM public.meeting_summary_configs
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -397,6 +467,8 @@ func (q *Queries) GetMeetingSummaryConfig(ctx context.Context, arg GetMeetingSum
 		&i.LengthMode,
 		&i.CalendarSeriesID,
 		&i.ManualRequestedAt,
+		&i.LastSummaryMemoFused,
+		&i.ShareSafeSummaryMarkdown,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -783,6 +855,122 @@ func (q *Queries) ListMeetingSummaryTemplates(ctx context.Context, arg ListMeeti
 	return items, nil
 }
 
+const markMeetingSummaryMemoFused = `-- name: MarkMeetingSummaryMemoFused :exec
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    last_summary_memo_fused,
+    updated_at
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::boolean,
+    clock_timestamp()
+)
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET last_summary_memo_fused = EXCLUDED.last_summary_memo_fused,
+    updated_at = clock_timestamp()
+`
+
+type MarkMeetingSummaryMemoFusedParams struct {
+	TenantID             string `json:"tenant_id"`
+	OwnerActorID         string `json:"owner_actor_id"`
+	CaptureSessionID     string `json:"capture_session_id"`
+	LastSummaryMemoFused bool   `json:"last_summary_memo_fused"`
+}
+
+func (q *Queries) MarkMeetingSummaryMemoFused(ctx context.Context, arg MarkMeetingSummaryMemoFusedParams) error {
+	_, err := q.db.Exec(ctx, markMeetingSummaryMemoFused,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionID,
+		arg.LastSummaryMemoFused,
+	)
+	return err
+}
+
+const resetDeletedTemplateFromPreferences = `-- name: ResetDeletedTemplateFromPreferences :exec
+UPDATE public.meeting_workspace_preferences
+SET default_template_id = CASE
+        WHEN default_template_id = $1::text THEN 'auto'
+        ELSE default_template_id
+    END,
+    favorite_template_ids = COALESCE(
+        (
+            SELECT jsonb_agg(elem)
+            FROM jsonb_array_elements(favorite_template_ids) AS elem
+            WHERE elem #>> '{}' <> $1::text
+        ),
+        '[]'::jsonb
+    ),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $2::text
+  AND owner_actor_id = $3::text
+`
+
+type ResetDeletedTemplateFromPreferencesParams struct {
+	TemplateID   string `json:"template_id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) ResetDeletedTemplateFromPreferences(ctx context.Context, arg ResetDeletedTemplateFromPreferencesParams) error {
+	_, err := q.db.Exec(ctx, resetDeletedTemplateFromPreferences, arg.TemplateID, arg.TenantID, arg.OwnerActorID)
+	return err
+}
+
+const resetSummaryConfigsForTemplate = `-- name: ResetSummaryConfigsForTemplate :exec
+UPDATE public.meeting_summary_configs
+SET template_id = 'auto',
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND template_id = $3::text
+`
+
+type ResetSummaryConfigsForTemplateParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	TemplateID   string `json:"template_id"`
+}
+
+func (q *Queries) ResetSummaryConfigsForTemplate(ctx context.Context, arg ResetSummaryConfigsForTemplateParams) error {
+	_, err := q.db.Exec(ctx, resetSummaryConfigsForTemplate, arg.TenantID, arg.OwnerActorID, arg.TemplateID)
+	return err
+}
+
+const settleCaptureQuickNotesWithMemoFlag = `-- name: SettleCaptureQuickNotesWithMemoFlag :one
+UPDATE public.capture_sessions
+SET quick_notes_state = $1,
+    quick_notes = $2,
+    quick_notes_memo_fused = $3::boolean,
+    updated_at = clock_timestamp()
+WHERE id = $4::text
+  AND quick_notes_state = 'pending'
+RETURNING status
+`
+
+type SettleCaptureQuickNotesWithMemoFlagParams struct {
+	State     pgtype.Text `json:"state"`
+	Notes     []byte      `json:"notes"`
+	MemoFused bool        `json:"memo_fused"`
+	ID        string      `json:"id"`
+}
+
+func (q *Queries) SettleCaptureQuickNotesWithMemoFlag(ctx context.Context, arg SettleCaptureQuickNotesWithMemoFlagParams) (string, error) {
+	row := q.db.QueryRow(ctx, settleCaptureQuickNotesWithMemoFlag,
+		arg.State,
+		arg.Notes,
+		arg.MemoFused,
+		arg.ID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
+}
+
 const updateMeetingMemoCAS = `-- name: UpdateMeetingMemoCAS :one
 UPDATE public.meeting_memos
 SET memo_markdown = $1::text,
@@ -1066,6 +1254,7 @@ INSERT INTO public.meeting_summary_configs (
     length_mode,
     calendar_series_id,
     manual_requested_at,
+    last_summary_memo_fused,
     updated_at
 ) VALUES (
     $1::text,
@@ -1075,6 +1264,7 @@ INSERT INTO public.meeting_summary_configs (
     $5::text,
     $6::text,
     $7::timestamptz,
+    $8::boolean,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
@@ -1082,18 +1272,20 @@ SET template_id = EXCLUDED.template_id,
     length_mode = EXCLUDED.length_mode,
     calendar_series_id = COALESCE(EXCLUDED.calendar_series_id, public.meeting_summary_configs.calendar_series_id),
     manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
+    last_summary_memo_fused = EXCLUDED.last_summary_memo_fused,
     updated_at = clock_timestamp()
-RETURNING tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, updated_at
+RETURNING tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, last_summary_memo_fused, share_safe_summary_markdown, updated_at
 `
 
 type UpsertMeetingSummaryConfigParams struct {
-	TenantID          string             `json:"tenant_id"`
-	OwnerActorID      string             `json:"owner_actor_id"`
-	CaptureSessionID  string             `json:"capture_session_id"`
-	TemplateID        string             `json:"template_id"`
-	LengthMode        string             `json:"length_mode"`
-	CalendarSeriesID  pgtype.Text        `json:"calendar_series_id"`
-	ManualRequestedAt pgtype.Timestamptz `json:"manual_requested_at"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	CaptureSessionID     string             `json:"capture_session_id"`
+	TemplateID           string             `json:"template_id"`
+	LengthMode           string             `json:"length_mode"`
+	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
+	ManualRequestedAt    pgtype.Timestamptz `json:"manual_requested_at"`
+	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
 }
 
 func (q *Queries) UpsertMeetingSummaryConfig(ctx context.Context, arg UpsertMeetingSummaryConfigParams) (MeetingSummaryConfig, error) {
@@ -1105,6 +1297,7 @@ func (q *Queries) UpsertMeetingSummaryConfig(ctx context.Context, arg UpsertMeet
 		arg.LengthMode,
 		arg.CalendarSeriesID,
 		arg.ManualRequestedAt,
+		arg.LastSummaryMemoFused,
 	)
 	var i MeetingSummaryConfig
 	err := row.Scan(
@@ -1115,6 +1308,8 @@ func (q *Queries) UpsertMeetingSummaryConfig(ctx context.Context, arg UpsertMeet
 		&i.LengthMode,
 		&i.CalendarSeriesID,
 		&i.ManualRequestedAt,
+		&i.LastSummaryMemoFused,
+		&i.ShareSafeSummaryMarkdown,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -1206,4 +1401,72 @@ func (q *Queries) UpsertMeetingWorkspacePreferences(ctx context.Context, arg Ups
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const verifyOwnerContactDocument = `-- name: VerifyOwnerContactDocument :one
+SELECT d.id
+FROM public.documents d
+WHERE d.id = $1::text
+  AND d.tenant_id = $2::text
+  AND d.status = 'active'
+  AND (
+      d.owner_actor_id = $3::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.personal_wikis w
+          JOIN public.document_wiki_pages p
+            ON p.wiki_id = w.id
+           AND p.tenant_id = w.tenant_id
+          WHERE w.tenant_id = d.tenant_id
+            AND w.owner_actor_id = $3::text
+            AND w.deleted_at IS NULL
+            AND p.document_id = d.id
+      )
+  )
+`
+
+type VerifyOwnerContactDocumentParams struct {
+	DocumentID   string `json:"document_id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+// Confirms that contact_document_id exists in the same tenant, is active, and
+// is owned by the calling Human actor or bound to their Personal Wiki.
+func (q *Queries) VerifyOwnerContactDocument(ctx context.Context, arg VerifyOwnerContactDocumentParams) (string, error) {
+	row := q.db.QueryRow(ctx, verifyOwnerContactDocument, arg.DocumentID, arg.TenantID, arg.OwnerActorID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const verifyOwnerWikiContact = `-- name: VerifyOwnerWikiContact :one
+SELECT p.document_id
+FROM public.personal_wikis w
+JOIN public.document_wiki_pages p
+  ON p.wiki_id = w.id
+ AND p.tenant_id = w.tenant_id
+JOIN public.documents d
+  ON d.id = p.document_id
+ AND d.tenant_id = w.tenant_id
+ AND d.status = 'active'
+WHERE w.tenant_id = $1::text
+  AND w.owner_actor_id = $2::text
+  AND w.deleted_at IS NULL
+  AND p.page_key = lower($3::text)
+`
+
+type VerifyOwnerWikiContactParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	PageKey      string `json:"page_key"`
+}
+
+// Confirms that wiki_contact_id exists as an active page inside the calling
+// Human actor's own Personal Wiki in tenant_id and returns its document_id.
+func (q *Queries) VerifyOwnerWikiContact(ctx context.Context, arg VerifyOwnerWikiContactParams) (string, error) {
+	row := q.db.QueryRow(ctx, verifyOwnerWikiContact, arg.TenantID, arg.OwnerActorID, arg.PageKey)
+	var document_id string
+	err := row.Scan(&document_id)
+	return document_id, err
 }

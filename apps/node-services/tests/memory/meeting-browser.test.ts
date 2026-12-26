@@ -913,4 +913,45 @@ sources:
     await expect(call()).rejects.toThrow(MeetingRegenerateNotFoundError);
     expect(wakeTriggers).not.toHaveBeenCalled();
   });
+
+  it("reports unavailable with can_regenerate=true when auto_summarize_meetings is false", async () => {
+    const row: MeetingRow = {
+      id: "capture_manual_only",
+      room_id: "room_manual_only",
+      started_at: new Date("2026-09-25T22:55:00Z"),
+      updated_at: new Date("2026-09-25T23:00:00Z"),
+      recording_document_id: "doc_rec_manual",
+      recording_version_id: "ver_rec_manual",
+      recording_filename: "recording.m4a",
+      transcript_document_id: "doc_tr_manual",
+      transcript_version_id: "ver_tr_manual",
+      transcript_sha256: "b".repeat(64),
+      transcript_created_at: new Date("2026-09-25T23:00:00Z"),
+      title: "Manual Only Sync",
+    };
+    mockSql([row]);
+    activityRows = [
+      {
+        capture_id: row.id,
+        trigger_attempts: null,
+        eligible_recording: true,
+        ready_for_trigger: true,
+        ready_at: new Date("2026-09-25T23:00:00Z"),
+        private_changed_at: null,
+        triggers_activated_at: new Date("2026-09-25T22:00:00Z"),
+        triggers_scanned_at: new Date("2026-09-25T23:05:00Z"),
+        auto_summarize_meetings: false,
+        manual_summary_requested_at: null,
+      },
+    ];
+
+    const page = await browseMeetings({
+      dataRoot: root,
+      tenantId: "tenant_a",
+      ownerActorId: "human_a",
+    });
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]?.meeting?.summary_status).toBe("unavailable");
+    expect(page.items[0]?.meeting?.can_regenerate).toBe(true);
+  });
 });

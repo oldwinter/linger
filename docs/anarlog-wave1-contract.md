@@ -56,8 +56,8 @@ All error responses use TeamHub's standard UPPER_SNAKE error envelope:
 
 Owner memos are stored exclusively in `public.meeting_memos` keyed by `(tenant_id, owner_actor_id, capture_session_id)` and are strictly separate from daily `Pocket Note` entries.
 
-- **Default share/export/Room publish (`include_memo` omitted or `false`)**: TeamHub never reads or appends `memo_markdown`. Output contains only the AI summary.
-- **Explicit opt-in (`include_memo: true`)**: TeamHub appends `## Private Memo` containing only the caller's own `memo_markdown`. Multi-human Rooms strictly isolate each participant's memo.
+- **Default share/export/Room publish (`include_memo` omitted or `false`)**: TeamHub never appends raw `memo_markdown` **and** never exports any memo-fused AI summary or memo-fused Quick Notes (preventing LLM-paraphrased memo leakage). When only memo-fused summaries exist, TeamHub sets `memo_excluded_from_summary: true` and exports strictly transcript-derived share-safe highlights.
+- **Explicit opt-in (`include_memo: true`)**: TeamHub exports the owner's fused summary and appends `## Private Memo` containing only the caller's own `memo_markdown`. Multi-human Rooms strictly isolate each participant's memo.
 
 ### 1.1 `GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo`
 
@@ -126,11 +126,14 @@ Formats a meeting summary for export (`format: "markdown" | "json"`) and optiona
   "title": "Q4 Launch Sync",
   "summary_markdown": "## Decisions\n- Ship Wave 1 backend contract on Friday",
   "memo_included": false,
+  "memo_excluded_from_summary": false,
   "exported_markdown": "# Q4 Launch Sync\n\n## Decisions\n- Ship Wave 1 backend contract on Friday",
   "format": "markdown",
   "shared_message_id": "msg_01j9xshare0001"
 }
 ```
+
+When `format: "json"` is requested, `exported_json` carries a structured JSON object (`capture_session_id`, `title`, `summary_markdown`, `memo_included`, `memo_excluded_from_summary`, and `private_memo_markdown` only when `memo_included: true`) and `exported_markdown` contains the formatted JSON string.
 
 **Request (Explicit Opt-in — `include_memo: true`)**:
 
@@ -257,7 +260,7 @@ Returns `200 OK` with updated `MeetingTranscriptWorkspace`.
 
 Operation ID: `upsertMeetingSpeaker`
 
-Renames `speakerId` across the entire meeting, optionally links a Personal Wiki contact (`wiki_contact_id`, `contact_document_id`), and marks `"This is me"` (`is_self: true`). When `is_self: true` and `save_as_self_profile` is omitted or `true`, TeamHub also saves the actor-level `self_speaker_profile` so future meetings automatically resolve `default_speaker_id` to the owner's display name.
+Renames `speakerId` across the entire meeting, optionally links a Personal Wiki contact (`wiki_contact_id`, `contact_document_id` — validated to exist in the same tenant and belong to the calling Human actor, returning `404` otherwise), and marks `"This is me"` (`is_self: true`). When `is_self: true` and `save_as_self_profile` is omitted or `true`, TeamHub also saves the actor-level `self_speaker_profile` so future meetings automatically resolve `default_speaker_id` to the owner's display name.
 
 **Request**:
 
@@ -389,7 +392,7 @@ Operation ID: `listMeetingSummaryTemplates`
 
 - `POST /v0/tenants/{tenantId}/me/meetings/templates` (`createMeetingSummaryTemplate`) -> `201 Created`
 - `PATCH /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`updateMeetingSummaryTemplate`) -> `200 OK` (`403` on built-ins)
-- `DELETE /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`deleteMeetingSummaryTemplate`) -> `204 No Content` (`403` on built-ins)
+- `DELETE /v0/tenants/{tenantId}/me/meetings/templates/{templateId}` (`deleteMeetingSummaryTemplate`) -> `204 No Content` (`403` on built-ins; atomically cleans up dangling references in preferences, recurring series defaults, favorites, and summary configs, falling back to `auto`)
 - `PUT /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite` (`setMeetingSummaryTemplateFavorite`) -> Body `{ "is_favorite": true }` -> `200 OK` (works for both built-in and custom templates)
 
 ### 3.3 Recurring Calendar Series Defaults

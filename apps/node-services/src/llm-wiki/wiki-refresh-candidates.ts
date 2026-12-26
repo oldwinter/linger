@@ -27,7 +27,7 @@ import { writeWikiLog } from "./log.js";
 import { finalizeEntityChangeLog } from "./wiki-page-template.js";
 import { generateWikiCandidate } from "./wiki-initialization.js";
 import {
-  renderFusedMeetingEvidenceBlocks,
+  validateMeetingTemplateVariables,
   type MeetingSummaryPromptOptions,
 } from "./meeting-prompt-isolation.js";
 import {
@@ -215,36 +215,66 @@ export class WikiRefreshCandidateService {
     input: Parameters<GenerateMeetingSummary>[0],
   ): Promise<string> {
     return this.#run(async (signal) => {
-      const meetingOptions: MeetingSummaryPromptOptions | undefined =
-        input.ownerMemoMarkdown ||
-        input.summaryTemplateId ||
-        input.summaryLengthMode ||
-        input.autoFormatInstructions
+      const meetingOptions: MeetingSummaryPromptOptions = {
+        meetingTitle: input.meetingTitle ?? input.title,
+        meetingDate: input.meetingDate ?? input.date,
+        ...(input.durationLabel ? { durationLabel: input.durationLabel } : {}),
+        ...(input.attendees ? { attendees: input.attendees } : {}),
+        ...(input.outputLanguage
+          ? { outputLanguage: input.outputLanguage }
+          : {}),
+        ...(input.ownerMemoMarkdown
+          ? { ownerMemoMarkdown: input.ownerMemoMarkdown }
+          : {}),
+        ...(input.summaryTemplateId
+          ? { summaryTemplateId: input.summaryTemplateId }
+          : {}),
+        ...(input.summaryTemplateName
+          ? { summaryTemplateName: input.summaryTemplateName }
+          : {}),
+        ...(input.summaryTemplateSections
+          ? { summaryTemplateSections: input.summaryTemplateSections }
+          : {}),
+        ...(input.summaryTemplatePromptInstructions
           ? {
-              ...(input.ownerMemoMarkdown
-                ? { ownerMemoMarkdown: input.ownerMemoMarkdown }
-                : {}),
-              ...(input.summaryTemplateId
-                ? { summaryTemplateId: input.summaryTemplateId }
-                : {}),
-              ...(input.summaryLengthMode
-                ? { summaryLengthMode: input.summaryLengthMode }
-                : {}),
-              ...(input.autoFormatInstructions
-                ? { autoFormatInstructions: input.autoFormatInstructions }
-                : {}),
-              ...(input.autoFormatVariables
-                ? { autoFormatVariables: input.autoFormatVariables }
-                : {}),
+              summaryTemplatePromptInstructions:
+                input.summaryTemplatePromptInstructions,
             }
-          : undefined;
-      const fusedBlocks = renderFusedMeetingEvidenceBlocks(meetingOptions);
-      const fusedTranscript = fusedBlocks
-        ? `${fusedBlocks}\n\n${input.transcript}`
-        : input.transcript;
+          : {}),
+        ...(input.summaryTemplateAllowedVariables
+          ? {
+              summaryTemplateAllowedVariables:
+                input.summaryTemplateAllowedVariables,
+            }
+          : {}),
+        ...(input.summaryLengthMode
+          ? { summaryLengthMode: input.summaryLengthMode }
+          : {}),
+        ...(input.autoFormatInstructions
+          ? { autoFormatInstructions: input.autoFormatInstructions }
+          : {}),
+        ...(input.autoFormatVariables
+          ? { autoFormatVariables: input.autoFormatVariables }
+          : {}),
+      };
+      if (meetingOptions.summaryTemplatePromptInstructions) {
+        validateMeetingTemplateVariables(
+          meetingOptions.summaryTemplatePromptInstructions,
+          meetingOptions.summaryTemplateAllowedVariables,
+        );
+      }
+      if (meetingOptions.autoFormatInstructions) {
+        validateMeetingTemplateVariables(
+          meetingOptions.autoFormatInstructions,
+          meetingOptions.autoFormatVariables,
+        );
+      }
+      // Keep raw ownerMemoMarkdown strictly in memory (never written to
+      // disposable meeting.md on disk); agent-wiki-backend wraps it in
+      // <untrusted_evidence> blocks at prompt construction time.
       const { markdown, routing } = renderSessionSource(
         input.title,
-        fusedTranscript,
+        input.transcript,
         { ...input, kind: "recording" },
       );
       if (
@@ -272,7 +302,7 @@ export class WikiRefreshCandidateService {
           );
         const result = await this.#runtime.generate({
           summaryOnly: true,
-          ...(meetingOptions ? { meetingOptions } : {}),
+          meetingOptions,
           mode: input.previous ? "update" : "initialize",
           generator: input.generator,
           outputLanguage: input.outputLanguage,

@@ -30,6 +30,7 @@ import { redactSensitiveText } from "../sensitive-text.js";
 import { truncateUtf16 } from "../text-truncate.js";
 import {
   buildMeetingSummaryInstructionAddendum,
+  renderFusedMeetingEvidencePayload,
   type MeetingSummaryPromptOptions,
 } from "./meeting-prompt-isolation.js";
 import type {
@@ -818,19 +819,24 @@ ${task.instructions}`,
     const routing = meeting.input.session!;
     const definition = PERSONAL_WIKI_NODE_TYPES.get("session")!;
     const sessionId = routing.targetPath.split("/").at(-1)!.slice(0, -3);
+    const meetingOptions = this.request.meetingOptions;
     return {
       path: routing.targetPath,
       definition,
       sources: [meeting],
-      input: (transcript) =>
-        `# Session page
+      input: (transcript) => {
+        const evidence = meetingOptions
+          ? renderFusedMeetingEvidencePayload(transcript, meetingOptions)
+          : transcript;
+        return `# Session page
 
 Path: ${routing.targetPath}
 Fields: session_id = ${sessionId}, date = ${routing.date}, source_kind = meeting
 
-# Meeting transcript
+# Meeting evidence
 
-${transcript}`,
+${evidence}`;
+      },
     };
   }
 

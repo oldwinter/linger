@@ -159,6 +159,8 @@ CREATE TABLE public.meeting_summary_configs (
     length_mode text NOT NULL DEFAULT 'standard',
     calendar_series_id text,
     manual_requested_at timestamp with time zone,
+    last_summary_memo_fused boolean NOT NULL DEFAULT false,
+    share_safe_summary_markdown text,
     updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, owner_actor_id, capture_session_id),
     CONSTRAINT meeting_summary_configs_length_mode_check
@@ -172,10 +174,17 @@ CREATE TABLE public.meeting_summary_configs (
 CREATE INDEX meeting_summary_configs_capture_idx
     ON public.meeting_summary_configs USING btree (capture_session_id);
 
+-- Track whether capture_sessions.quick_notes was generated with owner private
+-- memo fusion so default share paths (include_memo=false) never export
+-- memo-fused quick notes.
+ALTER TABLE public.capture_sessions
+    ADD COLUMN quick_notes_memo_fused boolean NOT NULL DEFAULT false;
+
 -- Extend memory_source.meeting_summary_inputs while preserving all existing
--- columns in order. Honors per-owner auto_summarize_meetings (default true)
--- unless manual_requested_at is explicitly recorded, and exposes only the
--- represented Human's own private memo and summary preferences.
+-- columns in order. Exposes auto_summarize_meetings and
+-- manual_summary_requested_at without hiding meetings from listing/manual
+-- regeneration, and exposes resolved custom template metadata alongside the
+-- represented Human's own private memo.
 CREATE OR REPLACE VIEW memory_source.meeting_summary_inputs AS
 SELECT
     recording.*,
@@ -188,7 +197,11 @@ SELECT
     COALESCE(pref.auto_format_variables, '[]'::jsonb) AS auto_format_variables,
     COALESCE(pref.auto_summarize_meetings, true) AS auto_summarize_meetings,
     cfg.manual_requested_at AS manual_summary_requested_at,
-    rev.updated_at AS transcript_revision_updated_at
+    rev.updated_at AS transcript_revision_updated_at,
+    COALESCE(tpl.name_en, '')::text AS summary_template_name_en,
+    COALESCE(tpl.sections, '[]'::jsonb) AS summary_template_sections,
+    COALESCE(tpl.prompt_instructions, '')::text AS summary_template_prompt_instructions,
+    COALESCE(tpl.allowed_variables, '[]'::jsonb) AS summary_template_allowed_variables
 FROM memory_source.subject_recordings recording
 JOIN public.capture_sessions capture
   ON capture.id = recording.capture_id AND capture.tenant_id = recording.tenant_id
@@ -207,14 +220,16 @@ LEFT JOIN public.meeting_summary_configs cfg
   ON cfg.tenant_id = recording.tenant_id
  AND cfg.owner_actor_id = subject.represented_human_actor_id
  AND cfg.capture_session_id = recording.capture_id
+LEFT JOIN public.meeting_summary_templates tpl
+  ON tpl.tenant_id = recording.tenant_id
+ AND tpl.owner_actor_id = subject.represented_human_actor_id
+ AND tpl.id = COALESCE(cfg.template_id, pref.default_template_id, 'auto')
 LEFT JOIN public.meeting_transcript_revisions rev
   ON rev.tenant_id = recording.tenant_id
  AND rev.owner_actor_id = subject.represented_human_actor_id
  AND rev.capture_session_id = recording.capture_id
-WHERE (capture.quick_notes_state IS DISTINCT FROM 'pending'
-       OR recording.ready_at <= now() - interval '12 minutes')
-  AND (COALESCE(pref.auto_summarize_meetings, true) = true
-       OR cfg.manual_requested_at IS NOT NULL);
+WHERE capture.quick_notes_state IS DISTINCT FROM 'pending'
+   OR recording.ready_at <= now() - interval '12 minutes';
 
 -- +goose Down
 DROP VIEW memory_source.meeting_summary_inputs;
@@ -228,6 +243,9 @@ JOIN memory_source.another_me_subjects subject
 LEFT JOIN public.accounts account ON account.id = subject.represented_human_account_id
 WHERE capture.quick_notes_state IS DISTINCT FROM 'pending'
    OR recording.ready_at <= now() - interval '12 minutes';
+
+ALTER TABLE public.capture_sessions
+    DROP COLUMN quick_notes_memo_fused;
 
 DROP TABLE public.meeting_summary_configs;
 DROP TABLE public.meeting_series_template_defaults;

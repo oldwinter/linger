@@ -38,6 +38,19 @@ import type { CliOptions } from "./options.js";
 
 export const MAX_TRANSCRIPT_BYTES = 4_000_000;
 
+/**
+ * Holds owner-private meeting memos strictly in memory per SessionlyCollection
+ * instance so raw memo_markdown is NEVER serialized into collection.json on disk.
+ */
+const transientOwnerMemos = new WeakMap<SessionlyCollection, string>();
+
+/** Reads an in-memory owner memo attached to a SessionlyCollection, if present. */
+export function getTransientOwnerMemo(
+  collection: SessionlyCollection,
+): string | undefined {
+  return transientOwnerMemos.get(collection);
+}
+
 export interface RecordingCandidate extends RecordingSessionSource {
   tenantId: string;
   roomId: string;
@@ -48,6 +61,8 @@ export interface RecordingCandidate extends RecordingSessionSource {
   creatorName: string;
   agentIsMember: boolean;
   humanIsMember: boolean;
+  /** Owner-private meeting memo kept strictly in memory (never written to collection.json). */
+  ownerMemoMarkdown?: string;
   /** The recorder's private questions and task requests; set only when the recorder is the represented Human. */
   privateContext?: string;
 }
@@ -168,6 +183,12 @@ export async function queryRecordingCandidates(
       output_language: RecordingSessionSource["outputLanguage"] | null;
       owner_memo_markdown?: string | null;
       summary_template_id?: string | null;
+      summary_template_name_en?: string | null;
+      summary_template_sections?:
+        | RecordingSessionSource["summaryTemplateSections"]
+        | null;
+      summary_template_prompt_instructions?: string | null;
+      summary_template_allowed_variables?: string[] | null;
       summary_length_mode?: RecordingSessionSource["summaryLengthMode"] | null;
       auto_format_instructions?: string | null;
       auto_format_variables?: string[] | null;
@@ -177,11 +198,15 @@ export async function queryRecordingCandidates(
       version_id, sha256, size_bytes, started_at, ready_at, source_date_at,
       duration_ms, creator_id, creator_name, agent_is_member, human_is_member,
       recording_start_offset_ms, private_questions, title, output_language,
-      owner_memo_markdown, summary_template_id, summary_length_mode,
+      owner_memo_markdown, summary_template_id, summary_template_name_en,
+      summary_template_sections, summary_template_prompt_instructions,
+      summary_template_allowed_variables, summary_length_mode,
       auto_format_instructions, auto_format_variables
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
+      AND (${captureId ?? null}::text IS NOT NULL
+        OR (auto_summarize_meetings = true OR manual_summary_requested_at IS NOT NULL))
       AND (${captureId ?? null}::text IS NOT NULL
         OR ready_at >= ${since}::timestamptz
         OR private_changed_at >= ${since}::timestamptz)
@@ -189,6 +214,11 @@ export async function queryRecordingCandidates(
   `;
   return rows.map((row) => {
     const title = row.title?.trim();
+    const durationMs = Number(row.duration_ms);
+    const durationLabel =
+      Number.isFinite(durationMs) && durationMs > 0
+        ? formatRecordingDurationLabel(durationMs)
+        : undefined;
     return {
       captureId: row.id,
       tenantId: row.tenant_id,
@@ -199,9 +229,7 @@ export async function queryRecordingCandidates(
       sha256: row.sha256,
       sizeBytes: Number(row.size_bytes),
       startedAt: row.started_at.toISOString(),
-      endedAt: new Date(
-        row.started_at.getTime() + Number(row.duration_ms),
-      ).toISOString(),
+      endedAt: new Date(row.started_at.getTime() + durationMs).toISOString(),
       readyAt: row.ready_at.toISOString(),
       date: localDate(row.source_date_at),
       creatorId: row.creator_id,
@@ -209,12 +237,33 @@ export async function queryRecordingCandidates(
       agentIsMember: row.agent_is_member,
       humanIsMember: row.human_is_member,
       ...(title ? { title } : {}),
+      ...(durationLabel ? { durationLabel } : {}),
       ...(row.output_language ? { outputLanguage: row.output_language } : {}),
       ...(row.owner_memo_markdown?.trim()
         ? { ownerMemoMarkdown: row.owner_memo_markdown.trim() }
         : {}),
       ...(row.summary_template_id?.trim()
         ? { summaryTemplateId: row.summary_template_id.trim() }
+        : {}),
+      ...(row.summary_template_name_en?.trim()
+        ? { summaryTemplateName: row.summary_template_name_en.trim() }
+        : {}),
+      ...(Array.isArray(row.summary_template_sections) &&
+      row.summary_template_sections.length > 0
+        ? { summaryTemplateSections: row.summary_template_sections }
+        : {}),
+      ...(row.summary_template_prompt_instructions?.trim()
+        ? {
+            summaryTemplatePromptInstructions:
+              row.summary_template_prompt_instructions.trim(),
+          }
+        : {}),
+      ...(Array.isArray(row.summary_template_allowed_variables) &&
+      row.summary_template_allowed_variables.length > 0
+        ? {
+            summaryTemplateAllowedVariables:
+              row.summary_template_allowed_variables,
+          }
         : {}),
       ...(row.summary_length_mode
         ? { summaryLengthMode: row.summary_length_mode }
@@ -229,6 +278,17 @@ export async function queryRecordingCandidates(
       ...privateContextField(row),
     };
   });
+}
+
+function formatRecordingDurationLabel(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
+  }
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 function privateContextField(row: {
@@ -466,7 +526,7 @@ export function recordingCollection(
     privateContext,
   } = candidate;
   const normalizedTitle = title?.trim();
-  return {
+  const collection: SessionlyCollection = {
     schemaVersion: 1,
     date: candidate.date,
     timeZone: localTimeZone(),
@@ -486,12 +546,30 @@ export function recordingCollection(
       endedAt,
       readyAt,
       ...(normalizedTitle ? { title: normalizedTitle } : {}),
-      outputLanguage: candidate.outputLanguage,
-      ...(candidate.ownerMemoMarkdown
-        ? { ownerMemoMarkdown: candidate.ownerMemoMarkdown }
+      ...(candidate.durationLabel
+        ? { durationLabel: candidate.durationLabel }
         : {}),
+      outputLanguage: candidate.outputLanguage,
       ...(candidate.summaryTemplateId
         ? { summaryTemplateId: candidate.summaryTemplateId }
+        : {}),
+      ...(candidate.summaryTemplateName
+        ? { summaryTemplateName: candidate.summaryTemplateName }
+        : {}),
+      ...(candidate.summaryTemplateSections
+        ? { summaryTemplateSections: candidate.summaryTemplateSections }
+        : {}),
+      ...(candidate.summaryTemplatePromptInstructions
+        ? {
+            summaryTemplatePromptInstructions:
+              candidate.summaryTemplatePromptInstructions,
+          }
+        : {}),
+      ...(candidate.summaryTemplateAllowedVariables
+        ? {
+            summaryTemplateAllowedVariables:
+              candidate.summaryTemplateAllowedVariables,
+          }
         : {}),
       ...(candidate.summaryLengthMode
         ? { summaryLengthMode: candidate.summaryLengthMode }
@@ -548,6 +626,12 @@ export function recordingCollection(
       after: { messageId: documentVersionId, createdAt: readyAt },
     },
   };
+  // Attach ownerMemoMarkdown strictly in memory so writeAtomicJsonFile never
+  // persists raw owner memos to collection.json on disk.
+  if (candidate.ownerMemoMarkdown?.trim()) {
+    transientOwnerMemos.set(collection, candidate.ownerMemoMarkdown.trim());
+  }
+  return collection;
 }
 
 function assertRecordingScope(

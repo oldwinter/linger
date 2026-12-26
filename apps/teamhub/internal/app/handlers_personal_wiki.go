@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -209,6 +210,8 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		calendarSeriesID string
 		force            bool
 		memoFused        *bool
+		prepared         meetingworkspace.PrepareManualSummaryResult
+		hasPrepared      bool
 	)
 	if optsReq.TemplateId != nil {
 		templateID = strings.TrimSpace(*optsReq.TemplateId)
@@ -222,8 +225,11 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 	if optsReq.Force != nil {
 		force = *optsReq.Force
 	}
+	// Validate eligibility, ownership, finalized state, and template/length
+	// strictly read-only BEFORE any persistence or quick-notes reset.
 	if a.meetingWorkspace != nil {
-		prepared, prepErr := a.meetingWorkspace.PrepareManualSummaryGeneration(
+		var prepErr error
+		prepared, prepErr = a.meetingWorkspace.ValidateManualSummaryGeneration(
 			c.Request.Context(),
 			wiki.TenantID,
 			wiki.OwnerActorID,
@@ -232,9 +238,10 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 			lengthMode,
 			calendarSeriesID,
 		)
-		if a.writeMeetingWorkspaceError(c, "prepare meeting summary generation", prepErr) {
+		if a.writeMeetingWorkspaceError(c, "validate meeting summary generation", prepErr) {
 			return
 		}
+		hasPrepared = true
 		templateID = prepared.TemplateID
 		lengthMode = string(prepared.LengthMode)
 		fused := prepared.MemoFused
@@ -244,11 +251,8 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
 	}
-	if a.voice != nil && a.voiceQuickNotes != nil && force {
-		if qnErr := a.voice.TriggerManualQuickNotes(c.Request.Context(), captureSessionID); qnErr != nil && a.logger != nil {
-			a.logger.Warn("trigger manual quick notes", "capture_session_id", captureSessionID, "error", qnErr)
-		}
-	}
+	// Call Memory BEFORE mutating summary configs or resetting quick notes so
+	// 404/409/503 responses leave existing state untouched.
 	result, err := a.memory.RegenerateMeetingSummaryWithOptions(
 		c.Request.Context(),
 		wiki.TenantID,
@@ -277,6 +281,22 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		}
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
+	}
+	if a.meetingWorkspace != nil && hasPrepared {
+		if commitErr := a.meetingWorkspace.CommitManualSummaryConfig(
+			c.Request.Context(),
+			wiki.TenantID,
+			wiki.OwnerActorID,
+			captureSessionID,
+			prepared,
+		); commitErr != nil && a.logger != nil {
+			a.logger.Warn("commit meeting summary config", "capture_session_id", captureSessionID, "error", commitErr)
+		}
+	}
+	if a.voice != nil && a.voiceQuickNotes != nil && force {
+		if qnErr := a.voice.TriggerManualQuickNotes(c.Request.Context(), wiki.TenantID, wiki.OwnerActorID, captureSessionID); qnErr != nil && a.logger != nil {
+			a.logger.Warn("trigger manual quick notes", "capture_session_id", captureSessionID, "error", qnErr)
+		}
 	}
 	resp := httpapi.MeetingSummaryRegenerateResult{
 		CaptureId:     result.CaptureId,

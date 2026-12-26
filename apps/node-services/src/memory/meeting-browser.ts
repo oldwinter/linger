@@ -371,6 +371,14 @@ function resolveSummaryStatus(input: {
   if (!activity.eligible_recording || !activity.ready_at) return "unavailable";
   // Held out of meeting_summary_inputs while quick notes are pending; completion wakes discovery.
   if (!activity.ready_for_trigger) return "pending";
+  // When auto_summarize_meetings is disabled and no manual request was made yet,
+  // report unavailable so listing exposes can_regenerate=true for manual trigger.
+  if (
+    activity.auto_summarize_meetings === false &&
+    !activity.manual_summary_requested_at
+  ) {
+    return "unavailable";
+  }
   if (!activity.triggers_activated_at) return "unavailable";
   const since = sessionTriggerScanSince(
     {

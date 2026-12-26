@@ -5,6 +5,7 @@ SELECT
     capture.id,
     capture.tenant_id,
     capture.room_id,
+    room.name AS room_name,
     capture.created_by_actor_id,
     capture.status,
     capture.transcript_start_offset_ms,
@@ -12,8 +13,16 @@ SELECT
     capture.requested_transcript_start_offset_ms,
     capture.quick_notes_state,
     capture.quick_notes,
+    capture.quick_notes_memo_fused,
     capture.created_at,
-    capture.updated_at
+    capture.updated_at,
+    EXISTS (
+        SELECT 1
+        FROM public.hidden_meetings hidden
+        WHERE hidden.tenant_id = capture.tenant_id
+          AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+          AND hidden.capture_session_id = capture.id
+    )::boolean AS is_hidden
 FROM public.capture_sessions capture
 JOIN public.rooms room
   ON room.id = capture.room_id
@@ -46,6 +55,46 @@ FROM public.actors
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND id = sqlc.arg(actor_id)::text
   AND kind = 'human';
+
+-- name: VerifyOwnerContactDocument :one
+-- Confirms that contact_document_id exists in the same tenant, is active, and
+-- is owned by the calling Human actor or bound to their Personal Wiki.
+SELECT d.id
+FROM public.documents d
+WHERE d.id = sqlc.arg(document_id)::text
+  AND d.tenant_id = sqlc.arg(tenant_id)::text
+  AND d.status = 'active'
+  AND (
+      d.owner_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.personal_wikis w
+          JOIN public.document_wiki_pages p
+            ON p.wiki_id = w.id
+           AND p.tenant_id = w.tenant_id
+          WHERE w.tenant_id = d.tenant_id
+            AND w.owner_actor_id = sqlc.arg(owner_actor_id)::text
+            AND w.deleted_at IS NULL
+            AND p.document_id = d.id
+      )
+  );
+
+-- name: VerifyOwnerWikiContact :one
+-- Confirms that wiki_contact_id exists as an active page inside the calling
+-- Human actor's own Personal Wiki in tenant_id and returns its document_id.
+SELECT p.document_id
+FROM public.personal_wikis w
+JOIN public.document_wiki_pages p
+  ON p.wiki_id = w.id
+ AND p.tenant_id = w.tenant_id
+JOIN public.documents d
+  ON d.id = p.document_id
+ AND d.tenant_id = w.tenant_id
+ AND d.status = 'active'
+WHERE w.tenant_id = sqlc.arg(tenant_id)::text
+  AND w.owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND w.deleted_at IS NULL
+  AND p.page_key = lower(sqlc.arg(page_key)::text);
 
 -- name: GetMeetingMemo :one
 SELECT *
@@ -309,6 +358,38 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND id = sqlc.arg(id)::text
 RETURNING id;
 
+-- name: ResetDeletedTemplateFromPreferences :exec
+UPDATE public.meeting_workspace_preferences
+SET default_template_id = CASE
+        WHEN default_template_id = sqlc.arg(template_id)::text THEN 'auto'
+        ELSE default_template_id
+    END,
+    favorite_template_ids = COALESCE(
+        (
+            SELECT jsonb_agg(elem)
+            FROM jsonb_array_elements(favorite_template_ids) AS elem
+            WHERE elem #>> '{}' <> sqlc.arg(template_id)::text
+        ),
+        '[]'::jsonb
+    ),
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: DeleteSeriesDefaultsForTemplate :exec
+DELETE FROM public.meeting_series_template_defaults
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND template_id = sqlc.arg(template_id)::text;
+
+-- name: ResetSummaryConfigsForTemplate :exec
+UPDATE public.meeting_summary_configs
+SET template_id = 'auto',
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND template_id = sqlc.arg(template_id)::text;
+
 -- name: ListMeetingSeriesTemplateDefaults :many
 SELECT *
 FROM public.meeting_series_template_defaults
@@ -368,6 +449,7 @@ INSERT INTO public.meeting_summary_configs (
     length_mode,
     calendar_series_id,
     manual_requested_at,
+    last_summary_memo_fused,
     updated_at
 ) VALUES (
     sqlc.arg(tenant_id)::text,
@@ -377,6 +459,7 @@ INSERT INTO public.meeting_summary_configs (
     sqlc.arg(length_mode)::text,
     sqlc.narg(calendar_series_id)::text,
     sqlc.narg(manual_requested_at)::timestamptz,
+    sqlc.arg(last_summary_memo_fused)::boolean,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
@@ -384,13 +467,73 @@ SET template_id = EXCLUDED.template_id,
     length_mode = EXCLUDED.length_mode,
     calendar_series_id = COALESCE(EXCLUDED.calendar_series_id, public.meeting_summary_configs.calendar_series_id),
     manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
+    last_summary_memo_fused = EXCLUDED.last_summary_memo_fused,
     updated_at = clock_timestamp()
 RETURNING *;
 
--- name: ForceMarkCaptureQuickNotesPending :one
+-- name: MarkMeetingSummaryMemoFused :exec
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    last_summary_memo_fused,
+    updated_at
+) VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(capture_session_id)::text,
+    sqlc.arg(last_summary_memo_fused)::boolean,
+    clock_timestamp()
+)
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET last_summary_memo_fused = EXCLUDED.last_summary_memo_fused,
+    updated_at = clock_timestamp();
+
+-- name: SettleCaptureQuickNotesWithMemoFlag :one
 UPDATE public.capture_sessions
-SET quick_notes_state = 'pending',
-    quick_notes = NULL,
+SET quick_notes_state = sqlc.arg(state),
+    quick_notes = sqlc.narg(notes),
+    quick_notes_memo_fused = sqlc.arg(memo_fused)::boolean,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
+  AND quick_notes_state = 'pending'
 RETURNING status;
+
+-- name: ForceMarkCaptureQuickNotesPending :one
+-- Strictly scoped to a finalized, non-hidden capture in tenant_id that the
+-- caller owns or actively belongs to.
+UPDATE public.capture_sessions capture
+SET quick_notes_state = 'pending',
+    quick_notes = NULL,
+    quick_notes_memo_fused = false,
+    updated_at = clock_timestamp()
+WHERE capture.id = sqlc.arg(id)::text
+  AND capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = capture.tenant_id
+        AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
+        AND hidden.capture_session_id = capture.id
+  )
+  AND (
+      capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = capture.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+      )
+  )
+RETURNING capture.status;

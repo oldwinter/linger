@@ -25693,7 +25693,13 @@ export interface components {
       title: string;
       summary_markdown: string;
       memo_included: boolean;
+      /** @description True when a memo-fused summary was excluded to enforce zero raw or paraphrased memo leakage on default share. */
+      memo_excluded_from_summary?: boolean;
       exported_markdown: string;
+      /** @description Structured JSON export payload populated when format is json. */
+      exported_json?: {
+        [key: string]: unknown;
+      };
       format: components["schemas"]["MeetingShareFormat"];
       shared_message_id?: components["schemas"]["Id"];
     };
@@ -46164,6 +46170,7 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
     };
   };
