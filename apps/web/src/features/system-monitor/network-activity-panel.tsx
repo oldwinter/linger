@@ -63,7 +63,10 @@ function Detail({
       onFocus={() => highlight(flowKey(e))}
       onBlur={() => highlight()}
     >
-      <summary className="cursor-pointer rounded-lg hover:bg-muted/40">
+      <summary
+        className="cursor-pointer rounded-lg hover:bg-muted/40"
+        data-voice-readonly=""
+      >
         <span className="network-detail-line">
           <span className="flex min-w-0 items-center gap-2 font-medium">
             <span style={{ color }}>

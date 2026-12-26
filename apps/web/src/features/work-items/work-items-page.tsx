@@ -1344,6 +1344,7 @@ function WorkItemsLoadedView({
                         filters.archived &&
                           "border-app-focus/50 bg-app-selected/60 text-app-ink",
                       )}
+                      data-voice-readonly=""
                       onClick={() =>
                         onUpdateFilters({
                           ...filters,

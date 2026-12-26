@@ -237,7 +237,10 @@ function WikiCurationPanelContent({
         className="group border-t border-app-border pt-4"
         open={annotations.items.length > 0 || composer !== null || hidden}
       >
-        <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden">
+        <summary
+          className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden"
+          data-voice-readonly=""
+        >
           <Icon
             className="transition-transform group-open:rotate-90"
             icon={ArrowRight01Icon}
