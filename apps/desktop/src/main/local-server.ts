@@ -621,6 +621,9 @@ export interface LocalServerOptions extends DeferredSourceUpgradeOptions {
   // private-path validation failures (such as symlink/junction ancestors or
   // foreign target ownership) fail immediately instead of after installation.
   readonly daemonDirectory?: string;
+  // Local zero-privacy Rearview trail ledger directory (<userData>/rearview),
+  // forwarded to node-services via LINGER_REARVIEW_DIR.
+  readonly rearviewDirectory?: string;
   // Checks Windows private-path safety for a candidate directory without
   // creating it or mutating ACLs; windowsPrivateLocation by default on Windows.
   readonly checkPrivateLocation?: (directory: string) => Promise<void>;
@@ -2992,6 +2995,8 @@ export class LocalServerModule implements Module {
     ]);
     const env = applyLocalServerDefaults(sanitizeChildEnv(process.env));
     if (daemon) env.LINGER_COMPUTER_DAEMON = daemon;
+    if (!env.LINGER_REARVIEW_DIR && this.#options.rearviewDirectory)
+      env.LINGER_REARVIEW_DIR = this.#options.rearviewDirectory;
     if (!env.LINGER_APP_VERSION && appVersion)
       env.LINGER_APP_VERSION = appVersion;
     Object.assign(env, this.#options.stagedRuntimeEnv?.());

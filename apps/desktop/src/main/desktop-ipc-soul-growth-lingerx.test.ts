@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { atomicPrivate } from "@linger/local-installation/instance";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SOUL_GROWTH_IPC } from "../shared/soul-growth-lingerx.js";
@@ -16,6 +17,7 @@ import {
   clampDesktopSoulGrowthEveryDays,
   DesktopSoulGrowthController,
   registerSoulGrowthIpc,
+  resolveDesktopReflectionEndpoint,
 } from "./desktop-ipc-soul-growth-lingerx.js";
 
 const TENANT_ID = "tenant-1";
@@ -386,4 +388,56 @@ describe("desktop-ipc-soul-growth-lingerx", () => {
       `http://127.0.0.1:41234/internal/v1/soul-growth/tenants/${TENANT_ID}/agents/anotherme/run`,
     );
   });
+});
+
+it("surfaces lost loopback responses without replaying an uncertain write against standalone files", async () => {
+  const storageDir = await makeTempDir();
+  const controller = new DesktopSoulGrowthController({
+    storageDir,
+    resolveNodeServicesEndpoint: () => ({
+      baseUrl: "http://127.0.0.1:41234",
+      token: "mock",
+    }),
+    fetchImpl: vi
+      .fn()
+      .mockRejectedValueOnce(new Error("connection interrupted"))
+      .mockResolvedValueOnce(
+        Response.json({ config: { enabled: false, everyDays: 3 } }),
+      ),
+  });
+  const patch = { tenantId: TENANT_ID, enabled: false };
+  await expect(controller.updateConfig(patch)).rejects.toThrow();
+  await expect(stat(path.join(storageDir, "tenants"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(controller.updateConfig(patch)).resolves.toEqual({
+    enabled: false,
+    everyDays: 3,
+  });
+});
+
+it("uses the active desktop installation and its current service port", async () => {
+  const home = await makeTempDir();
+  const dir = path.join(home, "instances", "desktop");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await atomicPrivate(
+    path.join(dir, "services.env"),
+    "LINGER_SECRET_SEED=" + "x".repeat(32) + "\n",
+  );
+  const host = {
+    ownsWindow: async () => true,
+    servesWindow: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+    activeHome: async () => home,
+    localPorts: async () => ({
+      web: 4100,
+      teamhub: 4101,
+      postgres: 4102,
+      document: 4103,
+      nodeServices: 4104,
+    }),
+  };
+  const resolve = () =>
+    resolveDesktopReflectionEndpoint(host, "http://127.0.0.1:4100");
+  await expect(resolve()).rejects.toThrow("not ready");
+  expect((await resolve())?.baseUrl).toBe("http://127.0.0.1:4104");
 });

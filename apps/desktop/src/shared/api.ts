@@ -143,6 +143,8 @@ import {
   type DesktopDockVisibilityApi,
 } from "./dock-visibility-api.js";
 export * from "./dock-visibility-api.js";
+import { HAPTICS_IPC, type DesktopHapticsApi } from "./haptics-api.js";
+export * from "./haptics-api.js";
 import {
   POWER_AWAKE_IPC,
   type DesktopPowerAwakeApi,
@@ -1136,8 +1138,10 @@ export interface LingerDesktopApi {
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly rearview?: import("./rearview-lingerx.js").DesktopRearviewApi;
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
+  readonly haptics?: DesktopHapticsApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
   readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
 }
@@ -1590,6 +1594,7 @@ export const IPC = {
   ...LOCAL_MODELS_UX_IPC,
   ...DEVELOPER_MODE_IPC,
   ...DOCK_VISIBILITY_IPC,
+  ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",

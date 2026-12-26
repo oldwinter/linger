@@ -107,6 +107,7 @@ CUA_VENDOR_SIGNED = ["cua/cua-driver"]
 WINDOW_SHARE_APP = "LingerWindowShare.app"
 WINDOW_SHARE_BUNDLE_ID = "dev.oldwinter.lingerx.window-share"
 WINDOW_SHARE_EXECUTABLE = "linger-window-share"
+HAPTICS_EXECUTABLE = "linger-haptics"
 
 
 SUBMISSION_ID_RE = re.compile(r"created submission ID:\s*([0-9a-fA-F-]{36})")
@@ -258,6 +259,9 @@ def stage_app(arch, version, electron_version, workdir, cache):
     helper = window_share_binary(arch)
     if os.path.isfile(helper):
         stage_window_share_bundle(computer, helper, version)
+    haptics = haptics_binary(arch)
+    if os.path.isfile(haptics):
+        stage_haptics_helper(computer, haptics)
     computer_tools.copy(resources, target)
     write_icon(resources)
 
@@ -358,6 +362,40 @@ def check_window_share_helper(arch, required=False):
             sys.exit(
                 f"dist/ is missing {WINDOW_SHARE_APP} for darwin-{arch}; compile "
                 "packaging/mac/linger-window-share.swift on macOS or set LINGER_MACOS_WINDOW_SHARE_BIN"
+            )
+        return
+    with open(path, "rb") as source:
+        magic = source.read(4)
+    if magic not in MACHO_MAGIC:
+        sys.exit(f"{path} is not a Mach-O executable")
+
+
+def haptics_binary(arch):
+    staged = os.path.join(DESKTOP, "dist", "computer", f"darwin-{arch}", HAPTICS_EXECUTABLE)
+    if os.path.isfile(staged):
+        return staged
+    override = os.environ.get("LINGER_MACOS_HAPTICS_BIN", "").strip()
+    if override and os.path.isfile(override):
+        return override
+    return staged
+
+
+def stage_haptics_helper(computer_dir, helper_binary):
+    """Copies the standalone AppKit linger-haptics executable into
+    Contents/Resources/computer/ so rcodesign signs it with Hardened Runtime."""
+    dest = os.path.join(computer_dir, HAPTICS_EXECUTABLE)
+    shutil.copy2(helper_binary, dest)
+    os.chmod(dest, 0o755)
+    return dest
+
+
+def check_haptics_helper(arch, required=False):
+    path = haptics_binary(arch)
+    if not os.path.isfile(path):
+        if required:
+            sys.exit(
+                f"dist/ is missing {HAPTICS_EXECUTABLE} for darwin-{arch}; compile "
+                "packaging/mac/linger-haptics.swift on macOS or set LINGER_MACOS_HAPTICS_BIN"
             )
         return
     with open(path, "rb") as source:
@@ -1109,12 +1147,14 @@ def main():
         or args.notary_key
         or os.environ.get("LINGER_MACOS_WINDOW_SHARE_BIN", "").strip()
     )
+    require_haptics = bool(os.environ.get("LINGER_MACOS_HAPTICS_BIN", "").strip())
     skip_dmg_signing = os.environ.get("LINGER_MACOS_SKIP_DMG_SIGNING", "").strip() == "1"
     for arch in arches:
         if not os.path.exists(daemon_binary(arch)):
             sys.exit(f"dist/ is missing the daemon for darwin-{arch}; run "
                      "`LINGER_DESKTOP_DAEMON_TARGETS=darwin-arm64,darwin-x64 node build.mjs` first")
         check_window_share_helper(arch, required=require_window_share)
+        check_haptics_helper(arch, required=require_haptics)
     for arch in arches:
         if f"darwin-{arch}" in NATIVE_TARGETS:
             check_teamhub(f"darwin-{arch}")

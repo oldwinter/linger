@@ -6,6 +6,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Notification,
   safeStorage,
   shell,
   type IpcMainInvokeEvent,
@@ -57,9 +58,14 @@ import {
 } from "./dock-visibility-lingerx.js";
 import { registerWatchPipIpc } from "./watch-pip-lingerx/ipc.js";
 import type { WatchPipModule } from "./watch-pip-lingerx/module.js";
+import {
+  type HapticsLingerxModule,
+  registerHapticsIpc,
+} from "./haptics-lingerx.js";
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
+import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -647,6 +653,7 @@ export class DesktopIpcModule implements Module {
     const power = ctx.get<PowerGuardModule>("PowerGuard");
     const dockVisibility =
       optionalModule<DockVisibilityLingerxModule>("DockVisibility");
+    const haptics = optionalModule<HapticsLingerxModule>("Haptics");
     const powerAwake =
       optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
     const watchPip = optionalModule<WatchPipModule>("WatchPip");
@@ -2038,6 +2045,12 @@ export class DesktopIpcModule implements Module {
         sendToWindow,
         rejectForbiddenKeys,
       }),
+      registerHapticsIpc({
+        ctx,
+        haptics,
+        handleMainFrame,
+        sendToWindow,
+      }),
       registerWatchPipIpc({
         ctx,
         watchPip,
@@ -2049,7 +2062,35 @@ export class DesktopIpcModule implements Module {
         handleMainFrame,
         () => app.getPath("userData"),
         ctx,
+        undefined,
+        localServer,
       ),
+      registerRearviewIpcHandlers({
+        handleMainFrame,
+        rejectForbiddenKeys,
+        getRearviewDir: () =>
+          process.env.LINGER_REARVIEW_DIR?.trim() ||
+          path.join(app.getPath("userData"), "rearview"),
+        notifyMilestone: (milestone) => {
+          try {
+            if (
+              typeof Notification?.isSupported === "function" &&
+              Notification.isSupported()
+            ) {
+              const notification = new Notification({
+                title: "Rearview Trail Milestone",
+                body: `Your local execution trail reached ${milestone} entries. Freeze a public snapshot in Settings whenever you want to review it.`,
+                silent: true,
+              });
+              notification.show();
+            }
+          } catch {
+            // Graceful fallback when native notifications are unavailable.
+          }
+        },
+        openPath: (targetPath) => shell.openPath(targetPath),
+        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+      }),
     );
   }
 
