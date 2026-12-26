@@ -172,3 +172,22 @@ func normalizeRmProcesses(raw []rmProcessInfo) []LockingProcess {
 	})
 	return result
 }
+
+func rmAppTypeName(appType uint32) string {
+	switch appType {
+	case 1:
+		return "main_window"
+	case 2:
+		return "other_window"
+	case 3:
+		return "service"
+	case 4:
+		return "explorer"
+	case 5:
+		return "console"
+	case 1000:
+		return "critical"
+	default:
+		return "unknown"
+	}
+}

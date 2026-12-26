@@ -74,7 +74,7 @@ func collectLockProbeFiles(rootDir string, maxFiles int) []string {
 	var extra []string
 	_ = filepath.WalkDir(rootDir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return nil //nolint:nilerr // best-effort diagnostic lock probe skips unreadable entries
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			if entry.IsDir() {
@@ -122,23 +122,4 @@ func FormatLockingProcesses(processes []LockingProcess) string {
 		parts = append(parts, entry)
 	}
 	return strings.Join(parts, ", ")
-}
-
-func rmAppTypeName(appType uint32) string {
-	switch appType {
-	case 1:
-		return "main_window"
-	case 2:
-		return "other_window"
-	case 3:
-		return "service"
-	case 4:
-		return "explorer"
-	case 5:
-		return "console"
-	case 1000:
-		return "critical"
-	default:
-		return "unknown"
-	}
 }

@@ -318,6 +318,7 @@ func copyNativeHostExecutableAtomically(sourceExecutable, binDir, targetPath, ex
 	}
 	defer src.Close()
 
+	//nolint:gosec // G302: staged native messaging host binary requires owner execute bit (0o700).
 	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
 	if err != nil {
 		return fmt.Errorf("create staged native messaging host executable: %w", err)
