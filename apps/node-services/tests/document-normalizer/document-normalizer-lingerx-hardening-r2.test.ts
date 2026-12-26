@@ -218,4 +218,71 @@ describe("SVG scanner Round 5 hardening (forbidden inner tags, attribute state m
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(500);
   });
+
+  it.each([
+    [
+      "top-level bogus comment absorbs <text>",
+      "<svg><!x<text>HIDDEN</text></svg>",
+      [],
+    ],
+    [
+      "bogus comment inside <text> absorbs </text>",
+      "<svg><text>SAFE<!xHIDDEN</text></svg>",
+      [],
+    ],
+    [
+      "bogus comment inside <title> absorbs </title>",
+      "<svg><title>SAFE<!xHIDDEN</title></svg>",
+      [],
+    ],
+    [
+      "bogus comment inside <desc> absorbs </desc>",
+      "<svg><desc>SAFE<!xHIDDEN</desc></svg>",
+      [],
+    ],
+    [
+      "closed bogus comment inside <text> preserves surrounding text",
+      "<svg><text>SAFE<!xHIDDEN>TAIL</text></svg>",
+      ["SAFETAIL"],
+    ],
+    [
+      "empty bogus comment <!> inside <text> preserves surrounding text",
+      "<svg><text>SAFE<!>TAIL</text></svg>",
+      ["SAFETAIL"],
+    ],
+    [
+      "unterminated bogus comment at top level fails closed",
+      "<svg><!xHIDDEN",
+      [],
+    ],
+    [
+      "unterminated bogus comment after valid <text> keeps only prior text",
+      "<svg><text>OK</text><!xHIDDEN",
+      ["OK"],
+    ],
+    [
+      "valid DOCTYPE, comment, and CDATA remain unaffected alongside bogus comments",
+      "<!DOCTYPE svg><svg><!-- ignored --><!xHIDDEN><text><![CDATA[A<B]]><!yHIDDEN>C</text></svg>",
+      ["A<BC"],
+    ],
+  ])("skips HTML5 bogus comments: %s", (_label, svg, expected) => {
+    expect(extractSvgTextBlocks(svg)).toEqual(expected);
+  });
+
+  it("stays linear O(n) on 100 KB repeated HTML5 bogus comments", () => {
+    const repeatedUnterminatedTop = `<svg>${"<!x".repeat(34_000)}`;
+    const repeatedClosedTop = `<svg>${"<!x>".repeat(25_000)}<text>OK</text></svg>`;
+    const repeatedClosedInner = `<svg><text>${"<!x>".repeat(25_000)}OK</text></svg>`;
+    const repeatedUnterminatedInner = `<svg><text>${"<!x".repeat(34_000)}</text></svg>`;
+    const repeatedTextWithBogus = `<svg>${"<text><!x".repeat(12_000)}</svg>`;
+
+    const t0 = performance.now();
+    expect(extractSvgTextBlocks(repeatedUnterminatedTop)).toEqual([]);
+    expect(extractSvgTextBlocks(repeatedClosedTop)).toEqual(["OK"]);
+    expect(extractSvgTextBlocks(repeatedClosedInner)).toEqual(["OK"]);
+    expect(extractSvgTextBlocks(repeatedUnterminatedInner)).toEqual([]);
+    expect(extractSvgTextBlocks(repeatedTextWithBogus)).toEqual([]);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+  });
 });

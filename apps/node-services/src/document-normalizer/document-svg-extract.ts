@@ -496,6 +496,13 @@ function findTextBlockClose(
       continue;
     }
 
+    if (lt + 1 < len && xml.charCodeAt(lt + 1) === 0x21) {
+      const gt = xml.indexOf(">", lt + 2);
+      if (gt === -1) return null;
+      i = gt + 1;
+      continue;
+    }
+
     if (lt + 1 < len && xml.charCodeAt(lt + 1) === 0x2f) {
       const nameStart = lt + 2;
       const nameEnd = scanXmlTagNameEnd(xml, nameStart, len);
@@ -662,6 +669,18 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
     if (nextIdx >= end) break;
 
     const nextCode = xml.charCodeAt(nextIdx);
+    if (nextCode === 0x21) {
+      flushText(lt);
+      const gt = xml.indexOf(">", lt + 2);
+      if (gt === -1 || gt >= end) {
+        textStart = end;
+        break;
+      }
+      i = gt + 1;
+      textStart = i;
+      continue;
+    }
+
     if (nextCode === 0x2f) {
       flushText(lt);
       const closeNameStart = nextIdx + 1;
@@ -793,6 +812,13 @@ export function extractSvgTextBlocks(xml: string): string[] {
 
     if (isDoctypeStart(xml, lt, len)) {
       i = skipDoctype(xml, lt, len);
+      continue;
+    }
+
+    if (lt + 1 < len && xml.charCodeAt(lt + 1) === 0x21) {
+      const gt = xml.indexOf(">", lt + 2);
+      if (gt === -1) break;
+      i = gt + 1;
       continue;
     }
 
