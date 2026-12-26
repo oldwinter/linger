@@ -218,6 +218,9 @@ README demo materials
       apps/desktop/src/shell/watch-pip-lingerx.messages.ts
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
+      apps/desktop/packaging/mac/linger-haptics.swift
+      apps/desktop/src/main/haptics-lingerx.ts
+      apps/web/src/lib/haptics-lingerx.ts
       apps/teamhub/migrations/01044_library_image_gallery.sql
       apps/teamhub/internal/store/queries/library_gallery.sql
       apps/teamhub/internal/document/gallery.go
