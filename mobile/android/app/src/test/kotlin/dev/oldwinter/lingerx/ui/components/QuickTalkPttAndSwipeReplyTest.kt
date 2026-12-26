@@ -259,21 +259,70 @@ class QuickTalkPttAndSwipeReplyTest {
     }
 
     @Test
-    fun `capture generation guard drops stale recorder progress callbacks after cancel or restart`() {
+    fun `capture generation guard keeps failed start token valid for queued onError delivery`() {
+        val guard = CaptureGenerationGuard()
+        val captureToken = guard.nextToken()
+
+        // Synchronous recorder.start() failure does NOT invalidate captureToken, so the queued
+        // Dispatchers.Main onError coroutine still sees isCurrent(captureToken) == true.
+        assertTrue(guard.isCurrent(captureToken))
+        assertFalse(guard.isStopping())
+
+        // Once onError delivers, it invalidates the token so no duplicate error runs.
+        guard.invalidate()
+        assertFalse(guard.isCurrent(captureToken))
+    }
+
+    @Test
+    fun `capture generation guard prevents re-entrant double-tap stop from discarding first clip`() {
+        val guard = CaptureGenerationGuard()
+        val captureToken = guard.nextToken()
+        assertTrue(guard.isCurrent(captureToken))
+
+        // First Stop tap claims the stop token and immediately rejects queued onProgress callbacks
+        val firstStop = guard.tryBeginStop()
+        assertTrue(firstStop != null)
+        assertTrue(guard.isStopping())
+        assertFalse(guard.isCurrent(captureToken))
+
+        // Re-entrant second tap while IO stop is in flight returns null and preserves firstStop
+        assertNull(guard.tryBeginStop())
+        assertTrue(guard.isStopping())
+
+        // Late 60s onAutoStopped racing an in-flight manual stop is rejected
+        assertNull(guard.tryClaimAutoStop(captureToken))
+
+        // First stop completes and commits exactly once
+        assertTrue(guard.completeStop(firstStop!!))
+        assertFalse(guard.isStopping())
+        assertFalse(guard.completeStop(firstStop))
+    }
+
+    @Test
+    fun `capture generation guard claims auto-stop once and lets cancel abort in-flight manual stop`() {
         val guard = CaptureGenerationGuard()
         val capture1 = guard.nextToken()
-        assertTrue(guard.isCurrent(capture1))
 
-        // Cancelling or stopping invalidates queued onProgress / onAutoStopped callbacks for capture1
-        val stopToken = guard.invalidate()
+        // 60s auto-stop claims capture1 on audio thread, blocking concurrent manual stop and stale progress
+        val autoToken = guard.tryClaimAutoStop(capture1)
+        assertTrue(autoToken != null)
+        assertTrue(guard.isStopping())
         assertFalse(guard.isCurrent(capture1))
-        assertTrue(guard.isCurrent(stopToken))
+        assertNull(guard.tryBeginStop())
+        assertNull(guard.tryClaimAutoStop(capture1))
+        assertTrue(guard.completeStop(autoToken!!))
+        assertFalse(guard.isStopping())
 
-        // Starting a newer capture invalidates both capture1 and prior stopToken
+        // New capture starts; manual stop begins, then user cancels/dismisses before IO finishes
         val capture2 = guard.nextToken()
-        assertFalse(guard.isCurrent(capture1))
-        assertFalse(guard.isCurrent(stopToken))
-        assertTrue(guard.isCurrent(capture2))
+        val inFlightStop = guard.tryBeginStop()
+        assertTrue(inFlightStop != null)
+        assertTrue(guard.isStopping())
+
+        guard.invalidate()
+        assertFalse(guard.isStopping())
+        assertFalse(guard.isCurrent(capture2))
+        assertFalse(guard.completeStop(inFlightStop!!))
     }
 
     @Test

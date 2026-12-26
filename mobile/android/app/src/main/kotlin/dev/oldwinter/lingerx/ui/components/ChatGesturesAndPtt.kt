@@ -1,7 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
 import dev.oldwinter.lingerx.core.TownHapticEvent
-import java.util.concurrent.atomic.AtomicLong
 
 /** Haptic signal emitted when a streaming/generation run transitions between idle and active. */
 internal enum class StreamHapticSignal {
@@ -51,15 +50,73 @@ internal fun shouldContinueSwipeEvent(
     anyChangeConsumed: Boolean,
 ): Boolean = pointerPresent && !anyChangeConsumed
 
-/** Monotonic token guard dropping stale async recorder callbacks after cancel, stop, or dispose. */
+/**
+ * Monotonic, non-reentrant generation guard for QuickTalk audio capture.
+ *
+ * - [nextToken] starts a new active capture generation and clears any prior stopping state.
+ * - [tryBeginStop] atomically transitions an active capture into the stopping state once,
+ *   returning a unique `stopToken` (or `null` if already stopping) so double-taps or re-entrant
+ *   manual stops cannot invalidate an in-flight `recorder.stop()` call.
+ * - [tryClaimAutoStop] atomically claims a 60s auto-stop strictly when [captureToken] is still
+ *   the current active capture (never racing a manual stop or a cancelled/restarted capture).
+ * - [completeStop] finishes an in-flight manual stop strictly when [stopToken] is still current,
+ *   clearing [isStopping] and returning `true` so the caller may submit the recorded clip.
+ * - [invalidate] unconditionally advances the generation and clears [isStopping], cancelling
+ *   any queued progress, auto-stop, error, or in-flight manual stop continuation.
+ */
 internal class CaptureGenerationGuard {
-    private val current = AtomicLong(0L)
+    private var generation: Long = 0L
+    private var stopping: Boolean = false
+    private var activeStopToken: Long? = null
 
-    fun nextToken(): Long = current.incrementAndGet()
+    @Synchronized
+    fun isStopping(): Boolean = stopping
 
-    fun invalidate(): Long = current.incrementAndGet()
+    @Synchronized
+    fun nextToken(): Long {
+        stopping = false
+        activeStopToken = null
+        generation += 1L
+        return generation
+    }
 
-    fun isCurrent(token: Long): Boolean = current.get() == token
+    @Synchronized
+    fun isCurrent(token: Long): Boolean = !stopping && generation == token
+
+    @Synchronized
+    fun tryBeginStop(): Long? {
+        if (stopping) return null
+        stopping = true
+        generation += 1L
+        activeStopToken = generation
+        return generation
+    }
+
+    @Synchronized
+    fun tryClaimAutoStop(captureToken: Long): Long? {
+        if (stopping || generation != captureToken) return null
+        stopping = true
+        generation += 1L
+        activeStopToken = generation
+        return generation
+    }
+
+    @Synchronized
+    fun completeStop(stopToken: Long): Boolean {
+        if (!stopping || activeStopToken != stopToken || generation != stopToken) return false
+        stopping = false
+        activeStopToken = null
+        generation += 1L
+        return true
+    }
+
+    @Synchronized
+    fun invalidate(): Long {
+        stopping = false
+        activeStopToken = null
+        generation += 1L
+        return generation
+    }
 }
 
 /** Converts horizontal pointer delta into logical swipe-to-reply progress (LTR right, RTL left). */
