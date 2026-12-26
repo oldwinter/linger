@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -446,6 +447,56 @@ func TestPriorityPreemptionControlAndInteractiveBeatBulkDownload(t *testing.T) {
 	}
 	if sawBulkEnd {
 		t.Fatal("control/interactive/SSE waited behind the entire bulk download instead of preempting it")
+	}
+}
+
+func TestDispatchAbortPurgesOnlyUnsentResponseFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sendHeader bool
+		abort      bool
+		want       []frameType
+	}{
+		{"normal", false, false, []frameType{frameResponse, frameData, frameEnd}},
+		{"abort before drain", false, true, []frameType{frameReset}},
+		{"abort after header", true, true, []frameType{frameResponse, frameReset}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cancel := propNewTestSession(t.Context(), 1, false, nil)
+			defer cancel(nil)
+			var got []frameType
+			next := func() bool {
+				item, _, ok := s.outbound.next(time.Now(), s.pacer)
+				if !ok {
+					return false
+				}
+				f, err := decodeFrame(item.plaintext)
+				if err != nil || f.stream != 1 {
+					t.Fatalf("unexpected response frame %+v, %v", f, err)
+				}
+				got = append(got, f.kind)
+				return true
+			}
+			s.gateway.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if _, err := w.Write([]byte("part")); err != nil {
+					t.Fatal(err)
+				}
+				if tc.sendHeader && !next() {
+					t.Fatal("missing response header")
+				}
+				if tc.abort {
+					panic(http.ErrAbortHandler)
+				}
+			})
+			st := newStream(s, 1)
+			s.streams[1] = st
+			s.dispatchRequest(st, []byte(`{"method":"GET","path":"/v0/me"}`))
+			for next() {
+			}
+			if !slices.Equal(got, tc.want) || s.lookup(1) != nil {
+				t.Fatalf("frames = %v, want %v and a released stream", got, tc.want)
+			}
+		})
 	}
 }
 
