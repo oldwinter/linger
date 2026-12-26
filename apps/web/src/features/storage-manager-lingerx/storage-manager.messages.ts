@@ -401,7 +401,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dropInboxRulesAction: "Inbox rules",
   dropInboxDialogTitle: "Inbox rules \u00b7 {name}",
   dropInboxStatusUnknown: "Inbox status unavailable",
-  dropInboxStatusWatching: "Inbox enabled (watcher service running)",
+  dropInboxStatusWatching: "Watching this Inbox",
+  dropInboxWatcherUnknown: "Enabled in rules (watcher status unknown)",
   dropInboxStatusPaused: "Enabled in rules (watcher paused)",
   dropInboxStatusOff: "Off (default)",
   dropInboxCounters: "{processed} processed \u00b7 {rejected} skipped",
@@ -410,7 +411,7 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dropInboxPathLabel: "Drop into Inbox",
   dropInboxOutboxPathLabel: "Deliverables in Outbox",
   dropInboxSafetyNote:
-    "Watches Inbox/ only (never Outbox/). Dropped files are marked as external untrusted input and never bypass write approvals.",
+    "Only Inbox/ can be watched. Files dropped there are treated as untrusted input and still require write approvals.",
   dropInboxBridgeUnavailableHint:
     "Desktop sync for live Inbox rules is unavailable on this client. Open the folder to inspect or edit Inbox/_RULES.md directly.",
   dropInboxLoadError: "Could not load Inbox rules. Try opening again.",
@@ -422,8 +423,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dropInboxPartialSyncNotice:
     "The local service confirmed the switch but did not confirm the full text. Your draft is still open. Check Inbox/_RULES.md before closing.",
   dropInboxRulesTooLargeError: "_RULES.md exceeds the 128 KiB limit.",
-  dropInboxEnabledToast: "Living Inbox enabled for {name}.",
-  dropInboxPausedToast: "Living Inbox paused for {name}.",
+  dropInboxEnabledToast: "Inbox enabled in the rules for {name}.",
+  dropInboxPausedToast: "Inbox disabled in the rules for {name}.",
   dropInboxSavedToast: "Inbox rules saved to _RULES.md.",
   dropInboxEditorAria: "Edit Inbox _RULES.md for {name}",
 });

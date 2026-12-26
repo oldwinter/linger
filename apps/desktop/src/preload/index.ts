@@ -650,6 +650,10 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.storageManagerOpenFolder, request),
   },
   assistantWorkspaces: {
+    getDropInbox: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesGetDropInbox, request),
+    configureDropInbox: (request) =>
+      ipcRenderer.invoke(IPC.assistantWorkspacesConfigureDropInbox, request),
     getSummary: (request) =>
       ipcRenderer.invoke(IPC.assistantWorkspacesGetSummary, request),
     pickAndSetDefaultRoot: () =>

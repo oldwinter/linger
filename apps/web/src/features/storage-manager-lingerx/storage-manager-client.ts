@@ -300,6 +300,7 @@ export interface DesktopAssistantDropInboxStatus {
   readonly enabled: boolean;
   readonly rules: DropInboxRules;
   readonly watcher_running: boolean;
+  readonly watcher_active?: boolean;
   readonly last_batch_at_ms?: number;
   readonly processed_count: number;
   readonly rejected_count: number;

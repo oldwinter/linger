@@ -112,6 +112,14 @@ function makeDropStatus(
 }
 
 describe("drop-inbox-rules-codec", () => {
+  it("round-trips fractional budgets without rounding them to cents", () => {
+    const markdown = renderDropInboxRulesMarkdown({ max_budget_usd: 0.125 });
+    expect(markdown).toContain("max_budget_usd: 0.125\n");
+    expect(parseDropInboxRulesMarkdown(markdown).rules.max_budget_usd).toBe(
+      0.125,
+    );
+  });
+
   it("restores numeric types after visual edits without rewriting instructions", () => {
     const body = 'debounce_sec: "6"';
     const text = prepareDropInboxEditorMarkdown(
@@ -211,6 +219,130 @@ describe("drop-inbox-rules-codec", () => {
 });
 
 describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", () => {
+  function openRules(
+    initial: DesktopAssistantDropInboxStatus,
+    configure?: (
+      request: DesktopAssistantDropInboxUpdateRequest,
+    ) => Promise<DesktopAssistantDropInboxStatus>,
+  ) {
+    return render(
+      <DropInboxRulesDialog
+        agentId="mgmt-proc-1"
+        displayName="Analyst"
+        effectivePath="/fixture"
+        mode="simple"
+        onClose={vi.fn()}
+        onOpenFolder={vi.fn()}
+        onGetDropInbox={async () => initial}
+        onConfigureDropInbox={configure}
+      />,
+    );
+  }
+
+  it("shows a read-only bridge's status without offering edits or a switch", async () => {
+    openRules(
+      makeDropStatus({
+        enabled: true,
+        rules: { ...DEFAULT_DROP_INBOX_RULES, enabled: true },
+        watcher_active: false,
+      }),
+    );
+    await screen.findByText("Enabled in rules (watcher paused)");
+    expect(screen.getByTestId("drop-inbox-bridge-unavailable")).toBeVisible();
+    expect(screen.queryByTestId("drop-inbox-toggle-btn")).toBeNull();
+    expect(screen.queryByTestId("md-preview-editor")).toBeNull();
+  });
+
+  it.each([
+    [undefined, "Enabled in rules (watcher status unknown)", "false"],
+    [false, "Enabled in rules (watcher paused)", "false"],
+    [true, "Watching this Inbox", "true"],
+  ] as const)(
+    "uses the assistant watcher flag %s even if the service is running",
+    async (flag, label, active) => {
+      const status = makeDropStatus({
+        enabled: true,
+        rules: { ...DEFAULT_DROP_INBOX_RULES, enabled: true },
+        watcher_running: true,
+        watcher_active: flag,
+      });
+      openRules(status, vi.fn());
+      await screen.findByTestId("md-preview-editor");
+      const badge = screen.getByTestId("drop-inbox-status-badge");
+      expect(badge).toHaveTextContent(label);
+      expect(badge).toHaveAttribute("data-watcher-active", active);
+    },
+  );
+
+  it.each(["missing", "empty", "different", "rejected"] as const)(
+    "retains the exact draft after a %s full-text acknowledgement",
+    async (kind) => {
+      const updated = { ...DEFAULT_DROP_INBOX_RULES, airgap_only: true };
+      const configure = vi.fn(async () => {
+        if (kind === "rejected") throw new Error("offline");
+        return makeDropStatus({
+          rules: updated,
+          rules_markdown:
+            kind === "missing"
+              ? undefined
+              : kind === "empty"
+                ? ""
+                : "Earlier notes",
+        });
+      });
+      openRules(makeDropStatus(), configure);
+      fireEvent.click(await screen.findByText("Source"));
+      const text = screen.getByTestId("md-source-textarea");
+      const draft = renderDropInboxRulesMarkdown(updated);
+      fireEvent.change(text, { target: { value: draft } });
+      fireEvent.click(screen.getByTestId("md-editor-save"));
+      await screen.findByTestId("md-editor-save-error");
+      expect(configure).toHaveBeenCalledTimes(1);
+      expect(text).toHaveValue(draft);
+      expect(screen.getByTestId("md-editor-unsaved")).toBeVisible();
+      expect(screen.queryByTestId("md-editor-saved")).toBeNull();
+      expect(screen.getByTestId("drop-inbox-toggle-btn")).toBeDisabled();
+    },
+  );
+
+  it("saves and reopens the acknowledged Markdown without losing precision or comments", async () => {
+    let status = makeDropStatus();
+    const configure = vi.fn(
+      async (request: DesktopAssistantDropInboxUpdateRequest) => {
+        const rules = parseDropInboxRulesMarkdown(request.rulesMarkdown!).rules;
+        status = makeDropStatus({
+          enabled: request.enabled,
+          rules,
+          rules_markdown: request.rulesMarkdown,
+          watcher_active: false,
+        });
+        return status;
+      },
+    );
+    const view = openRules(status, configure);
+    fireEvent.click(await screen.findByText("Source"));
+    const draft =
+      "---\nenabled: true # opt in\nmax_budget_usd: 0.125\n---\n\n## Notes\n\nKeep **this text**.\n";
+    fireEvent.change(screen.getByTestId("md-source-textarea"), {
+      target: { value: draft },
+    });
+    fireEvent.click(screen.getByTestId("md-editor-save"));
+    await screen.findByTestId("md-editor-saved");
+    expect(configure).toHaveBeenCalledWith({
+      agentId: "mgmt-proc-1",
+      enabled: true,
+      rulesMarkdown: draft,
+    });
+    view.unmount();
+    openRules(status, configure);
+    fireEvent.click(await screen.findByText("Source"));
+    expect(screen.getByTestId("md-source-textarea")).toHaveValue(draft);
+    expect(screen.getByTestId("drop-inbox-status-badge")).toHaveAttribute(
+      "data-watcher-active",
+      "false",
+    );
+  });
+
   it("keeps a dirty draft when the parent refreshes its callbacks", async () => {
     const load = vi.fn(async () => makeDropStatus());
     const configure = vi.fn(
@@ -290,6 +422,7 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
           enabled: req.enabled === true,
         },
         watcher_running: req.enabled === true,
+        watcher_active: req.enabled === true,
       }),
     );
 
@@ -377,7 +510,7 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
       ),
     );
     expect(screen.getByTestId("drop-inbox-status-badge")).toHaveTextContent(
-      "Inbox enabled (watcher service running)",
+      "Watching this Inbox",
     );
     expect(dialog).toHaveTextContent("3 processed · 1 skipped");
   });

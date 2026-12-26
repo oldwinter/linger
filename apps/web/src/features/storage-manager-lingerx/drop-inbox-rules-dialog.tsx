@@ -62,6 +62,25 @@ function joinPreviewPath(basePath: string, child: string): string {
   return clean ? `${clean}${sep}${child}` : child;
 }
 
+function matchesInbox(
+  status: DesktopAssistantDropInboxStatus,
+  agentId: string,
+) {
+  return (
+    status.agent_id === agentId &&
+    typeof status.enabled === "boolean" &&
+    status.rules?.enabled === status.enabled &&
+    typeof status.rules_exists === "boolean" &&
+    (!status.enabled || status.rules_exists)
+  );
+}
+
+function inboxMarkdown(status: DesktopAssistantDropInboxStatus): string {
+  return status.rules_markdown?.trim()
+    ? status.rules_markdown
+    : renderDropInboxRulesMarkdown(status.rules);
+}
+
 export default function DropInboxRulesDialog({
   agentId,
   displayName,
@@ -101,14 +120,11 @@ export default function DropInboxRulesDialog({
     try {
       const fetched = await onGetDropInbox({ agentId });
       if (cancelled()) return;
-      if (fetched.agent_id !== agentId) throw new Error("Unexpected assistant");
+      if (!matchesInbox(fetched, agentId))
+        throw new Error("Invalid Inbox status");
       setStatus(fetched);
       setErrorMessage(null);
-      setMarkdown(
-        fetched.rules_markdown?.trim()
-          ? fetched.rules_markdown
-          : renderDropInboxRulesMarkdown(fetched.rules),
-      );
+      setMarkdown(inboxMarkdown(fetched));
     } catch {
       if (!cancelled()) {
         setStatus(null);
@@ -152,16 +168,14 @@ export default function DropInboxRulesDialog({
         agentId,
         enabled: nextEnabled,
       });
-      if (updated.agent_id !== agentId) throw new Error("Unexpected assistant");
-      setStatus(updated);
-      if (updated.enabled !== nextEnabled)
+      if (
+        !matchesInbox(updated, agentId) ||
+        !updated.rules_exists ||
+        updated.enabled !== nextEnabled
+      )
         throw new Error("Switch not applied");
-      const nextMd =
-        typeof updated.rules_markdown === "string" &&
-        updated.rules_markdown.trim().length > 0
-          ? updated.rules_markdown
-          : renderDropInboxRulesMarkdown(updated.rules);
-      setMarkdown(nextMd);
+      setStatus(updated);
+      setMarkdown(inboxMarkdown(updated));
       setEditorRevision((rev) => rev + 1);
       showToast({
         message: t(
@@ -180,7 +194,7 @@ export default function DropInboxRulesDialog({
   async function handleSaveRulesMarkdown(nextMarkdown: string): Promise<void> {
     const submitted = prepareDropInboxEditorMarkdown(nextMarkdown);
     const parsed = parseDropInboxRulesMarkdown(submitted);
-    if (!parsed.ok) {
+    if (!submitted.trim() || !parsed.ok) {
       const msg =
         parsed.error === "too_large"
           ? t(m.dropInboxRulesTooLargeError)
@@ -196,31 +210,34 @@ export default function DropInboxRulesDialog({
       throw new Error(msg);
     }
     setErrorMessage(null);
-    const updated = await onConfigureDropInbox({
-      agentId,
-      enabled: parsed.rules.enabled,
-      rulesMarkdown: submitted,
-    });
-    if (updated.agent_id !== agentId) {
-      setErrorMessage(t(m.dropInboxSaveError));
-      throw new Error("Unexpected assistant");
+    let updated: DesktopAssistantDropInboxStatus;
+    try {
+      updated = await onConfigureDropInbox({
+        agentId,
+        enabled: parsed.rules.enabled,
+        rulesMarkdown: submitted,
+      });
+    } catch {
+      const msg = t(m.dropInboxSaveError);
+      setErrorMessage(msg);
+      throw new Error(msg);
+    }
+    if (
+      !matchesInbox(updated, agentId) ||
+      updated.enabled !== parsed.rules.enabled ||
+      !updated.rules_exists
+    ) {
+      const msg = t(m.dropInboxSaveError);
+      setErrorMessage(msg);
+      throw new Error(msg);
     }
     setStatus(updated);
-    const confirmed =
-      updated.rules_markdown ?? renderDropInboxRulesMarkdown(updated.rules);
-    // A dirty editor keeps its draft. Discard returns to the latest service state.
-    setMarkdown(confirmed);
-    if (
-      updated.enabled !== parsed.rules.enabled ||
-      !updated.rules_exists ||
-      confirmed !== submitted
-    ) {
-      const msg =
-        updated.enabled === parsed.rules.enabled
-          ? t(m.dropInboxPartialSyncNotice)
-          : t(m.dropInboxSaveError);
+    // Discard can return to the service state without accepting a reconstructed
+    // document as a successful write. The editor retains its dirty draft.
+    setMarkdown(inboxMarkdown(updated));
+    if (updated.rules_markdown !== submitted) {
+      const msg = t(m.dropInboxPartialSyncNotice);
       setErrorMessage(msg);
-      // Reject so the editor keeps the unsaved snapshot and its leave guard.
       throw new Error(msg);
     }
     showToast({
@@ -231,7 +248,7 @@ export default function DropInboxRulesDialog({
 
   const loaded = canRead && status?.agent_id === agentId;
   const isEnabled = loaded && status.enabled;
-  const isWatching = isEnabled && status?.watcher_running === true;
+  const isWatching = isEnabled && status?.watcher_active === true;
   const inboxPath =
     status?.inbox_path || joinPreviewPath(effectivePath, "Inbox");
   const outboxPath =
@@ -252,7 +269,6 @@ export default function DropInboxRulesDialog({
         className="flex flex-col gap-3 px-5 pb-5 pt-2 text-xs"
         data-testid="drop-inbox-rules-dialog"
       >
-        {/* Honest Status & Opt-in Toggle Strip (Zero Fake Green) */}
         <section className="flex flex-col gap-2.5 rounded-xl border border-border/75 bg-muted/25 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -273,9 +289,11 @@ export default function DropInboxRulesDialog({
                     ? m.dropInboxStatusUnknown
                     : isWatching
                       ? m.dropInboxStatusWatching
-                      : isEnabled
-                        ? m.dropInboxStatusPaused
-                        : m.dropInboxStatusOff,
+                      : !isEnabled
+                        ? m.dropInboxStatusOff
+                        : status?.watcher_active === false
+                          ? m.dropInboxStatusPaused
+                          : m.dropInboxWatcherUnknown,
                 )}
               </span>
               {status &&

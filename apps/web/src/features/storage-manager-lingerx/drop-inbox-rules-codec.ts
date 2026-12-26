@@ -107,7 +107,7 @@ export function renderDropInboxRulesMarkdown(
     `airgap_only: ${norm.airgap_only}`,
     `auto_ocr: ${norm.auto_ocr}`,
     `output_format: ${norm.output_format}`,
-    `max_budget_usd: ${norm.max_budget_usd.toFixed(2)}`,
+    `max_budget_usd: ${norm.max_budget_usd}`,
     `move_to_processed: ${norm.move_to_processed}`,
     "---",
     "",
