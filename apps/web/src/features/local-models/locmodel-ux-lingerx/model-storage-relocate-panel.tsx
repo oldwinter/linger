@@ -401,6 +401,7 @@ function RelocationView({
                 )}
               </FormFeedback>
               <Button
+                data-voice-close=""
                 onClick={() => setMoveDetails(undefined)}
                 size="compact"
                 tone="ghost"
