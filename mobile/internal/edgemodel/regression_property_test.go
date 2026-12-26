@@ -30,6 +30,7 @@ import (
 // - edgemodel-utf8-rune-safe-truncation
 
 func TestProperty_DecisionTriageSecurityEscalation_90caac2ec(t *testing.T) {
+	t.Parallel()
 	safePrefixes := []string{"ls", "cat", "git status", "go test ./...", "echo hi", "find ."}
 	shellMetas := []string{"&&", "||", ";", "|", "`", "<", ">", "$(", "${", "\r", "\n"}
 	findMutating := []string{"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
@@ -154,6 +155,7 @@ func (f *fakeBridgeEngine) Embed(ctx context.Context, texts []string) ([][]float
 }
 
 func TestProperty_TriageCallerDeadlinePolicyAndFloor_1c0adaca8(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		explicitDeadline := rapid.Bool().Draw(t, "explicitDeadline")
 		bridgeFails := rapid.Bool().Draw(t, "bridgeFails")
@@ -255,6 +257,7 @@ func TestProperty_TriageCallerDeadlinePolicyAndFloor_1c0adaca8(t *testing.T) {
 }
 
 func TestProperty_LoopbackBridgeURLAndEmbedValidation_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		kind := rapid.IntRange(0, 6).Draw(t, "urlCase")
 		switch kind {
@@ -359,6 +362,7 @@ func TestProperty_LoopbackBridgeURLAndEmbedValidation_5179c6399(t *testing.T) {
 }
 
 func TestProperty_BridgeGenerationLifecycleAndEmbedFallback_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		em := New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
 
@@ -450,6 +454,7 @@ func TestProperty_BridgeGenerationLifecycleAndEmbedFallback_5179c6399(t *testing
 }
 
 func TestProperty_VectorMathNaNInfSafety_5179c6399(t *testing.T) {
+	t.Parallel()
 	floatElemGen := rapid.OneOf(
 		rapid.SampledFrom([]float32{
 			0, -0, 1, -1, 0.5, -0.5,
@@ -504,6 +509,7 @@ func TestProperty_VectorMathNaNInfSafety_5179c6399(t *testing.T) {
 }
 
 func TestProperty_UTF8RuneSafeTruncation_5179c6399(t *testing.T) {
+	t.Parallel()
 	chunkGen := rapid.SampledFrom([]string{
 		"hello", "world", " ", "\t", "\n", "/",
 		"\u4e2d\u6587\u6d4b\u8bd5", "\U0001F680\U0001F525", "#tag", "a-b_c",

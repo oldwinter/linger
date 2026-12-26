@@ -11,6 +11,7 @@ import (
 )
 
 func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
+	t.Parallel()
 	input := []string{
 		"PATH=/usr/bin",
 		"TMPDIR=/tmp/op-1",
@@ -46,6 +47,7 @@ func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
 }
 
 func TestP0ClaudeResidentIgnoresTransientClaudeCodeTmpDir(t *testing.T) {
+	t.Parallel()
 	tempBase := t.TempDir()
 	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"a")
 	opTempB := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"b")
@@ -77,6 +79,7 @@ func TestP0ClaudeResidentIgnoresTransientClaudeCodeTmpDir(t *testing.T) {
 }
 
 func TestCodexEnvDigestIgnoresLineageEnvVars(t *testing.T) {
+	t.Parallel()
 	base := map[string]string{
 		"PATH": "/usr/bin",
 		"HOME": "/Users/dev",

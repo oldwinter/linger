@@ -1,5 +1,6 @@
 import { displayText } from "@linger/service-kit";
 
+import { resolveVoiceDelayMs } from "@/features/teamhub/voice-request-scope";
 import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { recordingMessages as m } from "./recording.messages";
@@ -404,7 +405,7 @@ function getUserMediaAttempt(input: {
 
 function waitForVoiceMediaDelay(milliseconds: number) {
   return new Promise<void>((resolve) => {
-    globalThis.setTimeout(resolve, milliseconds);
+    globalThis.setTimeout(resolve, resolveVoiceDelayMs(milliseconds));
   });
 }
 

@@ -66,6 +66,7 @@ func dispatchChatJSON(t *testing.T, rt *Runtime, typ string, payload any) (Actio
 }
 
 func TestChatActionsUploadCancelAndSendWithUploads(t *testing.T) {
+	t.Parallel()
 	rt, srv, _, cacheDir := startAuthenticatedChatActionsRuntime(t)
 
 	// Stage a valid file inside cacheDir/uploads.
@@ -130,6 +131,7 @@ func TestChatActionsUploadCancelAndSendWithUploads(t *testing.T) {
 }
 
 func TestChatActionsUploadPathAndSizeGuards(t *testing.T) {
+	t.Parallel()
 	rt, _, _, cacheDir := startAuthenticatedChatActionsRuntime(t)
 
 	// 1. File outside cacheDir/dataDir is rejected with INVALID_PATH.
@@ -202,6 +204,7 @@ func TestChatActionsUploadPathAndSizeGuards(t *testing.T) {
 }
 
 func TestChatActionsReactionsPinsForwardAndThreads(t *testing.T) {
+	t.Parallel()
 	rt, srv, _, _ := startAuthenticatedChatActionsRuntime(t)
 
 	// React and unreact.
@@ -306,6 +309,7 @@ func TestChatActionsReactionsPinsForwardAndThreads(t *testing.T) {
 }
 
 func TestChatActionsValidationAndDemoMode(t *testing.T) {
+	t.Parallel()
 	cacheDir := t.TempDir()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
@@ -404,6 +408,7 @@ func TestChatActionsValidationAndDemoMode(t *testing.T) {
 }
 
 func TestRoomHistoryErrorCode(t *testing.T) {
+	t.Parallel()
 	for status, want := range map[int]string{
 		http.StatusUnauthorized: "FORBIDDEN",
 		http.StatusForbidden:    "FORBIDDEN",

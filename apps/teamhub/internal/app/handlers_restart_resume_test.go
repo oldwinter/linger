@@ -168,6 +168,7 @@ func TestRestartResumeEnterpriseRBACAndRequestIDValidation(t *testing.T) {
 }
 
 func TestRestartResumeHandlersEndToEndPostgres(t *testing.T) {
+	t.Parallel()
 	pool := setupRestartResumeHandlerPool(t)
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

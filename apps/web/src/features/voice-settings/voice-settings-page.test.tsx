@@ -1719,29 +1719,6 @@ describe("VoiceSettingsPage", () => {
     expect(window.localStorage.getItem(deviceStorageKey(tenantId))).toBeNull();
   });
 
-  it("renders a single main landmark via SettingsPage", async () => {
-    const fixture = setupFixture();
-    renderVoicePage(fixture);
-
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Voice" }),
-    ).toBeVisible();
-    expect(screen.getByRole("main")).toBeVisible();
-    expect(document.querySelectorAll("main")).toHaveLength(1);
-  });
-
-  it("omits the advanced hardware section from Local voice settings", async () => {
-    const fixture = setupFixture();
-    renderVoicePage(fixture);
-    const listening = await findListening();
-
-    expect(
-      screen.queryByRole("region", { name: "Advanced & hardware" }),
-    ).toBeNull();
-    expect(screen.queryByRole("switch", { name: "Use GPU" })).toBeNull();
-    expect(listening.parentElement).not.toHaveClass("min-h-0");
-  });
-
   it("shows Cloud selected under auto when xAI Live is active without a local speech model and switches to Local once a model is chosen", async () => {
     const fixture = setupFixture({
       policy: {

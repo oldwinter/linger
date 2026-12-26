@@ -11,6 +11,7 @@ import (
 )
 
 func TestOpenWarmupComputerMCP(t *testing.T) {
+	t.Parallel()
 	configRaw, closeMCP, err := OpenWarmupComputerMCP(t.Context())
 	if err != nil {
 		t.Fatalf("OpenWarmupComputerMCP: %v", err)

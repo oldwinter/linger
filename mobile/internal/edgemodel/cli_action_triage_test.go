@@ -82,6 +82,7 @@ func TestCliActionTriageReadsServerFrozenRiskWithoutHeuristicsOrBridge(t *testin
 }
 
 func TestCliActionTriageMalformedPayloadFailsSafeCritical(t *testing.T) {
+	t.Parallel()
 	card := api.DecisionRequestedMessageCard{
 		DecisionID:            "dec_cli_bad_json",
 		Kind:                  "cli_action_confirmation",

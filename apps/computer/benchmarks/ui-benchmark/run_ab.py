@@ -695,7 +695,9 @@ class LlamaSpyServer:
         self._server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), SpyHandler)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}/v1"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
         return self.base_url
 

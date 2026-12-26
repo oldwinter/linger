@@ -1,39 +1,29 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ArtifactContentRenderer } from "./artifact-content-renderer";
 import { ArtifactContentRendererLoader } from "./artifact-content-renderer-loader";
+import { setDataPreviewAdapterForTest } from "./data-preview-adapter-loader";
+import { setMediaPreviewAdapterForTest } from "./media-preview-adapter-loader";
+import { setOfficePreviewAdapterForTest } from "./office-preview-adapter-loader";
+import { setPdfPreviewAdapterForTest } from "./pdf-preview-adapter-loader";
 
-vi.mock("./office-preview-adapter-loader", () => ({
-  OfficePreviewAdapterLoader: ({ filename }: { filename: string }) => (
+beforeEach(() => {
+  setOfficePreviewAdapterForTest(({ filename }) => (
     <div data-testid="office-preview-adapter">{filename}</div>
-  ),
-}));
-vi.mock("./pdf-preview-adapter-loader", () => ({
-  PdfPreviewAdapterLoader: ({ filename }: { filename: string }) => (
+  ));
+  setPdfPreviewAdapterForTest(({ filename }) => (
     <section aria-label={`PDF preview ${filename}`} role="document" />
-  ),
-}));
-vi.mock("./data-preview-adapter-loader", () => ({
-  DataPreviewAdapterLoader: ({ filename }: { filename: string }) => (
+  ));
+  setDataPreviewAdapterForTest(({ filename }) => (
     <section aria-label={`Data preview ${filename}`} role="table" />
-  ),
-}));
-vi.mock("./media-preview-adapter-loader", () => ({
-  MediaPreviewAdapterLoader: ({
-    filename,
-    mediaType,
-    objectUrl,
-  }: {
-    filename: string;
-    mediaType: string;
-    objectUrl: string;
-  }) => (
+  ));
+  setMediaPreviewAdapterForTest(({ filename, mediaType, objectUrl }) => (
     <section aria-label={`Media preview ${filename}`}>
       {mediaType} {objectUrl}
     </section>
-  ),
-}));
+  ));
+});
 
 describe("ArtifactContentRenderer", () => {
   it("keeps filename chrome out of image, text, html, and svg bodies", () => {

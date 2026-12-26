@@ -22,6 +22,7 @@ import (
 )
 
 func TestCodexRuntimeHomeIsStableIsolatedAndExclusivelyClaimed(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	shared := filepath.Join(t.TempDir(), "shared-codex")
 	if err := os.MkdirAll(shared, 0o700); err != nil {
@@ -91,6 +92,7 @@ func TestCodexRuntimeHomeIsStableIsolatedAndExclusivelyClaimed(t *testing.T) {
 }
 
 func TestClaudeRuntimeHomePersistsSessionMarkersAcrossReuse(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	identity := RuntimeHomeIdentity{
 		TenantID: "tenant-1", OwnerActorID: "owner-1", AgentID: "agent-1",
@@ -122,6 +124,7 @@ func TestClaudeRuntimeHomePersistsSessionMarkersAcrossReuse(t *testing.T) {
 }
 
 func TestRuntimeHomeInspectionAndReuseIgnoreRetiredBindingMarker(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	identity := RuntimeHomeIdentity{TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "context", ProviderType: "claude"}
 	home, err := PrepareClaudeRuntimeHome(context.Background(), root, identity)
@@ -157,6 +160,7 @@ func TestRuntimeHomeInspectionAndReuseIgnoreRetiredBindingMarker(t *testing.T) {
 }
 
 func TestAntigravitySourceHomeCaseInsensitiveLookup(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	homeDir := filepath.Join(base, "home-user")
 	profileDir := filepath.Join(base, "profile-user")
@@ -176,6 +180,7 @@ func TestAntigravitySourceHomeCaseInsensitiveLookup(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeIsStableIsolatedAndExclusivelyClaimed(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	env := map[string]string{"HOME": userHome}
@@ -262,6 +267,7 @@ func makeFakeRuntimeHomeDir(t *testing.T, root, provider, hexByte string, payloa
 }
 
 func TestPruneRuntimeHomesLRUCapPreservesActiveAndLogsUsage(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
@@ -347,6 +353,7 @@ func TestPruneRuntimeHomesLRUCapPreservesActiveAndLogsUsage(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesByteBudgetIdleAgeDryRunAndBeforeRemove(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
@@ -416,6 +423,7 @@ func TestPruneRuntimeHomesByteBudgetIdleAgeDryRunAndBeforeRemove(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesValidatesRootAndProvider(t *testing.T) {
+	t.Parallel()
 	if _, err := PruneRuntimeHomes("relative/path", DefaultRuntimeHomePruneOptions(), nil); err == nil {
 		t.Fatal("expected error for relative root")
 	}
@@ -431,6 +439,7 @@ func TestPruneRuntimeHomesValidatesRootAndProvider(t *testing.T) {
 }
 
 func TestRetainRuntimeHomeResidentProtectsAllProvidersWithoutBlockingClaim(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	oldTime := now.Add(-30 * 24 * time.Hour)
@@ -526,6 +535,7 @@ func TestRetainRuntimeHomeResidentProtectsAllProvidersWithoutBlockingClaim(t *te
 }
 
 func TestRuntimeHomeHelperProcess(t *testing.T) {
+	t.Parallel()
 	mode := os.Getenv("LINGER_RUNTIME_HOME_TEST_HELPER")
 	if mode == "" {
 		return
@@ -568,6 +578,7 @@ func TestRuntimeHomeHelperProcess(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesProtectsExternalProcessResidentLock(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	oldTime := now.Add(-30 * 24 * time.Hour)
@@ -648,6 +659,7 @@ func TestPruneRuntimeHomesProtectsExternalProcessResidentLock(t *testing.T) {
 }
 
 func TestConcurrentInProcessClaimAndPruneNoTOCTOUOrLockBreak(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	identity := RuntimeHomeIdentity{
 		TenantID: "tenant-race", OwnerActorID: "owner-race", AgentID: "agent-race",
@@ -704,6 +716,7 @@ func TestConcurrentInProcessClaimAndPruneNoTOCTOUOrLockBreak(t *testing.T) {
 }
 
 func TestCrossProcessClaimAndEvictPreservesLiveLockInode(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	identity := RuntimeHomeIdentity{
 		TenantID: "tenant-xproc", OwnerActorID: "owner-xproc", AgentID: "agent-xproc",
@@ -768,6 +781,7 @@ func TestCrossProcessClaimAndEvictPreservesLiveLockInode(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesSweepsAbandonedEvictingStagingDir(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	liveDir := makeFakeRuntimeHomeDir(t, root, "antigravity", "aa", 512, now)
@@ -799,6 +813,7 @@ func TestPruneRuntimeHomesSweepsAbandonedEvictingStagingDir(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesProtectsRecentActiveMultiAgentSessionsUnderByteBudget(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 
@@ -868,6 +883,7 @@ func TestPruneRuntimeHomesProtectsRecentActiveMultiAgentSessionsUnderByteBudget(
 }
 
 func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithRecentProtectAge(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 
@@ -915,6 +931,7 @@ func TestPruneRuntimeHomesEnforcesByteBudgetAndMaxIdleEvenWithRecentProtectAge(t
 }
 
 func TestPruneRuntimeHomesStartupProtectsRecentActiveMultiAgentHomes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 9, 15, 17, 0, 0, time.UTC)
 
 	t.Run("startup_default_options_preserves_multi_agent_recent_homes", func(t *testing.T) {

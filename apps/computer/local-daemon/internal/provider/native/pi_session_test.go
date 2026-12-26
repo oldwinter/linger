@@ -8,6 +8,7 @@ import (
 )
 
 func TestPiSessionCwdMatchesForOS(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		goos        string
@@ -62,6 +63,7 @@ func TestPiSessionCwdMatchesForOS(t *testing.T) {
 }
 
 func TestPiSessionHeaderMatchesValidatesHeaderAndResolvedCwd(t *testing.T) {
+	t.Parallel()
 	contextDir := t.TempDir()
 	otherDir := t.TempDir()
 	resolvedContext, err := filepath.EvalSymlinks(contextDir)
@@ -103,6 +105,7 @@ func TestPiSessionHeaderMatchesValidatesHeaderAndResolvedCwd(t *testing.T) {
 }
 
 func TestPiSessionCwdMatchesWithStatVerifiesWindowsCaseSensitiveVolumes(t *testing.T) {
+	t.Parallel()
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	infoA, err := os.Stat(dirA)

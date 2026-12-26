@@ -12,6 +12,7 @@ import (
 )
 
 func TestRevalidateTargetLiveReadsTrackedLineageBeforeActiveOperations(t *testing.T) {
+	t.Parallel()
 	const (
 		daemonPID = 500
 		instID    = "daemon-500-rm-toctou"

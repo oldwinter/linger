@@ -11,6 +11,7 @@ import (
 )
 
 func TestApplyRealtimeStateDeduplicatesIdenticalReconnectNotifications(t *testing.T) {
+	t.Parallel()
 	var notifyCount atomic.Int32
 	store := NewAppStore(Options{
 		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
@@ -19,7 +20,7 @@ func TestApplyRealtimeStateDeduplicatesIdenticalReconnectNotifications(t *testin
 			notifyCount.Add(1)
 		},
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	ctx := context.Background()
 	gen := store.connGen

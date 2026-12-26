@@ -14,6 +14,7 @@ import (
 )
 
 func TestMessageOutboxStopsStaleDrain(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store, _ := newTestStore(nil)
 	defer store.Close()

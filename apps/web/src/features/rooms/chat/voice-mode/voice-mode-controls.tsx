@@ -15,6 +15,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 import { Icon } from "@/components/ui/icon";
 import { Button } from "@/components/ui/button";
@@ -66,7 +67,7 @@ const waveformDotCount = 160;
  * session for this Room and shows its live controls, but the session itself
  * outlives the composer when the Human navigates to another Room.
  */
-export function VoiceModeControls(props: {
+export interface VoiceModeControlsProps {
   target: VoiceModeTarget;
   disabled: boolean;
   empty: boolean;
@@ -75,7 +76,34 @@ export function VoiceModeControls(props: {
   policy: TeamHubVoiceMediaPolicy | undefined;
   /** True on Slim Desktop builds when optional-voice is installable on demand. */
   slimVoicePackInstallable?: boolean;
-}) {
+}
+
+let voiceModeControlsRendererForTest:
+  | ((props: VoiceModeControlsProps) => ReactNode)
+  | null = null;
+
+export function setVoiceModeControlsRendererForTest(
+  renderer: ((props: VoiceModeControlsProps) => ReactNode) | null,
+): void {
+  voiceModeControlsRendererForTest = renderer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    voiceModeControlsRendererForTest = null;
+  });
+}
+
+export function VoiceModeControls(props: VoiceModeControlsProps) {
+  if (import.meta.env.MODE === "test" && voiceModeControlsRendererForTest) {
+    return voiceModeControlsRendererForTest(props);
+  }
+  return <VoiceModeControlsImpl {...props} />;
+}
+
+function VoiceModeControlsImpl(props: VoiceModeControlsProps) {
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
   const voice = useOptionalVoiceModeSession();

@@ -16,12 +16,22 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { roomRuntimePresentationEventsQueryKey } from "../room-queries";
-import { createRuntimePresentationEventsSync } from "./runtime-presentation-events-sync";
+import {
+  createRuntimePresentationEventsSync,
+  setRuntimePresentationSyncTimingsForTest,
+} from "./runtime-presentation-events-sync";
 import { useRoomRuntimePresentations } from "./use-room-runtime-presentations";
 
 const sharedConsumerRunStatuses = [testRunStatus(1)];
 
 describe("Room Runtime presentations", () => {
+  beforeEach(() => {
+    setRuntimePresentationSyncTimingsForTest({
+      retryBaseDelayMs: 5,
+      wakeCoalesceMs: 5,
+    });
+  });
+
   it("loads failed history after refresh without an active Run Status or cached events", async () => {
     const runtime = createTestTeamHubRuntime();
     const page: TeamHubRuntimePresentationEventPage = {
@@ -184,6 +194,7 @@ describe("Room Runtime presentations", () => {
   });
 
   it("coalesces fast wake revisions into one follow-up request", async () => {
+    setRuntimePresentationSyncTimingsForTest(null);
     vi.useFakeTimers();
     try {
       const runtime = createTestTeamHubRuntime();
@@ -243,6 +254,7 @@ describe("Room Runtime presentations", () => {
   });
 
   it("keeps one request in flight while wake revisions advance", async () => {
+    setRuntimePresentationSyncTimingsForTest(null);
     vi.useFakeTimers();
     try {
       const firstRevision = deferred<TeamHubRuntimePresentationEventPage>();
@@ -382,7 +394,7 @@ describe("Room Runtime presentations", () => {
     );
     rerender({ noise: 1 });
     await act(
-      async () => await new Promise((resolve) => setTimeout(resolve, 150)),
+      async () => await new Promise((resolve) => setTimeout(resolve, 25)),
     );
 
     expect(listRoomRuntimePresentationEvents).toHaveBeenCalledTimes(1);
@@ -788,9 +800,17 @@ describe("Room Runtime presentations", () => {
 
   it("releases an ended Run whose final read stops on a protocol violation", async () => {
     const runtime = createTestTeamHubRuntime();
+    let resolveSecondCall!: () => void;
+    const secondCallStarted = new Promise<void>((resolve) => {
+      resolveSecondCall = resolve;
+    });
     const listRoomRuntimePresentationEvents = vi
       .fn<TestRouteHandler>()
       .mockReturnValueOnce(eventPage(["1"], "1"))
+      .mockImplementationOnce(() => {
+        resolveSecondCall();
+        return eventPage(["5"], "5");
+      })
       .mockReturnValue(eventPage(["5"], "5"));
     runtime.server.on("GET", EVENTS_PATH, listRoomRuntimePresentationEvents);
     const queryClient = new QueryClient({
@@ -815,9 +835,7 @@ describe("Room Runtime presentations", () => {
       expect(cachedEvents(queryClient)?.published_through_ordinal).toBe("1"),
     );
     rerender({ runStatus: { ...testRunStatus(2), status: "completed" } });
-    await waitFor(() =>
-      expect(listRoomRuntimePresentationEvents).toHaveBeenCalledTimes(2),
-    );
+    await secondCallStarted;
     rerender({ runStatus: undefined });
 
     await waitFor(() => expect(observerCount(queryClient)).toBe(0), {
@@ -831,6 +849,7 @@ describe("Room Runtime presentations", () => {
   });
 
   it("retries a failed synchronization with backoff instead of waiting for a rerender", async () => {
+    setRuntimePresentationSyncTimingsForTest(null);
     vi.useFakeTimers();
     try {
       const runtime = createTestTeamHubRuntime();
@@ -981,7 +1000,7 @@ describe("Room Runtime presentations", () => {
     );
     rerender({ revision: 2 });
     await act(
-      async () => await new Promise((resolve) => setTimeout(resolve, 400)),
+      async () => await new Promise((resolve) => setTimeout(resolve, 25)),
     );
 
     expect(listRoomRuntimePresentationEvents).toHaveBeenCalledTimes(1);

@@ -18,6 +18,7 @@ import (
 )
 
 func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "nested", "companion.db")
 	db, err := Open(ctx, "sqlite://"+dbPath)
@@ -52,6 +53,7 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 }
 
 func TestRebindQueryPostgres(t *testing.T) {
+	t.Parallel()
 	q := `SELECT * FROM users WHERE email = ? AND note = 'literal ? mark' AND status = ?`
 	got := RebindQuery(DriverPostgres, q)
 	want := `SELECT * FROM users WHERE email = $1 AND note = 'literal ? mark' AND status = $2`
@@ -64,6 +66,7 @@ func TestRebindQueryPostgres(t *testing.T) {
 }
 
 func TestLocalBlobStoreRoundTripAndTraversalGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := NewLocalBlobStore(filepath.Join(t.TempDir(), "blobs"))
 	if err != nil {
@@ -105,6 +108,7 @@ func TestLocalBlobStoreRoundTripAndTraversalGuard(t *testing.T) {
 }
 
 func TestS3BlobStoreSigV4(t *testing.T) {
+	t.Parallel()
 	var (
 		mu      sync.Mutex
 		objects = map[string][]byte{}
@@ -185,6 +189,7 @@ func TestS3BlobStoreSigV4(t *testing.T) {
 }
 
 func TestMigration00004PerfIndexes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "perf-idx.db")
 	db, err := Open(ctx, "sqlite://"+dbPath)
@@ -260,6 +265,7 @@ func TestMigration00004PerfIndexes(t *testing.T) {
 }
 
 func TestS3BlobStoreMaxBlobBytesCapAndKeepAliveReuse(t *testing.T) {
+	t.Parallel()
 	const limit int64 = 1024
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

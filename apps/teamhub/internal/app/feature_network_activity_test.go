@@ -18,6 +18,7 @@ import (
 )
 
 func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		peer, host, forward, companion, origin string
 		want                                   bool
@@ -47,6 +48,7 @@ func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
 }
 
 func TestLocalDisplayRejectsForwardedControls(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	for _, route := range []struct {
 		method, path string
@@ -81,6 +83,7 @@ func TestLocalDisplayRejectsForwardedControls(t *testing.T) {
 }
 
 func TestSearchNetworkConsentIsOneShot(t *testing.T) {
+	t.Parallel()
 	var calls, bytes atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)

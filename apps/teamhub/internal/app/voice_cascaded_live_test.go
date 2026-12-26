@@ -16,6 +16,7 @@ import (
 )
 
 func TestVoiceSessionCreateCascadedLiveEngine(t *testing.T) {
+	t.Parallel()
 	localTtsDispatch := &voicemedia.SpeechDispatchConfig{
 		Provider: "local",
 		ModelID:  "sensevoice-small",
@@ -215,6 +216,7 @@ func TestVoiceSessionCreateCascadedLiveEngine(t *testing.T) {
 }
 
 func TestBuildVoiceMediaPolicyCascadedLiveSupported(t *testing.T) {
+	t.Parallel()
 	noKey := voicekey.Status{Source: voicekey.SourceNone}
 	hasKey := voicekey.Status{Source: voicekey.SourceEnvironment}
 	localTts := &voicemedia.SpeechDispatchConfig{
@@ -417,6 +419,7 @@ func TestBuildVoiceMediaPolicyCascadedLiveSupported(t *testing.T) {
 }
 
 func TestVoiceSessionCreateXAILiveRespectsLocalSpeechPolicy(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                 string
 		sonioxKey            string

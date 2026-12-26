@@ -473,7 +473,9 @@ func (s *AppStore) clearWorkspaceLocked() {
 	s.cacheStore = nil
 	s.resetWorkspaceLocked()
 	if old != nil {
-		go old.Close()
+		s.bgWG.Go(func() {
+			_ = old.Close()
+		})
 	}
 	if s.identityHostID != "" {
 		_ = s.cfg.ForgetWorkspaceProof(s.identityHostID)

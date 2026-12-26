@@ -22,6 +22,7 @@ import (
 )
 
 func TestHerdrClientRoutesRemoteAddressEscapingAndBlockedCAS(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		gotRequests    []string
@@ -260,6 +261,7 @@ func TestHerdrClientRoutesRemoteAddressEscapingAndBlockedCAS(t *testing.T) {
 }
 
 func TestHerdrErrorEnvelopeClassification(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		status   int
@@ -306,6 +308,7 @@ func TestHerdrErrorEnvelopeClassification(t *testing.T) {
 }
 
 func TestAttachClientWebSocketFramesAndControls(t *testing.T) {
+	t.Parallel()
 	var (
 		mu          sync.Mutex
 		gotBinaries []string
@@ -505,6 +508,7 @@ func TestAttachClientWebSocketFramesAndControls(t *testing.T) {
 }
 
 func TestAttachClientAutoReUpgradesAfterTransientWSDisconnect(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		attachAttempts int
@@ -579,7 +583,8 @@ func TestAttachClientAutoReUpgradesAfterTransientWSDisconnect(t *testing.T) {
 		clientReUpgrade = make(chan struct{}, 1)
 	)
 	attach := cl.NewAttachClient("t1", herdr.AttachOptions{
-		PollInterval: 30 * time.Millisecond,
+		PollInterval:         30 * time.Millisecond,
+		ReconnectInitialWait: 25 * time.Millisecond,
 	}, herdr.AttachCallbacks{
 		OnModeChanged: func(m herdr.AttachMode) {
 			modeMu.Lock()
@@ -644,6 +649,7 @@ func TestAttachClientAutoReUpgradesAfterTransientWSDisconnect(t *testing.T) {
 }
 
 func TestAttachClientFallsBackToReadPollingWhenWSUnavailable(t *testing.T) {
+	t.Parallel()
 	var (
 		mu         sync.Mutex
 		readCount  int
@@ -743,6 +749,7 @@ func TestAttachClientFallsBackToReadPollingWhenWSUnavailable(t *testing.T) {
 }
 
 func TestCompanionBridgeFallbackSchemaAndSanitizer(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		hitPaths []string
@@ -862,6 +869,7 @@ func TestCompanionBridgeFallbackSchemaAndSanitizer(t *testing.T) {
 }
 
 func TestCompanionModeLiveWSAttachRoutesDirectWithout404(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		hitPaths []string
@@ -955,6 +963,7 @@ func TestCompanionModeLiveWSAttachRoutesDirectWithout404(t *testing.T) {
 }
 
 func TestAttachClientCloseReturnsPromptlyDuringStalledWSUpgrade(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
@@ -1040,6 +1049,7 @@ func TestAttachClientCloseReturnsPromptlyDuringStalledWSUpgrade(t *testing.T) {
 }
 
 func TestAttachClientTerminalClosedTransitionsToDisconnected(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Sec-WebSocket-Key")
 		h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
@@ -1125,6 +1135,7 @@ func TestAttachClientTerminalClosedTransitionsToDisconnected(t *testing.T) {
 }
 
 func TestAttachClientCoreDisconnectedFallsBackToPollingWithoutOnExit(t *testing.T) {
+	t.Parallel()
 	var (
 		mu         sync.Mutex
 		wsAttempts int
@@ -1282,6 +1293,7 @@ func TestAttachClientCoreDisconnectedFallsBackToPollingWithoutOnExit(t *testing.
 }
 
 func TestAttachClientSetModeErrorRevertMidSwitchWindowAndStatusNull(t *testing.T) {
+	t.Parallel()
 	var (
 		mu              sync.Mutex
 		droppedBinaries int
@@ -1457,6 +1469,7 @@ func TestAttachClientSetModeErrorRevertMidSwitchWindowAndStatusNull(t *testing.T
 }
 
 func TestAttachClientSetModeReconnectHonorsServerObserveWithoutPermanentLatch(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		attempts int

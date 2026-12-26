@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -45,6 +46,10 @@ type Options struct {
 	// harnesses (such as httptest.NewServer on 127.0.0.1). Production callers
 	// must leave this false.
 	AllowPrivateEndpointsForTest bool
+	// DeriveWrappingKeyForTest overrides Argon2id wrapping-key derivation in
+	// unit tests that do not test KDF work factor. Production callers must leave
+	// this nil so companioncrypto.DeriveWrappingKey (t=3, m=64MiB, p=4) is used.
+	DeriveWrappingKeyForTest func(mnemonic string, salt []byte) ([]byte, error)
 }
 
 // Service owns TeamHub's local LingerX Companion workflows (config, E2EE vault
@@ -66,6 +71,7 @@ type Service struct {
 	autoSyncInterval      time.Duration
 	autoSyncWake          chan struct{}
 	allowPrivateEndpoints bool
+	deriveWrappingKey     func(mnemonic string, salt []byte) ([]byte, error)
 
 	mu                   sync.RWMutex
 	adapters             []SyncSourceAdapter
@@ -102,6 +108,11 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		autoSyncInterval = defaultAutoSyncInterval
 	}
 
+	deriveWrappingKey := companioncrypto.DeriveWrappingKey
+	if opts.DeriveWrappingKeyForTest != nil && flag.Lookup("test.v") != nil {
+		deriveWrappingKey = opts.DeriveWrappingKeyForTest
+	}
+
 	s := &Service{
 		repo:                  repo,
 		box:                   box,
@@ -116,6 +127,7 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		autoSyncInterval:      autoSyncInterval,
 		autoSyncWake:          make(chan struct{}, 1),
 		allowPrivateEndpoints: opts.AllowPrivateEndpointsForTest,
+		deriveWrappingKey:     deriveWrappingKey,
 		adapters:              append([]SyncSourceAdapter(nil), opts.Adapters...),
 		extraEntitlementKeys:  opts.ExtraEntitlementPubKey,
 		syncLocks:             map[string]*sync.Mutex{},
@@ -459,7 +471,7 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 		}
 		defer clear(masterKey)
 
-		wrappingKey, err := companioncrypto.DeriveWrappingKey(mnemonic, salt)
+		wrappingKey, err := s.deriveWrappingKey(mnemonic, salt)
 		if err != nil {
 			return RecoveryPhraseResult{}, err
 		}
@@ -599,7 +611,7 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 					if decErr != nil {
 						return RecoveryPhraseResult{}, fmt.Errorf("decode wrapped master key: %w", decErr)
 					}
-					mk, tag, unwrapErr := unwrapVaultMasterKey(input.Mnemonic, candidateID, hSalt, hWrapped, header.VerifyTag)
+					mk, tag, unwrapErr := s.unwrapVaultMasterKey(input.Mnemonic, candidateID, hSalt, hWrapped, header.VerifyTag)
 					if unwrapErr != nil {
 						if explicitVaultID != "" {
 							return RecoveryPhraseResult{}, unwrapErr
@@ -630,7 +642,7 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 			if !hasLocalRecoveryEnvelope(state) {
 				return RecoveryPhraseResult{}, ErrVaultNotFound
 			}
-			mk, tag, unwrapErr := unwrapVaultMasterKey(
+			mk, tag, unwrapErr := s.unwrapVaultMasterKey(
 				input.Mnemonic,
 				state.VaultID,
 				state.RecoverySalt,
@@ -709,11 +721,11 @@ func (s *Service) publishLocalVaultHeader(ctx context.Context, state ClientState
 	})
 }
 
-func unwrapVaultMasterKey(mnemonic, vaultID string, salt, wrapped []byte, expectedVerifyTag string) ([]byte, string, error) {
+func (s *Service) unwrapVaultMasterKey(mnemonic, vaultID string, salt, wrapped []byte, expectedVerifyTag string) ([]byte, string, error) {
 	if len(salt) < companioncrypto.MinSaltBytes || len(wrapped) == 0 || strings.TrimSpace(expectedVerifyTag) == "" {
 		return nil, "", ErrVerifyTagMismatch
 	}
-	wk, err := companioncrypto.DeriveWrappingKey(mnemonic, salt)
+	wk, err := s.deriveWrappingKey(mnemonic, salt)
 	if err != nil {
 		return nil, "", err
 	}

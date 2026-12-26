@@ -22,6 +22,7 @@ func (fakeFeishuComputer) CallLocalComputerToolResult(context.Context, nodeapi.L
 }
 
 func TestConnectAgentRuntimeLocalComputerResultCarriesDeploymentFlags(t *testing.T) {
+	t.Parallel()
 	computer := teamhubinternal.AgentRuntimeLocalComputer{ComputerId: "computer-1"}
 	placements := []teamhubinternal.AgentRuntimeRunnerPlacement{}
 
@@ -75,6 +76,7 @@ func TestConnectAgentRuntimeLocalComputerResultCarriesDeploymentFlags(t *testing
 }
 
 func TestRecordAgentRuntimeUsageTotalsRejectsEmptyUsage(t *testing.T) {
+	t.Parallel()
 	a := &App{agentRuntimeState: &agentruntimestate.Service{}}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "usage-totals-test") })

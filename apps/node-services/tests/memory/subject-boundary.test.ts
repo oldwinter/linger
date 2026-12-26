@@ -1,16 +1,17 @@
-vi.mock("../../src/memory/teamhub-wiki.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/teamhub-wiki.js")>()),
-  teamHubWikiAccess: () => ({}),
-  readPublishedWiki: async () => undefined,
-}));
-vi.mock("../../src/memory/pocket-note-source.js", () => ({
-  stagePocketNote: async () => false,
-}));
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import type {
   AnotherMeSubject,
@@ -18,47 +19,73 @@ import type {
   WeeklyCollection,
 } from "../../src/memory/types.js";
 
-const collectDaily = vi.hoisted(() => vi.fn());
-const loadAnotherMeSubjects = vi.hoisted(() => vi.fn());
-const generateUpdate = vi.hoisted(() => vi.fn());
-const runValidatedMemoryModelUpdate = vi.hoisted(() => vi.fn());
-const syncWeeklyMemory = vi.hoisted(() => vi.fn(async () => undefined));
-const updateDailyTrackingItems = vi.hoisted(() => vi.fn());
-vi.mock("../../src/memory/tracking-items.js", () => ({
-  updateDailyTrackingItems,
-}));
-
-vi.mock("../../src/memory/collector.js", async () => ({
-  ...(await vi.importActual<typeof import("../../src/memory/collector.js")>(
-    "../../src/memory/collector.js",
-  )),
-  collectDaily,
-  loadAnotherMeSubjects,
-}));
-
-vi.mock("../../src/memory/llm.js", async () => ({
-  ...(await vi.importActual<typeof import("../../src/memory/llm.js")>(
-    "../../src/memory/llm.js",
-  )),
-  runValidatedMemoryModelUpdate,
-}));
-
-vi.mock("../../src/memory/user-memory-sync.js", () => ({
-  syncWeeklyMemory,
-}));
-
-import { runDailyCli } from "../../src/memory/daily-cli.js";
 import { ensureMemoryScaffold } from "../../src/memory/scaffold.js";
 import { readSessionlyCheckpoint } from "../../src/memory/sessionly-checkpoint.js";
-import {
-  runWeeklyCli,
-  runWikiSessionSources,
-} from "../../src/memory/sync-runners.js";
 import {
   listRawSourcesForAgent,
   readRawSource,
 } from "../../src/memory/search/source-store.js";
 import { agentWorkspaceRoot } from "../../src/memory/paths.js";
+
+const collectDaily = vi.fn();
+const loadAnotherMeSubjects = vi.fn();
+const generateUpdate = vi.fn();
+const runValidatedMemoryModelUpdate = vi.fn();
+const syncWeeklyMemory = vi.fn(async () => undefined);
+const updateDailyTrackingItems = vi.fn();
+
+let runDailyCli: typeof import("../../src/memory/daily-cli.js").runDailyCli;
+let runWeeklyCli: typeof import("../../src/memory/sync-runners.js").runWeeklyCli;
+let runWikiSessionSources: typeof import("../../src/memory/sync-runners.js").runWikiSessionSources;
+
+beforeAll(async () => {
+  vi.resetModules();
+  const actualWiki = await vi.importActual<
+    typeof import("../../src/memory/teamhub-wiki.js")
+  >("../../src/memory/teamhub-wiki.js");
+  vi.doMock("../../src/memory/teamhub-wiki.js", () => ({
+    ...actualWiki,
+    teamHubWikiAccess: () => ({}),
+    readPublishedWiki: async () => undefined,
+  }));
+  vi.doMock("../../src/memory/pocket-note-source.js", () => ({
+    stagePocketNote: async () => false,
+  }));
+  vi.doMock("../../src/memory/tracking-items.js", () => ({
+    updateDailyTrackingItems,
+  }));
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    collectDaily,
+    loadAnotherMeSubjects,
+  }));
+  const actualLlm = await vi.importActual<
+    typeof import("../../src/memory/llm.js")
+  >("../../src/memory/llm.js");
+  vi.doMock("../../src/memory/llm.js", () => ({
+    ...actualLlm,
+    runValidatedMemoryModelUpdate,
+  }));
+  vi.doMock("../../src/memory/user-memory-sync.js", () => ({
+    syncWeeklyMemory,
+  }));
+  ({ runDailyCli } = await import("../../src/memory/daily-cli.js"));
+  ({ runWeeklyCli, runWikiSessionSources } =
+    await import("../../src/memory/sync-runners.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/teamhub-wiki.js");
+  vi.doUnmock("../../src/memory/pocket-note-source.js");
+  vi.doUnmock("../../src/memory/tracking-items.js");
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/llm.js");
+  vi.doUnmock("../../src/memory/user-memory-sync.js");
+  vi.resetModules();
+});
 
 const roots: string[] = [];
 const date = "2026-09-02";

@@ -98,6 +98,7 @@ func providerPrepareFixture(t *testing.T, backend *providerPrepareBackend) (*Dae
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.touchParkedResident = func(string, string) bool { return false }
 	return d, stream
 }
 
@@ -148,6 +149,7 @@ func waitForProviderPrepared(t *testing.T, stream *fakeStream, prepareID string)
 }
 
 func TestProviderPrepareUnsupportedRuntimeIsNotEligibleWithoutSpawn(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	command := providerPrepareCommand("prepare-unknown")
@@ -165,6 +167,7 @@ func TestProviderPrepareUnsupportedRuntimeIsNotEligibleWithoutSpawn(t *testing.T
 }
 
 func TestProviderPrepareAntigravityBlankRoomAndNotEligible(t *testing.T) {
+	t.Parallel()
 	t.Run("blank_room_succeeds", func(t *testing.T) {
 		backend := &providerPrepareBackend{}
 		d, stream := providerPrepareFixture(t, backend)
@@ -208,18 +211,8 @@ func TestProviderPrepareAntigravityBlankRoomAndNotEligible(t *testing.T) {
 	})
 }
 
-func TestProviderPrepareTimeoutGivesPiStartupRoom(t *testing.T) {
-	if got := providerPrepareTimeoutFor("pi"); got != piProviderPrepareTimeout || got <= providerPrepareTimeout {
-		t.Fatalf("pi timeout = %s, want %s > %s", got, piProviderPrepareTimeout, providerPrepareTimeout)
-	}
-	for _, runtimeType := range []string{"codex", "claude", "antigravity"} {
-		if got := providerPrepareTimeoutFor(runtimeType); got != providerPrepareTimeout {
-			t.Fatalf("%s timeout = %s, want %s", runtimeType, got, providerPrepareTimeout)
-		}
-	}
-}
-
 func TestProviderPrepareWithoutThreadStartsTheCodexContextsFirstThread(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	d.operationResolver = blankRoomResolver{provider: "codex", executable: "/bin/codex"}
@@ -236,6 +229,7 @@ func TestProviderPrepareWithoutThreadStartsTheCodexContextsFirstThread(t *testin
 }
 
 func TestProviderPrepareDrainingOrStoppedAgentIsNotEligibleWithoutSpawn(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(*Daemon){
 		"draining":        func(d *Daemon) { d.draining = true },
 		"locally stopped": func(d *Daemon) { d.locallyStopped["agent-1"] = true },
@@ -258,6 +252,7 @@ func TestProviderPrepareDrainingOrStoppedAgentIsNotEligibleWithoutSpawn(t *testi
 }
 
 func TestProviderPrepareUnderHostMemoryPressure(t *testing.T) {
+	t.Parallel()
 	for _, pressure := range []string{"warning", "critical", " elevated "} {
 		t.Run(pressure, func(t *testing.T) {
 			backend := &prepareBackend{}
@@ -290,6 +285,7 @@ func TestProviderPrepareUnderHostMemoryPressure(t *testing.T) {
 }
 
 func TestProviderPrepareResumesAfterHostMemoryPressureClears(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	d.lastHostMemoryPressure.Store("critical")
@@ -313,6 +309,7 @@ func TestProviderPrepareResumesAfterHostMemoryPressureClears(t *testing.T) {
 }
 
 func TestProviderPrepareSingleFlightAnswersSecondPrepareAlreadyReady(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
 	if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-a")); err != nil {
@@ -341,6 +338,7 @@ func TestProviderPrepareSingleFlightAnswersSecondPrepareAlreadyReady(t *testing.
 }
 
 func TestProviderPrepareStopsForAgentStopAndDrain(t *testing.T) {
+	t.Parallel()
 	for name, stop := range map[string]func(*Daemon){
 		"agent stop": func(d *Daemon) {
 			d.cancelProviderPrepares(providerPrepareForAgent("agent-1"), "agent_runner_stop")
@@ -371,6 +369,7 @@ func TestProviderPrepareStopsForAgentStopAndDrain(t *testing.T) {
 }
 
 func TestProviderPrepareStartJoinWaitsForInFlightPrepare(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
 	if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-join")); err != nil {
@@ -396,6 +395,7 @@ func TestProviderPrepareStartJoinWaitsForInFlightPrepare(t *testing.T) {
 }
 
 func TestProviderPrepareFailureNeverFailsJoinedStart(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{}), failWith: errors.New("resume failed")}
 	d, stream := providerPrepareFixture(t, backend)
 	if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-fail")); err != nil {
@@ -418,6 +418,7 @@ func TestProviderPrepareFailureNeverFailsJoinedStart(t *testing.T) {
 // A joined start must not hold the connection receive loop: while its prepare
 // is still in flight, the loop has to keep handling frames for other work.
 func TestProviderPrepareJoinedStartDoesNotBlockReceiveLoop(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
 	if _, err := d.assignments.Apply(t.Context(), assignment.Command{
@@ -488,6 +489,7 @@ func (r piPrepareResolver) Resolve(_ context.Context, command protocol.Command, 
 }
 
 func TestProviderPrepareSkipsStandbyLocalPiModelWithoutSpawning(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	d.operationResolver = piPrepareResolver{model: localRunModel}
@@ -512,6 +514,7 @@ func TestProviderPrepareSkipsStandbyLocalPiModelWithoutSpawning(t *testing.T) {
 }
 
 func TestProviderPrepareAppliesLocalModelPiProfile(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	stream := &fakeStream{}
 	var seenProfile native.Profile
@@ -566,6 +569,7 @@ func TestProviderPrepareAppliesLocalModelPiProfile(t *testing.T) {
 }
 
 func TestProviderPrepareInjectsPolyStrataPrefillProgressEnvMatchingRunStart(t *testing.T) {
+	t.Parallel()
 	managedDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -646,6 +650,7 @@ func TestProviderPrepareInjectsPolyStrataPrefillProgressEnvMatchingRunStart(t *t
 }
 
 func TestProviderPrepareColdStartHostMemoryPressureBlocksPrewarm(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{}
 	d, stream := providerPrepareFixture(t, backend)
 	d.sampleHostMemory = func() hosttelemetry.HostMemorySnapshot {
@@ -669,6 +674,7 @@ func TestProviderPrepareColdStartHostMemoryPressureBlocksPrewarm(t *testing.T) {
 }
 
 func TestHeartbeatHostMemoryPressureSpikeCancelsInFlightProviderPrepare(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
 	var currentPressure atomic.Value

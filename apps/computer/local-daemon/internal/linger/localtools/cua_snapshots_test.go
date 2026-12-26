@@ -26,6 +26,7 @@ func readCall(arguments map[string]any) map[string]any {
 }
 
 func TestSnapshotRowsCarriesTokensOverTheComputersOwnReads(t *testing.T) {
+	t.Parallel()
 	s := newSnapshotRows(new(atomic.Uint64))
 	agentTree := "- [0] AXWindow \"Shop\"\n  - [4] AXLink \"Kettle\" [actions=[press]]\n  - [5] AXButton \"Add to cart\" [actions=[press]]"
 	s.observe(readCall(nil), readResult(t, map[string]any{"snapshot_id": "s00000001", "pid": 7, "window_id": 9, "tree_markdown": agentTree}))
@@ -105,6 +106,7 @@ func TestSnapshotRowsCarriesTokensOverTheComputersOwnReads(t *testing.T) {
 // A script's reads after its last input come back in its result, so a token
 // it returned carries over the Computer's own reads into the next script.
 func TestSnapshotRowsCarriesAScriptsTokensIntoTheNextScript(t *testing.T) {
+	t.Parallel()
 	tree := "- [0] AXWindow \"Shop\"\n  - [4] AXLink \"Kettle\" [actions=[press]]"
 	value := map[string]any{scriptReadsKey: []any{map[string]any{"snapshot_id": "s00000011", "pid": 7, "window_id": 9, "tree_markdown": tree}}, "value": map[string]any{"z": 1, "a": "s00000011:4"}}
 	encodedValue, err := json.Marshal(value)
@@ -167,6 +169,7 @@ func mustJSON(t *testing.T, value any) []byte {
 // A row that lists no press, such as a page's static text, is told apart
 // from a link that lists one; a token the Computer does not remember is not.
 func TestSnapshotRowsTellsTextFromAPressableRow(t *testing.T) {
+	t.Parallel()
 	rows := newSnapshotRows(new(atomic.Uint64))
 	rows.record(windowRead{Snapshot: "s00000001", PID: 42, Window: 9, Tree: "- [2] AXWebArea \"Shop\"\n  - [3] AXStaticText = \"Sort by time\"\n  - [4] AXLink \"Kettle\" [actions=[press]]\n  - [5] AXGroup [actions=[show_menu]]"})
 	for token, want := range map[string]bool{"s00000001:3": true, "s00000001:5": true, "s00000001:4": false, "s00000001:9": false, "s00000002:3": false, "bad": false} {
@@ -177,6 +180,7 @@ func TestSnapshotRowsTellsTextFromAPressableRow(t *testing.T) {
 }
 
 func TestSingleWindowInputRejectsKnownStaleTokens(t *testing.T) {
+	t.Parallel()
 	s := newSnapshotRows(new(atomic.Uint64))
 	s.record(windowRead{Snapshot: "s00000001", PID: 2, Window: 3})
 	args := map[string]any{"element_token": "s00000001:1", "pid": 2, "window_id": 4}
@@ -194,6 +198,7 @@ func TestSingleWindowInputRejectsKnownStaleTokens(t *testing.T) {
 }
 
 func TestWindowTokenOnSharedDesktopAfterRowEviction(t *testing.T) {
+	t.Parallel()
 	var desktop atomic.Uint64
 	first, second := newSnapshotRows(&desktop), newSnapshotRows(&desktop)
 	first.record(windowRead{Snapshot: "s00000001", PID: 2, Window: 3})
@@ -230,6 +235,7 @@ func TestWindowTokenOnSharedDesktopAfterRowEviction(t *testing.T) {
 }
 
 func TestWindowBatchChecksEveryTokenBeforeSending(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS window tokens")
 	}
@@ -244,6 +250,7 @@ func TestWindowBatchChecksEveryTokenBeforeSending(t *testing.T) {
 }
 
 func TestCompactRemovedDiffLines(t *testing.T) {
+	t.Parallel()
 	input := strings.Join([]string{
 		"window_id=8 pid=42 snapshot_id=s02 since_status=diff",
 		"since s01: 1 added, 1 changed, 7 removed.",
@@ -295,6 +302,7 @@ func TestCompactRemovedDiffLines(t *testing.T) {
 }
 
 func TestSnapshotRowsPollingPreservesOtherWindowsCurrentSnapshot(t *testing.T) {
+	t.Parallel()
 	s := newSnapshotRows(new(atomic.Uint64))
 	treeA := "- [0] AXWindow \"Editor\"\n  - [1] AXButton \"Save\" [actions=[press]]"
 	s.record(windowRead{Snapshot: "s000000a1", PID: 7, Window: 9, Tree: treeA})
@@ -364,6 +372,7 @@ func TestSnapshotRowsPollingPreservesOtherWindowsCurrentSnapshot(t *testing.T) {
 }
 
 func TestEffectiveWindowBoundsAndToggleAnnotations(t *testing.T) {
+	t.Parallel()
 	var elements []cuaElementRecord
 	rawElements := `[
 		{"element_index":0,"depth":0,"role":"AXWindow","frame":{"x":100,"y":50,"w":600,"h":400}},
@@ -440,6 +449,7 @@ func TestEffectiveWindowBoundsAndToggleAnnotations(t *testing.T) {
 }
 
 func TestAgentChromePagePressNote(t *testing.T) {
+	t.Parallel()
 	for role, want := range map[string]bool{
 		"AXTextField": false, "AXTextArea": false, "Edit": false, "ComboBox": false,
 		"AXStaticText": true, "AXGroup": true,
@@ -461,6 +471,7 @@ func TestAgentChromePagePressNote(t *testing.T) {
 }
 
 func TestCuaCallTimingStatus(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		structured string
 		code       string

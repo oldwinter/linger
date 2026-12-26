@@ -10,6 +10,7 @@ import (
 )
 
 func TestOperationTempLeasesKeepSweepLockUntilLastRelease(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	temp, err := PrepareOperationTemp(base)
 	if err != nil {
@@ -49,6 +50,7 @@ func TestOperationTempLeasesKeepSweepLockUntilLastRelease(t *testing.T) {
 }
 
 func TestPrepareOperationTempProtectsBaseAndDirectoryWithPrivateFS(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	base := filepath.Join(root, "operation-tmp")
 	if err := os.MkdirAll(base, 0o755); err != nil {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestWriteAgentTaskErrorReportsConfiguredMaxRunningTasks(t *testing.T) {
+	t.Parallel()
 	customSvc := taskdelegation.New(nil, nil)
 	customSvc.SetMaxRunningTasks(45)
 

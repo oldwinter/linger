@@ -24,8 +24,35 @@ import (
 	"time"
 )
 
+var (
+	cachedRSA2048Once sync.Once
+	cachedRSA2048Key  *rsa.PrivateKey
+	cachedRSA2048PEM  []byte
+	cachedRSA2048Err  error
+)
+
 func generateTestRSAKey(t *testing.T, bits int) (*rsa.PrivateKey, []byte) {
 	t.Helper()
+	if bits == 2048 {
+		cachedRSA2048Once.Do(func() {
+			key, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				cachedRSA2048Err = err
+				return
+			}
+			der, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				cachedRSA2048Err = err
+				return
+			}
+			cachedRSA2048Key = key
+			cachedRSA2048PEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+		})
+		if cachedRSA2048Err != nil {
+			t.Fatalf("generate rsa key: %v", cachedRSA2048Err)
+		}
+		return cachedRSA2048Key, append([]byte(nil), cachedRSA2048PEM...)
+	}
 	key, err := rsa.GenerateKey(rand.Reader, bits)
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
@@ -71,6 +98,7 @@ func verifyRS256JWT(t *testing.T, jwt string, pub *rsa.PublicKey) (map[string]an
 }
 
 func TestFCMBackendRS256AssertionOAuth2AndDelivery(t *testing.T) {
+	t.Parallel()
 	key, keyPEM := generateTestRSAKey(t, 2048)
 	now := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
 	const serviceAccount = "fcm-sender@linger-prod.iam.gserviceaccount.com"
@@ -190,6 +218,7 @@ func TestFCMBackendRS256AssertionOAuth2AndDelivery(t *testing.T) {
 }
 
 func TestFCMBackendOAuth2CachingDeduplicationAndEarlyRefresh(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestRSAKey(t, 2048)
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
@@ -270,7 +299,7 @@ func TestFCMBackendOAuth2CachingDeduplicationAndEarlyRefresh(t *testing.T) {
 		}()
 	}
 	<-firstExchangeStarted
-	time.Sleep(25 * time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
 	close(oauthGate)
 	wg.Wait()
 
@@ -316,6 +345,7 @@ func TestFCMBackendOAuth2CachingDeduplicationAndEarlyRefresh(t *testing.T) {
 }
 
 func TestFCMBackendPermanentFailureClassification(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestRSAKey(t, 2048)
 	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"access_token":"ya29.tok","expires_in":3600}`)
@@ -412,6 +442,7 @@ func TestFCMBackendPermanentFailureClassification(t *testing.T) {
 }
 
 func TestFCMBackendSecurityHardening(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestRSAKey(t, 2048)
 	var spyHits atomic.Int32
 	spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -489,6 +520,7 @@ func TestFCMBackendSecurityHardening(t *testing.T) {
 }
 
 func TestFCMAuditHardeningLeaderCancelOverflowAndPathTraversal(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestRSAKey(t, 2048)
 
 	// 1. Reject path-traversal ProjectID and control chars in ClientEmail.

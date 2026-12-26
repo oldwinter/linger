@@ -382,7 +382,18 @@ export function loadManagedMcpConfig(
         scope: "extension",
       };
     });
-  return { servers, autoEnableCodemode: false, errors: [] };
+  const startupWaitMs =
+    typeof parsed.startupWaitMs === "number" &&
+    Number.isFinite(parsed.startupWaitMs) &&
+    parsed.startupWaitMs > 0
+      ? Math.floor(parsed.startupWaitMs)
+      : undefined;
+  return {
+    servers,
+    autoEnableCodemode: false,
+    errors: [],
+    ...(startupWaitMs !== undefined ? { startupWaitMs } : {}),
+  };
 }
 
 function isMcpToolName(name) {
@@ -1240,11 +1251,28 @@ export async function mountManagedMcp(
     },
   });
 
-  await mountExtension(mcpPi);
   let lastDeferExternal = resolveDeferExternalMcp();
-  for (const entry of loadManagedMcpConfig(configPath, {
+  const initialConfig = loadManagedMcpConfig(configPath, {
     deferExternal: lastDeferExternal,
-  }).servers) {
+  });
+  const effectiveMountExtension =
+    mountExtension === managedMcpExtension &&
+    initialConfig.startupWaitMs !== undefined
+      ? createMcpExtension({
+          loadConfig: () => ({
+            servers: [],
+            autoEnableCodemode: false,
+            errors: [],
+          }),
+          updateConfig: () => {
+            throw new Error("Operation MCP configuration is immutable");
+          },
+          startupWaitMs: initialConfig.startupWaitMs,
+        })
+      : mountExtension;
+
+  await effectiveMountExtension(mcpPi);
+  for (const entry of initialConfig.servers) {
     pi.registerMcpServer(entry.name, entry.config);
   }
 

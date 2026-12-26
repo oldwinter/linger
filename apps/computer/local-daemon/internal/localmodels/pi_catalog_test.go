@@ -193,7 +193,7 @@ func TestTheCatalogChangesWhenTheDownloadedModelsDo(t *testing.T) {
 	fake.write("status.json", status(model(testModel, "idle")))
 	changes := 0
 	library := New(Options{
-		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory: t.TempDir() + "/jobs", CatalogChanged: func() { changes++ },
 	})
 	t.Cleanup(library.Close)
@@ -306,7 +306,7 @@ func TestTheCatalogChangesWhenTheLibraryCanBeReadAgain(t *testing.T) {
 	fake.write("status.json", status(model(testModel, "idle")))
 	changes := 0
 	library := New(Options{
-		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory: t.TempDir() + "/jobs", CatalogChanged: func() { changes++ }, ProgressInterval: time.Hour,
 	})
 	t.Cleanup(library.Close)
@@ -529,7 +529,7 @@ func TestLibrarySkipsPiSettingsSyncWhileSourceApplying(t *testing.T) {
 	var active atomic.Pointer[ModelSource]
 	library := New(Options{
 		Tool:          &fake.tool,
-		Environment:   map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:   map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:  t.TempDir(),
 		StatusTimeout: 5 * time.Second,
 		ActionTimeout: 5 * time.Second,
@@ -545,7 +545,7 @@ func TestLibrarySkipsPiSettingsSyncWhileSourceApplying(t *testing.T) {
 		StateDirectory: fake.tool.StateDirectory,
 		Tool:           &fake.tool,
 		Library:        library,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   t.TempDir(),
 		OnApplied: func(ctx context.Context) map[string][]RuntimeModelOption {
 			active.Load().WithPiSettingsSync(func() { syncedInOnApplied = true })

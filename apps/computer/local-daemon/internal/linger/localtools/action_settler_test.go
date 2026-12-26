@@ -8,6 +8,7 @@ import (
 )
 
 func TestActionSettlerAppAndWindowMaxAndLockFreeWait(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	var mu sync.Mutex
 	s := &actionSettler{
@@ -58,6 +59,7 @@ func TestActionSettlerAppAndWindowMaxAndLockFreeWait(t *testing.T) {
 }
 
 func TestActionSettlerEarlyReadyExitsBeforeFullDeadline(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	s := &actionSettler{nowFn: func() time.Time { return now }}
 	s.DeferApp(42, 300*time.Millisecond)
@@ -85,6 +87,7 @@ func TestActionSettlerEarlyReadyExitsBeforeFullDeadline(t *testing.T) {
 }
 
 func TestActionSettlerPreservesNewerDeadlineDuringWait(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	var mu sync.Mutex
 	s := &actionSettler{

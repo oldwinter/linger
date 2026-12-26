@@ -155,6 +155,7 @@ func (f *uiRuntimeFixture) execute(t *testing.T, code string) json.RawMessage {
 }
 
 func TestUnifiedUIStateImagesAndPrivateCapabilities(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		calls.Add(1)
@@ -219,6 +220,7 @@ func (d *denyUIRequester) Request(_ string, request map[string]any, respond func
 func (*denyUIRequester) Forget(string) {}
 
 func TestUnifiedUIReviewsOriginalActionBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	var dispatched atomic.Int32
 	names := []string{"browser_click", "browser_snapshot", "browser_mouse_click_xy", "browser_take_screenshot"}
 	f := newUIRuntimeDriverFixture(t, true, "browser", names, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
@@ -257,6 +259,7 @@ func TestUnifiedUIReviewsOriginalActionBeforeDispatch(t *testing.T) {
 }
 
 func TestUnifiedUIViewportInputReceipts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, result, status string }{
 		{"modal skipped callback", `{"content":[],"structuredContent":{"outcome":"not_dispatched"}}`, "not_dispatched"},
 		{"modal interrupted input", `{"content":[],"structuredContent":{"outcome":"unknown"}}`, "unknown"},
@@ -309,6 +312,7 @@ func TestUnifiedUIViewportInputReceipts(t *testing.T) {
 }
 
 func TestUnifiedUIResetDoesNotClearUnknownWrites(t *testing.T) {
+	t.Parallel()
 	var writes atomic.Int32
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		if name == "browser_click" {
@@ -341,6 +345,7 @@ func TestUnifiedUIResetDoesNotClearUnknownWrites(t *testing.T) {
 }
 
 func TestUnifiedUILocalOutcomeReceipts(t *testing.T) {
+	t.Parallel()
 	var writes atomic.Int32
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		switch name {
@@ -388,6 +393,7 @@ func TestUnifiedUILocalOutcomeReceipts(t *testing.T) {
 }
 
 func TestUnifiedUIAdvertisedMinimumBudgetCanRead(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("page"), nil
 	})
@@ -419,6 +425,7 @@ func TestUnifiedUIAdvertisedMinimumBudgetCanRead(t *testing.T) {
 }
 
 func TestUnifiedUIOperationStateIsolation(t *testing.T) {
+	t.Parallel()
 	callback := func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("ok"), nil
 	}
@@ -439,6 +446,7 @@ func TestUnifiedUIOperationStateIsolation(t *testing.T) {
 }
 
 func TestUnifiedUIImageHandleExpiresAfterScriptFailure(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return json.RawMessage(`{"content":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="}]}`), nil
 	})
@@ -503,6 +511,7 @@ func TestUnifiedUIImageHandleExpiresAfterScriptFailure(t *testing.T) {
 }
 
 func TestUnifiedUIExpandedImagesStayBounded(t *testing.T) {
+	t.Parallel()
 	picture, _ := json.Marshal(map[string]any{"content": []any{map[string]string{"type": "image", "mimeType": "image/png", "data": strings.Repeat("a", 4*1024*1024)}}})
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) { return picture, nil })
 	clear, err := f.set.RegisterToolReviewer(nil)
@@ -521,6 +530,7 @@ func TestUnifiedUIExpandedImagesStayBounded(t *testing.T) {
 }
 
 func TestUIImageBudgetNeverFailsACompletedAction(t *testing.T) {
+	t.Parallel()
 	u := &uiExecution{images: map[string]retainedImage{}, imageBytes: uiImageBudget}
 	got, err := u.retainImages(json.RawMessage(`{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"text","text":"clicked"}]}`), uiruntime.Call{})
 	if err != nil || len(u.images) != 0 || !strings.Contains(string(got), "Image omitted") || !strings.Contains(string(got), "clicked") {
@@ -529,6 +539,7 @@ func TestUIImageBudgetNeverFailsACompletedAction(t *testing.T) {
 }
 
 func TestUIUnreachableDriverIsNotDispatched(t *testing.T) {
+	t.Parallel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -543,6 +554,7 @@ func TestUIUnreachableDriverIsNotDispatched(t *testing.T) {
 }
 
 func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		os     string
 		want   []string
@@ -665,6 +677,7 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 }
 
 func TestTakeoverGuideIsScopedToEligibleSessionsAndKeepsWarmupSchema(t *testing.T) {
+	t.Parallel()
 	spec := provider.OperationSpec{ExecutionRunRef: "run"}
 	for _, tc := range []struct {
 		name    string
@@ -703,6 +716,7 @@ func TestTakeoverGuideIsScopedToEligibleSessionsAndKeepsWarmupSchema(t *testing.
 }
 
 func TestUnifiedUILazyPlaybookInjectionAndGuideHelp(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("ok"), nil
 	})
@@ -810,6 +824,7 @@ func TestUnifiedUILazyPlaybookInjectionAndGuideHelp(t *testing.T) {
 }
 
 func TestUnifiedUILoopGuardSurvivesResetAndResetsOnSuccess(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
 		calls.Add(1)
@@ -939,6 +954,7 @@ return result;`, tc.window, tc.mode, tc.selectFrame)
 }
 
 func TestUIWindowVisualRetentionBudget(t *testing.T) {
+	t.Parallel()
 	u := &uiExecution{images: map[string]retainedImage{}, imageBytes: uiImageBudget - 200}
 	call := uiruntime.Call{Namespace: "computer", Method: "click", Arguments: json.RawMessage(`{"pid":42,"window_id":7,"visual":"if_changed"}`)}
 	capture := func(padding string) json.RawMessage {
@@ -961,6 +977,7 @@ func TestUIWindowVisualRetentionBudget(t *testing.T) {
 }
 
 func TestUIWindowVisualRejectedOutputKeepsFirstFrame(t *testing.T) {
+	t.Parallel()
 	filler, _ := json.Marshal(map[string]any{"content": []map[string]string{{"type": "image", "data": strings.Repeat("a", 3*1024*1024)}}})
 	f := newUIRuntimeDriverFixture(t, false, "computer", []string{"click", "get_window_state"}, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		if name == "get_window_state" {
@@ -986,6 +1003,7 @@ const result=`+click+`; ui.emit({content:[padding,padding,padding,padding,result
 }
 
 func TestUnifiedUIImplicitClickAtPreservesViewportOnJSThrowAndCompactsPNG(t *testing.T) {
+	t.Parallel()
 	noisyPNG := windowPNG(t)
 	var clickArgs []string
 	var shotCount atomic.Int32
@@ -1099,6 +1117,7 @@ func TestUnifiedUIImplicitClickAtPreservesViewportOnJSThrowAndCompactsPNG(t *tes
 }
 
 func TestHashNormalizedCodePreservesInternalWhitespace(t *testing.T) {
+	t.Parallel()
 	a := hashNormalizedCode(`await v.type(1, "Save  File");`)
 	b := hashNormalizedCode(`await v.type(1, "Save File");`)
 	if a == b {
@@ -1111,6 +1130,7 @@ func TestHashNormalizedCodePreservesInternalWhitespace(t *testing.T) {
 }
 
 func TestClassifyUIEscalationMatrix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error
@@ -1163,6 +1183,7 @@ func TestClassifyUIEscalationMatrix(t *testing.T) {
 }
 
 func TestUnifiedUIErrorEnvelopeIncludesEscalationAndCode(t *testing.T) {
+	t.Parallel()
 	var mode atomic.Value
 	mode.Store("ok")
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
@@ -1263,6 +1284,7 @@ func TestUnifiedUIErrorEnvelopeIncludesEscalationAndCode(t *testing.T) {
 }
 
 func TestUntrustedSnapshotTextCannotHijackUIErrorEscalation(t *testing.T) {
+	t.Parallel()
 	var mode atomic.Value
 	mode.Store("uncoded")
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
@@ -1326,6 +1348,7 @@ func (r *staticVerdictRequester) Request(_ string, _ map[string]any, respond fun
 func (r *staticVerdictRequester) Forget(string) {}
 
 func TestReviewDenialSuppressesAutoViewContextAndPreservesAskUser(t *testing.T) {
+	t.Parallel()
 	var stateCalls atomic.Int32
 	f := newUIRuntimeDriverFixture(t, true, "computer", []string{"get_window_state", "click"}, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		if name == "get_window_state" {
@@ -1376,6 +1399,7 @@ func TestReviewDenialSuppressesAutoViewContextAndPreservesAskUser(t *testing.T) 
 }
 
 func TestUINoActionErrorAndZeroActionLoopGuard(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("ok"), nil
 	})
@@ -1485,6 +1509,7 @@ func TestUINoActionErrorAndZeroActionLoopGuard(t *testing.T) {
 }
 
 func TestReturnedObservationEmitsVerbatimTextAheadOfGuideAndDeduplicatesContent(t *testing.T) {
+	t.Parallel()
 	pageText := "### Page\n- Page URL: https://example.com/\n- Page Title: Example\n### Snapshot\n```yaml\n- button \"Continue\" [ref=e1]\n```"
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		switch name {
@@ -1659,6 +1684,7 @@ func TestUIAppStaleCachedPIDRediscoversWithoutPermissionPrompt(t *testing.T) {
 }
 
 func TestUnifiedUIOutputBudgetAndCompactHelp(t *testing.T) {
+	t.Parallel()
 	hugeLines := "### Page\n- Page URL: https://news.ycombinator.com/item?id=1\n- Page Title: Huge\n### Snapshot\n```yaml\n" +
 		strings.Repeat("- paragraph: comment body line for testing output budget\n", 600) + "```"
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
@@ -1740,6 +1766,7 @@ func TestUnifiedUIOutputBudgetAndCompactHelp(t *testing.T) {
 }
 
 func TestIsPureUIHelpScriptAndCatalogMissLoopGuard(t *testing.T) {
+	t.Parallel()
 	for _, accepted := range []string{
 		`return await ui.help('guide');`,
 		`return ui.help("computer")`,
@@ -1790,6 +1817,7 @@ func TestIsPureUIHelpScriptAndCatalogMissLoopGuard(t *testing.T) {
 }
 
 func TestUIRuntimeDispatchNormalizationHelpPatternAndMethodHints(t *testing.T) {
+	t.Parallel()
 	// 1. isPureUIHelpScript accepts assigned-and-returned ui.help() and await ui.help(); return;
 	//    while rejecting mismatched identifiers and multi-action/extra-statement scripts.
 	for _, valid := range []string{
@@ -1934,6 +1962,7 @@ func TestUIRuntimeDispatchNormalizationHelpPatternAndMethodHints(t *testing.T) {
 }
 
 func TestCompactWindowTreePreservesHeaderFocusedAndFooterControls(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	b.WriteString("window_id=42 pid=900 snapshot_id=s1\n")
 	b.WriteString("- [1] AXTextField \"Save As:\" = \"draft.txt\"\n")
@@ -1983,6 +2012,7 @@ func TestCompactWindowTreePreservesHeaderFocusedAndFooterControls(t *testing.T) 
 }
 
 func TestUnifiedUITimeout10sAndStructuredError(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("ok"), nil
 	})
@@ -2023,6 +2053,7 @@ func TestUnifiedUITimeout10sAndStructuredError(t *testing.T) {
 }
 
 func TestUnifiedUISyntaxAndRuntimeErrorsPreserveStateUntilReset(t *testing.T) {
+	t.Parallel()
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 		return uiTextResult("ok"), nil
 	})
@@ -2066,6 +2097,7 @@ func TestUnifiedUISyntaxAndRuntimeErrorsPreserveStateUntilReset(t *testing.T) {
 }
 
 func TestUnifiedUIHumanPageDeepLinkEnvelopeAndDirectPathNote(t *testing.T) {
+	t.Parallel()
 	var driverLaunches atomic.Int32
 	handler := func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		switch name {
@@ -2137,6 +2169,7 @@ return (await ui.humanPage()).window_id;`)
 }
 
 func TestUnifiedUIPreClickOcclusionStructuredErrorAndStatePreservation(t *testing.T) {
+	t.Parallel()
 	mode := "occluded"
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		switch name {
@@ -2252,6 +2285,7 @@ func TestUnifiedUIPreClickOcclusionStructuredErrorAndStatePreservation(t *testin
 }
 
 func TestUnifiedUIPreClickForceCapabilityGateDisconnectPreservationAndOccluderAllowlist(t *testing.T) {
+	t.Parallel()
 	var clickDispatched atomic.Int32
 	var snapCount atomic.Int32
 	mode := "occluded_extra_fields"
@@ -2709,6 +2743,7 @@ return {
 }
 
 func TestUnifiedUIPostWriteExpectEnvelopeStateAndPlaybook(t *testing.T) {
+	t.Parallel()
 	var clicks, snaps atomic.Int32
 	mode := "alert"
 	rawText := func(s string) json.RawMessage {
@@ -2834,6 +2869,7 @@ return await v.expect({ role: "status", text: "Draft saved" }, { timeout: 0 });
 }
 
 func TestUnifiedUIPostWriteExpectAttributionBudgetAndSoftCap(t *testing.T) {
+	t.Parallel()
 	rawText := func(s string) json.RawMessage {
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": s}}})
 		return raw
@@ -2975,6 +3011,7 @@ return await v.expect("Nonexistent Banner", { timeout: 0, soft: true });
 }
 
 func TestCompactLastResultsAndObservationDeepSensitiveRedaction(t *testing.T) {
+	t.Parallel()
 	secrets := []string{
 		"CONTENT_SEC_991",
 		"SC_ELEM_SEC_992",
@@ -3106,6 +3143,7 @@ func TestCompactLastResultsAndObservationDeepSensitiveRedaction(t *testing.T) {
 }
 
 func TestUnifiedUIPostWriteExpectReplyAndLastResultsRedaction(t *testing.T) {
+	t.Parallel()
 	const cardSecret = "4111-2222-3333-4444"
 	const passSecret = "s3cr3t-short-pw"
 	const linTailSecret = "lin-tail-secret-77"
@@ -3203,6 +3241,7 @@ return await v.expect("Dashboard Ready", { timeout: 0, soft: true });
 }
 
 func TestUnifiedUIVisualZoomScalingSOMAndViewportSecurity(t *testing.T) {
+	t.Parallel()
 	// Create a 1920x1080 browser viewport PNG so optimal grounding scaling triggers (1920x1080 -> 1280x720)
 	// while full-res pixels remain cached for v.zoom crops.
 	rawHD := solidBoardPNG(t, 1920, 1080, func(img *image.RGBA) {
@@ -3441,6 +3480,7 @@ return await v.zoom({x: 100, y: 80, width: 240, height: 180}, {som: true});
 }
 
 func TestMouseClickXYStrictCaseAndDuplicateKeyGuard(t *testing.T) {
+	t.Parallel()
 	// 1. Unit checks on parseStrictMouseClickXY covering mixed-case aliases, duplicate keys,
 	// non-canonical casing, trailing data, non-integer coordinates, and canonical normalization.
 	badInputs := []string{
@@ -3547,6 +3587,7 @@ func TestMouseClickXYStrictCaseAndDuplicateKeyGuard(t *testing.T) {
 }
 
 func TestDesktopElementZoomWorksWithProductionWithoutStructuredWireShape(t *testing.T) {
+	t.Parallel()
 	// Build a full 1920x1080 native desktop window frame with a crisp red marker at element #2
 	// window-relative (300..600, 150..210) => screen-absolute (400..700, 200..260).
 	fullWinPNG := solidBoardPNG(t, 1920, 1080, func(img *image.RGBA) {
@@ -3627,6 +3668,7 @@ return await v.zoom(2, {som: true, grid: 4});
 }
 
 func TestVisualScreenshotWebPSurfaceZeroOverheadAndChainedDesktopZoom(t *testing.T) {
+	t.Parallel()
 	hdPNG := solidBoardPNG(t, 1920, 1080, nil)
 	encodedHD := base64.StdEncoding.EncodeToString(hdPNG)
 	var shotArgs []string
@@ -3757,6 +3799,7 @@ return await z1.zoom({x: 300, y: 200, width: 150, height: 150}, {som: true});
 }
 
 func TestWindowsGetWindowStateRequestsBothTreeFormatForControlZoom(t *testing.T) {
+	t.Parallel()
 	// Verify applyDefaultWindowStateArgs sets tree_format="both" on full Windows reads,
 	// omits it on incremental since="latest" diffs and screenshot-only reads, and never mutates Linux.
 	winFull := map[string]any{"pid": 42.0, "window_id": 7.0}
@@ -3826,6 +3869,7 @@ return await v.zoom(2, {som: true, grid: 4});
 }
 
 func TestOversizedPixelBudgetImageStrippedFromFinalDelivery(t *testing.T) {
+	t.Parallel()
 	hugeHeader := syntheticOversizedPNGHeader(4096, 16384)
 	encodedHuge := base64.StdEncoding.EncodeToString(hugeHeader)
 	f := newUIRuntimeDriverFixture(t, false, "browser", []string{"browser_snapshot", "browser_take_screenshot", "browser_mouse_click_xy"}, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
@@ -3886,6 +3930,7 @@ func TestOversizedPixelBudgetImageStrippedFromFinalDelivery(t *testing.T) {
 }
 
 func TestUnifiedUIBrowserScopeCapabilityGatingAndFallback(t *testing.T) {
+	t.Parallel()
 	vpSnap := "### Page\n- Page URL: https://long.example/\n### Snapshot\n```yaml\n- button \"Top\" [ref=e1]\n```"
 	fullSnap := "### Page\n- Page URL: https://long.example/\n### Snapshot\n```yaml\n- button \"Top\" [ref=e1]\n- button \"Bottom\" [ref=e99]\n```"
 
@@ -4037,6 +4082,7 @@ return { ok: full.text.includes("Bottom") };
 }
 
 func TestBotWallDetectionPreservedWhenViewportScopePrunesChallengeIframe(t *testing.T) {
+	t.Parallel()
 	prunedPayload, err := json.Marshal(map[string]any{
 		"content": []map[string]string{{
 			"type": "text",
@@ -4103,6 +4149,7 @@ func TestBotWallDetectionPreservedWhenViewportScopePrunesChallengeIframe(t *test
 }
 
 func TestCompactWindowTreeTextLanguageAgnosticImportantLinesAndPlaybook(t *testing.T) {
+	t.Parallel()
 	var tree strings.Builder
 	tree.WriteString("window_id=9 pid=42 snapshot_id=s1\n")
 	for i := 1; i <= 40; i++ {
@@ -4193,6 +4240,7 @@ func TestUIExecInvalidateBaselinesDirectiveAndWindowObsWHI1637(t *testing.T) {
 }
 
 func TestUIExecMaskWindowObsAlwaysEmittedAndDirectiveStrippedWHI1637(t *testing.T) {
+	t.Parallel()
 	var obsSince []string
 	snapSeq := 0
 	lastSnap := ""
@@ -4317,6 +4365,7 @@ func TestUIExecMaskWindowObsAlwaysEmittedAndDirectiveStrippedWHI1637(t *testing.
 }
 
 func TestWindowObsDeltaTruncationAndLoopDirectiveStrip(t *testing.T) {
+	t.Parallel()
 	// 1. stripUIInvalidateBaselinesDirective strips stacked and malformed leading directives cleanly.
 	clean1, keys1 := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:bad */\n/* __linger_invalidate_baselines__:55:10,55:20 */\nreturn 1;")
 	if clean1 != "return 1;" || len(keys1) != 2 || keys1[0] != "55:10" || keys1[1] != "55:20" {
@@ -4413,6 +4462,7 @@ return await v.click(1);
 }
 
 func TestUIValidateHumanSession(t *testing.T) {
+	t.Parallel()
 	m := &Manager{}
 	identity := mcpproxy.OperationIdentity{OperationID: "operation", ExecutionLeaseID: "lease"}
 	op := &operation{manager: m, identity: identity}
@@ -4445,6 +4495,7 @@ func TestUIValidateHumanSession(t *testing.T) {
 }
 
 func TestUnifiedUIHumanPageErrorCodePropagationAcrossToolServer(t *testing.T) {
+	t.Parallel()
 	var launches atomic.Int32
 	windowMissing := false
 	windowMissingDriverReply := false

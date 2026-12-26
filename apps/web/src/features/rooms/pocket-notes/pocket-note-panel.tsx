@@ -105,6 +105,28 @@ const autosaveDelayMs = 800;
 const copiedFeedbackMs = 1200;
 /** Long enough for the eye to find today's card, short enough to forget. */
 const todayMarkMs = 1200;
+
+export interface PocketNoteTimingsForTest {
+  readonly autosaveDelayMs?: number;
+  readonly copiedFeedbackMs?: number;
+  readonly todayMarkMs?: number;
+}
+
+let pocketNoteTimingsForTest: PocketNoteTimingsForTest | null = null;
+
+export function setPocketNoteTimingsForTest(
+  timings: PocketNoteTimingsForTest | null,
+) {
+  pocketNoteTimingsForTest = timings;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    pocketNoteTimingsForTest = null;
+  });
+}
 const maximumNoteLength = 20000;
 const panelWidth = 360;
 const panelHeight = 440;
@@ -884,7 +906,12 @@ function TodayPocketNote({
     ) {
       return;
     }
-    const timer = window.setTimeout(() => persist(), autosaveDelayMs);
+    const delay =
+      import.meta.env.MODE === "test" &&
+      pocketNoteTimingsForTest?.autosaveDelayMs !== undefined
+        ? pocketNoteTimingsForTest.autosaveDelayMs
+        : autosaveDelayMs;
+    const timer = window.setTimeout(() => persist(), delay);
     return () => window.clearTimeout(timer);
   }, [conflict, offlineLoad, restoredDraft, savedTextState, text, userEdited]);
 
@@ -1527,7 +1554,10 @@ function AllPocketNotes({
     window.clearTimeout(markTimer.current);
     markTimer.current = window.setTimeout(
       () => setTodayMarked(false),
-      todayMarkMs,
+      import.meta.env.MODE === "test" &&
+        pocketNoteTimingsForTest?.todayMarkMs !== undefined
+        ? pocketNoteTimingsForTest.todayMarkMs
+        : todayMarkMs,
     );
   }
 
@@ -1831,7 +1861,10 @@ function PocketNoteCopyAction({ text }: { text: string }) {
         setCopied(true);
         resetTimer.current = window.setTimeout(
           () => setCopied(false),
-          copiedFeedbackMs,
+          import.meta.env.MODE === "test" &&
+            pocketNoteTimingsForTest?.copiedFeedbackMs !== undefined
+            ? pocketNoteTimingsForTest.copiedFeedbackMs
+            : copiedFeedbackMs,
         );
       })
       .catch(() => setFailed(true));

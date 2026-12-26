@@ -132,6 +132,7 @@ func listTools(t *testing.T, url string) []string {
 }
 
 func TestUnchangedInstallationServesCachedCatalogWithoutStartingPlaywright(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	first, err := bindCatalog(t, m, "first")
@@ -158,6 +159,7 @@ func TestUnchangedInstallationServesCachedCatalogWithoutStartingPlaywright(t *te
 }
 
 func TestChangedPlaywrightEntryInvalidatesCatalogAndFailedDiscoveryIsNotCached(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	if err := os.WriteFile(f.fail, nil, 0o600); err != nil {
@@ -191,6 +193,7 @@ func TestChangedPlaywrightEntryInvalidatesCatalogAndFailedDiscoveryIsNotCached(t
 }
 
 func TestOperationToolServersStayIsolatedAfterCatalogCache(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	first, err := bindCatalog(t, m, "first")
@@ -227,6 +230,7 @@ func operationCount(m *Manager) int {
 }
 
 func TestPrewarmCachesCatalogForFirstBind(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	m.Prewarm(t.Context())
@@ -262,6 +266,7 @@ func TestPrewarmCachesCatalogForFirstBind(t *testing.T) {
 }
 
 func TestFailedPrewarmIsNotCached(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	if err := os.WriteFile(f.fail, nil, 0o600); err != nil {
@@ -283,6 +288,7 @@ func TestFailedPrewarmIsNotCached(t *testing.T) {
 }
 
 func TestConcurrentPrewarmAndBindDiscoverOnce(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := newCatalogManager(t, f)
 	done := make(chan struct{})
@@ -301,6 +307,7 @@ func TestConcurrentPrewarmAndBindDiscoverOnce(t *testing.T) {
 }
 
 func TestPrewarmWithoutNativeOrJournalStartsNothing(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	m := &Manager{options: Options{StateDirectory: f.options.StateDirectory, NodePath: f.options.NodePath, PlaywrightEntry: f.options.PlaywrightEntry}}
 	m.Prewarm(t.Context())

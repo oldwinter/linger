@@ -7,6 +7,7 @@ import (
 )
 
 func TestVoiceEventCursorScopesAndPreservesBigint(t *testing.T) {
+	t.Parallel()
 	for _, position := range []int64{0, 1, 9007199254740993} {
 		cursor := voice.VoiceEventCursor("voice_1", position)
 		actual, err := voice.ParseVoiceEventCursor("voice_1", cursor)

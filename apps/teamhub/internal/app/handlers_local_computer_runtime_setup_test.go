@@ -55,6 +55,7 @@ func (f *fakeRuntimeSetupComputerReader) LocalModels(_ context.Context, _, _, _ 
 }
 
 func TestLocalComputerRuntimeSetupHandlerOwnershipAndValidation(t *testing.T) {
+	t.Parallel()
 	seen := time.Now().UTC().Add(-5 * time.Second)
 	onlineComputer := agentruntimestate.LocalComputer{
 		ComputerID: "computer_1",
@@ -223,6 +224,7 @@ func TestLocalComputerRuntimeSetupHandlerOwnershipAndValidation(t *testing.T) {
 }
 
 func TestWriteLocalComputerRuntimeSetupErrorWhitelistsRedactsAndHandlesCancel(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	app := &App{logger: slog.New(slog.NewTextHandler(&logBuf, nil))}
 

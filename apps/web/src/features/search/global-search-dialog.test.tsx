@@ -37,6 +37,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { GlobalSearchDialog } from "./global-search-dialog";
+import { setGlobalSearchDebounceMsForTest } from "./use-global-search-results";
 import { buildSearchPlaces } from "./global-search-model";
 import {
   readGlobalSearchStore,
@@ -55,6 +56,7 @@ const results = () => within(screen.getByRole("listbox"));
 
 describe("Global search dialog", () => {
   beforeEach(() => {
+    setGlobalSearchDebounceMsForTest(0);
     defineGlobalProperty(window, "localStorage", {
       configurable: true,
       value: createTestStorage(),
@@ -816,7 +818,7 @@ describe("Global search dialog", () => {
     );
     fireEvent.change(input, { target: { value: text } });
     // Let the debounce settle on the query before checking for requests.
-    await act(() => new Promise((resolve) => setTimeout(resolve, 250)));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
     expect(results().getByRole("option", { name: row })).toBeVisible();
     expect(harness.searchMessages).not.toHaveBeenCalled();
     expect(harness.searchDocuments).not.toHaveBeenCalled();
@@ -1170,6 +1172,7 @@ describe("Global search dialog", () => {
   });
 
   it("leaves Delete to the field while it holds text", async () => {
+    setGlobalSearchDebounceMsForTest(null);
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seededStore()));
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });

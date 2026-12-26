@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { memo, type ComponentProps, type ComponentType } from "react";
+import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -43,30 +43,10 @@ import {
   type TruncationPendingMessageLike,
 } from "./truncation-continue-store";
 
-const rowRenderCounts = vi.hoisted(() => new Map<string, number>());
-
-vi.mock("../message-row", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../message-row")>();
-  type RowProps = ComponentProps<typeof actual.MessageRow>;
-  const InnerMessageRow = (
-    actual.MessageRow as unknown as { type: ComponentType<RowProps> }
-  ).type;
-  const InstrumentedMessageRow = memo(function InstrumentedMessageRow(
-    props: RowProps,
-  ) {
-    rowRenderCounts.set(
-      props.message.id,
-      (rowRenderCounts.get(props.message.id) ?? 0) + 1,
-    );
-    return <InnerMessageRow {...props} />;
-  });
-  return {
-    ...actual,
-    MessageRow: InstrumentedMessageRow,
-  };
-});
-
+import { setMessageRowRenderObserverForTest } from "../message-row";
 import { MessageTimeline } from "../message-timeline";
+
+const rowRenderCounts = new Map<string, number>();
 
 const HUMAN_ACTOR = {
   display_name: "Alice",
@@ -202,6 +182,9 @@ describe("truncation-continue-lingerx", () => {
   beforeEach(async () => {
     window.localStorage.clear();
     rowRenderCounts.clear();
+    setMessageRowRenderObserverForTest((messageId) => {
+      rowRenderCounts.set(messageId, (rowRenderCounts.get(messageId) ?? 0) + 1);
+    });
     clearReplyTelemetryVisibility();
     purgeMessageReplyTelemetry();
     purgeTruncationContinueState();
@@ -1014,10 +997,10 @@ describe("truncation-continue-lingerx", () => {
     });
   });
 
-  it("preserves 0 extra MessageRow re-renders on 200 historical rows across 20 live SSE ticks with truncation slot mounted", () => {
+  it("preserves 0 extra MessageRow re-renders on 40 historical rows across 8 live SSE ticks with truncation slot mounted", () => {
     const room = makeRoom({ id: "room-perf-trunc" });
     const historicalMessages: TeamHubMessage[] = Array.from(
-      { length: 200 },
+      { length: 40 },
       (_, index) =>
         makeMessage(
           `hist-${index}`,
@@ -1035,9 +1018,9 @@ describe("truncation-continue-lingerx", () => {
           },
         ),
     );
-    const liveMessage = makeMessage("live-200", AGENT_ACTOR, {
+    const liveMessage = makeMessage("live-40", AGENT_ACTOR, {
       roomId: room.id,
-      roomSeq: 201,
+      roomSeq: 41,
     });
     const allMessages = [...historicalMessages, liveMessage];
     const runStatuses = [
@@ -1107,7 +1090,7 @@ describe("truncation-continue-lingerx", () => {
               },
               decode_ms: tick * 100,
               engine: "llama.cpp",
-              final: tick === 20,
+              final: tick === 8,
               first_item_at_unix_ms: 1200,
               granularity: "delta",
               is_local: true,
@@ -1125,7 +1108,7 @@ describe("truncation-continue-lingerx", () => {
               tool_count: 0,
               tool_error_count: 0,
               tool_total_ms: 0,
-              ...(tick === 20
+              ...(tick === 8
                 ? {
                     truncated_message_id: liveMessage.id,
                     truncated_reason: "max_tokens" as const,
@@ -1183,12 +1166,12 @@ describe("truncation-continue-lingerx", () => {
     };
 
     const view = render(renderTick(1));
-    expect(rowRenderCounts.size).toBe(201);
+    expect(rowRenderCounts.size).toBe(41);
     for (const msg of historicalMessages) {
       expect(rowRenderCounts.get(msg.id)).toBe(1);
     }
 
-    for (let tick = 2; tick <= 20; tick += 1) {
+    for (let tick = 2; tick <= 8; tick += 1) {
       view.rerender(renderTick(tick));
     }
 

@@ -11,6 +11,7 @@ import (
 )
 
 func TestRestartingReservationBlocksWaitPendingUnloadsAndEmptyModelAcquire(t *testing.T) {
+	t.Parallel()
 	const (
 		modelID = "qwen3-restarting"
 		piModel = "localmodels-lib/qwen3-restarting"

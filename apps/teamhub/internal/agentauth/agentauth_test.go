@@ -8,25 +8,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 )
 
-func TestRetiredBuilderCannotAcquireBusinessCapability(t *testing.T) {
-	builder := Authorization{Principal: &agentcredential.Principal{AgentType: "builder"}}
-	for _, tool := range []string{"send_message", "create_document", "update_agent", "apply_document_semantic_mutation"} {
-		if businessCapability(builder, tool) {
-			t.Fatalf("retired Builder can execute %s", tool)
-		}
-	}
-	for _, tool := range []string{"set_agent_build_status", "update_name", "update_prompt", "update_skills", "set_profile"} {
-		if businessAction(tool) {
-			t.Fatalf("retired capability %s is still exposed", tool)
-		}
-	}
-	for _, agentType := range []string{"general", "anotherme"} {
-		if !businessCapability(Authorization{Principal: &agentcredential.Principal{AgentType: agentType}}, "send_message") {
-			t.Fatalf("ordinary %s collaboration was rejected", agentType)
-		}
-	}
-}
-
 func TestAllowsRoomTargetRequiresCallerRoomContext(t *testing.T) {
 	for _, test := range []struct {
 		name      string

@@ -593,6 +593,7 @@ type upgradeDaemonHarness struct {
 	views          *lingercontext.ViewStore
 	storageManager *storagemanager.Service
 	content        *testViewContent
+	contextKeys    []string
 }
 
 func bootUpgradedDaemon(
@@ -682,6 +683,7 @@ func bootUpgradedDaemon(
 	baseEnv := func(kind string, extra map[string]string) map[string]string {
 		env := map[string]string{
 			"PATH":                os.Getenv("PATH"),
+			"GORACE":              "atexit_sleep_ms=0",
 			upgradeFakeRuntimeEnv: kind,
 		}
 		if runtime.GOOS == "windows" {
@@ -774,7 +776,13 @@ func bootUpgradedDaemon(
 
 func (h *upgradeDaemonHarness) shutdown() {
 	h.daemon.WaitForOperations()
-	_, _ = native.StopAllParkedResidents()
+	if len(h.contextKeys) > 0 {
+		for _, k := range h.contextKeys {
+			_, _ = native.StopParkedResidentsForContext(k)
+		}
+	} else {
+		_, _ = native.StopAllParkedResidents()
+	}
 	_ = h.views.Close()
 }
 
@@ -845,11 +853,6 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 		memV2          = "memory refreshed after v0.12.x upgrade\n"
 	)
 
-	agyCtxKeyBytes, _ := json.Marshal([]string{"meta", agyAgentID, "room", "room-central"})
-	agyCtxKey := string(agyCtxKeyBytes)
-	codexCtxKeyBytes, _ := json.Marshal([]string{"meta", codexAgentID, "room", "room-central"})
-	codexCtxKey := string(codexCtxKeyBytes)
-
 	for _, scenario := range []struct {
 		name                    string
 		intermediateV0120Schema bool
@@ -858,6 +861,11 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 		{name: "intermediate_v0120_schema_with_empty_instance_id_rows", intermediateV0120Schema: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			agyCtxKeyBytes, _ := json.Marshal([]string{"meta", agyAgentID, "room", "room-central-" + scenario.name})
+			agyCtxKey := string(agyCtxKeyBytes)
+			codexCtxKeyBytes, _ := json.Marshal([]string{"meta", codexAgentID, "room", "room-central-" + scenario.name})
+			codexCtxKey := string(codexCtxKeyBytes)
 			root := t.TempDir()
 			makeCleanupWritable(t, root)
 			stateDir := filepath.Join(root, "state")
@@ -950,6 +958,7 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 
 			// Boot upgraded daemon #1 (simulates v0.12.x rotation after v0.11.0).
 			h1 := bootUpgradedDaemon(t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID, content, true, "", nil)
+			h1.contextKeys = []string{agyCtxKey, codexCtxKey}
 
 			// Turn 1 (Antigravity): same digest, resume existing v0.11.0 session.
 			agyTurn1 := buildRealOperationStartCommand(
@@ -1073,6 +1082,7 @@ func TestV0110ToV0120UpgradeResumeAntigravityAndCodexE2E(t *testing.T) {
 
 			// Simulate daemon restart / binary rotation and verify Turn 3 works seamlessly.
 			h2 := bootUpgradedDaemon(t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID, content, true, "", nil)
+			h2.contextKeys = []string{agyCtxKey, codexCtxKey}
 			defer h2.shutdown()
 
 			agyTurn3 := buildRealOperationStartCommand(
@@ -1256,6 +1266,7 @@ func TestV0110UpgradeVisibleWorkspaceConfigurationsE2E(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			makeCleanupWritable(t, root)
 			stateDir := filepath.Join(root, "state")
@@ -1270,9 +1281,9 @@ func TestV0110UpgradeVisibleWorkspaceConfigurationsE2E(t *testing.T) {
 			viewsRoot := filepath.Join(stateDir, "context-views")
 			dbPath := filepath.Join(stateDir, "context-views.sqlite")
 
-			legacyCtxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-legacy"})
+			legacyCtxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-legacy-" + tc.name})
 			legacyCtxKey := string(legacyCtxKeyBytes)
-			newCtxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-new-post-upgrade"})
+			newCtxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-new-post-upgrade-" + tc.name})
 			newCtxKey := string(newCtxKeyBytes)
 
 			content := newTestViewContent(t)
@@ -1325,6 +1336,7 @@ func TestV0110UpgradeVisibleWorkspaceConfigurationsE2E(t *testing.T) {
 				t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID,
 				content, tc.enableVisible, defaultVisibleRoot, overrides,
 			)
+			h.contextKeys = []string{legacyCtxKey, newCtxKey}
 			defer h.shutdown()
 
 			// 1. Existing v0.11.0 context MUST stay in original hidden workspace.
@@ -1968,11 +1980,10 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 		legacyNote = "legacy-file-preserved-across-sqlite-busy"
 	)
 
-	ctxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-busy"})
-	ctxKey := string(ctxKeyBytes)
-
-	setupCase := func(t *testing.T) (dbPath, agyWS string, ref json.RawMessage, h *upgradeDaemonHarness) {
+	setupCase := func(t *testing.T, roomSuffix string) (ctxKey, dbPath, agyWS string, ref json.RawMessage, h *upgradeDaemonHarness) {
 		t.Helper()
+		ctxKeyBytes, _ := json.Marshal([]string{"meta", agentID, "room", "room-busy-" + roomSuffix})
+		ctxKey = string(ctxKeyBytes)
 		root := t.TempDir()
 		makeCleanupWritable(t, root)
 		stateDir := filepath.Join(root, "state")
@@ -2008,10 +2019,11 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 			InstanceID:          "",
 		}})
 		h = bootUpgradedDaemon(t, stateDir, homeDir, grantDir, instanceID, runnerID, tenantID, content, true, "", nil)
-		return dbPath, agyWS, ref, h
+		h.contextKeys = []string{ctxKey}
+		return ctxKey, dbPath, agyWS, ref, h
 	}
 
-	makeCmd := func(opID string, ref json.RawMessage, prompt string) protocol.Command {
+	makeCmd := func(ctxKey, opID string, ref json.RawMessage, prompt string) protocol.Command {
 		return buildRealOperationStartCommand(
 			opID, tenantID, runnerID, agentID, "reg-agy", "antigravity",
 			ctxKey, "rt-busy-1", ref,
@@ -2025,7 +2037,8 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 	}
 
 	t.Run("brief_write_lock_retries_and_completes", func(t *testing.T) {
-		dbPath, agyWS, ref, h := setupCase(t)
+		t.Parallel()
+		ctxKey, dbPath, agyWS, ref, h := setupCase(t, "brief")
 		defer h.shutdown()
 
 		blockerDB, err := sqlitedb.Open(dbPath)
@@ -2044,7 +2057,7 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 			close(released)
 		}()
 
-		cmd := makeCmd("op-busy-brief", ref, "resume after brief sqlite lock")
+		cmd := makeCmd(ctxKey, "op-busy-brief", ref, "resume after brief sqlite lock")
 		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd); err != nil {
 			t.Fatalf("handleOperationStart: %v", err)
 		}
@@ -2069,7 +2082,8 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 	})
 
 	t.Run("context_deadline_during_write_lock_not_misclassified_as_conflict", func(t *testing.T) {
-		dbPath, _, ref, h := setupCase(t)
+		t.Parallel()
+		ctxKey, dbPath, _, ref, h := setupCase(t, "deadline")
 		defer h.shutdown()
 
 		blockerDB, err := sqlitedb.Open(dbPath)
@@ -2085,7 +2099,7 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 
 		shortCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
-		cmd1 := makeCmd("op-busy-deadline", ref, "deadline while locked")
+		cmd1 := makeCmd(ctxKey, "op-busy-deadline", ref, "deadline while locked")
 		snapDone := make(chan struct {
 			elapsed time.Duration
 			err     error
@@ -2136,7 +2150,7 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 		if err := blockerTx.Rollback(); err != nil {
 			t.Fatalf("release blocker lock: %v", err)
 		}
-		cmd2 := makeCmd("op-busy-after-deadline-unlock", ref, "resume after unlock")
+		cmd2 := makeCmd(ctxKey, "op-busy-after-deadline-unlock", ref, "resume after unlock")
 		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd2); err != nil {
 			t.Fatalf("handleOperationStart(after unlock): %v", err)
 		}
@@ -2146,7 +2160,8 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 	})
 
 	t.Run("sustained_write_lock_exhausted_returns_retryable_non_conflict_then_recovers", func(t *testing.T) {
-		dbPath, _, ref, h := setupCase(t)
+		t.Parallel()
+		ctxKey, dbPath, _, ref, h := setupCase(t, "exhausted")
 		defer h.shutdown()
 
 		blockerDB, err := sqlitedb.Open(dbPath)
@@ -2160,7 +2175,7 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 		}
 		defer func() { _ = blockerTx.Rollback() }()
 
-		cmd1 := makeCmd("op-busy-exhausted", ref, "exhaust sqlite busy")
+		cmd1 := makeCmd(ctxKey, "op-busy-exhausted", ref, "exhaust sqlite busy")
 		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd1); err != nil {
 			t.Fatalf("handleOperationStart(locked): %v", err)
 		}
@@ -2187,7 +2202,7 @@ func TestV0110UpgradeAdoptionSQLiteBusyE2E(t *testing.T) {
 		if err := blockerTx.Rollback(); err != nil {
 			t.Fatalf("release blocker lock: %v", err)
 		}
-		cmd2 := makeCmd("op-busy-after-exhausted-unlock", ref, "resume after sustained lock clears")
+		cmd2 := makeCmd(ctxKey, "op-busy-after-exhausted-unlock", ref, "resume after sustained lock clears")
 		if err := h.daemon.handleOperationStart(t.Context(), h.stream, cmd2); err != nil {
 			t.Fatalf("handleOperationStart(unlocked): %v", err)
 		}

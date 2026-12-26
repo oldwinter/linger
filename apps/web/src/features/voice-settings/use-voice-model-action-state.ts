@@ -7,6 +7,28 @@ import {
 } from "react";
 
 const VOICE_MODEL_DOWNLOAD_POLL_MS = 1_500;
+let voiceModelDownloadPollMsForTest: number | null = null;
+
+export function getVoiceModelDownloadPollMs(
+  defaultMs = VOICE_MODEL_DOWNLOAD_POLL_MS,
+): number {
+  return import.meta.env.MODE === "test" &&
+    voiceModelDownloadPollMsForTest !== null
+    ? voiceModelDownloadPollMsForTest
+    : defaultMs;
+}
+
+export function setVoiceModelDownloadPollMsForTest(ms: number | null): void {
+  voiceModelDownloadPollMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    voiceModelDownloadPollMsForTest = null;
+  });
+}
 // A Computer that accepted an action but never reports its effect stops
 // holding the row's pending state after this long.
 const VOICE_MODEL_UNREPORTED_ACTION_LIMIT_MS = 60_000;
@@ -287,10 +309,15 @@ export function useVoiceModelActionState<
   function pollInterval(
     view: VoiceModelLibraryView | undefined,
   ): number | false {
+    const intervalMs =
+      import.meta.env.MODE === "test" &&
+      voiceModelDownloadPollMsForTest !== null
+        ? voiceModelDownloadPollMsForTest
+        : VOICE_MODEL_DOWNLOAD_POLL_MS;
     if (
       unreportedVoiceModelActions(acceptedByModel, computerId, view).length > 0
     ) {
-      return VOICE_MODEL_DOWNLOAD_POLL_MS;
+      return intervalMs;
     }
     if (
       Array.isArray(view?.models) &&
@@ -298,7 +325,7 @@ export function useVoiceModelActionState<
         (model) => model?.state === "downloading" || model?.state === "loading",
       )
     ) {
-      return VOICE_MODEL_DOWNLOAD_POLL_MS;
+      return intervalMs;
     }
     return false;
   }

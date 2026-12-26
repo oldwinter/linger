@@ -17,6 +17,7 @@ import (
 )
 
 func TestRegisterExternalChannelsTunnelOptionalLifecycle(t *testing.T) {
+	t.Parallel()
 	t.Run("unset config is clean no-op", func(t *testing.T) {
 		a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 		if err := a.registerExternalChannels(config.Default()); err != nil {
@@ -86,6 +87,7 @@ func TestRegisterExternalChannelsTunnelOptionalLifecycle(t *testing.T) {
 }
 
 func TestInboundWebhookAndExternalChannelEnforceMaxBytesReader413(t *testing.T) {
+	t.Parallel()
 	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	t.Run("inbound webhook rejects body over 1 MiB with 413", func(t *testing.T) {

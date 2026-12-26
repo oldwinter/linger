@@ -14,6 +14,7 @@ import (
 )
 
 func TestStorePinnedWidgetsRAMOnlyAndHostReset(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

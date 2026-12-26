@@ -16,6 +16,7 @@ import (
 )
 
 func TestImmutableContentHeadersRequireRevalidation(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	app := &App{}
@@ -31,6 +32,7 @@ func TestImmutableContentHeadersRequireRevalidation(t *testing.T) {
 }
 
 func TestImmutableContentIfNoneMatch(t *testing.T) {
+	t.Parallel()
 	store, err := artifactstore.NewLocalStore(t.TempDir(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +86,7 @@ func TestImmutableContentIfNoneMatch(t *testing.T) {
 }
 
 func TestNonImmutableContentWritersIgnoreIfNoneMatch(t *testing.T) {
+	t.Parallel()
 	store, err := artifactstore.NewLocalStore(t.TempDir(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +134,7 @@ func TestNonImmutableContentWritersIgnoreIfNoneMatch(t *testing.T) {
 }
 
 func TestImmutableContentRoutesRequireSessionBeforeRevalidation(t *testing.T) {
+	t.Parallel()
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.CookieName = "teamhub_session"
 	})}
@@ -152,6 +156,7 @@ func TestImmutableContentRoutesRequireSessionBeforeRevalidation(t *testing.T) {
 }
 
 func TestLatestContentHeadersDisableBrowserReuse(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	app := &App{}
@@ -170,6 +175,7 @@ func TestLatestContentHeadersDisableBrowserReuse(t *testing.T) {
 }
 
 func TestLatestContentCacheHeadersApplyToUnavailableResponses(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	writeLatestContentCacheHeaders(context)
@@ -180,6 +186,7 @@ func TestLatestContentCacheHeadersApplyToUnavailableResponses(t *testing.T) {
 }
 
 func TestParseArtifactByteRange(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		header string
@@ -213,6 +220,7 @@ func TestParseArtifactByteRange(t *testing.T) {
 }
 
 func TestImmutableContentDisposition(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		filename  string
@@ -239,6 +247,7 @@ func TestImmutableContentDisposition(t *testing.T) {
 }
 
 func TestImmutableContentDispositionSupportsASCIIAndUTF8RFC5987(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name             string
 		filename         string
@@ -298,6 +307,7 @@ func TestImmutableContentDispositionSupportsASCIIAndUTF8RFC5987(t *testing.T) {
 }
 
 func TestImmutableContentDispositionAdversarialFilenames(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name             string
 		filename         string
@@ -415,6 +425,7 @@ func TestImmutableContentDispositionAdversarialFilenames(t *testing.T) {
 }
 
 func TestASCIIDispositionFallbackEdgeCases(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		filename string
 		want     string

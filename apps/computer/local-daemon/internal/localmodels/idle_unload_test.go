@@ -42,7 +42,7 @@ func newIdleTestLibrary(t *testing.T, fake *fakeTool, record *recorder, clock *t
 	t.Helper()
 	library := New(Options{
 		Tool:              &fake.tool,
-		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -57,6 +57,7 @@ func newIdleTestLibrary(t *testing.T, fake *fakeTool, record *recorder, clock *t
 }
 
 func TestIdleSweeperUnloadsIdleModelAfterTTL(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
@@ -95,6 +96,7 @@ func TestIdleSweeperUnloadsIdleModelAfterTTL(t *testing.T) {
 }
 
 func TestIdleSweeperRespectsActiveLeaseAndUpdatesLastUsedOnRelease(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
@@ -135,6 +137,7 @@ func TestIdleSweeperRespectsActiveLeaseAndUpdatesLastUsedOnRelease(t *testing.T)
 }
 
 func TestIdleSweeperKeepsLoadedModelsLeasedByCallsThatNameNoModel(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
@@ -166,6 +169,7 @@ func TestIdleSweeperKeepsLoadedModelsLeasedByCallsThatNameNoModel(t *testing.T) 
 }
 
 func TestIdleSweeperDisabledWhenTTLIsNegative(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	record := &recorder{}
@@ -181,6 +185,7 @@ func TestIdleSweeperDisabledWhenTTLIsNegative(t *testing.T) {
 }
 
 func TestIdleSweeperDisabledByDefaultWhenTTLIsZero(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	record := &recorder{}
@@ -196,6 +201,7 @@ func TestIdleSweeperDisabledByDefaultWhenTTLIsZero(t *testing.T) {
 }
 
 func TestIdleUnloadRaceEnsureLoadedWaitsAndReloads(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
@@ -272,6 +278,7 @@ func TestIdleUnloadRaceEnsureLoadedWaitsAndReloads(t *testing.T) {
 }
 
 func TestIdleSweeperSkipsWhenEnsureTurnIsHeld(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 	record := &recorder{}
@@ -443,6 +450,7 @@ func TestIdleUnloadFailureLogsRedactedDetail(t *testing.T) {
 }
 
 func TestStandbyAndLoadedHealthyChecksNeverWakeModel(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	record := &recorder{}

@@ -42,6 +42,7 @@ func propNativeRandomCase(rt *rapid.T, s string) string {
 
 // Regression property test for commit 499eec1fe (pi-dynamic-external-mcp-deferral-go).
 func TestPropertyPiDynamicExternalMCPDeferral_499eec1fe(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		ctxWindow := rapid.OneOf(
 			rapid.SampledFrom([]int{-100000, -1, 0, 1, 16384, 32768, 65535, 65536, 65537, 131072, 1000000}),
@@ -89,6 +90,7 @@ func TestPropertyPiDynamicExternalMCPDeferral_499eec1fe(t *testing.T) {
 
 // Regression property test for commit c6e754f81 (codex-model-session-thread-lru-and-ttl-eviction).
 func TestPropertyCodexModelSessionThreadLRUAndTTLEviction_c6e754f81(t *testing.T) {
+	t.Parallel()
 	t.Run("eviction_state_machine", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			idleSecs := rapid.SampledFrom([]int{0, 1, 5, 10, 30}).Draw(rt, "idle_secs")
@@ -333,6 +335,7 @@ func propAssertSessionMutexUnlocked(sessions *CodexModelSessions, lockHeldErr *a
 
 // Regression property test for commit c6e754f81 (codex-model-session-startup-coalescing-and-orphan-reap).
 func TestPropertyCodexModelSessionStartupCoalescingAndOrphanReap_c6e754f81(t *testing.T) {
+	t.Parallel()
 	t.Run("arm_idle_locked_guards_and_identity", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			hasServer := rapid.Bool().Draw(rt, "has_server")
@@ -412,10 +415,14 @@ func TestPropertyCodexModelSessionStartupCoalescingAndOrphanReap_c6e754f81(t *te
 					}
 
 					// Wait for all waiters to cancel startCtx, then proceed.
+					// Check startCtx.Err() even if releaseStart wins a simultaneous select.
 					select {
 					case <-startCtx.Done():
 						startCtxDone.Store(true)
 					case <-releaseStart:
+						if startCtx.Err() != nil {
+							startCtxDone.Store(true)
+						}
 					}
 
 					if !lateReturnServer {
@@ -575,6 +582,7 @@ func TestPropertyCodexModelSessionStartupCoalescingAndOrphanReap_c6e754f81(t *te
 
 // Regression property test for commit 0f837f74c (byor-acp-turn-emit-close-race).
 func TestPropertyBYORACPTurnEmitCloseRace_0f837f74c(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		emitters := rapid.IntRange(2, 6).Draw(rt, "emitters")
 		eventsPerEmitter := rapid.IntRange(2, 12).Draw(rt, "events_per_emitter")
@@ -669,6 +677,7 @@ func (w *propLineSignalingWriter) Write(p []byte) (int, error) {
 
 // Regression property test for commit 0f837f74c (byor-acp-frame-conn-data-race).
 func TestPropertyBYORACPFrameConnDataRace_0f837f74c(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -983,6 +992,7 @@ func TestPropertyBYORACPProcessTreeStopConfirmationAndTempGuard_0f837f74c(t *tes
 
 // Regression property test for commit bdee29b37 (byor-acp-safe-launch-args-and-sweep-rejection).
 func TestPropertyBYORACPSafeLaunchArgsAndSweepRejection_bdee29b37(t *testing.T) {
+	t.Parallel()
 	// Universal BYORSpecs invariant: no BYORSpec includes "agent" in FallbackPrograms.
 	for _, spec := range BYORSpecs {
 		for _, fb := range spec.FallbackPrograms {
@@ -1049,6 +1059,7 @@ func TestPropertyBYORACPSafeLaunchArgsAndSweepRejection_bdee29b37(t *testing.T) 
 
 // Regression property test for commit f2202d0d6 (daemon-codex-read-only-sweep-sandbox-args).
 func TestPropertyCodexReadOnlySweepSandboxArgs_f2202d0d6(t *testing.T) {
+	t.Parallel()
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	adversarialOverrides := [][]string{
 		{"--config", `sandbox_mode="danger-full-access"`},
@@ -1136,6 +1147,7 @@ func TestPropertyCodexReadOnlySweepSandboxArgs_f2202d0d6(t *testing.T) {
 
 // Regression property test for commit f2202d0d6 (daemon-codex-read-only-sweep-binding-fingerprint).
 func TestPropertyCodexReadOnlySweepBindingFingerprint_f2202d0d6(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		home := rapid.StringMatching(`/[a-z0-9/_-]{1,20}`).Draw(rt, "home")
 		configDigest := rapid.StringMatching(`[a-f0-9]{0,32}`).Draw(rt, "config_digest")
@@ -1200,6 +1212,7 @@ func TestPropertyCodexReadOnlySweepBindingFingerprint_f2202d0d6(t *testing.T) {
 
 // Regression property test for commit f2202d0d6 (daemon-codex-resident-read-only-sweep-mismatch).
 func TestPropertyCodexResidentReadOnlySweepMismatch_f2202d0d6(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		procSweep := rapid.Bool().Draw(rt, "proc_sweep")
 		hookNil := rapid.Bool().Draw(rt, "hook_nil")
@@ -1498,6 +1511,7 @@ func TestPropertyAntigravityPreToolUseFailClosedHookChain_bdee29b37(t *testing.T
 
 // Regression property test for commit bdee29b37 (antigravity-read-only-sweep-pretooluse-gate).
 func TestPropertyAntigravityReadOnlySweepPreToolUseGate_bdee29b37(t *testing.T) {
+	t.Parallel()
 	wsDir := t.TempDir()
 	outsideDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("ok\n"), 0o600); err != nil {

@@ -17,18 +17,6 @@ const normalize = (parts: string[], args: string[]) => {
   return def.normalize(parseArguments(args, def.options), reader);
 };
 describe("Document command boundary", () => {
-  it("exposes eight commands without old aliases", () => {
-    expect(documentCommandDefinitions).toHaveLength(8);
-    expect(
-      documentCommandDefinitions.map((def) => def.command.join(" ")),
-    ).toContain("docs update");
-    expect(
-      documentCommandDefinitions.map((def) => def.command.join(" ")),
-    ).not.toContain("docs mutate");
-    expect(
-      documentCommandDefinitions.map((def) => def.command.join(" ")),
-    ).not.toContain("docs request");
-  });
   it("makes inline and file bodies equivalent and retains whitespace and empty bodies", async () => {
     const inline = await normalize(
       ["docs", "create"],

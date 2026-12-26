@@ -11,6 +11,7 @@ import (
 )
 
 func TestHostUpdateRelaySparseNativeForm(t *testing.T) {
+	t.Parallel()
 	// Match the native editor exactly. Its two fields do not include a key or route.
 	for _, step := range []struct{ name, initial, payload, manual string }{
 		{"edit", "wss://manual.invalid", `{"host_id":"paired","relay_url":"wss://other.invalid"}`, "wss://other.invalid"},
@@ -70,6 +71,7 @@ func TestHostUpdateRelaySparseNativeForm(t *testing.T) {
 }
 
 func TestHostUpdateRelayExplicitFields(t *testing.T) {
+	t.Parallel()
 	rt := startCompanionTestRuntime(t, StartConfig{DataDir: t.TempDir()}, newFakeHostBridge())
 	defer rt.Stop()
 	host := config.HostProfile{ID: "paired", PrimaryURL: "https://desktop.invalid", Mode: config.HostModeCompanion}
@@ -137,6 +139,7 @@ func TestHostUpdateRelayExplicitFields(t *testing.T) {
 }
 
 func TestHostUpdateRelayRetiredCache(t *testing.T) {
+	t.Parallel()
 	rt := startCompanionTestRuntime(t, StartConfig{DataDir: t.TempDir()}, newFakeHostBridge())
 	defer rt.Stop()
 	legacy := config.HostProfile{

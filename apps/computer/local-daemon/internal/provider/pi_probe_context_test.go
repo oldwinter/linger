@@ -36,12 +36,13 @@ done
 	for _, stage := range []string{"catalog", "auth"} {
 		for _, kind := range []string{"deadline", "cancel"} {
 			t.Run(stage+"/"+kind, func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				ctx, cancel := context.WithCancelCause(t.Context())
 				defer cancel(nil)
 				done := make(chan runtimeProbeOutcome, 1)
 				go func() {
-					done <- probePiAuthentication(ctx, program, map[string]string{"HOME": root, "PATH": root, "FIXTURE_STAGE": stage}, time.Second, probeOptions{})
+					done <- probePiAuthentication(ctx, program, map[string]string{"HOME": root, "PATH": root, "FIXTURE_STAGE": stage}, 250*time.Millisecond, probeOptions{})
 				}()
 				var encoded []byte
 				deadline := time.Now().Add(3 * time.Second)

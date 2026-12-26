@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,18 +66,31 @@ func testValidSponsorAuth() agentauth.Authorization {
 	}
 }
 
+var (
+	highPixelPNGOnce    sync.Once
+	highPixelPNGDataURL string
+	highPixelPNGErr     error
+)
+
 func testHighPixelPNGDataURL(t *testing.T) string {
 	t.Helper()
-	// 4096x4096 paletted PNG compresses to a few dozen KiB while representing
-	// the maximum 16M-pixel canvas accepted by NormalizeUploadedAgentAvatarImage.
-	palette := color.Palette{color.NRGBA{R: 38, G: 138, B: 146, A: 255}}
-	img := image.NewPaletted(image.Rect(0, 0, agentAvatarMaxDimension, agentAvatarMaxDimension), palette)
-	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&buf, img); err != nil {
-		t.Fatalf("encode 4096x4096 png: %v", err)
+	highPixelPNGOnce.Do(func() {
+		// 4096x4096 paletted PNG compresses to a few dozen KiB while representing
+		// the maximum 16M-pixel canvas accepted by NormalizeUploadedAgentAvatarImage.
+		palette := color.Palette{color.NRGBA{R: 38, G: 138, B: 146, A: 255}}
+		img := image.NewPaletted(image.Rect(0, 0, agentAvatarMaxDimension, agentAvatarMaxDimension), palette)
+		var buf bytes.Buffer
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(&buf, img); err != nil {
+			highPixelPNGErr = err
+			return
+		}
+		highPixelPNGDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	})
+	if highPixelPNGErr != nil {
+		t.Fatalf("encode 4096x4096 png: %v", highPixelPNGErr)
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	return highPixelPNGDataURL
 }
 
 func testTransparentPNGDataURL(t *testing.T) string {

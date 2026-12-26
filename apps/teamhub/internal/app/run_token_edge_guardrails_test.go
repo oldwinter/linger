@@ -15,6 +15,7 @@ import (
 )
 
 func TestPostConnectorCardBlockedDuringReadOnlySweep(t *testing.T) {
+	t.Parallel()
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{
@@ -55,6 +56,7 @@ func TestPostConnectorCardBlockedDuringReadOnlySweep(t *testing.T) {
 }
 
 func TestConnectAgentWebBackendBlockedDuringReadOnlySweep(t *testing.T) {
+	t.Parallel()
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{
@@ -90,6 +92,7 @@ func TestConnectAgentWebBackendBlockedDuringReadOnlySweep(t *testing.T) {
 }
 
 func TestWriteAgentRoutineErrorMapsPolicyForbiddenTo403(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -119,6 +122,7 @@ func TestWriteAgentRoutineErrorMapsPolicyForbiddenTo403(t *testing.T) {
 }
 
 func TestCreateLookAroundSuggestionBlockedInExternalNonOwnerContext(t *testing.T) {
+	t.Parallel()
 	app := &App{
 		agentAuth: stubConnectorAuthorizer{
 			auth: agentauth.Authorization{

@@ -302,15 +302,12 @@ func (r *sizedJSONReader) Read(p []byte) (int, error) {
 func TestPropertyModelCallResponseSizeCap(t *testing.T) {
 	t.Parallel()
 
-	rapid.Check(t, func(t *rapid.T) {
-		sizeBucket := rapid.IntRange(0, 19).Draw(t, "size_bucket")
-		isOversized := sizeBucket < 3
-		useStructured := rapid.Bool().Draw(t, "structured")
-		statusCode := http.StatusOK
-		if isOversized && rapid.Bool().Draw(t, "error_status") {
-			statusCode = rapid.SampledFrom([]int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusInternalServerError}).Draw(t, "status")
-		}
-
+	type testFailer interface {
+		Helper()
+		Fatalf(format string, args ...any)
+	}
+	checkModelCallSize := func(tb testFailer, targetSize int, isOversized, useStructured bool, statusCode int) {
+		tb.Helper()
 		var prefix, suffix string
 		if useStructured {
 			prefix = `{"model":"m","output":{"v":"`
@@ -319,19 +316,7 @@ func TestPropertyModelCallResponseSizeCap(t *testing.T) {
 			prefix = `{"model":"m","text":"`
 			suffix = `"}`
 		}
-		overhead := len(prefix) + len(suffix)
-
-		var targetSize int
-		if isOversized {
-			extra := rapid.IntRange(1, 65536).Draw(t, "extra_bytes")
-			targetSize = maxModelCallResponseBytes + extra
-		} else if sizeBucket == 3 {
-			// Exercise the exact 4 MiB upper boundary without dominating race-detector time.
-			targetSize = maxModelCallResponseBytes - rapid.IntRange(0, 64).Draw(t, "below_boundary")
-		} else {
-			targetSize = overhead + rapid.IntRange(1, 4096).Draw(t, "small_fill")
-		}
-		fillCount := targetSize - overhead
+		fillCount := targetSize - (len(prefix) + len(suffix))
 		reader := &sizedJSONReader{prefix: prefix, fillCount: fillCount, suffix: suffix}
 
 		httpClient := &http.Client{
@@ -346,7 +331,7 @@ func TestPropertyModelCallResponseSizeCap(t *testing.T) {
 		}
 		api, err := NewAgentManagementClient("http://agent.test", "service-token", httpClient)
 		if err != nil {
-			t.Fatalf("NewAgentManagementClient failed: %v", err)
+			tb.Fatalf("NewAgentManagementClient failed: %v", err)
 		}
 		client := &ModelCallClient{api: api}
 		req := ModelCallRequest{Kind: KindProfile, Key: "profile:cap-prop", Input: "hello"}
@@ -355,28 +340,28 @@ func TestPropertyModelCallResponseSizeCap(t *testing.T) {
 			out, model, callErr := client.Structured(context.Background(), req, "res", json.RawMessage(`{"type":"object"}`))
 			if isOversized {
 				if callErr == nil || !strings.Contains(callErr.Error(), "exceeded") {
-					t.Fatalf("oversized Structured (len=%d, status=%d) err=%v, want explicit size-exceeded error", targetSize, statusCode, callErr)
+					tb.Fatalf("oversized Structured (len=%d, status=%d) err=%v, want explicit size-exceeded error", targetSize, statusCode, callErr)
 				}
 				if errors.Is(callErr, ErrModelCallNoAnswer) {
-					t.Fatalf("oversized Structured silently fell through to ErrModelCallNoAnswer: %v", callErr)
+					tb.Fatalf("oversized Structured silently fell through to ErrModelCallNoAnswer: %v", callErr)
 				}
 				var statusErr *ModelCallStatusError
 				if errors.As(callErr, &statusErr) {
-					t.Fatalf("oversized Structured returned ModelCallStatusError instead of size cap error: %v", callErr)
+					tb.Fatalf("oversized Structured returned ModelCallStatusError instead of size cap error: %v", callErr)
 				}
 				if reader.bytesRead > maxModelCallResponseBytes+1 {
-					t.Fatalf("read %d bytes from oversized body, want <= %d", reader.bytesRead, maxModelCallResponseBytes+1)
+					tb.Fatalf("read %d bytes from oversized body, want <= %d", reader.bytesRead, maxModelCallResponseBytes+1)
 				}
 				return
 			}
 			if callErr != nil || model != "m" {
-				t.Fatalf("within-cap Structured (len=%d) failed: model=%q err=%v", targetSize, model, callErr)
+				tb.Fatalf("within-cap Structured (len=%d) failed: model=%q err=%v", targetSize, model, callErr)
 			}
 			var decoded struct {
 				V string `json:"v"`
 			}
 			if err := json.Unmarshal(out, &decoded); err != nil || len(decoded.V) != fillCount {
-				t.Fatalf("within-cap Structured decoded len=%d want %d (err=%v)", len(decoded.V), fillCount, err)
+				tb.Fatalf("within-cap Structured decoded len=%d want %d (err=%v)", len(decoded.V), fillCount, err)
 			}
 			return
 		}
@@ -384,22 +369,56 @@ func TestPropertyModelCallResponseSizeCap(t *testing.T) {
 		text, model, callErr := client.Text(context.Background(), req)
 		if isOversized {
 			if callErr == nil || !strings.Contains(callErr.Error(), "exceeded") {
-				t.Fatalf("oversized Text (len=%d, status=%d) err=%v, want explicit size-exceeded error", targetSize, statusCode, callErr)
+				tb.Fatalf("oversized Text (len=%d, status=%d) err=%v, want explicit size-exceeded error", targetSize, statusCode, callErr)
 			}
 			if errors.Is(callErr, ErrModelCallNoAnswer) {
-				t.Fatalf("oversized Text silently fell through to ErrModelCallNoAnswer: %v", callErr)
+				tb.Fatalf("oversized Text silently fell through to ErrModelCallNoAnswer: %v", callErr)
 			}
 			var statusErr *ModelCallStatusError
 			if errors.As(callErr, &statusErr) {
-				t.Fatalf("oversized Text returned ModelCallStatusError instead of size cap error: %v", callErr)
+				tb.Fatalf("oversized Text returned ModelCallStatusError instead of size cap error: %v", callErr)
 			}
 			if reader.bytesRead > maxModelCallResponseBytes+1 {
-				t.Fatalf("read %d bytes from oversized body, want <= %d", reader.bytesRead, maxModelCallResponseBytes+1)
+				tb.Fatalf("read %d bytes from oversized body, want <= %d", reader.bytesRead, maxModelCallResponseBytes+1)
 			}
 			return
 		}
 		if callErr != nil || model != "m" || len(text) != fillCount {
-			t.Fatalf("within-cap Text (len=%d) = (len=%d, model=%q, err=%v), want fill=%d", targetSize, len(text), model, callErr, fillCount)
+			tb.Fatalf("within-cap Text (len=%d) = (len=%d, model=%q, err=%v), want fill=%d", targetSize, len(text), model, callErr, fillCount)
 		}
+	}
+
+	// Exercise the exact 4 MiB cap boundary and oversize error paths in parallel
+	// instead of streaming 4 MiB ~20x serially inside rapid.Check under -race.
+	t.Run("exact_4mib_boundary_and_oversize", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name          string
+			targetSize    int
+			isOversized   bool
+			useStructured bool
+			statusCode    int
+		}{
+			{"structured_at_cap", maxModelCallResponseBytes, false, true, http.StatusOK},
+			{"text_at_cap", maxModelCallResponseBytes, false, false, http.StatusOK},
+			{"structured_over_200", maxModelCallResponseBytes + 1, true, true, http.StatusOK},
+			{"structured_over_502", maxModelCallResponseBytes + 4096, true, true, http.StatusBadGateway},
+			{"text_over_200", maxModelCallResponseBytes + 1, true, false, http.StatusOK},
+			{"text_over_503", maxModelCallResponseBytes + 4096, true, false, http.StatusServiceUnavailable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				checkModelCallSize(t, tc.targetSize, tc.isOversized, tc.useStructured, tc.statusCode)
+			})
+		}
+	})
+
+	t.Run("within_cap_property", func(t *testing.T) {
+		t.Parallel()
+		rapid.Check(t, func(rt *rapid.T) {
+			useStructured := rapid.Bool().Draw(rt, "structured")
+			targetSize := 64 + rapid.IntRange(1, 4096).Draw(rt, "small_fill")
+			checkModelCallSize(rt, targetSize, false, useStructured, http.StatusOK)
+		})
 	})
 }

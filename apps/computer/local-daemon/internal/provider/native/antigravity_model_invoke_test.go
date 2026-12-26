@@ -35,6 +35,7 @@ func seedFakeAntigravityHome(t *testing.T, base string) string {
 }
 
 func TestAntigravityOutputLimitLogs(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ stage, wire, field string }{
 		{"frame", "private-reply" + strings.Repeat("x", modelStreamMaxLineBytes), "max_bytes=4194304"},
 		{"stream", `{"event":"step_update","step_update":{"text_delta":"private-reply"}}`, "max_output_chars=4"},
@@ -51,6 +52,7 @@ func TestAntigravityOutputLimitLogs(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelIsolatedWithoutJSONSchema(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +149,7 @@ func TestInvokeAntigravityModelIsolatedWithoutJSONSchema(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelHookDeniesAllTools(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -178,6 +181,7 @@ func TestInvokeAntigravityModelHookDeniesAllTools(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +410,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 }
 
 func TestAntigravityPrintEffortNormalization(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"":        "",
 		"none":    "low",
@@ -454,6 +459,7 @@ func readAgyPrintRecords(t *testing.T, path string) []agyPrintRecord {
 }
 
 func TestAntigravityProbeHomeCaseInsensitiveLookup(t *testing.T) {
+	t.Parallel()
 	wantWin := filepath.Join(`C:\Users\Alice`, ".gemini", "antigravity-cli")
 	if got := localworkspace.AntigravityUserAppDataDir(map[string]string{"UserProfile": `  C:\Users\Alice  `}); got != wantWin {
 		t.Fatalf("UserProfile = %q, want %q", got, wantWin)
@@ -537,6 +543,7 @@ func TestInvokeAntigravityModelUnconfirmedRetainsTempAndUnlocksOnStop(t *testing
 }
 
 func TestAntigravityPrintErrorFailureClassifiesStructuredRPCAndHTTP(t *testing.T) {
+	t.Parallel()
 	code, _, diag := antigravityPrintErrorFailure(
 		"rpc error: code = ResourceExhausted desc = HTTP 429 quota exceeded",
 		"",
@@ -554,6 +561,7 @@ func TestAntigravityPrintErrorFailureClassifiesStructuredRPCAndHTTP(t *testing.T
 }
 
 func TestReadAntigravityTurnStreamStepsUsageDedupAndCircuitBreaker(t *testing.T) {
+	t.Parallel()
 	t.Run("normal_single_turn_and_empty_step_type_frames", func(t *testing.T) {
 		wire := strings.Join([]string{
 			`{"event":"step_update","step_update":{"text_delta":"pre-"}}`,
@@ -845,6 +853,7 @@ func TestReadAntigravityTurnStreamStepsUsageDedupAndCircuitBreaker(t *testing.T)
 }
 
 func TestReconcileAntigravityUsage(t *testing.T) {
+	t.Parallel()
 	stepSum := antigravityPrintUsage{InputTokens: 130, OutputTokens: 35, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
 	underReported := antigravityPrintUsage{InputTokens: 30, OutputTokens: 15, ThinkingTokens: 3, CacheReadTokens: 110}
 	higherReported := antigravityPrintUsage{InputTokens: 200, OutputTokens: 40, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
@@ -876,6 +885,7 @@ func TestReconcileAntigravityUsage(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

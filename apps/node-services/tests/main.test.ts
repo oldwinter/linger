@@ -1,6 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
-const lifecycleState = vi.hoisted(() => ({
+const lifecycleState = {
   controller: new AbortController(),
   close: undefined as (() => Promise<void>) | undefined,
   events: [] as string[],
@@ -9,64 +17,77 @@ const lifecycleState = vi.hoisted(() => ({
   startAgent: vi.fn(),
   startVoice: vi.fn(),
   startDocument: vi.fn(),
-}));
+};
 
-vi.mock("../src/process-lifecycle.js", () => ({
-  SHUTDOWN_TIMEOUT_MS: 1_000,
-  runServiceProcess: async (
-    start: (control: {
-      signal: AbortSignal;
-      progress: () => void;
-      onExit: () => void;
-    }) => Promise<{ close(): Promise<void> }>,
-  ) => {
-    const running = await start({
-      signal: lifecycleState.controller.signal,
-      progress: () => undefined,
-      onExit: () => undefined,
-    });
-    lifecycleState.close = running.close;
-  },
-}));
+let main: typeof import("../src/main.js").main;
+let readHttpAddress: typeof import("../src/main.js").readHttpAddress;
+let selectRoles: typeof import("../src/main.js").selectRoles;
 
-vi.mock("../src/http-host.js", () => ({
-  startHttpHost: async () => ({
-    url: "http://127.0.0.1:0",
-    finishStartup: () => lifecycleState.events.push("http:finishStartup"),
-    close: async () => {
-      lifecycleState.events.push("http:close");
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../src/process-lifecycle.js", () => ({
+    SHUTDOWN_TIMEOUT_MS: 1_000,
+    runServiceProcess: async (
+      start: (control: {
+        signal: AbortSignal;
+        progress: () => void;
+        onExit: () => void;
+      }) => Promise<{ close(): Promise<void> }>,
+    ) => {
+      const running = await start({
+        signal: lifecycleState.controller.signal,
+        progress: () => undefined,
+        onExit: () => undefined,
+      });
+      lifecycleState.close = running.close;
     },
-  }),
-}));
+  }));
+  vi.doMock("../src/http-host.js", () => ({
+    startHttpHost: async () => ({
+      url: "http://127.0.0.1:0",
+      finishStartup: () => lifecycleState.events.push("http:finishStartup"),
+      close: async () => {
+        lifecycleState.events.push("http:close");
+      },
+    }),
+  }));
+  vi.doMock("../src/model-packages.js", () => ({
+    pruneModelPackages: async () => [],
+  }));
+  vi.doMock("../src/memory/main.js", () => ({
+    startMemoryService: (...args: unknown[]) =>
+      lifecycleState.startMemory(...args),
+  }));
+  vi.doMock("../src/llm-wiki/service.js", () => ({
+    startLlmWikiService: (...args: unknown[]) =>
+      lifecycleState.startLlmWiki(...args),
+  }));
+  vi.doMock("../src/agent/main.js", () => ({
+    startAgentService: (...args: unknown[]) =>
+      lifecycleState.startAgent(...args),
+  }));
+  vi.doMock("../src/voice/service.js", () => ({
+    startVoiceService: (...args: unknown[]) =>
+      lifecycleState.startVoice(...args),
+  }));
+  vi.doMock("../src/document/main.js", () => ({
+    startDocumentService: (...args: unknown[]) =>
+      lifecycleState.startDocument(...args),
+  }));
+  ({ main, readHttpAddress, selectRoles } = await import("../src/main.js"));
+});
 
-vi.mock("../src/model-packages.js", () => ({
-  pruneModelPackages: async () => [],
-}));
-
-vi.mock("../src/memory/main.js", () => ({
-  startMemoryService: (...args: unknown[]) =>
-    lifecycleState.startMemory(...args),
-}));
-
-vi.mock("../src/llm-wiki/service.js", () => ({
-  startLlmWikiService: (...args: unknown[]) =>
-    lifecycleState.startLlmWiki(...args),
-}));
-
-vi.mock("../src/agent/main.js", () => ({
-  startAgentService: (...args: unknown[]) => lifecycleState.startAgent(...args),
-}));
-
-vi.mock("../src/voice/service.js", () => ({
-  startVoiceService: (...args: unknown[]) => lifecycleState.startVoice(...args),
-}));
-
-vi.mock("../src/document/main.js", () => ({
-  startDocumentService: (...args: unknown[]) =>
-    lifecycleState.startDocument(...args),
-}));
-
-import { main, readHttpAddress, selectRoles } from "../src/main.js";
+afterAll(() => {
+  vi.doUnmock("../src/process-lifecycle.js");
+  vi.doUnmock("../src/http-host.js");
+  vi.doUnmock("../src/model-packages.js");
+  vi.doUnmock("../src/memory/main.js");
+  vi.doUnmock("../src/llm-wiki/service.js");
+  vi.doUnmock("../src/agent/main.js");
+  vi.doUnmock("../src/voice/service.js");
+  vi.doUnmock("../src/document/main.js");
+  vi.resetModules();
+});
 
 function resetRoleMocks(): void {
   lifecycleState.controller = new AbortController();

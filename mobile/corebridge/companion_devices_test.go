@@ -13,6 +13,7 @@ import (
 // end to end: PIN-pair with a Companion host, list its paired devices, revoke a
 // peer, and confirm the settings scope reflects the shorter list.
 func TestCompanionDevicesListAndRevoke(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -130,6 +131,7 @@ func (h installFailHost) CallHost(reqJSON []byte) ([]byte, error) {
 // distinguishable in updater.Snapshot.ErrorCode instead of collapsing them to
 // the generic "network" fallback of updater.CodeOf.
 func TestInstallAPKMapsNativeFailureCodes(t *testing.T) {
+	t.Parallel()
 	cases := map[string]updater.ErrorCode{
 		"PermissionRequired": updater.ErrCodePermissionRequired,
 		"SignatureConflict":  updater.ErrCodeSignatureConflict,

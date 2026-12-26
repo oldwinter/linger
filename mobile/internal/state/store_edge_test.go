@@ -13,6 +13,7 @@ import (
 )
 
 func TestStoreEdgeOfflineEmergencyGroundingAndReconnectHandoffRelay(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
@@ -26,7 +27,7 @@ func TestStoreEdgeOfflineEmergencyGroundingAndReconnectHandoffRelay(t *testing.T
 		ConfigStore: cfg,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.SetEdgeAIEnabled(true); err != nil {
 		t.Fatalf("SetEdgeAIEnabled: %v", err)

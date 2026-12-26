@@ -34,6 +34,7 @@ type pendingTestGateway struct {
 }
 
 func TestRelayPhoneRevocationForgetsWorkspaceProof(t *testing.T) {
+	t.Parallel()
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	profile := config.HostProfile{
 		ID:            "relay_host",
@@ -305,6 +306,7 @@ func testTeamHubMux(slowRefreshDelay time.Duration) http.Handler {
 }
 
 func TestRelayPendingApprovalTransitionsAtomicallyWithoutStuckConnectingGap(t *testing.T) {
+	t.Parallel()
 	hostKey, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +314,7 @@ func TestRelayPendingApprovalTransitionsAtomicallyWithoutStuckConnectingGap(t *t
 	gw := &pendingTestGateway{
 		key:        hostKey,
 		code:       "482915",
-		apiHandler: testTeamHubMux(40 * time.Millisecond),
+		apiHandler: testTeamHubMux(15 * time.Millisecond),
 	}
 	srv := gw.start(t)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -345,7 +347,7 @@ func TestRelayPendingApprovalTransitionsAtomicallyWithoutStuckConnectingGap(t *t
 			snapsMu.Unlock()
 		},
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
@@ -368,7 +370,7 @@ func TestRelayPendingApprovalTransitionsAtomicallyWithoutStuckConnectingGap(t *t
 		if cur.Phase == PhaseConnected && cur.RelayPendingCode == "" && len(cur.Rooms) == 1 {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	cur := store.Snapshot()
 	if cur.Phase != PhaseConnected || cur.RelayPendingCode != "" {
@@ -468,6 +470,7 @@ func TestRelayPendingApprovalResumesAfterTransientDisconnect(t *testing.T) {
 }
 
 func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
+	t.Parallel()
 	hostKey, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -529,6 +532,7 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 }
 
 func TestConnectHostResumesPendingRelayPhoneIntoApprovalWait(t *testing.T) {
+	t.Parallel()
 	hostKey, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -591,8 +595,10 @@ func TestConnectHostResumesPendingRelayPhoneIntoApprovalWait(t *testing.T) {
 }
 
 func TestRelayPostConnectRevocationClearsProofAndBlocksOfflineReconnect(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
 		t.Run(code, func(t *testing.T) {
+			t.Parallel()
 			hostKey, err := relaytransport.GenerateKeyPair()
 			if err != nil {
 				t.Fatal(err)
@@ -703,8 +709,10 @@ func TestRelayPostConnectRevocationClearsProofAndBlocksOfflineReconnect(t *testi
 }
 
 func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
 		t.Run(code, func(t *testing.T) {
+			t.Parallel()
 			if !identityDenied(&relaytransport.RefusedError{Code: code}) {
 				t.Fatalf("identityDenied(RefusedError{%s}) = false, want true", code)
 			}
@@ -805,6 +813,7 @@ func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
 }
 
 func TestMergeRelayWelcomeFencedAgainstStaleGenerationAndHostSwitch(t *testing.T) {
+	t.Parallel()
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	addedA := time.Unix(100, 0).UTC()
 	addedB := time.Unix(200, 0).UTC()
@@ -951,8 +960,10 @@ func openEditableRelayWithHandler(t *testing.T, handler http.Handler) (*AppStore
 }
 
 func TestRelayLiveEditWhileIdentityUnavailable(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"unverified", "paused", "verified"} {
 		t.Run(step, func(t *testing.T) {
+			t.Parallel()
 			s, client, h := openEditableRelay(t)
 			if step != "unverified" {
 				me := &api.CurrentIdentity{Account: api.Account{ID: "original"}}
@@ -988,8 +999,10 @@ func TestRelayLiveEditWhileIdentityUnavailable(t *testing.T) {
 }
 
 func TestRelayLiveKeyEditRetiresOldClient(t *testing.T) {
+	t.Parallel()
 	for _, edit := range []string{"replace", "clear"} {
 		t.Run(edit, func(t *testing.T) {
+			t.Parallel()
 			s, client, h := openEditableRelay(t)
 			gen, binding := s.connGen, s.workspaceKey
 			me := &api.CurrentIdentity{Account: api.Account{ID: "original"}}
@@ -1032,8 +1045,10 @@ func TestRelayLiveKeyEditRetiresOldClient(t *testing.T) {
 }
 
 func TestRelayPendingPairingEdits(t *testing.T) {
+	t.Parallel()
 	for _, edit := range []string{"route", "replace", "clear", "revoked"} {
 		t.Run(edit, func(t *testing.T) {
+			t.Parallel()
 			key, err := relaytransport.GenerateKeyPair()
 			if err != nil {
 				t.Fatal(err)
@@ -1119,6 +1134,7 @@ func TestRelayPendingPairingEdits(t *testing.T) {
 }
 
 func TestRelayEditWithdrawsLegacyProbe(t *testing.T) {
+	t.Parallel()
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	h := config.HostProfile{ID: "legacy", Mode: config.HostModeCompanion, PrimaryURL: "https://legacy.invalid", AddedAt: time.Unix(1, 0), RelayURL: "wss://legacy.invalid"}
 	if err := cfg.UpsertHost(h); err != nil {
@@ -1146,6 +1162,7 @@ func TestRelayEditWithdrawsLegacyProbe(t *testing.T) {
 }
 
 func TestRelayLateRefreshCannotRecordReplacement(t *testing.T) {
+	t.Parallel()
 	s, client, h := openEditableRelay(t)
 	gen := s.connGen
 	if !s.recordRefreshedConnection(t.Context(), gen, h, client) {
@@ -1173,6 +1190,7 @@ func TestRelayLateRefreshCannotRecordReplacement(t *testing.T) {
 }
 
 func TestRelayRePairFencesActivationBeforeReconnect(t *testing.T) {
+	t.Parallel()
 	s, client, h := openEditableRelay(t)
 	gen := s.connGen
 	// Stop between saving a fresh pairing and starting connectHost. Both
@@ -1202,6 +1220,7 @@ func TestRelayRePairFencesActivationBeforeReconnect(t *testing.T) {
 }
 
 func TestRelayRevokedBeforeRealtimeInstall(t *testing.T) {
+	t.Parallel()
 	s, client, _ := openEditableRelay(t)
 	gen := s.connGen
 	s.mu.Lock()
@@ -1216,8 +1235,10 @@ func TestRelayRevokedBeforeRealtimeInstall(t *testing.T) {
 }
 
 func TestRelayRevokedDuringInitialRefresh(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"finishRelayActivation", "connectHost", "afterPair"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			// Revoke after the request is sent, before the initial identity response arrives.
@@ -1283,6 +1304,7 @@ func TestRelayRevokedDuringInitialRefresh(t *testing.T) {
 }
 
 func TestSavedHostAccountSwitchRecoversAfterTenantOutage(t *testing.T) {
+	t.Parallel()
 	// B has no actor to fall back to. Keep the stream handshake pending until
 	// we have checked that A cannot resume and B has no workspace yet.
 	recoverTenants := make(chan struct{})

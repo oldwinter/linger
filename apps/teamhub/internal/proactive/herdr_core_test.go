@@ -37,6 +37,7 @@ func blockedHerdrCoreReport(turn, statusMs int64) HerdrCoreReport {
 }
 
 func TestHerdrCoreEventCarriesStructuredStateAndWakePrompt(t *testing.T) {
+	t.Parallel()
 	event := HerdrCoreEvent("tenant", "owner", blockedHerdrCoreReport(4, 1732670400000))
 	if err := event.validate(); err != nil {
 		t.Fatal(err)
@@ -100,6 +101,7 @@ func TestHerdrCoreEventCarriesStructuredStateAndWakePrompt(t *testing.T) {
 }
 
 func TestHerdrCoreBlockedReasonAndTailFallback(t *testing.T) {
+	t.Parallel()
 	// Structured block reason reaches Another Me even when terminal tail is absent.
 	reasonOnly := HerdrCoreReport{
 		ComputerID: "computer-1",
@@ -156,6 +158,7 @@ func TestHerdrCoreBlockedReasonAndTailFallback(t *testing.T) {
 }
 
 func TestHerdrCoreDeduplicationUsesAddressTurnAndStatusMs(t *testing.T) {
+	t.Parallel()
 	day := Day(time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC))
 	key := func(event Event) string {
 		return SourceKey("event", event.Source+"\x00"+event.ExternalID+"\x00"+event.State, day)
@@ -174,6 +177,7 @@ func TestHerdrCoreDeduplicationUsesAddressTurnAndStatusMs(t *testing.T) {
 }
 
 func TestHerdrCoreMyRulesConditionMatching(t *testing.T) {
+	t.Parallel()
 	ref := HerdrCoreTerminalRef{
 		Address:  "vps/t7",
 		Machine:  "vps-prod-1",
@@ -266,6 +270,7 @@ func TestHerdrCoreMyRulesConditionMatching(t *testing.T) {
 }
 
 func TestHerdrCoreReportValidation(t *testing.T) {
+	t.Parallel()
 	service := New(nil, nil, nil)
 	for _, mutate := range []func(*HerdrCoreReport){
 		func(r *HerdrCoreReport) { r.Kind = "unknown_kind" },
@@ -282,6 +287,7 @@ func TestHerdrCoreReportValidation(t *testing.T) {
 }
 
 func TestHerdrCoreBlockedPushArgsAndClassification(t *testing.T) {
+	t.Parallel()
 	report := blockedHerdrCoreReport(4, 1732670400000)
 	args := HerdrCoreBlockedPushArgs("tenant_1", report)
 	if args.TenantID != "tenant_1" ||
@@ -311,6 +317,7 @@ func TestHerdrCoreBlockedPushArgsAndClassification(t *testing.T) {
 }
 
 func TestHerdrCoreReportIsBlocked(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		report HerdrCoreReport
@@ -424,6 +431,7 @@ func TestEvaluateHerdrCoreSubsessionPolicyMatrix(t *testing.T) {
 }
 
 func TestSetBlockedTerminalPushEnqueuerPreservedAcrossWithClock(t *testing.T) {
+	t.Parallel()
 	service := New(nil, nil, nil)
 	if service.HasBlockedTerminalPushEnqueuer() {
 		t.Fatal("default service should have blocked-terminal push disabled")

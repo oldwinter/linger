@@ -6,6 +6,7 @@ import (
 )
 
 func TestUIStateLedgerSanitizesURLsAndBoundsMemos(t *testing.T) {
+	t.Parallel()
 	if got := SanitizeLedgerPageURL("https://user:secret@example.com:8443/app/order?token=abc123#frag"); got != "https://example.com:8443/app/order" {
 		t.Fatalf("SanitizeLedgerPageURL leaked credentials or query: %q", got)
 	}

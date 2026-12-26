@@ -370,6 +370,7 @@ func (w *mockRespWriter) finish() {
 }
 
 func TestSessionRoundTripWindowedUploadSSEAndOpacity(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -485,6 +486,7 @@ func TestSessionRoundTripWindowedUploadSSEAndOpacity(t *testing.T) {
 }
 
 func TestSessionWrongPinnedKeyRejected(t *testing.T) {
+	t.Parallel()
 	realHost, _ := GenerateKeyPair()
 	wrongHost, _ := GenerateKeyPair()
 	phoneKey, _ := GenerateKeyPair()
@@ -513,6 +515,7 @@ func TestSessionWrongPinnedKeyRejected(t *testing.T) {
 }
 
 func TestSessionPendingThenApproved(t *testing.T) {
+	t.Parallel()
 	hostKey, _ := GenerateKeyPair()
 	phoneKey, _ := GenerateKeyPair()
 	mux := http.NewServeMux()
@@ -581,6 +584,7 @@ func TestSessionPendingThenApproved(t *testing.T) {
 }
 
 func TestTransportThreeTierFailoverAndRefusalFastFail(t *testing.T) {
+	t.Parallel()
 	hostKey, _ := GenerateKeyPair()
 	phoneKey, _ := GenerateKeyPair()
 	mux := http.NewServeMux()
@@ -639,6 +643,7 @@ func TestTransportThreeTierFailoverAndRefusalFastFail(t *testing.T) {
 }
 
 func TestParseAndEncodeKey(t *testing.T) {
+	t.Parallel()
 	kp, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -656,6 +661,7 @@ func TestParseAndEncodeKey(t *testing.T) {
 }
 
 func TestRelaySPKIPinningDualRotationAndTLSDowngrade(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -791,6 +797,7 @@ func TestRelaySPKIPinningDualRotationAndTLSDowngrade(t *testing.T) {
 }
 
 func TestTransportThreeTierDowngradePinningTryLANUpgradeAndDiagnostics(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -998,6 +1005,7 @@ func TestTransportThreeTierDowngradePinningTryLANUpgradeAndDiagnostics(t *testin
 }
 
 func TestSessionKeepaliveTimeoutClosesHalfOpenPendingSocket(t *testing.T) {
+	t.Parallel()
 	hostKey, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -1093,6 +1101,7 @@ func TestSessionKeepaliveTimeoutClosesHalfOpenPendingSocket(t *testing.T) {
 }
 
 func TestRelayRouteEditClosesRemovedSession(t *testing.T) {
+	t.Parallel()
 	host, _ := GenerateKeyPair()
 	phone, _ := GenerateKeyPair()
 	first := (&mockGatewayServer{key: host, handler: http.NotFoundHandler()}).start(t)

@@ -33,16 +33,17 @@ SCRIPT_INSTALLER_TEST := scripts/local-computer-installer.test.ts
 SCRIPT_COMPUTER_RELEASE_TEST := scripts/prepare-local-computer-release.test.ts
 COMPUTER_TEST_RUNNER := bash "$(CURDIR)/apps/computer/run-test.sh"
 # Reviewed readers/private mkdtemp fixtures, no shared ports or process state.
-SCRIPT_ISOLATED_PROCESS_TESTS := scripts/local-runner-smoke-entrypoints.test.ts
-# New scripts/ci tests join the process group and must use private temp dirs
-# and listen(0) ports.
-SCRIPT_FAST_PROCESS_TESTS := $(filter-out $(SCRIPT_ISOLATED_PROCESS_TESTS),$(wildcard scripts/ci/*.test.ts)) \
+SCRIPT_ISOLATED_PROCESS_TESTS := \
+	$(wildcard scripts/ci/*.test.ts) \
+	scripts/local-runner-smoke-entrypoints.test.ts \
 	scripts/managed-tools-install.test.ts \
 	scripts/managed-tools-runtime.test.ts \
 	scripts/local-env.test.ts \
 	scripts/computer-test-isolation.test.ts \
-	scripts/check-web.test.ts \
 	scripts/development-workflow.test.ts
+# Shared-state process tests that must run serially; keep new scripts/ci tests
+# isolated with private temp dirs and listen(0) ports.
+SCRIPT_FAST_PROCESS_TESTS :=
 SCRIPT_HEAVY_OTHER_TESTS := \
 	scripts/local-computer-windows-installer.test.ts \
 	scripts/local-computer-windows-native.test.ts \
@@ -154,7 +155,7 @@ check-node-services-static:
 		"$(NODE_SERVICES_LINT)"
 
 check-node-services-tests:
-	pnpm --filter @linger/node-services exec vitest run$(foreach project,$(PROJECTS), --project $(project))
+	pnpm --filter @linger/node-services exec vitest run$(foreach project,$(PROJECTS), --project $(project))$(foreach project,$(filter roles agent document,$(PROJECTS)), --project $(project)-isolated)
 
 check-node-services-postgres:
 	@test -n "$${MEMORY_CHUNK_TEST_DATABASE_URL:-}" && test -n "$${MEMORY_SOURCE_TEST_DATABASE_URL:-}" || { \
@@ -168,7 +169,7 @@ check-computer:
 	pnpm --filter @linger/computer lint
 	$(COMPUTER_TEST_RUNNER) pnpm --filter @linger/computer test
 	$(MAKE) check-computer-go
-	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
+	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent --project agent-isolated tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
 
 check-teamhub-cli:
 	pnpm --filter @linger/teamhub-cli typecheck
@@ -204,6 +205,7 @@ check-desktop:
 # requires CGO_ENABLED=1 and still passes -trimpath.
 COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
 COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
+COMPUTER_GO_UNIT_HEAVY_PACKAGES := ./internal/provider/native ./internal/provider ./internal/localmodels ./internal/linger/localtools ./internal/uiruntime
 
 check-computer-go-lint-race:
 	@$(PRUNE_GO_CACHE_AUTO)
@@ -214,15 +216,13 @@ check-computer-go-lint-race:
 		exit 1; \
 	fi
 	$(MAKE) -C apps/teamhub lint-go-daemon
-	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
-	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
+	cd apps/computer/local-daemon && GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
 
 check-computer-go-unit:
 	@$(PRUNE_GO_CACHE_AUTO)
 	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/platform/...
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/localmodels ./internal/provider/native ./internal/uiruntime
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $(COMPUTER_GO_UNIT_HEAVY_PACKAGES) ./internal/platform/... $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/provider$$|/internal/localmodels$$|/internal/linger/localtools$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$)')
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 
 check-computer-go: check-computer-go-lint-race check-computer-go-unit
@@ -242,19 +242,19 @@ check-teamhub-static:
 
 check-teamhub-test:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/teamhub test
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/teamhub test
 
 check-teamhub:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/teamhub check-code sqlc-verify
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/teamhub check-code sqlc-verify
 
 check-relay:
 	@$(PRUNE_GO_CACHE_AUTO)
-	$(MAKE) -C apps/relay check
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" $(MAKE) -C apps/relay check
 
 check-companion-cloud:
 	@$(PRUNE_GO_CACHE_AUTO)
-	CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check
+	GORACE="$${GORACE:-atexit_sleep_ms=0}" CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check
 
 check-teamhub-tooling:
 	$(MAKE) -C apps/teamhub test-scripts
@@ -295,7 +295,7 @@ ifneq ($(strip $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_SPAWN_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_FAST_WORKERS:-4}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_SPAWN_TESTS))
 endif
 ifneq ($(strip $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))),)
-	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_ISOLATED_WORKERS:-2}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))
+	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_ISOLATED_WORKERS:-4}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_ISOLATED_PROCESS_TESTS))
 endif
 ifneq ($(strip $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_PROCESS_WORKERS:-1}" --testTimeout="$${SCRIPT_TEST_PROCESS_TIMEOUT_MS:-30000}" $(filter $(SCRIPT_PROCESS_TEST_FILTER),$(SCRIPT_FAST_PROCESS_TESTS))

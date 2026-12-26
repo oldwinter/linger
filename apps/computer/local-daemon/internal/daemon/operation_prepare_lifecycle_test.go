@@ -14,6 +14,7 @@ import (
 )
 
 func TestOperationStartPrepareWaitDoesNotBlockGatewayCancel(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, _, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), &fakeStream{}, prepare); err != nil {
@@ -47,6 +48,7 @@ func TestOperationStartPrepareWaitDoesNotBlockGatewayCancel(t *testing.T) {
 }
 
 func TestOperationStartAdoptedPrepareSurvivesConnectionEndAndReplay(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true, prepareRelease: release}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
@@ -78,6 +80,7 @@ func TestOperationStartAdoptedPrepareSurvivesConnectionEndAndReplay(t *testing.T
 }
 
 func TestOperationPrepareReleasesConnectionCallbackAfterFailureOrCancel(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"provider_failure", "cancel"} {
 		t.Run(failure, func(t *testing.T) {
 			release := make(chan struct{})
@@ -108,6 +111,7 @@ func TestOperationPrepareReleasesConnectionCallbackAfterFailureOrCancel(t *testi
 }
 
 func TestOperationStartAdoptedPreparationAllowsAnotherContext(t *testing.T) {
+	t.Parallel()
 	backend := &prepareBackend{prepareStarted: make(chan struct{}), blockPrepare: true}
 	d, stream, prepare := prepareDaemonFixture(t, backend)
 	if err := d.handleOperationPrepare(t.Context(), stream, prepare); err != nil {
@@ -132,6 +136,7 @@ func TestOperationStartAdoptedPreparationAllowsAnotherContext(t *testing.T) {
 }
 
 func TestOperationStartOfAnEarlierEpochIsNeverExecuted(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []struct {
 		name, code    string
 		seenByProcess bool
@@ -178,6 +183,7 @@ func TestOperationStartOfAnEarlierEpochIsNeverExecuted(t *testing.T) {
 }
 
 func TestOperationStartPrepareWaitRevalidatesPublishedAuthority(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"none", "registration_unavailable"} {
 		t.Run(change, func(t *testing.T) {
 			release := make(chan struct{})

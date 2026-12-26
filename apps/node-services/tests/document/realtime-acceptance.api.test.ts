@@ -5,7 +5,7 @@ import {
   fingerprintRoomDocumentDeletes,
   readRoomDocumentBlocks,
 } from "@linger/document-model";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, it, type TestContext } from "vitest";
 import * as Y from "yjs";
 
 import {
@@ -22,38 +22,34 @@ import {
 // the table's sequence check, so sequences, state vectors and hashes follow
 // real save semantics.
 // Load-tolerant windows: these run beside heavy suites on shared CI runners.
-const eventually = <T>(read: () => T) => expect.poll(read, { timeout: 5_000 });
 
-describe(
+describe.concurrent(
   "Document Runtime acceptance against a stateful body store",
   { timeout: 20_000 },
   () => {
-    const cleanups: Array<() => Promise<void> | void> = [];
-
-    afterEach(async () => {
-      for (const cleanup of cleanups.splice(0).reverse()) {
-        await cleanup();
-      }
-    });
-
-    it("closes a sender that adds an unexpected Yjs root before broadcast or append", async () => {
-      const store = await startStatefulBodies();
-      const runtime = await startRuntime(store);
+    it("closes a sender that adds an unexpected Yjs root before broadcast or append", async ({
+      expect,
+      onTestFinished,
+    }) => {
+      const store = await startStatefulBodies(onTestFinished);
+      const runtime = await startRuntime(store, onTestFinished);
       const peer = await runtime.connect("human_b");
       const sender = await runtime.connect("human_a");
       const peerBefore = Y.encodeStateAsUpdate(peer.document);
 
       sender.document.getMap("unexpected").set("value", true);
 
-      await eventually(() => sender.closes).toEqual([
-        { code: 1000, reason: "Room Document schema is invalid" },
-      ]);
+      await expect
+        .poll(() => sender.closes, { timeout: 5_000 })
+        .toEqual([{ code: 1000, reason: "Room Document schema is invalid" }]);
       expect(store.bodies.saves).toHaveLength(0);
       expect(Y.encodeStateAsUpdate(peer.document)).toEqual(peerBefore);
 
       // The peer stays connected and its next valid edit is the first durable batch.
       appendToFirstText(peer.document, " valid");
-      await eventually(() => peer.ackedSequences()).toEqual([1]);
+      await expect
+        .poll(() => peer.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1]);
       expect(store.bodies.saves).toHaveLength(1);
       expect(peer.document.share.has("unexpected")).toBe(false);
       expect(store.canonical().share.has("unexpected")).toBe(false);
@@ -62,23 +58,30 @@ describe(
       );
     });
 
-    it("persists a pure deletion whose state vector does not change", async () => {
-      const store = await startStatefulBodies();
-      const runtime = await startRuntime(store);
+    it("persists a pure deletion whose state vector does not change", async ({
+      expect,
+      onTestFinished,
+    }) => {
+      const store = await startStatefulBodies(onTestFinished);
+      const runtime = await startRuntime(store, onTestFinished);
       const editor = await runtime.connect("human_a");
       const peer = await runtime.connect("human_b");
 
       appendToFirstText(editor.document, " removable");
-      await eventually(() => editor.ackedSequences()).toEqual([1]);
-      await eventually(() => firstParagraph(peer.document)).toBe(
-        "Durable initial state removable",
-      );
+      await expect
+        .poll(() => editor.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1]);
+      await expect
+        .poll(() => firstParagraph(peer.document), { timeout: 5_000 })
+        .toBe("Durable initial state removable");
 
       deleteFromFirstTextEnd(editor.document, " removable");
-      await eventually(() => editor.ackedSequences()).toEqual([1, 2]);
-      await eventually(() => firstParagraph(peer.document)).toBe(
-        "Durable initial state",
-      );
+      await expect
+        .poll(() => editor.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1, 2]);
+      await expect
+        .poll(() => firstParagraph(peer.document), { timeout: 5_000 })
+        .toBe("Durable initial state");
 
       const [inserted, deleted] = store.bodies.saves;
       expect(deleted!.baseSeq).toBe(1);
@@ -99,11 +102,14 @@ describe(
         insertedAck!.delete_set_hash,
       );
       // Every recipient gets the fingerprint a browser computes on its Y.Doc.
-      await eventually(
-        () =>
-          peer.acks.find((ack) => ack.head.persisted_seq === 2)
-            ?.delete_set_hash,
-      ).toBe(deletedAck!.delete_set_hash);
+      await expect
+        .poll(
+          () =>
+            peer.acks.find((ack) => ack.head.persisted_seq === 2)
+              ?.delete_set_hash,
+          { timeout: 5_000 },
+        )
+        .toBe(deletedAck!.delete_set_hash);
       expect(fingerprintRoomDocumentDeletes(editor.document)).toBe(
         deletedAck!.delete_set_hash,
       );
@@ -111,19 +117,24 @@ describe(
       expect(firstParagraph(store.canonical())).toBe("Durable initial state");
     });
 
-    it("retries a failed body load and then persists edits", async () => {
-      const store = await startStatefulBodies({
+    it("retries a failed body load and then persists edits", async ({
+      expect,
+      onTestFinished,
+    }) => {
+      const store = await startStatefulBodies(onTestFinished, {
         async onLoad(attempt) {
           if (attempt === 1) throw new Error("connection reset");
         },
       });
-      const runtime = await startRuntime(store);
+      const runtime = await startRuntime(store, onTestFinished);
 
       const editor = await runtime.connect("human_a");
 
       expect(store.bodies.loads).toHaveLength(2);
       appendToFirstText(editor.document, " after authentication recovery");
-      await eventually(() => editor.ackedSequences()).toEqual([1]);
+      await expect
+        .poll(() => editor.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1]);
       editor.provider.destroy();
       const reopened = await runtime.connect("human_a");
       expect(firstParagraph(reopened.document)).toBe(
@@ -134,24 +145,29 @@ describe(
       );
     });
 
-    it("closes every connection TeamHub disconnects and refuses the stale tokens", async () => {
-      const store = await startStatefulBodies();
-      const runtime = await startRuntime(store);
+    it("closes every connection TeamHub disconnects and refuses the stale tokens", async ({
+      expect,
+      onTestFinished,
+    }) => {
+      const store = await startStatefulBodies(onTestFinished);
+      const runtime = await startRuntime(store, onTestFinished);
       const owner = await runtime.connect("human_a");
       const member = await runtime.connect("human_b");
       appendToFirstText(owner.document, " before trash");
-      await eventually(() => owner.ackedSequences()).toEqual([1]);
+      await expect
+        .poll(() => owner.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1]);
 
       // TeamHub committed the change, then asked the Runtime to disconnect.
       store.setPermissionCount(1);
       runtime.disconnect(documentId);
 
-      await eventually(() => owner.closes).toEqual([
-        { code: 1000, reason: "Document access changed" },
-      ]);
-      await eventually(() => member.closes).toEqual([
-        { code: 1000, reason: "Document access changed" },
-      ]);
+      await expect
+        .poll(() => owner.closes, { timeout: 5_000 })
+        .toEqual([{ code: 1000, reason: "Document access changed" }]);
+      await expect
+        .poll(() => member.closes, { timeout: 5_000 })
+        .toEqual([{ code: 1000, reason: "Document access changed" }]);
       await expect(runtime.connect("human_a")).rejects.toThrow(
         "Authentication failed",
       );
@@ -164,31 +180,39 @@ describe(
       expect(store.bodies.saves).toHaveLength(1);
     });
 
-    it("closes only the named Actor's connections", async () => {
-      const store = await startStatefulBodies();
-      const runtime = await startRuntime(store);
+    it("closes only the named Actor's connections", async ({
+      expect,
+      onTestFinished,
+    }) => {
+      const store = await startStatefulBodies(onTestFinished);
+      const runtime = await startRuntime(store, onTestFinished);
       const revoked = await runtime.connect("human_a");
       const kept = await runtime.connect("human_b");
 
       runtime.disconnect(documentId, "actor_human_a");
 
-      await eventually(() => revoked.closes).toEqual([
-        { code: 1000, reason: "Document access changed" },
-      ]);
+      await expect
+        .poll(() => revoked.closes, { timeout: 5_000 })
+        .toEqual([{ code: 1000, reason: "Document access changed" }]);
       appendToFirstText(kept.document, " still editing");
-      await eventually(() => kept.ackedSequences()).toEqual([1]);
+      await expect
+        .poll(() => kept.ackedSequences(), { timeout: 5_000 })
+        .toEqual([1]);
       expect(kept.closes).toEqual([]);
     });
 
-    it("refuses a connection whose body load was in flight when TeamHub disconnected", async () => {
+    it("refuses a connection whose body load was in flight when TeamHub disconnected", async ({
+      expect,
+      onTestFinished,
+    }) => {
       let commitPermissionChange = () => {};
-      const store = await startStatefulBodies({
+      const store = await startStatefulBodies(onTestFinished, {
         async onLoad() {
           // The permission change commits while the body loads.
           commitPermissionChange();
         },
       });
-      const runtime = await startRuntime(store);
+      const runtime = await startRuntime(store, onTestFinished);
       commitPermissionChange = () => runtime.disconnect(documentId);
 
       await expect(runtime.connect("human_a")).rejects.toThrow(
@@ -199,6 +223,7 @@ describe(
     type StatefulBodies = Awaited<ReturnType<typeof startStatefulBodies>>;
 
     async function startStatefulBodies(
+      onTestFinished: TestContext["onTestFinished"],
       options: {
         onLoad?: (attempt: number) => Promise<void>;
       } = {},
@@ -208,7 +233,7 @@ describe(
         await options.onLoad?.(bodies.loads.length);
       };
       const documents: Y.Doc[] = [];
-      cleanups.push(() => {
+      onTestFinished(() => {
         for (const document of documents) document.destroy();
       });
       return {
@@ -225,10 +250,13 @@ describe(
       };
     }
 
-    async function startRuntime(store: StatefulBodies) {
+    async function startRuntime(
+      store: StatefulBodies,
+      onTestFinished: TestContext["onTestFinished"],
+    ) {
       const realtime = await startRealtimeServer(store.bodies);
       const providers: HocuspocusProvider[] = [];
-      cleanups.push(async () => {
+      onTestFinished(async () => {
         for (const provider of providers) provider.destroy();
         await realtime.destroy();
       });

@@ -9,6 +9,7 @@ import (
 )
 
 func TestFilterAdapterArgs(t *testing.T) {
+	t.Parallel()
 	reserved := map[string]flagArity{"--model": flagTakesValue, "--verbose": flagStandalone, "--resume": flagOptionalValue}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))

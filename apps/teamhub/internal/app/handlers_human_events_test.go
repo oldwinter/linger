@@ -15,6 +15,7 @@ import (
 )
 
 func TestParseRoomCursors(t *testing.T) {
+	t.Parallel()
 	cursors, ok := parseRoomCursors([]string{"room_a:7", "room_b:0", "room_a:3"})
 	if !ok || !reflect.DeepEqual(cursors, map[string]int64{"room_a": 3, "room_b": 0}) {
 		t.Fatalf("cursors=%v ok=%t", cursors, ok)
@@ -34,6 +35,7 @@ func TestParseRoomCursors(t *testing.T) {
 }
 
 func TestMeetingSummaryHintOnlyReachesOwner(t *testing.T) {
+	t.Parallel()
 	writer := &recordingSSEWriter{}
 	stream := &humanEventStream{
 		writer: writer, flusher: writer, tenantID: "tenant_1", accountID: "account_1",
@@ -62,6 +64,7 @@ func TestMeetingSummaryHintOnlyReachesOwner(t *testing.T) {
 }
 
 func TestClassifyHumanWakes(t *testing.T) {
+	t.Parallel()
 	cursors := map[string]int64{"room_active": 5}
 	burst := classifyHumanWakes([]realtime.Event{
 		{Topic: "room:room_active", Kind: "room.event", ResourceID: "e1", Sequence: 5},
@@ -94,6 +97,7 @@ func TestClassifyHumanWakes(t *testing.T) {
 }
 
 func TestClassifyHumanWakesIsolatesTenantsWithSameResourceAndID(t *testing.T) {
+	t.Parallel()
 	burst := classifyHumanWakes([]realtime.Event{
 		{Topic: "tenant:tenant_a", Kind: "invalidate.room", ResourceID: "shared_id", Sequence: 9},
 		{Topic: "tenant:tenant_b", Kind: "invalidate.room", ResourceID: "shared_id", Sequence: 2},
@@ -112,6 +116,7 @@ func TestClassifyHumanWakesIsolatesTenantsWithSameResourceAndID(t *testing.T) {
 }
 
 func TestHumanEventStreamFilterBurstIsolatesBtwCabins(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	app.roomTenants.visibilities = map[string]collaboration.RoomRealtimeVisibility{
 		"room_group": {TenantID: "tenant_a", IsBtw: false},
@@ -277,6 +282,7 @@ func makeFakeRoomEvents(tenantID, roomID string, fromSeq, toSeq int64, payloadBo
 }
 
 func TestSendRoomEventsReplayCapOptInAndLegacyCompatibility(t *testing.T) {
+	t.Parallel()
 	t.Run("legacy client without room_resync still replays past cap", func(t *testing.T) {
 		reader := &fakeHumanEventReader{
 			tenants:      map[string]string{"room_1": "tenant_1"},
@@ -495,6 +501,7 @@ func TestSendRoomEventsReplayCapOptInAndLegacyCompatibility(t *testing.T) {
 }
 
 func TestSendRoomEventsCoalescesBatchWrites(t *testing.T) {
+	t.Parallel()
 	t.Run("packs 200 small events into bounded writes", func(t *testing.T) {
 		reader := &fakeHumanEventReader{
 			tenants:      map[string]string{"room_1": "tenant_1"},

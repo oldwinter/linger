@@ -371,6 +371,10 @@ func testBox(t *testing.T) *secretbox.Box {
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
 
+func fastTestDeriveWrappingKey(mnemonic string, salt []byte) ([]byte, error) {
+	return companioncrypto.DeriveWrappingKeyWithParams(mnemonic, salt, 1, 1024, 1)
+}
+
 func TestE2EESyncChunkDedupRecoveryUnlockAndZeroKnowledge(t *testing.T) {
 	t.Parallel()
 	cloud := newMockCompanionCloud(t)
@@ -390,6 +394,7 @@ func TestE2EESyncChunkDedupRecoveryUnlockAndZeroKnowledge(t *testing.T) {
 		Adapters:                     []SyncSourceAdapter{adapter},
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	ctx := ledger.WithScope(context.Background(), networkactivity.Scope{Owner: "acct_1"}, nil)
 
@@ -452,7 +457,11 @@ func TestE2EESyncChunkDedupRecoveryUnlockAndZeroKnowledge(t *testing.T) {
 
 	// Second device unlocks same vault from 24-word recovery phrase.
 	repo2 := NewMemoryRepository()
-	svc2 := NewService(repo2, box, Options{ActivityLedger: ledger, AllowPrivateEndpointsForTest: true})
+	svc2 := NewService(repo2, box, Options{
+		ActivityLedger:               ledger,
+		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
+	})
 	_, _ = svc2.UpdateConfig(ctx, "ten_1", "acct_2", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
 		Mode:        strPtr(ModeSelfHosted),
@@ -495,6 +504,7 @@ func TestSyncCASConflictPreservesLosslessConflictCopyAndResolves(t *testing.T) {
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
 		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 10, 20, 30, 0, time.UTC) },
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	ctx := context.Background()
 	_, _ = svcA.UpdateConfig(ctx, "ten_1", "acct_a", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
@@ -511,7 +521,11 @@ func TestSyncCASConflictPreservesLosslessConflictCopyAndResolves(t *testing.T) {
 	// Device B unlocks same vault, starts at baseRes, edits plan.md and pushes commit v2.
 	repoB := NewMemoryRepository()
 	adapterB := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/notes/plan.md", Content: []byte("# Plan from Device B\n"), UpdatedAt: time.Now().UTC()})
-	svcB := NewService(repoB, box, Options{Adapters: []SyncSourceAdapter{adapterB}, AllowPrivateEndpointsForTest: true})
+	svcB := NewService(repoB, box, Options{
+		Adapters:                     []SyncSourceAdapter{adapterB},
+		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
+	})
 	_, _ = svcB.UpdateConfig(ctx, "ten_1", "acct_b", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcB.Authenticate(ctx, "ten_1", "acct_b", AuthInput{Action: "login", Email: "a@example.com", Password: "password1234"})
 	stB, _, _ := repoB.GetClientState(ctx, "ten_1", "acct_b")
@@ -578,7 +592,11 @@ func TestTimeMachineRollbackCreatesMandatoryPreRollbackSnapshot(t *testing.T) {
 	repo := NewMemoryRepository()
 	adapter := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/topics/note.md", Content: []byte("version-1"), UpdatedAt: time.Now().UTC()})
 
-	svc := NewService(repo, box, Options{Adapters: []SyncSourceAdapter{adapter}, AllowPrivateEndpointsForTest: true})
+	svc := NewService(repo, box, Options{
+		Adapters:                     []SyncSourceAdapter{adapter},
+		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
+	})
 	ctx := context.Background()
 	_, _ = svc.UpdateConfig(ctx, "ten_1", "acct_1", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svc.Authenticate(ctx, "ten_1", "acct_1", AuthInput{Action: "login", Email: "a@example.com", Password: "password1234"})
@@ -829,6 +847,7 @@ func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T)
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
 		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC) },
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	_, _ = svcA.UpdateConfig(ctx, "ten_1", "acct_a", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcA.Authenticate(ctx, "ten_1", "acct_a", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})
@@ -847,6 +866,7 @@ func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T)
 		Adapters:                     []SyncSourceAdapter{adapterB},
 		Clock:                        func() time.Time { return time.Date(2026, 12, 13, 14, 5, 0, 0, time.UTC) },
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	_, _ = svcB.UpdateConfig(ctx, "ten_1", "acct_b", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
 	_, _ = svcB.Authenticate(ctx, "ten_1", "acct_b", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})

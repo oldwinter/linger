@@ -793,7 +793,7 @@ describe("Room Chat", () => {
     expect(screen.getByTestId("composer-mention-hint")).toBeVisible();
 
     fireEvent.click(slashHint);
-    const btwOption = screen.getByRole("option", { name: /\/btw/i });
+    const btwOption = await screen.findByRole("option", { name: /\/btw/i });
     expect(btwOption).toHaveTextContent("Side Cabin");
     expect(
       screen.queryByRole("option", { name: /\/jury/i }),

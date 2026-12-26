@@ -12,25 +12,11 @@ import type { ComponentProps } from "react";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 
-import { OnboardingLxProvider } from "./context";
+import {
+  OnboardingLxProvider,
+  setQuickPhonePairingModalLoaderForTest,
+} from "./context";
 import { useOnboardingLx } from "./bridge";
-
-const { lazyModalReady, resolveLazyModal } = vi.hoisted(() => {
-  let resolve!: () => void;
-  const ready = new Promise<void>((next) => {
-    resolve = next;
-  });
-  return { lazyModalReady: ready, resolveLazyModal: resolve };
-});
-
-vi.mock("./quick-phone-pairing-modal", async () => {
-  await lazyModalReady;
-  return {
-    OnboardingLxQuickPhonePairingModal: () => (
-      <div data-testid="lazy-phone-pairing-modal" />
-    ),
-  };
-});
 
 function renderProvider() {
   const interfaceValue = {
@@ -85,6 +71,7 @@ function PairingTrigger() {
 }
 
 afterEach(() => {
+  setQuickPhonePairingModalLoaderForTest(null);
   cleanup();
   if (typeof localStorage !== "undefined") localStorage.clear();
   vi.restoreAllMocks();
@@ -92,6 +79,18 @@ afterEach(() => {
 
 describe("OnboardingLxProvider phone pairing lifecycle", () => {
   it("cancels pairing with Escape before the lazy modal commits", async () => {
+    let resolveLazyModal!: () => void;
+    const lazyModalReady = new Promise<void>((next) => {
+      resolveLazyModal = next;
+    });
+    setQuickPhonePairingModalLoaderForTest(async () => {
+      await lazyModalReady;
+      return {
+        OnboardingLxQuickPhonePairingModal: () => (
+          <div data-testid="lazy-phone-pairing-modal" />
+        ),
+      };
+    });
     renderProvider();
 
     fireEvent.click(screen.getByRole("button", { name: "Open phone pairing" }));

@@ -42,11 +42,13 @@ func setupBillingTestEnv(t *testing.T) (*Service, *auth.Service, *storage.DB) {
 		StripePricePlans:         map[string]string{"price_pro": config.PlanCompanionPro},
 	}
 	authSvc := auth.NewService(db, cfg)
+	authSvc.SetScryptCostForTest(128)
 	billSvc := NewService(db, cfg)
 	return billSvc, authSvc, db
 }
 
 func TestRedeemCodeConcurrentAntiDoubleSpend(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	billSvc, authSvc, _ := setupBillingTestEnv(t)
 
@@ -62,17 +64,30 @@ func TestRedeemCodeConcurrentAntiDoubleSpend(t *testing.T) {
 	}
 	code := codes[0]
 
-	const racers = 12
+	const racers = 8
 	userIDs := make([]string, racers)
+	var regWG sync.WaitGroup
+	regErrs := make([]error, racers)
 	for i := 0; i < racers; i++ {
-		reg, err := authSvc.Register(ctx, auth.RegisterRequest{
-			Email:    fmt.Sprintf("racer%d@example.com", i),
-			Password: "strong-password-123",
-		})
+		regWG.Add(1)
+		go func(idx int) {
+			defer regWG.Done()
+			reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+				Email:    fmt.Sprintf("racer%d@example.com", idx),
+				Password: "strong-password-123",
+			})
+			if err != nil {
+				regErrs[idx] = err
+				return
+			}
+			userIDs[idx] = reg.User.ID
+		}(i)
+	}
+	regWG.Wait()
+	for i, err := range regErrs {
 		if err != nil {
 			t.Fatalf("register racer %d: %v", i, err)
 		}
-		userIDs[i] = reg.User.ID
 	}
 
 	var (
@@ -108,6 +123,7 @@ func TestRedeemCodeConcurrentAntiDoubleSpend(t *testing.T) {
 }
 
 func TestRedeemCodeExpiredRejected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	billSvc, authSvc, _ := setupBillingTestEnv(t)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -136,23 +152,30 @@ func TestRedeemCodeExpiredRejected(t *testing.T) {
 }
 
 func TestLemonSqueezyPaddleStripeWebhooksAndIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	billSvc, authSvc, _ := setupBillingTestEnv(t)
 	fixedNow := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
 	billSvc.SetClock(func() time.Time { return fixedNow })
 
-	user1, err := authSvc.Register(ctx, auth.RegisterRequest{Email: "ls@example.com", Password: "password-1234"})
-	if err != nil {
-		t.Fatalf("register user1: %v", err)
+	emails := []string{"ls@example.com", "pdl@example.com", "str@example.com"}
+	users := make([]*auth.AuthResponse, len(emails))
+	regErrs := make([]error, len(emails))
+	var regWG sync.WaitGroup
+	for i, email := range emails {
+		regWG.Add(1)
+		go func(idx int, addr string) {
+			defer regWG.Done()
+			users[idx], regErrs[idx] = authSvc.Register(ctx, auth.RegisterRequest{Email: addr, Password: "password-1234"})
+		}(i, email)
 	}
-	user2, err := authSvc.Register(ctx, auth.RegisterRequest{Email: "pdl@example.com", Password: "password-1234"})
-	if err != nil {
-		t.Fatalf("register user2: %v", err)
+	regWG.Wait()
+	for i, err := range regErrs {
+		if err != nil {
+			t.Fatalf("register user%d: %v", i+1, err)
+		}
 	}
-	user3, err := authSvc.Register(ctx, auth.RegisterRequest{Email: "str@example.com", Password: "password-1234"})
-	if err != nil {
-		t.Fatalf("register user3: %v", err)
-	}
+	user1, user2, user3 := users[0], users[1], users[2]
 
 	// 1. Lemon Squeezy positive + negative + idempotent replay.
 	lsBody := []byte(fmt.Sprintf(`{

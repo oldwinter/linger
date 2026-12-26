@@ -17,6 +17,7 @@ import (
 )
 
 func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -31,7 +32,7 @@ func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
 		OnNotify:              func() { notifies.Add(1) },
 		StudioRefreshDebounce: 40 * time.Millisecond,
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)
@@ -95,6 +96,9 @@ func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
 	}
 
 	// 5. SSE run/card burst triggers a debounced RefreshStudioSnapshot.
+	if !srv.WaitSSESubscribers(1, 3*time.Second) {
+		t.Fatal("timed out waiting for SSE subscriber to connect before burst")
+	}
 	srv.ConfigureStudio(func(st *testutil.StudioServerState) {
 		st.Snapshot.StudioLighting = api.StudioLightingDay
 	})

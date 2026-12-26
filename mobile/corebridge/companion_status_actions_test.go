@@ -145,6 +145,7 @@ func startCorebridgeFakeNoiseGateway(t *testing.T, hostKey relaytransport.KeyPai
 }
 
 func TestClassifyQRPayloadCompanionCloudRelayMetadata(t *testing.T) {
+	t.Parallel()
 	hostKP, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -195,6 +196,7 @@ func startCompanionTestRuntime(t *testing.T, cfg StartConfig, host HostBridge) *
 }
 
 func TestCorebridgeCompanionStatusAndRouteDiagnosticsDemoAndLive(t *testing.T) {
+	t.Parallel()
 	// 1. Demo mode check.
 	demoHost := newFakeHostBridge()
 	demoRT := startCompanionTestRuntime(t, StartConfig{DemoMode: true, DataDir: t.TempDir()}, demoHost)

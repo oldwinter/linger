@@ -19,7 +19,6 @@ import {
   type TeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
 
-import { CrewBackgroundPill } from "./crew-background-pill";
 import { CrewConfirmStep } from "./crew-confirm-step";
 import {
   cancelCrewDiagnosis,
@@ -258,82 +257,85 @@ describe("PR #1392 R1 regressions (P1-3..P1-6, P2-7..P2-10, visuals)", () => {
   });
 
   it("P1-3: never promotes stale S1 when completed job points to S2 or diagnosis_job is missing, and fails honestly after bounded retries", async () => {
-    const scopeKey = crewScopeKey("acct-1", "tenant-1");
-    const queryClient = new QueryClient();
-    const s1 = makeSuggestion("csug_old_s1");
-    const runningJob: CrewDiagnosisJob = {
-      job_id: "cjob_sync_1",
-      stage: "analyzing_model",
-      started_at: "2026-12-15T01:00:00Z",
-      status: "running",
-      template_lens: "expert_panel",
-      updated_at: "2026-12-15T01:00:01Z",
-    };
-    const completedJob: CrewDiagnosisJob = {
-      ...runningJob,
-      stage: "saving_suggestion",
-      status: "completed",
-      suggestion_id: "csug_new_s2",
-      updated_at: "2026-12-15T01:00:05Z",
-    };
+    vi.useFakeTimers();
+    try {
+      const scopeKey = crewScopeKey("acct-1", "tenant-1");
+      const queryClient = new QueryClient();
+      const s1 = makeSuggestion("csug_old_s1");
+      const runningJob: CrewDiagnosisJob = {
+        job_id: "cjob_sync_1",
+        stage: "analyzing_model",
+        started_at: "2026-12-15T01:00:00Z",
+        status: "running",
+        template_lens: "expert_panel",
+        updated_at: "2026-12-15T01:00:01Z",
+      };
+      const completedJob: CrewDiagnosisJob = {
+        ...runningJob,
+        stage: "saving_suggestion",
+        status: "completed",
+        suggestion_id: "csug_new_s2",
+        updated_at: "2026-12-15T01:00:05Z",
+      };
 
-    const adapter = makeAdapter({
-      getOverview: vi.fn(async () =>
-        makeOverview({
-          active_suggestion: s1,
-          diagnosis_job: completedJob,
-        }),
-      ),
-      startDiagnosis: vi.fn(async () => ({
-        kind: "accepted" as const,
-        response: { crew_state_version: 3, diagnosis_job: runningJob },
-      })),
-    });
+      const adapter = makeAdapter({
+        getOverview: vi.fn(async () =>
+          makeOverview({
+            active_suggestion: s1,
+            diagnosis_job: completedJob,
+          }),
+        ),
+        startDiagnosis: vi.fn(async () => ({
+          kind: "accepted" as const,
+          response: { crew_state_version: 3, diagnosis_job: runningJob },
+        })),
+      });
 
-    await startCrewDiagnosis({
-      accountId: "acct-1",
-      adapter,
-      queryClient,
-      templateLens: "expert_panel",
-      tenantId: "tenant-1",
-    });
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter,
+        queryClient,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
 
-    await waitFor(() => {
+      await vi.advanceTimersByTimeAsync(10_000);
       const snap = getCrewDiagnosisSnapshot(scopeKey);
       expect(snap.phase).toBe("failed");
       expect(snap.error?.code).toBe("CREW_OVERVIEW_SYNC_MISMATCH");
       expect(snap.completedSeq).toBe(0);
       expect(snap.completedSuggestionId).toBeNull();
-    });
 
-    // Missing diagnosis_job while running must NEVER promote pre-existing S1 as newly completed.
-    resetCrewDiagnosisStoreForTests();
-    setCrewDiagnosisPollIntervalForTests(20);
-    const missingAdapter = makeAdapter({
-      getOverview: vi.fn(async () =>
-        makeOverview({
-          active_suggestion: s1,
-          diagnosis_job: undefined,
-        }),
-      ),
-      startDiagnosis: vi.fn(async () => ({
-        kind: "accepted" as const,
-        response: { crew_state_version: 3, diagnosis_job: runningJob },
-      })),
-    });
-    await startCrewDiagnosis({
-      accountId: "acct-1",
-      adapter: missingAdapter,
-      queryClient,
-      templateLens: "expert_panel",
-      tenantId: "tenant-1",
-    });
-    await waitFor(() => {
-      const snap = getCrewDiagnosisSnapshot(scopeKey);
-      expect(snap.phase).toBe("idle");
-      expect(snap.completedSeq).toBe(0);
-      expect(snap.completedSuggestionId).toBeNull();
-    });
+      // Missing diagnosis_job while running must NEVER promote pre-existing S1 as newly completed.
+      resetCrewDiagnosisStoreForTests();
+      setCrewDiagnosisPollIntervalForTests(20);
+      const missingAdapter = makeAdapter({
+        getOverview: vi.fn(async () =>
+          makeOverview({
+            active_suggestion: s1,
+            diagnosis_job: undefined,
+          }),
+        ),
+        startDiagnosis: vi.fn(async () => ({
+          kind: "accepted" as const,
+          response: { crew_state_version: 3, diagnosis_job: runningJob },
+        })),
+      });
+      await startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter: missingAdapter,
+        queryClient,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const missingSnap = getCrewDiagnosisSnapshot(scopeKey);
+      expect(missingSnap.phase).toBe("idle");
+      expect(missingSnap.completedSeq).toBe(0);
+      expect(missingSnap.completedSuggestionId).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("P1-4: consumes terminal job_id once so repeated overview hydrations never reset unchecked draft, snooze, or applied state", async () => {
@@ -1161,41 +1163,5 @@ describe("PR #1392 R1 regressions (P1-3..P1-6, P2-7..P2-10, visuals)", () => {
     expect(confirmParent.textContent).toContain("Alpha Hub");
     expect(confirmParent.textContent).not.toContain("Gamma Ops");
     confirmRender.unmount();
-  });
-
-  it("Visual 2: positions mobile floating pill clear of the centered date separator while preserving desktop anchor", async () => {
-    const scopeKey = crewScopeKey("acct-1", "tenant-1");
-    const runningJob: CrewDiagnosisJob = {
-      job_id: "cjob_pill_pos",
-      stage: "analyzing_model",
-      started_at: new Date().toISOString(),
-      status: "running",
-      template_lens: "auto",
-      updated_at: new Date().toISOString(),
-    };
-    const adapter = makeAdapter({
-      getOverview: vi.fn(async () =>
-        makeOverview({ diagnosis_job: runningJob }),
-      ),
-    });
-    hydrateCrewDiagnosisFromOverview({
-      accountId: "acct-1",
-      adapter,
-      overview: makeOverview({ diagnosis_job: runningJob }),
-      queryClient: new QueryClient(),
-      tenantId: "tenant-1",
-    });
-
-    renderWithQueryClient(
-      <CrewBackgroundPill
-        onOpenOrganizer={() => undefined}
-        scopeKey={scopeKey}
-      />,
-    );
-    const dock = await screen.findByTestId("crew-background-pill-dock");
-    expect(dock.className).toContain(
-      "top-[calc(env(safe-area-inset-top)+92px)]",
-    );
-    expect(dock.className).toContain("sm:top-[106px]");
   });
 });

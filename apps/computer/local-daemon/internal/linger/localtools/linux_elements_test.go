@@ -24,6 +24,7 @@ func fixtureState(t *testing.T, app string, elements ...string) *windowState {
 }
 
 func TestElementNumbersStayStableAndMarkNewElements(t *testing.T) {
+	t.Parallel()
 	var index elementIndex
 	first := index.describe(fixtureState(t, "mousepad", "Save", "field"))
 	if !strings.Contains(first, `[1]* push button "Save"`) || !strings.Contains(first, `[2]* text "field" = ""`) {
@@ -37,6 +38,7 @@ func TestElementNumbersStayStableAndMarkNewElements(t *testing.T) {
 }
 
 func TestElementRequestsResolveObservedControls(t *testing.T) {
+	t.Parallel()
 	var index elementIndex
 	index.describe(fixtureState(t, "mousepad", "Save", "field"))
 	request, err := index.elementRequest(1, nil)
@@ -57,6 +59,7 @@ func TestElementRequestsResolveObservedControls(t *testing.T) {
 }
 
 func TestElementReceiptExplainsStaleNumbers(t *testing.T) {
+	t.Parallel()
 	if err := elementReceipt(4, []byte(`{"status":"confirmed"}`), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +79,7 @@ func TestElementReceiptExplainsStaleNumbers(t *testing.T) {
 }
 
 func TestWindowStateKeepsScreenshotOnlyWhereTextCannotDescribeIt(t *testing.T) {
+	t.Parallel()
 	five := []string{"a", "b", "c", "d", "e"}
 	for _, test := range []struct {
 		state *windowState
@@ -95,6 +99,7 @@ func TestWindowStateKeepsScreenshotOnlyWhereTextCannotDescribeIt(t *testing.T) {
 }
 
 func TestParseElementActions(t *testing.T) {
+	t.Parallel()
 	action, err := parseDesktopAction("set_value", json.RawMessage(`{"element":3,"value":""}`))
 	if err != nil || action.element != 3 || action.value == nil || *action.value != "" {
 		t.Fatalf("set_value action=%+v err=%v", action, err)
@@ -112,6 +117,7 @@ func TestParseElementActions(t *testing.T) {
 }
 
 func TestSemanticArgumentKeepsMarkupAndRefusesOversizedText(t *testing.T) {
+	t.Parallel()
 	encoded, err := semanticArgument(map[string]any{"value": strings.Repeat("<", 16000)})
 	if err != nil || len(encoded) > 16100 || strings.Contains(encoded, `\u003c`) {
 		t.Fatalf("len=%d err=%v", len(encoded), err)
@@ -122,6 +128,7 @@ func TestSemanticArgumentKeepsMarkupAndRefusesOversizedText(t *testing.T) {
 }
 
 func TestTitleOnlyWindowNamesTheWindow(t *testing.T) {
+	t.Parallel()
 	var index elementIndex
 	app := &windowState{Window: "Untitled - GIMP"}
 	if !app.needsScreenshot() || !strings.Contains(index.describe(app), "call screenshot") {
@@ -142,6 +149,7 @@ func TestTitleOnlyWindowNamesTheWindow(t *testing.T) {
 }
 
 func TestActionSettlerDefersAndSkipsElapsedWait(t *testing.T) {
+	t.Parallel()
 	var settler actionSettler
 	var slept []time.Duration
 	recordSleep := func(_ context.Context, d time.Duration) error {
@@ -171,6 +179,7 @@ func TestActionSettlerDefersAndSkipsElapsedWait(t *testing.T) {
 }
 
 func TestReadOnlyValuedElementAndGtkFileChooserFallbackState(t *testing.T) {
+	t.Parallel()
 	var index elementIndex
 	readoutVal := "5192"
 	emptyVal := ""
@@ -371,6 +380,7 @@ func TestLinuxRightClickElementRejectedAndOpenDialogStopsBatch(t *testing.T) {
 }
 
 func TestNativeLinuxProgramFitsLinuxKernelMaxArgStrlen(t *testing.T) {
+	t.Parallel()
 	// Linux kernels enforce MAX_ARG_STRLEN (PAGE_SIZE * 32 = 131072 bytes on 4 KiB
 	// pages) for each argv entry, and linux_native.go spawns python3 -u -c with
 	// nativeLinuxProgram as one argument. Keep headroom below 131072 bytes.

@@ -35,6 +35,7 @@ func (s *spyMCPServerStore) CreateTenantSharedServer(_ context.Context, _, _ str
 }
 
 func TestNewServiceNilMCPServerDoesNotWrapTypedNil(t *testing.T) {
+	t.Parallel()
 	svc := NewService(nil, nil, nil, nil, nil, nil, nil)
 	if svc.mcpServers != nil {
 		t.Fatalf("expected nil mcpServers interface when nil *mcpserver.Service is passed")
@@ -42,6 +43,7 @@ func TestNewServiceNilMCPServerDoesNotWrapTypedNil(t *testing.T) {
 }
 
 func TestImportWorkspaceModulesGatesSharedMCPsOnImportAccountSettings(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	sharedMCPs := []RawMCPServer{
 		{

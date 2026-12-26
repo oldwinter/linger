@@ -18,6 +18,7 @@ import (
 )
 
 func TestModelInvokerPi(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture launches the POSIX pnpm Pi shim")
 	}
@@ -238,6 +239,7 @@ func piCapturedMessageText(t *testing.T, raw json.RawMessage) string {
 }
 
 func TestClassifyPiModelInvokeFailureSanitizesAndDistinguishesCauses(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		err         error
@@ -380,6 +382,7 @@ func TestClassifyPiModelInvokeFailureSanitizesAndDistinguishesCauses(t *testing.
 }
 
 func TestModelInvokerPiLengthTruncationClassification(t *testing.T) {
+	t.Parallel()
 	fakeBin := buildAntigravityFakeBinary(t)
 	home := t.TempDir()
 	for _, tc := range []struct {
@@ -502,6 +505,7 @@ func TestModelInvokerPiLengthTruncationClassification(t *testing.T) {
 }
 
 func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
+	t.Parallel()
 	got := modelInvokeUsageFromMap(map[string]native.TokenCount{
 		"local-fixture/model": {
 			Input:      200,
@@ -524,6 +528,7 @@ func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
 }
 
 func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		model string
 		want  bool
@@ -591,6 +596,7 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 }
 
 func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T) {
+	t.Parallel()
 	piDir := t.TempDir()
 	scratch := t.TempDir()
 	trustedNode := filepath.Join(t.TempDir(), "store", "runtime", "node", "abcdef0123456789", "node")
@@ -649,6 +655,7 @@ func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T)
 }
 
 func TestPiUncodedBadRequest(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw  string
 		want bool
@@ -667,6 +674,7 @@ func TestPiUncodedBadRequest(t *testing.T) {
 }
 
 func TestClassifyPiModelInvokeFailureStructuredSentinels(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		stopReason     string

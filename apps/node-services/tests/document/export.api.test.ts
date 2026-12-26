@@ -3,9 +3,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import { installDocumentRuntimeDOM } from "../../src/document/server-dom.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 
-const computation = useDocumentComputation();
+const computation = useInlineDocumentComputation();
 
 const teamHubToken = "teamhub-to-runtime-export-token";
 

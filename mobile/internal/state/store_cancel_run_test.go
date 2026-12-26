@@ -55,6 +55,7 @@ func setupCancelTestStore(t *testing.T, cancelHandler http.HandlerFunc) (*AppSto
 }
 
 func TestCancelRunDoesNotOptimisticallyFlipAbortedOnCancelRequestedOrFailure(t *testing.T) {
+	t.Parallel()
 	var mode atomic.Int32 // 0 = 503, 1 = cancel_requested, 2 = canceled
 	var mu sync.Mutex
 	var reqIDs []string
@@ -169,6 +170,7 @@ func TestCancelRunDoesNotOptimisticallyFlipAbortedOnCancelRequestedOrFailure(t *
 }
 
 func TestLateCancelReceiptForOldRunNeverPollutesNewRun(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	releaseCh := make(chan struct{})
 	var releaseOnce sync.Once
@@ -252,6 +254,7 @@ func TestLateCancelReceiptForOldRunNeverPollutesNewRun(t *testing.T) {
 }
 
 func TestAlreadyTerminalCancelRefreshesAndClearsRoomActiveRunsWithoutCancellation(t *testing.T) {
+	t.Parallel()
 	store, fake := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"run_id":"run_done","status":"already_terminal"}`))
@@ -288,6 +291,7 @@ func TestAlreadyTerminalCancelRefreshesAndClearsRoomActiveRunsWithoutCancellatio
 }
 
 func TestStale503CancelNeverPollutesTransientErrorWhenIdleOrSupersededByFollowUp(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	releaseCh := make(chan struct{})
 	var releaseOnce sync.Once
@@ -389,6 +393,7 @@ func TestStale503CancelNeverPollutesTransientErrorWhenIdleOrSupersededByFollowUp
 }
 
 func TestCancelRunRejectsMismatchedReceiptRunIDWithoutMutatingLocalState(t *testing.T) {
+	t.Parallel()
 	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"run_id":"run_wrong_target","status":"canceled"}`))
@@ -418,6 +423,7 @@ func TestCancelRunRejectsMismatchedReceiptRunIDWithoutMutatingLocalState(t *test
 }
 
 func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t *testing.T) {
+	t.Parallel()
 	fake, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -516,6 +522,7 @@ func TestCancelRunAlreadyTerminalStaleRefreshPreservesConcurrentNewActiveRunB(t 
 }
 
 func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterAttempt2(t *testing.T) {
+	t.Parallel()
 	attempt1Started := make(chan struct{})
 	releaseAttempt1 := make(chan struct{})
 	var releaseOnce sync.Once
@@ -576,6 +583,7 @@ func TestCancelRunSameActiveRunAttempt1Late503DoesNotPolluteTransientErrorAfterA
 }
 
 func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *testing.T) {
+	t.Parallel()
 	type scenario struct {
 		name               string
 		preSeedRunB        bool
@@ -605,6 +613,7 @@ func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *te
 
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
 			fake, err := testutil.NewFakeServer(false)
 			if err != nil {
 				t.Fatalf("NewFakeServer: %v", err)
@@ -781,6 +790,7 @@ func TestCancelRunAlreadyTerminalNonEmptyStaleGetNeverRevertsCompletedRunB(t *te
 }
 
 func TestCancelAttemptSeqReclaimedOnTerminalEventAndGetWithoutSeqReuse(t *testing.T) {
+	t.Parallel()
 	store, _ := setupCancelTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"run_id":"run_sse","status":"cancel_requested"}`))
@@ -900,6 +910,7 @@ func TestCancelAttemptSeqReclaimedOnTerminalEventAndGetWithoutSeqReuse(t *testin
 }
 
 func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(t *testing.T) {
+	t.Parallel()
 	type scenario struct {
 		name        string
 		hostFirst   bool
@@ -914,6 +925,7 @@ func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(
 
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
 			fake, err := testutil.NewFakeServer(false)
 			if err != nil {
 				t.Fatalf("NewFakeServer: %v", err)
@@ -1114,7 +1126,9 @@ func TestCancelRunAlreadyTerminalConcurrentHostRefreshNeverRevertsCompletedRunB(
 }
 
 func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *testing.T) {
+	t.Parallel()
 	t.Run("empty_followup_then_late_load_room_messages_pagination_get", func(t *testing.T) {
+		t.Parallel()
 		fake, err := testutil.NewFakeServer(false)
 		if err != nil {
 			t.Fatalf("NewFakeServer: %v", err)
@@ -1262,6 +1276,7 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 	})
 
 	t.Run("followup_503_immediately_clears_working_and_blocks_resurrection", func(t *testing.T) {
+		t.Parallel()
 		fake, err := testutil.NewFakeServer(false)
 		if err != nil {
 			t.Fatalf("NewFakeServer: %v", err)
@@ -1381,6 +1396,7 @@ func TestCancelRunAlreadyTerminalBlocksLatePaginationGetAnd503Resurrection(t *te
 }
 
 func TestCancelRunAlreadyTerminalDropsRunAAndWorkingImmediatelyBeforeFollowupGetReturns(t *testing.T) {
+	t.Parallel()
 	fake, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -1471,9 +1487,11 @@ func TestCancelRunAlreadyTerminalDropsRunAAndWorkingImmediatelyBeforeFollowupGet
 }
 
 func TestStalePaginationAndHostRefreshNeverEraseNewerSSEActiveRunB(t *testing.T) {
+	t.Parallel()
 	modes := []string{"load_room_messages", "refresh_active_host"}
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			fake, err := testutil.NewFakeServer(false)
 			if err != nil {
 				t.Fatalf("NewFakeServer: %v", err)
@@ -1656,6 +1674,7 @@ func TestStalePaginationAndHostRefreshNeverEraseNewerSSEActiveRunB(t *testing.T)
 }
 
 func TestPreGetSeqPerRoomClearsPreRunStatusesSSEAndPreservesOn503(t *testing.T) {
+	t.Parallel()
 	type runStatusesOutcome string
 	const (
 		outcomeOtherFailed runStatusesOutcome = "other_failed"
@@ -1670,6 +1689,7 @@ func TestPreGetSeqPerRoomClearsPreRunStatusesSSEAndPreservesOn503(t *testing.T) 
 		for _, outcome := range outcomes {
 			name := mode + "/" + string(outcome)
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				fake, err := testutil.NewFakeServer(false)
 				if err != nil {
 					t.Fatalf("NewFakeServer: %v", err)
@@ -1855,6 +1875,7 @@ func TestPreGetSeqPerRoomClearsPreRunStatusesSSEAndPreservesOn503(t *testing.T) 
 }
 
 func TestSingleRoomEmptyRunStatusesPreservesOtherRoomActivityFallback(t *testing.T) {
+	t.Parallel()
 	fake, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

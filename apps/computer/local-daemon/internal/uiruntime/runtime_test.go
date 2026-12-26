@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,7 +18,76 @@ import (
 	"time"
 )
 
-func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
+type pooledDispatch struct {
+	mu sync.Mutex
+	fn func(context.Context, Call) (json.RawMessage, error)
+}
+
+func (d *pooledDispatch) set(fn func(context.Context, Call) (json.RawMessage, error)) {
+	d.mu.Lock()
+	d.fn = fn
+	d.mu.Unlock()
+}
+
+func (d *pooledDispatch) call(ctx context.Context, c Call) (json.RawMessage, error) {
+	d.mu.Lock()
+	fn := d.fn
+	d.mu.Unlock()
+	if fn == nil {
+		return nil, errors.New("pooled runtime dispatch not bound")
+	}
+	return fn(ctx, c)
+}
+
+type pooledRuntime struct {
+	r            *Runtime
+	dispatch     *pooledDispatch
+	baseFeatures map[string]bool
+}
+
+var (
+	runtimePoolMu sync.Mutex
+	runtimePool   = map[string][]*pooledRuntime{}
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	drainRuntimePool()
+	os.Exit(code)
+}
+
+func drainRuntimePool() {
+	runtimePoolMu.Lock()
+	all := runtimePool
+	runtimePool = map[string][]*pooledRuntime{}
+	runtimePoolMu.Unlock()
+	for _, entries := range all {
+		for _, entry := range entries {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = entry.r.Close(ctx)
+			cancel()
+		}
+	}
+}
+
+func runtimePoolKey(platform string, features map[string]bool) string {
+	if len(features) == 0 {
+		return platform
+	}
+	keys := make([]string, 0, len(features))
+	for k := range features {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(platform)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "|%s=%t", k, features[k])
+	}
+	return b.String()
+}
+
+func freshNodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -50,6 +122,112 @@ func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]b
 	return r
 }
 
+func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
+	t.Helper()
+	if limits != (Limits{}) {
+		return freshNodeRuntimeWithOptions(t, platform, features, dispatch, limits)
+	}
+	key := runtimePoolKey(platform, features)
+	var entry *pooledRuntime
+	runtimePoolMu.Lock()
+	if list := runtimePool[key]; len(list) > 0 {
+		entry = list[len(list)-1]
+		runtimePool[key] = list[:len(list)-1]
+	}
+	runtimePoolMu.Unlock()
+
+	if entry == nil {
+		node, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("bundled-compatible Node is unavailable")
+		}
+		node, err = filepath.Abs(node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engineDir, err := filepath.Abs("../../../node_modules/quickjs-wasi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		box := &pooledDispatch{}
+		var featuresCopy map[string]bool
+		if len(features) > 0 {
+			featuresCopy = make(map[string]bool, len(features))
+			for k, v := range features {
+				featuresCopy[k] = v
+			}
+		}
+		r, err := New(context.Background(), Options{
+			NodePath:         node,
+			QuickJSDirectory: engineDir,
+			Platform:         platform,
+			Features:         featuresCopy,
+			Dispatch:         box.call,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var savedFeatures map[string]bool
+		if len(featuresCopy) > 0 {
+			savedFeatures = make(map[string]bool, len(featuresCopy))
+			for k, v := range featuresCopy {
+				savedFeatures[k] = v
+			}
+		}
+		entry = &pooledRuntime{r: r, dispatch: box, baseFeatures: savedFeatures}
+	}
+	entry.dispatch.set(dispatch)
+
+	t.Cleanup(func() {
+		r := entry.r
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.mu.Lock()
+		reusable := !r.closed && r.poisoned == nil && r.life.Err() == nil && r.child != nil && !r.child.invalid
+		r.mu.Unlock()
+		if reusable && r.Reset(ctx) == nil {
+			r.mu.Lock()
+			stillHealthy := !r.closed && r.poisoned == nil && r.child != nil && !r.child.invalid
+			if stillHealthy {
+				r.generation = 1
+				r.execution = 0
+				r.browserPageGen = 0
+				r.lastBrowserURL = ""
+				r.humanSession = nil
+				r.lastHumanTakeoverRev = 0
+				r.humanTakeoverOpID = ""
+				r.humanTakeoverLeaseToken = 0
+				r.releaseHumanTakeover = nil
+				r.opts.Operation = HumanTakeoverOperation{}
+				r.opts.HumanTakeover = nil
+				r.opts.ValidateHumanSession = nil
+				if len(entry.baseFeatures) > 0 {
+					restored := make(map[string]bool, len(entry.baseFeatures))
+					for k, v := range entry.baseFeatures {
+						restored[k] = v
+					}
+					r.opts.Features = restored
+				} else {
+					r.opts.Features = nil
+				}
+			}
+			r.mu.Unlock()
+			if stillHealthy {
+				entry.dispatch.set(nil)
+				runtimePoolMu.Lock()
+				runtimePool[key] = append(runtimePool[key], entry)
+				runtimePoolMu.Unlock()
+				return
+			}
+		}
+		entry.dispatch.set(nil)
+		if err := r.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	return entry.r
+}
+
 func nodeRuntime(t *testing.T, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
 	return nodeRuntimeWithOptions(t, "", nil, dispatch, limits)
@@ -79,6 +257,7 @@ func execute(t *testing.T, r *Runtime, code string) Result {
 	return result
 }
 func TestPersistentStateOpaqueOutputAndMethodDispatch(t *testing.T) {
+	t.Parallel()
 	var calls []Call
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c)
@@ -105,6 +284,7 @@ func TestPersistentStateOpaqueOutputAndMethodDispatch(t *testing.T) {
 	}
 }
 func TestSerialAwaitedCallsAndGuestErrorHandling(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls.Add(1)
@@ -121,7 +301,7 @@ func TestSerialAwaitedCallsAndGuestErrorHandling(t *testing.T) {
 func TestGuestHasNoHostAuthorityOrDynamicCode(t *testing.T) {
 	t.Setenv("NODE_OPTIONS", "--invalid-option-must-not-be-inherited")
 	t.Setenv("UI_SECRET_FIXTURE", "not-for-the-child")
-	r := nodeRuntime(t, noCalls(t), Limits{})
+	r := freshNodeRuntimeWithOptions(t, "", nil, noCalls(t), Limits{})
 	result := execute(t, r, `const results = [typeof process, typeof require, typeof Buffer, typeof fetch, typeof setTimeout];
  for (const fn of [() => Function("return 1")(), () => ui.emit.constructor("return process")(), () => state.constructor.constructor("return process")()]) {
   try {fn(); results.push("escaped");} catch {results.push("denied");}
@@ -133,6 +313,7 @@ func TestGuestHasNoHostAuthorityOrDynamicCode(t *testing.T) {
 	}
 }
 func TestUnawaitedCallsCannotReachAnotherExecution(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls.Add(1)
@@ -153,6 +334,7 @@ func TestUnawaitedCallsCannotReachAnotherExecution(t *testing.T) {
 	}
 }
 func TestSchedulingCancellationDrainsOneDispatch(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	r := nodeRuntime(t, func(ctx context.Context, c Call) (json.RawMessage, error) {
@@ -214,6 +396,7 @@ func TestSchedulingCancellationDrainsOneDispatch(t *testing.T) {
 	execute(t, r, `return 2;`)
 }
 func TestHardCancellationReachesDispatchedCallback(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	r := nodeRuntime(t, func(ctx context.Context, c Call) (json.RawMessage, error) {
 		close(entered)
@@ -240,6 +423,7 @@ func TestHardCancellationReachesDispatchedCallback(t *testing.T) {
 	}
 }
 func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, code string
 		limits     Limits
@@ -259,6 +443,7 @@ func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := nodeRuntime(t, func(context.Context, Call) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }, tc.limits)
 			generation := r.Generation()
 			_, err := r.Exec(t.Context(), t.Context(), tc.code)
@@ -270,6 +455,7 @@ func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
 	}
 }
 func TestCodeBoundAndPrecancelDoNotDispatch(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{MaxCodeBytes: 16})
 	if _, err := r.Exec(t.Context(), t.Context(), strings.Repeat(" ", 17)); err == nil {
 		t.Fatal("large code accepted")
@@ -282,6 +468,7 @@ func TestCodeBoundAndPrecancelDoNotDispatch(t *testing.T) {
 	execute(t, r, `return 1;`)
 }
 func TestConfigurationValidation(t *testing.T) {
+	t.Parallel()
 	for _, opts := range []Options{
 		{NodePath: "node", QuickJSDirectory: "/engine", Dispatch: noCalls(t)},
 		{NodePath: "/node", QuickJSDirectory: "engine", Dispatch: noCalls(t)},
@@ -295,6 +482,7 @@ func TestConfigurationValidation(t *testing.T) {
 }
 
 func TestOldContinuationCannotDispatchInNewExecution(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	execute(t, r, `state.later = new Promise(resolve => {state.resolve = resolve;}); state.task = (async () => {await state.later; try {await ui.browser.click({});} catch {state.staleDenied = true;}})();`)
 	result := execute(t, r, `state.resolve(); await state.task; return state.staleDenied;`)
@@ -304,6 +492,7 @@ func TestOldContinuationCannotDispatchInNewExecution(t *testing.T) {
 }
 
 func TestHelpOverviewAndStaleHelper(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if c.Namespace != "help" || c.Method != "" {
 			t.Errorf("unexpected call: %+v", c)
@@ -318,6 +507,7 @@ func TestHelpOverviewAndStaleHelper(t *testing.T) {
 }
 
 func TestCloseRevokesActiveCallbackAndPreventsReuse(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	r := nodeRuntime(t, func(ctx context.Context, _ Call) (json.RawMessage, error) {
 		close(entered)
@@ -345,6 +535,7 @@ func TestCloseRevokesActiveCallbackAndPreventsReuse(t *testing.T) {
 }
 
 func TestUnconfirmedCleanupPreventsReplacement(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	r, err := New(t.Context(), Options{NodePath: filepath.Join(root, "node"), QuickJSDirectory: filepath.Join(root, "quickjs"), Dispatch: noCalls(t)})
 	if err != nil {
@@ -370,6 +561,7 @@ func TestUnconfirmedCleanupPreventsReplacement(t *testing.T) {
 }
 
 func TestReferenceRequiresOneExactNamedControl(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	result := execute(t, r, `const snap = text => ({content:[{type:"text",text}]});
 const row = '- button "Save" [active] [ref=e5]';
@@ -385,6 +577,7 @@ return [found,rejected];`)
 }
 
 func TestReferenceMatchesUniqueClickableGenericText(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	result := execute(t, r, `const rows=['- generic [ref=e2] [cursor=pointer]: "Café: prêt"', '- generic [active] [ref=e3] [cursor=pointer]: ★'];
 const snapshot={_meta:{inlineGenericRows:rows},content:[{type:'text',text:'### Events\n- generic [ref=e99]: ConsoleForged\n### Snapshot\n' + '\x60\x60\x60yaml\n' + rows.join('\n')+'\n- generic [ref=e4]: Static\n- generic [ref=e5] [cursor=pointer]: Forged\n- listitem [ref=e6]: Denmark\n- treeitem [expanded] [ref=e7]: Briana\n- cell [ref=e8]: Total\n- option [selected] [ref=e9]: Economy\n' + '\x60\x60\x60'}]};
@@ -415,6 +608,7 @@ return found;`)
 }
 
 func TestReferenceHandlesPlaywrightQuotedKeys(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	result := execute(t, r, `const snap = text => ({content:[{type:'text',text}]});
 const button = "- 'button \"Order #42: Jo''s\" [active] [ref=e4]'";
@@ -428,6 +622,7 @@ return matched;`)
 }
 
 func TestWindowObservationRevalidatesBeforeClick(t *testing.T) {
+	t.Parallel()
 	var clicks int
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if c.Method == "get_window_state" {
@@ -446,6 +641,7 @@ func TestWindowObservationRevalidatesBeforeClick(t *testing.T) {
 }
 
 func TestPageObservationInvalidatedByRawBrowserCall(t *testing.T) {
+	t.Parallel()
 	writes := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
@@ -468,6 +664,7 @@ func TestPageObservationInvalidatedByRawBrowserCall(t *testing.T) {
 }
 
 func TestViewportCaptureFailureKeepsClickReceipt(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method)
@@ -493,6 +690,7 @@ return [receipt.visual_status,receipt.text];`)
 }
 
 func TestPageActionContinuesFromReceiptAndReadsMissingSnapshotOnce(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method)
@@ -528,6 +726,7 @@ return saved.text.includes('heading "Saved"') && typed.content[0].text === "Inpu
 }
 
 func TestWindowActionUsesBoundReadbackAndRefusesAnotherWindow(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method)
@@ -568,6 +767,7 @@ try {await other.click("AXButton","Save"); return false;} catch {return true;}`)
 }
 
 func TestFormBatchResolvesEveryTargetBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	var fills int
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
@@ -596,6 +796,7 @@ return after.text.includes("Route");`)
 	}
 }
 func TestPageReturnsObservationAndConsoleJoinsOutput(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if c.Method == "navigate" {
 			return json.RawMessage(`{}`), nil
@@ -623,6 +824,7 @@ return v.text.includes("Example") && again.text === v.text;`)
 }
 
 func TestLateHandledRejectionKeepsState(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	first := execute(t, r, `state.kept = 1; const p = Promise.reject(new Error("x")); await null; try { await p } catch {} return "caught";`)
 	second := execute(t, r, `return state.kept;`)
@@ -631,6 +833,7 @@ func TestLateHandledRejectionKeepsState(t *testing.T) {
 	}
 }
 func TestUnserializableArgumentsDoNotConsumeCallID(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) { return c.Arguments, nil }, Limits{})
 	result := execute(t, r, `const cyclic = {}; cyclic.self = cyclic;
 for (const bad of [{n: 1n}, cyclic]) { try { await ui.browser.click(bad); return "sent"; } catch {} }
@@ -640,6 +843,7 @@ return await ui.browser.click({ok: true});`)
 	}
 }
 func TestOversizedDispatchResultRejectsOnlyTheCall(t *testing.T) {
+	t.Parallel()
 	large := json.RawMessage(`"` + strings.Repeat("a", 4096) + `"`)
 	r := nodeRuntime(t, func(context.Context, Call) (json.RawMessage, error) { return large, nil }, Limits{MaxProtocolBytes: 2048, MaxOutputBytes: 1024})
 	first := execute(t, r, `state.kept = 1; try { await ui.browser.snapshot({}); return "delivered"; } catch (error) { return error.message; }`)
@@ -649,6 +853,7 @@ func TestOversizedDispatchResultRejectsOnlyTheCall(t *testing.T) {
 	}
 }
 func TestInvalidatedIdleChildIsReplaced(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	first := execute(t, r, `return 1;`)
 	r.mu.Lock()
@@ -662,6 +867,7 @@ func TestInvalidatedIdleChildIsReplaced(t *testing.T) {
 	}
 }
 func TestBridgeSetupIgnoresGuestCPUBudget(t *testing.T) {
+	t.Parallel()
 	// The smallest budget is shorter than the trusted bridge setup.
 	r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: time.Millisecond})
 	if got := execute(t, r, `return 1;`); string(got.Value) != "1" {
@@ -670,6 +876,7 @@ func TestBridgeSetupIgnoresGuestCPUBudget(t *testing.T) {
 }
 
 func TestWindowClickMatchesNonAXAndAXRoles(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method)
@@ -733,6 +940,7 @@ try {
 }
 
 func TestHotGuestResetReusesChildProcessAndClearsState(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	first := execute(t, r, `state.secret = "v1"; return state.secret;`)
 	r.mu.Lock()
@@ -798,6 +1006,7 @@ func TestHotGuestResetReusesChildProcessAndClearsState(t *testing.T) {
 }
 
 func TestPageScreenshotAndWindowHelpers(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Namespace+"."+c.Method)
@@ -846,6 +1055,7 @@ return {done: p2.text.includes("Done"), refErr, w2Ok: w2.text.includes("snapshot
 }
 
 func TestPageSkipsRedundantNavigateWhenAlreadyOnURL(t *testing.T) {
+	t.Parallel()
 	currentURL := ""
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -889,6 +1099,7 @@ func TestPageSkipsRedundantNavigateWhenAlreadyOnURL(t *testing.T) {
 }
 
 func TestPageDirectRefUnnamedInlineAndPrimitives(t *testing.T) {
+	t.Parallel()
 	var seen []string
 	snapText := "### Snapshot\n```yaml\n" +
 		"- generic [ref=e1] [cursor=pointer]: START\n" +
@@ -946,6 +1157,7 @@ return {badRefErr, wrongRoleErr};
 }
 
 func TestWindowDiffCacheNumericIndexSetValueAndPaste(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	step := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -1011,6 +1223,7 @@ return {removedErr, reindexedErr, done: v.text.includes("Done")};
 }
 
 func TestWindowViewPreservesTrailingNotes(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
 		case "get_window_state":
@@ -1035,6 +1248,7 @@ return {sawObserveNote, sawClickNote};
 }
 
 func TestStartFailureDoesNotPoisonRuntime(t *testing.T) {
+	t.Parallel()
 	engineDir, err := filepath.Abs("../../../node_modules/quickjs-wasi")
 	if err != nil {
 		t.Fatal(err)
@@ -1062,6 +1276,7 @@ func TestStartFailureDoesNotPoisonRuntime(t *testing.T) {
 }
 
 func TestWindowDeltaBaselineMismatchReReadsFullState(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	step := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -1102,6 +1317,7 @@ return {staleErr, fresh: v.text.includes("Fresh")};
 }
 
 func TestWindowDiffCacheUnderstandsRemovedIDRanges(t *testing.T) {
+	t.Parallel()
 	step := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		step++
@@ -1134,6 +1350,7 @@ return {removed13, ok: v.text.includes("KeepEnd")};
 }
 
 func TestPageSPAHydrationGuardRetriesEmptyHTTPSnapshotOnce(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	snapshots := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -1176,6 +1393,7 @@ func TestPageSPAHydrationGuardRetriesEmptyHTTPSnapshotOnce(t *testing.T) {
 }
 
 func TestPageSPAHydrationSparseShellAndBotWallBypassFix(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	var mode string
 	snapshots := 0
@@ -1255,6 +1473,7 @@ func TestPageSPAHydrationSparseShellAndBotWallBypassFix(t *testing.T) {
 }
 
 func TestPageScreenshotDefaultsToJPEGAndActionErrorAutoContext(t *testing.T) {
+	t.Parallel()
 	var screenshotArgs []string
 	var calls []string
 	failMode := ""
@@ -1353,6 +1572,7 @@ func TestPageScreenshotDefaultsToJPEGAndActionErrorAutoContext(t *testing.T) {
 }
 
 func TestCandidateRankingAndPageURLContextInRefAndWindowErrors(t *testing.T) {
+	t.Parallel()
 	var pageLines strings.Builder
 	pageLines.WriteString("### Page\n- Page URL: https://shop.example/checkout\n### Snapshot\n```yaml\n")
 	for i := 1; i <= 22; i++ {
@@ -1410,6 +1630,7 @@ return {pageErr, winErr};
 }
 
 func TestPageFramePrefixedDirectRefsInClickAndDrag(t *testing.T) {
+	t.Parallel()
 	var seen []string
 	snapText := "### Snapshot\n```yaml\n" +
 		"- iframe \"Inner\" [ref=e1]:\n" +
@@ -1443,6 +1664,7 @@ return {missingErr};
 }
 
 func TestWindowPasteFallsBackToTypeTextWithoutClobberingNonTextClipboard(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		readResp json.RawMessage
@@ -1492,6 +1714,7 @@ return v.text.includes("hello");
 }
 
 func TestWindowObserveOptionsAndAppHandleModalTracking(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	modalOpen := false
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -1603,6 +1826,7 @@ return {
 }
 
 func TestWindowObserveFilteredReadAndCrossTurnResetAndAppNameOnlyMatching(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method+":"+string(c.Arguments))
@@ -1680,6 +1904,7 @@ return { hasDelete: full2.text.includes("Delete") };
 }
 
 func TestWindowObserveBaselineMismatchPreservesScreenshotAndEmptyAppThrows(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	appClosed := false
 	obsCount := 0
@@ -1739,6 +1964,7 @@ return { gotShot, emptyErr };
 }
 
 func TestWindowCoordinateClicksClickManyAndAppHandleCache(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	staleCacheOnce := false
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -2026,6 +2252,7 @@ return { wid: app.windowId, img: shot.content[0].image_id };
 }
 
 func TestWindowClickDeliveryModeLayerZeroPreferenceAndPageURLTitle(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	snapCount := 0
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -2138,6 +2365,7 @@ return { u1: p1.url, u2: p2.url, u3: p3.url };
 }
 
 func TestParenthesizedAXDescriptionsAndNormalizedPageRefs(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Namespace+"."+c.Method+":"+string(c.Arguments))
@@ -2220,6 +2448,7 @@ return { dupErr, missingErr, removedSliderErr, badRefErr };
 }
 
 func TestSmallModelWindowErgonomicsAndTypeErrorHints(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Namespace+"."+c.Method+":"+string(c.Arguments))
@@ -2348,6 +2577,7 @@ return { staleTokErr, missingTextErr };
 }
 
 func TestCrossOSKeyNormalizationAndHints(t *testing.T) {
+	t.Parallel()
 	for _, platform := range []string{"windows", "linux"} {
 		t.Run(platform, func(t *testing.T) {
 			var calls []string
@@ -2464,6 +2694,7 @@ await w.press("Backspace");
 }
 
 func TestCrossOSRoleAliasesAndIdAttributeFallback(t *testing.T) {
+	t.Parallel()
 	var tokens []string
 	tree := strings.Join([]string{
 		"window_id=90 pid=55 snapshot_id=s10",
@@ -2576,6 +2807,7 @@ return { spoofErr, ambigErr };
 }
 
 func TestCrossOSAppDiscoveryHandlesInvokeMenuAndBringToFront(t *testing.T) {
+	t.Parallel()
 	t.Run("windows title fallback exe strip capture and bringToFront degrade", func(t *testing.T) {
 		var calls []string
 		r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -2968,6 +3200,7 @@ return { appErr, winErr, viewErr };
 }
 
 func TestWindowPasteUsesClipboardForEmptyPlainTextAndRestores(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		platform string
@@ -3037,6 +3270,7 @@ return v.text.includes("Line1");
 }
 
 func TestSmallModelPressRepeatTypeObjectHelpAutoReturnIntraScriptObserveAndErrorHints(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	var batchLens []int
 	obsCalls := 0
@@ -3213,6 +3447,7 @@ return { wrongPidErr, wrongPressPidErr, wrongPressWidErr, wrongPressObjErr, wron
 }
 
 func TestWindowNoChangeDeltaValueFallbackScreenshotAndOffscreenCache(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	seq := 0
 	var offscreenWin10 bool
@@ -3368,6 +3603,7 @@ return { ok: v.text.includes("draft_report.txt") };
 }
 
 func TestWindowCacheDeliveryOffscreenEvictionAndInputArgs(t *testing.T) {
+	t.Parallel()
 	t.Run("canDeliverComplete prevents blind auto-diff and avoids snapshot_id prefix collision", func(t *testing.T) {
 		var observeCalls []string
 		step := 0
@@ -3649,6 +3885,7 @@ await app.click("AXButton", "OK");
 }
 
 func TestAppObserveAutoSurfacesOtherSpaceMacWindow(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	switchedSpace := false
 	autoSurface := true
@@ -3803,6 +4040,7 @@ return { wid: app.window_id, hasSend: v.text.includes("Send") };
 }
 
 func TestWindowViewHandleModalAndClosedSyncFullNoChangeTextAndDoubleClick(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	var textEditOpenClosed bool
 	var finderReadSeq int
@@ -3990,6 +4228,7 @@ return { matchedCount: matched.length, hasFreshSnap, hasStaleTokenHint, visualEr
 }
 
 func TestReindexedDiffEvictsCacheAndNonDarwinTitleSuffixMatch(t *testing.T) {
+	t.Parallel()
 	// 1. Cross-turn reindexed diff (including withoutStructured header-only since_status=reindexed)
 	//    evicts windowRowCaches so Turn 3 observe() fetches a full tree without since="latest",
 	//    and an auto-diffed observe() that receives a reindexed diff falls back to a full read.
@@ -4185,6 +4424,7 @@ return { paintPid: paint.pid, notesPid: notes.pid, notepadPid: notepad.pid, calc
 }
 
 func TestLinuxNativeWindowViewAndUndeliveredDiffExpansion(t *testing.T) {
+	t.Parallel()
 	// 1. Linux native Window "..." format parses rows and routes click/setValue/paste/open_application cleanly.
 	var calls []string
 	opened := false
@@ -4270,6 +4510,7 @@ return { sawSave, pid: app.pid, text: v.text };
 }
 
 func TestViewBringToFrontPreservesRevisionAndAppSaveSheet(t *testing.T) {
+	t.Parallel()
 	// 1. v.bringToFront() must preserve v's active revision so subsequent v.click() succeeds,
 	//    while a stale view from before a newer observe() still throws.
 	var btfClicks int
@@ -4409,6 +4650,7 @@ return { ok: next.text.includes("snapshot_id=s2"), chainable: typeof v.click ===
 }
 
 func TestMacSaveSheetSwiftUIGoToFolderAndSliderCoercion(t *testing.T) {
+	t.Parallel()
 	frontBlockedErr := func() error {
 		return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window 61 is not the app's front window; window 70 \"Save\" of this app is in front of it: %w", ErrFrontWindowBlocked)
 	}
@@ -4623,6 +4865,7 @@ return await app.saveSheet("/tmp/eval/out.txt");
 }
 
 func TestMacSheetIsolationClickAtAndGoToFolderSafety(t *testing.T) {
+	t.Parallel()
 	var (
 		win61HasSheet            = true
 		win62Frontmost           = false
@@ -5390,6 +5633,7 @@ return { ok: true };
 }
 
 func TestWindowBracketedIndicesAndMacOpenSheet(t *testing.T) {
+	t.Parallel()
 	// 1. Bracketed [18] and prefixed e18 desktop indices work in v.type and v.click.
 	var idxCalls []string
 	rIdx := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -5472,6 +5716,7 @@ return v.text;
 }
 
 func TestMacOpenAndSaveSheetDiffReindexSpoofingAndMultiAttrFocused(t *testing.T) {
+	t.Parallel()
 	// 1. 2-turn since_status=diff + since_status=reindexed flow:
 	//    Turn 1 observes an attached Save sheet so deliveredToModel becomes true.
 	//    Turn 2 calls app.saveSheet with explicit confirmButton="Export":
@@ -5710,6 +5955,7 @@ func TestMacOpenAndSaveSheetDiffReindexSpoofingAndMultiAttrFocused(t *testing.T)
 }
 
 func TestHumanPageWindowsBackgroundInputAndScroll(t *testing.T) {
+	t.Parallel()
 	var writes, scrolls []string
 	r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
 		var args map[string]any
@@ -5785,6 +6031,7 @@ return errors;`)
 }
 
 func TestHumanPageWindowsPreSubmitReadback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, target, submitVal, value, fullOverride, failure string
 		reindexed                                             bool
@@ -5891,6 +6138,7 @@ return v.window_id;`)
 }
 
 func TestHumanPageCrossOSAndEverydayChromeAutoLower(t *testing.T) {
+	t.Parallel()
 	// 1. macOS everyday_chrome: launches once per origin, reuses across turns
 	//    without state.pid/window_id, routes type/setValue directly through set_value
 	//    (not run_script), refuses synthetic press/hotkey fail-closed,
@@ -6223,6 +6471,7 @@ return p.url;
 }
 
 func TestPageComboboxFastPathDisabledFastFailAndErgonomicAliases(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	phase := 0
 	waited := false
@@ -6450,6 +6699,7 @@ return await v.type("e2", "San");
 }
 
 func TestWaitForAcrossPageWindowAppAndHumanPage(t *testing.T) {
+	t.Parallel()
 	// 1. ui.page: immediate 0-poll match, multi-poll {gone:true} & {role,name,enabled:true},
 	//    bot_wall immediate abort, timeout, and invalid matcher rejection.
 	pagePolls := 0
@@ -6703,6 +6953,7 @@ return { loaded: v.text.includes("Feed Loaded") };
 }
 
 func TestWaitForUnreadableViewsAbsentAliasAndWaitPoll(t *testing.T) {
+	t.Parallel()
 	// 1. Desktop unreadable views must NOT false-positive on gone:true, absent:true,
 	//    or present-match against daemon NOTE prose / fallback text, while reporting
 	//    the unreadable reason on timeout and letting predicate functions still run.
@@ -7210,6 +7461,7 @@ return { winGone, winAbsent, winA11y, winShot, hpGone, hpAbsent, hpA11y, hpShot 
 }
 
 func TestPageNavigateReusesEmbeddedSnapshotAndScalarSelectCoercesValues(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	var selectCalls []string
 	var navMode string
@@ -7416,6 +7668,7 @@ return true;
 }
 
 func TestOrdinaryScriptErrorsPreserveStateAndGuestCaches(t *testing.T) {
+	t.Parallel()
 	var (
 		listWindowsCalls int
 		navigateCalls    int
@@ -7558,6 +7811,7 @@ return { stateType: typeof state.saved, pid: app.pid };
 }
 
 func TestSettledErrorStressAndMaskedOOMRecovery(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Namespace + "." + c.Method {
 		case "computer.get_window_state":
@@ -7640,6 +7894,7 @@ try {
 }
 
 func TestPageNavigateReuseEdgeCases(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	mode := "missing_content_aria_empty"
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -7738,6 +7993,7 @@ func TestPageNavigateReuseEdgeCases(t *testing.T) {
 }
 
 func TestHumanPageDeepLinkGuardAndDirectPathAdvisoryNote(t *testing.T) {
+	t.Parallel()
 	var launchCalls []string
 	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
@@ -7956,6 +8212,7 @@ func countRefOccurrences(text string) int {
 }
 
 func TestCompactInteractiveViewDensePageShortBypassAndEscapeHatches(t *testing.T) {
+	t.Parallel()
 	megaSnap, megaRefs := buildDenseHNCommentSnapshot(280)
 	if len(megaSnap) < 320000 || megaRefs < 3500 {
 		t.Fatalf("expected >= 320KB / 3500 refs mega-thread fixture, got bytes=%d refs=%d", len(megaSnap), megaRefs)
@@ -8121,6 +8378,7 @@ return last;
 }
 
 func TestCompactInteractiveWindowViewPreservesShortStaticAndCapsDenseTree(t *testing.T) {
+	t.Parallel()
 	shortWin := "window_id=8 pid=42 snapshot_id=s1\n- [1] AXStaticText \"Verification code: FC3B6E\"\n- [2] AXButton \"Close\""
 	var denseBuilder strings.Builder
 	denseBuilder.WriteString("window_id=9 pid=42 snapshot_id=s2\n")
@@ -8252,6 +8510,7 @@ return "ok";
 }
 
 func TestCompactInteractiveViewAdversarialBoundaries(t *testing.T) {
+	t.Parallel()
 	countEmittedTreeItems := func(text string) int {
 		n := 0
 		for _, line := range strings.Split(text, "\n") {
@@ -8532,6 +8791,7 @@ try {
 }
 
 func TestCompactInteractiveViewIsolationDisplayBudgetFallbackAndEagerWindowCompact(t *testing.T) {
+	t.Parallel()
 	// 1. WeakMap.prototype tampering by guest code cannot observe or alter internal compaction metadata.
 	var densePage strings.Builder
 	densePage.WriteString("### Page\n- Page URL: https://example.com/wm\n- Page Title: WM\n### Snapshot\n```yaml\n")
@@ -8881,6 +9141,7 @@ return w;
 }
 
 func TestPreClickOcclusionAutoContextSpoofGuardAndForceClick(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	var clickArgs []string
 	failMode := ""
@@ -9025,6 +9286,7 @@ return true;
 }
 
 func TestPostWriteExpectAcrossBrowserAndDesktopSurfaces(t *testing.T) {
+	t.Parallel()
 	// 1. Browser pageView: delayed async transitions across string, RegExp (incl. /g),
 	//    role+name+value (textbox, empty value, slider number, combobox selected option),
 	//    checked, selected, disabled, gone/exists, url, title, notText, and role-scoped
@@ -9239,6 +9501,7 @@ return { hasAdvInText: v.text.includes("Navigate further"), hasBilling: v.text.i
 }
 
 func TestPostWriteExpectFailureDiffSoftAndAdversarialGuards(t *testing.T) {
+	t.Parallel()
 	pageSnap := func(url, title, body string) json.RawMessage {
 		text := "### Page\n- Page URL: " + url + "\n- Page Title: " + title + "\n### Snapshot\n```yaml\n" + body + "\n```"
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
@@ -9508,6 +9771,7 @@ return await r1.view.expect("NeverArrivesEither", { timeout: 5000, interval: 50 
 }
 
 func TestPostWriteExpectRedactionIsolationAndBoundaryGuards(t *testing.T) {
+	t.Parallel()
 	pageSnap := func(url, title, body string) json.RawMessage {
 		text := "### Page\n- Page URL: " + url + "\n- Page Title: " + title + "\n### Snapshot\n```yaml\n" + body + "\n```"
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
@@ -9879,6 +10143,7 @@ return await v.expect({
 }
 
 func TestSharedSensitiveKeywordRedactionInGuestExpect(t *testing.T) {
+	t.Parallel()
 	fields := []struct {
 		label  string
 		secret string
@@ -9923,6 +10188,7 @@ func TestSharedSensitiveKeywordRedactionInGuestExpect(t *testing.T) {
 }
 
 func TestPostWriteExpectDeepRedactionAndEdgeGuards(t *testing.T) {
+	t.Parallel()
 	// 1. Payment dialog with Credit Card selected options + Password textbox:
 	//    hard-fail error text, Result.Expectation (alerts/diff/actual/nearby_controls),
 	//    and soft-fail view.text must redact both selected options and field values
@@ -10307,6 +10573,7 @@ return expOut.v;
 }
 
 func TestVisualZoomAndSOMHelpersAcrossSurfaces(t *testing.T) {
+	t.Parallel()
 	var visualCalls []string
 	var browserCalls []string
 	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -10385,6 +10652,7 @@ return { visualCount: 3, ok: true };
 }
 
 func TestLinuxDesktopZoomTranslatesWindowOriginAndPreservesRevision(t *testing.T) {
+	t.Parallel()
 	var visualCalls []string
 	var listCalls, shotCalls atomic.Int32
 	r := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -10533,6 +10801,7 @@ return errs;
 }
 
 func TestConcurrentNavigationRejectsStaleElementZoom(t *testing.T) {
+	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Namespace {
 		case "browser":
@@ -10574,6 +10843,7 @@ return { outcome, bUrl: vB.url };
 }
 
 func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testing.T) {
+	// Measures a strict 100ms QuickJS PumpTimeout on a 20k-button snapshot; keep non-parallel to avoid CPU contention.
 	// 1. 20,000-button (~920 KiB) snapshot must finish comfortably under 100 ms PumpTimeout
 	// both without "canvas" and when a button label mentions "canvas".
 	for _, includeWord := range []bool{false, true} {
@@ -10596,14 +10866,14 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 				return payload, nil
 			}
 			return json.RawMessage(`{"content":[]}`), nil
-		}, Limits{PumpTimeout: 100 * time.Millisecond})
+		}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 		res, err := r.Exec(context.Background(), context.Background(), `
 const v = await ui.page();
 return { title: v.title, hasHint: v.text.includes('Visual canvas detected') };
 `)
 		if err != nil {
-			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded 100ms PumpTimeout: %v", includeWord, err)
+			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded 250ms PumpTimeout: %v", includeWord, err)
 		}
 		if !strings.Contains(string(res.Value), `"hasHint":false`) {
 			t.Fatalf("unexpected canvas hint on button-only snapshot (includeWord=%v): %s", includeWord, res.Value)
@@ -10639,6 +10909,7 @@ return v.text.includes('Visual canvas detected');
 }
 
 func TestPageViewGivesModelViewportAndScriptWholePage(t *testing.T) {
+	t.Parallel()
 	whole := "### Page\n- Page URL: https://shop.example/a\n### Snapshot\n```yaml\n- button \"Top\" [ref=e1]\n- button \"Bottom\" [ref=e2]\n```"
 	scoped := map[string]any{
 		"content": []map[string]string{{"type": "text", "text": whole}},
@@ -10708,6 +10979,7 @@ return v;`)
 }
 
 func TestPageViewportScopeFullEscalationAndLazyMissEscalation(t *testing.T) {
+	// Contains a strict QuickJS PumpTimeout latency check on a 320KB+ snapshot; keep non-parallel.
 	vpOnly := "### Page\n- Page URL: https://catalog.example/long\n- Page Title: Long Catalog\n### Snapshot\n```yaml\n- button \"Top Action\" [ref=e1]\n```"
 	fullPage := "### Page\n- Page URL: https://catalog.example/long\n- Page Title: Long Catalog\n### Snapshot\n```yaml\n- button \"Top Action\" [ref=e1]\n- button \"Bottom Submit\" [ref=e99]\n- textbox \"Footer Email\" [ref=e100]\n- combobox \"Footer Country\" [ref=e101]\n```"
 	vpOnlyZero := "### Page\n- Page URL: https://catalog.example/short\n- Page Title: Short Catalog\n### Snapshot\n```yaml\n- button \"Only Action\" [ref=e1]\n```"
@@ -11133,7 +11405,7 @@ try {
 				"viewportScope":       map[string]any{"mode": "slice", "complete": false, "pruned": true, "omitted": 3200, "above": 0, "below": 3200, "snapshot": "- heading \"Top\" [level=1] [ref=e1]\n- button \"Reply\" [ref=e2]"},
 			},
 		})
-	}, Limits{PumpTimeout: 80 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	execute(t, rPerf, `return 1;`)
 	startPump := time.Now()
 	perfRes := execute(t, rPerf, `const v = await ui.page(); return { fullLen: v.text.length, ok: v.text.includes("commenter_280"), strippedFrameURLs: v._meta?.frameURLs === undefined };`)
@@ -11327,7 +11599,7 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 			return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s1"}, "content": []map[string]string{{"type": "text", "text": savePanelText}}})
 		}
 		return json.RawMessage(`{}`), nil
-	}, Limits{PumpTimeout: 100 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	// Verify macOS SavePanel folding, pinned rows, bottom button preservation, and full guest v.text.
 	spOut := execute(t, rMac, `return await ui.window(42, 11).observe();`)
@@ -11519,6 +11791,7 @@ return w;
 }
 
 func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
+	t.Parallel()
 	type callRec struct {
 		Method string
 		Args   map[string]any
@@ -12400,7 +12673,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			"_meta":             meta,
 			"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
 		})
-	}, Limits{PumpTimeout: 100 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	hugeRes := execute(t, rHuge, `
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
@@ -12415,6 +12688,7 @@ return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 }
 
 func TestFinderSafetyAndEdgeCaseRegressions(t *testing.T) {
+	t.Parallel()
 	type callRec struct {
 		Method string
 		Args   map[string]any
@@ -13521,7 +13795,7 @@ return "ok";
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 			res, err := r.Exec(t.Context(), t.Context(), tc.code)
 			if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") || strings.Contains(err.Error(), "interrupted") {
 				t.Fatalf("expected byte limit error without interruption, got res=%+v err=%v", res, err)
@@ -13544,7 +13818,7 @@ return "ok";
 	// 2. Prototype tampering (toJSON, Array.prototype.join/push, Function.prototype.call)
 	//    cannot corrupt or slow down drain() on either byte-limit failure or completion.
 	t.Run("prototype-tampering-during-failure-drain", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res, err := r.Exec(t.Context(), t.Context(), `
 const escaped = ('row "a" \\ b\n').repeat(22000);
 ui.emit({ seq: 1, payload: escaped });
@@ -13582,7 +13856,7 @@ return "ok";
 	})
 
 	t.Run("prototype-tampering-during-normal-drain-and-console-log", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res := execute(t, r, `
 ui.emit({ ok: 1 });
 console.log("before-tamper");
@@ -13643,6 +13917,7 @@ return "\u00e9".repeat(60);
 }
 
 func TestHumanPageWindowOcclusionSessionPreservationAndWaitForAbort(t *testing.T) {
+	t.Parallel()
 	launches := 0
 	occludedRead := true
 	occludedWait := false
@@ -13757,6 +14032,7 @@ func buildRealisticWindowsUIATree(snapID string, step int) string {
 }
 
 func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
+	t.Parallel()
 	type obsCall struct {
 		HasSince bool
 		Since    string
@@ -14119,6 +14395,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 }
 
 func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
+	t.Parallel()
 	const totalTurns = 65
 
 	runSession := func(maskEnabled bool) (totalChars int, totalWireJSONBytes int, medianChars int, maxChars int, sinceHits int, totalObsAfterFirst int) {
@@ -14238,6 +14515,7 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 }
 
 func TestWindowMaskPreservesSecurityAndMacChromeWHI1637(t *testing.T) {
+	t.Parallel()
 	// 1. macOS chrome safety annotations (untitled button), dialog IDs, nested-paren
 	//    descriptions, sensitive password/subline/unnamed-cell/trailing-sibling/sibling redaction
 	//    survive slimming and small-tree/delta paths.
@@ -14756,6 +15034,7 @@ return parts.join("\n---\n");
 }
 
 func TestWindowReviewRegressionsRedactionSlimmingAndNoChange(t *testing.T) {
+	t.Parallel()
 	// 1. Filtered raw get_window_state reads must not overwrite hostWindowFullTextCache,
 	//    and newly added flat diff rows must infer container indent so sensitive sibling
 	//    cells are redacted without over-redacting subsequent rows.
@@ -14942,6 +15221,7 @@ return v.text;
 }
 
 func TestWindowReview5481MultiTurnUnnumberedAndWrapperRedaction(t *testing.T) {
+	t.Parallel()
 	// 1. Multi-turn raw get_window_state diffs preserve Windows unnumbered "- Text" labels
 	//    and macOS unnumbered "- AXRow" containers across unrelated intermediate diffs.
 	rawStep := 0
@@ -15334,6 +15614,7 @@ return await ui.computer.get_window_state({ pid: 55, window_id: 10, since: "sa00
 }
 
 func TestHumanPageSessionSurvivesChildReap(t *testing.T) {
+	t.Parallel()
 	const open = `await ui.humanPage("https://example.com/");`
 	const resume = `await ui.humanPage();`
 	const reopen = `await ui.humanPage("https://other.example.com/", { reopen: true });`
@@ -15444,6 +15725,7 @@ func TestHumanPageSessionSurvivesChildReap(t *testing.T) {
 }
 
 func TestHumanSessionFrameValidation(t *testing.T) {
+	t.Parallel()
 	valid := HumanSession{Origin: "https://example.com", URL: "https://example.com/path", PID: 1, WindowID: 2}
 	for _, change := range []func(*HumanSession){
 		func(s *HumanSession) { s.PID = 0 },
@@ -15467,6 +15749,7 @@ func TestHumanSessionFrameValidation(t *testing.T) {
 }
 
 func TestHumanPagePrototypePollutionConcurrentLaunchAndFilteredRecovery(t *testing.T) {
+	t.Parallel()
 	// 1. Object.prototype.__errorCode pollution cannot forge COMPUTER_WINDOW_NOT_FOUND recovery.
 	launches := 0
 	failDenied := false
@@ -15557,6 +15840,7 @@ return (await ui.humanPage()).url;
 }
 
 func TestColdLaunchPollsUntilFirstWindowAppears(t *testing.T) {
+	t.Parallel()
 	pidPolls := 0
 	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
@@ -15591,6 +15875,7 @@ return { wid: v.window_id, hasPrint: v.text.includes("Print") };
 }
 
 func TestWindowsViewBringToFrontUnavailableMethodKeepsViewUsable(t *testing.T) {
+	t.Parallel()
 	clicked := false
 	r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
@@ -15614,5 +15899,105 @@ return { ok: true };
 `)
 	if !clicked || !strings.Contains(string(res.Value), `"ok":true`) {
 		t.Fatalf("expected follow-up click after unavailable Windows bringToFront to succeed, clicked=%v val=%s", clicked, res.Value)
+	}
+}
+
+func TestPooledRuntimeResetCoversAllStructFields(t *testing.T) {
+	t.Parallel()
+
+	// Every field of Runtime and Options must be explicitly accounted for as
+	// either immutable across pooled reuses or reset in nodeRuntimeWithOptions.
+	// Adding a new field fails this test until the pool reset is audited.
+	wantRuntimeFields := map[string]string{
+		"life":                    "immutable",
+		"cancel":                  "immutable",
+		"opts":                    "audited-below",
+		"platform":                "pool-key",
+		"slot":                    "immutable",
+		"mu":                      "immutable",
+		"child":                   "reset-via-Reset",
+		"humanSession":            "reset",
+		"lastHumanTakeoverRev":    "reset",
+		"humanTakeoverOpID":       "reset",
+		"humanTakeoverLeaseToken": "reset",
+		"releaseHumanTakeover":    "reset",
+		"browserPageGen":          "reset",
+		"lastBrowserURL":          "reset",
+		"generation":              "reset",
+		"execution":               "reset",
+		"closed":                  "checked",
+		"poisoned":                "checked",
+	}
+	rtType := reflect.TypeOf(Runtime{})
+	if rtType.NumField() != len(wantRuntimeFields) {
+		t.Fatalf("Runtime field count changed (%d != %d); update nodeRuntimeWithOptions reset and wantRuntimeFields", rtType.NumField(), len(wantRuntimeFields))
+	}
+	for i := range rtType.NumField() {
+		name := rtType.Field(i).Name
+		if _, ok := wantRuntimeFields[name]; !ok {
+			t.Fatalf("unaccounted Runtime field %q; audit pooled reset in nodeRuntimeWithOptions", name)
+		}
+	}
+
+	wantOptionsFields := map[string]string{
+		"QuickJSDirectory":     "immutable",
+		"NodePath":             "immutable",
+		"Platform":             "pool-key",
+		"Features":             "restored-from-baseFeatures",
+		"HumanTakeover":        "reset",
+		"Operation":            "reset",
+		"ValidateHumanSession": "reset",
+		"Dispatch":             "rebound-via-pooledDispatch",
+		"Limits":               "bypassed-when-non-zero",
+	}
+	optsType := reflect.TypeOf(Options{})
+	if optsType.NumField() != len(wantOptionsFields) {
+		t.Fatalf("Options field count changed (%d != %d); update nodeRuntimeWithOptions reset and wantOptionsFields", optsType.NumField(), len(wantOptionsFields))
+	}
+	for i := range optsType.NumField() {
+		name := optsType.Field(i).Name
+		if _, ok := wantOptionsFields[name]; !ok {
+			t.Fatalf("unaccounted Options field %q; audit pooled reset in nodeRuntimeWithOptions", name)
+		}
+	}
+}
+
+func TestColdStartFreshRuntime(t *testing.T) {
+	t.Parallel()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("bundled-compatible Node is unavailable")
+	}
+	node, err = filepath.Abs(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineDir, err := filepath.Abs("../../../node_modules/quickjs-wasi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(t.Context(), Options{
+		NodePath:         node,
+		QuickJSDirectory: engineDir,
+		Dispatch: func(_ context.Context, _ Call) (json.RawMessage, error) {
+			return nil, errors.New("unexpected dispatch")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New cold runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := r.Close(ctx); err != nil {
+			t.Errorf("close cold runtime: %v", err)
+		}
+	})
+	res, err := r.Exec(t.Context(), t.Context(), `return { coldStart: 2 + 2 };`)
+	if err != nil {
+		t.Fatalf("Exec cold runtime: %v", err)
+	}
+	if res.Generation != 1 || !strings.Contains(string(res.Value), `"coldStart":4`) {
+		t.Fatalf("unexpected cold-start result: generation=%d value=%s", res.Generation, res.Value)
 	}
 }

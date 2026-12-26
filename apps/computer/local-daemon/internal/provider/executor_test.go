@@ -25,6 +25,7 @@ type fakeBackend struct {
 }
 
 func TestPrepareMCPPreservesContextCause(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	results := make(chan native.Outcome, 1)
 	messages := make(chan native.Event)
@@ -50,6 +51,7 @@ func (f fakeBackend) Start(_ context.Context, _ string, options native.RunSpec) 
 }
 
 func TestExecutorMapsProviderEventsAndResult(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event, 1)
 	results := make(chan native.Outcome, 1)
 	messages <- native.Event{Kind: native.EventText, Body: "hello"}
@@ -93,6 +95,7 @@ func TestExecutorMapsProviderEventsAndResult(t *testing.T) {
 }
 
 func TestExecutorPreservesCleanupFailureAfterEventWriteFailure(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event, 1)
 	messages <- native.Event{Kind: native.EventText, Body: "partial"}
 	close(messages)
@@ -118,6 +121,7 @@ func TestExecutorPreservesCleanupFailureAfterEventWriteFailure(t *testing.T) {
 }
 
 func TestExecutorPreservesConfirmedCleanupWhenFinalRetryCloseEmitFails(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event, 2)
 	messages <- native.Event{Kind: native.EventStatus, Status: "running", TurnID: "native-turn"}
 	messages <- native.Event{Kind: native.EventRetry, Diagnostics: &native.RuntimeFailureDiagnostics{Code: "responseStreamDisconnected"}}
@@ -155,6 +159,7 @@ func TestExecutorPreservesConfirmedCleanupWhenFinalRetryCloseEmitFails(t *testin
 }
 
 func TestExecutorPreservesConfirmedCleanupAfterMidRunEventWriteFailure(t *testing.T) {
+	t.Parallel()
 	baseTime := time.UnixMilli(10_000)
 	status429 := 429
 	messages := make(chan native.Event, 3)
@@ -189,6 +194,7 @@ func TestExecutorPreservesConfirmedCleanupAfterMidRunEventWriteFailure(t *testin
 }
 
 func TestExecutorSynthesizesResultOnlyRunOutput(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event, 1)
 	messages <- native.Event{Kind: native.EventStatus, Status: "running", TurnID: "native-turn"}
 	results := make(chan native.Outcome, 1)
@@ -230,6 +236,7 @@ func TestExecutorSynthesizesResultOnlyRunOutput(t *testing.T) {
 }
 
 func TestExecutorClosesStreamWithEmptyFinalAnswer(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event, 1)
 	messages <- native.Event{Kind: native.EventText, ID: "commentary", Body: "Draft saved."}
 	close(messages)
@@ -273,6 +280,7 @@ func TestExecutorClosesStreamWithEmptyFinalAnswer(t *testing.T) {
 }
 
 func TestNormalizeMessagePreservesProviderMessageIdentity(t *testing.T) {
+	t.Parallel()
 	first := normalizeMessage(native.Event{
 		Kind: native.EventText, ID: "message-progress", Body: "working",
 	}, "operation-1").(map[string]any)
@@ -286,6 +294,7 @@ func TestNormalizeMessagePreservesProviderMessageIdentity(t *testing.T) {
 }
 
 func TestExecutorRequiresLingerEventEmitter(t *testing.T) {
+	t.Parallel()
 	_, err := (Executor{}).Start(context.Background(), OperationSpec{
 		Provider:       "codex",
 		ExecutablePath: "/bin/codex",
@@ -296,6 +305,7 @@ func TestExecutorRequiresLingerEventEmitter(t *testing.T) {
 }
 
 func TestExecutorOwnsOperationTempDirectoryUntilProviderCleanup(t *testing.T) {
+	t.Parallel()
 	base := filepath.Join(t.TempDir(), "operation-tmp")
 	messages := make(chan native.Event)
 	close(messages)
@@ -342,6 +352,7 @@ func TestExecutorOwnsOperationTempDirectoryUntilProviderCleanup(t *testing.T) {
 }
 
 func TestExecutorPreservesFailureDiagnostics(t *testing.T) {
+	t.Parallel()
 	diagnostics := native.RuntimeFailureDiagnostics{Code: "httpConnectionFailed", StatusCode: new(429), ExitCode: new(3), Signal: "SIGSEGV"}
 	messages := make(chan native.Event)
 	close(messages)
@@ -389,6 +400,7 @@ func finishedRun(outcome native.Outcome, events ...native.Event) *native.Run {
 }
 
 func TestExecutorReturnsSessionNotFoundWithoutSilentFallback(t *testing.T) {
+	t.Parallel()
 	for _, provider := range []string{"codex", "claude", "pi", "antigravity"} {
 		t.Run(provider, func(t *testing.T) {
 			var specs []native.RunSpec
@@ -422,6 +434,7 @@ func TestExecutorReturnsSessionNotFoundWithoutSilentFallback(t *testing.T) {
 }
 
 func TestRunStartedOffersYieldOnlyWithNativeSession(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		run     bool
 		session string
@@ -444,6 +457,7 @@ func (b failingStartBackend) Start(context.Context, string, native.RunSpec) (*na
 }
 
 func TestExecutorPrepareProviderAntigravityAndNotEligiblePropagation(t *testing.T) {
+	t.Parallel()
 	t.Run("not_eligible", func(t *testing.T) {
 		executor := Executor{
 			NewBackend: func(string, native.Profile) (native.Runtime, error) {
@@ -516,6 +530,7 @@ func TestExecutorPrepareProviderAntigravityAndNotEligiblePropagation(t *testing.
 }
 
 func TestExecutorFlushesStalledSingleLineReasoning(t *testing.T) {
+	t.Parallel()
 	messages := make(chan native.Event)
 	results := make(chan native.Outcome, 1)
 	published := make(chan map[string]any, 16)
@@ -592,6 +607,7 @@ func TestExecutorFlushesStalledSingleLineReasoning(t *testing.T) {
 }
 
 func TestExecutorReasoningDeadlineWhileStreaming(t *testing.T) {
+	t.Parallel()
 	for _, keyed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("keyed=%t", keyed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -664,6 +680,7 @@ func TestExecutorReasoningDeadlineWhileStreaming(t *testing.T) {
 }
 
 func TestExecutorPiSyncsManagedCompactionBeforeDigestAndLeavesPersonalUntouched(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "localmodels", "state")
 	managedAgentDir := filepath.Join(root, "localmodels", "tools", "gateway-home", ".pi", "agent")
@@ -839,6 +856,7 @@ func TestExecutorPiSyncsManagedCompactionBeforeDigestAndLeavesPersonalUntouched(
 }
 
 func TestExecutorRespondingAndRemoteReviewBoundaries(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		messages := make(chan native.Event)
 		results := make(chan native.Outcome, 1)
@@ -922,6 +940,7 @@ func TestExecutorRespondingAndRemoteReviewBoundaries(t *testing.T) {
 }
 
 func TestExecutorSuppressesFinishesAfterUndeliveredStart(t *testing.T) {
+	t.Parallel()
 	turn := native.Event{Kind: native.EventStatus, TurnID: "turn"}
 	compaction := native.Event{Kind: native.EventCompaction}
 	for _, tc := range []struct {
@@ -962,6 +981,7 @@ func TestExecutorSuppressesFinishesAfterUndeliveredStart(t *testing.T) {
 }
 
 func TestExecutorRetriesUndeliveredPhaseFinishOnTeardown(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	executor := Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
@@ -1004,6 +1024,7 @@ func TestExecutorRetriesUndeliveredPhaseFinishOnTeardown(t *testing.T) {
 }
 
 func TestExecutorCancellationDuringPrefillGraceWithDelayedNativeCleanupNeverSurfacesPrefill(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		pct := func(v int) *int { return &v }
@@ -1085,6 +1106,7 @@ func TestExecutorCancellationDuringPrefillGraceWithDelayedNativeCleanupNeverSurf
 }
 
 func TestExecutorBufferedLifecycleEventsBeatExpiredPrefillGraceTimer(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	pct := func(v int) *int { return &v }
 	for _, tc := range []struct {
@@ -1216,6 +1238,7 @@ func TestExecutorBufferedLifecycleEventsBeatExpiredPrefillGraceTimer(t *testing.
 }
 
 func TestExecutorRespondingDeadlineNotStarvedBySustainedBufferedStream(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		messages := make(chan native.Event, 64)
@@ -1285,6 +1308,7 @@ func TestExecutorRespondingDeadlineNotStarvedBySustainedBufferedStream(t *testin
 }
 
 func TestExecutorCancellationBetweenAwaitFinishAndPrefillStartNeverEmitsPrefill(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		pct := func(v int) *int { return &v }

@@ -9,6 +9,7 @@ import (
 )
 
 func TestRoomsContextTelemetryDecodingAndSideChat(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedOpsRuntime(t)
 	var seenSideChat string
 	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
@@ -115,6 +116,7 @@ func TestRoomsContextTelemetryDecodingAndSideChat(t *testing.T) {
 }
 
 func TestRoomsContextTelemetryGraceful404And403Fallback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -154,6 +156,7 @@ func TestRoomsContextTelemetryGraceful404And403Fallback(t *testing.T) {
 }
 
 func TestOpsTelemetrySystemAndUsageSummaryAndComputeEnrichment(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedOpsRuntime(t)
 	ten := srv.TenantID
 	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
@@ -428,6 +431,7 @@ func TestOpsTelemetrySystemAndUsageSummaryAndComputeEnrichment(t *testing.T) {
 }
 
 func TestRunUsageAndUsageUpdatedEventBackwardCompatibility(t *testing.T) {
+	t.Parallel()
 	// 1. Legacy RoomRunStatus without usage or optional fields decodes cleanly.
 	var legacyStatus api.RoomRunStatus
 	if err := json.Unmarshal([]byte(`{"run_id":"run_old","room_id":"r1","status":"running"}`), &legacyStatus); err != nil {
@@ -507,6 +511,7 @@ func TestRunUsageAndUsageUpdatedEventBackwardCompatibility(t *testing.T) {
 }
 
 func TestTelemetryActionsDemoMode(t *testing.T) {
+	t.Parallel()
 	rt := startDemoOpsRuntime(t)
 
 	resp, rawData, err := dispatchOpsJSON(t, rt, "rooms.contextTelemetry", map[string]any{"room_id": "room_demo_1"})

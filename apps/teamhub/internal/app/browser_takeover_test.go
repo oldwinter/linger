@@ -10,6 +10,7 @@ import (
 )
 
 func TestBrowserTakeoverRejectsCookieAndSpoofedHeaders(t *testing.T) {
+	t.Parallel()
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Set("request_id", "test")
@@ -23,6 +24,7 @@ func TestBrowserTakeoverRejectsCookieAndSpoofedHeaders(t *testing.T) {
 }
 
 func TestBrowserInputNeedsLeaseAndVersion(t *testing.T) {
+	t.Parallel()
 	lease, version, x, y, bad := "lease", 1, 0.0, 1.0, 1.01
 	for _, tc := range []struct {
 		command httpapi.BrowserTakeoverCommand

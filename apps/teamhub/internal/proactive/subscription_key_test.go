@@ -9,6 +9,7 @@ import (
 )
 
 func TestNormalizeMailSubscriptionKey(t *testing.T) {
+	t.Parallel()
 	// Separate account + thread ID and embedded account:thread ID normalize identically.
 	a, err := NormalizeSubscriptionKey("gmail", "  External_Connection_ABC ", "  18F3aBcDeF  ")
 	if err != nil {
@@ -69,6 +70,7 @@ func TestNormalizeMailSubscriptionKey(t *testing.T) {
 }
 
 func TestNormalizeHerdrAndHerdrCoreSubscriptionKey(t *testing.T) {
+	t.Parallel()
 	// Legacy herdr: distinct stateChangeSeq values map to the same computer/pane key.
 	h1, err := NormalizeSubscriptionKey(SourceHerdr, "", "computer-1/w1:p1/5")
 	if err != nil {
@@ -143,6 +145,7 @@ func TestNormalizeHerdrAndHerdrCoreSubscriptionKey(t *testing.T) {
 }
 
 func TestNormalizeGitHubSubscriptionKey(t *testing.T) {
+	t.Parallel()
 	forms := []string{
 		"OldWinter/Linger#6",
 		"  oldwinter/linger#0006  ",
@@ -204,6 +207,7 @@ func TestNormalizeGitHubSubscriptionKey(t *testing.T) {
 }
 
 func TestClassifyEventActorConservativeHumanOnlyPolicy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		event     Event
@@ -319,6 +323,7 @@ func TestClassifyEventActorConservativeHumanOnlyPolicy(t *testing.T) {
 }
 
 func TestNormalizeLinearAndWebhookSubscriptionKeys(t *testing.T) {
+	t.Parallel()
 	forms := []string{
 		"ENG-42",
 		"  eng-0042  ",

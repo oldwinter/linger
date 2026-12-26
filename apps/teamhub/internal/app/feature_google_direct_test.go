@@ -24,6 +24,7 @@ import (
 )
 
 func TestGoogleDirectOAuthHandlersRoundTrip(t *testing.T) {
+	t.Parallel()
 	repo := directgoogle.NewMemoryRepository()
 	repo.GrantMember("tenant_abc", "acct_owner")
 
@@ -119,6 +120,7 @@ func (r staticDirectGoogleResolver) ResolveOnlineComputer(_ context.Context, _, 
 }
 
 func TestAppGoogleDirectRPCBridgeGuardrailsAndSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
 
@@ -223,6 +225,7 @@ func TestAppGoogleDirectRPCBridgeGuardrailsAndSync(t *testing.T) {
 }
 
 func TestAppReconnectTokenHealthSyncUpdatesStatusAndDegradesSafely(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 4, 22, 30, 0, 0, time.UTC)
 

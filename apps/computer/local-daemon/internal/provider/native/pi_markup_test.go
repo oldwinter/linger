@@ -141,6 +141,7 @@ var piMarkupExamples = map[string]string{
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
+	t.Parallel()
 	input := `<tool_call id="1">private-note` + strings.Repeat("x", 16354)
 	if got := piFilterMarkup(input); got != "" {
 		t.Fatalf("unclosed overflow tool block flushed %d bytes, want bounded suppression to EOF", len(got))
@@ -166,6 +167,7 @@ func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
 }
 
 func TestPiMarkupOverflowBoundsBuffers(t *testing.T) {
+	t.Parallel()
 	// P2-2: an over-cap leading JSON key string must not retain key bytes
 	// after held overflows; capture is disabled until the object ends.
 	keyInput := `{"` + strings.Repeat("k", 131072)
@@ -220,6 +222,7 @@ func piStreamChunks(chunks []string) string {
 }
 
 func TestPiMarkupFilterChunkInvariance(t *testing.T) {
+	t.Parallel()
 	for input, want := range piMarkupExamples {
 		if got := piFilterMarkup(input); got != want {
 			t.Errorf("whole %q = %q, want %q", input, got, want)
@@ -243,6 +246,7 @@ func TestPiMarkupFilterChunkInvariance(t *testing.T) {
 }
 
 func TestPiMarkupFilterStreamsVisibleTextEarly(t *testing.T) {
+	t.Parallel()
 	var filter piMarkupFilter
 	if got := filter.push("hello <|ana"); got != "hello " {
 		t.Fatalf("pushed = %q", got)
@@ -261,6 +265,7 @@ func TestPiMarkupFilterStreamsVisibleTextEarly(t *testing.T) {
 }
 
 func TestPiMarkupLargeByteStream(t *testing.T) {
+	t.Parallel()
 	input := "call:tool{" + strings.Repeat(`"key":{"q":"\\"},`, 10000) + `value:<|"|>{literal}<|"|>}done`
 	var f piMarkupFilter
 	var out strings.Builder

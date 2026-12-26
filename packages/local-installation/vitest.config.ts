@@ -9,7 +9,7 @@ export default defineConfig({
     include: ["src/**/*.test.ts"],
     // Real Windows ACL and listener checks launch PowerShell processes.
     testTimeout: windows ? 90_000 : 5_000,
-    maxWorkers: 2,
+    maxWorkers: windows ? 2 : 6,
     // macOS can return a symlinked temporary directory.
     env: windows ? {} : { TMPDIR: realpathSync(tmpdir()) },
     ...(windows

@@ -34,6 +34,7 @@ func (f *crashFenceRecordingLibrary) ReloadAndWaitLoaded(_ context.Context, _ st
 }
 
 func TestDaemonResetLocalModelDefaultsFencesCrashAutoRestart(t *testing.T) {
+	t.Parallel()
 	lib := &crashFenceRecordingLibrary{
 		fakeTunableLibrary: &fakeTunableLibrary{
 			ttl:     10 * time.Minute,
@@ -64,6 +65,7 @@ func TestDaemonResetLocalModelDefaultsFencesCrashAutoRestart(t *testing.T) {
 // ResetLocalModelDefaults path holds the crash fence across its final
 // reload (depth 1 during ReloadAndWaitLoaded, released afterwards).
 func TestR2ActualResetToDefaultsFenceHeldDuringReload(t *testing.T) {
+	t.Parallel()
 	lib := &crashFenceRecordingLibrary{
 		fakeTunableLibrary: &fakeTunableLibrary{
 			ttl:     10 * time.Minute,

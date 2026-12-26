@@ -37,7 +37,7 @@ vi.mock("./private-files.js", async (original) => {
     },
   };
 });
-import { test as base, vi, type TestContext } from "vitest";
+import { afterAll, test as base, vi, type TestContext } from "vitest";
 import {
   NATIVE_PROCESS_IDENTITY_UNVERIFIED,
   NATIVE_PROCESS_REPLACED,
@@ -61,25 +61,56 @@ const win32 = windows ? test : test.skip;
 vi.setConfig({
   testTimeout: windows ? 60_000 : 30_000,
   hookTimeout: 60_000,
-  expect: { poll: { timeout: 15_000 } },
+  maxConcurrency: windows ? 1 : 6,
+  expect: { poll: { timeout: 15_000, interval: 10 } },
 });
-async function fixture({ onTestFinished }: TestContext) {
-  const root = await mkdtemp(path.join(tmpdir(), "native-process-"));
-  onTestFinished(async () => {
+let suiteTmpDirPromise: Promise<string> | undefined;
+function getSuiteTmpDir(): Promise<string> {
+  suiteTmpDirPromise ??= mkdtemp(path.join(tmpdir(), "native-process-suite-"));
+  return suiteTmpDirPromise;
+}
+
+afterAll(async () => {
+  if (!suiteTmpDirPromise) return;
+  const suiteDir = await suiteTmpDirPromise;
+  if (!windows) {
+    try {
+      execFileSync("pkill", ["-KILL", "-f", suiteDir]);
+    } catch {
+      // pkill exits 1 when nothing matched.
+    }
+  }
+  await rm(suiteDir, { recursive: true, force: true, maxRetries: 10 });
+});
+
+async function fixture(context: TestContext) {
+  const root = await mkdtemp(path.join(await getSuiteTmpDir(), "case-"));
+  context.onTestFinished(async () => {
     // Supervisors outlive the test process by design, so a cleanup that gives
     // up leaks them for good: escalate at once instead of the production wait,
-    // then end whatever still runs from this root.
+    // then end whatever still runs from this root. On POSIX, only scan /proc
+    // via stopNativeProcess for services that still have a live record (or all
+    // services if the test failed); afterAll runs one pkill sweep for suiteDir.
+    const failed = context.task.result?.state === "fail";
+    const recorded = new Set(
+      (await readdir(path.join(root, "native", "processes")).catch(() => []))
+        .filter((entry) => entry.endsWith(".json"))
+        .map((entry) => entry.slice(0, -".json".length)),
+    );
     for (const name of [
       "web",
       "teamhub",
       "node-services",
       "livekit",
       "postgres",
-    ] as const)
-      await stopNativeProcess(root, name, 300).catch(() => {});
+    ] as const) {
+      if (windows || failed || recorded.has(name)) {
+        await stopNativeProcess(root, name, 300).catch(() => {});
+      }
+    }
     if (windows) {
       await reclaimNativeOrphans(root, { ports: [], paths: [] });
-    } else {
+    } else if (failed) {
       try {
         execFileSync("pkill", ["-KILL", "-f", root]);
       } catch {
@@ -328,7 +359,7 @@ posix(
         readFile(path.join(root, "native/logs/web.log"), "utf8"),
       )
       .toContain("handler-ready");
-    await stopNativeProcess(root, "web", 300);
+    await stopNativeProcess(root, "web", 1_000);
     const spawned = Number(
       await readFile(path.join(root, "spawned.pid"), "utf8"),
     );
@@ -869,10 +900,10 @@ posix(
 );
 
 const fastRestart = {
-  delaysMs: [100, 200],
+  delaysMs: [50, 100],
   windowMs: 10_000,
   limit: 3,
-  armAfterMs: 300,
+  armAfterMs: 120,
 };
 test("preserves PostgreSQL disk exhaustion across the crash limit until one manual restart", async (context) => {
   const { expect } = context;
@@ -891,13 +922,13 @@ test("preserves PostgreSQL disk exhaustion across the crash limit until one manu
          const first = !fs.existsSync("attempts");
          fs.appendFileSync("attempts", "x");
          console.error("[linger-pg:53100] " + (first ? "PANIC checkpoint" : "FATAL postmaster.pid"));
-         setTimeout(() => process.exit(1), 300);
+         setTimeout(() => process.exit(1), 80);
        }`,
     ],
     env: process.env,
     restartOnExit: {
       ...SERVICE_RESTART_POLICY,
-      delaysMs: [50, 100],
+      delaysMs: [30, 50],
       armAfterMs: 0,
     },
   };
@@ -936,7 +967,7 @@ test.for(["crash", "survive", "clean"])(
            setTimeout(() => {
              console.error("[linger-pg:53100] PANIC checkpoint");
              process.exitCode = 1;
-           }, 1200);
+           }, 350);
          } else {
            fs.appendFileSync("retries", fs.existsSync(dir + "postgres.disk-full") ? "y" : "n");
            if ("${mode}" === "survive") setInterval(() => {}, 1000);
@@ -949,8 +980,8 @@ test.for(["crash", "survive", "clean"])(
       env: process.env,
       restartOnExit: {
         ...SERVICE_RESTART_POLICY,
-        armAfterMs: 1000,
-        delaysMs: [50],
+        armAfterMs: 200,
+        delaysMs: [30],
         limit: 3,
       },
     });
@@ -983,7 +1014,7 @@ test("ignores PostgreSQL prose and stdout when attributing an unrelated exit", a
     env: process.env,
     args: [
       "-e",
-      `console.log("[linger-pg:53100]");console.error("[linger-pg:00000] No space left on device");setTimeout(()=>process.exit(1),400)`,
+      `console.log("[linger-pg:53100]");console.error("[linger-pg:00000] No space left on device");setTimeout(()=>process.exit(1),120)`,
     ],
     restartOnExit: { ...fastRestart, armAfterMs: 10000 },
   });
@@ -1010,7 +1041,7 @@ test("restarts a supervised service that exits unasked and logs each exit", asyn
     executable: process.execPath,
     args: [
       "-e",
-      "const fs=require('node:fs');const first=!fs.existsSync('ran');fs.writeFileSync('ran','');console.log('service-up');if(first)setTimeout(()=>process.kill(process.pid,'SIGKILL'),500);setInterval(()=>{},1000)",
+      "const fs=require('node:fs');const first=!fs.existsSync('ran');fs.writeFileSync('ran','');console.log('service-up');if(first)setTimeout(()=>process.kill(process.pid,'SIGKILL'),250);setInterval(()=>{},1000)",
     ],
     cwd: root,
     env: process.env,
@@ -1022,8 +1053,8 @@ test("restarts a supervised service that exits unasked and logs each exit", asyn
       expect.stringMatching(/^\[linger-supervisor\] web started pid=\d+$/),
       expect.stringMatching(
         process.platform === "win32"
-          ? /^\[linger-supervisor\] web exited code=1 signal=null uptime_ms=\d+ restarting_in_ms=100$/
-          : /^\[linger-supervisor\] web exited code=null signal=SIGKILL uptime_ms=\d+ restarting_in_ms=100$/,
+          ? /^\[linger-supervisor\] web exited code=1 signal=null uptime_ms=\d+ restarting_in_ms=50$/
+          : /^\[linger-supervisor\] web exited code=null signal=SIGKILL uptime_ms=\d+ restarting_in_ms=50$/,
       ),
       expect.stringMatching(
         /^\[linger-supervisor\] web restarted pid=\d+ attempt=1$/,
@@ -1062,7 +1093,7 @@ test("never restarts a service an intended stop ends", async (context) => {
   // Stop only once the service handles SIGINT, so it exits on its own.
   await expect.poll(() => webLog(root)).toContain("service-up");
   await stopNativeProcess(root, "web");
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await new Promise((resolve) => setTimeout(resolve, 150));
   const lines = await supervisorLines(root);
   expect(lines).toHaveLength(2);
   expect(lines[1]).toMatch(
@@ -1079,17 +1110,17 @@ test("a stop during the restart delay ends the supervisor without a restart", as
     root,
     name: "web",
     executable: process.execPath,
-    args: ["-e", "setTimeout(()=>process.exit(1),400)"],
+    args: ["-e", "setTimeout(()=>process.exit(1),250)"],
     cwd: root,
     env: process.env,
-    restartOnExit: { ...fastRestart, delaysMs: [3_000] },
+    restartOnExit: { ...fastRestart, delaysMs: [600] },
   });
   await expect
     .poll(async () => (await supervisorLines(root)).at(-1))
-    .toMatch(/restarting_in_ms=3000$/);
+    .toMatch(/restarting_in_ms=600$/);
   await stopNativeProcess(root, "web");
   expect((await inspectNativeProcess(root, "web")).running).toBe(false);
-  await new Promise((resolve) => setTimeout(resolve, 3_500));
+  await new Promise((resolve) => setTimeout(resolve, 750));
   expect((await supervisorLines(root)).join("\n")).not.toContain("restarted");
 });
 test("gives up after the crash-loop limit and leaves the service stopped", async (context) => {
@@ -1099,7 +1130,7 @@ test("gives up after the crash-loop limit and leaves the service stopped", async
     root,
     name: "web",
     executable: process.execPath,
-    args: ["-e", "setTimeout(()=>process.exit(3),400)"],
+    args: ["-e", "setTimeout(()=>process.exit(3),250)"],
     cwd: root,
     env: process.env,
     restartOnExit: fastRestart,
@@ -1117,10 +1148,10 @@ test("gives up after the crash-loop limit and leaves the service stopped", async
   const lines = await supervisorLines(root);
   expect(lines.filter((line) => line.includes(" exited "))).toEqual([
     expect.stringMatching(
-      /code=3 signal=null uptime_ms=\d+ restarting_in_ms=100$/,
+      /code=3 signal=null uptime_ms=\d+ restarting_in_ms=50$/,
     ),
     expect.stringMatching(
-      /code=3 signal=null uptime_ms=\d+ restarting_in_ms=200$/,
+      /code=3 signal=null uptime_ms=\d+ restarting_in_ms=100$/,
     ),
     expect.stringMatching(
       /code=3 signal=null uptime_ms=\d+ restart=no reason=crash_loop$/,
@@ -1299,44 +1330,89 @@ posix(
         signal: controller.signal,
       }),
     ).rejects.toThrow(/cancelled startup/i);
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // Promptly aborted well before the 30 s default startup timeout, leaving
+    // headroom for /bin/ps process-tree cleanup on loaded hosts.
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
     expect(await inspectNativeProcess(root, "web")).toMatchObject({
       running: false,
     });
   },
 );
 
+let cachedSupervisorBundles:
+  | Promise<{ core: string; worker: string }>
+  | undefined;
+
+async function buildSupervisorBundlesOnce(): Promise<{
+  core: string;
+  worker: string;
+}> {
+  if (!cachedSupervisorBundles) {
+    cachedSupervisorBundles = (async () => {
+      const cacheDir = await mkdtemp(
+        path.join(tmpdir(), "native-process-bundle-cache-"),
+      );
+      try {
+        const app = fileURLToPath(
+          new URL("../../../apps/linger-installer/", import.meta.url),
+        );
+        const { build } = createRequire(path.join(app, "package.json"))(
+          "esbuild",
+        ) as {
+          build: (options: Record<string, unknown>) => Promise<void>;
+        };
+        const corePath = path.join(cacheDir, "core.mjs");
+        const workerPath = path.join(cacheDir, "native-process-worker.mjs");
+        await Promise.all([
+          build({
+            entryPoints: [
+              fileURLToPath(new URL("./native-process.ts", import.meta.url)),
+            ],
+            outfile: corePath,
+            bundle: true,
+            platform: "node",
+            format: "esm",
+            target: "node26",
+          }),
+          build({
+            entryPoints: [
+              fileURLToPath(
+                new URL("./native-process-worker.mjs", import.meta.url),
+              ),
+            ],
+            outfile: workerPath,
+            bundle: true,
+            platform: "node",
+            format: "esm",
+            target: "node26",
+          }),
+        ]);
+        const [core, worker] = await Promise.all([
+          readFile(corePath, "utf8"),
+          readFile(workerPath, "utf8"),
+        ]);
+        return { core, worker };
+      } finally {
+        await rm(cacheDir, { recursive: true, force: true });
+      }
+    })();
+  }
+  return cachedSupervisorBundles;
+}
+
 async function bundleSupervisorFolder(folder: string, workerSuffix = "") {
   await mkdir(folder, { recursive: true });
-  const app = fileURLToPath(
-    new URL("../../../apps/linger-installer/", import.meta.url),
-  );
-  const { build } = createRequire(path.join(app, "package.json"))(
-    "esbuild",
-  ) as {
-    build: (options: Record<string, unknown>) => Promise<void>;
-  };
+  const { core: coreSource, worker: workerSource } =
+    await buildSupervisorBundlesOnce();
   const corePath = path.join(folder, "core.mjs");
   const workerPath = path.join(folder, "native-process-worker.mjs");
-  for (const [source, outfile] of [
-    [fileURLToPath(new URL("./native-process.ts", import.meta.url)), corePath],
-    [
-      fileURLToPath(new URL("./native-process-worker.mjs", import.meta.url)),
+  await Promise.all([
+    writeFile(corePath, coreSource),
+    writeFile(
       workerPath,
-    ],
-  ])
-    await build({
-      entryPoints: [source],
-      outfile,
-      bundle: true,
-      platform: "node",
-      format: "esm",
-      target: "node26",
-    });
-  if (workerSuffix) {
-    const original = await readFile(workerPath, "utf8");
-    await writeFile(workerPath, `${original}\n${workerSuffix}\n`);
-  }
+      workerSuffix ? `${workerSource}\n${workerSuffix}\n` : workerSource,
+    ),
+  ]);
   const core = (await import(
     pathToFileURL(corePath).href
   )) as typeof import("./native-process.js");
@@ -1717,7 +1793,7 @@ posix(
         process.execPath,
         [
           "-e",
-          "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); process.on('SIGTERM', () => { setTimeout(() => process.exit(0), 600); }); setInterval(() => {}, 1000);",
+          "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); process.on('SIGTERM', () => { setTimeout(() => process.exit(0), 150); }); setInterval(() => {}, 1000);",
         ],
         { stdio: "ignore", env: process.env }
       );
@@ -1830,8 +1906,8 @@ posix(
     const firstParentPid = await readPid(parentPidFile);
     const leakedGrandchildPid = await readPid(grandchildPidFile);
 
-    // Wait past fastRestart.armAfterMs (300ms), then abruptly SIGKILL only the direct child.
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    // Wait past fastRestart.armAfterMs (150ms), then abruptly SIGKILL only the direct child.
+    await new Promise((resolve) => setTimeout(resolve, 250));
     process.kill(firstParentPid, "SIGKILL");
 
     await expect
@@ -1881,7 +1957,7 @@ posix(
         { stdio: "inherit", env: process.env }
       );
       grandchild.unref();
-      setTimeout(() => process.exit(1), 300);
+      setTimeout(() => process.exit(1), 150);
     `;
 
     await startNativeProcess({

@@ -39,6 +39,7 @@ var testPNGBytes = []byte{
 }
 
 func TestLocalMediaGatewayEndToEndWithMockMFlux(t *testing.T) {
+	t.Parallel()
 	mockMFlux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/images/generations":
@@ -238,6 +239,7 @@ func TestLocalMediaGatewayEndToEndWithMockMFlux(t *testing.T) {
 }
 
 func TestLocalMediaServiceRejectsNonLoopbackBind(t *testing.T) {
+	t.Parallel()
 	if _, err := NewLocalMediaService(LocalMediaOptions{
 		ListenAddress: "0.0.0.0:19999",
 	}); err == nil {
@@ -254,6 +256,7 @@ var testMP4Bytes = []byte{
 }
 
 func TestLocalMediaAsyncVideoGenerationLifecycleAnd14BGuard(t *testing.T) {
+	t.Parallel()
 	mockWan := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/videos/generations" {
 			http.NotFound(w, r)
@@ -376,6 +379,7 @@ func TestLocalMediaAsyncVideoGenerationLifecycleAnd14BGuard(t *testing.T) {
 }
 
 func TestLocalMediaGatewaySecurityBoundaries(t *testing.T) {
+	t.Parallel()
 	// 1. Refuse symlinked local-media state directory on Start.
 	outsideDir := t.TempDir()
 	symlinkStateDir := t.TempDir()
@@ -569,6 +573,7 @@ func TestResolveDefaultLocalMediaDiscoversHomeLocalBinWithoutPath(t *testing.T) 
 }
 
 func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	var omlxRunning bool
@@ -645,6 +650,7 @@ func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
 }
 
 func TestLocalMediaServiceAudioLeaseDedupStrictCancelAndHubAirgapCode(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
 		HostTotalMemoryBytes: 24 << 30,
@@ -694,6 +700,7 @@ func TestLocalMediaServiceAudioLeaseDedupStrictCancelAndHubAirgapCode(t *testing
 }
 
 func TestLocalAiControllerOperationIDDeduplicationAndSeqSafety(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	ctrl := NewLocalAiController("comp-idem")
 	ctrl.SetStateDir(stateDir)
@@ -752,6 +759,7 @@ func TestLocalAiControllerOperationIDDeduplicationAndSeqSafety(t *testing.T) {
 }
 
 func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *testing.T) {
+	t.Parallel()
 	// 1. Exact TestR3DaemonAtCapacity reproduction:
 	// Record a destructive remove receipt ("confirm-1"), fill cache to 512 AND
 	// add 20 more non-protected entries -> replaying "confirm-1" MUST hit cached
@@ -929,6 +937,7 @@ func TestP1_9DaemonCacheCapacityProtectsRemoveReceiptsAndCapsConcurrentFlood(t *
 }
 
 func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var omlxRunning bool
 	var scrapedSnap localmodels.EngineTelemetrySnapshot

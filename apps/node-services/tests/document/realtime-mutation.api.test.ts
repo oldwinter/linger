@@ -19,7 +19,7 @@ import {
   wsUrl,
 } from "./realtime-test-support.js";
 
-describe("Document Runtime mutation preflight", () => {
+describe.concurrent("Document Runtime mutation preflight", () => {
   it("rejects a mutation before saving when its recovery bundle would exceed the session limit", async () => {
     const bodies = new MemoryDocumentBodies();
     bodies.put(await initialStateNearBundleLimit());

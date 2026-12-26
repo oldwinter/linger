@@ -12,6 +12,7 @@ import (
 )
 
 func TestVerifyInboundSignatureAndParsing(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_750_000_000, 0).UTC()
 
 	// Slack signature + app_mention parsing.

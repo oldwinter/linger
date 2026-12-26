@@ -1,33 +1,54 @@
-vi.mock("../../src/memory/teamhub-wiki.js", () => ({
-  teamHubWikiAccess: () => ({}),
-  readPublishedWiki: async () => ({
-    isCurrent: true,
-    revision: "revision",
-    pages: [
-      {
-        path: "sessions/2026-10-17/room_1.md",
-        documentId: "doc",
-        documentVersionId: "version",
-      },
-    ],
-  }),
-  downloadPublishedWikiPage: async () =>
-    new TextEncoder().encode("# Published Summary\n"),
-}));
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { agentMemoryRoot } from "../../src/memory/paths.js";
 
-vi.mock("../../src/memory/collector.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/memory/collector.js")>()),
-  loadAnotherMeSubjects: async () =>
-    ["agent_a", "agent_b"].map((memorySubjectKey) => ({ memorySubjectKey })),
-}));
-vi.mock("../../src/memory/pocket-note-source.js", () => ({
-  stagePocketNote: async () => false,
-}));
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/teamhub-wiki.js", () => ({
+    teamHubWikiAccess: () => ({}),
+    readPublishedWiki: async () => ({
+      isCurrent: true,
+      revision: "revision",
+      pages: [
+        {
+          path: "sessions/2026-10-17/room_1.md",
+          documentId: "doc",
+          documentVersionId: "version",
+        },
+      ],
+    }),
+    downloadPublishedWikiPage: async () =>
+      new TextEncoder().encode("# Published Summary\n"),
+  }));
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    loadAnotherMeSubjects: async () =>
+      ["agent_a", "agent_b"].map((memorySubjectKey) => ({ memorySubjectKey })),
+  }));
+  vi.doMock("../../src/memory/pocket-note-source.js", () => ({
+    stagePocketNote: async () => false,
+  }));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/teamhub-wiki.js");
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/pocket-note-source.js");
+  vi.resetModules();
+});
 
 const roots: string[] = [];
 afterEach(async () => {

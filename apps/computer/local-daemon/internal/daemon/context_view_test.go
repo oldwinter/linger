@@ -141,6 +141,7 @@ func readyTestContextView(t *testing.T, command protocol.Command) (*lingercontex
 }
 
 func TestContextViewFailureNamesWhetherARetryCanPass(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []struct {
 		err       error
 		code      string
@@ -169,6 +170,7 @@ func TestContextViewFailureNamesWhetherARetryCanPass(t *testing.T) {
 // A Skill package download hands the archive on only when TeamHub answered
 // with one; a Web host's SPA page fails with its route and response type.
 func TestSkillPackageFetcherAcceptsOnlyAZIPArchive(t *testing.T) {
+	t.Parallel()
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
 	if _, err := writer.Create("SKILL.md"); err != nil {
@@ -224,6 +226,7 @@ func TestSkillPackageFetcherAcceptsOnlyAZIPArchive(t *testing.T) {
 // A start brings its Context to the named View before admission, and a View
 // it cannot get fails only that Operation.
 func TestOperationStartFetchesItsViewAndFailsAloneWithoutIt(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

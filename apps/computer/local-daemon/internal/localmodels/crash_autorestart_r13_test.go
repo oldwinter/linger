@@ -21,6 +21,7 @@ import (
 // The unsupported result is published, but done stays open and unload
 // refuses success until a terminal signal or termination.
 func TestR13QueuedIdleNeverReleasesOwnership(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"idle", "idle_cancel_503", "absent_duplicate"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -66,7 +67,7 @@ func TestR13QueuedIdleNeverReleasesOwnership(t *testing.T) {
 				}
 				return status.Models[0].Loaded
 			}
-			loadCtx, endLoad := context.WithTimeout(ctx, 450*time.Millisecond)
+			loadCtx, endLoad := context.WithTimeout(ctx, 180*time.Millisecond)
 			defer endLoad()
 			load := b.LoadModel(loadCtx, id)
 			if mode == "absent_duplicate" {
@@ -101,6 +102,7 @@ func TestR13QueuedIdleNeverReleasesOwnership(t *testing.T) {
 // no destructive unload); the next poll's explicit loaded=true settles
 // owner and joiner identically from the one published result.
 func TestR13LegacyJoinSplitConsistent(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	var posts, legacy, canceled, unloads atomic.Int32
@@ -183,6 +185,7 @@ func TestR13LegacyJoinSplitConsistent(t *testing.T) {
 // owner confirmed loaded must never publish unsupported to the joiner
 // nor issue an unsolicited unload that undoes the confirmed load.
 func TestR13NoUnsolicitedUnloadAfterOwnerSuccess(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2", "GORACE": "atexit_sleep_ms=0"})
@@ -248,7 +251,7 @@ func TestR13NoUnsolicitedUnloadAfterOwnerSuccess(t *testing.T) {
 	failRead()
 	owner, join := <-a, <-j
 	// Give any erroneous delayed tracker cleanup a chance to fire.
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	after := realLoaded()
 	t.Logf("owner=%v joiner=%v unsolicited unloads=%d child loaded=%v", owner, join, fakeOMLXUnloadPosts(t, b), after)
 	if owner != nil || join != nil {
@@ -263,6 +266,7 @@ func TestR13NoUnsolicitedUnloadAfterOwnerSuccess(t *testing.T) {
 // BaseURL-only attached mode too: no unload POST and no further polls
 // after Close, ownership released, owner woken without unsupported.
 func TestR13AttachedCloseStopsTracker(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	held, release := make(chan bool, 1), make(chan struct{})
@@ -358,6 +362,7 @@ func TestR13AttachedCloseStopsTracker(t *testing.T) {
 // channel: a stale gen-2 unload against a pending gen-4 load fails
 // typed immediately instead of waiting out its deadline.
 func TestR13StaleBoundUnloadFailsImmediately(t *testing.T) {
+	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2", "GORACE": "atexit_sleep_ms=0"})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

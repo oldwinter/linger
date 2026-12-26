@@ -162,7 +162,12 @@ const turnB = liveTurnId(sessionId, "item-b");
 
 class FakeSession {
   hasActiveUserTurn = false;
-  playbackBuffer?: { targetMs: number; maxWaitMs: number };
+  // Most tests emit single 20 ms chunks and do not test the 200 ms pre-buffer;
+  // pre-buffer tests explicitly clear this back to undefined (default buffer).
+  playbackBuffer?: { targetMs: number; maxWaitMs: number } = {
+    targetMs: 0,
+    maxWaitMs: 0,
+  };
   private queue: LiveEvent[] = [];
   private waiters: Array<() => void> = [];
   private failure?: Error;
@@ -254,6 +259,7 @@ async function harness(
     }) => Promise<void>;
     toolOutput?: (call: { name: string; arguments: string }) => string;
     updateGapMs?: number;
+    updateStartTimeoutMs?: number;
     userFirstMs?: number;
     tasksPollMs?: number;
     browserStepBudgetMs?: number;
@@ -372,7 +378,7 @@ async function harness(
       reconnectDelayMs: () => 0,
       tasksPollMs: options.tasksPollMs ?? 10,
       browserStepBudgetMs: options.browserStepBudgetMs,
-      updateStartTimeoutMs: 200,
+      updateStartTimeoutMs: options.updateStartTimeoutMs ?? 200,
       updateGapMs: options.updateGapMs ?? 0,
       userFirstMs: options.userFirstMs ?? 0,
       openDetector:
@@ -1570,6 +1576,7 @@ describe("LiveVoiceWorker", () => {
   it.each(["pending update", "silent delegation"])(
     "keeps a GPT-Live request when the user interrupts a %s before audio",
     async (kind) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const test = await harness({
         openSession: (setup) =>
           OpenAILiveSession.open({
@@ -1582,13 +1589,14 @@ describe("LiveVoiceWorker", () => {
           socket.sent.filter((event) => event.type === "response.create");
         if (kind === "pending update") {
           test.setAlerts([{ alert_id: "a1", text: "Room alert" }]);
+          await vi.advanceTimersByTimeAsync(700);
           await vi.waitFor(() => expect(creates()).toHaveLength(1));
         } else {
           heard("First");
           begin("old");
-          await vi.waitFor(
-            () => expect(test.ofType("user_turn")).toHaveLength(1),
-            { timeout: 2500 },
+          await vi.advanceTimersByTimeAsync(1_200);
+          await vi.waitFor(() =>
+            expect(test.ofType("user_turn")).toHaveLength(1),
           );
         }
         // Deliver the delegation before the worker dequeues speech_started.
@@ -1607,6 +1615,7 @@ describe("LiveVoiceWorker", () => {
           });
           complete("");
         }
+        await vi.advanceTimersByTimeAsync(1_200);
         await vi.waitFor(() =>
           expect(socket.sent).toContainEqual(
             expect.objectContaining({
@@ -1624,6 +1633,7 @@ describe("LiveVoiceWorker", () => {
         });
         audio(1400, 9);
         audio(0, 9);
+        await vi.advanceTimersByTimeAsync(300);
         await vi.waitFor(() =>
           expect(test.source().frames.some((frame) => frame[0] === 1400)).toBe(
             true,
@@ -1637,6 +1647,7 @@ describe("LiveVoiceWorker", () => {
       } finally {
         const closing = test.shutdown();
         socket.receive({ type: "session.closed" });
+        await vi.advanceTimersByTimeAsync(500);
         await closing;
       }
     },
@@ -3144,8 +3155,8 @@ describe("LiveVoiceWorker", () => {
 
   it("yields the ordering gate for a permanently 409 turn so later replies still save during shutdown", async () => {
     const test = await harness({
-      replyRetryBudgetMs: 800,
-      replyOrderHoldMs: 150,
+      replyRetryBudgetMs: 250,
+      replyOrderHoldMs: 50,
     });
     const acceptedTexts: string[] = [];
     let stuckAttempts = 0;
@@ -3479,16 +3490,20 @@ describe("LiveVoiceWorker background work", () => {
   }
 
   it("tells an approval wait without the usual pause, a report after it", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const test = await harness({ toolOutput: started, updateGapMs: 60_000 });
     await handedOff(test);
     test.setTasks([{ ...done(), state: "waiting_for_approval", replies: [] }]);
+    await vi.advanceTimersByTimeAsync(700);
     await vi.waitFor(() => expect(test.session().tell).toHaveBeenCalledOnce());
     expect(test.session().tell.mock.calls[0]![0]).toContain("approve");
     test.setTasks([done()]);
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await vi.advanceTimersByTimeAsync(80);
     // The report waits for the pause after the last words.
     expect(test.session().tell).toHaveBeenCalledOnce();
-    await test.shutdown();
+    const shuttingDown = test.shutdown();
+    await vi.advanceTimersByTimeAsync(500);
+    await shuttingDown;
   });
 
   it("keeps background speech in place when shared input settles empty", async () => {
@@ -3779,24 +3794,32 @@ describe("LiveVoiceWorker background work", () => {
   });
 
   it("gives urgent alerts brief turn-taking room and yields when the user begins speaking", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const test = await harness({ toolOutput: started, updateGapMs: 60_000 });
     await handedOff(test);
     test.setAlerts([{ alert_id: "a1", text: "Room alert" }]);
     // Wait 120 ms: urgent alert must not cut in 4 ms after the previous reply.
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await vi.advanceTimersByTimeAsync(120);
     expect(test.session().tell).not.toHaveBeenCalled();
     // Opening the local speech gate yields to the user rather than colliding.
     test.track.frame(1);
-    await new Promise((resolve) => setTimeout(resolve, 550));
+    await vi.advanceTimersByTimeAsync(550);
     expect(test.session().tell).not.toHaveBeenCalled();
     // Once local speech closes the gate again, the deferred alert lands.
     for (let index = 0; index < 12; index++) test.track.frame(0);
+    await vi.waitFor(() =>
+      expect(test.session().audio.length).toBeGreaterThanOrEqual(13),
+    );
+    await vi.advanceTimersByTimeAsync(700);
     await vi.waitFor(() => expect(test.session().tell).toHaveBeenCalledOnce());
-    await test.shutdown();
+    const shuttingDown = test.shutdown();
+    await vi.advanceTimersByTimeAsync(500);
+    await shuttingDown;
   });
 
   it("pre-buffers a short initial reply chunk until 200 ms or audio_done arrives", async () => {
     const test = await harness();
+    test.session().playbackBuffer = undefined;
     test
       .session()
       .emit(
@@ -3895,7 +3918,9 @@ describe("LiveVoiceWorker background work", () => {
   });
 
   it("rebuffers after a real streaming underrun instead of flushing single frames immediately", async () => {
-    const test = await harness();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const test = await harness({ tasksPollMs: 15_000 });
+    test.session().playbackBuffer = undefined;
     test.source().queueFrames = true;
     test
       .session()
@@ -3905,16 +3930,18 @@ describe("LiveVoiceWorker background work", () => {
         { type: "audio_started", update: false },
         { type: "audio_delta", pcm: pcm(4_800) },
       );
+    await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() => expect(test.source().frames).toHaveLength(10));
     // Wait past the 200 ms playout window so playoutEndsAt elapses (true underrun).
     test.source().queued = 0;
-    await new Promise((resolve) => setTimeout(resolve, 230));
+    await vi.advanceTimersByTimeAsync(230);
     // A single 20 ms frame after a true underrun waits in the prebuffer cushion.
     test.session().emit({ type: "audio_delta", pcm: pcm(480) });
-    await new Promise((resolve) => setTimeout(resolve, 35));
+    await vi.advanceTimersByTimeAsync(35);
     expect(test.source().frames).toHaveLength(10);
     // Refilling the 200 ms prebuffer flushes immediately without waiting for the timer.
     test.session().emit({ type: "audio_delta", pcm: pcm(4_320) });
+    await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() => expect(test.source().frames).toHaveLength(20));
     test
       .session()
@@ -3923,6 +3950,7 @@ describe("LiveVoiceWorker background work", () => {
         { type: "response_finished", canceled: false },
       );
     test.source().queued = 0;
+    await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() => expect(test.ofType("playout_done")).toHaveLength(1));
     await test.shutdown();
   });
@@ -4161,6 +4189,7 @@ describe("LiveVoiceWorker background work", () => {
 
   it("re-applies the 200 ms initial pre-buffer for post-tool audio after a drained pre-tool audio_done", async () => {
     const test = await harness();
+    test.session().playbackBuffer = undefined;
     test
       .session()
       .emit(
@@ -4218,6 +4247,7 @@ describe("LiveVoiceWorker background work", () => {
         throw new Error("silero unavailable");
       },
     });
+    test.session().playbackBuffer = undefined;
     test
       .session()
       .emit(
@@ -4419,7 +4449,7 @@ describe("LiveVoiceWorker background work", () => {
     );
     // Its words come after the results, later than an update that never
     // started would be given up (a publication can upload files for long).
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     test.session().emit(
       {
         type: "text_delta",
@@ -4444,7 +4474,7 @@ describe("LiveVoiceWorker background work", () => {
   });
 
   it("follows a short answer once it was heard and a short pause passed", async () => {
-    const test = await harness({ toolOutput: started, updateGapMs: 300 });
+    const test = await harness({ toolOutput: started, updateGapMs: 80 });
     await handedOff(test);
     // A new short exchange is playing when the result lands.
     test.source().holdFrames();
@@ -4462,12 +4492,12 @@ describe("LiveVoiceWorker background work", () => {
     );
     await vi.waitFor(() => expect(test.ofType("reply_done")).toHaveLength(2));
     test.setTasks([done()]);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 35));
     expect(test.session().tell).not.toHaveBeenCalled();
     test.source().releaseFrames();
     const heard = Date.now();
     await vi.waitFor(() => expect(test.session().tell).toHaveBeenCalledOnce());
-    expect(Date.now() - heard).toBeGreaterThanOrEqual(250);
+    expect(Date.now() - heard).toBeGreaterThanOrEqual(60);
     expect(test.session().tell.mock.calls[0]![0]).toContain(
       "You finished saying something else a moment ago",
     );
@@ -4784,7 +4814,8 @@ describe("LiveVoiceWorker background work", () => {
   });
 
   it("does not ask again for a reply the provider started before the transcript", async () => {
-    const test = await harness();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const test = await harness({ tasksPollMs: 15_000 });
     test.session().emit(
       { type: "speech_started", itemId: "item-a" },
       { type: "response_started" },
@@ -4794,9 +4825,10 @@ describe("LiveVoiceWorker background work", () => {
         text: "Reply to her for me",
       },
     );
+    await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() => expect(test.ofType("user_turn")).toHaveLength(1));
     // Past the wait for a swallowed turn.
-    await new Promise((resolve) => setTimeout(resolve, 2_800));
+    await vi.advanceTimersByTimeAsync(2_800);
     expect(test.session().respond).not.toHaveBeenCalled();
     await test.shutdown();
   }, 10_000);
@@ -4807,7 +4839,7 @@ describe("LiveVoiceWorker background work", () => {
     test.session().emit({ type: "speech_started", itemId: "item-b" });
     test.setTasks([done()]);
     await vi.waitFor(() => expect(test.session().note).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, 80));
     expect(test.session().tell).not.toHaveBeenCalled();
     // The user's turn ends and is answered; the update follows that answer.
     test
@@ -5125,6 +5157,7 @@ describe("LiveVoiceWorker background work", () => {
         throw new Error("no vad");
       },
     });
+    test.session().playbackBuffer = undefined;
     test.session().emit(
       { type: "speech_started", itemId: "item-a" },
       { type: "transcript_completed", itemId: "item-a", text: "Tell me news" },

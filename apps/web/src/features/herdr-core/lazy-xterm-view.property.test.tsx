@@ -1,57 +1,58 @@
 import { act, cleanup, render } from "@testing-library/react";
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HerdrCoreClient } from "./api";
 import { LazyXtermView } from "./lazy-xterm-view";
+import { setXtermModulesForTest } from "./xterm-attach-session";
 
 // Covers commit fd65469fe (xterm-attach-session-reconnect-termination).
 
 const MAX_RECONNECT_ATTEMPTS = 5;
 
-vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
-
 const proposeDimensions =
   vi.fn<() => { cols: number; rows: number } | undefined>();
 const resize = vi.fn();
 
-vi.mock("@xterm/xterm", () => ({
-  Terminal: class MockTerminal {
-    cols = 100;
-    rows = 30;
-    options: { theme?: unknown } = {};
-    textarea: HTMLTextAreaElement | undefined = undefined;
-    open(container: HTMLElement) {
-      Object.defineProperties(container, {
-        clientWidth: { value: 800 },
-        clientHeight: { value: 450 },
-      });
-    }
-    write() {}
-    resize(cols: number, rows: number) {
-      resize(cols, rows);
-      this.cols = cols;
-      this.rows = rows;
-    }
-    focus() {}
-    loadAddon() {}
-    onData() {
-      return { dispose: () => {} };
-    }
-    dispose() {}
-  },
-}));
+class MockTerminal {
+  cols = 100;
+  rows = 30;
+  options: { theme?: unknown } = {};
+  textarea: HTMLTextAreaElement | undefined = undefined;
+  open(container: HTMLElement) {
+    Object.defineProperties(container, {
+      clientWidth: { value: 800 },
+      clientHeight: { value: 450 },
+    });
+  }
+  write() {}
+  resize(cols: number, rows: number) {
+    resize(cols, rows);
+    this.cols = cols;
+    this.rows = rows;
+  }
+  focus() {}
+  loadAddon() {}
+  onData() {
+    return { dispose: () => {} };
+  }
+  dispose() {}
+}
 
-vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class MockFitAddon {
-    fit() {}
-    proposeDimensions = proposeDimensions;
-  },
-}));
+class MockFitAddon {
+  fit() {}
+  proposeDimensions = proposeDimensions;
+}
 
-vi.mock("@xterm/addon-web-links", () => ({
-  WebLinksAddon: class MockWebLinksAddon {},
-}));
+class MockWebLinksAddon {}
+
+beforeEach(() => {
+  setXtermModulesForTest({
+    Terminal: MockTerminal,
+    FitAddon: MockFitAddon,
+    WebLinksAddon: MockWebLinksAddon,
+  });
+});
 
 class FakeWebSocket {
   static readonly CONNECTING = 0;

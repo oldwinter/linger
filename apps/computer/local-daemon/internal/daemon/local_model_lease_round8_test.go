@@ -14,6 +14,7 @@ import (
 // refresh drops A and clears Pi's default, retrying MUST NEVER downgrade to an
 // unleased (noop, nil) return.
 func TestDefaultSelectorsFailClosedAfterHealthFailureClearsDefault(t *testing.T) {
+	t.Parallel()
 	for _, selector := range []string{"pi-default", ""} {
 		name := selector
 		if name == "" {

@@ -76,7 +76,7 @@ func newLibrary(t *testing.T, fake *fakeTool, record *recorder, interval time.Du
 		tool = &fake.tool
 	}
 	library := New(Options{
-		Tool: tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		Tool: tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"), Publish: record.publish, RuntimeChanged: record.runtimeChanged,
 		ProgressInterval: interval,
 	})
@@ -603,7 +603,7 @@ func TestCloseWaitsCleanlyAfterStartJobDeadlineTimeout(t *testing.T) {
 		// runs before TempDir removes the job output file on Windows.
 		library := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(filepath.Dir(fake.state), "jobs"),
 			Publish:          record.publish,
 			RuntimeChanged:   record.runtimeChanged,
@@ -1121,7 +1121,7 @@ func TestLibraryEmitsRuntimeChangedWhenEffectiveContextTokensChange(t *testing.T
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -1158,7 +1158,7 @@ func TestLoadPhaseStartedPublishesImmediatelyDespiteProgressThrottle(t *testing.
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		Publish:          record.publish,
 		RuntimeChanged:   record.runtimeChanged,
@@ -1224,7 +1224,7 @@ func TestRetiredInvalidStateModelIsExcludedFromCatalogStandbyAndFailsFast(t *tes
 	catalogChanges := 0
 	library := New(Options{
 		Tool:             &fake.tool,
-		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 		CatalogChanged:   func() { catalogChanges++ },
 		ProgressInterval: time.Hour,
@@ -1553,7 +1553,7 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		)
 		lib := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			ProgressInterval: time.Second,
 			Publish: func(wire.LocalModelsSnapshot) {
@@ -1625,7 +1625,7 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		)
 		lib := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			ProgressInterval: time.Second,
 			Publish: func(wire.LocalModelsSnapshot) {
@@ -1705,7 +1705,7 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		)
 		lib := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			ProgressInterval: time.Second,
 			Publish: func(wire.LocalModelsSnapshot) {
@@ -1775,7 +1775,7 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		)
 		lib := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			ProgressInterval: 20 * time.Millisecond,
 			Publish: func(wire.LocalModelsSnapshot) {

@@ -10,6 +10,7 @@ import (
 )
 
 func TestRound11DecodeDarwinProcArgsRejectsWhitespaceSpoofAndFlagsTagConflicts(t *testing.T) {
+	t.Parallel()
 	makeBuf := func(argc uint32, body []byte) []byte {
 		buf := make([]byte, 4+len(body))
 		binary.LittleEndian.PutUint32(buf[:4], argc)

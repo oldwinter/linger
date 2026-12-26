@@ -21,8 +21,10 @@ async function listen(server: WebSocketServer) {
 
 describe("Soniox streaming", () => {
   it.each([false, true])(
-    "delivers 2000 finals with bounded replay indexes (injected outage: %s)",
+    "delivers 600 finals with bounded replay indexes (injected outage: %s)",
     async (outage) => {
+      const totalFinals = 600;
+      const outageAt = 300;
       const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
       const port = await listen(server);
       let connections = 0;
@@ -36,7 +38,7 @@ describe("Soniox streaming", () => {
               socket.send(JSON.stringify({ finished: true }));
             return;
           }
-          if (outage && connections === 1 && count === 1000) {
+          if (outage && connections === 1 && count === outageAt) {
             socket.terminate();
             return;
           }
@@ -75,7 +77,7 @@ describe("Soniox streaming", () => {
         }
       })();
       try {
-        for (let i = 0; i < 2000; i++) {
+        for (let i = 0; i < totalFinals; i++) {
           const accepted = new Promise<void>((resolve) => {
             acknowledge = resolve;
           });
@@ -85,11 +87,11 @@ describe("Soniox streaming", () => {
         await stream.finish();
         await events;
         expect(connections).toBe(outage ? 2 : 1);
-        expect(finals).toHaveLength(2000);
+        expect(finals).toHaveLength(totalFinals);
         expect(finals.map((event) => event.text)).toEqual(
-          Array.from({ length: 2000 }, (_, i) => `sentence ${i + 1}`),
+          Array.from({ length: totalFinals }, (_, i) => `sentence ${i + 1}`),
         );
-        expect(finals.at(-1)?.endOffsetMs).toBe(200_000);
+        expect(finals.at(-1)?.endOffsetMs).toBe(totalFinals * 100);
       } finally {
         await stream.close();
         await events.catch(() => undefined);

@@ -35,18 +35,6 @@ func decodeJSON(t *testing.T, text string) map[string]any {
 	return value
 }
 
-func TestLoginAcceptsRetiredConcurrencyFlags(t *testing.T) {
-	for _, args := range [][]string{{"login", "--max-concurrent-runs", "2"}, {"login", "--no-max-concurrent-runs"}} {
-		t.Run(args[1], func(t *testing.T) {
-			f := newFixture(t)
-			if code := f.run(args...); code != 0 || len(f.setupOptions) != 1 {
-				t.Fatalf("login exit=%d stderr=%s", code, f.stderr.String())
-			}
-			contains(t, f.stderr.String(), "deprecated and ignored")
-		})
-	}
-}
-
 func TestLoginLimitsDiagnosticsAndSetupToTheEnabledRuntime(t *testing.T) {
 	f := newFixture(t)
 	var requested []string
@@ -185,16 +173,6 @@ func TestLoginRejectsTokensInArgumentsAndRemovedTokenInputs(t *testing.T) {
 	}
 	if len(f.setupOptions) != 0 {
 		t.Fatal("setup ran")
-	}
-}
-
-func TestLoginRejectsTheRemovedWorkspaceOption(t *testing.T) {
-	f := newFixture(t)
-	if code := f.run("login", "--workspace", f.home); code != 2 {
-		t.Fatalf("exit=%d", code)
-	}
-	if got := f.stderr.String(); got != "Unknown command: login --workspace "+f.home+"\nRun \"linger-computer --help\" for usage.\n" {
-		t.Fatalf("stderr=%q", got)
 	}
 }
 

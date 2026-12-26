@@ -489,6 +489,7 @@ func TestPropertyReconnectDeferCancellation_c6e754f81(t *testing.T) {
 // TestPropertyGoogleDirectGmailDraftWhitespaceBodyFallback_3b4e23b4a covers bug class
 // "google-direct-gmail-draft-whitespace-body-fallback" (commit 3b4e23b4a).
 func TestPropertyGoogleDirectGmailDraftWhitespaceBodyFallback_3b4e23b4a(t *testing.T) {
+	t.Parallel()
 	whitespaceRunes := []string{" ", "\t", "\r", "\n", "\v", "\f", "\u00a0", "\u2003", "\u3000"}
 
 	genUnicodeWhitespace := func(rt *rapid.T, label string) string {
@@ -856,6 +857,7 @@ func (s *propCoreFakeGoogleStore) Backend() string                              
 // TestPropertyGoogleDirectHealthCancelGuard_dfd232a14 covers bug class
 // "daemon-google-direct-health-cancel-guard" (commit dfd232a14).
 func TestPropertyGoogleDirectHealthCancelGuard_dfd232a14(t *testing.T) {
+	t.Parallel()
 	fixedNow := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
 
 	rapid.Check(t, func(rt *rapid.T) {
@@ -953,6 +955,7 @@ func TestPropertyGoogleDirectHealthCancelGuard_dfd232a14(t *testing.T) {
 // TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5 covers bug class
 // "daemon-local-ai-control-snapshot-isolation-and-fifo-log" (commit 6b73e87b5).
 func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.T) {
+	t.Parallel()
 	t.Run("SnapshotIsolationAndSortedPendingDecisions", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			ctrl := NewLocalAiController("comp-prop-ai")
@@ -1128,6 +1131,7 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 // TestPropertyMemoryLedgerAckRetentionAndSlotClearing_6b73e87b5 covers bug class
 // "daemon-memory-ledger-ack-retention-and-slot-clearing" (commit 6b73e87b5).
 func TestPropertyMemoryLedgerAckRetentionAndSlotClearing_6b73e87b5(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		ledger := NewMemoryLedger()
 		id := OperationIdentity{
@@ -1250,6 +1254,7 @@ func TestPropertyMemoryLedgerAckRetentionAndSlotClearing_6b73e87b5(t *testing.T)
 // TestPropertyTTSStreamEntryIdentityUnregister_6b73e87b5 covers bug class
 // "daemon-tts-stream-entry-identity-unregister" (commit 6b73e87b5).
 func TestPropertyTTSStreamEntryIdentityUnregister_6b73e87b5(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		d := &Daemon{ttsStreams: make(map[string]*ttsStreamEntry)}
 		idPool := []string{"cmd-1", "cmd-2", "cmd-3", "cmd-4"}
@@ -1335,6 +1340,7 @@ func TestPropertyTTSStreamEntryIdentityUnregister_6b73e87b5(t *testing.T) {
 // TestPropertyConnectionWelcomeEpochStateMachine_6b73e87b5 covers bug class
 // "daemon-connection-welcome-epoch-state-machine" (commit 6b73e87b5).
 func TestPropertyConnectionWelcomeEpochStateMachine_6b73e87b5(t *testing.T) {
+	t.Parallel()
 	t.Run("SequentialTransitions", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			d := &Daemon{}
@@ -1438,6 +1444,7 @@ func TestPropertyConnectionWelcomeEpochStateMachine_6b73e87b5(t *testing.T) {
 // TestPropertyDrainReasonPreservationAndAckWait_4fc2b2e5b covers bug class
 // "daemon-drain-reason-preservation-and-ack-wait" (commit 4fc2b2e5b).
 func TestPropertyDrainReasonPreservationAndAckWait_4fc2b2e5b(t *testing.T) {
+	t.Parallel()
 	t.Run("DrainWithReasonPreservesExistingAndDefaultsEmpty", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			d := &Daemon{

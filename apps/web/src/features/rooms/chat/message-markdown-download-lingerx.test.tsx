@@ -1,13 +1,15 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { downloadCodeBlock } from "./code-block-download-lingerx";
+import { setDownloadCodeBlockForTest } from "./code-block-download-lingerx";
 import { MessageMarkdown } from "./message-markdown";
 
-vi.mock("./code-block-download-lingerx", async (original) => ({
-  ...(await original<typeof import("./code-block-download-lingerx")>()),
-  downloadCodeBlock: vi.fn(),
-}));
+const downloadCodeBlock = vi.fn();
+
+beforeEach(() => {
+  downloadCodeBlock.mockReset();
+  setDownloadCodeBlockForTest(downloadCodeBlock);
+});
 
 afterEach(() => {
   vi.useRealTimers();

@@ -20,7 +20,7 @@ const claudeFakeKey = "CLAUDE_FAKE_MODE"
 
 // claudeFakeSlowOutput is how long a resident "slow" or "late" turn holds its
 // output; timing assertions compare against it rather than a wall-clock guess.
-const claudeFakeSlowOutput = 300 * time.Millisecond
+const claudeFakeSlowOutput = 120 * time.Millisecond
 
 func init() {
 	if mode := os.Getenv(claudeFakeKey); mode != "" {

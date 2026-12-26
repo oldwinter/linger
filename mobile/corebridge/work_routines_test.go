@@ -17,6 +17,7 @@ import (
 )
 
 func TestNormalizeRoutineCadenceRRuleSpan(t *testing.T) {
+	t.Parallel()
 	check := func(raw string, valid bool) {
 		t.Helper()
 		got, err := normalizeRoutineCadence(api.RoutineCadence{Kind: "rrule", RRule: &raw})
@@ -48,6 +49,7 @@ func TestNormalizeRoutineCadenceRRuleSpan(t *testing.T) {
 }
 
 func TestWorkRoutineSnapshot(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -303,6 +305,7 @@ func TestWorkRoutineBridgeConflictPaginationValidationAndI18n(t *testing.T) {
 }
 
 func TestWorkRoutineP2EventListenerRRuleExternalDeliveryAndFoldedRuns(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	roomID := srv.Rooms[0].ID
 	c2 := srv.C2State()
@@ -440,6 +443,7 @@ func TestWorkRoutineP2EventListenerRRuleExternalDeliveryAndFoldedRuns(t *testing
 }
 
 func TestWorkRoutineP03CacheSanitizationFreshEditFetchP21Int64AndWebhooks(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	roomID := srv.Rooms[0].ID
 	rawWebhookID := "wh_0123456789abcdef0123456789abcdef"
@@ -579,6 +583,7 @@ func TestWorkRoutineP03CacheSanitizationFreshEditFetchP21Int64AndWebhooks(t *tes
 }
 
 func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	roomID := srv.Rooms[0].ID
 

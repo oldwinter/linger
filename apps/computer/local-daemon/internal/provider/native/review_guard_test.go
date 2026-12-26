@@ -142,6 +142,7 @@ func runBYORPermissionTurn(
 }
 
 func TestBYORACPPermissionReviewAllRuntimesFailClosedAndEnforceVerdicts(t *testing.T) {
+	t.Parallel()
 	runtimes := []string{"gemini", "cursor", "opencode", "hermes"}
 
 	for _, kind := range runtimes {
@@ -271,6 +272,7 @@ func TestBYORACPPermissionReviewAllRuntimesFailClosedAndEnforceVerdicts(t *testi
 }
 
 func TestPiReviewEnforcesWorkspaceConfinementAndMCPResourceReview(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	outsideDir := t.TempDir()
 	taskTarget := t.TempDir()
@@ -431,6 +433,7 @@ func TestPiReviewEnforcesWorkspaceConfinementAndMCPResourceReview(t *testing.T) 
 }
 
 func TestAntigravityReviewEnforcesCwdRunScriptEvidenceTranscriptAndNoAllowAlways(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	outsideDir := t.TempDir()
 	subDir := filepath.Join(workDir, "sub")

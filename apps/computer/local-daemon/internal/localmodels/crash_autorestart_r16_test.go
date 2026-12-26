@@ -15,6 +15,7 @@ import (
 // recovery stop of the healthy shared child (Model A stays loaded on
 // the same generation), and a fresh live retry succeeds cleanly.
 func TestR16CallerCancelReadinessPreservesSharedChild(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"control", "beforeEntry", "duringHealth"} {
 		t.Run(mode, func(t *testing.T) {
 			b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})

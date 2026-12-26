@@ -442,13 +442,16 @@ describe("Voice publisher track lifecycle", () => {
         shutdown = callback;
       },
     } as unknown as JobContext);
+    const track = Object.create(RemoteAudioTrack.prototype) as RemoteAudioTrack;
     try {
       room.emit(
         "trackSubscribed",
-        Object.create(RemoteAudioTrack.prototype),
+        track,
         { source: TrackSource.SOURCE_MICROPHONE },
         { identity: "publisher-voice_session_snapshot" },
       );
+      await vi.waitFor(() => expect(audioInputs.has(track)).toBe(true));
+      audioInputs.get(track)!.enqueue(AudioFrame.create(16_000, 1, 320));
       await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
       queue.push({
         kind: "partial",
@@ -475,6 +478,7 @@ describe("Voice publisher track lifecycle", () => {
       expect(open).toHaveBeenCalledOnce();
     } finally {
       await shutdown();
+      audioInputs.delete(track);
     }
   });
 
@@ -603,6 +607,8 @@ describe("Voice publisher track lifecycle", () => {
       { source: TrackSource.SOURCE_MICROPHONE },
       publisher,
     );
+    await vi.waitFor(() => expect(audioInputs.has(first)).toBe(true));
+    audioInputs.get(first)!.enqueue(AudioFrame.create(16_000, 1, 320));
     await vi.waitFor(() => expect(opened).toBe(1));
     room.emit(
       "trackSubscribed",
@@ -611,9 +617,13 @@ describe("Voice publisher track lifecycle", () => {
       publisher,
     );
     room.emit("trackUnsubscribed", first);
+    await vi.waitFor(() => expect(audioInputs.has(second)).toBe(true));
+    audioInputs.get(second)!.enqueue(AudioFrame.create(16_000, 1, 320));
     await vi.waitFor(() => expect(opened).toBe(2));
     expect(closed).toEqual([1]);
     await shutdown();
+    audioInputs.delete(first);
+    audioInputs.delete(second);
     expect(closed).toEqual([1, 2]);
     expect(observations.map((event) => event.kind)).toEqual([
       "track_started",
@@ -912,19 +922,19 @@ describe("Voice publisher input retention and absence evidence", () => {
           publisher(identity, generation),
         );
         await vi.waitFor(() =>
-          expect(kinds("track_started")).toHaveLength(index + 1),
-        );
-        await vi.waitFor(() =>
           expect(audioInputs.has(tracks[index]!)).toBe(true),
         );
         audioInputs.get(tracks[index]!)!.enqueue(frame(index + 1));
+        await vi.waitFor(() =>
+          expect(kinds("track_started")).toHaveLength(index + 1),
+        );
         if (index === 2) break;
         // The browser disappears: LiveKit unsubscribes its microphone track.
         room.emit("trackUnsubscribed", tracks[index]);
         await vi.waitFor(() =>
           expect(kinds("track_ended")).toHaveLength(index + 1),
         );
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, 280));
       }
       const absent = kinds("publisher_absent");
       expect(absent).toHaveLength(1);
@@ -1047,7 +1057,7 @@ describe("Voice publisher input retention and absence evidence", () => {
           }),
         );
         // No retry and no room shutdown: the recorder keeps the room alive.
-        await new Promise((resolve) => setTimeout(resolve, 350));
+        await new Promise((resolve) => setTimeout(resolve, 120));
         expect(open).toHaveBeenCalledTimes(1);
         expect(ctxShutdown).not.toHaveBeenCalled();
         expect(

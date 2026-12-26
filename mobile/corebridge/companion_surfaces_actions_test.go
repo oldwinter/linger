@@ -116,6 +116,7 @@ func dispatchCompanionAction(t *testing.T, rt *Runtime, typ string, payload any)
 }
 
 func TestBriefingActionsConnectedHost(t *testing.T) {
+	t.Parallel()
 	rt, srv, cacheDir := startCompanionConnectedRuntime(t)
 
 	// 1. briefing.latest when no session generated yet returns context with nil session.
@@ -240,6 +241,7 @@ func TestBriefingActionsConnectedHost(t *testing.T) {
 }
 
 func TestQuickTalkTranscribeConfinementAndSubmitOfflineFallback(t *testing.T) {
+	t.Parallel()
 	rt, srv, cacheDir := startCompanionConnectedRuntime(t)
 
 	// 1. Valid WAV staged inside cache_dir/quicktalk/ succeeds.
@@ -382,6 +384,7 @@ func TestQuickTalkTranscribeConfinementAndSubmitOfflineFallback(t *testing.T) {
 }
 
 func TestPinnedCardsActionsConnectedHost(t *testing.T) {
+	t.Parallel()
 	rt, _, _ := startCompanionConnectedRuntime(t)
 
 	// 1. pinned.list returns seeded fixtures.
@@ -465,6 +468,7 @@ func TestPinnedCardsActionsConnectedHost(t *testing.T) {
 }
 
 func TestCompanionSurfacesDemoModeAndRaceSafety(t *testing.T) {
+	t.Parallel()
 	rt, cacheDir := startCompanionDemoRuntime(t)
 
 	// Briefing demo flow

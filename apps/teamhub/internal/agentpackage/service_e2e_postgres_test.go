@@ -104,6 +104,7 @@ func setupIsolatedMigratedPool(t *testing.T) *pgxpool.Pool {
 }
 
 func TestExportImportCrossTenantCleanEnvironmentPostgresE2E(t *testing.T) {
+	t.Parallel()
 	pool := setupIsolatedMigratedPool(t)
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -922,6 +923,7 @@ func TestExportImportCrossTenantCleanEnvironmentPostgresE2E(t *testing.T) {
 }
 
 func TestExportImportCrossDeviceBreakpoints1074PostgresE2E(t *testing.T) {
+	t.Parallel()
 	pool := setupIsolatedMigratedPool(t)
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

@@ -43,26 +43,65 @@ func freeLoopbackAddr(t *testing.T) string {
 	return addr
 }
 
+var (
+	cachedRelayOnce sync.Once
+	cachedRelayDir  string
+	cachedRelayBin  string
+	cachedRelayErr  error
+	cachedRelaySkip string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if cachedRelayDir != "" {
+		_ = os.RemoveAll(cachedRelayDir)
+	}
+	os.Exit(code)
+}
+
+func getBuiltRelayBinary(t *testing.T) string {
+	t.Helper()
+	cachedRelayOnce.Do(func() {
+		relayDir, err := filepath.Abs(filepath.Join("..", "..", "..", "relay"))
+		if err != nil {
+			cachedRelayErr = fmt.Errorf("resolve apps/relay dir: %w", err)
+			return
+		}
+		if _, err := os.Stat(filepath.Join(relayDir, "go.mod")); err != nil {
+			cachedRelaySkip = fmt.Sprintf("apps/relay module not present at %s: %v", relayDir, err)
+			return
+		}
+		dir, err := os.MkdirTemp("", "teamhub-relay-e2e-*")
+		if err != nil {
+			cachedRelayErr = fmt.Errorf("create temp dir for apps/relay binary: %w", err)
+			return
+		}
+		cachedRelayDir = dir
+		bin := filepath.Join(dir, "relay-connector-e2e")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		buildCmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/relay")
+		buildCmd.Dir = relayDir
+		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			cachedRelayErr = fmt.Errorf("build apps/relay: %w\n%s", err, string(out))
+			return
+		}
+		cachedRelayBin = bin
+	})
+	if cachedRelaySkip != "" {
+		t.Skip(cachedRelaySkip)
+	}
+	if cachedRelayErr != nil {
+		t.Fatal(cachedRelayErr)
+	}
+	return cachedRelayBin
+}
+
 func startRealRelayConnectorIngress(t *testing.T, ingressSecret []byte) string {
 	t.Helper()
-	relayDir, err := filepath.Abs(filepath.Join("..", "..", "..", "relay"))
-	if err != nil {
-		t.Fatalf("resolve apps/relay dir: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(relayDir, "go.mod")); err != nil {
-		t.Skipf("apps/relay module not present at %s: %v", relayDir, err)
-	}
-
-	bin := filepath.Join(t.TempDir(), "relay-connector-e2e")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	buildCmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/relay")
-	buildCmd.Dir = relayDir
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build apps/relay: %v\n%s", err, string(out))
-	}
+	bin := getBuiltRelayBinary(t)
 
 	addr := freeLoopbackAddr(t)
 	relayCmd := exec.Command(bin)
@@ -172,6 +211,7 @@ func pollRelayQueueCount(t *testing.T, baseURL, hostID, token string) int {
 }
 
 func TestTunnelClientEndToEndRealRelayOfflineDrainLiveWSAndRouteSync(t *testing.T) {
+	t.Parallel()
 	ingressSecret := bytes.Repeat([]byte{0x5a}, 32)
 	relayURL := startRealRelayConnectorIngress(t, ingressSecret)
 
@@ -328,6 +368,7 @@ func TestTunnelClientEndToEndRealRelayOfflineDrainLiveWSAndRouteSync(t *testing.
 }
 
 func TestTunnelClientHTTPPollFallbackWithRealRelay(t *testing.T) {
+	t.Parallel()
 	ingressSecret := bytes.Repeat([]byte{0x6b}, 32)
 	realRelayURL := startRealRelayConnectorIngress(t, ingressSecret)
 
@@ -437,6 +478,7 @@ func TestTunnelClientHTTPPollFallbackWithRealRelay(t *testing.T) {
 }
 
 func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
+	t.Parallel()
 	ingressSecret := bytes.Repeat([]byte{0x7c}, 32)
 	hostID := "thost_two_phase_01"
 	expectedToken := DeriveHostToken(ingressSecret, hostID)
@@ -758,6 +800,7 @@ func TestTunnelClientReconnectsAndStopsWithoutGoroutineLeaks(t *testing.T) {
 }
 
 func TestTunnelClientValidationAndServiceIngestInboundDefaults(t *testing.T) {
+	t.Parallel()
 	secret := bytes.Repeat([]byte{0x11}, 32)
 	if _, err := NewTunnelClient(TunnelConfig{RelayBaseURL: "ws://bad", HostID: "host_1", IngressSecret: secret, Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }}); err == nil {
 		t.Fatal("expected error for ws:// RelayBaseURL")

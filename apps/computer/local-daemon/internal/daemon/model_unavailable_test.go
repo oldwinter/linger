@@ -29,6 +29,7 @@ func (r modelOperationResolver) Resolve(ctx context.Context, command protocol.Co
 // A Run whose Runtime reported the model unavailable reports its model, so
 // the Computer stops offering it in the model picker.
 func TestDaemonReportsAModelTheLoginRefused(t *testing.T) {
+	t.Parallel()
 	offeredTwo := 2
 	for _, tc := range []struct {
 		name    string
@@ -197,6 +198,7 @@ func TestDaemonOperationFinishedLogsModelNotOfferedDiagnostics(t *testing.T) {
 }
 
 func TestDaemonPinsRejectionSnapshotAtStartAndIgnoresLateRefusalAfterAccountSwitch(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +316,7 @@ func (r runtimeSpecificResolver) Resolve(ctx context.Context, command protocol.C
 }
 
 func TestOperationStartSlowAntigravityRejectionSnapshotDoesNotBlockCodexAdmission(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

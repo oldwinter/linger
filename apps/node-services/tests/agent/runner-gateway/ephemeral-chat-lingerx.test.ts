@@ -1,15 +1,8 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import type {
   ModelInvoke,
   RunnerHello,
 } from "@linger/wire-contracts/runner-gateway/types";
-import { ephemeralChat } from "../../../src/ephemeral-chat-lingerx.js";
-import {
-  resetNodeAirgapForTest,
-  setNodeAirgapEnabled,
-  setNodeAirgapSyncState,
-} from "../../../src/airgap-runtime.js";
-import { createModelCallLog } from "../../../src/model-call-log.js";
 import { CURRENT_RUNNER_CAPABILITIES } from "../test-support/runner-capabilities.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import {
@@ -20,11 +13,29 @@ import {
 } from "./runner-gateway-fixtures.js";
 import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
 
-vi.mock("../../../src/model-call-log.js", () => ({
-  createModelCallLog: vi.fn(() => {
-    throw new Error("No prompt log allowed");
-  }),
-}));
+let ephemeralChat: typeof import("../../../src/ephemeral-chat-lingerx.js").ephemeralChat;
+let resetNodeAirgapForTest: typeof import("../../../src/airgap-runtime.js").resetNodeAirgapForTest;
+let setNodeAirgapEnabled: typeof import("../../../src/airgap-runtime.js").setNodeAirgapEnabled;
+let setNodeAirgapSyncState: typeof import("../../../src/airgap-runtime.js").setNodeAirgapSyncState;
+let createModelCallLog: typeof import("../../../src/model-call-log.js").createModelCallLog;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../../src/model-call-log.js", () => ({
+    createModelCallLog: vi.fn(() => {
+      throw new Error("No prompt log allowed");
+    }),
+  }));
+  ({ ephemeralChat } = await import("../../../src/ephemeral-chat-lingerx.js"));
+  ({ resetNodeAirgapForTest, setNodeAirgapEnabled, setNodeAirgapSyncState } =
+    await import("../../../src/airgap-runtime.js"));
+  ({ createModelCallLog } = await import("../../../src/model-call-log.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../../src/model-call-log.js");
+  vi.resetModules();
+});
 const local = "localmodels-lib-qwen4/qwen4",
   cloud = "localmodels-byok/grok";
 const placement = {

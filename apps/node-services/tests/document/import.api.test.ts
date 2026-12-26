@@ -11,9 +11,9 @@ import * as Y from "yjs";
 import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import { installDocumentRuntimeDOM } from "../../src/document/server-dom.js";
 import { addCommentMarkToFirstText } from "./realtime-test-support.js";
-import { useDocumentComputation } from "./computation-test-support.js";
+import { useInlineDocumentComputation } from "./computation-test-support.js";
 
-const computation = useDocumentComputation();
+const computation = useInlineDocumentComputation();
 
 const teamHubToken = "teamhub-to-runtime-test-token";
 const operationId = "9b5be123-4fd2-4a47-a98d-548879f3fc78";

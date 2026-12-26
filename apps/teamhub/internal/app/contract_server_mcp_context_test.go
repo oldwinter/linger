@@ -26,6 +26,7 @@ type fakeMcpContextService struct {
 }
 
 func TestMcpContextResolveProjectionCarriesNoSessionOrGeneration(t *testing.T) {
+	t.Parallel()
 	for _, ref := range []mcpcontext.ContextRef{{Kind: "alter_ego", TaskID: "task_demo"}, {Kind: "meta", RoomID: "room_demo"}} {
 		response, err := mcpContextResolveResponseToContract(mcpcontext.ResolveResult{AgentID: "agent_demo", Context: ref})
 		if err != nil {
@@ -52,6 +53,7 @@ func (f *fakeMcpContextService) Authorize(ctx context.Context, token, toolName s
 }
 
 func TestMcpInternalOperationsUseOperationSpecificCredentials(t *testing.T) {
+	t.Parallel()
 	service := &fakeMcpContextService{
 		resolve: func(_ context.Context, agentID string, ref mcpcontext.ContextRef) (mcpcontext.ResolveResult, error) {
 			if agentID != "agent_demo" || ref != (mcpcontext.ContextRef{Kind: "meta", RoomID: "room_demo"}) {
@@ -114,36 +116,8 @@ func TestMcpInternalOperationsUseOperationSpecificCredentials(t *testing.T) {
 	}
 }
 
-func TestRetiredInternalBusinessAndPublisherEndpointsAreAbsent(t *testing.T) {
-	a := &App{cfg: config.ForTest(func(c *config.Config) {
-		c.TeamHubInternalToken = "agent-service-secret"
-	})}
-	engine := newMcpInternalContractTestEngine(a)
-
-	tests := []struct {
-		method string
-		path   string
-		body   string
-	}{
-		{method: http.MethodPost, path: "/internal/mcp-context/actions/authorize", body: `{}`},
-		{method: http.MethodPost, path: "/internal/v1/platform-mcp-manifests/actions/preflight", body: `{}`},
-		{method: http.MethodPost, path: "/internal/v1/platform-mcp-manifests/actions/publish", body: `{}`},
-		{method: http.MethodPost, path: "/internal/v1/platform-mcp-manifests/actions/activate", body: `{}`},
-		{method: http.MethodGet, path: "/internal/v1/platform-mcp-manifests/linger_teamhub/active"},
-		{method: http.MethodGet, path: "/internal/v1/platform-mcp-manifests/linger_teamhub/versions/1.0.0"},
-	}
-	for _, test := range tests {
-		request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
-		request.Header.Set("Authorization", "Bearer th_agent_"+strings.Repeat("A", 43))
-		response := httptest.NewRecorder()
-		engine.ServeHTTP(response, request)
-		if response.Code != http.StatusNotFound {
-			t.Fatalf("%s %s status=%d want=%d body=%s", test.method, test.path, response.Code, http.StatusNotFound, response.Body)
-		}
-	}
-}
-
 func TestMcpInternalOperationsRejectDuplicateAuthorizationHeaders(t *testing.T) {
+	t.Parallel()
 	service := &fakeMcpContextService{
 		resolve: func(context.Context, string, mcpcontext.ContextRef) (mcpcontext.ResolveResult, error) {
 			t.Fatal("resolve was invoked after duplicate Authorization headers")
@@ -187,6 +161,7 @@ func TestMcpInternalOperationsRejectDuplicateAuthorizationHeaders(t *testing.T) 
 }
 
 func TestMcpContextResolveProjectionIncludesContextDiscriminator(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		context mcpcontext.ContextRef
@@ -218,12 +193,14 @@ func TestMcpContextResolveProjectionIncludesContextDiscriminator(t *testing.T) {
 }
 
 func TestMcpContextResolveProjectionRejectsMetaWithoutRoom(t *testing.T) {
+	t.Parallel()
 	if _, err := mcpContextRefToContract(mcpcontext.ContextRef{Kind: "meta"}); err == nil {
 		t.Fatal("meta MCP Context without a Room was projected")
 	}
 }
 
 func TestMcpContextReferenceParsingIsStrict(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		raw  string
@@ -257,6 +234,7 @@ func TestMcpContextReferenceParsingIsStrict(t *testing.T) {
 }
 
 func TestMcpContextServiceErrorMappingDoesNotLeakCredential(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		err    error

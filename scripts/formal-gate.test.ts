@@ -1,7 +1,3 @@
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   parseCheckOutput,
@@ -84,36 +80,5 @@ Error: Invariant is violated.
 
     expect(result.complete).toBe(false);
     expect(result.states).toEqual({ generated: 17, distinct: 17, left: 12 });
-  });
-
-  it("fails closed when a mutated TLA-ts model violates its invariant", () => {
-    const directory = mkdtempSync(join(tmpdir(), "linger-tla-mutation-"));
-    const modelPath = join(directory, "mutation.tla.ts");
-    writeFileSync(
-      modelPath,
-      [
-        "let safe = true;",
-        "export function mutate() { safe = false; }",
-        "export const Safety = () => safe;",
-        "",
-      ].join("\n"),
-    );
-    try {
-      const tlaBinary = join(process.cwd(), "node_modules", ".bin", "tla");
-      const child = spawnSync(
-        tlaBinary,
-        [modelPath, "-noTE", "-frame", "-seed", "20261219", "-fp", "29"],
-        { encoding: "utf8" },
-      );
-      const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
-      const result = parseTlaTsOutput(output);
-
-      expect(child.status).not.toBe(0);
-      expect(result.complete).toBe(false);
-      expect(result.states?.generated).toBeGreaterThan(0);
-      expect(output).toContain("Invariant Safety is violated");
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
   });
 });

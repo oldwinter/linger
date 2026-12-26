@@ -8,6 +8,7 @@ import (
 )
 
 func TestHumanInteractionBridge(t *testing.T) {
+	t.Parallel()
 	var events []Event
 	bridge := NewHumanInteractionBridge(func(event Event) { events = append(events, event) })
 	var answered []string
@@ -56,6 +57,7 @@ func TestHumanInteractionBridge(t *testing.T) {
 }
 
 func TestCodexQuestionMapping(t *testing.T) {
+	t.Parallel()
 	questions := []codexQuestion{
 		{ID: "choice", Question: "Keep it?", Options: []codexQuestionOption{{Label: "Keep"}, {Label: "Delete"}}},
 		{ID: "other", Question: "Why?", IsOther: true, Options: []codexQuestionOption{{Label: "A", Description: "first"}}},

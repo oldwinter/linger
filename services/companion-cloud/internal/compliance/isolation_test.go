@@ -60,6 +60,7 @@ func moduleRoot(t *testing.T) string {
 }
 
 func TestGoModCleanRoomIsolation(t *testing.T) {
+	t.Parallel()
 	root := moduleRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
@@ -94,6 +95,7 @@ func TestGoModCleanRoomIsolation(t *testing.T) {
 }
 
 func TestASTZeroUpstreamImportsAndZeroLingerRuntimeSymbols(t *testing.T) {
+	t.Parallel()
 	root := moduleRoot(t)
 	fset := token.NewFileSet()
 	fileCount := 0

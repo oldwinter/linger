@@ -16,6 +16,7 @@ import (
 // re-query get_state before the second prompt, fail closed on mismatch, and
 // NEVER emit a second prompt RPC command.
 func TestPiContinuationStopHookBlockRejectsDriftedModelWithoutSecondPrompt(t *testing.T) {
+	t.Parallel()
 	const (
 		requestedModelA = "localmodels-lib-qwen3-model-a/Qwen3-Model-A"
 		driftedModelB   = "localmodels-lib-qwen3-model-b/Qwen3-Model-B"
@@ -104,6 +105,7 @@ func TestPiContinuationStopHookBlockRejectsDriftedModelWithoutSecondPrompt(t *te
 // retry prompt, pi_finish.go MUST re-query get_state, fail closed on mismatch,
 // and NEVER send the retry prompt.
 func TestPiInvalidToolCallRetryRejectsDriftedModelWithoutSecondPrompt(t *testing.T) {
+	t.Parallel()
 	const (
 		requestedModelA = "localmodels-lib-qwen3-model-a/Qwen3-Model-A"
 		driftedModelB   = "localmodels-lib-qwen3-model-b/Qwen3-Model-B"

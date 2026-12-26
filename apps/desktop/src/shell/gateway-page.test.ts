@@ -1233,7 +1233,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       });
 
       // 1. Healthy startup: 6/6 stopped, 720 MB saved in both resources page & topbar pill.
-      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      });
       expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
         zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
       );

@@ -37,6 +37,7 @@ func (g *r9GateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // P1-1: child dying during both status GETs must never acknowledge
 // Library.Act success; transport failure is not "unsupported".
 func TestR9ChildExitsDuringAcceptedPoll(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{
@@ -210,6 +211,7 @@ func r9WaitRefresh(t *testing.T) {
 // P1-2 (refreshMu gate): corrective refresh delayed across
 // Stop()+Start()+reload must not POST an unload to the replacement.
 func TestR9ReplaceDuringCorrectiveRefresh(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()

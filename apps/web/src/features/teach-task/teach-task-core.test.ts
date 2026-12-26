@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   buildSkillMarkdown,
@@ -10,6 +10,7 @@ import { setLanguage, translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { executeSafeSampleDryRun } from "./dry-run-service";
+import { setTeachTaskPollIntervalMsForTest } from "./side-chat-bridge";
 import {
   containsSecretPattern,
   sanitizeClientTeachStep,
@@ -33,6 +34,10 @@ import {
   TEACH_TASK_MASK_PLACEHOLDER,
   type TeachTaskRecordedStep,
 } from "./types";
+
+beforeEach(() => {
+  setTeachTaskPollIntervalMsForTest(0);
+});
 
 afterEach(async () => {
   await setLanguage("en");

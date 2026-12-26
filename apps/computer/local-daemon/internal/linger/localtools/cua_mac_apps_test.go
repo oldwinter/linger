@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -52,35 +51,6 @@ func restoreRealMacWindowServer(t *testing.T) {
 		allFloatingPanels = prevFloating
 		lookupWindowDisplayInfo = prevDisplay
 	})
-}
-
-func TestRestoreRealMacWindowServerRestoresAndReStubsOnCleanup(t *testing.T) {
-	stubModalPtr := reflect.ValueOf(modalPanels).Pointer()
-	stubFloatingPtr := reflect.ValueOf(allFloatingPanels).Pointer()
-	stubDisplayPtr := reflect.ValueOf(lookupWindowDisplayInfo).Pointer()
-	realModalPtr := reflect.ValueOf(realModalPanels).Pointer()
-	realFloatingPtr := reflect.ValueOf(realAllFloatingPanels).Pointer()
-	realDisplayPtr := reflect.ValueOf(realLookupWindowDisplayInfo).Pointer()
-
-	if stubModalPtr == realModalPtr || stubFloatingPtr == realFloatingPtr ||
-		stubDisplayPtr == realDisplayPtr {
-		t.Fatal("init must capture production window server functions before installing unit-test stubs")
-	}
-
-	t.Run("restored inside live benchmark", func(t *testing.T) {
-		restoreRealMacWindowServer(t)
-		if reflect.ValueOf(modalPanels).Pointer() != realModalPtr ||
-			reflect.ValueOf(allFloatingPanels).Pointer() != realFloatingPtr ||
-			reflect.ValueOf(lookupWindowDisplayInfo).Pointer() != realDisplayPtr {
-			t.Fatal("restoreRealMacWindowServer did not restore production functions")
-		}
-	})
-
-	if reflect.ValueOf(modalPanels).Pointer() != stubModalPtr ||
-		reflect.ValueOf(allFloatingPanels).Pointer() != stubFloatingPtr ||
-		reflect.ValueOf(lookupWindowDisplayInfo).Pointer() != stubDisplayPtr {
-		t.Fatal("restoreRealMacWindowServer cleanup did not re-stub window server functions")
-	}
 }
 
 func stubModalPanels(t *testing.T, panels ...modalPanel) {

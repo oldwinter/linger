@@ -10,6 +10,7 @@ import (
 )
 
 func TestRoutineIndexesAndIsolation(t *testing.T) {
+	t.Parallel()
 	for _, driver := range []string{"memory", "sqlite"} {
 		t.Run(driver, func(t *testing.T) {
 			ctx := t.Context()
@@ -57,6 +58,7 @@ func TestRoutineIndexesAndIsolation(t *testing.T) {
 }
 
 func TestRoutineMigrationAndRollback(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "host.sqlite")
 	store, err := Open(ctx, path)
@@ -101,6 +103,7 @@ func TestRoutineMigrationAndRollback(t *testing.T) {
 // Older clients could update a routine's payload and search entries without
 // updating its room_id column. Never move such a row into either tenant.
 func TestRoutineMigrationRejectsConflictingSources(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store, err := Open(ctx, filepath.Join(t.TempDir(), "v3.sqlite"))
 	if err != nil {
@@ -165,6 +168,7 @@ func TestRoutineMigrationRejectsConflictingSources(t *testing.T) {
 }
 
 func TestSyncRoutinesSanitizesSensitiveCadenceBeforeSQLiteWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "host.sqlite")
 	store, err := Open(ctx, path)
@@ -247,6 +251,7 @@ func TestSyncRoutinesSanitizesSensitiveCadenceBeforeSQLiteWrite(t *testing.T) {
 }
 
 func TestF02FailClosedOpaqueWaitKeysAndAllTeamHubTokenFamilies(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "cache-f02.db")
 	store, err := Open(ctx, path)
@@ -407,6 +412,7 @@ func TestF02FailClosedOpaqueWaitKeysAndAllTeamHubTokenFamilies(t *testing.T) {
 }
 
 func TestR301SanitizesMirroredWaitKeyInAdvisorSuggestions(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "cache-r301.db")
 	store, err := Open(ctx, path)

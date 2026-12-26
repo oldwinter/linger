@@ -122,14 +122,13 @@ describe("math-detection CommonMark sentinel", () => {
       expect(containsMathSyntax(input)).toBe(true);
       return performance.now() - start;
     };
-    measure(100);
-    measure(1250);
-    const t1250 = measure(1250);
-    const t2500 = measure(2500);
-    const t5000 = measure(5000);
-    expect(t5000).toBeLessThan(2500);
-    expect(t5000).toBeLessThan(t1250 * 8 + 750);
-    expect(t5000).toBeLessThan(t2500 * 4 + 750);
+    measure(50);
+    const t250 = measure(250);
+    const t500 = measure(500);
+    const t1000 = measure(1000);
+    expect(t1000).toBeLessThan(2500);
+    expect(t1000).toBeLessThan(t250 * 8 + 500);
+    expect(t1000).toBeLessThan(t500 * 4 + 500);
   });
 });
 
@@ -1927,10 +1926,10 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
       expect(containsMathSyntax(body.repeat(n))).toBe(true);
       return performance.now() - start;
     };
-    const t250 = measure(250);
-    const t1000 = measure(1000);
-    expect(t1000).toBeLessThan(2500);
-    expect(t1000).toBeLessThan(t250 * 10 + 500);
+    const t100 = measure(100);
+    const t400 = measure(400);
+    expect(t400).toBeLessThan(2500);
+    expect(t400).toBeLessThan(t100 * 10 + 500);
   });
 
   it("does not crash on an empty suffix when a streaming update appends a trailing fence (Round-22)", async () => {

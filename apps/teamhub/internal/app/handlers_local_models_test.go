@@ -50,6 +50,7 @@ const storedLocalModelsSnapshotJSON = `{"available":true,"observed_at":"2026-11-
 // stores as its runtime model; direct-Pi and legacy localmodels-library/
 // selectors for the same localmodels-lib-* model match each other.
 func TestLocalModelsViewMatchesAgentsToModelsOnTheComputer(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 13, 10, 0, 30, 0, time.UTC)
 	seen := now.Add(-20 * time.Second)
 	record := agentruntimestate.LocalModelsRecord{
@@ -131,6 +132,7 @@ func TestLocalModelsViewMatchesAgentsToModelsOnTheComputer(t *testing.T) {
 }
 
 func TestLocalModelsViewAttributesLegacyLocalAgentSentinelToSingleDirectPiTarget(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 13, 10, 0, 30, 0, time.UTC)
 	seen := now.Add(-10 * time.Second)
 	multiModelSnapshot := `{"available":true,"observed_at":"2026-11-13T10:00:00Z","tool_version":"2.0.0","pools":[],"models":[
@@ -203,6 +205,7 @@ func TestLocalModelsViewAttributesLegacyLocalAgentSentinelToSingleDirectPiTarget
 // The folder a gateway cause names is a path on the owner's machine: only
 // the owner, who can rename it, reads it.
 func TestLocalModelsViewShowsTheCausePathOnlyToTheOwner(t *testing.T) {
+	t.Parallel()
 	snapshot := strings.Replace(storedLocalModelsSnapshotJSON, `"state":"idle"`,
 		`"state":"failed","error":{"code":"GATEWAY_REGISTRATION_FAILED","cause":"GATEWAY_HOME_NOT_PRIVATE","path":"/home/ana/.local/share/localmodels/tools/gateway-home"}`, 1)
 	record := agentruntimestate.LocalModelsRecord{
@@ -224,6 +227,7 @@ func TestLocalModelsViewShowsTheCausePathOnlyToTheOwner(t *testing.T) {
 }
 
 func TestLocalModelsViewWithoutSnapshotIsNotReported(t *testing.T) {
+	t.Parallel()
 	view, err := localModelsView(agentruntimestate.LocalModelsRecord{ComputerID: "computer_1", DisplayName: "Studio", Status: "offline"}, "actor_owner", time.Now())
 	if err != nil || view.Available || view.Reason == nil || view.Reason.Code != httpapi.LocalModelsViewNotReported ||
 		view.ObservedAt != nil || view.Pools == nil || view.Models == nil || view.Computer.Status != httpapi.LocalModelsComputerOffline {
@@ -240,6 +244,7 @@ func TestLocalModelsViewWithoutSnapshotIsNotReported(t *testing.T) {
 }
 
 func TestValidLocalModelAction(t *testing.T) {
+	t.Parallel()
 	list := func(values ...string) *[]string { return &values }
 	for _, test := range []struct {
 		name    string
@@ -263,6 +268,7 @@ func TestValidLocalModelAction(t *testing.T) {
 }
 
 func TestValidLocalModelsSnapshot(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -343,6 +349,7 @@ func TestValidLocalModelsSnapshot(t *testing.T) {
 }
 
 func TestLocalModelsViewShowsDebugConfigPathOnlyToOwner(t *testing.T) {
+	t.Parallel()
 	snapshot := strings.TrimSuffix(storedLocalModelsSnapshotJSON, "}") +
 		`,"debug":{"mode":"tiny","source":"user_config","config_path":"/home/ana/.config/localmodels/debug.json"}}`
 	record := agentruntimestate.LocalModelsRecord{
@@ -364,6 +371,7 @@ func TestLocalModelsViewShowsDebugConfigPathOnlyToOwner(t *testing.T) {
 }
 
 func TestSanitizeLocalModelsSnapshotForwardCompatibility(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -409,6 +417,7 @@ func TestSanitizeLocalModelsSnapshotForwardCompatibility(t *testing.T) {
 }
 
 func TestLocalModelsViewPassesThroughConcurrencyProbingWhileLoading(t *testing.T) {
+	t.Parallel()
 	probingSnapshot := strings.Replace(storedLocalModelsSnapshotJSON,
 		`"state":"idle"`,
 		`"state":"loading","concurrency_probing":true`, 1)
@@ -435,6 +444,7 @@ func TestLocalModelsViewPassesThroughConcurrencyProbingWhileLoading(t *testing.T
 }
 
 func TestLocalModelsViewRedactsStoragePathsForNonOwnersAndKeepsOfflineHost(t *testing.T) {
+	t.Parallel()
 	storageJSON := `,"storage":{"dir":"/home/alice/.simplexai/runtime/localmodels/models/models","primary_path":"/home/alice/.simplexai/runtime/localmodels/models/models/idle.gguf","dedicated_dir":false,"disk_bytes":1024,"files_present":true,"files":[{"path":"/home/alice/.simplexai/runtime/localmodels/models/models/idle.gguf","role":"weights","size_bytes":1024,"present":true,"shared":false}]}`
 	snapshot := strings.Replace(storedLocalModelsSnapshotJSON, `"state":"idle"`, `"state":"idle"`+storageJSON, 1)
 	hostJSON := `{"platform":"linux","arch":"x86_64","os_label":"Ubuntu","engine_label":"llama.cpp","ram_total_bytes":1,"disk_free_bytes":1,"models_dir":"/home/alice/.simplexai/runtime/localmodels/models/models","models_dir_exists":true,"gpus":[]}`
@@ -503,6 +513,7 @@ func TestLocalModelsViewRedactsStoragePathsForNonOwnersAndKeepsOfflineHost(t *te
 }
 
 func TestSanitizeLocalModelsSnapshotStorage(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -555,6 +566,7 @@ func TestSanitizeLocalModelsSnapshotStorage(t *testing.T) {
 }
 
 func TestValidLocalModelActionForce(t *testing.T) {
+	t.Parallel()
 	yes := true
 	if !validLocalModelAction("qwen3-4b:Q4_K_M", httpapi.LocalModelActionRequest{Action: httpapi.LocalModelActionRequestLoad, Force: &yes}) {
 		t.Fatal("load with force=true should be valid")
@@ -572,6 +584,7 @@ func TestValidLocalModelActionForce(t *testing.T) {
 }
 
 func TestWriteLocalModelsErrorDetailsPreservesNoRoomRefusalFields(t *testing.T) {
+	t.Parallel()
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Set("request_id", "req-local-model-test")
@@ -621,6 +634,7 @@ func TestWriteLocalModelsErrorDetailsPreservesNoRoomRefusalFields(t *testing.T) 
 }
 
 func TestSanitizeAndValidateElasticAdmissionSnapshotFields(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -670,6 +684,7 @@ func TestSanitizeAndValidateElasticAdmissionSnapshotFields(t *testing.T) {
 }
 
 func TestSanitizeLocalModelsSnapshotCatalogMetadata(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -737,6 +752,7 @@ func TestSanitizeLocalModelsSnapshotCatalogMetadata(t *testing.T) {
 }
 
 func TestLocalModelRefusalDetailsIncludesInvalidStateDetail(t *testing.T) {
+	t.Parallel()
 	details := localModelRefusalDetails(&roomagent.LocalModelActionRefusal{
 		Code:   "INVALID_STATE",
 		Detail: "  Model is retired; remove it to free disk space.  ",
@@ -754,6 +770,7 @@ func TestLocalModelRefusalDetailsIncludesInvalidStateDetail(t *testing.T) {
 }
 
 func TestValidLocalModelsSnapshotAcceptsUpTo1024ModelsAndMlxEngine(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	makeModels := func(count int) []teamhubinternal.LocalModel {
 		models := make([]teamhubinternal.LocalModel, count)
@@ -801,6 +818,7 @@ func TestValidLocalModelsSnapshotAcceptsUpTo1024ModelsAndMlxEngine(t *testing.T)
 }
 
 func TestSanitizeLocalModelsSnapshotPreservesUnknownErrorRefusalMetadata(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -855,6 +873,7 @@ func TestSanitizeLocalModelsSnapshotPreservesUnknownErrorRefusalMetadata(t *test
 }
 
 func TestValidLocalModelActionUpgradeEngine(t *testing.T) {
+	t.Parallel()
 	yes := true
 	if !validLocalModelAction("qwen3-4b:Q4_K_M", httpapi.LocalModelActionRequest{Action: httpapi.LocalModelActionRequestUpgradeEngine}) {
 		t.Fatal("upgrade_engine should be valid")
@@ -877,6 +896,7 @@ func TestValidLocalModelActionUpgradeEngine(t *testing.T) {
 }
 
 func TestSanitizeAndValidateEngineUpdateSnapshotFields(t *testing.T) {
+	t.Parallel()
 	var snapshot teamhubinternal.LocalModelsSnapshot
 	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snapshot); err != nil {
 		t.Fatal(err)
@@ -995,6 +1015,7 @@ func (f *fakeLocalComputerManager) ActOnLocalModels(_ context.Context, cmd rooma
 }
 
 func TestActOnLocalComputerModelUpgradeEngineFlow(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	seen := now.Add(-5 * time.Second)
 	computer := agentruntimestate.LocalComputer{
@@ -1169,6 +1190,7 @@ func TestActOnLocalComputerModelUpgradeEngineFlow(t *testing.T) {
 }
 
 func TestLocalModelsViewNormalizesNilSlicesToEmptyJSONArrays(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	record := agentruntimestate.LocalModelsRecord{
 		ComputerID:  "comp_1",

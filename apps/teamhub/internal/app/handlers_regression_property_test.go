@@ -29,6 +29,7 @@ import (
 
 // Regression commits: 05d0ad883
 func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
+	t.Parallel()
 	allRuntimes := []httpapi.ModelSourceRuntime{
 		httpapi.ModelSourceRuntimeClaude,
 		httpapi.ModelSourceRuntimeCodex,
@@ -181,6 +182,7 @@ func TestPropertyResolveDefaultSubscriptionRuntime(t *testing.T) {
 
 // Regression commits: 0ec2159c9
 func TestPropertyAgentSendEmojiStructuredValidationIssues(t *testing.T) {
+	t.Parallel()
 	engine := newAgentAPIContractTestEngine(&App{})
 
 	validEmojis := []string{"joy", "ok_hand", "+1", "heart", "tada", "rocket", "fire", "100", "eyes", "sparkles"}
@@ -298,7 +300,9 @@ func TestPropertyAgentSendEmojiStructuredValidationIssues(t *testing.T) {
 
 // Regression commits: 2babefed1
 func TestPropertyContentDispositionRFC5987FallbackFormatting(t *testing.T) {
+	t.Parallel()
 	t.Run("formatContentDisposition_no_crlf_prefix_and_rfc5987_ascii_fallback", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			disposition := rapid.SampledFrom([]string{"attachment", "inline"}).Draw(t, "disposition")
 			var filename string
@@ -365,6 +369,7 @@ func TestPropertyContentDispositionRFC5987FallbackFormatting(t *testing.T) {
 	})
 
 	t.Run("immutableContentDisposition_inline_allowlist_and_crlf_safety", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			stem := rapid.SampledFrom([]string{"clip", "\u4e2d\u6587", `a"b;c\r\nd`, "archive"}).Draw(t, "stem")
 			ext := rapid.SampledFrom([]string{".mp3", ".MP3", ".mp4", ".wav", ".ogg", ".webm", ".html", ".svg", ".pdf", ".js", ""}).Draw(t, "ext")
@@ -401,6 +406,7 @@ func TestPropertyContentDispositionRFC5987FallbackFormatting(t *testing.T) {
 
 // Regression commits: 56f26e28e
 func TestPropertyUploadLimitBytesFormattingAnd413Details(t *testing.T) {
+	t.Parallel()
 
 	const (
 		kb = int64(1024)
@@ -506,9 +512,11 @@ func TestPropertyUploadLimitBytesFormattingAnd413Details(t *testing.T) {
 
 // Regression commits: 3f68fbe16
 func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 
 	t.Run("multipart_part_limit_and_guidance_finite_bounds", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			mode := rapid.IntRange(0, 3).Draw(t, "mode")
 			var body bytes.Buffer
@@ -633,6 +641,7 @@ func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
 	})
 
 	t.Run("json_oversized_reference_image_base64_rejected_with_400", func(t *testing.T) {
+		t.Parallel()
 		assertInvalidInput := func(t *testing.T, rec *httptest.ResponseRecorder) {
 			t.Helper()
 			var env teamhubagentapi.AgentApiErrorEnvelope
@@ -699,6 +708,7 @@ func TestPropertyLocalMediaHTTPRequestDecodeBounds(t *testing.T) {
 
 // Regression commits: 3a97db9d0
 func TestPropertyWebSearchResponseNonceFencing(t *testing.T) {
+	t.Parallel()
 	openTagRe := regexp.MustCompile(`^<untrusted_data nonce="([0-9a-f]{16})" source="(web_open|web_search)">\n([\s\S]*)\n</untrusted_data>$`)
 	reservedTagRe := regexp.MustCompile(`(?i)<\s*/?\s*(event|system-reminder|recent_messages|agent_memory|summary|untrusted_data|untrusted_webhook_payload|untrusted_external_message)\b[^<>\r\n]*>?`)
 
@@ -759,6 +769,7 @@ func TestPropertyWebSearchResponseNonceFencing(t *testing.T) {
 	}
 
 	t.Run("fenceWebPage_nil_immutability_shared_nonce_and_tag_neutralization", func(t *testing.T) {
+		t.Parallel()
 		if fenceWebPage(nil) != nil {
 			t.Fatal("fenceWebPage(nil) must return nil")
 		}
@@ -790,6 +801,7 @@ func TestPropertyWebSearchResponseNonceFencing(t *testing.T) {
 	})
 
 	t.Run("fenceWebSearchResults_empty_immutability_shared_nonce_and_publishedAt_neutralization", func(t *testing.T) {
+		t.Parallel()
 		if got := fenceWebSearchResults(nil); got == nil || len(got) != 0 {
 			t.Fatalf("fenceWebSearchResults(nil) = %#v, want non-nil empty slice", got)
 		}

@@ -20,6 +20,7 @@ import (
 )
 
 func TestHelpersOfflineOutboxQuarantinedWhenArchivedRemotelyAndNeverReplayedOnRestore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -116,6 +117,7 @@ func TestHelpersOfflineOutboxQuarantinedWhenArchivedRemotelyAndNeverReplayedOnRe
 }
 
 func TestHelpersSendRejectedImmediatelyWhenLocallyArchived(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cs, err := cache.Open(ctx, filepath.Join(t.TempDir(), "cache.sqlite"))
 	if err != nil {
@@ -142,6 +144,7 @@ func TestHelpersSendRejectedImmediatelyWhenLocallyArchived(t *testing.T) {
 }
 
 func TestHelpersOutboxSkipsOtherTenantMessages(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -183,6 +186,7 @@ func TestHelpersOutboxSkipsOtherTenantMessages(t *testing.T) {
 }
 
 func TestHelpersHostSwitchIsolatesStateAndCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f1, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -256,6 +260,7 @@ func TestHelpersHostSwitchIsolatesStateAndCache(t *testing.T) {
 }
 
 func TestBeginHelperRestoreSingleFlightPreventsDuplicateExecution(t *testing.T) {
+	t.Parallel()
 	store, _ := newTestStore(nil)
 	if !store.BeginHelperRestore("h_1") {
 		t.Fatal("first BeginHelperRestore should succeed")
@@ -275,6 +280,7 @@ func TestBeginHelperRestoreSingleFlightPreventsDuplicateExecution(t *testing.T) 
 }
 
 func TestProjectHelpersFromRawMapsRealDataWithoutFakeItems(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	roomID := "room_dm_1"
 	agentID := "agt_1"
@@ -338,6 +344,7 @@ func TestProjectHelpersFromRawMapsRealDataWithoutFakeItems(t *testing.T) {
 }
 
 func TestRefreshActiveHostDropsStaleConcurrentRefreshAndPreservesDataOnPartialSubfetchFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -437,7 +444,7 @@ func TestRefreshActiveHostDropsStaleConcurrentRefreshAndPreservesDataOnPartialSu
 	defer srv.Close()
 
 	store, _ := newTestStore(nil)
-	defer store.Disconnect()
+	defer store.Close()
 	if err := store.ConfigurePreviewHost(ctx, srv.URL, f.ValidToken, "", true); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)
 	}

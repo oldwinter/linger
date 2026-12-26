@@ -55,6 +55,7 @@ func (g *blockedSpeechGateway) snapshot() ([]roomagent.LocalSpeechActionCommand,
 }
 
 func TestMeetingSpeechPreload(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                               string
 		purpose                            string
@@ -133,6 +134,7 @@ func TestMeetingSpeechPreload(t *testing.T) {
 // request without a client is the browser's. Mobile voice sessions require a
 // paired phone session from the Mobile Gateway.
 func TestVoiceSessionCreateCarriesItsClient(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		body, want string

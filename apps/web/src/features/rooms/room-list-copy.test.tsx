@@ -9,7 +9,7 @@ import {
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { writeClipboardText } from "@/lib/clipboard";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
 import {
   TeamHubRuntimeProvider,
   type TeamHubRuntime,
@@ -19,9 +19,7 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { RoomSecondaryNavigation } from "./room-secondary-navigation";
 import { ROOM_SNOOZE_HOUR_MS, setRoomSnooze } from "./room-snooze";
 
-vi.mock("@/lib/clipboard", () => ({ writeClipboardText: vi.fn() }));
-
-const copy = vi.mocked(writeClipboardText);
+const copy = vi.fn<(value: string) => Promise<void>>();
 const origin = window.location.origin;
 
 describe("Room list copy", () => {
@@ -29,6 +27,7 @@ describe("Room list copy", () => {
     localStorage.clear();
     copy.mockReset();
     copy.mockResolvedValue(undefined);
+    setClipboardWriterForTest(copy);
   });
 
   it("copies the Rooms shown, pinned first and snoozed left out", async () => {

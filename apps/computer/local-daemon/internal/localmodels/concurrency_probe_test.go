@@ -734,7 +734,7 @@ func newProbeTestLibrary(t *testing.T, fake *fakeTool, cacheDir string, record *
 	t.Helper()
 	library := New(Options{
 		Tool:                &fake.tool,
-		Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:         map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:        filepath.Join(t.TempDir(), "jobs"),
 		ProbeCacheDirectory: cacheDir,
 		Publish:             record.publish,

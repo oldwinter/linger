@@ -32,7 +32,7 @@ type agyResidentHarness struct {
 
 func newAgyResidentHarness(t *testing.T, mode string, extra map[string]string) *agyResidentHarness {
 	t.Helper()
-	withResidentCap(t, antigravityResidents, DefaultResidentCap)
+	ensureResidentCapAtLeast(t, antigravityResidents, DefaultResidentCap)
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -394,7 +394,7 @@ func TestAntigravityPrestartAuthenticatesWithAPIKeyWhenSignedOut(t *testing.T) {
 }
 
 func TestAntigravityPrestartIdleReclaim(t *testing.T) {
-	previous := antigravityResidents.setIdle(80 * time.Millisecond)
+	previous := antigravityResidents.setIdle(40 * time.Millisecond)
 	t.Cleanup(func() { antigravityResidents.setIdle(previous) })
 
 	// Unused prestart is reclaimed after idle delay.
@@ -427,7 +427,7 @@ func TestAntigravityPrestartIdleReclaim(t *testing.T) {
 	if _, out := drainAgy(t, run); out.Status != statusCompleted || out.ExitConfirmed {
 		t.Fatalf("adopted run=%+v", out)
 	}
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(90 * time.Millisecond)
 	proc, retiring, ok := residentEntryOf(antigravityResidents, adopted.profile.ContextKey)
 	if !ok || retiring || !proc.alive() {
 		t.Fatalf("Run-adopted process was reclaimed: ok=%v retiring=%v", ok, retiring)

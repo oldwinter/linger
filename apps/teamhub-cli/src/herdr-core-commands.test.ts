@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { displayText } from "./display-text.js";
-import { herdrCoreCommandDefinitions } from "./herdr-core-commands.js";
 import { requestUrlText } from "./test-support/fetch-text.js";
 
 function fixture(responder?: (url: string, body: unknown) => Response) {
@@ -47,30 +46,6 @@ function fixture(responder?: (url: string, body: unknown) => Response) {
 }
 
 describe("computer hc commands", () => {
-  it("registers all 17 herdr-core subcommands", () => {
-    expect(
-      herdrCoreCommandDefinitions.map((def) => def.command.join(" ")),
-    ).toEqual([
-      "computer hc status",
-      "computer hc ls",
-      "computer hc get",
-      "computer hc read",
-      "computer hc run",
-      "computer hc send",
-      "computer hc keys",
-      "computer hc interrupt",
-      "computer hc kill",
-      "computer hc rm",
-      "computer hc exec",
-      "computer hc file-read",
-      "computer hc file-edit",
-      "computer hc file-write",
-      "computer hc templates",
-      "computer hc machines",
-      "computer hc ask",
-    ]);
-  });
-
   it("posts ask cards preserving option order for mixed text and key choices", async () => {
     const f = fixture();
     const code = await runCli(

@@ -23,6 +23,7 @@ func checkACPEfforts(t *testing.T, got *EffortSupport, wantDefault string, want 
 }
 
 func TestAntigravityCatalogEffortSources(t *testing.T) {
+	t.Parallel()
 	var session acpSession
 	if err := json.Unmarshal([]byte(`{
 		"models":{"currentModelId":"pro-high","availableModels":[{"modelId":"pro-high"},{"modelId":"pro-low"},{"modelId":"claude-sonnet-4"}]},
@@ -47,6 +48,7 @@ func TestAntigravityCatalogEffortSources(t *testing.T) {
 }
 
 func TestAntigravityCatalogThoughtLevelFallback(t *testing.T) {
+	t.Parallel()
 	model := acpConfigOption{Category: "model", CurrentValue: "pro", Options: []acpConfigOptionEntry{{Value: "pro"}}}
 	thought := acpConfigOption{ID: "level", Category: "thought_level", CurrentValue: "medium",
 		Options: []acpConfigOptionEntry{{Value: "none"}, {Value: "medium"}}}
@@ -76,6 +78,7 @@ func TestAntigravityCatalogThoughtLevelFallback(t *testing.T) {
 }
 
 func TestBYORDefaultModelEffort(t *testing.T) {
+	t.Parallel()
 	for _, spec := range BYORSpecs {
 		t.Run(spec.Kind, func(t *testing.T) {
 			session := acpSession{ConfigOptions: []acpConfigOption{{
@@ -92,6 +95,7 @@ func TestBYORDefaultModelEffort(t *testing.T) {
 }
 
 func TestBYOREffortRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, id, wire, requested, reply string
 		wantErr                          bool
@@ -146,6 +150,7 @@ func TestBYOREffortRoundTrip(t *testing.T) {
 }
 
 func TestBYOREffortBoundaries(t *testing.T) {
+	t.Parallel()
 	high := []acpConfigOptionEntry{{Value: "high"}}
 	for _, tc := range []struct {
 		name      string

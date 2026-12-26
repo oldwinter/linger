@@ -2952,7 +2952,7 @@ describe("Round 3 regression coverage (5 P1 + 6 P2 exact scenarios)", () => {
     lane.className = "room-readable";
     paneTimeline.appendChild(lane);
     await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 40));
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
     const rendersBeforeStreaming = renderCount;
     for (let i = 0; i < 25; i += 1) {
@@ -2962,7 +2962,7 @@ describe("Round 3 regression coverage (5 P1 + 6 P2 exact scenarios)", () => {
     }
     await act(async () => {
       await Promise.resolve();
-      await new Promise((resolve) => window.setTimeout(resolve, 40));
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
     expect(renderCount).toBe(rendersBeforeStreaming);
 
@@ -3806,7 +3806,12 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
     const lane = document.createElement("div");
     tlA.appendChild(lane);
     await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 40));
+      await new Promise<void>((resolve) =>
+        window.requestAnimationFrame(() =>
+          window.requestAnimationFrame(() => resolve()),
+        ),
+      );
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
     const rendersBefore = railARenders;
     for (let i = 0; i < 25; i += 1) {
@@ -3816,7 +3821,7 @@ describe("Round 4 regression coverage (3 P1 + 3 P2 exact scenarios)", () => {
     }
     await act(async () => {
       await Promise.resolve();
-      await new Promise((resolve) => window.setTimeout(resolve, 40));
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
     expect(railARenders).toBe(rendersBefore);
   });

@@ -85,6 +85,21 @@ import { matchesSearchQuery, normalizeSearchQuery } from "./search-text";
 
 const EMPTY_MEETINGS: readonly TeamHubMemoryEntry[] = [];
 
+const GLOBAL_SEARCH_DEBOUNCE_MS = 180;
+let globalSearchDebounceMsForTest: number | null = null;
+
+export function setGlobalSearchDebounceMsForTest(ms: number | null): void {
+  globalSearchDebounceMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    globalSearchDebounceMsForTest = null;
+  });
+}
+
 /** The typed text, its debounced form, the type scope and Recent searches. */
 export function useGlobalSearchState(initialQuery: string, tenantId: string) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -98,13 +113,24 @@ export function useGlobalSearchState(initialQuery: string, tenantId: string) {
   }, []);
 
   useEffect(() => {
+    const delayMs =
+      import.meta.env.MODE === "test" && globalSearchDebounceMsForTest !== null
+        ? globalSearchDebounceMsForTest
+        : GLOBAL_SEARCH_DEBOUNCE_MS;
+    if (delayMs === 0) {
+      setDebounced({
+        normalized: normalizeSearchQuery(query),
+        raw: query.trim(),
+      });
+      return;
+    }
     const timer = window.setTimeout(
       () =>
         setDebounced({
           normalized: normalizeSearchQuery(query),
           raw: query.trim(),
         }),
-      180,
+      delayMs,
     );
     return () => window.clearTimeout(timer);
   }, [query]);

@@ -15,6 +15,7 @@ import (
 )
 
 func TestCodexProbeEnvironmentPreservesSelectedProviderAndPrivateLifetime(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	if err := os.Mkdir(source, 0o700); err != nil {
@@ -118,6 +119,7 @@ func TestCodexProbeEnvironmentCleansPreparationFailureAndHonorsCancellation(t *t
 }
 
 func TestCodexProbeEnvironmentUsesStateBaseAndProtectsProjectedHome(t *testing.T) {
+	t.Parallel()
 	source := t.TempDir()
 	if err := os.WriteFile(filepath.Join(source, "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC"}`), 0o600); err != nil {
 		t.Fatal(err)

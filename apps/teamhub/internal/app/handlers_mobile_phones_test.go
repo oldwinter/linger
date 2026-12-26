@@ -13,6 +13,7 @@ import (
 )
 
 func TestCompanionIdentityRequiresSignedLocalRequest(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	a.cfg.CookieName = "teamhub_session"
 	key := bytes.Repeat([]byte{42}, 32)

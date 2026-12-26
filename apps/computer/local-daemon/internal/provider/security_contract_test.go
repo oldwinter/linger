@@ -370,14 +370,21 @@ func TestSecurityContractBYORRealSubprocessIsolationAndSafeFlags(t *testing.T) {
 		},
 	}
 
+	wrappers := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		wrapperPath := filepath.Join(binDir, "fake-"+tc.provider)
+		wrapper := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestSecurityContractBYORHelperProcess$ -- \"$@\"\n", testExe)
+		if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrappers[tc.provider] = wrapperPath
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.provider, func(t *testing.T) {
+			t.Parallel()
 			captureFile := filepath.Join(workDir, "capture-"+tc.provider+".json")
-			wrapperPath := filepath.Join(binDir, "fake-"+tc.provider)
-			wrapper := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestSecurityContractBYORHelperProcess$ -- \"$@\"\n", testExe)
-			if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			wrapperPath := wrappers[tc.provider]
 
 			execInst := Executor{RuntimeHomeRoot: runtimeHomes}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

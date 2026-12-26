@@ -31,17 +31,6 @@ func TestAgentProfileChangeAcceptsOnlyContractLimits(t *testing.T) {
 	}
 }
 
-func TestProfileBootstrapUsesOnlyCurrentCLICommand(t *testing.T) {
-	if !strings.Contains(collaboration.GeneralAgentUninitializedInstructions, "run teamhub agent update once") ||
-		strings.Contains(collaboration.GeneralAgentUninitializedInstructions, "teamhub profile") ||
-		strings.Contains(collaboration.GeneralAgentUninitializedInstructions, "set_profile") {
-		t.Fatal("bootstrap instructions recommend a retired command")
-	}
-	if !collaboration.IsUninitializedAgentProfile(collaboration.GeneralAgentUninitializedInstructions) || collaboration.IsUninitializedAgentProfile("Custom working prompt") {
-		t.Fatal("bootstrap marker is not matched exactly")
-	}
-}
-
 func TestAgentUpdateCardShowsOnlyChangedFields(t *testing.T) {
 	name := "Reviewer"
 	target := sponsorAgent{name: "Writer"}

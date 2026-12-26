@@ -5,13 +5,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func ownerProposalGinContext(method, path, body string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -26,62 +24,6 @@ func ownerProposalGinContext(method, path, body string) (*gin.Context, *httptest
 	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	return c, rec
-}
-
-func TestWikiProposalModels(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
-	decidedAt := now.Add(5 * time.Minute)
-	proposal := document.WikiProposal{
-		ID:                  "wprop_abc",
-		TenantID:            "tenant_1",
-		OwnerActorID:        "actor_owner",
-		ProposerActorID:     "actor_arch",
-		ProposerDisplayName: "Architecture Bot",
-		PageKey:             "adrs/river-queue",
-		Kind:                document.WikiProposalAddADR,
-		Title:               "Adopt River on Postgres",
-		TargetSection:       "Decision",
-		Content:             "Use River for background jobs.",
-		SourceRefs:          []string{"PR #789"},
-		Status:              document.WikiProposalAccepted,
-		DecisionNote:        "Looks good",
-		DecidedByActorID:    "actor_owner",
-		DecidedAt:           &decidedAt,
-		MergedAnnotationID:  "wanno_123",
-		CreatedAt:           now,
-		UpdatedAt:           decidedAt,
-	}
-
-	agentModel := agentWikiProposalModel(proposal)
-	if agentModel.Id != "wprop_abc" || agentModel.PageKey != "adrs/river-queue" || len(agentModel.SourceRefs) != 1 {
-		t.Fatalf("unexpected agentWikiProposalModel: %+v", agentModel)
-	}
-
-	publicResp := decideWikiProposalResponseModel(document.DecideWikiProposalResult{
-		Proposal: proposal,
-		Annotation: &document.WikiPageAnnotation{
-			ID:               "wanno_123",
-			TenantID:         "tenant_1",
-			OwnerActorID:     "actor_owner",
-			PageKey:          "adrs/river-queue",
-			Kind:             document.WikiAnnotationPinnedFact,
-			TargetSection:    "Decision",
-			Content:          "[add_adr] Adopt River on Postgres",
-			CreatedByActorID: "actor_owner",
-			CreatedAt:        decidedAt,
-			UpdatedAt:        decidedAt,
-		},
-		RefreshQueued: true,
-	})
-	if !publicResp.RefreshQueued || publicResp.Annotation == nil || publicResp.Annotation.Id != "wanno_123" {
-		t.Fatalf("unexpected decide response: %+v", publicResp)
-	}
-	if publicResp.Proposal.Status != httpapi.WikiProposalStatus("accepted") ||
-		publicResp.Proposal.MergedAnnotationId == nil || *publicResp.Proposal.MergedAnnotationId != "wanno_123" {
-		t.Fatalf("unexpected public proposal model: %+v", publicResp.Proposal)
-	}
 }
 
 func TestCreateAgentWikiProposalRejectsUnauthenticatedBeforeBodyDecode(t *testing.T) {

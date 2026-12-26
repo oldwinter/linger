@@ -9,6 +9,7 @@ import (
 )
 
 func TestHerdrCoreRelayPreservesProcessIdentityAndAgentReports(t *testing.T) {
+	t.Parallel()
 	pid := uint32(98)
 	term := hc.Terminal{Address: "t1", CreatedMS: 123, PID: &pid, Reported: true}
 	wire, err := json.Marshal(serializeHerdrCoreTerminal(term))
@@ -25,6 +26,7 @@ func TestHerdrCoreRelayPreservesProcessIdentityAndAgentReports(t *testing.T) {
 }
 
 func TestSerializeHerdrCoreStatusIncludesBlockedKind(t *testing.T) {
+	t.Parallel()
 	kind := "permission"
 	progress := uint8(65)
 	got := serializeHerdrCoreStatus(&hc.Status{
@@ -48,6 +50,7 @@ func TestSerializeHerdrCoreStatusIncludesBlockedKind(t *testing.T) {
 }
 
 func TestHerdrCoreRunHomeOnExecutor(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	d := &Daemon{herdrCore: srv.client()}
 	d.herdrCoreV1.Store(true)

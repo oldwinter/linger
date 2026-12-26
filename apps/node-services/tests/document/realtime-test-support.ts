@@ -30,16 +30,23 @@ export const connectionTokenKey = "document-connection-token-test-key";
 
 type InitialState = Awaited<ReturnType<typeof materializeRoomDocument>>;
 
+const initialStateCache = new Map<string, Promise<InitialState>>();
+
 export async function createInitialState(
   source = "Durable initial state",
 ): Promise<InitialState> {
-  installDocumentRuntimeDOM();
-  return await materializeRoomDocument({
-    materializationId: "realtime-materialization",
-    schemaVersion: 1,
-    sourceKind: "plain_text",
-    sourceBytes: Buffer.from(source),
-  });
+  let pending = initialStateCache.get(source);
+  if (!pending) {
+    installDocumentRuntimeDOM();
+    pending = materializeRoomDocument({
+      materializationId: "realtime-materialization",
+      schemaVersion: 1,
+      sourceKind: "plain_text",
+      sourceBytes: Buffer.from(source),
+    });
+    initialStateCache.set(source, pending);
+  }
+  return structuredClone(await pending);
 }
 
 export interface MemoryBodyRow {

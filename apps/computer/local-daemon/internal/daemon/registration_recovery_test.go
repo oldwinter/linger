@@ -22,6 +22,7 @@ import (
 )
 
 func TestReconnectHelloCarriesTheProcessRegistrationsAndRunners(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	device, err := transport.GenerateIdentity()
@@ -145,6 +146,7 @@ func TestReconnectHelloCarriesTheProcessRegistrationsAndRunners(t *testing.T) {
 }
 
 func TestReconnectUsesCurrentProbeBeyondRetainedRevision(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"online", "unavailable"} {
 		t.Run(status, func(t *testing.T) {
 			fresh := transport.RegistrationObservation{TenantID: "tenant", OwnerActorID: "owner", ProviderType: "codex", Status: status, Revision: 30, Capabilities: []string{"turn"}, RuntimeDiagnostics: json.RawMessage(`{"status":"ready"}`)}
@@ -164,6 +166,7 @@ func TestReconnectUsesCurrentProbeBeyondRetainedRevision(t *testing.T) {
 }
 
 func TestUnavailableRunnerDoesNotDisconnectAndRecoversOnSameConnection(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

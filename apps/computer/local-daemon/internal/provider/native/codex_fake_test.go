@@ -33,6 +33,7 @@ func init() {
 	case os.Getenv(codexFakeKey) != "":
 		os.Exit(codexFakeMain(os.Args[1:]))
 	}
+	codexStopGrace.set(time.Second)
 }
 
 // codexFakeTurn scripts one turn of the fake.
@@ -489,11 +490,7 @@ func newCodexFake(t *testing.T, turns []codexFakeTurn, env map[string]string) *c
 	for key, value := range env {
 		f.env[key] = value
 	}
-	previousGrace := codexStopGrace.set(time.Second)
-	withResidentCap(t, codexResidents, DefaultResidentCap)
 	t.Cleanup(func() {
-		codexStopGrace.set(previousGrace)
-		codexForceUnconfirmed(nil)
 		_, _ = StopCodexHomeForMaintenance(f.home)
 	})
 	return f
@@ -589,6 +586,18 @@ func codexCollect(t *testing.T, run *Run) (Outcome, []Event) {
 			t.Fatal("operation did not finish")
 		}
 	}
+}
+
+func codexSetStopGraceForTest(t *testing.T, grace time.Duration) {
+	t.Helper()
+	prev := codexStopGrace.set(grace)
+	t.Cleanup(func() { codexStopGrace.set(prev) })
+}
+
+func codexSetForceUnconfirmedForTest(t *testing.T, force *atomic.Bool) {
+	t.Helper()
+	codexForceUnconfirmed(force)
+	t.Cleanup(func() { codexForceUnconfirmed(nil) })
 }
 
 // codexForceUnconfirmed makes every exit confirmation fail while set.

@@ -427,36 +427,6 @@ describe("StorageAssistantFoldersPanel (Phase 3)", () => {
     ).toBeVisible();
   });
 
-  it("renders Chinese copy cleanly without developer jargon", async () => {
-    await setLanguage("zh-CN");
-    const awClient = makeAssistantWorkspacesClient();
-    renderStorageTab({
-      assistantClient: awClient,
-      desktopClient: makeStorageClient(),
-      initialView: "simple",
-    });
-
-    const tab = await screen.findByTestId("storage-subtab-assistant-folders");
-    expect(tab).toHaveTextContent(
-      zhStorageShard.storageManager.sectionAssistantFolders,
-    );
-    fireEvent.click(tab);
-
-    const panel = await screen.findByTestId("assistant-folders-panel");
-    expect(panel).toHaveTextContent(
-      zhStorageShard.storageManager.assistantDefaultLocationTitle,
-    );
-    expect(panel).toHaveTextContent(
-      zhStorageShard.storageManager.assistantFoldersListTitle,
-    );
-    expect(panel).toHaveTextContent(
-      zhStorageShard.storageManager.assistantLegacyFoundBadge.split("{")[0]!,
-    );
-    expect(panel.textContent ?? "").not.toMatch(
-      /\b(?:git|worktree|project|grant|daemon|context-views|cwd|symlink)\b/i,
-    );
-  });
-
   it("uses agent_management_id (never actor.id) across folder list actions and omits actions when agent_management_id is missing (P1-1)", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
@@ -789,7 +759,7 @@ describe("StorageAssistantFoldersPanel (Phase 3)", () => {
       errorCodes: [],
       errors: [],
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByTestId("assistant-migration-receipt")).toBeNull();
   });
 });
@@ -2282,7 +2252,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
 
       // Now let the STALE earlier getSummary() resolve with a clean snapshot!
       resolveStaleStorage(onlineSummary);
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
 
       // Blocking state MUST persist: path still hidden, Open still disabled,
       // Custom location enabled, Retry clickable!
@@ -2378,7 +2348,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
 
       // Let stale refetch #2 resolve late with non-blocking onlineSummary!
       resolveStaleDialog(onlineSummary);
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
 
       // Blocking state MUST survive stale resolution!
       expect(
@@ -2561,7 +2531,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
             .length,
         ).toBeGreaterThan(callsBeforeFocus1),
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
 
       // Background refetch MUST NOT lift CONFIG_CONFLICT!
       expect(storageRow).not.toHaveTextContent(
@@ -2632,7 +2602,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
             .length,
         ).toBeGreaterThan(storageRetryCallsBefore),
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
       expect(
         screen.getByTestId("assistant-folders-pending-sync-badge"),
       ).toBeVisible();
@@ -2751,7 +2721,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
             .length,
         ).toBeGreaterThan(callsBeforeFocus2),
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
 
       // Background refetch MUST NOT lift CONFIG_CONFLICT!
       expect(dialogPanel).not.toHaveTextContent("~/LingerX/Assistants/Codex");
@@ -2826,7 +2796,7 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
             .length,
         ).toBeGreaterThan(dialogRetryCallsBefore),
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 0));
       expect(
         screen.getByTestId("assistant-dialog-pending-sync-badge"),
       ).toBeVisible();

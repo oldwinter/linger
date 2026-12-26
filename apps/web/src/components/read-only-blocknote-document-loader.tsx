@@ -1,10 +1,28 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 
 import { documentEditorMessages } from "@/features/rooms/documents/document-editor.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { Spinner } from "./ui/spinner";
 import type { ReadOnlyBlockNoteDocumentProps } from "./read-only-blocknote-document";
+
+let readOnlyDocOverrideForTest:
+  | ((props: ReadOnlyBlockNoteDocumentProps) => ReactNode)
+  | null = null;
+
+export function setReadOnlyBlockNoteDocumentForTest(
+  override: ((props: ReadOnlyBlockNoteDocumentProps) => ReactNode) | null,
+) {
+  readOnlyDocOverrideForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    readOnlyDocOverrideForTest = null;
+  });
+}
 
 const ReadOnlyBlockNoteDocument = lazy(() =>
   import("./read-only-blocknote-document").then((module) => ({
@@ -13,6 +31,15 @@ const ReadOnlyBlockNoteDocument = lazy(() =>
 );
 
 export function ReadOnlyBlockNoteDocumentLoader(
+  props: ReadOnlyBlockNoteDocumentProps,
+) {
+  if (import.meta.env.MODE === "test" && readOnlyDocOverrideForTest !== null) {
+    return readOnlyDocOverrideForTest(props);
+  }
+  return <ReadOnlyBlockNoteDocumentLoaderInner {...props} />;
+}
+
+function ReadOnlyBlockNoteDocumentLoaderInner(
   props: ReadOnlyBlockNoteDocumentProps,
 ) {
   const t = useT();

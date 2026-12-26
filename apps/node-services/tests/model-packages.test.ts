@@ -7,20 +7,31 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { JsonLogger } from "@linger/service-kit/node";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import type { HttpHost } from "../src/http-host.js";
 
 // A runtime's package directory, holding the models.json the build writes.
-const runtime = vi.hoisted(() => ({ packageRoot: "" }));
-vi.mock("../src/paths.js", async (actual) => {
-  const paths = await actual<typeof import("../src/paths.js")>();
-  return {
+const runtime = { packageRoot: "" };
+
+beforeAll(async () => {
+  vi.resetModules();
+  const paths =
+    await vi.importActual<typeof import("../src/paths.js")>("../src/paths.js");
+  vi.doMock("../src/paths.js", () => ({
     ...paths,
     get packageRoot() {
       return runtime.packageRoot;
     },
-  };
+  }));
 });
 
 // An npm tarball of `files` inside its package/ folder.
@@ -46,7 +57,16 @@ const integrity = (body: Buffer) =>
   `sha512-${createHash("sha512").update(body).digest("base64")}`;
 
 const root = mkdtempSync(path.join(os.tmpdir(), "model-packages-"));
-afterAll(() => rm(root, { recursive: true, force: true }));
+afterAll(async () => {
+  vi.doUnmock("../src/paths.js");
+  vi.resetModules();
+  await rm(root, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  });
+});
 
 const turn = tarball({
   "package/package.json": '{"name":"@livekit/local-inference-darwin-arm64"}',
@@ -425,6 +445,7 @@ describe("features that need model packages", () => {
         }) as unknown as ChildProcess,
     );
     try {
+      const models = await load();
       const service = await startVoiceService({
         logger: { log: vi.fn() } as unknown as JsonLogger,
         http: {
@@ -443,6 +464,14 @@ describe("features that need model packages", () => {
         expect(download.mock.calls.map(([url]) => url)).toEqual([
           "https://registry.npmmirror.com/vad-0.2.7.tgz",
         ]),
+      );
+      await vi.waitFor(() =>
+        expect(
+          models.modelPackagesInstalled(
+            ["@livekit/local-inference-linux-x64-gnu"],
+            environment,
+          ),
+        ).toBe(true),
       );
       const stopping = service.stop();
       for (const result of spawnWorker.mock.results)

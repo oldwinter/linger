@@ -1,19 +1,25 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { FALLBACK_SEED_STATIONS } from "./catalog";
-import { exportPostcardPngBlob } from "./world-radio-postcard";
+import { setWorldRadioPostcardHandlersForTest } from "./world-radio-postcard";
 import { WorldRadioPostcardModal } from "./world-radio-postcard-modal";
 
-vi.mock("./world-radio-postcard", () => ({
-  exportPostcardPngBlob: vi.fn(async () => new Blob(["png"])),
-  postcardFilename: () => "postcard.png",
-  renderWorldRadioPostcard: vi.fn(async () => {}),
-}));
+const exportPostcardPngBlob = vi.fn(async () => new Blob(["png"]));
+
+beforeEach(() => {
+  exportPostcardPngBlob.mockClear();
+  setWorldRadioPostcardHandlersForTest({
+    exportPostcardPngBlob,
+    postcardFilename: () => "postcard.png",
+    renderWorldRadioPostcard: vi.fn(async () => {}),
+  });
+});
 
 afterEach(() => {
+  setWorldRadioPostcardHandlersForTest(null);
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();

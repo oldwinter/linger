@@ -60,6 +60,7 @@ func TestTrashDeleteDuplicateCleanEntryDoesNotClearMalformed(t *testing.T) {
 }
 
 func TestTrashDeleteMalformedSurvivesSeparateCleanParse(t *testing.T) {
+	// Calls helper with t.Setenv; must remain non-parallel.
 	trashHomeForTest(t)
 	fake := newFakeTool(t)
 	malformed, weights, unrelated := malformedDedicatedEntry(t, fake)

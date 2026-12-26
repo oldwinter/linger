@@ -10,6 +10,7 @@ import (
 )
 
 func TestResolveOMLXProfile24GBSoftCaps(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		modelID       string
@@ -89,6 +90,7 @@ func TestResolveOMLXProfile24GBSoftCaps(t *testing.T) {
 }
 
 func TestOMLXThinkingLevelMapAlwaysIncludesOffNone(t *testing.T) {
+	t.Parallel()
 	// Even when the catalog omits "none", oMLX maps "off" -> "none".
 	tmap := OMLXThinkingLevelMap([]string{"low", "medium", "high"})
 	offPtr, ok := tmap["off"]
@@ -106,6 +108,7 @@ func TestOMLXThinkingLevelMapAlwaysIncludesOffNone(t *testing.T) {
 }
 
 func TestOMLXProfileModelIDMapping(t *testing.T) {
+	t.Parallel()
 	if got := ResolveOMLXProfileModelID("qwen3.5-9b-oq4e", "fast"); got != "qwen3.5-9b-oq4e:fast" {
 		t.Fatalf("ResolveOMLXProfileModelID fast = %q", got)
 	}
@@ -132,6 +135,7 @@ func TestOMLXProfileModelIDMapping(t *testing.T) {
 }
 
 func TestLocalProviderHeadersOnlyWindowsSetsConnectionClose(t *testing.T) {
+	t.Parallel()
 	winHeaders := localProviderHeadersForOS("windows")
 	if winHeaders["Connection"] != "close" {
 		t.Fatalf("windows headers = %+v, want Connection: close", winHeaders)
@@ -145,6 +149,7 @@ func TestLocalProviderHeadersOnlyWindowsSetsConnectionClose(t *testing.T) {
 }
 
 func TestOMLXCacheStoreOffHeaders(t *testing.T) {
+	t.Parallel()
 	h := make(http.Header)
 	ApplyOMLXCacheStoreOffHeader(h)
 	if got := h.Get(OMLXCacheStoreHeader); got != OMLXCacheStoreOff {
@@ -162,6 +167,7 @@ func TestOMLXCacheStoreOffHeaders(t *testing.T) {
 }
 
 func TestSyncLocalPiProfileAppliesOMLXSoftCapAndOffNone(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	specs := []DirectPiModelSpec{
 		{
@@ -215,6 +221,7 @@ func TestSyncLocalPiProfileAppliesOMLXSoftCapAndOffNone(t *testing.T) {
 }
 
 func TestOMLXProfileCD06CreateRequestsAndHybridGDNDetection(t *testing.T) {
+	t.Parallel()
 	if !IsQwen35Model("Qwen3.5-9B-MLX-4bit", "") || !IsQwen35Model("custom-model", "qwen3_5") {
 		t.Fatal("expected IsQwen35Model=true for Qwen3.5 ID and config model_type")
 	}

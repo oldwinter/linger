@@ -33,6 +33,7 @@ import (
 // --- 90caac2ec: WAV sample count cap & panic-free decoding ---
 
 func TestProperty_WAVDecodeSampleCountCapAndSafety_90caac2ec(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		mode := rapid.IntRange(0, 3).Draw(t, "mode")
 		var raw []byte
@@ -143,6 +144,7 @@ func TestProperty_WAVDecodeSampleCountCapAndSafety_90caac2ec(t *testing.T) {
 // --- 90caac2ec: BriefingPlayer bounded LRU audio cache ---
 
 func TestProperty_BriefingBoundedAudioCache_90caac2ec(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		budgetSamples := rapid.IntRange(4, 256).Draw(t, "budget_samples")
 		budgetBytes := budgetSamples * 4
@@ -414,6 +416,7 @@ func newPropBriefingServer(t testing.TB) (*httptest.Server, *api.Client) {
 }
 
 func TestProperty_BriefingPlayerReentrancyAndGenerationGuards_13b3669e9(t *testing.T) {
+	t.Parallel()
 	_, cl := newPropBriefingServer(t)
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -521,6 +524,7 @@ func TestProperty_BriefingPlayerReentrancyAndGenerationGuards_13b3669e9(t *testi
 // --- 5179c6399: Voice Controller bounds, UTF-8 truncation, and teardown safety ---
 
 func TestProperty_VoiceControllerBoundsUTF8AndLifecycle_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		// 1. truncateUTF8Bytes preserves valid UTF-8 and respects maxBytes.
 		chunks := rapid.SliceOfN(rapid.SampledFrom([]string{
@@ -635,6 +639,7 @@ func TestProperty_VoiceControllerBoundsUTF8AndLifecycle_5179c6399(t *testing.T) 
 // --- 5179c6399: LiveKit endpoint validation & track reader generation guard ---
 
 func TestProperty_LiveKitEndpointAndTrackReaderGen_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		scheme := rapid.SampledFrom([]string{"ws", "wss", "WS", "WSS", "http", "https", "ftp", "javascript", ""}).Draw(t, "scheme")
 		host := rapid.SampledFrom([]string{"livekit.example.com", "127.0.0.1", "localhost", "::1", "10.0.0.5", ""}).Draw(t, "host")
@@ -687,6 +692,7 @@ func (e propNetError) Timeout() bool   { return e.timeout }
 func (e propNetError) Temporary() bool { return true }
 
 func TestProperty_VoiceSecurityErrorPrecedenceOverNetError_f493b5945(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		kind := rapid.IntRange(0, 5).Draw(t, "kind")
 		wrapInURLError := rapid.Bool().Draw(t, "wrap_url_err")

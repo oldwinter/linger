@@ -13,6 +13,7 @@ import (
 )
 
 func TestHybridSearchFTS5AndQuantizedVectorsRRF(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "hybrid.sqlite")
 	store, err := cache.Open(ctx, dbPath)

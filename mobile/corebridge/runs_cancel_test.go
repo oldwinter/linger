@@ -17,6 +17,7 @@ import (
 )
 
 func TestRunsCancelForwardsRequestIDAndSurfacesUnconfirmedAndConfirmedStates(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -175,6 +176,7 @@ func TestRunsCancelForwardsRequestIDAndSurfacesUnconfirmedAndConfirmedStates(t *
 }
 
 func TestRunsCancelRequiresRoomAndRun(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)

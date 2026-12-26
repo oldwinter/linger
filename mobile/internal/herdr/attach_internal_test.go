@@ -10,6 +10,7 @@ import (
 )
 
 func TestDialWebSocketSkipsRelayMobileInvalid(t *testing.T) {
+	t.Parallel()
 	ws, err := dialWebSocket(context.Background(), "wss://mobile.invalid/companion/v1/herdr-core/attach?address=a", nil)
 	if ws != nil {
 		_ = ws.Close()
@@ -22,6 +23,7 @@ func TestDialWebSocketSkipsRelayMobileInvalid(t *testing.T) {
 }
 
 func TestAttachClientSetModeDoesNotMutateObserveOnWriteError(t *testing.T) {
+	t.Parallel()
 	c1, c2 := net.Pipe()
 	_ = c1.Close()
 	_ = c2.Close()
@@ -45,6 +47,7 @@ func TestAttachClientSetModeDoesNotMutateObserveOnWriteError(t *testing.T) {
 }
 
 func TestNegotiatedPaintPreservesPhonePreference(t *testing.T) {
+	t.Parallel()
 	a := &AttachClient{opts: AttachOptions{Cols: 52, Rows: 20}}
 	a.handleTextFrame([]byte(`{"type":"attached","size_control":true,"cols":130,"rows":48}`))
 	a.handleTextFrame([]byte(`{"type":"size_control","leads":false,"cols":120,"rows":32}`))

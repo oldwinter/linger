@@ -14,6 +14,7 @@ import (
 // P1-1: truncated-200 / 503 primary + 404 fallback is NEVER "unsupported"
 // and never a false success on a held 202.
 func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"truncated", "503"} {
 		t.Run(mode, func(t *testing.T) {
 			var faultyGETs atomic.Int32
@@ -46,10 +47,11 @@ func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewOMLXBackend: %v", err)
 			}
+			backend.loadPollInterval = 20 * time.Millisecond
 			record := &recorder{}
 			lib := New(Options{
 				Backends:          []LocalModelBackend{backend},
-				ActionTimeout:     1050 * time.Millisecond,
+				ActionTimeout:     450 * time.Millisecond,
 				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 				Publish:           record.publish,
 				RuntimeChanged:    record.runtimeChanged,
@@ -64,7 +66,7 @@ func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			lib.Refresh(ctx)
 			modelID := "fake--Model-Q4"
 
-			ref, answered := lib.Act(ctx, Action{Name: ActionLoad, Model: modelID}, time.Now().Add(1500*time.Millisecond))
+			ref, answered := lib.Act(ctx, Action{Name: ActionLoad, Model: modelID}, time.Now().Add(650*time.Millisecond))
 			snap, _, err := backend.Snapshot(ctx, time.Now())
 			_ = snap
 			_ = err
@@ -98,6 +100,7 @@ func (g *pausePendingBackend) PendingAsyncLoad(id string) bool {
 // P1-2 (retention gate): Stop+Start+reload between pending check and
 // capture must not rebind retention to the replacement generation.
 func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
+	t.Parallel()
 	inner := startFakeManagedOMLXBackendEnv(t, map[string]string{
 		"LINGER_FAKE_OMLX_HOLD_LOAD": "2",
 		"GORACE":                     "atexit_sleep_ms=0",
@@ -108,7 +111,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{g},
-		ActionTimeout:     1050 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -141,7 +144,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	if !ok || oldGen != 2 {
 		t.Fatalf("gen2 not queued (ok=%v gen=%d)", ok, oldGen)
 	}
-	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: id}, time.Now().Add(600*time.Millisecond))
+	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: id}, time.Now().Add(500*time.Millisecond))
 	if !a || r == nil || r.Code != CodeModelBusy {
 		t.Fatalf("want busy got %+v %v", r, a)
 	}
@@ -192,13 +195,14 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 // P1-2 (worker mu gate): old worker fence drain after replacement must
 // use the slot-captured original binding, never the replacement's.
 func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     1050 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -239,7 +243,7 @@ func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
 	// unload, relock — the worker remains in LoadModel wait meanwhile.
 	lib.mu.Unlock()
 	locked = false
-	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: modelID}, time.Now().Add(600*time.Millisecond))
+	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: modelID}, time.Now().Add(500*time.Millisecond))
 	if !a || r == nil || r.Code != CodeModelBusy {
 		t.Fatalf("expected busy, got %+v %t", r, a)
 	}

@@ -7,6 +7,7 @@ import (
 )
 
 func TestParseRRuleValidAndCanonical(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -58,6 +59,7 @@ func TestParseRRuleValidAndCanonical(t *testing.T) {
 }
 
 func TestParseRRuleRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	invalid := []string{
 		"",
 		"INTERVAL=2",
@@ -93,6 +95,7 @@ func TestParseRRuleRejectsInvalid(t *testing.T) {
 }
 
 func TestRRuleMinIntervalGuard(t *testing.T) {
+	t.Parallel()
 	rejected := []string{
 		"FREQ=HOURLY;BYMINUTE=0,5",
 		"FREQ=HOURLY;BYMINUTE=0,9",
@@ -123,6 +126,7 @@ func TestRRuleMinIntervalGuard(t *testing.T) {
 }
 
 func TestRRuleMonthlyOrdinalsFirstMondayAndLastFriday(t *testing.T) {
+	t.Parallel()
 	parsed, err := ParseRRule("FREQ=MONTHLY;BYDAY=1MO,-1FR;BYHOUR=9;BYMINUTE=0")
 	if err != nil {
 		t.Fatalf("ParseRRule failed: %v", err)
@@ -150,6 +154,7 @@ func TestRRuleMonthlyOrdinalsFirstMondayAndLastFriday(t *testing.T) {
 }
 
 func TestRRuleMonthlyNegativeMonthDayAndLeapYear(t *testing.T) {
+	t.Parallel()
 	parsed, err := ParseRRule("FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=12;BYMINUTE=0")
 	if err != nil {
 		t.Fatalf("ParseRRule failed: %v", err)
@@ -175,6 +180,7 @@ func TestRRuleMonthlyNegativeMonthDayAndLeapYear(t *testing.T) {
 }
 
 func TestRRuleDSTTransitions(t *testing.T) {
+	t.Parallel()
 	ny, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Fatal(err)
@@ -279,6 +285,7 @@ func TestRRuleDSTTransitions(t *testing.T) {
 }
 
 func TestRRuleUntilAndCountExhaustion(t *testing.T) {
+	t.Parallel()
 	dtstart := time.Date(2026, time.May, 1, 8, 0, 0, 0, time.UTC)
 	parsed, err := ParseRRule("FREQ=DAILY;BYHOUR=9;BYMINUTE=0;UNTIL=20260502T120000Z")
 	if err != nil {
@@ -310,6 +317,7 @@ func TestRRuleUntilAndCountExhaustion(t *testing.T) {
 }
 
 func TestRRuleMutualExclusionWithOtherScheduleFields(t *testing.T) {
+	t.Parallel()
 	min10 := 10
 	runAt := time.Now().UTC().Add(time.Hour)
 	cases := []Schedule{

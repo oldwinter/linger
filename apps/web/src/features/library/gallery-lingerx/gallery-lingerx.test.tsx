@@ -16,7 +16,10 @@ import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { ToastViewport } from "@/components/ui/toast";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/bootstrap-queries";
 import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
-import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
+import {
+  setArtifactDownloadHandlerForTest,
+  setLoadArtifactPreviewForTest,
+} from "@/features/rooms/files/artifact-preview-loader";
 import {
   beginTeamHubSignOut,
   teamHubAuthenticationSignals,
@@ -37,54 +40,47 @@ import {
   parseGalleryUrlState,
 } from "./gallery-url-state";
 
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => {
-    const actual =
-      await importOriginal<
-        typeof import("@/features/rooms/files/artifact-preview-loader")
-      >();
+const loadArtifactPreviewMock = vi.fn(
+  async ({
+    knownVersion,
+    versionId,
+  }: {
+    knownVersion?: { filename?: string; media_type?: string };
+    versionId: string;
+  }) => {
+    const mediaType = knownVersion?.media_type ?? "image/png";
     return {
-      ...actual,
-      loadArtifactPreview: vi.fn(
-        async ({
-          knownVersion,
-          versionId,
-        }: {
-          knownVersion?: { filename?: string; media_type?: string };
-          versionId: string;
-        }) => {
-          const mediaType = knownVersion?.media_type ?? "image/png";
-          return {
-            blob: new Blob(["image-bytes"], { type: mediaType }),
-            decision: { kind: "image" as const },
-            dispose: vi.fn(),
-            objectUrl: `blob:gallery-${versionId}`,
-            version: {
-              created_at: "2026-12-25T10:00:00Z",
-              created_by: {
-                display_name: "Linger",
-                id: "agent-1",
-                kind: "agent" as const,
-                tenant_id: "tenant-northstar",
-              },
-              document_id: `doc-${versionId}`,
-              filename: knownVersion?.filename ?? `${versionId}.png`,
-              id: versionId,
-              media_type: mediaType,
-              representation_format: "binary",
-              sha256: "a".repeat(64),
-              size_bytes: 11,
-              source: "agent_publication" as const,
-              version_number: 1,
-            },
-          };
+      blob: new Blob(["image-bytes"], { type: mediaType }),
+      decision: { kind: "image" as const },
+      dispose: vi.fn(),
+      objectUrl: `blob:gallery-${versionId}`,
+      version: {
+        created_at: "2026-12-25T10:00:00Z",
+        created_by: {
+          display_name: "Linger",
+          id: "agent-1",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
         },
-      ),
-      triggerArtifactDownload: vi.fn(),
+        document_id: `doc-${versionId}`,
+        filename: knownVersion?.filename ?? `${versionId}.png`,
+        id: versionId,
+        media_type: mediaType,
+        representation_format: "binary" as const,
+        sha256: "a".repeat(64),
+        size_bytes: 11,
+        source: "agent_publication" as const,
+        version_number: 1,
+      },
     };
   },
 );
+
+beforeEach(() => {
+  loadArtifactPreviewMock.mockClear();
+  setLoadArtifactPreviewForTest(loadArtifactPreviewMock);
+  setArtifactDownloadHandlerForTest(vi.fn());
+});
 
 function makeGalleryItem(
   index: number,
@@ -1201,7 +1197,7 @@ describe("LibraryGalleryView", () => {
       await screen.findByRole("button", { name: "Inspect hero.webp" }),
     );
     await waitFor(() => {
-      expect(loadArtifactPreview).toHaveBeenCalled();
+      expect(loadArtifactPreviewMock).toHaveBeenCalled();
     });
     fireEvent.click(screen.getByTestId("gallery-lightbox-copy"));
     expect(
@@ -1266,16 +1262,31 @@ describe("LibraryGalleryView", () => {
       room_name: "Poster Lab",
     });
 
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
-      hidden_count: 1,
-      items: [posterItem],
-      page: { has_more: false },
-      rooms: [
-        { id: "room-studio", image_count: 1, name: "Shared Studio" },
-        { id: "room-posters", image_count: 1, name: "Poster Lab" },
-      ],
-      total_count: 1,
-    }));
+    let observedRetroQuery = false;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ request }) => {
+        const search = new URL(request.url).searchParams;
+        if (
+          search.get("q") === "retro" &&
+          search.get("room_id") === "room-posters" &&
+          search.get("hidden_only") === "true"
+        ) {
+          observedRetroQuery = true;
+        }
+        return {
+          hidden_count: 1,
+          items: [posterItem],
+          page: { has_more: false },
+          rooms: [
+            { id: "room-studio", image_count: 1, name: "Shared Studio" },
+            { id: "room-posters", image_count: 1, name: "Poster Lab" },
+          ],
+          total_count: 1,
+        };
+      },
+    );
 
     const { router } = renderGallery(
       runtime,
@@ -1313,7 +1324,11 @@ describe("LibraryGalleryView", () => {
       expect(params.get("hidden")).toBe("1");
     });
 
-    // Jump to conversation pushes history entry.
+    // Wait for the filtered query to settle before jumping so we never click
+    // a card that is mid-transition from the pre-search query key.
+    await waitFor(() => {
+      expect(observedRetroQuery).toBe(true);
+    });
     const filteredCard = await screen.findByTestId("gallery-card");
     fireEvent.click(within(filteredCard).getByTestId("gallery-card-jump"));
     await waitFor(() => {

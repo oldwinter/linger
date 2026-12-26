@@ -506,6 +506,21 @@ func (f *FakeServer) Close() {
 	f.Server.Close()
 }
 
+// WaitSSESubscribers waits until at least n /v0/events subscribers are connected.
+func (f *FakeServer) WaitSSESubscribers(n int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		count := len(f.sseSubs)
+		f.mu.Unlock()
+		if count >= n {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
 // PushSSE pushes a live SSE frame to every connected /v0/events subscriber.
 func (f *FakeServer) PushSSE(frame SSEFrame) {
 	f.mu.Lock()

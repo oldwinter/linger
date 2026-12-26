@@ -4201,9 +4201,11 @@ export class UpdaterModule implements Module {
                 : {}),
             }
           : undefined;
+      const remainingBeforeFetchMs = deadlineAt - this.#now();
+      const fetchCappedByDeadline = remainingBeforeFetchMs <= idleTimeoutMs;
       const effectiveIdleMs = Math.max(
         1,
-        Math.min(idleTimeoutMs, deadlineAt - this.#now()),
+        Math.min(idleTimeoutMs, remainingBeforeFetchMs),
       );
       response = await this.#fetchResponse(url, {
         signal: attemptAbort.signal,
@@ -4211,7 +4213,7 @@ export class UpdaterModule implements Module {
         idleTimeoutMs: effectiveIdleMs,
         onTimeout: () =>
           attemptAbort.abort(
-            this.#now() >= deadlineAt
+            fetchCappedByDeadline || this.#now() >= deadlineAt
               ? deadline.error
               : new DownloadTimeoutError(`${url.pathname} timed out`),
           ),

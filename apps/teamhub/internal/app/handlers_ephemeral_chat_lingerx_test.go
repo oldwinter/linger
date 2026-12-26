@@ -42,6 +42,7 @@ func ephemeralRequest(body string) (*gin.Context, *httptest.ResponseRecorder) {
 const ephemeralTurns = `{"model":"localmodels-lib-test/q","local_only":true,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"follow up"}]}`
 
 func TestEphemeralChatGuards(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	c, rec := ephemeralRequest(ephemeralTurns)
 	a.requireSession()(c)
@@ -77,6 +78,7 @@ func TestEphemeralChatGuards(t *testing.T) {
 }
 
 func TestEphemeralChatEnterpriseCloudPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("strict enterprise config fails closed", func(t *testing.T) {
 		a := &App{cfg: config.Config{Enterprise: config.EnterpriseConfig{
 			Mode: true, StrictAirgap: true,
@@ -112,6 +114,7 @@ func TestEphemeralChatEnterpriseCloudPolicy(t *testing.T) {
 }
 
 func TestEphemeralChatStreamsWithoutPersistence(t *testing.T) {
+	t.Parallel()
 	const response = "{\"delta\":\"hi\"}\n{\"done\":\"hi!\"}\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input nodeapi.EphemeralChatInvocation

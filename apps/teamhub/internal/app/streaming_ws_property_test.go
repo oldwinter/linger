@@ -36,7 +36,9 @@ import (
 
 // Regression commits: f23c1e169
 func TestPropertyAppWorkerSpawnShutdownAndVoiceReconcileCoalescing(t *testing.T) {
+	t.Parallel()
 	t.Run("spawnWorker_never_races_with_drain_cancel_or_CloseContext", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			workerCtx, stopWorkers := context.WithCancel(context.Background())
 			application := &App{
@@ -118,6 +120,7 @@ func TestPropertyAppWorkerSpawnShutdownAndVoiceReconcileCoalescing(t *testing.T)
 	})
 
 	t.Run("wakeVoiceWorkersAsync_coalesces_concurrent_bursts_and_respects_shutdown", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			workerCtx, stopWorkers := context.WithCancel(context.Background())
 			burstSize := rapid.IntRange(2, 12).Draw(t, "burstSize")
@@ -281,8 +284,10 @@ func (u *propUnwrapFlusher) Unwrap() http.ResponseWriter { return u.ResponseWrit
 
 // Regression commits: 30e2192bd
 func TestPropertySSEWriterPerWriteDeadlineAndFailedLatch(t *testing.T) {
+	t.Parallel()
 
 	t.Run("state_machine_failed_latch_deadlines_and_close", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			overrideMs := rapid.IntRange(0, 2000).Draw(t, "overrideMs")
 			withStreamsDone := rapid.Bool().Draw(t, "withStreamsDone")
@@ -453,6 +458,7 @@ func TestPropertySSEWriterPerWriteDeadlineAndFailedLatch(t *testing.T) {
 	})
 
 	t.Run("flushResponseWriter_unwraps_arbitrary_layers_and_surfaces_FlushError", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			depth := rapid.IntRange(0, 5).Draw(t, "depth")
 			shouldFail := rapid.Bool().Draw(t, "shouldFail")
@@ -488,7 +494,9 @@ func TestPropertySSEWriterPerWriteDeadlineAndFailedLatch(t *testing.T) {
 
 // Regression commits: 30e2192bd
 func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
+	t.Parallel()
 	t.Run("put_lookup_and_bounded_resolve_keep_size_within_cap_and_ignore_empty", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			var cache roomTenantCache
 
@@ -515,10 +523,11 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 					t.Fatalf("cache size %d exceeded maxCachedRoomTenants %d", size, maxCachedRoomTenants)
 				}
 			}
+		})
 
-			// Multi-batch Resolve crossing maxCachedRoomTenants via batches <= maxCachedRoomTenants.
-			batchSize := rapid.IntRange(1, 256).Draw(t, "batchSize")
-			// Seed near capacity with Put first so Resolve triggers eviction on every iteration quickly.
+		// Multi-batch Resolve crossing maxCachedRoomTenants via batches <= maxCachedRoomTenants.
+		for _, batchSize := range []int{1, 4, 5, 16, 64, 256} {
+			var cache roomTenantCache
 			for i := range maxCachedRoomTenants - 4 {
 				cache.Put("seed_"+strconv.Itoa(i), "tenant_seed")
 			}
@@ -542,11 +551,11 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 				return out, nil
 			})
 			if err != nil {
-				t.Fatalf("Resolve failed: %v", err)
+				t.Fatalf("Resolve(batch=%d) failed: %v", batchSize, err)
 			}
 			for _, id := range reqIDs {
 				if id != "" && resolved[id] != "tenant_resolved" {
-					t.Fatalf("resolved[%q]=%q want tenant_resolved", id, resolved[id])
+					t.Fatalf("batch=%d resolved[%q]=%q want tenant_resolved", batchSize, id, resolved[id])
 				}
 			}
 			cache.mu.RLock()
@@ -557,12 +566,13 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 				t.Fatal("Resolve cached empty roomID")
 			}
 			if size > maxCachedRoomTenants {
-				t.Fatalf("cache size after Resolve=%d exceeded maxCachedRoomTenants %d", size, maxCachedRoomTenants)
+				t.Fatalf("batch=%d cache size after Resolve=%d exceeded maxCachedRoomTenants %d", batchSize, size, maxCachedRoomTenants)
 			}
-		})
+		}
 	})
 
 	t.Run("concurrent_misses_for_identical_rooms_coalesce_single_fetch", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			var cache roomTenantCache
 			callers := rapid.IntRange(2, 12).Draw(t, "callers")
@@ -607,7 +617,7 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 				t.Fatal("timed out waiting for coalesced fetch")
 			}
 			// Brief pause lets sibling goroutines join the in-flight entry before completion.
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(200 * time.Microsecond)
 			close(releaseFetch)
 			wg.Wait()
 
@@ -628,8 +638,8 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 	})
 
 	t.Run("single_batch_exceeding_maxCachedRoomTenants", func(t *testing.T) {
-		rapid.Check(t, func(rt *rapid.T) {
-			extra := rapid.IntRange(1, 256).Draw(rt, "extra")
+		t.Parallel()
+		for _, extra := range []int{1, 16, 128, 256} {
 			total := maxCachedRoomTenants + extra
 			rooms := make([]string, total)
 			for i := range total {
@@ -644,23 +654,24 @@ func TestPropertyRoomTenantCacheBoundedCoalescing(t *testing.T) {
 				return out, nil
 			})
 			if err != nil {
-				rt.Fatalf("Resolve failed: %v", err)
+				t.Fatalf("extra=%d Resolve failed: %v", extra, err)
 			}
 			if len(got) != total {
-				rt.Fatalf("Resolve returned %d mappings, want %d", len(got), total)
+				t.Fatalf("extra=%d Resolve returned %d mappings, want %d", extra, len(got), total)
 			}
 			cache.mu.RLock()
 			cached := len(cache.tenants)
 			cache.mu.RUnlock()
 			if cached > maxCachedRoomTenants {
-				rt.Fatalf("cache size %d exceeded maxCachedRoomTenants %d", cached, maxCachedRoomTenants)
+				t.Fatalf("extra=%d cache size %d exceeded maxCachedRoomTenants %d", extra, cached, maxCachedRoomTenants)
 			}
-		})
+		}
 	})
 }
 
 // Regression commits: 2babefed1
 func TestPropertyClassifyHumanWakesTenantIsolation(t *testing.T) {
+	t.Parallel()
 	validResources := []string{
 		realtime.InvalidateRoom,
 		realtime.InvalidateRoomRunStatus,
@@ -794,7 +805,9 @@ func TestPropertyClassifyHumanWakesTenantIsolation(t *testing.T) {
 
 // Regression commits: 30e2192bd
 func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
+	t.Parallel()
 	t.Run("wsProxyOptions_withDefaults_strictly_positive_and_idempotent", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			durGen := rapid.Int64Range(-10000, 10000)
 			opts := wsProxyOptions{
@@ -836,6 +849,7 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 	})
 
 	t.Run("proxyWebSocketsWithOptions_tears_down_both_peers_on_cancel_expiry_or_revocation", func(t *testing.T) {
+		t.Parallel()
 		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 		var upstreamMu sync.Mutex
@@ -921,7 +935,7 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 				pingInterval:         time.Hour,
 				readTimeout:          2 * time.Second,
 				writeTimeout:         500 * time.Millisecond,
-				closeGraceTimeout:    50 * time.Millisecond,
+				closeGraceTimeout:    250 * time.Millisecond,
 				sessionCheckInterval: time.Hour,
 				sessionRevoked:       watch,
 				checkSession: func(context.Context) (time.Time, bool, error) {
@@ -933,7 +947,7 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 			}
 			if trigger == 1 {
 				revoked.Store(true)
-				opts.sessionExpiresAt = time.Now().Add(8 * time.Millisecond)
+				opts.sessionExpiresAt = time.Now().Add(20 * time.Millisecond)
 			}
 
 			upstreamClosed := make(chan struct{})
@@ -1018,7 +1032,9 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 
 // Regression commits: 2a2764530
 func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
+	t.Parallel()
 	t.Run("canonicalOriginHost_idempotent_case_insensitive_default_ports_and_rejections", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			scheme := rapid.SampledFrom([]string{"http", "https", "HTTP", "HTTPS"}).Draw(t, "scheme")
 			schemeLower := strings.ToLower(scheme)
@@ -1108,6 +1124,7 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 	})
 
 	t.Run("isTrustedProxyRequest_ipv4_ipv6_and_ipv4_mapped_ipv6", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			withPort := rapid.Bool().Draw(t, "withPort")
 			port := strconv.Itoa(rapid.IntRange(1024, 65000).Draw(t, "port"))
@@ -1177,6 +1194,7 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 	})
 
 	t.Run("forwardedProtoFirstHop_extracts_first_non_empty_hop", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			headerCount := rapid.IntRange(0, 4).Draw(t, "headerCount")
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1200,6 +1218,7 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 	})
 
 	t.Run("allowHerdrCoreWSOrigin_blocks_spoofed_proxy_downgrade_and_non_empty_components", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			application := &App{
 				cfg: config.Config{
@@ -1292,7 +1311,9 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 
 // Regression commits: 2a2764530
 func TestPropertyHerdrCorePutFilenameAndUpstreamURLSanitization(t *testing.T) {
+	t.Parallel()
 	t.Run("validHerdrCorePutFilename_exact_predicate", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			var name string
 			switch rapid.IntRange(0, 4).Draw(t, "kind") {
@@ -1323,6 +1344,7 @@ func TestPropertyHerdrCorePutFilenameAndUpstreamURLSanitization(t *testing.T) {
 	})
 
 	t.Run("herdrCoreAttachUpstreamURL_maps_scheme_sets_exact_path_and_strips_query", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			valid := rapid.Bool().Draw(t, "valid")
 			if valid {
@@ -1382,7 +1404,9 @@ func TestPropertyHerdrCorePutFilenameAndUpstreamURLSanitization(t *testing.T) {
 
 // Regression commits: 2a2764530
 func TestPropertyHerdrCoreOpCacheConcurrencyBoundsAndTenantIsolation(t *testing.T) {
+	t.Parallel()
 	t.Run("zero_value_stateful_bounds_expiry_conflict_and_tenant_isolation", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			// Zero-value struct (no newHerdrCoreOpCache) must never panic.
 			var cache herdrCoreOpCache
@@ -1454,6 +1478,7 @@ func TestPropertyHerdrCoreOpCacheConcurrencyBoundsAndTenantIsolation(t *testing.
 	})
 
 	t.Run("concurrent_app_herdrCoreOpCache_race_free_and_bounded", func(t *testing.T) {
+		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			application := &App{}
 			workers := rapid.IntRange(2, 8).Draw(t, "workers")
@@ -1495,6 +1520,7 @@ func TestPropertyHerdrCoreOpCacheConcurrencyBoundsAndTenantIsolation(t *testing.
 
 // Regression commits: e64c78e00
 func TestPropertyHerdrCoreAttachBoundsAndResumedClaim(t *testing.T) {
+	t.Parallel()
 	const signingSecret = "prop-herdr-attach-secret"
 
 	var claimsMu sync.Mutex

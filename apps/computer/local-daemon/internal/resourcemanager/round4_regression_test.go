@@ -7,6 +7,7 @@ import (
 )
 
 func TestCommandSummaryRound4InterpreterSlotAndNodePrintRedaction(t *testing.T) {
+	t.Parallel()
 	svc := NewService(Dependencies{StateDirectory: t.TempDir(), DaemonPID: 500})
 
 	cases := []struct {

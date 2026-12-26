@@ -202,6 +202,26 @@ export function AirgapProvider({
   );
 }
 
+let airgapOverrideForTest: (() => AirgapRuntimeState) | null = null;
+
+export function setAirgapOverrideForTest(
+  override: (() => AirgapRuntimeState) | null,
+) {
+  airgapOverrideForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    airgapOverrideForTest = null;
+  });
+}
+
 export function useAirgap(): AirgapRuntimeState {
-  return useContext(AirgapContext);
+  const contextValue = useContext(AirgapContext);
+  if (import.meta.env.MODE === "test" && airgapOverrideForTest !== null) {
+    return airgapOverrideForTest();
+  }
+  return contextValue;
 }

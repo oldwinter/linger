@@ -28,6 +28,7 @@ import (
 // - connectoringress-active-poller-host-eviction-guard
 
 func TestProperty_QueueSignedDedupeInvariance_780b7adf7(t *testing.T) {
+	t.Parallel()
 	providers := []Provider{ProviderSlack, ProviderGitHub, ProviderLinear}
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -103,6 +104,7 @@ func TestProperty_QueueSignedDedupeInvariance_780b7adf7(t *testing.T) {
 }
 
 func TestProperty_QueueDedupeBoundAndCompaction_5c55ee18e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		maxDedupe := rapid.IntRange(2, 12).Draw(t, "maxDedupe")
 		q := newHostQueue(64, 1<<20, 30*time.Second)
@@ -193,6 +195,7 @@ func TestProperty_QueueDedupeBoundAndCompaction_5c55ee18e(t *testing.T) {
 }
 
 func TestProperty_QueueLeaseIDIsolationAndByteAccounting_5c55ee18e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		leaseTTL := time.Duration(rapid.Int64Range(5, 30).Draw(t, "leaseTTL")) * time.Second
 		q := newHostQueue(32, 1<<20, leaseTTL)
@@ -302,6 +305,7 @@ func TestProperty_QueueLeaseIDIsolationAndByteAccounting_5c55ee18e(t *testing.T)
 }
 
 func TestProperty_RateLimiterBoundAndClockSafety_5c55ee18e(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		perMinute := rapid.IntRange(1, 10).Draw(t, "perMinute")
 		maxBuckets := rapid.IntRange(1, 12).Draw(t, "maxBuckets")
@@ -370,57 +374,72 @@ func TestProperty_RateLimiterBoundAndClockSafety_5c55ee18e(t *testing.T) {
 }
 
 func TestProperty_EnsureHostLockedActiveEvictionGuards_4999b196b_5c55ee18e(t *testing.T) {
+	t.Parallel()
 	key := make([]byte, 32)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	now := time.Unix(1_750_000_000, 0).UTC()
+
+	// Pre-populate a single Service with MaxHosts active hosts covering all 31
+	// active-guard bitmasks; each rapid trial mutates only the first 8 slots so
+	// we avoid allocating MaxHosts*100 queues/channels while exercising the full
+	// MaxHosts eviction scan and every guard predicate.
+	svc, err := New(Options{HostAuthKey: key, Logger: logger})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	makeHost := func(id string, mask int) *hostState {
+		h := &hostState{
+			id:      id,
+			queue:   newHostQueue(8, 1024, 30*time.Second),
+			routes:  make(map[string]struct{}),
+			notify:  make(chan struct{}, 1),
+			updated: now,
+		}
+		if mask&1 != 0 {
+			h.wsConn = &hostSocket{}
+		}
+		if mask&2 != 0 {
+			h.wsPending = 1
+		}
+		if mask&4 != 0 {
+			h.pollers = 1
+		}
+		if mask&8 != 0 {
+			h.routes["route_active_1"] = struct{}{}
+		}
+		if mask&16 != 0 {
+			_, _ = h.queue.enqueue(Envelope{
+				EnvelopeID: "e_1",
+				RouteID:    "route_active_1",
+				Provider:   ProviderGitHub,
+				ReceivedAt: now,
+				ExpiresAt:  now.Add(time.Hour),
+				Payload:    json.RawMessage(`{"a":1}`),
+			}, now)
+		}
+		return h
+	}
+	const dynamicSlots = 8
+	staticProtected := make([]string, 0, MaxHosts-dynamicSlots)
+	for i := dynamicSlots; i < MaxHosts; i++ {
+		id := fmt.Sprintf("host_%04d", i)
+		svc.hosts[id] = makeHost(id, 1+(i%31))
+		staticProtected = append(staticProtected, id)
+	}
 
 	rapid.Check(t, func(t *rapid.T) {
-		svc, err := New(Options{HostAuthKey: key, Logger: logger})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		now := time.Unix(1_750_000_000, 0).UTC()
-
-		// Populate MaxHosts entries: first N-idleCount are active in randomized ways, remainder are completely idle.
-		idleCount := rapid.IntRange(0, 8).Draw(t, "idleCount")
-		protectedIDs := make(map[string]struct{}, MaxHosts-idleCount)
-
-		for i := 0; i < MaxHosts; i++ {
+		delete(svc.hosts, "brand_new_host")
+		idleCount := rapid.IntRange(0, dynamicSlots).Draw(t, "idleCount")
+		dynamicProtected := make([]string, 0, dynamicSlots-idleCount)
+		for i := 0; i < dynamicSlots; i++ {
 			id := fmt.Sprintf("host_%04d", i)
-			h := &hostState{
-				id:      id,
-				queue:   newHostQueue(8, 1024, 30*time.Second),
-				routes:  make(map[string]struct{}),
-				notify:  make(chan struct{}, 1),
-				updated: now,
+			if i < idleCount {
+				svc.hosts[id] = makeHost(id, 0)
+			} else {
+				mask := rapid.IntRange(1, 31).Draw(t, fmt.Sprintf("mask_%d", i))
+				svc.hosts[id] = makeHost(id, mask)
+				dynamicProtected = append(dynamicProtected, id)
 			}
-			if i >= idleCount {
-				// Pick at least one active guard among: wsConn, wsPending, pollers, routes, queued envelope.
-				mask := rapid.IntRange(1, 31).Draw(t, fmt.Sprintf("mask_%d", i%16))
-				if mask&1 != 0 {
-					h.wsConn = &hostSocket{}
-				}
-				if mask&2 != 0 {
-					h.wsPending = 1
-				}
-				if mask&4 != 0 {
-					h.pollers = 1
-				}
-				if mask&8 != 0 {
-					h.routes["route_active_1"] = struct{}{}
-				}
-				if mask&16 != 0 {
-					_, _ = h.queue.enqueue(Envelope{
-						EnvelopeID: "e_1",
-						RouteID:    "route_active_1",
-						Provider:   ProviderGitHub,
-						ReceivedAt: now,
-						ExpiresAt:  now.Add(time.Hour),
-						Payload:    json.RawMessage(`{"a":1}`),
-					}, now)
-				}
-				protectedIDs[id] = struct{}{}
-			}
-			svc.hosts[id] = h
 		}
 
 		svc.mu.Lock()
@@ -437,7 +456,12 @@ func TestProperty_EnsureHostLockedActiveEvictionGuards_4999b196b_5c55ee18e(t *te
 			}
 		}
 
-		for id := range protectedIDs {
+		for _, id := range dynamicProtected {
+			if _, ok := svc.hosts[id]; !ok {
+				t.Fatalf("active host %s was evicted by ensureHostLocked", id)
+			}
+		}
+		for _, id := range staticProtected {
 			if _, ok := svc.hosts[id]; !ok {
 				t.Fatalf("active host %s was evicted by ensureHostLocked", id)
 			}
@@ -446,6 +470,7 @@ func TestProperty_EnsureHostLockedActiveEvictionGuards_4999b196b_5c55ee18e(t *te
 }
 
 func TestProperty_IdempotentBeginShutdownAndLongPollUnblock_995aa77f8(t *testing.T) {
+	t.Parallel()
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 1)
@@ -504,7 +529,7 @@ func TestProperty_IdempotentBeginShutdownAndLongPollUnblock_995aa77f8(t *testing
 			if active {
 				break
 			}
-			time.Sleep(2 * time.Millisecond)
+			time.Sleep(250 * time.Microsecond)
 		}
 
 		start := time.Now()
@@ -560,6 +585,7 @@ func TestProperty_IdempotentBeginShutdownAndLongPollUnblock_995aa77f8(t *testing
 }
 
 func TestProperty_WSUpgradeGuardAndReconnectGeneration_4999b196b(t *testing.T) {
+	t.Parallel()
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 7)

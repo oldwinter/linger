@@ -57,12 +57,35 @@ export class DocumentAssetUploadError extends Error {
   }
 }
 
+let uploadRoomDocumentAssetForTest: typeof uploadRoomDocumentAsset | null =
+  null;
+
+export function setUploadRoomDocumentAssetForTest(
+  override: typeof uploadRoomDocumentAsset | null,
+) {
+  uploadRoomDocumentAssetForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    uploadRoomDocumentAssetForTest = null;
+  });
+}
+
 export async function uploadRoomDocumentAsset(
   client: TeamHubClient,
   documentId: string,
   file: File,
   blockId?: string,
 ): Promise<string> {
+  if (
+    import.meta.env.MODE === "test" &&
+    uploadRoomDocumentAssetForTest !== null
+  ) {
+    return uploadRoomDocumentAssetForTest(client, documentId, file, blockId);
+  }
   if (file.size < 1 || file.size > maxRoomDocumentAssetBytes) {
     throw new Error(translate(m.assetSizeUnsupported));
   }

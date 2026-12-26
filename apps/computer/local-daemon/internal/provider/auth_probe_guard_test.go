@@ -17,6 +17,7 @@ import (
 )
 
 func TestRuntimeProbeBackoffExponentialAndCap(t *testing.T) {
+	t.Parallel()
 	b := newRuntimeProbeBackoff()
 	base := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 	interval := 15 * time.Second
@@ -117,6 +118,7 @@ func TestRuntimeProbeBackoffExponentialAndCap(t *testing.T) {
 }
 
 func TestRuntimeProbeBackoffFlappingEscalatesInsteadOfOscillatingAtAttempt1(t *testing.T) {
+	t.Parallel()
 	b := newRuntimeProbeBackoff()
 	interval := 15 * time.Second
 	readyInterval := 15 * time.Minute
@@ -190,6 +192,7 @@ func TestRuntimeProbeBackoffFlappingEscalatesInsteadOfOscillatingAtAttempt1(t *t
 }
 
 func TestRuntimeProbeFailureKindsAndReadyRetention(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -229,6 +232,7 @@ func TestRuntimeProbeFailureKindsAndReadyRetention(t *testing.T) {
 }
 
 func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
+	t.Parallel()
 	sf := newAuthProbeSingleFlight()
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -346,6 +350,7 @@ func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 }
 
 func TestAuthProbeSingleFlightEvictsCanceledCallDuringTeardown(t *testing.T) {
+	t.Parallel()
 	sf := newAuthProbeSingleFlight()
 	const key = "antigravity:evict-during-teardown"
 
@@ -461,6 +466,7 @@ func TestAuthProbeSingleFlightEvictsCanceledCallDuringTeardown(t *testing.T) {
 }
 
 func TestAuthProbeSingleFlightAlignsDeadlineAndCancelOutcome(t *testing.T) {
+	t.Parallel()
 	t.Run("deadline_exceeded_aligns_canceled_flight_to_timeout", func(t *testing.T) {
 		sf := newAuthProbeSingleFlight()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -533,6 +539,7 @@ func TestAuthProbeSingleFlightAlignsDeadlineAndCancelOutcome(t *testing.T) {
 // Keep a real second process with inherited pipes. On macOS the environment
 // of /bin/sleep can be unreadable, so ownership checks must protect it.
 func TestProbeTimeoutChild(t *testing.T) {
+	t.Parallel()
 	switch os.Getenv("PROBE_WAIT") {
 	case "auth":
 		time.Sleep(5 * time.Second)
@@ -646,7 +653,7 @@ done
 	err = MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
 		Discovery:             opts,
-		RefreshInterval:       25 * time.Millisecond,
+		RefreshInterval:       10 * time.Millisecond,
 		FullRefreshEveryTicks: 4,
 		Refresh:               refreshCh,
 		RefreshAllowed: func() bool {
@@ -654,7 +661,7 @@ done
 			// After letting many ticks pass under timeout backoff, trigger an explicit
 			// manual refresh with real logout (-32000) to confirm definite logout is
 			// reported immediately and backoff resets on manual refresh.
-			if n == 20 && !switchedToUnauth {
+			if n == 10 && !switchedToUnauth {
 				switchedToUnauth = true
 				setMode("unauth")
 				select {
@@ -662,7 +669,7 @@ done
 				default:
 				}
 			}
-			if n >= 30 {
+			if n >= 16 {
 				cancel()
 				return false
 			}
@@ -737,11 +744,11 @@ fi
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      sleep 0.20
+      sleep 0.15
       printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
       ;;
     *'"method":"session/new"'*)
-      sleep 0.20
+      sleep 0.15
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"M1"}]}}}\n'
       ;;
   esac
@@ -750,7 +757,7 @@ done
 	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Warm the temp shell fixture outside the 200ms probe budget so macOS first-exec scanning does not flake.
+	// Warm the temp shell fixture outside the probe budget so macOS first-exec scanning does not flake.
 	if out, err := exec.CommandContext(t.Context(), cursorPath, "--version").CombinedOutput(); err != nil {
 		t.Fatalf("warm fixture: %v (%s)", err, out)
 	}
@@ -758,7 +765,7 @@ done
 		Runtimes:        []string{"cursor"},
 		ConfiguredPaths: map[string]string{"cursor": cursorPath},
 		Environment:     map[string]string{"HOME": root, "PATH": "/usr/bin:/bin"},
-		Timeout:         550 * time.Millisecond,
+		Timeout:         450 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
@@ -843,7 +850,7 @@ done
 	err = MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
 		Discovery:             opts,
-		RefreshInterval:       30 * time.Millisecond,
+		RefreshInterval:       10 * time.Millisecond,
 		FullRefreshEveryTicks: 100,
 		RefreshAllowed: func() bool {
 			if strings.Contains(logged.String(), "runner.runtime_auth.probe_backoff") &&

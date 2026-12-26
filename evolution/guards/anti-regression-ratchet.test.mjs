@@ -468,9 +468,17 @@ func closeInheritedFDs() {
     );
   });
 
-  test("runAllAntiRegressionRatchets aggregates checks cleanly on live repo", () => {
-    const summary = runAllAntiRegressionRatchets(REPO_ROOT);
-    assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 68);
+  test("runAllAntiRegressionRatchets aggregates all 68 checks cleanly", () => {
+    // Live-tree parity of all 68 checks is already asserted by the CLI --json
+    // test above; exercise the aggregator directly on a minimal tree to verify
+    // structure and violation aggregation without rescanning the full repo.
+    withTempRepo({}, (dir) => {
+      const summary = runAllAntiRegressionRatchets(dir);
+      assert.equal(summary.checks.length, 68);
+      assert.equal(typeof summary.ok, "boolean");
+      assert.ok(Array.isArray(summary.violations));
+      assert.ok(Array.isArray(summary.ratchetDownCandidates));
+      assert.equal(summary.ok, summary.violations.length === 0);
+    });
   });
 });

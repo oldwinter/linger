@@ -39,7 +39,7 @@ function firstText(stateBytes: Uint8Array): unknown {
   return readRoomDocumentBlocks(stateBytes)[0]?.content;
 }
 
-describe("Document Runtime server changes", () => {
+describe.concurrent("Document Runtime server changes", () => {
   it("saves a change to a Document nobody has open", async () => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
@@ -61,7 +61,9 @@ describe("Document Runtime server changes", () => {
     }
   });
 
-  it("broadcasts a saved change to open connections and keeps their unsaved edits", async () => {
+  it("broadcasts a saved change to open connections and keeps their unsaved edits", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     const client = await connectRealtimeClient({
@@ -95,7 +97,9 @@ describe("Document Runtime server changes", () => {
     }
   });
 
-  it("delivers restored content before its durable acknowledgement", async () => {
+  it("delivers restored content before its durable acknowledgement", async ({
+    expect,
+  }) => {
     const { bodies, initial } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     const document = new Y.Doc({ gc: true });
@@ -168,7 +172,9 @@ describe("Document Runtime server changes", () => {
     }
   });
 
-  it("keeps an open Document in step after a change that leaves the body alone", async () => {
+  it("keeps an open Document in step after a change that leaves the body alone", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const realtime = await startRealtimeServer(bodies);
     const client = await connectRealtimeClient({
@@ -423,7 +429,9 @@ describe("Document Runtime server changes", () => {
     }
   });
 
-  it("reloads when a warm open loses its resident document to unload and an unopen change", async () => {
+  it("reloads when a warm open loses its resident document to unload and an unopen change", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     const secondOpenLoaded = deferred<void>();
     const releaseSecondOpen = deferred<void>();
@@ -504,7 +512,9 @@ describe("Document Runtime server changes", () => {
     }
   });
 
-  it("reconciles and broadcasts an open Document when a retried operation finds a lost-reply commit", async () => {
+  it("reconciles and broadcasts an open Document when a retried operation finds a lost-reply commit", async ({
+    expect,
+  }) => {
     const { bodies } = await memoryBodies();
     let lostFirstReply = false;
     bodies.beforeSave = (save) => {

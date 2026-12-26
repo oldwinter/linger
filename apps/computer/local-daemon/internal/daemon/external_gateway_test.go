@@ -21,6 +21,7 @@ import (
 )
 
 func TestExternalGatewayServiceLifecycleAndBindOperation(t *testing.T) {
+	t.Parallel()
 	fakeMagpie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -207,6 +208,7 @@ func startMockMagpieServer(t *testing.T, modelID string) (*httptest.Server, int)
 }
 
 func TestExternalGatewayServiceCustomPortStatusModelsAndRestart(t *testing.T) {
+	t.Parallel()
 	_, customPort := startMockMagpieServer(t, "anthropic/claude-custom-port")
 	stateDir := t.TempDir()
 	hostHome := t.TempDir()
@@ -273,6 +275,7 @@ func TestExternalGatewayServiceCustomPortStatusModelsAndRestart(t *testing.T) {
 }
 
 func TestExternalGatewayServiceTakeoverValidationNoProxyLeakOrMutationAndRollback(t *testing.T) {
+	t.Parallel()
 	_, portA := startMockMagpieServer(t, "anthropic/claude-a")
 	_, portB := startMockMagpieServer(t, "anthropic/claude-b")
 	stateDir := t.TempDir()
@@ -357,6 +360,7 @@ func TestExternalGatewayServiceTakeoverValidationNoProxyLeakOrMutationAndRollbac
 }
 
 func TestExternalGatewayServiceSecondaryTakeoverRemovesPiProvider(t *testing.T) {
+	t.Parallel()
 	_, customPort := startMockMagpieServer(t, "anthropic/claude-sonnet-4-5")
 	stateDir := t.TempDir()
 	hostHome := t.TempDir()
@@ -423,6 +427,7 @@ func TestExternalGatewayServiceSecondaryTakeoverRemovesPiProvider(t *testing.T) 
 }
 
 func TestExternalGatewayServiceBindOperationLogsWarnOnCorruptState(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	if err := os.WriteFile(localmodels.ExternalGatewayStatePath(stateDir), []byte(`{corrupt`), 0o600); err != nil {
 		t.Fatalf("WriteFile corrupt local-gateway.json: %v", err)

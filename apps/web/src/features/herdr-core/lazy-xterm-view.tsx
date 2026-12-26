@@ -130,7 +130,32 @@ export interface LazyXtermViewProps {
 
 const ZOOM_BADGE_DURATION_MS = 1_200;
 
-export function LazyXtermView({
+let lazyXtermViewRendererForTest:
+  | ((props: LazyXtermViewProps) => ReactNode)
+  | null = null;
+
+export function setLazyXtermViewRendererForTest(
+  renderer: ((props: LazyXtermViewProps) => ReactNode) | null,
+): void {
+  lazyXtermViewRendererForTest = renderer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    lazyXtermViewRendererForTest = null;
+  });
+}
+
+export function LazyXtermView(props: LazyXtermViewProps) {
+  if (import.meta.env.MODE === "test" && lazyXtermViewRendererForTest) {
+    return lazyXtermViewRendererForTest(props);
+  }
+  return <LazyXtermViewImpl {...props} />;
+}
+
+function LazyXtermViewImpl({
   client,
   address,
   identity,

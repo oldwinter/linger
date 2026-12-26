@@ -28,6 +28,12 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 )
 
+type allowingJudge struct{}
+
+func (allowingJudge) Judge(context.Context, permissionreview.Request) (permissionreview.Verdict, error) {
+	return permissionreview.Verdict{}, nil
+}
+
 // registeredKinds reads the job kinds registered in workers. River keeps its
 // worker map unexported, so the test reads the field directly.
 func registeredKinds(workers *river.Workers) []string {

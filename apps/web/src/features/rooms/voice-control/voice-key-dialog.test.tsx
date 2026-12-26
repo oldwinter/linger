@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubEventSync } from "@/features/rooms/event-sync";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -18,6 +18,7 @@ import type {
   TeamHubLocalSpeechModel,
   TeamHubVoiceMediaPolicy,
 } from "@/features/teamhub/teamhub-types";
+import { setVoiceModelDownloadPollMsForTest } from "@/features/voice-settings/use-voice-model-action-state";
 import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-queries";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -36,6 +37,10 @@ import {
   type VoiceControlContextValue,
 } from "./voice-control-context";
 import { VoiceKeyDialog } from "./voice-key-dialog";
+
+beforeEach(() => {
+  setVoiceModelDownloadPollMsForTest(15);
+});
 
 afterEach(() => {
   cleanup();

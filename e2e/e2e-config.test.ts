@@ -1,8 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, sep } from "node:path";
+import { promisify } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const execFileAsync = promisify(execFile);
 
 const repoRoot = process.cwd();
 const testsRoot = join(repoRoot, "tests");
@@ -109,14 +112,14 @@ describe("e2e-inc/e2e suite configuration", () => {
     expect(result.stderr).toContain("--port must be an integer");
   });
 
-  it.each([
+  it.concurrent.each([
     ["e2e.config.ts", "web"],
     ["e2e.real.config.ts", "web-real"],
   ])(
     "collects every runnable fixture and test in %s",
-    (config, target) => {
+    async (config, target) => {
       // Use the actual collector so fixture binding errors fail before a browser starts.
-      const result = spawnSync(
+      const { stdout } = await execFileAsync(
         process.execPath,
         [
           join(repoRoot, "node_modules/e2e/dist/cli/bin.js"),
@@ -128,8 +131,7 @@ describe("e2e-inc/e2e suite configuration", () => {
         ],
         { encoding: "utf8", timeout: 25_000 },
       );
-      expect(result.status, result.stderr || result.stdout).toBe(0);
-      const { pairs } = JSON.parse(result.stdout) as {
+      const { pairs } = JSON.parse(stdout) as {
         pairs: { file: string; disposition: string; target: string }[];
       };
       const files = collectE2EFiles(testsRoot).filter(

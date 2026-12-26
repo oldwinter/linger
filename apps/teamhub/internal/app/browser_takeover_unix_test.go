@@ -21,6 +21,7 @@ import (
 )
 
 func TestTakeoverUsesOnlyPrivateAuthenticatedLocalSocket(t *testing.T) {
+	t.Parallel()
 	// A nested macOS TempDir can exceed the Unix socket path limit.
 	dir, err := os.MkdirTemp("", "bt-")
 	if err != nil {

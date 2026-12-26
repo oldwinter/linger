@@ -10,6 +10,7 @@ import (
 )
 
 func TestWorkerTaskExecutionModelPreservesCompletedEffectWitnesses(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 8, 13, 9, 30, 0, 0, time.UTC)
 	expiresAt := now.Add(time.Minute)
 	value := taskexecution.WorkerExecution{

@@ -95,12 +95,45 @@ function ActionHomeConnectedGuard({
   );
 }
 
+import type { ReactNode } from "react";
+
+interface ActionHomeHostsTestOverride {
+  readonly SimpleHomeActionDesk?: (props: {
+    readonly tenantId: string;
+  }) => ReactNode;
+  readonly SimpleChatActionStrip?: (props: {
+    readonly tenantId: string;
+  }) => ReactNode;
+}
+
+let actionHomeHostsForTest: ActionHomeHostsTestOverride | null = null;
+
+export function setActionHomeHostsForTest(
+  override: ActionHomeHostsTestOverride | null,
+) {
+  actionHomeHostsForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    actionHomeHostsForTest = null;
+  });
+}
+
 /** Simple Mode home desk rendered on the landing home surface. */
 export function SimpleHomeActionDesk({
   tenantId,
 }: {
   readonly tenantId: string;
 }) {
+  if (
+    import.meta.env.MODE === "test" &&
+    actionHomeHostsForTest?.SimpleHomeActionDesk
+  ) {
+    return actionHomeHostsForTest.SimpleHomeActionDesk({ tenantId });
+  }
   return (
     <ActionHomeConnectedGuard
       className="mt-3"
@@ -117,6 +150,12 @@ export function SimpleChatActionStrip({
 }: {
   readonly tenantId: string;
 }) {
+  if (
+    import.meta.env.MODE === "test" &&
+    actionHomeHostsForTest?.SimpleChatActionStrip
+  ) {
+    return actionHomeHostsForTest.SimpleChatActionStrip({ tenantId });
+  }
   return (
     <ActionHomeConnectedGuard
       limit={8}

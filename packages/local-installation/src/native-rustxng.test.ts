@@ -14,7 +14,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
   inspectNativeProcess,
   startNativeProcess,
@@ -35,6 +35,18 @@ import { resolveRustXNGTunProxyWorkerPath } from "./rustxng-tun-proxy-lingerx.js
 const dirs: string[] = [];
 const stopRoots: string[] = [];
 const extraServers: net.Server[] = [];
+const pkillRoots: string[] = [];
+
+afterAll(() => {
+  if (process.platform === "win32") return;
+  for (const root of pkillRoots.splice(0)) {
+    try {
+      execFileSync("pkill", ["-KILL", "-f", root]);
+    } catch {
+      // pkill exits 1 when nothing matched.
+    }
+  }
+});
 
 afterEach(async () => {
   while (extraServers.length > 0) {
@@ -43,13 +55,15 @@ afterEach(async () => {
   }
   while (stopRoots.length > 0) {
     const root = stopRoots.pop()!;
-    await stopNativeProcess(root, "rustxng", 300).catch(() => {});
-    if (process.platform !== "win32") {
-      try {
-        execFileSync("pkill", ["-KILL", "-f", root]);
-      } catch {
-        // pkill exits 1 when nothing matched.
-      }
+    const hasRecord = await readFile(
+      path.join(root, "native", "processes", "rustxng.json"),
+      "utf8",
+    )
+      .then(() => true)
+      .catch(() => false);
+    if (process.platform === "win32" || hasRecord) {
+      await stopNativeProcess(root, "rustxng", 300).catch(() => {});
+      if (process.platform !== "win32") pkillRoots.push(root);
     }
   }
   while (dirs.length > 0) {
@@ -145,26 +159,28 @@ async function bundleNativeRustXNGFolder(folder: string) {
     folder,
     "rustxng-tun-proxy-worker-lingerx.mjs",
   );
-  for (const [entry, outfile] of [
+  await Promise.all(
     [
-      fileURLToPath(new URL("./native-rustxng.ts", import.meta.url)),
-      modulePath,
-    ],
-    [
-      fileURLToPath(new URL("./native-process-worker.mjs", import.meta.url)),
-      supervisorPath,
-    ],
-    [resolveRustXNGTunProxyWorkerPath(), proxyWorkerPath],
-  ]) {
-    await build({
-      entryPoints: [entry],
-      outfile,
-      bundle: true,
-      platform: "node",
-      format: "esm",
-      target: "node26",
-    });
-  }
+      [
+        fileURLToPath(new URL("./native-rustxng.ts", import.meta.url)),
+        modulePath,
+      ],
+      [
+        fileURLToPath(new URL("./native-process-worker.mjs", import.meta.url)),
+        supervisorPath,
+      ],
+      [resolveRustXNGTunProxyWorkerPath(), proxyWorkerPath],
+    ].map(([entry, outfile]) =>
+      build({
+        entryPoints: [entry],
+        outfile,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node26",
+      }),
+    ),
+  );
   const bundled = (await import(
     pathToFileURL(modulePath).href
   )) as typeof import("./native-rustxng.js");
@@ -380,10 +396,10 @@ describe("native-rustxng supervisor recovery on abrupt wrapper crash", () => {
         signal: controller.signal,
         timeoutMs: 15_000,
         restartOnExit: {
-          delaysMs: [100, 200],
+          delaysMs: [50, 100],
           windowMs: 10_000,
           limit: 3,
-          armAfterMs: 300,
+          armAfterMs: 150,
         },
       });
 
@@ -404,7 +420,7 @@ describe("native-rustxng supervisor recovery on abrupt wrapper crash", () => {
       });
 
       // Wait until the supervisor restart policy is armed (> armAfterMs).
-      await new Promise((resolve) => setTimeout(resolve, 450));
+      await new Promise((resolve) => setTimeout(resolve, 250));
 
       // Abruptly kill ONLY the wrapper process (not the supervisor, not the child).
       process.kill(firstState.wrapperPid, "SIGKILL");
@@ -468,7 +484,7 @@ describe("native-rustxng supervisor recovery on abrupt wrapper crash", () => {
         "utf8",
       );
       expect(logText).toMatch(
-        /\[linger-supervisor\] rustxng exited code=null signal=SIGKILL uptime_ms=\d+ restarting_in_ms=100/,
+        /\[linger-supervisor\] rustxng exited code=null signal=SIGKILL uptime_ms=\d+ restarting_in_ms=50/,
       );
       expect(logText).toMatch(
         /\[linger-supervisor\] rustxng restarted pid=\d+ attempt=1/,

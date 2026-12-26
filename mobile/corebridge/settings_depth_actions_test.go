@@ -100,6 +100,7 @@ func dispatchSettingsDepthJSON(t *testing.T, rt *Runtime, actionType string, pay
 }
 
 func TestSettingsDepthRulesRealHost(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 
 	resp, raw, _, err := dispatchSettingsDepthJSON(t, rt, "settings.rules.list", nil)
@@ -200,6 +201,7 @@ func TestSettingsDepthRulesRealHost(t *testing.T) {
 }
 
 func TestSettingsDepthProfileRealHost(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 
 	resp, raw, _, err := dispatchSettingsDepthJSON(t, rt, "settings.profile.get", nil)
@@ -267,6 +269,7 @@ func TestSettingsDepthProfileRealHost(t *testing.T) {
 }
 
 func TestSettingsDepthIntegrationsRealHostAndZeroSecretEcho(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 
 	resp, raw, _, err := dispatchSettingsDepthJSON(t, rt, "settings.integrations.get", nil)
@@ -425,6 +428,7 @@ func TestSettingsDepthIntegrationsRealHostAndZeroSecretEcho(t *testing.T) {
 }
 
 func TestSettingsDepthEdgeAIRealStore(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 
 	// 1. Get initial edge status.
@@ -521,6 +525,7 @@ func TestSettingsDepthEdgeAIRealStore(t *testing.T) {
 }
 
 func TestSettingsDepthPrivacyRouterRealHost(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 
 	resp, raw, fullJSON, err := dispatchSettingsDepthJSON(t, rt, "settings.privacy.overview", nil)
@@ -578,6 +583,7 @@ func TestSettingsDepthPrivacyRouterRealHost(t *testing.T) {
 }
 
 func TestSettingsDepthDemoModeFullLifecycleAndConcurrency(t *testing.T) {
+	t.Parallel()
 	rt := startDemoSettingsDepthRuntime(t)
 
 	// 1. Rules
@@ -735,6 +741,7 @@ func TestSettingsDepthDemoModeFullLifecycleAndConcurrency(t *testing.T) {
 }
 
 func TestSettingsDepthPushConfigureRejectsInvalidServiceURLRealHost(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedSettingsDepthRuntime(t)
 	for _, badURL := range []string{
 		"http://push.example.invalid",

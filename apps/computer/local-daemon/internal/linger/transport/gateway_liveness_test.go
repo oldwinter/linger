@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	testPingInterval = 20 * time.Millisecond
-	testReadTimeout  = 600 * time.Millisecond
+	testPingInterval = 15 * time.Millisecond
+	testReadTimeout  = 200 * time.Millisecond
 )
 
 // livenessGatewayStream connects to a peer that reads forever and sends
@@ -59,8 +59,9 @@ func livenessGatewayStream(t *testing.T, answerPings bool) (*gatewayStream, *ato
 }
 
 func TestGatewayIdleConnectionAnsweringPingsStaysOpen(t *testing.T) {
+	t.Parallel()
 	stream, pings, _ := livenessGatewayStream(t, true)
-	idle := 6 * testReadTimeout
+	idle := 4 * testReadTimeout
 	ctx, cancel := context.WithTimeout(context.Background(), idle)
 	defer cancel()
 	started := time.Now()
@@ -77,6 +78,7 @@ func TestGatewayIdleConnectionAnsweringPingsStaysOpen(t *testing.T) {
 }
 
 func TestGatewaySilentPeerEndsReceiveAsUnavailable(t *testing.T) {
+	t.Parallel()
 	stream, pings, _ := livenessGatewayStream(t, false)
 	result := make(chan error, 1)
 	started := time.Now()
@@ -109,6 +111,7 @@ func TestGatewaySilentPeerEndsReceiveAsUnavailable(t *testing.T) {
 
 // A context deadline bounds only its own Receive call.
 func TestGatewayContextDeadlineDoesNotShortenLaterReceive(t *testing.T) {
+	t.Parallel()
 	stream, _, _ := livenessGatewayStream(t, true)
 	if err := stream.extendReadDeadline(); err != nil {
 		t.Fatal(err)
@@ -128,6 +131,7 @@ func TestGatewayContextDeadlineDoesNotShortenLaterReceive(t *testing.T) {
 }
 
 func TestGatewayCloseStopsPings(t *testing.T) {
+	t.Parallel()
 	stream, pings, serverClosed := livenessGatewayStream(t, true)
 	deadline := time.Now().Add(5 * time.Second)
 	for pings.Load() == 0 && time.Now().Before(deadline) {
@@ -167,12 +171,13 @@ func TestGatewayCloseStopsPings(t *testing.T) {
 // A large command trickling in on a slow downlink keeps the connection alive
 // even though the peer's Pongs queue behind it.
 func TestGatewaySlowLargeCommandIsNotALivenessTimeout(t *testing.T) {
+	t.Parallel()
 	const chunkBytes = 4096
-	const chunks = 70
+	const chunks = 45
 	// NextWriter holds back one buffered chunk, so gaps reach twice the pause;
-	// 30ms pauses give 10x headroom under testReadTimeout while total trickle
+	// 15ms pauses give >6x headroom under testReadTimeout while total trickle
 	// exceeds 3*testReadTimeout.
-	const pause = 30 * time.Millisecond
+	const pause = 15 * time.Millisecond
 	body := `{"type":"runtime.registration.snapshot","protocol_version":"2",` +
 		`"command_id":"snapshot-slow","runner_id":"computer-local","connection_epoch":3,` +
 		strings.Repeat(" ", chunkBytes*chunks) + `"registrations":[]}`

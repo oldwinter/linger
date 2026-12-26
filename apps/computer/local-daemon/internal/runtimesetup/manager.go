@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	installTimeout       = 20 * time.Minute
-	oauthWaitTimeout     = 15 * time.Minute
-	oauthStartBudget     = 20 * time.Second
-	antigravityPollEvery = 2 * time.Second
+	installTimeout   = 20 * time.Minute
+	oauthWaitTimeout = 15 * time.Minute
+	oauthStartBudget = 20 * time.Second
 )
+
+var antigravityPollEvery = 2 * time.Second
 
 // SetupError is a structured, owner-visible failure from runtime setup.
 type SetupError struct {

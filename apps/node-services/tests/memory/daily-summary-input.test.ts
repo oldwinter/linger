@@ -2,47 +2,78 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createJsonLogger } from "@linger/service-kit/node";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-
-const tracking = vi.hoisted(() => vi.fn(async () => undefined));
-const stagedPocketNote = vi.hoisted(() => vi.fn(async () => false));
-const readWiki = vi.hoisted(() => vi.fn());
-const dayRead = vi.hoisted(() =>
-  vi.fn(async () => ({
-    dailyPath: "agent_alice/timeline/daily/2026-10-17.md",
-  })),
-);
-vi.mock("../../src/memory/day-read.js", () => ({ runDayRead: dayRead }));
-vi.mock("../../src/memory/tracking-items.js", () => ({
-  updateDailyTrackingItems: tracking,
-}));
-vi.mock("../../src/memory/collector.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/collector.js")>()),
-  loadAnotherMeSubjects: async () => [
-    {
-      memorySubjectKey: "agent_alice",
-      representedHumanActorId: "actor_alice",
-      representedHumanDisplayName: "Alice",
-    },
-  ],
-}));
-vi.mock("../../src/memory/pocket-note-source.js", () => ({
-  stagePocketNote: stagedPocketNote,
-}));
-vi.mock("../../src/memory/proactive-dreaming.js", () => ({
-  dreamProactiveForSubject: vi.fn(async () => ({ updated: false })),
-}));
-vi.mock("../../src/memory/teamhub-wiki.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/teamhub-wiki.js")>()),
-  readPublishedWiki: readWiki,
-}));
-import { dailySourceCatalog, runDailyCli } from "../../src/memory/daily-cli.js";
 import {
-  memoryLogger,
-  setMemoryLogger,
-} from "../../src/memory/run-telemetry.js";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { recordSessionTrackingCompleted } from "../../src/memory/tracking-checkpoint.js";
-import { ModelCallError } from "../../src/runtime-model-call.js";
+
+const tracking = vi.fn(async () => undefined);
+const stagedPocketNote = vi.fn(async () => false);
+const readWiki = vi.fn();
+const dayRead = vi.fn(async () => ({
+  dailyPath: "agent_alice/timeline/daily/2026-10-17.md",
+}));
+
+let dailySourceCatalog: typeof import("../../src/memory/daily-cli.js").dailySourceCatalog;
+let runDailyCli: typeof import("../../src/memory/daily-cli.js").runDailyCli;
+let memoryLogger: typeof import("../../src/memory/run-telemetry.js").memoryLogger;
+let setMemoryLogger: typeof import("../../src/memory/run-telemetry.js").setMemoryLogger;
+let ModelCallError: typeof import("../../src/runtime-model-call.js").ModelCallError;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/day-read.js", () => ({ runDayRead: dayRead }));
+  vi.doMock("../../src/memory/tracking-items.js", () => ({
+    updateDailyTrackingItems: tracking,
+  }));
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    loadAnotherMeSubjects: async () => [
+      {
+        memorySubjectKey: "agent_alice",
+        representedHumanActorId: "actor_alice",
+        representedHumanDisplayName: "Alice",
+      },
+    ],
+  }));
+  vi.doMock("../../src/memory/pocket-note-source.js", () => ({
+    stagePocketNote: stagedPocketNote,
+  }));
+  vi.doMock("../../src/memory/proactive-dreaming.js", () => ({
+    dreamProactiveForSubject: vi.fn(async () => ({ updated: false })),
+  }));
+  const actualWiki = await vi.importActual<
+    typeof import("../../src/memory/teamhub-wiki.js")
+  >("../../src/memory/teamhub-wiki.js");
+  vi.doMock("../../src/memory/teamhub-wiki.js", () => ({
+    ...actualWiki,
+    readPublishedWiki: readWiki,
+  }));
+  ({ dailySourceCatalog, runDailyCli } =
+    await import("../../src/memory/daily-cli.js"));
+  ({ memoryLogger, setMemoryLogger } =
+    await import("../../src/memory/run-telemetry.js"));
+  ({ ModelCallError } = await import("../../src/runtime-model-call.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/day-read.js");
+  vi.doUnmock("../../src/memory/tracking-items.js");
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/pocket-note-source.js");
+  vi.doUnmock("../../src/memory/proactive-dreaming.js");
+  vi.doUnmock("../../src/memory/teamhub-wiki.js");
+  vi.resetModules();
+});
 let root: string;
 const date = "2026-10-17";
 // stagePocketNote writes this frontmatter for every Pocket Note.

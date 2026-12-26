@@ -16,7 +16,7 @@ import {
   ProviderRunStartError,
   StreamingAgentRunLimitError,
 } from "../../../src/agent/executor/provider.js";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAgentManagerHttpServer } from "../../../src/agent/executor/http/agent-manager-http-server.js";
 import {
   createTeamHubContextRuntimeState,
@@ -61,15 +61,12 @@ import type { ExecutorFeaturePorts } from "../test-support/standalone-executor.j
 import { TestContextRuntimeState as ContextRuntimeState } from "../test-support/context-runtime-state.js";
 import { createTestFeatureAssembly } from "../test-support/executor-features.js";
 
-// Native Promise timers do not follow Vitest's global fake clock.
-vi.mock("node:timers/promises", async (importOriginal) => {
-  const timers = await importOriginal<typeof import("node:timers/promises")>();
-  const { fakeTimerDelay } =
-    await import("../test-support/fake-timer-delay.js");
-  return {
-    ...timers,
-    setTimeout: fakeTimerDelay,
-  };
+beforeAll(() => {
+  (globalThis as Record<string, unknown>).__lingerFakePromiseTimers = true;
+});
+
+afterAll(() => {
+  (globalThis as Record<string, unknown>).__lingerFakePromiseTimers = false;
 });
 
 describe("RunLoop", () => {

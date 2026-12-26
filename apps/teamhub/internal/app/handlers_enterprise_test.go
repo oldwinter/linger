@@ -18,6 +18,7 @@ import (
 )
 
 func TestEnterpriseHandlersPersonalModeZeroImpact(t *testing.T) {
+	t.Parallel()
 	application := &App{
 		cfg:    config.Default(),
 		logger: slog.New(slog.DiscardHandler),
@@ -54,6 +55,7 @@ func TestEnterpriseHandlersPersonalModeZeroImpact(t *testing.T) {
 }
 
 func TestEnterpriseHandlersCommunityAndSignedLicense(t *testing.T) {
+	t.Parallel()
 	t.Run("enterprise mode without license defaults to 5-seat community tier", func(t *testing.T) {
 		cfg := config.Default()
 		cfg.Enterprise.Mode = true

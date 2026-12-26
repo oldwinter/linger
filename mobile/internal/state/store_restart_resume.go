@@ -78,7 +78,7 @@ func (s *AppStore) refreshRoomRunStatusesAsync(ctx context.Context, gen uint64, 
 	if len(roomIDs) == 0 {
 		return
 	}
-	go func() {
+	s.bgWG.Go(func() {
 		changed := false
 		for _, rid := range roomIDs {
 			if ctx.Err() != nil {
@@ -100,5 +100,5 @@ func (s *AppStore) refreshRoomRunStatusesAsync(ctx context.Context, gen uint64, 
 		if changed {
 			s.notify()
 		}
-	}()
+	})
 }

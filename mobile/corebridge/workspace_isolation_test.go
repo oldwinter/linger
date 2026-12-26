@@ -36,10 +36,11 @@ func workspaceCore(t *testing.T, rt *Runtime) CoreScopeDTO {
 }
 
 func TestWorkspaceBridgeIsolation(t *testing.T) {
+	t.Parallel()
 	for _, platform := range []string{"android", "ios"} {
 		t.Run(platform, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			t.Setenv("HOME", dir)
 			ctx := t.Context()
 			srv, err := testutil.NewFakeServer(false)
 			if err != nil {
@@ -274,6 +275,7 @@ func TestWorkspaceBridgeIsolation(t *testing.T) {
 }
 
 func TestWorkspaceLateMediaResult(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -309,8 +311,8 @@ func TestWorkspaceLateMediaResult(t *testing.T) {
 }
 
 func TestWorkspaceOfflineCredentialAndRevocation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -432,6 +434,7 @@ func TestWorkspaceOfflineCredentialAndRevocation(t *testing.T) {
 }
 
 func TestStalePairingDoesNotReplaceSelection(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	original := workspaceCore(t, rt)
 	pending := make(chan struct{})
@@ -476,6 +479,7 @@ func TestStalePairingDoesNotReplaceSelection(t *testing.T) {
 }
 
 func TestWorkspaceRebindSameClient(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	ctx := t.Context()
 	client := rt.store.Client()
@@ -568,6 +572,7 @@ func TestWorkspaceRebindSameClient(t *testing.T) {
 }
 
 func TestWorkspaceConnectDeadlineAndCancellation(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
 	ctx := t.Context()
 	rt.store.SetOnline(false)
@@ -632,8 +637,10 @@ func TestWorkspaceConnectDeadlineAndCancellation(t *testing.T) {
 }
 
 func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"changed", "rejected", "same", "offline-refresh", "late-refresh"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			rt, srv := startConnectedWorkFakeRuntime(t)
 			ctx := t.Context()
 			owner := rt.store.OutboxSession()
@@ -779,6 +786,7 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 }
 
 func TestWorkspaceStampedSnapshot(t *testing.T) {
+	t.Parallel()
 	rt, _ := startConnectedWorkFakeRuntime(t)
 	owner := workspaceCore(t, rt)
 	valid := map[string]any{"workspace_scope": owner.WorkspaceScope, "workspace_generation": owner.WorkspaceGeneration}

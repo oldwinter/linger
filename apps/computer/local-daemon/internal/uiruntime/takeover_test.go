@@ -9,8 +9,9 @@ import (
 )
 
 func TestPhoneBrowserHumanPage(t *testing.T) {
+	t.Parallel()
 	navigations, reports := 0, 0
-	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	r := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"phone_browser": true}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
 		case "navigate":
 			navigations++
@@ -27,7 +28,6 @@ func TestPhoneBrowserHumanPage(t *testing.T) {
 		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://example.org/login?state=private\n### Snapshot\n- heading \"Welcome\" [ref=e1]"}}})
 	}, Limits{})
-	r.opts.Features = map[string]bool{"phone_browser": true}
 	first := execute(t, r, `let v=await ui.humanPage("https://example.org/"); return await v.reportBlocker("login_required");`)
 	if !strings.Contains(string(first.Value), "returned") {
 		t.Fatalf("first: %s", first.Value)
@@ -40,9 +40,10 @@ func TestPhoneBrowserHumanPage(t *testing.T) {
 }
 
 func TestPhoneBrowserNativeRoute(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	refusal := errors.New("COMPUTER_ROUTE_HUMANLIKE")
-	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	r := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"phone_browser": true}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method)
 		switch c.Method {
 		case "navigate":
@@ -55,7 +56,6 @@ func TestPhoneBrowserNativeRoute(t *testing.T) {
 			return nil, errors.New("unexpected tool")
 		}
 	}, Limits{})
-	r.opts.Features = map[string]bool{"phone_browser": true}
 	const open = `return (await ui.humanPage("https://example.org/")).text`
 	if _, err := r.Exec(t.Context(), t.Context(), open); err == nil || strings.Join(calls, ",") != "navigate" {
 		t.Fatalf("replayed a navigation based on untrusted prose: %v", calls)

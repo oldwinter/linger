@@ -91,23 +91,51 @@ function prefersReducedMotion(): boolean {
  * central magnetic reticle snap, click-on-country locking, and strict zero-leak
  * RAF + canvas memory release on unmount, close, or hidden visibility.
  */
-export const WorldRadioGlobe = memo(function WorldRadioGlobe({
-  active = true,
-  activeStation,
-  ariaLabel,
-  compact = false,
-  countryLock = null,
-  externalRotationLon = null,
-  favorites = [],
-  favoritesOnly = false,
-  interactive = true,
-  onClickCountry,
-  onRotationChange,
-  onSelectStation,
-  showReticle = false,
-  stations,
-  theme,
-}: WorldRadioGlobeProps) {
+let globeRenderObserverForTest: (() => void) | null = null;
+
+export function setWorldRadioGlobeRenderObserverForTest(
+  observer: (() => void) | null,
+): void {
+  globeRenderObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    globeRenderObserverForTest = null;
+  });
+}
+
+export const WorldRadioGlobe = memo(function WorldRadioGlobe(
+  props: WorldRadioGlobeProps,
+) {
+  const {
+    active = true,
+    activeStation,
+    ariaLabel,
+    compact = false,
+    countryLock = null,
+    externalRotationLon = null,
+    favorites = [],
+    favoritesOnly = false,
+    interactive = true,
+    onClickCountry,
+    onRotationChange,
+    onSelectStation,
+    showReticle = false,
+    stations,
+    theme,
+  } = props;
+  const lastObservedPropsRef = useRef<WorldRadioGlobeProps | null>(null);
+  if (
+    import.meta.env.MODE === "test" &&
+    globeRenderObserverForTest &&
+    lastObservedPropsRef.current !== props
+  ) {
+    lastObservedPropsRef.current = props;
+    globeRenderObserverForTest();
+  }
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [atlas, setAtlas] = useState<WorldRadioAtlasData | null>(null);

@@ -19,7 +19,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -34,6 +34,7 @@ import {
 import { teamHubIdentityQueryKey } from "../room-queries";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import * as documentRoutePreload from "../documents/document-route-preload";
+import { setRoomCatalogRetryDelayForTest } from "./room-catalog-retry";
 import { roomMessageSender } from "./room-message-sender";
 import { browserRoomMessageOutbox } from "./room-message-outbox";
 import {
@@ -57,6 +58,14 @@ beforeEach(() => {
 });
 
 describe("Room Chat", () => {
+  beforeAll(async () => {
+    await Promise.all([
+      import("./message-mail-canvas"),
+      import("../files/message-file-item"),
+      import("../files/message-file-attachment"),
+    ]);
+  }, 30_000);
+
   beforeEach(async () => {
     openPanelTab.mockReset();
     await browserRoomMessageOutbox.clearAccount("account-jenny");
@@ -2203,6 +2212,7 @@ describe("Room Chat", () => {
   });
 
   it("renders a compact Button Retry control when shareable Documents fail to load", async () => {
+    setRoomCatalogRetryDelayForTest(() => 0);
     const runtime = createTestTeamHubRuntime();
     let failed = true;
     const listShareable = vi.fn(() => {

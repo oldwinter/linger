@@ -12,6 +12,11 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { openLocalDocumentSession } from "@/test/local-document-session";
+import { setOptionalVoiceMaterialsForTest } from "@/features/rooms/chat/voice-mode/voice-materials-context";
+import { setRoomDocumentBlockNoteEditorForTest } from "@/features/rooms/documents/room-document-blocknote-editor-loader";
+import { setOpenRoomDocumentSessionForTest } from "@/features/rooms/documents/room-document-collaboration";
+
 import { ConnectedFilePanelTab, FilePanelTab } from "./file-panel-tab";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -21,66 +26,49 @@ beforeAll(async () => {
   await import("@/components/read-only-blocknote-document");
 });
 
-const voiceMaterials = vi.hoisted(() => ({
+const voiceMaterials = {
   acceptsDocuments: true,
   enabled: false,
   voiceModeEntered: true,
   addSelection: vi.fn(),
-}));
+};
 
-vi.mock(
-  "@/features/rooms/documents/room-document-collaboration",
-  async (importOriginal) => {
-    const { openLocalDocumentSession } =
-      await import("@/test/local-document-session");
-    return {
-      ...(await importOriginal<
-        typeof import("@/features/rooms/documents/room-document-collaboration")
-      >()),
-      openRoomDocumentSession: openLocalDocumentSession,
-    };
-  },
-);
-
-vi.mock("@/features/rooms/chat/voice-mode/voice-materials-context", () => ({
-  useOptionalVoiceMaterials: () =>
-    voiceMaterials.enabled ? voiceMaterials : undefined,
-}));
+function MockRoomDocumentBlockNoteEditor({
+  editable,
+  onCanvasTargetChange,
+}: {
+  editable: boolean;
+  onCanvasTargetChange?: (target?: string) => void;
+}) {
+  // Like the real editor, report the body's canvas target once mounted.
+  useLayoutEffect(
+    () => onCanvasTargetChange?.(undefined),
+    [onCanvasTargetChange],
+  );
+  return (
+    <section
+      aria-label="Room Document editor"
+      className="room-document-blocknote"
+    >
+      <div className="bn-editor" data-editable={String(editable)}>
+        Room BlockNote editor
+      </div>
+    </section>
+  );
+}
 
 beforeEach(() => {
   voiceMaterials.enabled = false;
   voiceMaterials.addSelection.mockReset().mockReturnValue(true);
   window.getSelection()?.removeAllRanges();
+  setOpenRoomDocumentSessionForTest(openLocalDocumentSession);
+  setOptionalVoiceMaterialsForTest(() =>
+    voiceMaterials.enabled ? (voiceMaterials as never) : undefined,
+  );
+  setRoomDocumentBlockNoteEditorForTest((props) => (
+    <MockRoomDocumentBlockNoteEditor {...props} />
+  ));
 });
-
-vi.mock(
-  "@/features/rooms/documents/room-document-blocknote-editor-loader",
-  () => ({
-    RoomDocumentBlockNoteEditor: ({
-      editable,
-      onCanvasTargetChange,
-    }: {
-      editable: boolean;
-      onCanvasTargetChange?: (target?: string) => void;
-    }) => {
-      // Like the real editor, report the body's canvas target once mounted.
-      useLayoutEffect(
-        () => onCanvasTargetChange?.(undefined),
-        [onCanvasTargetChange],
-      );
-      return (
-        <section
-          aria-label="Room Document editor"
-          className="room-document-blocknote"
-        >
-          <div className="bn-editor" data-editable={String(editable)}>
-            Room BlockNote editor
-          </div>
-        </section>
-      );
-    },
-  }),
-);
 
 describe("FilePanelTab", () => {
   it("opens an ordinary Document Version preview in place without a close X", async () => {

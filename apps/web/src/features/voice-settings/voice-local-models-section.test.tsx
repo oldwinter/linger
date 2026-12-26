@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -22,6 +22,7 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { setVoiceModelDownloadPollMsForTest } from "./use-voice-model-action-state";
 import { VoiceLocalModelsSection } from "./voice-local-models-section";
 import { localSpeechQueryKey } from "./voice-settings-queries";
 
@@ -232,6 +233,10 @@ afterEach(() => {
 });
 
 describe("VoiceLocalModelsSection", () => {
+  beforeEach(() => {
+    setVoiceModelDownloadPollMsForTest(15);
+  });
+
   it("skips invalid rows, handles future fallbacks and posts one download per double click", async () => {
     const view = speechView(senseVoice(), "2026-11-28T10:00:00Z");
     view.models = [null as never, 42 as never, senseVoice()];
@@ -429,6 +434,7 @@ describe("VoiceLocalModelsSection", () => {
   });
 
   it("expires each accepted row on its own 60s deadline without resetting earlier rows", async () => {
+    setVoiceModelDownloadPollMsForTest(null);
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-28T10:00:00Z"));
     try {
@@ -540,6 +546,7 @@ describe("VoiceLocalModelsSection", () => {
   });
 
   it("isolates accepted tracking and polling across Computer switches without false unconfirmed errors", async () => {
+    setVoiceModelDownloadPollMsForTest(null);
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-28T10:00:00Z"));
     try {

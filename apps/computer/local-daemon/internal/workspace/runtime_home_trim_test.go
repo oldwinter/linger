@@ -15,6 +15,7 @@ import (
 )
 
 func TestIsCodexDisposableLogDBFile(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"logs_1.sqlite",
 		"logs_2.sqlite",
@@ -133,6 +134,7 @@ func makeRealisticAntigravityHome(t *testing.T, root, hexTag string, convBytes, 
 }
 
 func TestPruneRuntimeHomesProductionScaleCodexAndAntigravity(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 23, 20, 0, 0, time.UTC)
 
 	// Scale 1 KiB == 1 MiB so 128 Codex + 91 Antigravity homes run rapidly under -race.
@@ -353,6 +355,7 @@ func TestPruneRuntimeHomesProductionScaleCodexAndAntigravity(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesAntigravityOversizedACPLogAndLRUModTimePreserved(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
@@ -409,6 +412,7 @@ func TestPruneRuntimeHomesAntigravityOversizedACPLogAndLRUModTimePreserved(t *te
 }
 
 func TestPruneRuntimeHomesTrimDryRunMatchesRealRun(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	age := 30 * time.Hour
@@ -451,6 +455,7 @@ func TestPruneRuntimeHomesTrimDryRunMatchesRealRun(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesTrimRejectsSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privilege on Windows")
 	}
@@ -521,6 +526,7 @@ func TestPruneRuntimeHomesTrimRejectsSymlinkEscape(t *testing.T) {
 }
 
 func TestPruneRuntimeHomesConcurrentTrimAndClaimRace(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	codexID := RuntimeHomeIdentity{
 		TenantID: "tenant-trim-race", OwnerActorID: "owner-1", AgentID: "agent-1",
@@ -865,6 +871,7 @@ func TestPruneInterleavedFreshScratchNotDeletedBeforeMinIdleAge(t *testing.T) {
 }
 
 func TestPruneTrimPreservesEffectiveAgeWhenDeletingSoleNewestDisposableLog(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	nineDaysAgo := now.Add(-9 * 24 * time.Hour)
@@ -939,6 +946,7 @@ func TestPruneTrimPreservesEffectiveAgeWhenDeletingSoleNewestDisposableLog(t *te
 }
 
 func TestPruneScratchTrimDoesNotChmodHardLinkedLeafOrRetainedParent(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permission bits and hard-link chmod semantics are Unix-specific")
 	}
@@ -1019,6 +1027,7 @@ func TestPruneScratchTrimDoesNotChmodHardLinkedLeafOrRetainedParent(t *testing.T
 }
 
 func TestPruneTrimSecondLockBusyLeavesNoStrayLockOrAgeReset(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	twoDaysAgo := now.Add(-48 * time.Hour)
@@ -1128,6 +1137,7 @@ func makeDSHHome(t *testing.T, root, hexTag string, stateBytes, patchBytes, diag
 }
 
 func TestPruneDSHDryRunLiveParityDiagnosticsHonorBloatAgeAndMinKeepExpired(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
 	t.Run("dry_run_and_live_agree_on_budget_and_eviction", func(t *testing.T) {
@@ -1238,6 +1248,7 @@ func TestPruneDSHDryRunLiveParityDiagnosticsHonorBloatAgeAndMinKeepExpired(t *te
 }
 
 func TestRuntimeHomeLastUsedRejectsSymlinksAndDetectsInPlaceUpdates(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	threeDaysAgo := now.Add(-72 * time.Hour)
 	fiveMinAgo := now.Add(-5 * time.Minute)
@@ -1344,6 +1355,7 @@ func TestRuntimeHomeLastUsedRejectsSymlinksAndDetectsInPlaceUpdates(t *testing.T
 }
 
 func TestPruneUnsearchable0444ScratchDirCleanedAndCounted(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("0444 unsearchable directory semantics are Unix-specific")
 	}
@@ -1661,6 +1673,7 @@ func TestPruneEvictBeforeRemoveReplacementAndInPlaceUpdatePreserved(t *testing.T
 }
 
 func TestPruneExpiredHomeHardlinkModePreserved(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX hard-link permission preservation is Unix-specific")
 	}
@@ -1806,6 +1819,7 @@ func TestPruneTrimPreservesConcurrentExternalDirectTouches(t *testing.T) {
 }
 
 func TestPruneUnsearchable0444ScratchBytesReconciledAgainstByteCap(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("0444 unsearchable directory semantics are Unix-specific")
 	}
@@ -1883,6 +1897,7 @@ func TestPruneUnsearchable0444ScratchBytesReconciledAgainstByteCap(t *testing.T)
 }
 
 func TestPruneRetainedParentPreservesStickyMode01555(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sticky bit is Unix-specific")
 	}

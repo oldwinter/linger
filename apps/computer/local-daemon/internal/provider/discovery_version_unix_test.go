@@ -16,6 +16,7 @@ import (
 )
 
 func TestDiscoveryRecoversTransientVersionTimeout(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	executable := filepath.Join(root, "pi")
 	script := `#!/bin/sh
@@ -44,7 +45,7 @@ done
 	warmVersionFixture(t, executable)
 	result, err := Discover(t.Context(), DiscoveryOptions{
 		Environment:     map[string]string{"HOME": root, "PATH": root, "PROBE_CHILD": probeChildExecutable(t)},
-		ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 500 * time.Millisecond,
+		ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 400 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +80,7 @@ done
 }
 
 func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
+	t.Parallel()
 	// Every case runs one shared executable that takes its body from the
 	// environment, so only the first launch pays the macOS executable scan.
 	executable := filepath.Join(t.TempDir(), "pi")
@@ -105,6 +107,7 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 		{name: "protocol failure", body: "echo 1.3.0", status: "incompatible", attempts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -112,11 +115,16 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 				go cancelAfterAttempts(ctx, cancel, filepath.Join(root, "attempts"), tc.cancelAfter)
 			}
 			started := time.Now()
-			// A fast failure never waits on the budget, so a generous one keeps
-			// a loaded host from turning it into a timeout and a retry.
+			// A fast failure never waits on the budget, so keep a generous 2s
+			// budget to avoid loaded-host timeouts/retries; only explicit
+			// timeout/cancellation fixtures use a bounded 300ms timeout.
+			timeout := 2 * time.Second
+			if tc.body == wait {
+				timeout = 300 * time.Millisecond
+			}
 			result, err := Discover(ctx, DiscoveryOptions{
 				Environment:     map[string]string{"HOME": root, "PATH": root, "FIXTURE_BODY": tc.body, "PROBE_CHILD": probeChildExecutable(t)},
-				ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 2 * time.Second,
+				ConfiguredPaths: map[string]string{"pi": executable}, Timeout: timeout,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -158,6 +166,7 @@ func cancelAfterAttempts(ctx context.Context, cancel context.CancelFunc, path st
 }
 
 func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
+	t.Parallel()
 	const wait = `PROBE_WAIT=version "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'`
 	const rpcWait = `PROBE_WAIT=rpc "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'`
 	for _, tc := range []struct{ name, version, rpc string }{
@@ -165,6 +174,7 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 		{name: "handshake timeout", version: "echo 1.5.2", rpc: rpcWait},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			pathDir := filepath.Join(root, "path-bin")
 			slow := filepath.Join(pathDir, "pi")
@@ -178,7 +188,7 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 				ManagedPaths: map[string]string{"pi": slow},
 				BundledPaths: map[string]string{"pi": bundled},
 				Environment:  map[string]string{"PATH": "/usr/bin:/bin", "HOME": root, "PROBE_CHILD": probeChildExecutable(t)},
-				Timeout:      300 * time.Millisecond,
+				Timeout:      150 * time.Millisecond,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -198,16 +208,17 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 }
 
 func TestDiscoveryCandidateWalkSharesOneDeadline(t *testing.T) {
+	t.Parallel()
 	// Each candidate is a definitive handshake failure that spends a quarter
 	// of a stage first. Unbounded, the walk would take candidates*delay.
-	const candidates = 30
-	const budget = time.Second
+	const candidates = 16
+	const budget = 250 * time.Millisecond
 	root := t.TempDir()
 	dirs := make([]string, candidates)
 	for i := range dirs {
 		dirs[i] = filepath.Join(root, fmt.Sprintf("bin-%02d", i))
 		executable := filepath.Join(dirs[i], "codex")
-		writeFixtureScript(t, executable, "#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.171.0'; exit 0; fi\necho probe >> \"$HOME/probes\"\n/bin/sleep 0.25\nexit 2\n")
+		writeFixtureScript(t, executable, "#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.171.0'; exit 0; fi\necho probe >> \"$HOME/probes\"\n/bin/sleep 0.12\nexit 2\n")
 		warmVersionFixture(t, executable)
 	}
 	started := time.Now()
@@ -256,7 +267,15 @@ func warmVersionFixture(t *testing.T, executable string) {
 	// sleeping children and enforce the production timeout/retry behavior.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(ctx, executable, "--fixture-warmup").Run(); err != nil {
+	var err error
+	for range 12 {
+		err = exec.CommandContext(ctx, executable, "--fixture-warmup").Run()
+		if err == nil || !strings.Contains(err.Error(), "text file busy") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err != nil {
 		t.Fatalf("warm version fixture: %v", err)
 	}
 }

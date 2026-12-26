@@ -38,6 +38,7 @@ func cancelToolRequest(t *testing.T, s *toolServer) {
 }
 
 func TestToolServerNotificationCancelsBeforeDispatch(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	called := false
 	s := cancellationServer(t, t.Context(), mcpproxy.OperationIdentity{BeforeRequest: func(ctx context.Context) error {
@@ -60,6 +61,7 @@ func TestToolServerNotificationCancelsBeforeDispatch(t *testing.T) {
 }
 
 func TestToolServerRequestCancellationPreservesDispatchedResult(t *testing.T) {
+	t.Parallel()
 	for _, notification := range []bool{false, true} {
 		t.Run(map[bool]string{false: "http", true: "notification"}[notification], func(t *testing.T) {
 			entered := make(chan struct{})
@@ -92,6 +94,7 @@ func TestToolServerRequestCancellationPreservesDispatchedResult(t *testing.T) {
 }
 
 func TestToolServerOperationRevocationStillCancelsDispatchedAction(t *testing.T) {
+	t.Parallel()
 	operation, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	entered := make(chan struct{})
@@ -114,6 +117,7 @@ func TestToolServerOperationRevocationStillCancelsDispatchedAction(t *testing.T)
 }
 
 func TestToolServerLeavesRuntimeResponseMargin(t *testing.T) {
+	t.Parallel()
 	var remaining time.Duration
 	s := cancellationServer(t, t.Context(), mcpproxy.OperationIdentity{}, func(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
 		deadline, ok := ctx.Deadline()
@@ -130,6 +134,7 @@ func TestToolServerLeavesRuntimeResponseMargin(t *testing.T) {
 }
 
 func TestToolServerCancellationDoesNotNeedARequestSlot(t *testing.T) {
+	t.Parallel()
 	s := cancellationServer(t, t.Context(), mcpproxy.OperationIdentity{}, nil)
 	for range cap(s.slots) {
 		s.slots <- struct{}{}
@@ -144,6 +149,7 @@ func TestToolServerCancellationDoesNotNeedARequestSlot(t *testing.T) {
 }
 
 func TestToolServerCallerBudgetOnlyShortensDeadline(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		header  string
 		want    time.Duration

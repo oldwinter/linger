@@ -15,7 +15,15 @@ import {
   RouterProvider,
   useOutletContext,
 } from "react-router";
-import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
 
 import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
@@ -58,33 +66,22 @@ import {
   voiceSearchResults,
 } from "./chat/voice-mode/voice-ui-bridge";
 
-const mentionNotification = vi.hoisted(() => ({
-  lastProps: undefined as
-    | {
-        failedRoomIds?: readonly string[];
-        needsYouInbox?: unknown;
-        open: (roomId: string, messageId?: string) => void;
-        runningTasks?: readonly unknown[];
-        subsessionCompletionNotifications?: boolean;
-        subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
-      }
-    | undefined,
-  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
-}));
+import {
+  setMentionNotificationOpenObserverForTest,
+  type MentionNotificationObservedProps,
+} from "./room-mention-notifications";
 
-vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: (props: {
-    failedRoomIds?: readonly string[];
-    needsYouInbox?: unknown;
-    open: (roomId: string, messageId?: string) => void;
-    runningTasks?: readonly unknown[];
-    subsessionCompletionNotifications?: boolean;
-    subsessionOriginsByRoomId?: ReadonlyMap<string, string>;
-  }) => {
-    mentionNotification.open = props.open;
+const mentionNotification = {
+  lastProps: undefined as MentionNotificationObservedProps | undefined,
+  open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
+};
+
+beforeEach(() => {
+  setMentionNotificationOpenObserverForTest((open, props) => {
+    mentionNotification.open = open;
     mentionNotification.lastProps = props;
-  },
-}));
+  });
+});
 
 afterEach(() => {
   mentionNotification.open = undefined;

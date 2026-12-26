@@ -5,10 +5,12 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubVoiceCapture } from "@/features/teamhub/teamhub-types";
+import { setVoicePipHandlersForTest } from "../chat/voice-mode/voice-pip";
 import { projectCapture } from "./voice-control-helpers";
 import { RecordingEntry } from "./recording-entry";
+import { setOpenRecordingWindowForTest } from "./recording-window-store";
 import {
   VoiceCapabilitiesContext,
   VoiceConnectionRetryContext,
@@ -19,14 +21,15 @@ import {
 import { translate } from "@/i18n/language";
 import { recordingMessages } from "./recording.messages";
 
-const recordingWindow = vi.hoisted(() => ({ open: vi.fn() }));
-vi.mock("./recording-window-store", () => ({
-  openRecordingWindow: recordingWindow.open,
-}));
-vi.mock("../chat/voice-mode/voice-pip", () => ({
-  openVoicePip: async () => undefined,
-  closeVoicePip: () => undefined,
-}));
+const recordingWindow = { open: vi.fn() };
+
+beforeEach(() => {
+  setOpenRecordingWindowForTest(recordingWindow.open);
+  setVoicePipHandlersForTest({
+    open: async () => undefined,
+    close: () => undefined,
+  });
+});
 
 afterEach(cleanup);
 

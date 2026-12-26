@@ -11,6 +11,7 @@ import (
 )
 
 func TestPiModelAuthPreflightBlocksMissingCredentials(t *testing.T) {
+	t.Parallel()
 	t.Run("not_ready", func(t *testing.T) {
 		commands := t.TempDir() + "/auth-check"
 		h := piNewHarness(t, "finish", map[string]string{
@@ -58,6 +59,7 @@ func TestPiModelAuthPreflightBlocksMissingCredentials(t *testing.T) {
 }
 
 func TestPiModelAuthPreflightReadyStarts(t *testing.T) {
+	t.Parallel()
 	commands := t.TempDir() + "/auth-check"
 	h := piNewHarness(t, "finish", map[string]string{
 		piFakeAuthEnv:              commands,
@@ -97,6 +99,7 @@ func TestPiModelAuthPreflightReadyStarts(t *testing.T) {
 }
 
 func TestPiModelAuthPreflightSkipsDefaultAndEmptyModels(t *testing.T) {
+	t.Parallel()
 	commands := t.TempDir() + "/auth-check"
 	h := piNewHarness(t, "finish", map[string]string{
 		piFakeAuthEnv:   commands,
@@ -136,6 +139,7 @@ func TestPiModelAuthPreflightSkipsDefaultAndEmptyModels(t *testing.T) {
 // (exit 2), a non-JSON answer is a probe failure, and `provider_not_found`
 // means Pi cannot resolve the provider so the Run must surface the real error.
 func TestPiModelAuthPreflightInconclusiveStillStarts(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"invalid", "not-json", "provider_not_found"} {
 		t.Run(status, func(t *testing.T) {
 			h := piNewHarness(t, "finish", map[string]string{
@@ -153,6 +157,7 @@ func TestPiModelAuthPreflightInconclusiveStillStarts(t *testing.T) {
 // A caller that cancels the Operation must get the cancellation back, never
 // an advisory pass that would launch Pi on a dead Operation.
 func TestPiModelAuthPreflightCallerCancelStops(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "sleep", nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	// Cancel while the probe is still hanging, before its own budget expires.
@@ -265,6 +270,7 @@ func TestPiModelAuthPreflightPrestartAndAdoptChecksOnce(t *testing.T) {
 // answer can never make the Runtime show "needs login" while Runs start, or
 // the reverse.
 func TestPiAuthCheckClassifierAgreesWithProbe(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		stdout string
@@ -333,6 +339,7 @@ func TestPiDefaultModelRunAndPrestartRejectAmbientProvider(t *testing.T) {
 }
 
 func TestIsManagedPiProviderAllowsLocalByokAndExternalGateway(t *testing.T) {
+	t.Parallel()
 	allowedProviders := []string{
 		"localmodels-lib-omlx-qwen35",
 		"localmodels-byok",

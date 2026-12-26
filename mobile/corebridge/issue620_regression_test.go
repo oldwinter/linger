@@ -13,6 +13,7 @@ import (
 // fingerprint and the desktop-visible short code before pairing, with stable
 // snake_case keys (issue #620 item 3: PIN pairing never verified the host).
 func TestPairProbePinReturnsNativeContract(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -88,6 +89,7 @@ func TestPairProbePinReturnsNativeContract(t *testing.T) {
 // (issue #620 item 1): the backend only accepts "approve"/"deny", while the
 // demo runtime historically echoed the raw argument as the outcome.
 func TestDemoDecideCardAcceptsVerbAndLegacyOutcomes(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),
@@ -142,6 +144,7 @@ func TestDemoDecideCardAcceptsVerbAndLegacyOutcomes(t *testing.T) {
 // pocket notes must dispatch through CoreBridge to TeamHub instead of mutating
 // local memory only.
 func TestWorkTransitionRoutineToggleAndPocketNoteSync(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

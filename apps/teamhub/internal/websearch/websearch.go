@@ -336,7 +336,8 @@ type Service struct {
 	mu sync.Mutex
 	// unreadable is the digest of the last row per backend that would not
 	// open, so its warning is logged once.
-	unreadable map[Backend]string
+	quotaTimeout time.Duration
+	unreadable   map[Backend]string
 }
 
 // SetOutboundGuard installs TeamHub's outbound rate-limit circuit breaker
@@ -585,7 +586,11 @@ func (s *Service) List(ctx context.Context, withQuota bool) (List, error) {
 	order := append(slices.Clone(searchOrder), Direct)
 	views := make([]BackendView, len(order))
 	var wg sync.WaitGroup
-	quotaCtx, cancel := context.WithTimeout(ctx, quotaTimeout)
+	timeout := s.quotaTimeout
+	if timeout <= 0 {
+		timeout = quotaTimeout
+	}
+	quotaCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for i, b := range order {
 		views[i] = s.view(ring, b)

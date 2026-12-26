@@ -25,6 +25,7 @@ import (
 )
 
 func TestWindowsInputRefusal(t *testing.T) {
+	t.Parallel()
 	chromium := func() bool { return true }
 	native := func() bool { return false }
 	cases := []struct {
@@ -71,6 +72,7 @@ func TestWindowsInputRefusal(t *testing.T) {
 }
 
 func TestWindowsRefusedResult(t *testing.T) {
+	t.Parallel()
 	refusal := func(code string) json.RawMessage {
 		return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"Retry this action with delivery_mode:\"foreground\""}],"structuredContent":{"code":"` + code + `"}}`)
 	}
@@ -108,6 +110,7 @@ func TestWindowsRefusedResult(t *testing.T) {
 }
 
 func TestWindowsSchemaHidesDesktopScopeOnly(t *testing.T) {
+	t.Parallel()
 	input := map[string]any{"properties": map[string]any{"pid": map[string]any{}, "delivery_mode": map[string]any{}, "scope": map[string]any{}}}
 	windowsSchema(input)
 	props := input["properties"].(map[string]any)
@@ -123,6 +126,7 @@ func TestWindowsSchemaHidesDesktopScopeOnly(t *testing.T) {
 }
 
 func TestWindowsRefusalCircuitBreaker(t *testing.T) {
+	t.Parallel()
 	c := &cuaSession{goos: "windows"}
 	rawRefusal := windowsRefusedResult("scroll", json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"refused"}],"structuredContent":{"code":"background_unavailable"}}`))
 	r1 := c.applyWindowsRefusalCircuitBreaker(27608, 198788, rawRefusal)
@@ -621,6 +625,7 @@ func TestWindowsForegroundActivationUnknownOutcomeKeepsJournalFence(t *testing.T
 }
 
 func TestClassifyUIErrorCategoryOmitsGuestText(t *testing.T) {
+	t.Parallel()
 	unquoted := "Email alice@example.com failed on Q4 Financials"
 	longQuoted := `prefix "` + strings.Repeat("SECRET_VALUE_", 30) + `"`
 	if got := classifyUIErrorCategory(errors.New(unquoted), "", unquoted, false); got != "script_error" {
@@ -775,6 +780,7 @@ func TestWindowsForegroundReviewWithLocalEvidenceAndClosedAuthority(t *testing.T
 }
 
 func TestWindowsTargetWindowFromElementToken(t *testing.T) {
+	t.Parallel()
 	c := &cuaSession{op: &operation{}}
 	c.op.reads.observe(cuaRead(t, "window_id=9 pid=42 snapshot_id=s1\n- [3] AXButton \"Send\"", map[string]string{"snapshot_id": "s1"}))
 	cases := []struct {
@@ -797,6 +803,7 @@ func TestWindowsTargetWindowFromElementToken(t *testing.T) {
 }
 
 func TestWindowsRestore(t *testing.T) {
+	t.Parallel()
 	restored := func(int64, int64) (bool, error) { return true, nil }
 	open := func(int64, int64) (bool, error) { return false, nil }
 	stuck := func(int64, int64) (bool, error) { return false, errors.New("window 9 stayed minimized") }
@@ -827,6 +834,7 @@ func TestWindowsRestore(t *testing.T) {
 }
 
 func TestValidateWindowsOpenURL(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")
 	homeDir := filepath.Join(root, "home")
@@ -879,6 +887,7 @@ func TestValidateWindowsOpenURL(t *testing.T) {
 }
 
 func TestCallWindowsOpenURLRefusesWhenJournalBlocked(t *testing.T) {
+	t.Parallel()
 	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -903,6 +912,7 @@ func TestCallWindowsOpenURLRefusesWhenJournalBlocked(t *testing.T) {
 }
 
 func TestNormalizeWindowsKeyArgsPreventsWinLock(t *testing.T) {
+	t.Parallel()
 	// 1. hotkey keys array normalizes cmd/command/super/meta -> ctrl and option/opt -> alt, deduplicating modifiers.
 	hotkeyCases := []struct {
 		in   []any
@@ -974,6 +984,7 @@ func TestNormalizeWindowsKeyArgsPreventsWinLock(t *testing.T) {
 }
 
 func TestWindowsOSHintsRunActionsReadSchemaAndInvokeMenuRefusal(t *testing.T) {
+	t.Parallel()
 	// Windows hints must not leak macOS-only cmd+ / Finder prose.
 	winTypeNote := typeTextOSNote("windows")
 	if strings.Contains(winTypeNote, "cmd+") || strings.Contains(winTypeNote, "macOS") || !strings.Contains(winTypeNote, "ctrl+l") || !strings.Contains(winTypeNote, "ctrl+s") {
@@ -1013,6 +1024,7 @@ func TestWindowsOSHintsRunActionsReadSchemaAndInvokeMenuRefusal(t *testing.T) {
 }
 
 func TestWindowsDetectNewOwnedWindowsPopulatesConfirmedModalIDs(t *testing.T) {
+	t.Parallel()
 	clientEnd, driverEnd := net.Pipe()
 	client := &mcpClient{stdin: clientEnd, stdout: clientEnd, done: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
 	go client.read()
@@ -1056,6 +1068,7 @@ func TestWindowsDetectNewOwnedWindowsPopulatesConfirmedModalIDs(t *testing.T) {
 }
 
 func TestWindowsHiDPIScreenshotScalingAndInvalidVisualFrame(t *testing.T) {
+	t.Parallel()
 	// 1. HiDPI 2560x1600 -> 1280x800 logical window bounds normalization & coordinate scaling.
 	src := image.NewRGBA(image.Rect(0, 0, 1200, 800))
 	for y := range 800 {

@@ -19,6 +19,7 @@ import (
 )
 
 func TestConflictingReconnectPreservesRunningOperation(t *testing.T) {
+	t.Parallel()
 	ledger := NewMemoryLedger()
 	release := make(chan struct{})
 	starts := 0
@@ -75,6 +76,7 @@ func TestConflictingReconnectPreservesRunningOperation(t *testing.T) {
 }
 
 func TestDebugInspectionFailureDoesNotDisconnect(t *testing.T) {
+	t.Parallel()
 	{
 		{
 			device, err := transport.GenerateIdentity()
@@ -156,6 +158,7 @@ func (s readyAssignmentStore) List(context.Context) ([]assignment.Record, error)
 // runConnection must cancel the worker's context immediately and reconnect in
 // well under 1s instead of blocking up to 2 minutes in dispatch.waitWorkers().
 func TestDisconnectCancelsBlockedComputerToolAndReconnectsImmediately(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

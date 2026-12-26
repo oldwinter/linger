@@ -51,6 +51,7 @@ func (b *stubIdleUnloadBackend) UnloadModel(_ context.Context, modelID string) e
 }
 
 func TestUnloadIdleModelsProtectsActiveLeasesPinnedAndExactID(t *testing.T) {
+	t.Parallel()
 	backend := &stubIdleUnloadBackend{
 		pinned: map[string]bool{"qwen3-pinned": true},
 		failIDs: map[string]error{
@@ -132,6 +133,7 @@ func TestUnloadIdleModelsProtectsActiveLeasesPinnedAndExactID(t *testing.T) {
 }
 
 func TestUnloadIdleModelsHoldsUnloadingReservationThroughFinalize(t *testing.T) {
+	t.Parallel()
 	unloadHookStarted := make(chan struct{})
 	releaseUnloadHook := make(chan struct{})
 	sawUnloadingDuringFinalize := false
@@ -198,6 +200,7 @@ func TestUnloadIdleModelsHoldsUnloadingReservationThroughFinalize(t *testing.T) 
 }
 
 func TestSpeechAndTtsUnloadIdleByIDRejectsEmptyMismatchAndBusyAtomically(t *testing.T) {
+	t.Parallel()
 	speech := NewSpeech(SpeechOptions{})
 	defer speech.Close()
 	speech.mu.Lock()
@@ -289,6 +292,7 @@ func (b *blockingUnloadBackend) UnloadModel(ctx context.Context, modelID string)
 }
 
 func TestEmptyModelAcquireUseAndChecksNeverLeaseUnloadingModelConcurrent(t *testing.T) {
+	t.Parallel()
 	backend := &blockingUnloadBackend{
 		started: make(chan string, 1),
 		release: make(chan struct{}),

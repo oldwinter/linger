@@ -6,6 +6,7 @@ import (
 )
 
 func TestLoginFailuresLimitEachAddressForOneWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0)
 	failures := newLoginFailures()
 	failures.now = func() time.Time { return now }

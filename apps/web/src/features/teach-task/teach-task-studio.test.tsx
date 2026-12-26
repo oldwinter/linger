@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ComposerTools } from "@/features/rooms/interface-mode/mode-controls";
 import { useInterfacePreferences } from "@/features/rooms/interface-mode/use-interface-preferences";
@@ -32,9 +32,14 @@ import {
 } from "./teach-task-context-value";
 import { TeachTaskProvider } from "./teach-task-context";
 import * as dryRunService from "./dry-run-service";
+import { setTeachTaskPollIntervalMsForTest } from "./side-chat-bridge";
 import { TeachTaskBrowserSandbox } from "./teach-task-browser-sandbox";
 import { TeachTaskStudioModal } from "./teach-task-studio";
 import { clearAllTeachTaskStorage } from "./teach-task-storage";
+
+beforeEach(() => {
+  setTeachTaskPollIntervalMsForTest(0);
+});
 import { TEACH_TASK_MASK_PLACEHOLDER } from "./types";
 
 const TENANT_ID = "tenant-1";

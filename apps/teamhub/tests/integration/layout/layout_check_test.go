@@ -7,7 +7,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -106,37 +105,19 @@ func checkLayout(root fs.FS) (summary, []string, error) {
 }
 
 func loadSources(root fs.FS) ([]source, error) {
-	var sources []source
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
+	parsed, err := parseGoTreeOptions(root, false, layoutDirName, true, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]source, 0, len(parsed))
+	for _, pf := range parsed {
+		tags, err := buildTags(pf.file)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("%s: %w", pf.name, err)
 		}
-		if entry.IsDir() {
-			if name == layoutDirName {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if path.Ext(name) != ".go" {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, name, data, parser.ParseComments)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", name, err)
-		}
-		tags, err := buildTags(file)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		sources = append(sources, source{name: name, fset: fset, file: file, tags: tags})
-		return nil
-	})
-	return sources, err
+		sources = append(sources, source{name: pf.name, fset: pf.fset, file: pf.file, tags: tags})
+	}
+	return sources, nil
 }
 
 // buildTags returns the tags of //go:build lines in the file header, the only

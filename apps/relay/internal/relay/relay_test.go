@@ -215,6 +215,7 @@ func payload(n int, seed byte) []byte {
 }
 
 func TestHostProofVector(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../../../contracts/mobile-session/vectors.json")
 	if err != nil {
 		t.Fatal(err)
@@ -358,6 +359,7 @@ func checkRelayProtocolConstants(got relayProtocolConstants) error {
 }
 
 func TestProtocolConstantsParity(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../../../contracts/mobile-session/vectors.json")
 	if err != nil {
 		t.Fatal(err)
@@ -374,6 +376,7 @@ func TestProtocolConstantsParity(t *testing.T) {
 }
 
 func TestProtocolConstantsParityCatchesDrift(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../../../../contracts/mobile-session/vectors.json")
 	if err != nil {
 		t.Fatal(err)
@@ -401,6 +404,7 @@ func TestProtocolConstantsParityCatchesDrift(t *testing.T) {
 }
 
 func TestBadProofRejected(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	for name, hostKey := range map[string][]byte{
 		"wrong proof": newHostKey(t),
@@ -428,11 +432,13 @@ func TestBadProofRejected(t *testing.T) {
 }
 
 func TestHostOffline(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	expectClose(t, dialPhone(t, base, "00112233445566778899aabbccddeeff"), CloseHostOffline)
 }
 
 func TestSpliceForwardsBothWays(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	phone := dialPhone(t, base, h.id)
@@ -472,6 +478,7 @@ func TestSpliceForwardsBothWays(t *testing.T) {
 }
 
 func TestTextMessageEndsSplice(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	phone := dialPhone(t, base, h.id)
@@ -486,7 +493,8 @@ func TestTextMessageEndsSplice(t *testing.T) {
 }
 
 func TestHostSilent(t *testing.T) {
-	_, base := newTestServer(t, func(s *Server) { s.openTimeout = 200 * time.Millisecond })
+	t.Parallel()
+	_, base := newTestServer(t, func(s *Server) { s.openTimeout = 60 * time.Millisecond })
 	h := connectHost(t, base, newHostKey(t))
 	phone := dialPhone(t, base, h.id)
 	open := h.nextOpen()
@@ -498,6 +506,7 @@ func TestHostSilent(t *testing.T) {
 }
 
 func TestTicketIsSingleUse(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	dialPhone(t, base, h.id)
@@ -517,6 +526,7 @@ func TestTicketIsSingleUse(t *testing.T) {
 }
 
 func TestNewerHostLinkReplacesOlder(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	key := newHostKey(t)
 	older := connectHost(t, base, key)
@@ -534,6 +544,7 @@ func TestNewerHostLinkReplacesOlder(t *testing.T) {
 }
 
 func TestOversizeMessage(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 
@@ -563,6 +574,7 @@ func TestOversizeMessage(t *testing.T) {
 }
 
 func TestDialRateLimits(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	for range PhoneDialsPerMinute {
 		expectClose(t, dialPhone(t, base, "absent"), CloseHostOffline)
@@ -581,6 +593,7 @@ func TestDialRateLimits(t *testing.T) {
 }
 
 func TestPhoneLinksPerHost(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	for range MaxLinksPerHost {
@@ -591,15 +604,16 @@ func TestPhoneLinksPerHost(t *testing.T) {
 }
 
 func TestSilentHostGoesOffline(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, func(s *Server) {
-		s.pingInterval = 50 * time.Millisecond
-		s.silenceTimeout = 200 * time.Millisecond
-		s.closeGrace = 50 * time.Millisecond
+		s.pingInterval = 25 * time.Millisecond
+		s.silenceTimeout = 120 * time.Millisecond
+		s.closeGrace = 25 * time.Millisecond
 	})
 	key := newHostKey(t)
 	h := connectHost(t, base, key)
 	// A host that answers pings stays online past the silence timeout.
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(180 * time.Millisecond)
 	dialPhone(t, base, h.id)
 	h.nextOpen()
 
@@ -619,11 +633,12 @@ func TestSilentHostGoesOffline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(320 * time.Millisecond)
 	expectClose(t, dialPhone(t, base, h.id), CloseHostOffline)
 }
 
 func TestClientAddressHonorsTrustedProxies(t *testing.T) {
+	t.Parallel()
 	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	request.RemoteAddr = "10.1.2.3:5000"
@@ -638,6 +653,7 @@ func TestClientAddressHonorsTrustedProxies(t *testing.T) {
 }
 
 func TestSpareDataSocketSplicesAtOnce(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHostWith(t, base, newHostKey(t), true)
 	var offer controlMessage
@@ -673,16 +689,18 @@ func TestSpareDataSocketSplicesAtOnce(t *testing.T) {
 }
 
 func TestHostWithoutSparesGetsNone(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	select {
 	case offer := <-h.spares:
 		t.Fatalf("offered a spare to a host that did not ask: %+v", offer)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(60 * time.Millisecond):
 	}
 }
 
 func TestPendingQueueCapsEmptyMessageCount(t *testing.T) {
+	t.Parallel()
 	_, base := newTestServer(t, nil)
 	h := connectHost(t, base, newHostKey(t))
 	phone := dialPhone(t, base, h.id)
@@ -700,6 +718,7 @@ func TestPendingQueueCapsEmptyMessageCount(t *testing.T) {
 }
 
 func TestHandleHostSignsChallengeWithStaticIdentityKey(t *testing.T) {
+	t.Parallel()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -766,6 +785,7 @@ func TestHandleHostSignsChallengeWithStaticIdentityKey(t *testing.T) {
 }
 
 func TestHandleHostOmitsIdentitySignatureWhenUnconfigured(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, nil)
 	if srv.IdentityPublicKey() != nil {
 		t.Fatal("expected nil IdentityPublicKey when unconfigured")

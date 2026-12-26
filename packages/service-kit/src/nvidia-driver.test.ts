@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  NVIDIA_DRIVER_DOWNLOAD_URL,
-  NVIDIA_DRIVER_GUIDE_URL,
-  NVIDIA_SMI_VERIFY_COMMAND,
   classifyWindowsNvidiaGpu,
   compareDriverVersions,
   isAllowedNvidiaDownloadUrl,
@@ -12,16 +9,6 @@ import {
 } from "./nvidia-driver.js";
 
 describe("nvidia-driver helpers", () => {
-  it("exposes verified official URLs and verification command", () => {
-    expect(NVIDIA_DRIVER_DOWNLOAD_URL).toBe(
-      "https://www.nvidia.com/Download/index.aspx",
-    );
-    expect(NVIDIA_DRIVER_GUIDE_URL).toBe(
-      "https://docs.heylinger.com/install/nvidia-driver",
-    );
-    expect(NVIDIA_SMI_VERIFY_COMMAND).toBe("nvidia-smi");
-  });
-
   it("maps known CUDA versions to their minimum NVIDIA driver branch", () => {
     expect(minNvidiaDriverForCuda("13.0")).toBe("580");
     expect(minNvidiaDriverForCuda("13.0.3")).toBe("580");

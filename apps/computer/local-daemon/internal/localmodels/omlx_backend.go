@@ -626,8 +626,11 @@ type OMLXBackend struct {
 	// closes it in ALL modes (managed and BaseURL-only attached), so
 	// trackers and waiters stop polling/POSTing even when there is no
 	// child process exit channel to observe.
-	shutdownCh   chan struct{}
-	shutdownOnce sync.Once
+	shutdownCh        chan struct{}
+	shutdownOnce      sync.Once
+	readyTimeout      time.Duration
+	readyPollInterval time.Duration
+	loadPollInterval  time.Duration
 	// globalBaselineGuard captures the active pure global memory and KV cache
 	// baseline (initialized from startup config and refreshed only from global
 	// tuning patches) so per-model presets merge against the user's current
@@ -2004,7 +2007,11 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 	// terminal loaded or on process/backend termination (deliberate
 	// stop / replacement / child exit / backend Close = the queued
 	// operation can never commit on the original epoch).
-	ticker := time.NewTicker(defaultOMLXLoadPollInterval)
+	loadPoll := b.loadPollInterval
+	if loadPoll <= 0 {
+		loadPoll = defaultOMLXLoadPollInterval
+	}
+	ticker := time.NewTicker(loadPoll)
 	defer ticker.Stop()
 	exitedCh := op.exited
 	cancelAttempted := false
@@ -2358,10 +2365,18 @@ func (b *OMLXBackend) clearManagedFailureLocked() {
 func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 	b.mu.Lock()
 	gen0 := b.processGeneration
+	readyTimeout := b.readyTimeout
+	readyPoll := b.readyPollInterval
 	b.mu.Unlock()
-	deadline := time.NewTimer(45 * time.Second)
+	if readyTimeout <= 0 {
+		readyTimeout = 45 * time.Second
+	}
+	if readyPoll <= 0 {
+		readyPoll = 100 * time.Millisecond
+	}
+	deadline := time.NewTimer(readyTimeout)
 	defer deadline.Stop()
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(readyPoll)
 	defer ticker.Stop()
 	for {
 		if b.Healthy(ctx) {

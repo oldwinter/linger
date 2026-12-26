@@ -27,6 +27,7 @@ import (
 )
 
 func TestConnectorAccountSelection(t *testing.T) {
+	t.Parallel()
 	connections := []agentconnectedapps.ConnectedApp{
 		{ConnectionID: "gmail-one", AppKey: "gmail", Identity: "same@example.com"},
 		{ConnectionID: "gmail-two", AppKey: "gmail", Identity: "same@example.com"},
@@ -77,6 +78,7 @@ func TestConnectorAccountSelection(t *testing.T) {
 }
 
 func TestConnectorAuthorizationPrompt(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ selector, want string }{
 		{"", "Please connect and authorize your Outlook Mail account so I can continue."},
 		{"work@example.com", "Please connect and authorize the Outlook Mail account work@example.com so I can continue."},
@@ -278,6 +280,7 @@ func (f *zeroComposioConnectorFixture) post(t *testing.T, path string, payload m
 }
 
 func TestZeroComposioGoogleCLIBypassWhenDirectGoogleActive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
 	fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
@@ -439,6 +442,7 @@ func TestZeroComposioGoogleCLIBypassWhenDirectGoogleActive(t *testing.T) {
 }
 
 func TestZeroComposioGoogleCLIPromptsForKeyWhenDirectGoogleInactiveOrUnscoped(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedNow := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
 	secret := strings.Join([]string{"zero", "inactive", "sec", "2"}, "-")

@@ -117,6 +117,7 @@ func TestClaudeUpgradeKeepsVersionProtocolAndAuthenticationFailuresDistinct(t *t
 }
 
 func TestRuntimeMonitorReprobesRetargetedCodexWhileBusy(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX executable fixture")
 	}

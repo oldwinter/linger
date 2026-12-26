@@ -11,6 +11,7 @@ import (
 )
 
 func TestReasoningPartDeadlinesAndCompletion(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var p eventProjection
 		delta := func(id string, index int, body string) []any {
@@ -56,6 +57,7 @@ func TestReasoningPartDeadlinesAndCompletion(t *testing.T) {
 }
 
 func TestCompletedReasoningReleasesTheUnindexedPart(t *testing.T) {
+	t.Parallel()
 	var p eventProjection
 	for _, e := range []native.Event{
 		{Kind: native.EventReasoning, Body: "First title", Complete: true},
@@ -70,6 +72,7 @@ func TestCompletedReasoningReleasesTheUnindexedPart(t *testing.T) {
 }
 
 func TestCompositionHandoffAndAbandonment(t *testing.T) {
+	t.Parallel()
 	p := eventProjection{requireRunStarted: true}
 	block := native.Event{Kind: native.EventToolCallStart, CompositionKey: "block0"}
 	if got := p.project(block); len(got) != 0 {
@@ -110,6 +113,7 @@ func TestCompositionHandoffAndAbandonment(t *testing.T) {
 }
 
 func TestUnexecutedCompositionAtRunEnd(t *testing.T) {
+	t.Parallel()
 	for status, outcome := range map[string]string{
 		"completed": "canceled", "aborted": "canceled", "cancelled": "canceled", "timeout": "failed", "failed": "failed",
 	} {
@@ -123,6 +127,7 @@ func TestUnexecutedCompositionAtRunEnd(t *testing.T) {
 }
 
 func TestPrestartRuntimeStages(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		p := eventProjection{requireRunStarted: true, supportsPrestartRuntimeStages: enabled}
 		for _, tc := range []struct {
@@ -157,6 +162,7 @@ func TestPrestartRuntimeStages(t *testing.T) {
 }
 
 func TestRespondingDeadlineAndPhaseHandoffs(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := eventProjection{operationID: "run", respondingDelay: 20 * time.Millisecond}
 		start := func(kind native.EventKind, title string) string {
@@ -232,6 +238,7 @@ func TestRespondingDeadlineAndPhaseHandoffs(t *testing.T) {
 }
 
 func TestDeclinedPiToolRetainsNativeError(t *testing.T) {
+	t.Parallel()
 	var p eventProjection
 	p.project(native.Event{Kind: native.EventToolCall, InvocationID: "call", ToolName: "bash"})
 	got := p.project(native.Event{Kind: native.EventToolOutput, InvocationID: "call", Status: "declined", IsError: true})
@@ -241,6 +248,7 @@ func TestDeclinedPiToolRetainsNativeError(t *testing.T) {
 }
 
 func TestRecoveryCompletesBeforeNativeHandoff(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []native.EventKind{native.EventCompaction, native.EventRetry} {
 		p := eventProjection{requireRunStarted: true, supportsPrestartRuntimeStages: true}
 		p.project(native.Event{Kind: kind})
@@ -255,6 +263,7 @@ func TestRecoveryCompletesBeforeNativeHandoff(t *testing.T) {
 }
 
 func TestRecoveryCompletesWithTerminalFailureBeforeNativeHandoff(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []native.EventKind{native.EventCompaction, native.EventRetry} {
 		p := eventProjection{requireRunStarted: true, supportsPrestartRuntimeStages: true}
 		p.project(native.Event{Kind: kind})
@@ -266,6 +275,7 @@ func TestRecoveryCompletesWithTerminalFailureBeforeNativeHandoff(t *testing.T) {
 
 // TestUnsuccessfulStartupCompactionAtNativeHandoff checks the verdict with both negotiated stage modes.
 func TestUnsuccessfulStartupCompactionAtNativeHandoff(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"failed", "canceled"} {
 		for _, stages := range []bool{false, true} {
 			p := eventProjection{requireRunStarted: true, supportsPrestartRuntimeStages: stages}
@@ -287,6 +297,7 @@ func TestUnsuccessfulStartupCompactionAtNativeHandoff(t *testing.T) {
 
 // TestFailedModelResponseKeepsRetryOpen checks that only the retry verdict settles a failed attempt.
 func TestFailedModelResponseKeepsRetryOpen(t *testing.T) {
+	t.Parallel()
 	var p eventProjection
 	start := p.project(native.Event{Kind: native.EventRetry})
 	id := start[0].(map[string]any)["activity_id"]
@@ -302,6 +313,7 @@ func TestFailedModelResponseKeepsRetryOpen(t *testing.T) {
 
 // TestModelResponseSettlesPhaseWithUsage checks the outcome of both visible response phases.
 func TestModelResponseSettlesPhaseWithUsage(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []native.EventKind{native.EventAwaitingModel, native.EventResponding} {
 		for _, tc := range []struct {
 			status  string
@@ -334,6 +346,7 @@ func TestModelResponseSettlesPhaseWithUsage(t *testing.T) {
 
 // TestInterruptedResponsePhaseUsesRunOutcome checks response settlement and deadline cleanup at teardown.
 func TestInterruptedResponsePhaseUsesRunOutcome(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		kind    native.EventKind
 		outcome string
@@ -362,6 +375,7 @@ func TestInterruptedResponsePhaseUsesRunOutcome(t *testing.T) {
 }
 
 func TestPrefillProgressProjectionAndHandoffs(t *testing.T) {
+	t.Parallel()
 	pct := func(v int) *int { return &v }
 	synctest.Test(t, func(t *testing.T) {
 		// Disabled feature gate: prefill progress is completely ignored and must NOT close an active retry.
@@ -551,6 +565,7 @@ func TestPrefillProgressProjectionAndHandoffs(t *testing.T) {
 }
 
 func TestPrefillDebounceSuppressesShortNearCompleteAndTinyIncrementalTurns(t *testing.T) {
+	t.Parallel()
 	pct := func(v int) *int { return &v }
 
 	t.Run("trick1_short_prefill_under_grace_delay_never_emits", func(t *testing.T) {

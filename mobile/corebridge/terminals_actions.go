@@ -636,12 +636,16 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 		return nil, "COMPUTER_OFFLINE", herdr.ErrComputerOffline
 	}
 
+	pollInterval := r.terminalPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultTerminalPollInterval
+	}
 	var att *herdr.AttachClient
 	att = cl.NewAttachClient(addr, herdr.AttachOptions{
 		Cols:         cols,
 		Rows:         rows,
 		Observe:      p.Observe,
-		PollInterval: defaultTerminalPollInterval,
+		PollInterval: pollInterval,
 		ReadLines:    lines,
 	}, herdr.AttachCallbacks{
 		OnOutput: func(out herdr.AttachOutput) {

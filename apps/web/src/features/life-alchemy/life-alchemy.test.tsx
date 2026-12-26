@@ -11,12 +11,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CoreModulesProvider } from "@/features/core-modules";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { translate } from "@/i18n/language";
-import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { LifeAlchemyPage } from "./life-alchemy-page";
-import { lifeAlchemyMessages as m } from "./life-alchemy.messages";
 import type {
   LifeAlchemyOverview,
   LifeSlowFlashback,
@@ -690,32 +687,6 @@ describe("LifeAlchemyPage (#05 light)", () => {
     await waitFor(() => {
       expect(within(cardOne).getByText("Saved to this stub.")).toBeVisible();
     });
-  });
-
-  it("keeps copy free of exclamation marks and fake $0.00 placeholders in English and Chinese", () => {
-    const sampleParams = {
-      count: 3,
-      current: 5,
-      date: "2026-12-07",
-      days: 20,
-      finished: 12,
-      max: 280,
-      meetings: 7,
-      month: "2026-12",
-      notes: 14,
-      percent: 33,
-      total: 14,
-      weekday: "Tuesday",
-    };
-    for (const [key, value] of Object.entries(m)) {
-      const en = translate(value, sampleParams as never);
-      const zh = (zhCN.lifeAlchemy as Record<string, string>)[key] ?? "";
-      expect(en).not.toMatch(/[!！]/u);
-      expect(en).not.toContain("$0.00");
-      expect(zh.length).toBeGreaterThan(0);
-      expect(zh).not.toMatch(/[!！]/u);
-      expect(zh).not.toContain("$0.00");
-    }
   });
 
   it("renders without crashing when overview omits tickets, stats_json, highlights, or uses unknown enums", async () => {

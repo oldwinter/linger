@@ -62,6 +62,7 @@ func codexResidentCapForTest(t *testing.T, limit int) {
 }
 
 func TestCodexPrepareStrictResume(t *testing.T) {
+	t.Parallel()
 	t.Run("new empty checkpoint", func(t *testing.T) {
 		fake := newCodexFake(t, nil, nil)
 		spec := fake.spec()
@@ -140,6 +141,7 @@ func TestCodexTurnOwnershipAndDedupe(t *testing.T) {
 }
 
 func TestCodexCompletionRacingInterrupt(t *testing.T) {
+	t.Parallel()
 	turn := codexFakeTurn{Items: []map[string]any{codexAgentMessage("m1", "done", "final_answer")}, Stall: true}
 	fake := newCodexFake(t, []codexFakeTurn{turn}, map[string]string{"FAKE_MODES": "complete_on_interrupt"})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -161,6 +163,7 @@ func TestCodexCompletionRacingInterrupt(t *testing.T) {
 }
 
 func TestCodexFirstProgressTimeoutInterrupts(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Stall: true}}, nil)
 	spec := fake.spec()
 	spec.FirstProgressBudget = 60 * time.Millisecond
@@ -174,6 +177,7 @@ func TestCodexFirstProgressTimeoutInterrupts(t *testing.T) {
 }
 
 func TestCodexSilenceTimeout(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Stall: true}}, nil)
 	spec := fake.spec()
 	spec.SilenceBudget = 80 * time.Millisecond
@@ -184,12 +188,11 @@ func TestCodexSilenceTimeout(t *testing.T) {
 }
 
 func TestCodexStartupStallKillsTree(t *testing.T) {
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	for _, method := range []string{"initialize", "thread/start"} {
 		t.Run(method, func(t *testing.T) {
+			t.Parallel()
 			fake := newCodexFake(t, nil, nil)
-			// The fake never answers the stall, so each stop step waits out its
-			// grace; newCodexFake's cleanup restores the grace.
-			codexStopGrace.set(150 * time.Millisecond)
 			receipt := filepath.Join(fake.root, "pids")
 			fake.env["FAKE_STALL"], fake.env["FAKE_GRANDCHILD"] = method, receipt
 			spec := fake.spec()
@@ -204,13 +207,12 @@ func TestCodexStartupStallKillsTree(t *testing.T) {
 }
 
 func TestCodexStartupFailureKeepsSecretsOut(t *testing.T) {
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	const secret = "opaque-secret-value-123"
 	for _, variant := range []string{"startup", "budget"} {
 		t.Run(variant, func(t *testing.T) {
+			t.Parallel()
 			fake := newCodexFake(t, nil, map[string]string{"FAKE_STDERR": "env " + secret, "FAKE_STALL": "initialize"})
-			// The fake never answers the stall, so each stop step waits out its
-			// grace; newCodexFake's cleanup restores the grace.
-			codexStopGrace.set(150 * time.Millisecond)
 			var log codexTestLog
 			spec := fake.spec()
 			if variant == "startup" {
@@ -227,6 +229,7 @@ func TestCodexStartupFailureKeepsSecretsOut(t *testing.T) {
 }
 
 func TestCodexInitializeExitIsProcessFailure(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_MODES": "init_exit17"})
 	out, _ := codexDrain(t, fake.runtime(nil), "go", fake.spec())
 	if out.PublicDetail != "codex initialize failed: codex process exited" {
@@ -266,7 +269,7 @@ func TestCodexReadOnlySweepExitDetail(t *testing.T) {
 			if tc.unconfirmed {
 				var force atomic.Bool
 				force.Store(true)
-				codexForceUnconfirmed(&force)
+				codexSetForceUnconfirmedForTest(t, &force)
 			}
 			var log codexTestLog
 			spec := fake.sweepSpec()
@@ -291,6 +294,7 @@ func TestCodexReadOnlySweepExitDetail(t *testing.T) {
 }
 
 func TestCodexReadOnlySweepExitAfterReply(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, script, wantDetail string
 	}{
@@ -331,10 +335,11 @@ read -r config`, "verify Codex native memory policy: codex process exited"},
 }
 
 func TestCodexReadOnlySweepInitializeInterrupted(t *testing.T) {
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	for _, mode := range []string{"timeout", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
-			codexStopGrace.set(150 * time.Millisecond)
 			spec := fake.sweepSpec()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -370,16 +375,22 @@ func TestCodexInitializeCancelUnconfirmed(t *testing.T) {
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
 	var force atomic.Bool
 	force.Store(true)
-	codexForceUnconfirmed(&force)
+	codexSetForceUnconfirmedForTest(t, &force)
 	// The stall makes each stop step wait out its grace; newCodexFake's
 	// cleanup restores the grace.
-	codexStopGrace.set(150 * time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	run, err := fake.runtime(nil).Start(ctx, "go", fake.spec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(100*time.Millisecond, cancel)
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for fake.launchCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
 	out, _ := codexCollect(t, run)
 	if out.Status != statusFailed || !out.ExitUnconfirmed || out.ExitConfirmed || !strings.HasPrefix(out.Error, "codex initialize failed") {
 		t.Fatalf("outcome = %+v", out)
@@ -400,10 +411,10 @@ func TestCodexInitializeTimeoutRetriesOnce(t *testing.T) {
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
 	// The fake never answers the stall, so each stop step waits out its
 	// grace; newCodexFake's cleanup restores the grace.
-	codexStopGrace.set(150 * time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	var log codexTestLog
 	spec := fake.spec()
-	spec.StartupBudget = 100 * time.Millisecond
+	spec.StartupBudget = 250 * time.Millisecond
 	out, _ := codexDrain(t, fake.runtime(log.logger()), "go", spec)
 	if out.Status != statusFailed || fake.launchCount() != 2 || strings.Count(log.String(), "codex retry scheduled") != 1 {
 		t.Fatalf("outcome = %+v launches = %d", out, fake.launchCount())
@@ -411,6 +422,7 @@ func TestCodexInitializeTimeoutRetriesOnce(t *testing.T) {
 }
 
 func TestCodexResidentReuseAndRebind(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
 	rt := fake.runtime(nil)
 	spec := fake.spec()
@@ -451,6 +463,7 @@ func TestCodexResidentReuseAndRebind(t *testing.T) {
 }
 
 func TestCodexThreadStartOrdersStaticPrefixBeforePerAgentInstructionsAndStripsMarker(t *testing.T) {
+	t.Parallel()
 	t.Run("marker_in_developer_instructions", func(t *testing.T) {
 		fakeA := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
 		fakeB := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
@@ -523,6 +536,7 @@ func codexReused(events []Event) string {
 // Codex writing its own config.toml during a turn is not a change the
 // Daemon delivered, so the next turn keeps the bound thread.
 func TestCodexConfigWriteDuringTurnKeepsThread(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Config: "model_provider = \"other\"\n"}, {Status: "completed"}}, nil)
 	rt := fake.runtime(nil)
 	spec := fake.spec()
@@ -543,7 +557,7 @@ func TestCodexRecycleUnconfirmedFencesKey(t *testing.T) {
 	}
 	var force atomic.Bool
 	force.Store(true)
-	codexForceUnconfirmed(&force)
+	codexSetForceUnconfirmedForTest(t, &force)
 	spec.Model = "changed"
 	for range 2 {
 		if _, err := rt.Start(context.Background(), "two", spec); err == nil || !strings.Contains(err.Error(), "process tree exit could not be confirmed") {
@@ -567,7 +581,7 @@ func TestCodexTurnFailureUnconfirmedKeepsLease(t *testing.T) {
 	}})
 	var force atomic.Bool
 	force.Store(true)
-	codexForceUnconfirmed(&force)
+	codexSetForceUnconfirmedForTest(t, &force)
 	out, _ := codexDrain(t, rt, "one", fake.spec())
 	if out.Status != statusFailed || !out.ExitUnconfirmed || released != 0 {
 		t.Fatalf("outcome = %+v released = %d", out, released)
@@ -601,6 +615,7 @@ func codexParkedProcess(t *testing.T, fake *codexFake) *codexProcess {
 }
 
 func TestCodexPreparedResidents(t *testing.T) {
+	t.Parallel()
 	t.Run("adopted by the next start", func(t *testing.T) {
 		fake := newCodexFake(t, nil, nil)
 		var log codexTestLog
@@ -700,7 +715,7 @@ func TestCodexMaintenanceStop(t *testing.T) {
 	}
 	var force atomic.Bool
 	force.Store(true)
-	codexForceUnconfirmed(&force)
+	codexSetForceUnconfirmedForTest(t, &force)
 	if stopped, err := StopCodexHomeForMaintenance(fake.home); stopped || !errors.Is(err, errResidentRecycleUnconfirmed) {
 		t.Fatalf("unknown cleanup: %t, %v", stopped, err)
 	}
@@ -717,6 +732,7 @@ func TestCodexMaintenanceStop(t *testing.T) {
 }
 
 func TestCodexWarmMCPReadiness(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, nil, nil)
 	var log codexTestLog
 	rt := fake.runtime(log.logger())
@@ -752,10 +768,10 @@ func TestCodexWarmMCPReadiness(t *testing.T) {
 	t.Run("budget and nil observer", func(t *testing.T) {
 		other := newCodexFake(t, nil, nil)
 		spec := other.spec()
-		spec.PrepareOnly, spec.WarmMCP, spec.StartupBudget = true, true, 50*time.Millisecond
+		spec.PrepareOnly, spec.WarmMCP, spec.StartupBudget = true, true, 300*time.Millisecond
 		spec.MCPReady = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 		out, _ := codexDrain(t, other.runtime(nil), "", spec)
-		if out.Status != statusFailed || !strings.Contains(out.Error, "mcp/readiness exceeded 50ms") {
+		if out.Status != statusFailed || !strings.Contains(out.Error, "mcp/readiness exceeded 300ms") {
 			t.Fatalf("budget = %+v", out)
 		}
 		spec.MCPReady = nil
@@ -767,6 +783,7 @@ func TestCodexWarmMCPReadiness(t *testing.T) {
 }
 
 func TestCodexMemoryEnabledFailsBeforeThread(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_CONFIG_READ": `{"config":{"features":{"memories":true,"memory_tool":false}}}`})
 	out, _ := codexDrain(t, fake.runtime(nil), "go", fake.spec())
 	if out.Status != statusFailed || !strings.Contains(out.Error, "memory must be disabled") || out.SessionID != "" {
@@ -778,6 +795,7 @@ func TestCodexMemoryEnabledFailsBeforeThread(t *testing.T) {
 }
 
 func TestCodexUsagePerTurnOnReusedProcess(t *testing.T) {
+	t.Parallel()
 	start := time.Now().UTC()
 	before := start.Add(-time.Hour).Format(time.RFC3339Nano)
 	after := start.Add(time.Hour).Format(time.RFC3339Nano)
@@ -815,6 +833,7 @@ func TestCodexUsagePerTurnOnReusedProcess(t *testing.T) {
 }
 
 func TestCodexSteering(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Stall: true}}, map[string]string{"FAKE_MODES": "steer_consumed"})
 	spec := fake.spec()
 	spec.SilenceBudget = 400 * time.Millisecond
@@ -850,6 +869,7 @@ func TestCodexSteering(t *testing.T) {
 }
 
 func TestCodexReasoningEventsFromThread(t *testing.T) {
+	t.Parallel()
 	turn := codexFakeTurn{Status: "completed", Items: []map[string]any{
 		{"method": "item/reasoning/summaryTextDelta", "params": map[string]any{"threadId": "other", "turnId": "$TURN", "itemId": "r0", "summaryIndex": 0, "delta": "**Hidden**\n"}},
 		{"method": "item/reasoning/summaryTextDelta", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "itemId": "r1", "summaryIndex": 0, "delta": "**Checking the diff**\nbody"}},
@@ -871,6 +891,7 @@ func TestCodexReasoningEventsFromThread(t *testing.T) {
 }
 
 func TestCodexToolProjection(t *testing.T) {
+	t.Parallel()
 	turn := codexFakeTurn{Status: "completed", Items: []map[string]any{
 		{"method": "item/started", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "item": map[string]any{"id": "c1", "type": "commandExecution", "command": "ls"}}},
 		{"method": "item/completed", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "item": map[string]any{"id": "c1", "type": "commandExecution", "aggregatedOutput": "a\n", "status": "completed", "exitCode": 2}}},
@@ -910,6 +931,7 @@ func TestCodexToolProjection(t *testing.T) {
 }
 
 func TestCodexNativeQuestion(t *testing.T) {
+	t.Parallel()
 	question := map[string]any{"id": "q-7", "method": "item/tool/requestUserInput", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN",
 		"questions": []any{map[string]any{"id": "q1", "question": "Pick", "options": []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}}}}}}
 	fake := newCodexFake(t, []codexFakeTurn{{Stall: true, Items: []map[string]any{question}}}, nil)
@@ -917,8 +939,8 @@ func TestCodexNativeQuestion(t *testing.T) {
 	bridge := NewHumanInteractionBridge(func(event Event) { requests <- event })
 	spec := fake.spec()
 	spec.HumanInteraction = bridge
-	spec.FirstProgressBudget = 5 * time.Second
-	spec.SilenceBudget = 5 * time.Second
+	spec.FirstProgressBudget = 250 * time.Millisecond
+	spec.SilenceBudget = 250 * time.Millisecond
 	run, err := fake.runtime(nil).Start(context.Background(), "go", spec)
 	if err != nil {
 		t.Fatal(err)
@@ -1004,6 +1026,7 @@ func TestCodexPendingQuestionSuspendsBudgets(t *testing.T) {
 }
 
 func TestCodexQuestionWithoutBridgeKeepsTurn(t *testing.T) {
+	t.Parallel()
 	question := map[string]any{"id": 9, "method": "item/tool/requestUserInput", "params": map[string]any{"turnId": "$TURN",
 		"questions": []any{map[string]any{"id": "q", "question": "Which quarter?"}}}}
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{question}, DelayMs: 100}}, nil)
@@ -1025,6 +1048,7 @@ func TestCodexQuestionWithoutBridgeKeepsTurn(t *testing.T) {
 }
 
 func TestCodexServerRequestAnswers(t *testing.T) {
+	t.Parallel()
 	permissions := map[string]any{"id": "perm-1", "method": "item/permissions/requestApproval", "params": map[string]any{"threadId": "$THREAD",
 		"permissions": map[string]any{"network": map[string]any{"enabled": true}, "unknown": true, "fileSystem": nil}}}
 	approval := map[string]any{"id": 41, "method": "execCommandApproval", "params": map[string]any{"threadId": "$THREAD"}}
@@ -1083,6 +1107,7 @@ func codexWaitProcessesGone(t *testing.T, receipt string) {
 }
 
 func TestCodexMCPFrontKeepsThreadAcrossURLChanges(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, nil, nil)
 	rt := fake.runtime(nil)
 	mcp := func(servers string) json.RawMessage { return json.RawMessage(`{"mcpServers":{` + servers + `}}`) }
@@ -1124,6 +1149,7 @@ func TestCodexMCPFrontKeepsThreadAcrossURLChanges(t *testing.T) {
 }
 
 func TestCodexManagedMCPAvoidsTheKeyring(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}},
 		map[string]string{"FAKE_MODES": "secret_service_unresponsive"})
 	if err := os.WriteFile(filepath.Join(fake.home, "config.toml"), []byte("mcp_oauth_credentials_store = \"keyring\"\n"), 0o600); err != nil {
@@ -1152,6 +1178,7 @@ func jsonText(value any) string {
 }
 
 func TestCodexCancelledStartOnResidentKeepsHomeUsable(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
 	rt := fake.runtime(nil)
 	spec := fake.spec()
@@ -1182,6 +1209,7 @@ func TestCodexCancelledStartOnResidentKeepsHomeUsable(t *testing.T) {
 
 // The payload is what codex-cli 0.163.0 sent without a login.
 func TestCodexFailedTurnCarriesErrorInfoDiagnostics(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Status: "failed", Error: "unexpected status 401 Unauthorized: missing bearer",
 		ErrorInfo: json.RawMessage(`{"httpConnectionFailed":{"httpStatusCode":401}}`)}}, nil)
 	out, _ := codexDrain(t, fake.runtime(nil), "go", fake.spec())
@@ -1195,6 +1223,7 @@ func TestCodexFailedTurnCarriesErrorInfoDiagnostics(t *testing.T) {
 // the adapter sets no failure code from the error text, so prose that names a
 // model under another value, or under none, stays unclassified.
 func TestCodexFailedTurnCarriesModelRefusalOnlyFromErrorInfo(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, message, info, code string
 	}{
@@ -1217,6 +1246,7 @@ func TestCodexFailedTurnCarriesModelRefusalOnlyFromErrorInfo(t *testing.T) {
 // it, so the caller may run it again; an RPC refusal never depends on the
 // text Codex wrote.
 func TestCodexSteerNeedsConsumptionEvidence(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		mode, effect, reason string
 		parked               bool
@@ -1259,8 +1289,9 @@ func TestCodexSteerNeedsConsumptionEvidence(t *testing.T) {
 				t.Fatalf("steer requests = %v", steers)
 			}
 			// A steer Codex may still hold is never carried into a later turn.
-			if _, _, parked := residentEntryOf(codexResidents, fake.home); parked != tc.parked {
-				t.Fatalf("parked = %v, want %v", parked, tc.parked)
+			_, retiring, present := residentEntryOf(codexResidents, fake.home)
+			if parked := present && !retiring; parked != tc.parked {
+				t.Fatalf("parked = %v (present=%v retiring=%v), want %v", parked, present, retiring, tc.parked)
 			}
 		})
 	}
@@ -1310,6 +1341,7 @@ func TestCodexThreadToolOutputLimitFollowsContextWindow(t *testing.T) {
 }
 
 func TestCodexResumeRejectsModelProviderMismatch(t *testing.T) {
+	t.Parallel()
 	t.Run("top-level modelProvider mismatch triggers session_not_found", func(t *testing.T) {
 		var log codexTestLog
 		fake := newCodexFake(t, nil, map[string]string{"FAKE_RESUME_MODEL_PROVIDER": "custom"})
@@ -1409,6 +1441,7 @@ func TestCodexResumeRejectsModelProviderMismatch(t *testing.T) {
 }
 
 func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
+	t.Parallel()
 	retryNotice := func(message, details string, errorInfo any) map[string]any {
 		errObj := map[string]any{"message": message}
 		if details != "" {
@@ -1450,6 +1483,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	}
 
 	t.Run("userMessage echo and continuous willRetry stream hit first-progress timeout without resetting and omit raw retry prose", func(t *testing.T) {
+		t.Parallel()
 		info := map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": nil}}
 		items := []map[string]any{userEcho("item/started"), userEcho("item/completed")}
 		items = append(items, repeatRetries(5, 25, "Reconnecting https://gw.invalid/v1?key=MSG_SECRET /Volumes/ClientA/plan", "https://gw.invalid/v1?key=DEMO_ONLY /Volumes/ClientA/plan", info)...)
@@ -1483,6 +1517,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("continuous willRetry stream after progress does not reset silence timer", func(t *testing.T) {
+		t.Parallel()
 		info := map[string]any{"httpConnectionFailed": map[string]any{"httpStatusCode": 503}}
 		items := []map[string]any{
 			{"method": "item/reasoning/textDelta", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "itemId": "r1", "delta": "working"}},
@@ -1504,6 +1539,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("continuous willRetry stream after progress hits RetryBudget without resetting", func(t *testing.T) {
+		t.Parallel()
 		items := []map[string]any{
 			{"method": "item/reasoning/textDelta", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "itemId": "r1", "delta": "working"}},
 			pause(20),
@@ -1521,6 +1557,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("pre-turn retry precedes turn start", func(t *testing.T) {
+		t.Parallel()
 		info := map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": nil}}
 		turn := codexFakeTurn{
 			Status: "completed",
@@ -1543,6 +1580,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("pre-ack progress overflow followed by 429 retry preserves rate_limited", func(t *testing.T) {
+		t.Parallel()
 		beforeAck := make([]map[string]any, 0, 301)
 		for i := 0; i < 300; i++ {
 			beforeAck = append(beforeAck, map[string]any{
@@ -1566,6 +1604,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("agentMessage deltas after retry end retry state and survive past RetryBudget", func(t *testing.T) {
+		t.Parallel()
 		info := map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": nil}}
 		items := []map[string]any{
 			{"method": "item/started", "params": map[string]any{"threadId": "$THREAD", "turnId": "$TURN", "item": map[string]any{"id": "m1", "type": "agentMessage"}}},
@@ -1601,6 +1640,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("duplicate item/completed does not clear active retry diagnostics", func(t *testing.T) {
+		t.Parallel()
 		completedReasoning := map[string]any{
 			"method": "item/completed",
 			"params": map[string]any{
@@ -1630,6 +1670,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 	})
 
 	t.Run("generic failed turn inherits preceding structured retry diagnostics", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name      string
 			errorInfo json.RawMessage
@@ -1694,6 +1735,7 @@ func TestCodexWillRetryDoesNotResetTimersAndEmitsRetryEvent(t *testing.T) {
 }
 
 func TestCodexSlowConsumerReceivesBurstBeforeProcessReuse(t *testing.T) {
+	t.Parallel()
 	const count = 600
 	burst := make([]map[string]any, 0, count)
 	for i := range count {
@@ -1741,6 +1783,7 @@ func TestCodexSlowConsumerReceivesBurstBeforeProcessReuse(t *testing.T) {
 }
 
 func TestCodexCancelWhilePublicEventConsumerIsBlocked(t *testing.T) {
+	t.Parallel()
 	fake := newCodexFake(t, []codexFakeTurn{{Stall: true}}, nil)
 	spec := fake.spec()
 	spec.Title = "Cancel"

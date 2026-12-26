@@ -1,35 +1,61 @@
-const readWiki = vi.hoisted(() => vi.fn());
-vi.mock("../../src/memory/teamhub-wiki.js", () => ({
-  readPublishedWiki: readWiki,
-  teamHubWikiAccess: () => ({}),
-}));
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const model = vi.hoisted(() => vi.fn());
-vi.mock("../../src/memory/collector.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/collector.js")>()),
-  loadAnotherMeSubjects: async () => [
-    {
-      memorySubjectKey: "agent_alice",
-      agentManagementId: "agent_alice",
-      representedHumanActorId: "actor_alice",
-      representedHumanDisplayName: "Alice",
-      tenantId: "tenant_test",
-    },
-  ],
-}));
-vi.mock("../../src/memory/llm.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/llm.js")>()),
-  runValidatedMemoryModelUpdate: model,
-}));
 import {
-  hasCurrentWeekEvidence,
-  runWeeklyCli,
-} from "../../src/memory/sync-runners.js";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { renderDailyReport } from "../../src/memory/daily-report.js";
 import type { WeeklyCollection } from "../../src/memory/types.js";
+
+const readWiki = vi.fn();
+const model = vi.fn();
+let hasCurrentWeekEvidence: typeof import("../../src/memory/sync-runners.js").hasCurrentWeekEvidence;
+let runWeeklyCli: typeof import("../../src/memory/sync-runners.js").runWeeklyCli;
+
+beforeAll(async () => {
+  vi.resetModules();
+  vi.doMock("../../src/memory/teamhub-wiki.js", () => ({
+    readPublishedWiki: readWiki,
+    teamHubWikiAccess: () => ({}),
+  }));
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    loadAnotherMeSubjects: async () => [
+      {
+        memorySubjectKey: "agent_alice",
+        agentManagementId: "agent_alice",
+        representedHumanActorId: "actor_alice",
+        representedHumanDisplayName: "Alice",
+        tenantId: "tenant_test",
+      },
+    ],
+  }));
+  const actualLlm = await vi.importActual<
+    typeof import("../../src/memory/llm.js")
+  >("../../src/memory/llm.js");
+  vi.doMock("../../src/memory/llm.js", () => ({
+    ...actualLlm,
+    runValidatedMemoryModelUpdate: model,
+  }));
+  ({ hasCurrentWeekEvidence, runWeeklyCli } =
+    await import("../../src/memory/sync-runners.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/teamhub-wiki.js");
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/llm.js");
+  vi.resetModules();
+});
 let root: string;
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "weekly-evidence-"));

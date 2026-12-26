@@ -12,6 +12,7 @@ import (
 )
 
 func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
+	t.Parallel()
 	succeededAt := time.Date(2026, 12, 4, 19, 47, 6, 0, time.UTC)
 	failedAt := time.Date(2026, 12, 5, 17, 58, 54, 0, time.UTC)
 	decidedAt := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
@@ -96,6 +97,7 @@ func TestPersonalWikiModelMapsDiagnostics(t *testing.T) {
 }
 
 func TestPersonalWikiGraphCSP(t *testing.T) {
+	t.Parallel()
 	for _, directive := range []string{"sandbox allow-scripts;", "default-src 'none';", "script-src 'unsafe-inline';", "connect-src 'none';"} {
 		if !strings.Contains(personalWikiGraphCSP, directive) {
 			t.Errorf("missing offline graph policy %q", directive)

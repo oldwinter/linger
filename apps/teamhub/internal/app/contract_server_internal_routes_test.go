@@ -15,6 +15,7 @@ import (
 // The internal contract is registered once; each caller still gets its own
 // credential check and parameter error body.
 func TestInternalContractRoutesKeepEachCallersCheck(t *testing.T) {
+	t.Parallel()
 	a := &App{
 		cfg: config.ForTest(func(c *config.Config) {
 			c.Voice.RuntimeToken = "voice-token"
@@ -77,6 +78,7 @@ func TestInternalContractRoutesKeepEachCallersCheck(t *testing.T) {
 }
 
 func TestAgentRuntimeCompactionStateHTTPValidation(t *testing.T) {
+	t.Parallel()
 	a := &App{
 		cfg: config.ForTest(func(c *config.Config) {
 			c.TeamHubInternalToken = "teamhub-internal-token"

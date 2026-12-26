@@ -16,6 +16,24 @@ import { tearOffMessages as m } from "./tear-off-entry.messages";
 
 let failedImports = 0;
 
+type TearOffCardModule = typeof import("./tear-off-card");
+let tearOffCardLoaderForTest: (() => Promise<TearOffCardModule>) | null = null;
+
+export function setTearOffCardLoaderForTest(
+  loader: (() => Promise<TearOffCardModule>) | null,
+): void {
+  tearOffCardLoaderForTest = loader;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    tearOffCardLoaderForTest = null;
+    failedImports = 0;
+  });
+}
+
 const LazyLivePanelFloatingHost = lazy(() =>
   import("./live-panel-floating-host").then((module) => ({
     default: module.LivePanelFloatingHost,
@@ -25,6 +43,9 @@ const LazyLivePanelFloatingHost = lazy(() =>
 async function loadEditor() {
   try {
     const editor = await withLocalPreloadRetry(() => {
+      if (import.meta.env.MODE === "test" && tearOffCardLoaderForTest) {
+        return tearOffCardLoaderForTest();
+      }
       // Rejected imports can be cached for the lifetime of the document.
       // On retry use only the build's own hashed entry, with a fresh URL.
       const file = document.head.querySelector<HTMLMetaElement>(

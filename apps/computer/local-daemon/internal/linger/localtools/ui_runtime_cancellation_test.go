@@ -15,6 +15,7 @@ import (
 )
 
 func TestUnifiedUICancellationDrainsDispatchedAction(t *testing.T) {
+	t.Parallel()
 	for _, notification := range []bool{false, true} {
 		name := "HTTP"
 		if notification {

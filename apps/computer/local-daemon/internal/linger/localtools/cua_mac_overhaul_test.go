@@ -28,6 +28,7 @@ import (
 )
 
 func TestCleanAXTreeTextCollapsesNSImageDumps(t *testing.T) {
+	t.Parallel()
 	raw := "window_id=2966 pid=33459 size=700x692 elements=8 snapshot_id=s0000000a\n\n" +
 		"- [0] AXWindow \"Send print job\" [actions=[raise]]\n" +
 		"  - AXStaticText = \"Model Name\"\n" +
@@ -52,6 +53,7 @@ func TestCleanAXTreeTextCollapsesNSImageDumps(t *testing.T) {
 }
 
 func TestAnnotateMacChromeButtonsIdentifiesCloseMinimizeZoom(t *testing.T) {
+	t.Parallel()
 	parent0 := 0
 	// Single-button modal dialog (e.g., Bambu Studio "Send print job" with only Close).
 	modalPayload := map[string]any{
@@ -112,6 +114,7 @@ func TestAnnotateMacChromeButtonsIdentifiesCloseMinimizeZoom(t *testing.T) {
 }
 
 func TestFilterMacListWindowsDropsGhostsAndHelperWindows(t *testing.T) {
+	t.Parallel()
 	payload := map[string]any{
 		"content": []map[string]string{{"type": "text", "text": "Listed 5 windows."}},
 		"structuredContent": map[string]any{
@@ -164,6 +167,7 @@ func TestFilterMacListWindowsDropsGhostsAndHelperWindows(t *testing.T) {
 }
 
 func TestNormalizeMacWindowScreenshotUnifiesLogicalCoordinates(t *testing.T) {
+	t.Parallel()
 	// Simulate a Retina screenshot (1400x1384 capped to 1366x1350) for a 700x692 logical window.
 	src := image.NewRGBA(image.Rect(0, 0, 1366, 1350))
 	for y := range 1350 {
@@ -424,6 +428,7 @@ func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
 }
 
 func TestWindowShareSwiftHasNoPurpleOverlayAndKeepsSCStream(t *testing.T) {
+	t.Parallel()
 	swiftPath := filepath.Join("..", "..", "..", "..", "..", "desktop", "packaging", "mac", "linger-window-share.swift")
 	raw, err := os.ReadFile(swiftPath)
 	if err != nil {
@@ -443,6 +448,7 @@ func TestWindowShareSwiftHasNoPurpleOverlayAndKeepsSCStream(t *testing.T) {
 }
 
 func TestDrainDoesNotDeadlockWhenMacServicePIDExited(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX process exit probe")
 	}
@@ -552,6 +558,7 @@ func TestMacDesktopScopedPolicyAndDragTargetScaled(t *testing.T) {
 }
 
 func TestModalPanelInfoAttachesStructuredMetaAcrossWithoutStructured(t *testing.T) {
+	t.Parallel()
 	panels := []modalPanel{{WindowID: 99, Title: "Send print job", Layer: modalPanelLayer, Width: 400, Height: 300}}
 	note, ids := modalPanelInfoFrom(panels, float64(10))
 	if note == "" || len(ids) != 1 || ids[0] != 99 {
@@ -577,6 +584,7 @@ func TestModalPanelInfoAttachesStructuredMetaAcrossWithoutStructured(t *testing.
 }
 
 func TestDetectMacChromeButtonsRejectsNonChromeIconsAndLabelsCloseMinimize(t *testing.T) {
+	t.Parallel()
 	parent0 := 0
 	bounds := &cuaWindowBounds{X: 100, Y: 100, Width: 700, Height: 500}
 
@@ -633,6 +641,7 @@ func TestDetectMacChromeButtonsRejectsNonChromeIconsAndLabelsCloseMinimize(t *te
 }
 
 func TestFilterMacListWindowsDropsTinyHelperBadges(t *testing.T) {
+	t.Parallel()
 	payload := map[string]any{
 		"content": []map[string]string{{"type": "text", "text": "Listed 3 windows."}},
 		"structuredContent": map[string]any{
@@ -659,6 +668,7 @@ func TestFilterMacListWindowsDropsTinyHelperBadges(t *testing.T) {
 }
 
 func TestNormalizeMacWindowScreenshotExact2xFastPathAndSubImage(t *testing.T) {
+	t.Parallel()
 	// Exact Retina 2x capture (200x160 for 100x80 logical window) uses the integer
 	// 2x2 box-average path and encodes JPEG directly without a PNG round trip.
 	src := image.NewRGBA(image.Rect(0, 0, 200, 160))
@@ -833,6 +843,7 @@ func TestWithWindowStateVisualUsesDeltaSinceLatestAndFallback(t *testing.T) {
 }
 
 func TestShouldRunExplicitBatchReadHonorsWindowsScreenshot(t *testing.T) {
+	t.Parallel()
 	if !shouldRunExplicitBatchRead("darwin", map[string]any{"pid": 1.0}) {
 		t.Fatal("darwin should execute explicit params.Read")
 	}
@@ -1559,6 +1570,7 @@ func TestMacBringToFrontExactUnverifiedModalPriorityAndListMergeOrder(t *testing
 }
 
 func TestMacModalWindowStateDetectionFailClosed(t *testing.T) {
+	t.Parallel()
 	// 1. Match only fields bundled cua-driver 0.35.4 emits (AXSheet at depth<=1 in
 	//    elements/tree_markdown, or id=open-panel/save-panel on AXWindow in tree_markdown).
 	for name, tc := range map[string]struct {
@@ -1672,6 +1684,7 @@ func TestMacModalWindowStateDetectionFailClosed(t *testing.T) {
 }
 
 func TestBatchReadExplicitScreenshotUnchangedDetectionCrossPlatform(t *testing.T) {
+	t.Parallel()
 	var gen atomic.Uint64
 	snaps := newSnapshotRows(&gen)
 	snaps.record(windowRead{Snapshot: "s01", PID: 42, Window: 7, Tree: "- [1] Button \"Print\"\n- [2] Button \"Cancel\""})
@@ -2827,6 +2840,7 @@ func TestMacUnfilteredListWindowsMergesLayer3AndFocusedWindowSurfacesNewPanel(t 
 }
 
 func TestSetValueCoercesNumericAndBoolValuesToString(t *testing.T) {
+	t.Parallel()
 	c := &cuaSession{}
 	for _, tc := range []struct {
 		name string
@@ -5196,6 +5210,7 @@ func TestMacOverlayEditableSetValueDateTimeClickAndFocusedBringToFront(t *testin
 }
 
 func TestWindowsPostMessageHotkeyNote(t *testing.T) {
+	t.Parallel()
 	okPostMsg := json.RawMessage(`{"content":[{"type":"text","text":"Pressed Ctrl+S on pid 40100 via PostMessage (Win32 target)."}]}`)
 	okSendInput := json.RawMessage(`{"content":[{"type":"text","text":"Pressed Ctrl+S on pid 40100 via SendInput."}]}`)
 	errPostMsg := json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"Failed Ctrl+S via PostMessage"}]}`)
@@ -5268,6 +5283,7 @@ func TestWindowsPostMessageHotkeyNote(t *testing.T) {
 }
 
 func TestReindexedDiffConsumersIgnoreDeletedRows(t *testing.T) {
+	t.Parallel()
 	// 1. evidence.windowReads.observe must apply reindexed diff without retaining stale pre-shift rows when shift ranges are omitted or prose.
 	var reads windowReads
 	reads.observe(json.RawMessage(`{"content":[{"type":"text","text":"window_id=10 pid=55 snapshot_id=s1\n- [1] AXButton \"StalePreShift\"\n- [2] AXButton \"DeleteMe\""}],"structuredContent":{"pid":55,"window_id":10,"snapshot_id":"s1"}}`))
@@ -6113,6 +6129,7 @@ func TestMixtureOfGroundingSparseChromeOnlyWindowAutoScreenshot(t *testing.T) {
 // TestMixtureOfGroundingHelpers runs on every OS (including Linux CI) to guard
 // the platform-independent sparse-tree classification and screenshot merge logic.
 func TestMixtureOfGroundingHelpers(t *testing.T) {
+	t.Parallel()
 	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, img); err != nil {

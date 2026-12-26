@@ -133,6 +133,28 @@ const WAKE_CHECK_INTERVAL_MS = 5_000;
 const WAKE_JUMP_THRESHOLD_MS = 15_000;
 const PING_WATCHDOG_TIMEOUT_MS = 4_000;
 
+export interface XtermTestModules {
+  readonly Terminal: new (options?: Record<string, unknown>) => unknown;
+  readonly FitAddon: new () => unknown;
+  readonly WebLinksAddon: new () => unknown;
+  readonly SearchAddon?: (new () => unknown) | null;
+  readonly Unicode11Addon?: (new () => unknown) | null;
+}
+
+let xtermModulesForTest: XtermTestModules | null = null;
+
+export function setXtermModulesForTest(override: XtermTestModules | null) {
+  xtermModulesForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    xtermModulesForTest = null;
+  });
+}
+
 export function isApplePlatform(): boolean {
   if (typeof navigator === "undefined") return false;
   return /Mac|iPhone|iPad|iPod/iu.test(
@@ -649,15 +671,29 @@ export function startXtermAttachSession(
         { WebLinksAddon },
         searchMod,
         unicode11Mod,
-      ] = await Promise.all([
-        import("@xterm/xterm"),
-        import("@xterm/addon-fit"),
-        import("@xterm/addon-web-links"),
-        import("@xterm/addon-search").catch(() => null),
-        import("@xterm/addon-unicode11").catch(() => null),
-        import("@xterm/xterm/css/xterm.css"),
-        ensureTerminalFontsLoaded().catch(() => undefined),
-      ]);
+      ] =
+        import.meta.env.MODE === "test" && xtermModulesForTest !== null
+          ? (await ensureTerminalFontsLoaded().catch(() => undefined),
+            [
+              { Terminal: xtermModulesForTest.Terminal },
+              { FitAddon: xtermModulesForTest.FitAddon },
+              { WebLinksAddon: xtermModulesForTest.WebLinksAddon },
+              xtermModulesForTest.SearchAddon
+                ? { SearchAddon: xtermModulesForTest.SearchAddon }
+                : null,
+              xtermModulesForTest.Unicode11Addon
+                ? { Unicode11Addon: xtermModulesForTest.Unicode11Addon }
+                : null,
+            ])
+          : await Promise.all([
+              import("@xterm/xterm"),
+              import("@xterm/addon-fit"),
+              import("@xterm/addon-web-links"),
+              import("@xterm/addon-search").catch(() => null),
+              import("@xterm/addon-unicode11").catch(() => null),
+              import("@xterm/xterm/css/xterm.css"),
+              ensureTerminalFontsLoaded().catch(() => undefined),
+            ]);
       if (disposed) return;
 
       const { cols: initCols, rows: initRows } = initialSizeRef.current;
@@ -675,9 +711,9 @@ export function startXtermAttachSession(
         macOptionClickForcesSelection: true,
         scrollback: 5_000,
         theme: initialTheme,
-      }) as unknown as XtermLike;
+      }) as XtermLike;
 
-      const fit = new FitAddon() as unknown as FitAddonLike;
+      const fit = new FitAddon() as FitAddonLike;
       instance.loadAddon(fit);
       instance.loadAddon(new WebLinksAddon());
 
@@ -694,8 +730,7 @@ export function startXtermAttachSession(
 
       if (searchMod?.SearchAddon) {
         try {
-          const search =
-            new searchMod.SearchAddon() as unknown as SearchAddonLike;
+          const search = new searchMod.SearchAddon() as SearchAddonLike;
           instance.loadAddon(search);
           searchAddon = search;
           searchAddonRef.current = search;

@@ -496,7 +496,7 @@ export function buildJumpPlaces({
     .sort((left, right) => {
       if (left.title === "Another Me") return -1;
       if (right.title === "Another Me") return 1;
-      return (left.title ?? "").localeCompare(right.title ?? "");
+      return (left.title ?? "").localeCompare(right.title ?? "", locale);
     });
   return [
     ...roomPlaces,

@@ -19,6 +19,7 @@ import (
 )
 
 func TestHerdrCoreWaveB2ConversationSubagentImageAndStream(t *testing.T) {
+	t.Parallel()
 	const (
 		validImageName = "a1b2c3d4e5f60718293a4b5c6d7e8f90.png"
 		samplePNGB64   = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

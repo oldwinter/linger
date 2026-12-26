@@ -194,21 +194,32 @@ async function renderPage(
 }
 
 function cards() {
-  return within(screen.getByRole("region", { name: "Models" })).getAllByRole(
-    "article",
+  const region =
+    document.querySelector<HTMLElement>('section[aria-label="Models"]') ??
+    screen.getByRole("region", { name: "Models" });
+  return Array.from(region.querySelectorAll<HTMLElement>("article")).filter(
+    (item) => !item.closest('[hidden], [aria-hidden="true"]'),
   );
 }
 
 function card(name: string) {
-  return cards().find(
-    (item) => within(item).queryByRole("button", { name }) !== null,
-  )!;
+  return cards().find((item) => {
+    for (const button of item.querySelectorAll("button")) {
+      if (
+        button.getAttribute("aria-label") === name ||
+        button.textContent?.trim() === name
+      ) {
+        return true;
+      }
+    }
+    return false;
+  })!;
 }
 
 /** Each card as "name: status line", or the name alone without one, in page order. */
 function statuses() {
   return cards().map((item) => {
-    const toggle = within(item).getAllByRole("button")[0]!;
+    const toggle = item.querySelector("button")!;
     const name = toggle.getAttribute("aria-label")!;
     const statusText = item.querySelector("[data-status-line]")?.textContent;
     return statusText ? `${name}: ${statusText}` : name;

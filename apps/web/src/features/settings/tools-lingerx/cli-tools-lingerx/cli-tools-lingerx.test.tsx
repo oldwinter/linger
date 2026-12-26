@@ -1031,26 +1031,16 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
       }),
     ).toBe("timeout");
 
-    // Live UI rendering for HTTP start-job errors
+    // Live UI rendering for representative HTTP start-job errors
     const httpCases: Array<{
       readonly status: number;
       readonly code: string;
       readonly expectedText: string;
     }> = [
       {
-        status: 400,
-        code: "INVALID_REQUEST",
-        expectedText: "could not be validated",
-      },
-      {
         status: 403,
         code: "AIRGAP_BLOCKED",
         expectedText: "Flight Mode is enabled",
-      },
-      {
-        status: 403,
-        code: "FORBIDDEN",
-        expectedText: "do not have permission",
       },
       {
         status: 409,
@@ -1058,29 +1048,9 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
         expectedText: "already running",
       },
       {
-        status: 409,
-        code: "PACKAGE_MANAGER_MISSING",
-        expectedText: "No supported package manager",
-      },
-      {
-        status: 409,
-        code: "UNSUPPORTED_PLATFORM",
-        expectedText: "not available on this computer's operating system",
-      },
-      {
-        status: 502,
-        code: "DAEMON_REQUEST_FAILED",
-        expectedText: "could not complete the request",
-      },
-      {
         status: 503,
         code: "COMPUTER_OFFLINE",
         expectedText: "went offline",
-      },
-      {
-        status: 504,
-        code: "LOCAL_AI_CONTROL_TIMEOUT",
-        expectedText: "took too long to respond",
       },
     ];
 

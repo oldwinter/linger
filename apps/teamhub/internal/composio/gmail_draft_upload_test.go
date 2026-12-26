@@ -14,8 +14,10 @@ import (
 )
 
 func TestLargeGmailDraftUploadsEveryByteWithoutSending(t *testing.T) {
+	t.Parallel()
 	for _, draftID := range []string{"", "r-1"} {
 		t.Run("draft="+draftID, func(t *testing.T) {
+			t.Parallel()
 			message := bytes.Repeat([]byte("attachment\r\n"), gmailDraftChunkBytes/6)
 			var uploaded []byte
 			calls := 0
@@ -87,8 +89,10 @@ func assertGmailUploadHeader(t *testing.T, request proxyRequest, name, value str
 }
 
 func TestLargeGmailDraftStopsAfterInvalidUploadResponse(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"location", "range", "transport", "wrong_draft"} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int32
 			message := bytes.Repeat([]byte("x"), gmailDraftChunkBytes+1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

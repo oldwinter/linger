@@ -15,6 +15,7 @@ import (
 )
 
 func TestServerShutdownConcurrentWithConnectsAndSpares(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.openTimeout = 500 * time.Millisecond
 		s.pingInterval = 50 * time.Millisecond
@@ -94,6 +95,7 @@ func TestServerShutdownConcurrentWithConnectsAndSpares(t *testing.T) {
 }
 
 func TestServerAcceptRejectsUpgradesAfterShutdown(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -116,6 +118,7 @@ func TestServerAcceptRejectsUpgradesAfterShutdown(t *testing.T) {
 }
 
 func TestSocketCloseFinishDoesNotDeadlockAndStopsTimerAndPingLoop(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.pingInterval = 20 * time.Millisecond
 		s.silenceTimeout = 500 * time.Millisecond
@@ -175,6 +178,7 @@ func TestSocketCloseFinishDoesNotDeadlockAndStopsTimerAndPingLoop(t *testing.T) 
 }
 
 func TestHostReplacementClosesOldSpareAndWatchSpareExitsWhenClaimed(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.openTimeout = 500 * time.Millisecond
 		s.closeGrace = 50 * time.Millisecond
@@ -268,6 +272,7 @@ func TestHostReplacementClosesOldSpareAndWatchSpareExitsWhenClaimed(t *testing.T
 }
 
 func TestHandleConnectSkipsDeadSpareAndFallsBackToOpen(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.openTimeout = 2 * time.Second
 		s.closeGrace = 50 * time.Millisecond
@@ -315,6 +320,7 @@ func TestHandleConnectSkipsDeadSpareAndFallsBackToOpen(t *testing.T) {
 }
 
 func TestHandleHostAbortsCleanlyWhenPreHelloSocketCloses(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.helloTimeout = 5 * time.Second
 		s.closeGrace = 50 * time.Millisecond
@@ -336,6 +342,7 @@ func TestHandleHostAbortsCleanlyWhenPreHelloSocketCloses(t *testing.T) {
 }
 
 func TestHostProofLowOrderAndConcurrentHelloShutdown(t *testing.T) {
+	t.Parallel()
 	srv, base := newTestServer(t, func(s *Server) {
 		s.helloTimeout = 200 * time.Millisecond
 		s.closeGrace = 50 * time.Millisecond
@@ -374,6 +381,7 @@ func TestHostProofLowOrderAndConcurrentHelloShutdown(t *testing.T) {
 }
 
 func TestRateLimiterBoundedBucketsAndOutOfOrderTimestamps(t *testing.T) {
+	t.Parallel()
 	l := newBoundedLimiter(5, 64)
 	baseTime := time.Unix(1_750_000_000, 0).UTC()
 

@@ -9,6 +9,7 @@ import (
 )
 
 func TestIsPreviousOccurrenceUnfinished(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 9, 21, 12, 0, 0, 0, time.UTC)
 	ts := func(at time.Time) pgtype.Timestamptz {
 		return pgtype.Timestamptz{Time: at, Valid: true}

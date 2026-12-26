@@ -158,6 +158,7 @@ func (s stubInvoker) Invoke(context.Context, provider.ModelInvokeRequest) provid
 func (s stubInvoker) Close() {}
 
 func TestMatrixC_All9LocalHealthControlActionsAndTwoPhaseSaga(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	conc := uint64(3)
 	lib := &fakeTunableLibrary{
@@ -317,6 +318,7 @@ func TestMatrixC_All9LocalHealthControlActionsAndTwoPhaseSaga(t *testing.T) {
 }
 
 func TestMatrixC_StandbyFailureCodeGatingTelemetryAndColdLoad(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	lib := &fakeTunableLibrary{
 		loaded:   false, // standby!
@@ -468,6 +470,7 @@ func TestMatrixC_StandbyFailureCodeGatingTelemetryAndColdLoad(t *testing.T) {
 }
 
 func TestCrossLayerRoundtrip_DaemonHealthSagaVerificationDriftSkipAndCompensate(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	var clockMu sync.Mutex
@@ -801,6 +804,7 @@ func TestCrossLayerRoundtrip_DaemonHealthSagaVerificationDriftSkipAndCompensate(
 }
 
 func TestWave3C_DaemonCloudIsolationKnobReadsAndQuietClamp(t *testing.T) {
+	t.Parallel()
 	t.Run("P1-6 cloud and BYOK samples rejected, pure cloud computer stays hidden_cloud_only", func(t *testing.T) {
 		stateDir := t.TempDir()
 		d := &Daemon{

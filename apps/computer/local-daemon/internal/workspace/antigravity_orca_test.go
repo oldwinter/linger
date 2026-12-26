@@ -328,6 +328,7 @@ func TestReadAntigravityHostActivePublicIdentityAndProbeSuppressStaleHostFileOnK
 }
 
 func TestAntigravityRuntimeHomeRepairsDriftedAccountAfterWrapperRemoval(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	env := map[string]string{
@@ -536,6 +537,7 @@ func TestAntigravityInconclusivePreservesPlainFingerprintsAndThreeStateLookup(t 
 }
 
 func TestAntigravityRuntimeHomePreservesRefreshTokenRotationWithoutSubOrEmail(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	env := map[string]string{
@@ -624,6 +626,7 @@ func TestAntigravityRuntimeHomePreservesRefreshTokenRotationWithoutSubOrEmail(t 
 }
 
 func TestParseOrcaAntigravityActiveIdentityStrictValidation(t *testing.T) {
+	t.Parallel()
 	// 1. Active B (missing subject) + stale current A (email a + subject sub-a) must NOT splice "B email + A hash".
 	mismatchRaw := []byte(`{
 		"ok": true,
@@ -1040,6 +1043,7 @@ func TestParseOrcaAntigravityIdentityAccountsNullIsInconclusive(t *testing.T) {
 }
 
 func TestPrepareAntigravityRuntimeHomeProtectsAdoptedWrapperAcrossFilelessKeychainAndHostDigestChange(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	userHome := t.TempDir()
 	env := map[string]string{"HOME": userHome}

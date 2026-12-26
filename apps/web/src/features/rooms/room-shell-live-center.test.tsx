@@ -21,10 +21,6 @@ import {
 } from "./room-queries";
 import { RoomShell } from "./room-shell";
 
-vi.mock("./room-mention-notifications", () => ({
-  useRoomMentionNotifications: () => {},
-}));
-
 describe("RoomShell Live Center state preservation", () => {
   it("preserves middle chat draft and right sidebar unchanged when switching Messages <-> Live Center in Expert mode", async () => {
     const runtime = createTestTeamHubRuntime();
@@ -679,7 +675,11 @@ describe("RoomShell Live Center state preservation", () => {
         );
       });
 
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      const drawer = await screen.findByTestId("action-center-drawer");
+      expect(drawer).toBeVisible();
+      await waitFor(() =>
+        expect(drawer.contains(document.activeElement)).toBe(true),
+      );
       expect(router.state.location.pathname).toBe(`/t/${tenant.id}/evolution`);
       expect(screen.getByTestId("evolution-surface")).toBeInTheDocument();
 

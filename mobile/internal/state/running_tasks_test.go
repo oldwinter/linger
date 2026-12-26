@@ -12,6 +12,7 @@ import (
 )
 
 func TestGroupRunningTasksByRoomDeduplicatesOriginAndAssigneeRooms(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	input := []api.TenantRunningTask{
 		{
@@ -76,6 +77,7 @@ func TestGroupRunningTasksByRoomDeduplicatesOriginAndAssigneeRooms(t *testing.T)
 }
 
 func TestAppStoreRunningTasksRefreshCancelAndDisconnect(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -114,7 +116,7 @@ func TestAppStoreRunningTasksRefreshCancelAndDisconnect(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)

@@ -22,3 +22,9 @@ export function restoreGlobalProperties(): void {
     restore();
   }
 }
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.preResetRegistry")
+  ]?.add(restoreGlobalProperties);
+}

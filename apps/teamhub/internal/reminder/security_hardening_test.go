@@ -14,6 +14,7 @@ import (
 )
 
 func TestFiredRoutineOriginExcludesUntrustedExtraContext(t *testing.T) {
+	t.Parallel()
 	record := store.RoomReminder{
 		ID:            "rem_once_wait_1",
 		Name:          "PR CI watcher",
@@ -58,6 +59,7 @@ func TestFiredRoutineOriginExcludesUntrustedExtraContext(t *testing.T) {
 }
 
 func TestFormatOnceWaitEventContextNeutralizesFenceBreakoutAndHeaders(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 12, 34, 56, 0, time.UTC)
 	cases := []struct {
 		name  string
@@ -127,6 +129,7 @@ func TestFormatOnceWaitEventContextNeutralizesFenceBreakoutAndHeaders(t *testing
 }
 
 func TestNormalizeOnceWaitEventAndMatchesWaitEventKind(t *testing.T) {
+	t.Parallel()
 	source, key, kind := normalizeOnceWaitEvent(OnceWaitEvent{
 		Source:    "  GitHub ",
 		Key:       "  OldWinter/Linger#42 ",
@@ -147,6 +150,7 @@ func TestNormalizeOnceWaitEventAndMatchesWaitEventKind(t *testing.T) {
 }
 
 func TestValidateCadenceCronEnforcesMinInterval(t *testing.T) {
+	t.Parallel()
 	rejected := []struct {
 		name string
 		expr string
@@ -212,6 +216,7 @@ func TestValidateCadenceCronEnforcesMinInterval(t *testing.T) {
 }
 
 func TestTouchesProtectedRoutineFields(t *testing.T) {
+	t.Parallel()
 	str := func(v string) *string { return &v }
 	ptrStr := func(v string) **string { p := &v; return &p }
 	boolPtr := func(v bool) *bool { return &v }
@@ -231,6 +236,7 @@ func TestTouchesProtectedRoutineFields(t *testing.T) {
 }
 
 func TestAuthorizeProtectedRoutineFieldsPreventsSponsorForging(t *testing.T) {
+	t.Parallel()
 	const (
 		sponsorAlice = "actor_human_alice"
 		memberBob    = "actor_human_bob"

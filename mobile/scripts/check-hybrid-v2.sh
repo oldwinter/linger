@@ -554,6 +554,7 @@ PY
 echo "==> [2/5] Running mobile core Go vet & race tests..."
 (
   cd "${MOBILE_DIR}"
+  export GORACE="${GORACE:-atexit_sleep_ms=0}"
   go vet ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
   if [[ "${1:-}" == "--all-go" ]]; then
     go test -race -p 2 -count=1 ./...

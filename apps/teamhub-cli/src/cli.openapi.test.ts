@@ -11,7 +11,7 @@ import {
   it,
   vi,
 } from "vitest";
-import { Ajv } from "ajv";
+import { Ajv, type ValidateFunction } from "ajv";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { runCli } from "./cli.js";
@@ -78,6 +78,8 @@ const ajvDraft2020 = new Ajv2020({
 });
 (addFormats as unknown as (instance: Ajv2020) => void)(ajvDraft2020);
 
+const compiledOutputValidators = new WeakMap<object, ValidateFunction>();
+
 function validateStdoutAgainstSchema(
   outputSchema: object,
   stdoutValue: unknown,
@@ -89,7 +91,11 @@ function validateStdoutAgainstSchema(
     schemaRecord.$schema.includes("2020-12")
       ? ajvDraft2020
       : ajvDraft07;
-  const check = validator.compile(outputSchema);
+  let check = compiledOutputValidators.get(outputSchema);
+  if (!check) {
+    check = validator.compile(outputSchema);
+    compiledOutputValidators.set(outputSchema, check);
+  }
   if (!check(stdoutValue)) {
     throw new Error(
       `${label} stdout failed output_schema Ajv validation: ${validator.errorsText(check.errors)}\n${JSON.stringify(check.errors)}`,

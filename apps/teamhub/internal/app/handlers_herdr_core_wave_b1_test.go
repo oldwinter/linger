@@ -18,6 +18,7 @@ import (
 )
 
 func TestHerdrCoreWaveB1SessionRepairAndPtyExhausted(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	p := testPrincipal("acct_b1", "tenant_b1", "actor_b1", "tok_b1", time.Now().Add(time.Hour))
 

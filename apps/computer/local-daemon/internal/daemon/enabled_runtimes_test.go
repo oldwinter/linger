@@ -46,6 +46,7 @@ func enabledScopeDaemon(t *testing.T, runtime string) (*Daemon, *fakeStream, *pr
 }
 
 func TestEnabledScopeRejectsWholeRegistrationSnapshotBeforeMutation(t *testing.T) {
+	t.Parallel()
 	d, stream, _ := enabledScopeDaemon(t, "codex")
 	snapshot := []transport.RuntimeRegistration{}
 	for _, runtime := range []string{"codex", "claude"} {
@@ -62,6 +63,7 @@ func TestEnabledScopeRejectsWholeRegistrationSnapshotBeforeMutation(t *testing.T
 }
 
 func TestEnabledScopeRejectsUnselectedPrepareBeforeResidentReuse(t *testing.T) {
+	t.Parallel()
 	d, stream, backend := enabledScopeDaemon(t, "claude")
 	command := providerPrepareCommand("disabled-scope")
 	command.RuntimeType = "claude"
@@ -81,6 +83,7 @@ func TestEnabledScopeRejectsUnselectedPrepareBeforeResidentReuse(t *testing.T) {
 }
 
 func TestEnabledScopeRejectsResolvedUnselectedOperationWithoutExecutor(t *testing.T) {
+	t.Parallel()
 	d, stream, backend := enabledScopeDaemon(t, "claude")
 	command := prepareCommand("disabled-scope-start")
 	if err := d.handleOperationStart(context.Background(), stream, command); err != nil {
@@ -93,6 +96,7 @@ func TestEnabledScopeRejectsResolvedUnselectedOperationWithoutExecutor(t *testin
 }
 
 func TestEnabledScopeDoesNotAdvertiseRetainedUnselectedRegistration(t *testing.T) {
+	t.Parallel()
 	d, _, _ := enabledScopeDaemon(t, "codex")
 	_, err := d.registrations.Apply(context.Background(), registration.Observation{
 		RegistrationID: "registration-claude", Key: registration.Key{DaemonID: d.daemonID, TenantID: "tenant-1", OwnerActorID: "owner-1", ProviderType: "claude"},
@@ -116,6 +120,7 @@ func TestEnabledScopeDoesNotAdvertiseRetainedUnselectedRegistration(t *testing.T
 }
 
 func TestEnabledScopeRejectsMonitorInventoryBeforeMutation(t *testing.T) {
+	t.Parallel()
 	for _, part := range []string{"runtimes", "diagnostics", "observations"} {
 		t.Run(part, func(t *testing.T) {
 			d, _, _ := enabledScopeDaemon(t, "codex")
@@ -142,6 +147,7 @@ func TestEnabledScopeRejectsMonitorInventoryBeforeMutation(t *testing.T) {
 }
 
 func TestEnabledScopeBlocksUnselectedCompaction(t *testing.T) {
+	t.Parallel()
 	d, _, _ := enabledScopeDaemon(t, "codex")
 	if reason := d.sessionCompactBlocked(protocol.Command{RuntimeType: "claude"}); !strings.Contains(reason, "not enabled") {
 		t.Fatalf("unselected compaction admitted: %q", reason)

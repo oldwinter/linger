@@ -13,6 +13,7 @@ import (
 )
 
 func TestResolveAgentAvatarPreservesCustomImageAndPerAgentFallback(t *testing.T) {
+	t.Parallel()
 	seeded := AvatarKeyFromSeed("actor_custom_fox_42")
 	parts := strings.Split(seeded, ":")
 	if len(parts) != 3 {
@@ -41,6 +42,7 @@ func TestResolveAgentAvatarPreservesCustomImageAndPerAgentFallback(t *testing.T)
 }
 
 func TestResolveAgentAvatarUpgradesLegacyAnimalsWhileRejectingWrites(t *testing.T) {
+	t.Parallel()
 	if IsValidAgentAvatarKey("figure:fox:356B70") {
 		t.Fatalf("expected legacy animal key to fail IsValidAgentAvatarKey")
 	}
@@ -60,6 +62,7 @@ func TestResolveAgentAvatarUpgradesLegacyAnimalsWhileRejectingWrites(t *testing.
 }
 
 func TestMediaFetchResolvesRelativeAvatarPathOverRelayWSS(t *testing.T) {
+	t.Parallel()
 	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
 	var gotPath string
 	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -100,6 +103,7 @@ func TestMediaFetchResolvesRelativeAvatarPathOverRelayWSS(t *testing.T) {
 }
 
 func TestOpsAgentsUpdateAvatarLiveAndDemo(t *testing.T) {
+	t.Parallel()
 	// 1. Demo mode updateAvatar updates avatar_key and image URL.
 	demoRT := startDemoOpsRuntime(t)
 

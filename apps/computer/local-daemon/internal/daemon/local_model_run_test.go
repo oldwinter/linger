@@ -45,6 +45,7 @@ func (r localModelOperationResolver) Resolve(ctx context.Context, command protoc
 // starts, with local_model_unavailable when the Agent Service accepts it and
 // model_unavailable otherwise, and the model stays offered.
 func TestPiRunFailsWhenItsLocalModelCannotLoad(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		features []string
@@ -141,6 +142,7 @@ func runPiRunWithUnloadableModel(t *testing.T, features []string, wantCode strin
 
 // Only a Pi Run that names a model asks the library.
 func TestEnsureLocalModelSkipsRunsWithoutAPiModel(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{}
 	d := &Daemon{localModels: library}
 	for _, tc := range []struct{ runtimeType, model string }{{"codex", localRunModel}, {"claude", localRunModel}, {"pi", ""}} {
@@ -160,6 +162,7 @@ func TestEnsureLocalModelSkipsRunsWithoutAPiModel(t *testing.T) {
 // and releases it once after the terminal event, preventing idle auto-unload
 // mid-run without leaking leases.
 func TestPiRunHoldsAndReleasesLocalModelUseLease(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -245,6 +248,7 @@ func TestPiRunHoldsAndReleasesLocalModelUseLease(t *testing.T) {
 }
 
 func TestPiRunEmitsLoadingLocalModelStatusBeforeEnsureLoaded(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		features     []string
@@ -376,6 +380,7 @@ func (r contextWindowResolver) Resolve(ctx context.Context, command protocol.Com
 }
 
 func TestResolveLocalModelContextWindowAndOffLockPiSync(t *testing.T) {
+	t.Parallel()
 	t.Run("prefers effective posture, preserves discovered when posture missing, falls back to nominal", func(t *testing.T) {
 		withEffective := &Daemon{localModels: &windowAwareLocalModels{
 			fakeLocalModels: &fakeLocalModels{},
@@ -577,6 +582,7 @@ func (f *fakeLocalModels) SupportsNativeJSONSchema(piModel string, streaming boo
 }
 
 func TestPiNativeSchemaDelegatesStreamingToLocalModels(t *testing.T) {
+	t.Parallel()
 	model := localmodels.NormalizeLocalPiModel(localRunModel)
 	d := &Daemon{localModels: &fakeLocalModels{
 		engines:          map[string]string{model: "polystrata"},
@@ -599,6 +605,7 @@ func (s *byokEngineSource) ByokEngineForModel(model string) string {
 }
 
 func TestResolveLocalPiEngineForByok(t *testing.T) {
+	t.Parallel()
 	source := &byokEngineSource{}
 	d := &Daemon{modelSource: source}
 	if d.resolveLocalPiEngine("pi", "localmodels-byok/demo") != "polystrata" ||
@@ -614,6 +621,7 @@ func TestResolveLocalPiEngineForByok(t *testing.T) {
 }
 
 func TestPiStandbyWakeInjectsManagedPiProfileBeforeStart(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -694,6 +702,7 @@ func TestPiStandbyWakeInjectsManagedPiProfileBeforeStart(t *testing.T) {
 }
 
 func TestPiStandbyWakeSurvivesAuthorityRevisionDriftAndNormalizesLegacySelector(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -780,6 +789,7 @@ func TestPiStandbyWakeSurvivesAuthorityRevisionDriftAndNormalizesLegacySelector(
 }
 
 func TestManagedPiDirForByokWorksWithoutLocalModelsKit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	if err := localmodels.SaveByokCredentials(stateDir, localmodels.ByokCredentials{
 		BaseURL:  "https://api.example.com",
@@ -834,6 +844,7 @@ func (f *fakeLocalModelPiSpecProvider) PiSpecForModel(piModel string) (localmode
 }
 
 func TestApplyLocalModelPiProfileResolvesQwen4ThinkingLevel(t *testing.T) {
+	t.Parallel()
 	const (
 		qwen4PiModel       = "localmodels-lib-qwen4-35b-a3b/Qwen4-35B-A3B"
 		nonThinkingPiModel = "localmodels-lib-lfm2-5-24b-a2b/LFM2.5-24B-A2B"
@@ -918,6 +929,7 @@ func (b *disconnectBlockingLocalModels) EnsureLoaded(ctx context.Context, piMode
 }
 
 func TestPiRunPreservesLocalModelFeaturesAcrossTransientDisconnect(t *testing.T) {
+	t.Parallel()
 	newStartStream := func(features []string, opID string) *fakeStream {
 		payload := mustJSON(map[string]any{
 			"kind": "run.start", "runtime": map[string]any{"type": "pi"},

@@ -80,38 +80,44 @@ type GardenExportResult struct {
 }
 
 type extraSecretRule struct {
-	name     string
-	severity string
-	pattern  *regexp.Regexp
+	name       string
+	severity   string
+	pattern    *regexp.Regexp
+	lowerHints []string
 }
 
 // extraSensitiveTextRules mirrors the free-text token patterns from
 // apps/node-services/src/sensitive-text.ts on top of agentpackage.ScanContent.
 var extraSensitiveTextRules = []extraSecretRule{
 	{
-		name:     "linger_context_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:mcp|cli)_ctx_[A-Za-z0-9_-]{32,}\b`),
+		name:       "linger_context_token",
+		severity:   "critical",
+		pattern:    regexp.MustCompile(`\b(?:mcp|cli)_ctx_[A-Za-z0-9_-]{32,}\b`),
+		lowerHints: []string{"mcp_ctx_", "cli_ctx_"},
 	},
 	{
-		name:     "playwright_extension_token",
-		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)\bPLAYWRIGHT_MCP_EXTENSION_TOKEN\s*=\s*["']?[A-Za-z0-9_-]{8,}["']?`),
+		name:       "playwright_extension_token",
+		severity:   "critical",
+		pattern:    regexp.MustCompile(`(?i)\bPLAYWRIGHT_MCP_EXTENSION_TOKEN\s*=\s*["']?[A-Za-z0-9_-]{8,}["']?`),
+		lowerHints: []string{"playwright_mcp_extension_token"},
 	},
 	{
-		name:     "http_cookie_header",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)(?:^|[\s;])(?:set-)?cookie\s*[:=]\s*[^\s"'\x60;]{12,}`),
+		name:       "http_cookie_header",
+		severity:   "high",
+		pattern:    regexp.MustCompile(`(?i)(?:^|[\s;])(?:set-)?cookie\s*[:=]\s*[^\s"'\x60;]{12,}`),
+		lowerHints: []string{"cookie"},
 	},
 	{
-		name:     "proxy_authorization_header",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)\bproxy-authorization\s*[:=]\s*[^\s"'\x60]{12,}`),
+		name:       "proxy_authorization_header",
+		severity:   "high",
+		pattern:    regexp.MustCompile(`(?i)\bproxy-authorization\s*[:=]\s*[^\s"'\x60]{12,}`),
+		lowerHints: []string{"proxy-authorization"},
 	},
 	{
-		name:     "inline_data_uri_secret_blob",
-		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)data:[^\s,;]+;base64,[A-Za-z0-9+/=_-]{64,}`),
+		name:       "inline_data_uri_secret_blob",
+		severity:   "high",
+		pattern:    regexp.MustCompile(`(?i)data:[^\s,;]+;base64,[A-Za-z0-9+/=_-]{64,}`),
+		lowerHints: []string{";base64,"},
 	},
 }
 
@@ -179,7 +185,20 @@ func ScanSecretsForGarden(file, content string) []SecretFinding {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	for idx, lineText := range lines {
 		lineNo := idx + 1
+		lowerLine := strings.ToLower(lineText)
 		for _, rule := range extraSensitiveTextRules {
+			if len(rule.lowerHints) > 0 {
+				hit := false
+				for _, h := range rule.lowerHints {
+					if strings.Contains(lowerLine, h) {
+						hit = true
+						break
+					}
+				}
+				if !hit {
+					continue
+				}
+			}
 			for _, match := range rule.pattern.FindAllStringIndex(lineText, -1) {
 				col := match[0] + 1
 				key := fmt.Sprintf("%s:%d:%d:%s", file, lineNo, col, rule.name)

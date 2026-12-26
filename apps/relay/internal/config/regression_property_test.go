@@ -24,6 +24,7 @@ import (
 // - relay-ed25519-identity-key-parsing-and-permissions
 
 func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T) {
+	t.Parallel()
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ecdsa key: %v", err)
@@ -33,6 +34,14 @@ func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T)
 		t.Fatalf("marshal ecdsa pkcs8: %v", err)
 	}
 	nonEdPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecPKCS8})
+	if _, err := parseEd25519PrivateKey(nonEdPEM); err == nil {
+		t.Fatalf("expected error on non-Ed25519 PKCS#8 PEM")
+	}
+	// Explicitly verify 86-char all-zero hex (43 bytes) is rejected rather than
+	// mis-decoded by base64.RawURLEncoding into a 64-byte all-zero key.
+	if _, err := parseEd25519PrivateKey([]byte(strings.Repeat("00", 43))); err == nil {
+		t.Fatalf("expected error for 86-char zero hex string")
+	}
 
 	rapid.Check(t, func(t *rapid.T) {
 		seed := rapid.SliceOfN(rapid.Byte(), ed25519.SeedSize, ed25519.SeedSize).Draw(t, "seed")
@@ -68,12 +77,9 @@ func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T)
 			}
 		}
 
-		// Empty/whitespace, non-Ed25519 PKCS#8, wrong byte lengths, and corrupted encodings must fail.
+		// Empty/whitespace and wrong byte lengths must fail.
 		if _, err := parseEd25519PrivateKey([]byte(wsLead + wsTrail)); err == nil {
 			t.Fatalf("expected error on empty/whitespace input")
-		}
-		if _, err := parseEd25519PrivateKey(nonEdPEM); err == nil {
-			t.Fatalf("expected error on non-Ed25519 PKCS#8 PEM")
 		}
 		badLen := rapid.IntRange(1, 80).Filter(func(n int) bool {
 			return n != ed25519.SeedSize && n != ed25519.PrivateKeySize
@@ -81,12 +87,6 @@ func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T)
 		badBytes := rapid.SliceOfN(rapid.Byte(), badLen, badLen).Draw(t, "badBytes")
 		if _, err := parseEd25519PrivateKey([]byte(hex.EncodeToString(badBytes))); err == nil {
 			t.Fatalf("expected error for wrong-length hex key (%d bytes)", badLen)
-		}
-
-		// Explicitly verify 86-char all-zero hex (43 bytes) is rejected rather than
-		// mis-decoded by base64.RawURLEncoding into a 64-byte all-zero key.
-		if _, err := parseEd25519PrivateKey([]byte(strings.Repeat("00", 43))); err == nil {
-			t.Fatalf("expected error for 86-char zero hex string")
 		}
 
 		// 64-byte raw Ed25519 private key with a corrupted public-key half must be rejected
@@ -116,6 +116,7 @@ func TestProperty_Ed25519IdentityKeyParsingAndTLSEnabled_d696855a7(t *testing.T)
 }
 
 func TestProperty_LoadIdentityKeyFilePermissionsAndBounds_d696855a7(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix permission checks apply on non-Windows OSes")
 	}

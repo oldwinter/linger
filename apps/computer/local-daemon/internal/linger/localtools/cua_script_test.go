@@ -15,6 +15,7 @@ import (
 )
 
 func TestScriptArgumentsBoundTheScript(t *testing.T) {
+	t.Parallel()
 	arguments := map[string]any{"script": "return 1;"}
 	if err := scriptArguments(context.Background(), arguments, "", 0, 0); err != nil || arguments["timeout_ms"] != float64(scriptTimeoutMs) {
 		t.Fatalf("default: %v %v", err, arguments)
@@ -47,6 +48,7 @@ func TestScriptArgumentsBoundTheScript(t *testing.T) {
 }
 
 func TestScriptArgumentsReadASkillScriptWithArgs(t *testing.T) {
+	t.Parallel()
 	skill := t.TempDir()
 	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: s\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -88,6 +90,7 @@ func TestScriptArgumentsReadASkillScriptWithArgs(t *testing.T) {
 }
 
 func TestCompactScriptResultKeepsTheReturnValueWithoutImages(t *testing.T) {
+	t.Parallel()
 	var calls []string
 	for i := 1; i <= 30; i++ {
 		calls = append(calls, fmt.Sprintf("  %d. line %d click ok (5 ms)", i, i))
@@ -123,6 +126,7 @@ func TestCompactScriptResultKeepsTheReturnValueWithoutImages(t *testing.T) {
 }
 
 func TestWithoutStructuredKeepsTheText(t *testing.T) {
+	t.Parallel()
 	raw := json.RawMessage(`{"content":[{"type":"text","text":"- [0] AXWindow"}],"structuredContent":{"tree_markdown":"- [0] AXWindow","capture_id":"c1"}}`)
 	got := string(withoutStructured(raw))
 	if strings.Contains(got, "structuredContent") || !strings.Contains(got, `"text":"- [0] AXWindow"`) {

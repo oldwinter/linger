@@ -31,6 +31,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:timers/promises", () => ({
+  setTimeout: async (
+    _ms?: number,
+    value?: unknown,
+    options?: { signal?: AbortSignal },
+  ) => {
+    options?.signal?.throwIfAborted();
+    return value;
+  },
+}));
 import {
   postgresProgram,
   prepareNativeDatabase,

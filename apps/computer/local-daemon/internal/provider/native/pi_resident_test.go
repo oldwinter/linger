@@ -53,7 +53,7 @@ func piEnableResidency(t *testing.T, limit int) {
 
 func piNewResidentHome(t *testing.T, extra map[string]string) *piResidentHome {
 	t.Helper()
-	piEnableResidency(t, DefaultResidentCap)
+	ensureResidentCapAtLeast(t, piResidents, DefaultResidentCap)
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func piAwaitGone(t *testing.T, proc *piProcess) {
 func TestPiResidentReuseAcrossTurns(t *testing.T) {
 	// The fake hangs at exit, so the stop's stdin-close wait expires. Restore
 	// the wait only after the resident stop in the home's cleanup.
-	shortenForTest(t, &piExitWait, 200*time.Millisecond)
+	shortenForTest(t, &piExitWait, 80*time.Millisecond)
 	h := piNewResidentHome(t, map[string]string{piResidentExitHangEnv: "1"})
 	proc := h.createParked("reuse-session", RunSpec{})
 	if piProcessGone(proc.pid) {
@@ -181,6 +181,7 @@ func TestPiResidentReuseAcrossTurns(t *testing.T) {
 
 // Scenario 57.
 func TestPiResidentRespawnsOnShapeMismatch(t *testing.T) {
+	piEnableResidency(t, 32)
 	extension := filepath.Join(t.TempDir(), "mcp-extension.js")
 	if err := os.WriteFile(extension, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -217,17 +218,19 @@ func TestPiResidentRespawnsOnShapeMismatch(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := piNewResidentHome(t, map[string]string{"PI_CODING_AGENT_DIR": filepath.Join(t.TempDir(), "agent")})
 			h.profile.ManagedMCPExtension = extension
 			write(t, filepath.Join(h.dir, ".agents", "skills", "s", "SKILL.md"), "first")
 			write(t, filepath.Join(h.dir, ".pi", "settings.json"), `{"a":1}`)
 			write(t, filepath.Join(h.profile.Env["PI_CODING_AGENT_DIR"], "settings.json"), `{"a":1}`)
-			old := h.createParked("shape-session", tc.first)
+			sid := "shape-" + strings.ReplaceAll(name, " ", "-")
+			old := h.createParked(sid, tc.first)
 			if tc.change != nil {
 				tc.change(t, h)
 			}
 			second := tc.second
-			second.ResumeID = "shape-session"
+			second.ResumeID = sid
 			if _, outcome := h.turn("again", second); outcome.Status != statusCompleted {
 				t.Fatalf("second turn = %+v", outcome)
 			}
@@ -241,6 +244,7 @@ func TestPiResidentRespawnsOnShapeMismatch(t *testing.T) {
 
 // Scenario 58.
 func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
+	piEnableResidency(t, 32)
 	for _, tc := range []struct {
 		name, prompt, status, failureCode string
 		contextWindow                     int
@@ -255,18 +259,21 @@ func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
 		{"streaming", "streaming", statusCompleted, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := piNewResidentHome(t, nil)
-			_, outcome := h.turn(tc.prompt, RunSpec{AssignSessionID: "unclean", ContextWindow: tc.contextWindow})
+			sid := "unclean-" + tc.name
+			_, outcome := h.turn(tc.prompt, RunSpec{AssignSessionID: sid, ContextWindow: tc.contextWindow})
 			if outcome.Status != tc.status || outcome.FailureCode != tc.failureCode || !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
 				t.Fatalf("outcome = %+v", outcome)
 			}
-			if _, _, ok := residentEntryOf(piResidents, h.sessionDir("unclean")); ok {
+			if _, _, ok := residentEntryOf(piResidents, h.sessionDir(sid)); ok {
 				t.Fatal("unclean turn parked")
 			}
-			h.assertLockFree("unclean")
+			h.assertLockFree(sid)
 		})
 	}
 	t.Run("reused_turn_applies_context_window_to_length", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name          string
 			contextWindow int
@@ -276,15 +283,18 @@ func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
 			{"context_ceiling", 5, "context_too_long"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				h := piNewResidentHome(t, nil)
-				h.createParked("reuse-length", RunSpec{ContextWindow: tc.contextWindow})
-				_, outcome := h.turn("length", RunSpec{ResumeID: "reuse-length", ContextWindow: tc.contextWindow})
-				if outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode || !outcome.ExitConfirmed || h.parked("reuse-length") != nil {
+				sid := "reuse-length-" + tc.name
+				h.createParked(sid, RunSpec{ContextWindow: tc.contextWindow})
+				_, outcome := h.turn("length", RunSpec{ResumeID: sid, ContextWindow: tc.contextWindow})
+				if outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode || !outcome.ExitConfirmed || h.parked(sid) != nil {
 					t.Fatalf("outcome = %+v", outcome)
 				}
 			})
 		}
 		t.Run("live_get_state_overrides_stale_spec_window_on_reuse", func(t *testing.T) {
+			t.Parallel()
 			h := piNewResidentHome(t, map[string]string{"PI_FAKE_CONTEXT_WINDOW": "16384"})
 			h.createParked("reuse-live-window", RunSpec{ContextWindow: 200000})
 			_, outcome := h.turn("length_overflow", RunSpec{ResumeID: "reuse-live-window", ContextWindow: 200000})
@@ -295,19 +305,21 @@ func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
 		})
 	})
 	t.Run("timeout", func(t *testing.T) {
+		t.Parallel()
 		h := piNewResidentHome(t, nil)
-		if _, outcome := h.turn("hold", RunSpec{AssignSessionID: "unclean", Budget: 300 * time.Millisecond}); outcome.Status != statusTimeout {
+		if _, outcome := h.turn("hold", RunSpec{AssignSessionID: "unclean-timeout", Budget: 120 * time.Millisecond}); outcome.Status != statusTimeout {
 			t.Fatalf("outcome = %+v", outcome)
 		}
-		if h.parked("unclean") != nil {
+		if h.parked("unclean-timeout") != nil {
 			t.Fatal("timed out turn parked")
 		}
 	})
 	t.Run("cancel", func(t *testing.T) {
+		t.Parallel()
 		h := piNewResidentHome(t, nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		run := h.start(ctx, "hold", RunSpec{AssignSessionID: "unclean"})
+		run := h.start(ctx, "hold", RunSpec{AssignSessionID: "unclean-cancel"})
 		piWaitRunning(t, run)
 		cancel()
 		if _, outcome := piCollect(t, run); outcome.Status != piStatusCancelled {
@@ -846,6 +858,7 @@ func TestPiContextWindowSamePlateauChangeRespawnsResident(t *testing.T) {
 }
 
 func TestPiSteerDrainsConsumedAndSettledOnCloseAndCancel(t *testing.T) {
+	piEnableResidency(t, 16)
 	runCase := func(t *testing.T, mode string) {
 		t.Helper()
 		for i := range 50 {
@@ -950,17 +963,19 @@ func TestPiSteerDrainsConsumedAndSettledOnCloseAndCancel(t *testing.T) {
 		}
 	}
 
-	t.Run("consumed_and_closed", func(t *testing.T) { runCase(t, "consumed_and_closed") })
-	t.Run("settled_and_closed", func(t *testing.T) { runCase(t, "settled_and_closed") })
-	t.Run("consumed_and_canceled", func(t *testing.T) { runCase(t, "consumed_and_canceled") })
-	t.Run("settled_and_canceled", func(t *testing.T) { runCase(t, "settled_and_canceled") })
+	t.Run("consumed_and_closed", func(t *testing.T) { t.Parallel(); runCase(t, "consumed_and_closed") })
+	t.Run("settled_and_closed", func(t *testing.T) { t.Parallel(); runCase(t, "settled_and_closed") })
+	t.Run("consumed_and_canceled", func(t *testing.T) { t.Parallel(); runCase(t, "consumed_and_canceled") })
+	t.Run("settled_and_canceled", func(t *testing.T) { t.Parallel(); runCase(t, "settled_and_canceled") })
 }
 
 func TestPiResidentUserStop(t *testing.T) {
+	piEnableResidency(t, 32)
 	for _, mode := range []string{"model", "streaming_reply", "first_turn", "generic_cancel", "tool", "clear_failed", "queued", "missing_settle", "settle_only", "busy", "missing_idle", "released"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			h := piNewResidentHome(t, nil)
-			const id = "stop-session"
+			id := "stop-session-" + mode
 			spec := RunSpec{ResumeID: id}
 			if mode == "first_turn" {
 				spec = RunSpec{AssignSessionID: id}

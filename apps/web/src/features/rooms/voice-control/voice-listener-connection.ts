@@ -47,6 +47,7 @@ import {
   openVoiceMicrophone,
   publishVoiceMicrophone,
 } from "./voice-media-connection";
+import { loadLivekitClient } from "./livekit-loader";
 import { voicePollRetryDelay } from "./voice-poll-retry";
 import { tryAcquireVoicePublisherLease } from "./voice-publisher-lease";
 import { releaseVoiceSession } from "./voice-session-release";
@@ -129,7 +130,7 @@ export async function connectVoiceListener(
     connection.setConnectingPhase("microphone");
     connection.setListenerStatus("enabling");
     controller.signal.throwIfAborted();
-    const livekit = await import("livekit-client");
+    const livekit = await loadLivekitClient();
     controller.signal.throwIfAborted();
     // Opening the microphone does not depend on the Room, VoiceSession or
     // publisher credential. Start it now so the device is ready when the

@@ -24,6 +24,7 @@ func antigravityTestIdentity() RuntimeHomeIdentity {
 }
 
 func TestAntigravityOAuthFilesAndMarkers(t *testing.T) {
+	t.Parallel()
 	want := []string{
 		"antigravity-oauth-token",
 		"antigravity-oauth-token-unified",
@@ -45,6 +46,7 @@ func TestAntigravityOAuthFilesAndMarkers(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeSeedsAndPreservesRefreshedToken(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -176,6 +178,7 @@ func TestAntigravityRuntimeHomeSeedsAndPreservesRefreshedToken(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomePreservesResidentAcrossSameAccountOAuthRefresh(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -258,6 +261,7 @@ func TestAntigravityRuntimeHomePreservesResidentAcrossSameAccountOAuthRefresh(t 
 }
 
 func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -308,6 +312,7 @@ func TestAntigravityRuntimeHomeAbortsWithoutMutatingWhenRetireFails(t *testing.T
 }
 
 func TestAntigravityRuntimeHomeSyncsSettingsChangesAndDeletions(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -393,6 +398,7 @@ func TestAntigravityRuntimeHomeSyncsSettingsChangesAndDeletions(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeWorksWithoutUserGeminiDir(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	env := map[string]string{"USERPROFILE": userHome}
@@ -419,6 +425,7 @@ func TestAntigravityRuntimeHomeWorksWithoutUserGeminiDir(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeEmptySourceTokenDoesNotChurn(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -467,6 +474,7 @@ func TestAntigravityRuntimeHomeEmptySourceTokenDoesNotChurn(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeRejectsUnsafePathsAndSeedFiles(t *testing.T) {
+	t.Parallel()
 	t.Run("oversized_seed_file", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "runtime-homes")
 		userHome := t.TempDir()
@@ -573,6 +581,7 @@ func TestAntigravityRuntimeHomeRejectsUnsafePathsAndSeedFiles(t *testing.T) {
 }
 
 func TestAntigravityUserAppDataDir(t *testing.T) {
+	t.Parallel()
 	home := filepath.Join(t.TempDir(), "user-home")
 	userProfile := filepath.Join(t.TempDir(), "user-profile")
 
@@ -597,6 +606,7 @@ func TestAntigravityUserAppDataDir(t *testing.T) {
 }
 
 func TestSeedAntigravityAppDataDir(t *testing.T) {
+	t.Parallel()
 	t.Run("copies_present_and_skips_missing", func(t *testing.T) {
 		userHome := t.TempDir()
 		sourceDir := AntigravityUserAppDataDir(map[string]string{"HOME": userHome})
@@ -661,6 +671,7 @@ func TestSeedAntigravityAppDataDir(t *testing.T) {
 }
 
 func TestAntigravityAuthFingerprint(t *testing.T) {
+	t.Parallel()
 	if got := AntigravityAuthFingerprint(map[string]string{}); got != "" {
 		t.Fatalf("empty env fingerprint = %q, want empty", got)
 	}
@@ -789,6 +800,7 @@ func TestReconcileAntigravitySettingsStripsAutoApproveMCPAndHookKeys(t *testing.
 var uuidv4Pattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func TestAntigravityRuntimeHomeEnsuresAndPreservesInstallationID(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "runtime-homes")
 	userHome := t.TempDir()
 	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
@@ -886,6 +898,7 @@ func TestAntigravityRuntimeHomeEnsuresAndPreservesInstallationID(t *testing.T) {
 }
 
 func TestAntigravityRuntimeHomeReportsUnwritableInstallationID(t *testing.T) {
+	t.Parallel()
 	t.Run("directory_rejected_with_failure_code", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "runtime-homes")
 		userHome := t.TempDir()

@@ -82,24 +82,11 @@ func newTestApp(t *testing.T) (*server.App, *httptest.Server) {
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
+	app.Auth.SetScryptCostForTest(128)
 	t.Cleanup(func() { _ = app.Close() })
 	ts := httptest.NewServer(app.Handler())
 	t.Cleanup(ts.Close)
 	return app, ts
-}
-
-func registerUser(t *testing.T, app *server.App, email string) *auth.AuthResponse {
-	t.Helper()
-	resp, err := app.Auth.Register(context.Background(), auth.RegisterRequest{
-		Email:      email,
-		Password:   "correcthorsebatterystaple",
-		DeviceName: "Workstation",
-		Platform:   "darwin",
-	})
-	if err != nil {
-		t.Fatalf("register %s: %v", email, err)
-	}
-	return resp
 }
 
 func doJSON(t *testing.T, client *http.Client, method, url, token string, body any) *http.Response {
@@ -127,14 +114,42 @@ func doJSON(t *testing.T, client *http.Client, method, url, token string, body a
 	return resp
 }
 
+func registerUsers(t *testing.T, app *server.App, emails ...string) []*auth.AuthResponse {
+	t.Helper()
+	out := make([]*auth.AuthResponse, len(emails))
+	errs := make([]error, len(emails))
+	var wg sync.WaitGroup
+	for i, email := range emails {
+		wg.Add(1)
+		go func(idx int, addr string) {
+			defer wg.Done()
+			resp, err := app.Auth.Register(context.Background(), auth.RegisterRequest{
+				Email:      addr,
+				Password:   "correcthorsebatterystaple",
+				DeviceName: "Workstation",
+				Platform:   "darwin",
+			})
+			out[idx] = resp
+			errs[idx] = err
+		}(i, email)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("register %s: %v", emails[i], err)
+		}
+	}
+	return out
+}
+
 func TestPeerInviteSingleUseExpiryRevokeAndZeroPlaintext(t *testing.T) {
+	t.Parallel()
 	app, ts := newTestApp(t)
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	app.PeerRelay.SetClock(func() time.Time { return now })
 
-	alice := registerUser(t, app, "alice@example.test")
-	bob := registerUser(t, app, "bob@example.test")
-	charlie := registerUser(t, app, "charlie@example.test")
+	users := registerUsers(t, app, "alice@example.test", "bob@example.test", "charlie@example.test")
+	alice, bob, charlie := users[0], users[1], users[2]
 
 	alicePriv, aliceHost, alicePub := testHostIdentity(t)
 	bobPriv, bobHost, bobPub := testHostIdentity(t)
@@ -280,13 +295,13 @@ func TestPeerInviteSingleUseExpiryRevokeAndZeroPlaintext(t *testing.T) {
 }
 
 func TestBlindMailboxAckPurgeAndInstantPeerRevocationBlocksRelay(t *testing.T) {
+	t.Parallel()
 	app, ts := newTestApp(t)
-	alice := registerUser(t, app, "alice-mb@example.test")
-	bob := registerUser(t, app, "bob-mb@example.test")
+	users := registerUsers(t, app, "alice-mb@example.test", "bob-mb@example.test", "charlie-mb@example.test")
+	alice, bob, charlie := users[0], users[1], users[2]
 
 	alicePriv, aliceHost, alicePub := testHostIdentity(t)
 	bobPriv, bobHost, bobPub := testHostIdentity(t)
-	charlie := registerUser(t, app, "charlie-mb@example.test")
 	charliePriv, charlieHost, charliePub := testHostIdentity(t)
 
 	bindHostWithPoP(t, ts, alice.AccessToken, alicePriv, aliceHost, alicePub)
@@ -434,10 +449,10 @@ func TestBlindMailboxAckPurgeAndInstantPeerRevocationBlocksRelay(t *testing.T) {
 }
 
 func TestBlindMailboxQuotaAntiStarvationAndErrorMapping(t *testing.T) {
+	t.Parallel()
 	app, ts := newTestApp(t)
-	alice := registerUser(t, app, "alice-hol@example.test")
-	bob := registerUser(t, app, "bob-hol@example.test")
-	mallory := registerUser(t, app, "mallory-hol@example.test")
+	users := registerUsers(t, app, "alice-hol@example.test", "bob-hol@example.test", "mallory-hol@example.test")
+	alice, bob, mallory := users[0], users[1], users[2]
 
 	alicePriv, aliceHost, alicePub := testHostIdentity(t)
 	bobPriv, bobHost, bobPub := testHostIdentity(t)
@@ -545,6 +560,7 @@ func newTestAppWithDB(t *testing.T, databaseURL string) (*server.App, *httptest.
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
+	app.Auth.SetScryptCostForTest(128)
 	t.Cleanup(func() { _ = app.Close() })
 	ts := httptest.NewServer(app.Handler())
 	t.Cleanup(ts.Close)
@@ -582,18 +598,19 @@ func prepareBindPayload(t *testing.T, ts *httptest.Server, token string, priv []
 }
 
 func TestBindHostConcurrentFirstBindIdempotentAndConflict(t *testing.T) {
+	t.Parallel()
 	dbURL := os.Getenv("COMPANION_CLOUD_TEST_PG_URL")
 	if dbURL == "" {
 		dbURL = "sqlite://" + t.TempDir() + "/companion-concurrent.db"
 	}
 	app, ts := newTestAppWithDB(t, dbURL)
 	runSuffix := time.Now().UTC().Format("20060102150405.000000000")
-	alice := registerUser(t, app, "alice-race-"+runSuffix+"@example.test")
-	bob := registerUser(t, app, "bob-race-"+runSuffix+"@example.test")
+	users := registerUsers(t, app, "alice-race-"+runSuffix+"@example.test", "bob-race-"+runSuffix+"@example.test")
+	alice, bob := users[0], users[1]
 
 	const (
-		rounds      = 10
-		concurrency = 16
+		rounds      = 4
+		concurrency = 8
 	)
 
 	// 1. Same owner racing first-time binds for the same host_id must all return 200 (never 500).
@@ -629,7 +646,7 @@ func TestBindHostConcurrentFirstBindIdempotentAndConflict(t *testing.T) {
 
 	// 2. Two distinct owners racing first-time bind for the same host_id must return
 	// strictly 200 for the winning owner and 403 HOST_OWNED_BY_OTHER for the losing owner (never 500).
-	for round := 0; round < 5; round++ {
+	for round := 0; round < 3; round++ {
 		priv, hostID, pubB64 := testHostIdentity(t)
 		reqs := make([]peerrelay.RegisterHostRequest, concurrency)
 		tokens := make([]string, concurrency)

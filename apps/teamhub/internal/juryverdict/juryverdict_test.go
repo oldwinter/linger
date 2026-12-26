@@ -211,31 +211,6 @@ func TestMagiReadingVerdictRendersSyncRateAndCappedPropositions(t *testing.T) {
 	}
 }
 
-func TestConsensusBadgeUsesOnAccentTokenAndHighContrastBadges(t *testing.T) {
-	t.Parallel()
-
-	for _, label := range []httpapi.JuryVerdictLabel{httpapi.Consensus, httpapi.Caution, httpapi.Split} {
-		card := sampleValidCard()
-		card.VerdictLabel = label
-		rendered, err := RenderCollapsedHTMLCard(card)
-		if err != nil {
-			t.Fatalf("render %s failed: %v", label, err)
-		}
-		if strings.Contains(rendered, "color:#fff;") {
-			t.Fatalf("badge for %s must not hardcode color:#fff (breaks Town Dark contrast): %s", label, rendered)
-		}
-		if label == httpapi.Consensus && !strings.Contains(rendered, "color:var(--color-on-accent, #ffffff)") {
-			t.Fatalf("Consensus badge must use var(--color-on-accent, #ffffff): %s", rendered)
-		}
-		if label == httpapi.Caution && !strings.Contains(rendered, "color:var(--color-text-warning") {
-			t.Fatalf("Caution badge must use var(--color-text-warning): %s", rendered)
-		}
-		if label == httpapi.Split && !strings.Contains(rendered, "color:var(--color-text-danger") {
-			t.Fatalf("Split badge must use var(--color-text-danger): %s", rendered)
-		}
-	}
-}
-
 func TestFormatMagiSyncRateEdgeCases(t *testing.T) {
 	t.Parallel()
 

@@ -25,6 +25,7 @@ import (
 )
 
 func TestHerdrCoreHotRediscoveryAndStatusFields(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
 	var available atomic.Bool
@@ -101,6 +102,7 @@ func TestHerdrCoreHotRediscoveryAndStatusFields(t *testing.T) {
 }
 
 func TestHerdrCoreSessionRepairOwnerOnlyAndGuards(t *testing.T) {
+	t.Parallel()
 	srv := newFakeHerdrCoreServer(t)
 	now := time.Date(2026, 12, 25, 14, 30, 0, 0, time.UTC)
 	hostIsGUI := false
@@ -185,6 +187,7 @@ func TestHerdrCoreSessionRepairOwnerOnlyAndGuards(t *testing.T) {
 }
 
 func TestHerdrCoreRunTranslatesPTYExhausted(t *testing.T) {
+	t.Parallel()
 	stub := &ptyExhaustedStubClient{}
 	d := &Daemon{
 		herdrCore: stub,
@@ -240,6 +243,7 @@ func (*ptyExhaustedStubClient) TerminalRun(context.Context, herdrcore.TerminalRu
 }
 
 func TestHerdrCoreStreamOver512KiBClientCreditRegressionLock(t *testing.T) {
+	t.Parallel()
 	const (
 		windowBytes = 512 * 1024
 		totalChunks = 80
@@ -514,6 +518,7 @@ func (s *slowHealthStubClient) TerminalRead(ctx context.Context, _ herdrcore.Ter
 }
 
 func TestHerdrCoreSnapshotBudgetAndCachePruningAndStatusParity(t *testing.T) {
+	t.Parallel()
 	// P1-7: 11 slow terminals with 500ms reads must complete within a tight 250ms total budget.
 	slowTerms := make([]herdrcore.Terminal, 11)
 	for i := range slowTerms {
@@ -613,6 +618,7 @@ func TestHerdrCoreSnapshotBudgetAndCachePruningAndStatusParity(t *testing.T) {
 }
 
 func TestHerdrCoreWatcherRediscoversDeadCachedSocketWithoutStatusCall(t *testing.T) {
+	t.Parallel()
 	// P2-5: Watcher starting on a cached dead socket A must evict A by identity
 	// on subscribe failure and rediscover socket B via shared discovery without
 	// waiting for an external /status call.

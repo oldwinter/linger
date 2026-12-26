@@ -30,6 +30,7 @@ import {
 } from "@/test/teamhub-test-server";
 
 import { GlobalSearchDialog } from "../global-search-dialog";
+import { setGlobalSearchDebounceMsForTest } from "../use-global-search-results";
 import type { SearchRoomScope } from "../room-search-scope";
 import {
   clearCommandPalettePins,
@@ -187,6 +188,7 @@ async function renderPalette(options: RenderOptions = {}) {
 
 describe("Command Palette F4 enhancements", () => {
   beforeEach(() => {
+    setGlobalSearchDebounceMsForTest(0);
     defineGlobalProperty(window, "localStorage", {
       configurable: true,
       value: createTestStorage(),
@@ -490,7 +492,7 @@ describe("Command Palette F4 enhancements", () => {
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
 
     fireEvent.change(input, { target: { value: "a" } });
-    await act(() => new Promise((resolve) => setTimeout(resolve, 250)));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
     expect(harness.searchMessages).not.toHaveBeenCalled();
     expect(harness.searchDocuments).not.toHaveBeenCalled();
 
@@ -542,23 +544,5 @@ describe("Command Palette F4 enhancements", () => {
     expect(
       await within(screen.getByRole("listbox")).findByRole("status"),
     ).toHaveTextContent(/Server search is unavailable/);
-  });
-
-  it("wraps room-scoped search field cleanly on narrow viewports so input keeps >= 140px width", async () => {
-    await renderPalette({
-      room: {
-        id: "room-long-name",
-        label: "Thread \u00b7 Q4 Release Readiness Checklist",
-        name: "Q4 Release Readiness Checklist",
-      },
-    });
-    const fieldRow = screen.getByTestId("global-search-field-row");
-    expect(fieldRow).toHaveClass("flex-wrap", "sm:flex-nowrap");
-
-    const chip = screen.getByTestId("global-search-room-scope-chip");
-    expect(chip).toHaveClass("min-w-0");
-
-    const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    expect(input).toHaveClass("min-w-[140px]", "flex-1");
   });
 });

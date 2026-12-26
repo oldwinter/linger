@@ -18,6 +18,7 @@ import (
 )
 
 func TestUserChromeBrowserUsesExtensionAndKeepsTokenInEnvironment(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +66,7 @@ func newConnectionManager(t *testing.T) *Manager {
 }
 
 func TestBrowserConnectionIsPrivatePerOwnerAndNeverReported(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	token := strings.Repeat("A", 43)
 	connection := &browserConnection{TenantID: "tenant", OwnerActorID: "owner", Profile: "Default", Token: token, State: browserConnected, ConfiguredAt: time.Now().UTC()}
@@ -103,6 +105,7 @@ func TestBrowserConnectionIsPrivatePerOwnerAndNeverReported(t *testing.T) {
 }
 
 func TestBrowserConnectionRejectsMalformedTokensWithoutStoring(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	for _, token := range []string{"", "short", "PLAYWRIGHT_MCP_EXTENSION_TOKEN=" + strings.Repeat("A", 43), "$(touch /tmp/x)" + strings.Repeat("A", 30)} {
 		_, err := m.BrowserConnection(t.Context(), "tenant", "owner", "configure", "", token)
@@ -174,6 +177,7 @@ func TestBusyChromeProfileWaitsOutsideTheActionJournal(t *testing.T) {
 }
 
 func TestRejectedTokenFailsLaterCallsAtOnce(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	op := &operation{manager: m, label: "linger-test", userChrome: &browserConnection{Profile: "Default"}}
 	op.userChromeRejected.Store(true)
@@ -186,6 +190,7 @@ func TestRejectedTokenFailsLaterCallsAtOnce(t *testing.T) {
 }
 
 func TestChromeProfileReleaseIsIdempotent(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	release, err := m.acquireChromeProfile(t.Context(), "Default")
 	if err != nil {
@@ -247,6 +252,7 @@ func TestBrowserConfigureWaitsForNoTaskOnTheProfile(t *testing.T) {
 }
 
 func TestBrowserToolsNameTheirChrome(t *testing.T) {
+	t.Parallel()
 	catalog := []tool{{Name: "browser_navigate", Description: "Navigate."}, {Name: "browser_tabs", Description: "Tabs."}, {Name: "browser_click", Description: "Click."}}
 	isolated := describeBrowserMode(append([]tool(nil), catalog...), false, false, true)
 	if !strings.Contains(isolated[0].Description, "teamhub browser connect") || !strings.Contains(isolated[0].Description, "never ask them to relaunch Chrome") || isolated[2].Description != "Click." {
@@ -269,6 +275,7 @@ func TestBrowserToolsNameTheirChrome(t *testing.T) {
 // An Operation on the Agent profile switches to the owner's Chrome once they
 // connect it, instead of keeping the profile without their sign-ins.
 func TestAgentProfileOperationPicksUpConnection(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	op := &operation{manager: m, spec: provider.OperationSpec{TenantID: "tenant", OwnerActorID: "owner"}}
 	if chrome, err := op.resolveUserChrome(t.Context()); chrome != nil || err != nil {
@@ -283,6 +290,7 @@ func TestAgentProfileOperationPicksUpConnection(t *testing.T) {
 }
 
 func TestBrowserCallPicksUpEverydayChromeConnection(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	op := &operation{manager: m, spec: provider.OperationSpec{TenantID: "tenant", OwnerActorID: "owner"}, chromeRequired: true}
 	// Without a connection the call fails at once with the card guidance,
@@ -303,6 +311,7 @@ func TestBrowserCallPicksUpEverydayChromeConnection(t *testing.T) {
 // owner connects again, even with the same token; then it drops the old relay,
 // frees the profile and uses the new connection.
 func TestRejectedConnectionRecoversAfterReconnect(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	stale := &browserConnection{TenantID: "tenant", OwnerActorID: "owner", Profile: "Default", Token: strings.Repeat("A", 43), State: browserTokenInvalid, ConfiguredAt: time.Now().UTC()}
 	if err := m.storeBrowserConnection(stale); err != nil {
@@ -336,6 +345,7 @@ func TestRejectedConnectionRecoversAfterReconnect(t *testing.T) {
 }
 
 func TestChildEnvironmentKeepsWindowsFolders(t *testing.T) {
+	t.Parallel()
 	env := childEnvironment(map[string]string{"PATH": "/bin", "LOCALAPPDATA": `C:\Users\u\AppData\Local`, "NODE_OPTIONS": "--inspect", "GATEWAY_TOKEN": "secret"})
 	joined := strings.Join(env, "\n")
 	if !strings.Contains(joined, "LOCALAPPDATA=") || strings.Contains(joined, "NODE_OPTIONS") || strings.Contains(joined, "secret") {
@@ -344,6 +354,7 @@ func TestChildEnvironmentKeepsWindowsFolders(t *testing.T) {
 }
 
 func TestBrowserToolsBindWithoutDesktopDriver(t *testing.T) {
+	t.Parallel()
 	if !nativeDesktop() {
 		t.Skip("native desktops only")
 	}
@@ -386,6 +397,7 @@ func TestBrowserToolsBindWithoutDesktopDriver(t *testing.T) {
 }
 
 func TestUnusableSavedConnectionFailsOnlyBrowserCalls(t *testing.T) {
+	t.Parallel()
 	if !nativeDesktop() || runtime.GOOS == "linux" {
 		t.Skip("everyday Chrome is connected on macOS and Windows only")
 	}
@@ -595,6 +607,7 @@ func fakeEverydayChrome(t *testing.T) string {
 }
 
 func TestUnconfirmedEverydayChromeStartStaysWithItsTask(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	// A failed executable launch is reported as unconfirmed cleanup.
 	m.options.NodePath, m.options.PlaywrightEntry = filepath.Join(t.TempDir(), "missing-node"), fixtureEntry(t)
@@ -631,6 +644,7 @@ func TestUnconfirmedEverydayChromeStartStaysWithItsTask(t *testing.T) {
 // reconnect does, takes it out of the shared table, so the next task can
 // register and reuse a new one.
 func TestDroppedEverydayChromeSessionLeavesTheSharedTable(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -678,6 +692,7 @@ func TestDroppedEverydayChromeSessionLeavesTheSharedTable(t *testing.T) {
 // An idle session whose stop is unconfirmed when it expires stays with the
 // Manager, so cleanup retries and the daemon stop reach it again.
 func TestExpiredEverydayChromeWithUnconfirmedStopStaysForRetries(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	m.options.NodePath, m.options.PlaywrightEntry = filepath.Join(t.TempDir(), "missing-node"), fixtureEntry(t)
 	m.env = []string{fakeEverydayChrome(t)}
@@ -708,6 +723,7 @@ func TestExpiredEverydayChromeWithUnconfirmedStopStaysForRetries(t *testing.T) {
 }
 
 func TestBrowserCallNotRunNamesACallThatNeverReachedChrome(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		err  error
 		want string
@@ -822,6 +838,7 @@ func TestFailedCleanupPassesTheChromeProfileOn(t *testing.T) {
 // Playwright child, its only sender, has stopped: input must not stay blocked
 // for every later task.
 func TestUserChromeUnknownActionSettlesWhenTheTaskStops(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	journal, err := m.namedJournal(chromeProfileJournal("Default"))
 	if err != nil {
@@ -851,6 +868,7 @@ func TestUserChromeUnknownActionSettlesWhenTheTaskStops(t *testing.T) {
 // A Live session whose cleanup is unconfirmed leaves the table anyway; its
 // Operation stays for cleanup retries.
 func TestLiveSessionWithFailedCleanupLeavesTheTable(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	key := "tenant\x00owner\x00agent\x00voice-1"
 	live := liveSessionOnProfile(t, m, key, "Default")
@@ -867,6 +885,7 @@ func TestLiveSessionWithFailedCleanupLeavesTheTable(t *testing.T) {
 
 // A Live call waiting behind another gives up with its caller.
 func TestLiveCallStopsWaitingWithItsCaller(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	if !m.tryLockLive() {
 		t.Fatal("the Live slot was taken")
@@ -884,6 +903,7 @@ func fileAccessPrefs(value string) string {
 }
 
 func TestExtensionFileAccessPreference(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name  string
 		prefs map[string]string
@@ -912,6 +932,7 @@ func TestExtensionFileAccessPreference(t *testing.T) {
 }
 
 func TestFileUploadReportsExtensionWithoutFileAccess(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("the everyday Chrome is connected on macOS and Windows")
 	}
@@ -932,6 +953,7 @@ func TestFileUploadReportsExtensionWithoutFileAccess(t *testing.T) {
 }
 
 func TestToolGuidesCoverEverydayChromeConnection(t *testing.T) {
+	t.Parallel()
 	for name, guide := range map[string]string{"macOS": MacToolGuide, "Windows": WindowsToolGuide} {
 		for _, want := range []string{
 			"teamhub browser connect",
@@ -955,6 +977,7 @@ func TestToolGuidesCoverEverydayChromeConnection(t *testing.T) {
 }
 
 func TestToolGuidesStayLeanWithoutPlaybookDuplication(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{
 		"computer.ui_exec",
 		"ui.window",
@@ -1000,6 +1023,7 @@ func TestToolGuidesStayLeanWithoutPlaybookDuplication(t *testing.T) {
 }
 
 func TestInstalledChromeDetectionAndSkipRememberFallback(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("everyday Chrome exists only on macOS and Windows")
 	}
@@ -1077,6 +1101,7 @@ func TestInstalledChromeDetectionAndSkipRememberFallback(t *testing.T) {
 }
 
 func TestBrowserConfigureClearsSkipFlagOnSuccess(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("everyday Chrome exists only on macOS and Windows")
 	}
@@ -1108,6 +1133,7 @@ func TestBrowserConfigureClearsSkipFlagOnSuccess(t *testing.T) {
 }
 
 func TestUserChromeCallAnnotatesBotWallWithoutAutoPersistingRoute(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	clientEnd, serverEnd := net.Pipe()
 	client := &mcpClient{stdin: clientEnd, stdout: clientEnd, done: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
@@ -1163,6 +1189,7 @@ func TestUserChromeCallAnnotatesBotWallWithoutAutoPersistingRoute(t *testing.T) 
 }
 
 func TestLiveAnnotateBotWallKeepsMetaAndSafeFallbackHint(t *testing.T) {
+	t.Parallel()
 	m := newConnectionManager(t)
 	op := &operation{
 		manager: m,
@@ -1211,6 +1238,7 @@ func TestLiveAnnotateBotWallKeepsMetaAndSafeFallbackHint(t *testing.T) {
 }
 
 func TestBrowserSkipDoesNotWipeActiveConnectedChrome(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("everyday Chrome exists only on macOS and Windows")
 	}
@@ -1247,6 +1275,7 @@ func TestBrowserSkipDoesNotWipeActiveConnectedChrome(t *testing.T) {
 }
 
 func TestConnectedUserChromeNotOverBlockedByNonBotWallLaunchAppRoute(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		t.Skip("everyday Chrome exists only on macOS and Windows")
 	}

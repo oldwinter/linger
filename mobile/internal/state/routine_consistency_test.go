@@ -27,6 +27,7 @@ func routineIDs(rows []api.Routine) []string {
 }
 
 func TestRoutineDirectoryChanges(t *testing.T) {
+	t.Parallel()
 	var changed atomic.Bool
 	var requests atomic.Int32
 	f := newRoomFeed(t, 2, func(w http.ResponseWriter, r *http.Request) bool {
@@ -63,6 +64,7 @@ func TestRoutineDirectoryChanges(t *testing.T) {
 // Exercise both sides of the read boundary on a single ordered SSE stream.
 // A replay before the GET is covered. A second change after it starts is not.
 func TestRoutineReplayReadBoundary(t *testing.T) {
+	t.Parallel()
 	var requests, revision atomic.Int32
 	var gate atomic.Bool
 	directory, read := make(chan struct{}), make(chan struct{})
@@ -134,6 +136,7 @@ func TestRoutineReplayReadBoundary(t *testing.T) {
 }
 
 func TestRoutineTenantIsolationAndRetry(t *testing.T) {
+	t.Parallel()
 	var second atomic.Bool
 	var status, calls atomic.Int32
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
@@ -192,9 +195,18 @@ func TestRoutineTenantIsolationAndRetry(t *testing.T) {
 	if calls.Load() != before || len(f.store.Snapshot().Routines) != 1 {
 		t.Fatal("retried inside Retry-After window")
 	}
-	// The server provided a one-second Retry-After. The next explicit
-	// refresh must retry once, without a background retry loop.
-	time.Sleep(time.Second)
+	// The server provided a one-second Retry-After. Verify the deadline is in
+	// the future, advance it past expiry, and confirm the next explicit refresh
+	// retries once without a background retry loop.
+	session := f.store.routineSession
+	session.mu.Lock()
+	retry := session.retry["room_general"]
+	if retry == nil || !retry.RetryAfter.After(time.Now()) {
+		session.mu.Unlock()
+		t.Fatalf("expected active future Retry-After deadline, got %+v", retry)
+	}
+	retry.RetryAfter = time.Now().Add(-time.Millisecond)
+	session.mu.Unlock()
 	if err := f.store.RefreshRoutines(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -214,8 +226,10 @@ func TestRoutineTenantIsolationAndRetry(t *testing.T) {
 }
 
 func TestRoutinePartialDirectory(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"reconnect", "hints_lost", "manual"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			var partial atomic.Bool
 			var reads, retained, revoked, unavailable atomic.Int32
 			f := newRoomFeed(t, 5, func(w http.ResponseWriter, r *http.Request) bool {
@@ -299,6 +313,7 @@ func TestRoutinePartialDirectory(t *testing.T) {
 }
 
 func TestRoutineRetryAfterBound(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -310,6 +325,7 @@ func TestRoutineRetryAfterBound(t *testing.T) {
 		{"normal", 429, "60", time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int32
 			f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
 				if !strings.HasSuffix(r.URL.Path, "/routines") {
@@ -352,6 +368,7 @@ func TestRoutineRetryAfterBound(t *testing.T) {
 }
 
 func TestRoutineTenantAuthority(t *testing.T) {
+	t.Parallel()
 	var step atomic.Int32
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
@@ -413,6 +430,7 @@ func TestRoutineTenantAuthority(t *testing.T) {
 }
 
 func TestRoutineLateIdentity(t *testing.T) {
+	t.Parallel()
 	var hold atomic.Bool
 	started, release := make(chan struct{}), make(chan struct{})
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {

@@ -38,6 +38,7 @@ import (
 // - api-client-same-origin-auth-and-redirect-policy
 
 func TestProperty_NeedsYouSnoozeAndFlexTurnParsing_1676f4588(t *testing.T) {
+	t.Parallel()
 	nyLoc, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		nyLoc = time.FixedZone("EST", -5*3600)
@@ -111,6 +112,7 @@ func TestProperty_NeedsYouSnoozeAndFlexTurnParsing_1676f4588(t *testing.T) {
 }
 
 func TestProperty_SPKIConnectionEndpointPolicyAndResolveURL_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		spki := rapid.SliceOfN(rapid.Byte(), 1, 96).Draw(t, "spki")
 		sum := sha256.Sum256(spki)
@@ -200,6 +202,7 @@ func TestProperty_SPKIConnectionEndpointPolicyAndResolveURL_5179c6399(t *testing
 }
 
 func TestProperty_PushGrantHTTPSAndRedirectPolicy_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		// isLoopbackServiceURL classification.
 		loopURL := rapid.SampledFrom([]string{
@@ -259,6 +262,7 @@ func TestProperty_PushGrantHTTPSAndRedirectPolicy_5179c6399(t *testing.T) {
 }
 
 func TestProperty_ErrorCredentialRedactionAndUTF8Truncation_5179c6399(t *testing.T) {
+	t.Parallel()
 	secretGen := rapid.StringMatching(`[A-Za-z0-9_-]{12,28}`)
 	paramNames := []string{"token", "access_token", "api_key", "apikey", "password", "secret", "code"}
 
@@ -308,6 +312,7 @@ func TestProperty_ErrorCredentialRedactionAndUTF8Truncation_5179c6399(t *testing
 }
 
 func TestProperty_MultipartHeaderSanitization_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		raw := rapid.OneOf(
 			rapid.String(),
@@ -328,6 +333,7 @@ func TestProperty_MultipartHeaderSanitization_5179c6399(t *testing.T) {
 }
 
 func TestProperty_TelemetrySSEBufferCap_5179c6399(t *testing.T) {
+	t.Parallel()
 	var streamBody string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -362,8 +368,7 @@ func TestProperty_TelemetrySSEBufferCap_5179c6399(t *testing.T) {
 	})
 
 	// 2. Single event whose accumulated data lines exceed 2 MiB fails before JSON decoding.
-	rapid.Check(t, func(t *rapid.T) {
-		lineBytes := rapid.IntRange(64*1024, 256*1024).Draw(t, "lineBytes")
+	for _, lineBytes := range []int{64 * 1024, 128 * 1024, 256 * 1024} {
 		// Build enough lines to exceed 2 MiB + 1 without exceeding scanner's 1 MiB single-line token cap.
 		linesNeeded := (2<<20)/lineBytes + 2
 		line := "data: " + strings.Repeat("x", lineBytes) + "\n"
@@ -379,10 +384,11 @@ func TestProperty_TelemetrySSEBufferCap_5179c6399(t *testing.T) {
 		if callbacks != 0 {
 			t.Fatalf("oversized SSE event invoked callback %d times", callbacks)
 		}
-	})
+	}
 }
 
 func TestProperty_APIErrorPairingVsUnauthenticatedDisjointness_fd6f95525(t *testing.T) {
+	t.Parallel()
 	var nilErr *APIError
 	if nilErr.IsPairingError() || nilErr.IsUnauthenticated() {
 		t.Fatalf("nil *APIError must return false for both IsPairingError and IsUnauthenticated")
@@ -427,6 +433,7 @@ func (e fakeTimeoutNetError) Timeout() bool   { return e.timeout }
 func (e fakeTimeoutNetError) Temporary() bool { return false }
 
 func TestProperty_ErrorConflictAndImplDetailSuppression_f493b5945(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		kind := rapid.IntRange(0, 9).Draw(t, "errKind")
 		var base error
@@ -492,6 +499,7 @@ func (c *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 func TestProperty_ClientSameOriginAuthAndRedirectPolicy_b43871516(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		// 1. canonicalOrigin and sameOriginURL treat default vs explicit :80/:443 ports and case equivalently.
 		isHTTPS := rapid.Bool().Draw(t, "isHTTPS")

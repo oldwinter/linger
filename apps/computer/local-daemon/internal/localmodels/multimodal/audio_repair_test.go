@@ -3,6 +3,7 @@ package multimodal
 import "testing"
 
 func TestAudioRepairReconcilesOnlyCompletedEngineFailures(t *testing.T) {
+	t.Parallel()
 	model := ManagedModelStatus{State: "installed", Installed: true}
 	engine := ManagedEngineStatus{ID: EngineMLXAudio, State: "failed", CanInstall: true}
 	failure := audioDownloadView{failed: true, engineFailed: true, errCode: "DOWNLOAD_FAILED"}

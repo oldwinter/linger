@@ -3,7 +3,6 @@ package layout_test
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
@@ -92,16 +91,15 @@ var slogAttrConstructors = map[string]bool{
 }
 
 func TestAppErrorEnvelopeRealTree(t *testing.T) {
-	violations, err := checkAppErrorEnvelope(os.DirFS("../../../internal/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkAppErrorEnvelopeFiles(realAppGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/app HTTP error envelope violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestAppErrorEnvelopeRule(t *testing.T) {
+	t.Parallel()
 	source := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package app\n\n" + body)}
 	}
@@ -144,7 +142,8 @@ func f(c *gin.Context) {
 }
 
 func TestAppNewHasNoGoroutinesRealTree(t *testing.T) {
-	violations, err := checkAppNewNoGoroutines(os.DirFS("../../../internal/app"))
+	t.Parallel()
+	violations, err := checkAppNewNoGoroutinesFiles(realAppGoFiles(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +153,7 @@ func TestAppNewHasNoGoroutinesRealTree(t *testing.T) {
 }
 
 func TestAppNewHasNoGoroutinesRule(t *testing.T) {
+	t.Parallel()
 	bad := fstest.MapFS{
 		"app.go": {Data: []byte("package app\n\nfunc New() {\n\tgo func() {}()\n}\n")},
 	}
@@ -175,16 +175,15 @@ func TestAppNewHasNoGoroutinesRule(t *testing.T) {
 }
 
 func TestAppTickersAreAllowlistedRealTree(t *testing.T) {
-	violations, err := checkAppTickers(os.DirFS("../../../internal/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkAppTickersFiles(realAppGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("internal/app ticker violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestAppTickersRule(t *testing.T) {
+	t.Parallel()
 	source := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package app\n\n" + body)}
 	}
@@ -220,9 +219,10 @@ func TestAppTickersRule(t *testing.T) {
 }
 
 func TestRiverJobInsertNotifiesQueueRealTree(t *testing.T) {
-	violations, err := checkRiverJobInsertNotifies(
+	t.Parallel()
+	violations, err := checkRiverJobInsertNotifiesFiles(
 		os.DirFS("../../../migrations"),
-		os.DirFS("../../../internal"),
+		realInternalGoFiles(t),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +233,7 @@ func TestRiverJobInsertNotifiesQueueRealTree(t *testing.T) {
 }
 
 func TestRiverJobInsertNotifiesQueueRule(t *testing.T) {
+	t.Parallel()
 	badMigrations := fstest.MapFS{
 		"00999_missing.sql": {Data: []byte("INSERT INTO river_job (kind, queue, args) VALUES ('x', 'default', '{}');\n")},
 		"01000_comment_only.sql": {Data: []byte(`
@@ -274,16 +275,15 @@ INSERT INTO public.river_job (kind, queue, args) VALUES ('x', 'default', '{}');
 }
 
 func TestNoSecretSlogKeysRealTree(t *testing.T) {
-	violations, err := checkNoSecretSlogKeys(os.DirFS("../../../internal"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkNoSecretSlogKeysFiles(realInternalGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("secret slog attribute key violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestNoSecretSlogKeysRule(t *testing.T) {
+	t.Parallel()
 	source := func(body string) *fstest.MapFile {
 		return &fstest.MapFile{Data: []byte("package demo\n\nimport \"log/slog\"\n\n" + body)}
 	}
@@ -338,16 +338,15 @@ func f(a *App, id string, n int) {
 }
 
 func TestConfigOnlyEnvReadsRealTree(t *testing.T) {
-	violations, err := checkConfigOnlyEnv(os.DirFS("../../../internal"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	violations := checkConfigOnlyEnvFiles(realInternalGoFiles(t))
 	if len(violations) > 0 {
 		t.Fatalf("non-config os.Getenv/os.LookupEnv violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
 
 func TestConfigOnlyEnvReadsRule(t *testing.T) {
+	t.Parallel()
 	badCases := map[string]string{
 		"os.Getenv":      "package svc\n\nimport \"os\"\nfunc f() string { return os.Getenv(\"FOO\") }\n",
 		"os.LookupEnv":   "package svc\n\nimport \"os\"\nfunc f() (string, bool) { return os.LookupEnv(\"FOO\") }\n",
@@ -372,34 +371,20 @@ func TestConfigOnlyEnvReadsRule(t *testing.T) {
 }
 
 func checkAppErrorEnvelope(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, true, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkAppErrorEnvelopeFiles(files), nil
+}
+
+func checkAppErrorEnvelopeFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if name != "." {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		ginNames := importedPackageNames(file, "github.com/gin-gonic/gin", "gin")
-		allowedCount := appHandBuiltErrorAllowlist[base]
+	for _, pf := range files {
+		ginNames := importedPackageNames(pf.file, "github.com/gin-gonic/gin", "gin")
+		allowedCount := appHandBuiltErrorAllowlist[pf.base]
 		seen := 0
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok || len(call.Args) < 2 {
 				return true
@@ -413,14 +398,13 @@ func checkAppErrorEnvelope(root fs.FS) ([]string, error) {
 			}
 			seen++
 			if seen > allowedCount {
-				violations = append(violations, fmt.Sprintf("%s: hand-built error map in %s; use writeError instead", fset.Position(call.Pos()), sel.Sel.Name))
+				violations = append(violations, fmt.Sprintf("%s: hand-built error map in %s; use writeError instead", pf.fset.Position(call.Pos()), sel.Sel.Name))
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func isHandBuiltErrorMap(expr ast.Expr, ginNames map[string]bool) bool {
@@ -468,17 +452,26 @@ func isErrorMapType(expr ast.Expr, ginNames map[string]bool) bool {
 }
 
 func checkAppNewNoGoroutines(root fs.FS) ([]string, error) {
-	data, err := fs.ReadFile(root, "app.go")
+	pf, err := parseOneGoFile(root, "app.go")
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "app.go", data, 0)
-	if err != nil {
-		return nil, err
+	return checkAppNewNoGoroutinesFiles([]parsedGoFile{pf})
+}
+
+func checkAppNewNoGoroutinesFiles(files []parsedGoFile) ([]string, error) {
+	var appFile *parsedGoFile
+	for i := range files {
+		if files[i].base == "app.go" {
+			appFile = &files[i]
+			break
+		}
+	}
+	if appFile == nil {
+		return nil, fmt.Errorf("app.go not found")
 	}
 	var newFn *ast.FuncDecl
-	for _, decl := range file.Decls {
+	for _, decl := range appFile.file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if ok && fn.Recv == nil && fn.Name.Name == "New" {
 			newFn = fn
@@ -491,7 +484,7 @@ func checkAppNewNoGoroutines(root fs.FS) ([]string, error) {
 	var violations []string
 	ast.Inspect(newFn.Body, func(node ast.Node) bool {
 		if goStmt, ok := node.(*ast.GoStmt); ok {
-			violations = append(violations, fmt.Sprintf("%s: app.New must not start goroutines; move background work to StartWorkers", fset.Position(goStmt.Pos())))
+			violations = append(violations, fmt.Sprintf("%s: app.New must not start goroutines; move background work to StartWorkers", appFile.fset.Position(goStmt.Pos())))
 		}
 		return true
 	})
@@ -500,34 +493,20 @@ func checkAppNewNoGoroutines(root fs.FS) ([]string, error) {
 }
 
 func checkAppTickers(root fs.FS) ([]string, error) {
+	files, err := parseGoTree(root, true, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkAppTickersFiles(files), nil
+}
+
+func checkAppTickersFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if name != "." {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(root, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		timeNames := importedPackageNames(file, "time", "time")
-		allowedCount := appTickerAllowlist[base]
+	for _, pf := range files {
+		timeNames := importedPackageNames(pf.file, "time", "time")
+		allowedCount := appTickerAllowlist[pf.base]
 		seen := 0
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -545,17 +524,28 @@ func checkAppTickers(root fs.FS) ([]string, error) {
 			}
 			seen++
 			if seen > allowedCount {
-				violations = append(violations, fmt.Sprintf("%s: unlisted %s.%s polling loop in internal/app; use River periodic jobs or document a real-time exception", fset.Position(call.Pos()), ident.Name, sel.Sel.Name))
+				violations = append(violations, fmt.Sprintf("%s: unlisted %s.%s polling loop in internal/app; use River periodic jobs or document a real-time exception", pf.fset.Position(call.Pos()), ident.Name, sel.Sel.Name))
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func checkRiverJobInsertNotifies(migrationsRoot, internalRoot fs.FS) ([]string, error) {
+	var files []parsedGoFile
+	if internalRoot != nil {
+		var err error
+		files, err = parseGoTree(internalRoot, false, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return checkRiverJobInsertNotifiesFiles(migrationsRoot, files)
+}
+
+func checkRiverJobInsertNotifiesFiles(migrationsRoot fs.FS, internalFiles []parsedGoFile) ([]string, error) {
 	var violations []string
 	if migrationsRoot != nil {
 		err := fs.WalkDir(migrationsRoot, ".", func(name string, entry fs.DirEntry, err error) error {
@@ -565,6 +555,9 @@ func checkRiverJobInsertNotifies(migrationsRoot, internalRoot fs.FS) ([]string, 
 			data, err := fs.ReadFile(migrationsRoot, name)
 			if err != nil {
 				return err
+			}
+			if !strings.Contains(strings.ToLower(string(data)), "river_job") {
+				return nil
 			}
 			sqlBody := stripSQLComments(string(data))
 			if riverJobInsertPattern.MatchString(sqlBody) && !notifyRiverQueuePattern.MatchString(sqlBody) {
@@ -576,46 +569,27 @@ func checkRiverJobInsertNotifies(migrationsRoot, internalRoot fs.FS) ([]string, 
 			return nil, err
 		}
 	}
-	if internalRoot != nil {
-		fset := token.NewFileSet()
-		err := fs.WalkDir(internalRoot, ".", func(name string, entry fs.DirEntry, err error) error {
-			if err != nil || entry.IsDir() {
-				return err
-			}
-			base := path.Base(name)
-			if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-				return nil
-			}
-			data, err := fs.ReadFile(internalRoot, name)
-			if err != nil {
-				return err
-			}
-			file, err := parser.ParseFile(fset, name, data, 0)
-			if err != nil {
-				return err
-			}
-			var insertPos token.Pos
-			hasNotify := false
-			ast.Inspect(file, func(node ast.Node) bool {
-				text, ok := stringLiteralValue(node)
-				if !ok {
-					return true
-				}
-				if insertPos == token.NoPos && riverJobInsertPattern.MatchString(text) {
-					insertPos = node.Pos()
-				}
-				if notifyRiverQueuePattern.MatchString(text) {
-					hasNotify = true
-				}
+	for _, pf := range internalFiles {
+		if !strings.Contains(strings.ToLower(string(pf.raw)), "river_job") {
+			continue
+		}
+		var insertPos token.Pos
+		hasNotify := false
+		ast.Inspect(pf.file, func(node ast.Node) bool {
+			text, ok := stringLiteralValue(node)
+			if !ok {
 				return true
-			})
-			if insertPos != token.NoPos && !hasNotify {
-				violations = append(violations, fmt.Sprintf("internal/%s: INSERT INTO river_job must call notify_river_queue in the same file", fset.Position(insertPos)))
 			}
-			return nil
+			if insertPos == token.NoPos && riverJobInsertPattern.MatchString(text) {
+				insertPos = node.Pos()
+			}
+			if notifyRiverQueuePattern.MatchString(text) {
+				hasNotify = true
+			}
+			return true
 		})
-		if err != nil {
-			return nil, err
+		if insertPos != token.NoPos && !hasNotify {
+			violations = append(violations, fmt.Sprintf("internal/%s: INSERT INTO river_job must call notify_river_queue in the same file", pf.fset.Position(insertPos)))
 		}
 	}
 	sort.Strings(violations)
@@ -676,32 +650,24 @@ func stripSQLComments(src string) string {
 }
 
 func checkNoSecretSlogKeys(internalRoot fs.FS) ([]string, error) {
+	files, err := parseGoTree(internalRoot, false, "")
+	if err != nil {
+		return nil, err
+	}
+	return checkNoSecretSlogKeysFiles(files), nil
+}
+
+func checkNoSecretSlogKeysFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(internalRoot, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(internalRoot, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		slogNames := importedPackageNames(file, "log/slog", "slog")
+	for _, pf := range files {
+		slogNames := importedPackageNames(pf.file, "log/slog", "slog")
 		reported := map[token.Pos]bool{}
 		reportKey := func(pos token.Pos, key string) {
 			if reported[pos] || !isSecretLogKey(key) {
 				return
 			}
 			reported[pos] = true
-			violations = append(violations, fmt.Sprintf("%s: secret slog attribute key %q is forbidden", fset.Position(pos), key))
+			violations = append(violations, fmt.Sprintf("%s: secret slog attribute key %q is forbidden", pf.fset.Position(pos), key))
 		}
 		var inspectAttrArg func(expr ast.Expr)
 		inspectAttrArg = func(expr ast.Expr) {
@@ -745,7 +711,7 @@ func checkNoSecretSlogKeys(internalRoot fs.FS) ([]string, error) {
 				}
 			}
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			switch n := node.(type) {
 			case *ast.CompositeLit:
 				inspectAttrArg(n)
@@ -772,10 +738,9 @@ func checkNoSecretSlogKeys(internalRoot fs.FS) ([]string, error) {
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 func inspectKVArgs(args []ast.Expr, slogNames map[string]bool, reportKey func(token.Pos, string), inspectAttr func(ast.Expr)) {
@@ -872,34 +837,23 @@ func normalizeLogKey(key string) string {
 }
 
 func checkConfigOnlyEnv(internalRoot fs.FS) ([]string, error) {
+	files, err := parseGoTree(internalRoot, false, "config")
+	if err != nil {
+		return nil, err
+	}
+	return checkConfigOnlyEnvFiles(files), nil
+}
+
+func checkConfigOnlyEnvFiles(files []parsedGoFile) []string {
 	var violations []string
-	fset := token.NewFileSet()
-	err := fs.WalkDir(internalRoot, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, pf := range files {
+		if pf.name == "config" || strings.HasPrefix(pf.name, "config/") {
+			continue
 		}
-		if entry.IsDir() {
-			if name == "config" {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
-			return nil
-		}
-		data, err := fs.ReadFile(internalRoot, name)
-		if err != nil {
-			return err
-		}
-		file, err := parser.ParseFile(fset, name, data, 0)
-		if err != nil {
-			return err
-		}
-		osNames := importedPackageNames(file, "os", "os")
-		allowedCount := nonConfigEnvAllowlist[name]
+		osNames := importedPackageNames(pf.file, "os", "os")
+		allowedCount := nonConfigEnvAllowlist[pf.name]
 		seen := 0
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.Inspect(pf.file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -917,14 +871,13 @@ func checkConfigOnlyEnv(internalRoot fs.FS) ([]string, error) {
 			}
 			seen++
 			if seen > allowedCount {
-				violations = append(violations, fmt.Sprintf("%s: %s.%s outside internal/config; pass typed settings from internal/config", fset.Position(call.Pos()), ident.Name, sel.Sel.Name))
+				violations = append(violations, fmt.Sprintf("%s: %s.%s outside internal/config; pass typed settings from internal/config", pf.fset.Position(call.Pos()), ident.Name, sel.Sel.Name))
 			}
 			return true
 		})
-		return nil
-	})
+	}
 	sort.Strings(violations)
-	return violations, err
+	return violations
 }
 
 // importedPackageNames returns the local identifiers bound to importPath in

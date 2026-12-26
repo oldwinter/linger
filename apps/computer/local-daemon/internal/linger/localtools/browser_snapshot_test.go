@@ -13,6 +13,7 @@ import (
 )
 
 func TestBrowserActionResultCarriesItsSnapshot(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	output := filepath.Join(workspace, ".linger", "browser-output", "b87d595fb668b3ba")
 	if err := os.MkdirAll(output, 0o700); err != nil {
@@ -107,6 +108,7 @@ func TestBrowserActionResultCarriesItsSnapshot(t *testing.T) {
 }
 
 func TestDetectBotWallStructuredURLsAndIframes(t *testing.T) {
+	t.Parallel()
 	positive := []struct {
 		name     string
 		pageURL  string
@@ -392,6 +394,7 @@ func TestDetectBotWallStructuredURLsAndIframes(t *testing.T) {
 }
 
 func TestAnnotateBotWallChannelAwareAndRouteMemory(t *testing.T) {
+	t.Parallel()
 	raw, _ := json.Marshal(map[string]any{
 		"_meta": map[string]any{"viewportObservation": "obs-1"},
 		"content": []map[string]string{
@@ -491,6 +494,7 @@ func TestAnnotateBotWallChannelAwareAndRouteMemory(t *testing.T) {
 }
 
 func TestAnnotateBotWallPreventsChallengeProviderPoisoningAndTracksClickRedirects(t *testing.T) {
+	t.Parallel()
 	// 1. Navigating to merchant.example.com that redirects to challenges.cloudflare.com
 	//    must record example.com, never cloudflare.com, and put the merchant home URL in the hint.
 	m1 := &Manager{options: Options{StateDirectory: t.TempDir()}}
@@ -576,6 +580,7 @@ func TestAnnotateBotWallPreventsChallengeProviderPoisoningAndTracksClickRedirect
 }
 
 func TestDomainRouteMemoryPersistsAndShortCircuitsBeforeCDP(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	m1 := &Manager{options: Options{StateDirectory: stateDir}}
 	if err := m1.RecordDomainRoute("t1", "o1", "https://s.taobao.com/search?q=kettle", domainRouteHumanlike, "bot_wall:taobao_verify"); err != nil {
@@ -616,6 +621,7 @@ func TestDomainRouteMemoryPersistsAndShortCircuitsBeforeCDP(t *testing.T) {
 }
 
 func TestExtractSnapshotIframeURLsIgnoresDescendantLinksAndProse(t *testing.T) {
+	t.Parallel()
 	snapshot := "### Snapshot\n```yaml\n" +
 		"- main [ref=e1]:\n" +
 		"  - iframe \"Docs\" [ref=e2]:\n" +

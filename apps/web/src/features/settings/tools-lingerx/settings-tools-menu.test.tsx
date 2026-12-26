@@ -242,7 +242,9 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/tenant-northstar/settings/tools/browser",
     );
-    expect(viewport.scrollTop).toBe(0);
+    await waitFor(() => {
+      expect(viewport.scrollTop).toBe(0);
+    });
     expect(screen.getAllByRole("main")).toHaveLength(1);
   });
 

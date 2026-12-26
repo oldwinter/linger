@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import { EventBus, type Module, type ModuleContext } from "./modules.js";
@@ -111,7 +111,12 @@ function createHarness(options: {
 }
 
 describe("DeferredBackgroundUpgradeCoordinator", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("waits in natural_idle without arming drain, resets debounce on new tasks, and atomically switches once idle", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     const harness = createHarness({
       running: 1,
@@ -158,24 +163,23 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
 
     // Dropping running to 0 while modelInvokes is still 1 must NOT switch.
     harness.setWork(0, 1);
-    await new Promise((r) => setTimeout(r, 90));
+    await vi.advanceTimersByTimeAsync(90);
     expect(order).toEqual([]);
     expect(harness.coordinator.state().phase).toBe("pending");
 
     // Reaching 0/0 starts debounce; a new task arriving mid-debounce resets it cleanly.
     harness.setWork(0, 0);
     expect(harness.coordinator.state().debounceEndsAt).toBeDefined();
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.advanceTimersByTimeAsync(20);
     harness.setWork(1, 0);
     expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80);
     expect(order).toEqual([]);
 
     // Finally drop to 0/0 and allow debounce to complete -> atomic ordered switch.
     harness.setWork(0, 0);
-    await vi.waitFor(() =>
-      expect(harness.coordinator.state().phase).toBe("idle"),
-    );
+    await vi.advanceTimersByTimeAsync(60);
+    expect(harness.coordinator.state().phase).toBe("idle");
     expect(order).toEqual([
       "backend",
       "daemon",
@@ -228,6 +232,7 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
   });
 
   it("records failed phase, releases drain fence, and recovers on retry", async () => {
+    vi.useFakeTimers();
     let failOnce = true;
     const harness = createHarness({
       running: 0,
@@ -248,9 +253,8 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       targetVersion: "0.16.23",
     });
 
-    await vi.waitFor(() =>
-      expect(harness.coordinator.state().phase).toBe("failed"),
-    );
+    await vi.advanceTimersByTimeAsync(20);
+    expect(harness.coordinator.state().phase).toBe("failed");
     expect(harness.coordinator.state().error).toContain(
       "temporary local-server error",
     );
@@ -258,13 +262,13 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
 
     // Retrying via manual drain switches cleanly once healthy.
     harness.coordinator.requestDrainAndSwitch();
-    await vi.waitFor(() =>
-      expect(harness.coordinator.state().phase).toBe("idle"),
-    );
+    await vi.advanceTimersByTimeAsync(5);
+    expect(harness.coordinator.state().phase).toBe("idle");
     await harness.coordinator.stop();
   });
 
   it("aborts natural-idle switch and releases drain when drain_ack reports a racing operation or modelInvoke (P1-1)", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     let ackResult = {
       confirmed: true,
@@ -300,12 +304,11 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     });
 
     // Cached running() is 0, but daemon drain_ack reports 1 racing operation -> must abort & exit drain!
-    await vi.waitFor(() =>
-      expect(harness.drainEvents).toEqual([
-        "enter_confirmed:update_install",
-        "exit",
-      ]),
-    );
+    await vi.advanceTimersByTimeAsync(25);
+    expect(harness.drainEvents).toEqual([
+      "enter_confirmed:update_install",
+      "exit",
+    ]);
     expect(order).toEqual([]);
     expect(harness.coordinator.state().phase).toBe("pending");
 
@@ -316,9 +319,13 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       activeOperations: 0,
       activeModelInvokes: 1,
     };
-    await vi.waitFor(() =>
-      expect(harness.drainEvents.length).toBeGreaterThanOrEqual(4),
-    );
+    await vi.advanceTimersByTimeAsync(25);
+    expect(harness.drainEvents).toEqual([
+      "enter_confirmed:update_install",
+      "exit",
+      "enter_confirmed:update_install",
+      "exit",
+    ]);
     expect(order).toEqual([]);
     expect(harness.coordinator.state().phase).toBe("pending");
 
@@ -330,14 +337,14 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       activeOperations: 0,
       activeModelInvokes: 0,
     };
-    await vi.waitFor(() =>
-      expect(harness.coordinator.state().phase).toBe("idle"),
-    );
+    await vi.advanceTimersByTimeAsync(25);
+    expect(harness.coordinator.state().phase).toBe("idle");
     expect(order).toEqual(["backend", "seed"]);
     await harness.coordinator.stop();
   });
 
   it("defers scheduling and emits state on start() when pending seed is registered before start() (P2-2)", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     const emitted: Array<{ phase: string; activeOperations: number }> = [];
     const harness = createHarness({
@@ -361,26 +368,26 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       targetVersion: "0.16.21",
     });
     expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.advanceTimersByTimeAsync(50);
     expect(order).toEqual([]);
 
     // Once coordinator starts, it observes running=1 and emits state without starting countdown.
     await harness.coordinator.start(harness.ctx);
     expect(emitted).toContainEqual({ phase: "pending", activeOperations: 1 });
     expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.advanceTimersByTimeAsync(50);
     expect(order).toEqual([]);
 
     // Going idle starts countdown and commits cleanly.
     harness.setWork(0, 0);
-    await vi.waitFor(() =>
-      expect(harness.coordinator.state().phase).toBe("idle"),
-    );
+    await vi.advanceTimersByTimeAsync(25);
+    expect(harness.coordinator.state().phase).toBe("idle");
     expect(order).toEqual(["seed"]);
     await harness.coordinator.stop();
   });
 
   it("completes forceSwitchNow() when clicked during an in-flight non-force drain_ack RTT (Round-2 Polish #4)", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     let resolveDrainAck!: (ack: {
       confirmed: boolean;
@@ -416,7 +423,8 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       targetVersion: "0.17.1",
     });
 
-    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+    await vi.advanceTimersByTimeAsync(10);
+    expect(resolveDrainAck).toBeDefined();
     // User clicks "Interrupt & Switch Now" while drain_ack is still in flight.
     harness.setWork(1, 0);
     const forcePromise = harness.coordinator.forceSwitchNow();
@@ -436,6 +444,7 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
   });
 
   it("aborts cutover and releases drain fence if cancelDrain() fires during an in-flight drain_ack RTT (Round-2 Polish #4)", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     let resolveDrainAck!: (ack: {
       confirmed: boolean;
@@ -463,7 +472,8 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       targetVersion: "0.17.1",
     });
     harness.coordinator.requestDrainAndSwitch();
-    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+    await vi.advanceTimersByTimeAsync(5);
+    expect(resolveDrainAck).toBeDefined();
 
     // User cancels manual drain while drain_ack is still in flight.
     harness.coordinator.cancelDrain();
@@ -474,7 +484,7 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
       activeModelInvokes: 0,
     });
 
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.advanceTimersByTimeAsync(30);
     expect(order).toEqual([]);
     expect(harness.coordinator.state().phase).toBe("pending");
     expect(harness.coordinator.state().mode).toBe("natural_idle");
@@ -483,6 +493,7 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
   });
 
   it("does not leak force-switch state when forceSwitchNow() joins a succeeding non-force switch before a second deferred upgrade (P1-2)", async () => {
+    vi.useFakeTimers();
     const backendVersions: string[] = [];
     let releaseFirstBackend!: () => void;
     let firstBackendEntered!: () => void;
@@ -515,6 +526,7 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     });
 
     // Wait until the automatic non-force switch enters onBackend.
+    await vi.advanceTimersByTimeAsync(10);
     await firstBackendGate;
     // User clicks forceSwitchNow() while the non-force switch is already running.
     const forcePromise = harness.coordinator.forceSwitchNow();
@@ -540,15 +552,15 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
 
     // Once idle, the second deferred upgrade completes cleanly and releases drain.
     harness.setWork(0, 0);
-    await vi.waitFor(() => {
-      expect(backendVersions).toEqual(["run-1", "run-2"]);
-      expect(harness.coordinator.state().phase).toBe("idle");
-    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(backendVersions).toEqual(["run-1", "run-2"]);
+    expect(harness.coordinator.state().phase).toBe("idle");
     expect(harness.drainEvents.at(-1)).toBe("exit");
     await harness.coordinator.stop();
   });
 
   it("does not emit a spurious drain_exit when cancelDrain() and re-entrant requestDrainAndSwitch() fire during drain_ack RTT (P1-2)", async () => {
+    vi.useFakeTimers();
     const order: string[] = [];
     const ackResolvers: Array<
       (ack: {
@@ -580,7 +592,8 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
 
     // Trigger manual drain -> in-flight drain_ack #1.
     harness.coordinator.requestDrainAndSwitch();
-    await vi.waitFor(() => expect(ackResolvers).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ackResolvers).toHaveLength(1);
 
     // User cancels drain and immediately re-clicks drain while drain_ack #1 is
     // still pending. The newly re-armed drain fence MUST NOT be torn down when
@@ -601,26 +614,23 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     });
 
     // No spurious drain_exit was emitted after re-arming drain mode!
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.advanceTimersByTimeAsync(20);
     expect(
       harness.drainEvents.slice(drainEventsAfterCancel).includes("exit"),
     ).toBe(false);
 
     // Wait for drain_ack #2 to be requested (or if already pending), resolve it,
     // and verify the cutover finishes cleanly and releases drain at the end.
-    await vi.waitFor(() =>
-      expect(ackResolvers.length).toBeGreaterThanOrEqual(2),
-    );
+    expect(ackResolvers.length).toBeGreaterThanOrEqual(2);
     ackResolvers[1]!({
       confirmed: true,
       draining: true,
       activeOperations: 0,
       activeModelInvokes: 0,
     });
-    await vi.waitFor(() => {
-      expect(order).toEqual(["backend"]);
-      expect(harness.coordinator.state().phase).toBe("idle");
-    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual(["backend"]);
+    expect(harness.coordinator.state().phase).toBe("idle");
     expect(harness.drainEvents.at(-1)).toBe("exit");
     await harness.coordinator.stop();
   });

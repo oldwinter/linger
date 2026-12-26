@@ -12,6 +12,7 @@ import (
 )
 
 func TestCacheMigrationsFTS5AndOutboxDrain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "host_1.sqlite")
 
@@ -217,6 +218,7 @@ func TestCacheMigrationsFTS5AndOutboxDrain(t *testing.T) {
 }
 
 func TestOutboxPoisonPillQuarantineAndMaxAttempts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := cache.Open(ctx, ":memory:")
 	if err != nil {
@@ -287,6 +289,7 @@ func TestOutboxPoisonPillQuarantineAndMaxAttempts(t *testing.T) {
 }
 
 func TestPocketDraftReplacementRollsBackOnInsertFailure(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store, err := cache.Open(ctx, filepath.Join(t.TempDir(), "host.sqlite"))
 	if err != nil {

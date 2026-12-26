@@ -14,6 +14,7 @@ import (
 )
 
 func TestRecordMessageCommitTiming(t *testing.T) {
+	t.Parallel()
 	t.Run("records a valid probe after commit", func(t *testing.T) {
 		var logs bytes.Buffer
 		a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
@@ -55,6 +56,7 @@ func TestRecordMessageCommitTiming(t *testing.T) {
 }
 
 func TestRecordAgentMessageCommitTiming(t *testing.T) {
+	t.Parallel()
 	for _, replay := range []bool{false, true} {
 		var logs bytes.Buffer
 		a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}

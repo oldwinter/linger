@@ -18,7 +18,7 @@ const failingWorkerUrl = new URL(
   import.meta.url,
 );
 const closedMessage = "Document computation pool is closed";
-describe("Document computation pool", () => {
+describe.concurrent("Document computation pool", () => {
   const computation = useDocumentComputation();
 
   it("rejects a coded model error with its code and keeps the HTTP status", async () => {
@@ -104,13 +104,13 @@ describe("Document computation pool", () => {
     expect(error).not.toBeInstanceOf(DocumentComputationError);
     expect("code" in (error as object)).toBe(false);
 
-    await sleep(200);
+    await sleep(120);
     expect(reports.length).toBeGreaterThan(0);
     expect(reports.length).toBeLessThanOrEqual(6);
 
     await pool.close();
     const afterClose = reports.length;
-    await sleep(150);
+    await sleep(80);
     expect(reports.length).toBe(afterClose);
   }, 15_000);
 
@@ -122,7 +122,7 @@ describe("Document computation pool", () => {
       reportError: (message) => reports.push(message),
     });
     try {
-      await sleep(200);
+      await sleep(80);
       expect(reports).toEqual([]);
 
       await expect(
@@ -220,7 +220,7 @@ describe("Document computation pool", () => {
     const pool = createDocumentComputationPool({
       size: 1,
       workerUrl: fixtureWorkerUrl,
-      idleTimeoutMs: 50,
+      idleTimeoutMs: 40,
       reportError: (message) => reports.push(message),
     });
     try {
@@ -228,7 +228,7 @@ describe("Document computation pool", () => {
         "materializeRoomDocument",
         "thread" as never,
       );
-      await sleep(300);
+      await sleep(120);
       const second = await pool.run(
         "materializeRoomDocument",
         "thread" as never,
@@ -245,7 +245,7 @@ describe("Document computation pool", () => {
     const pool = createDocumentComputationPool({
       size: 1,
       workerUrl: fixtureWorkerUrl,
-      idleTimeoutMs: 1_200,
+      idleTimeoutMs: 320,
       reportError: () => undefined,
     });
     try {
@@ -253,11 +253,11 @@ describe("Document computation pool", () => {
         "materializeRoomDocument",
         "thread" as never,
       );
-      await sleep(750);
+      await sleep(180);
       await expect(
         pool.run("materializeRoomDocument", "thread" as never),
       ).resolves.toBe(first);
-      await sleep(750);
+      await sleep(180);
       await expect(
         pool.run("materializeRoomDocument", "thread" as never),
       ).resolves.toBe(first);
@@ -271,7 +271,7 @@ describe("Document computation pool", () => {
     const pool = createDocumentComputationPool({
       size: 1,
       workerUrl: fixtureWorkerUrl,
-      respawnDelayMs: 150,
+      respawnDelayMs: 80,
       reportError: (message) => reports.push(message),
     });
     try {
@@ -289,7 +289,7 @@ describe("Document computation pool", () => {
 
       expect(await crashed).toBeInstanceOf(Error);
       await expect(Promise.all(queued)).resolves.toEqual(["first", "second"]);
-      expect(performance.now() - crashedAt).toBeGreaterThanOrEqual(140);
+      expect(performance.now() - crashedAt).toBeGreaterThanOrEqual(70);
       expect(reports).toHaveLength(1);
     } finally {
       await pool.close();
