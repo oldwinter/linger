@@ -16,9 +16,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Living Drop-Folder Autopilot directory conventions and safety bounds.
+// DropInboxDirName is the only assistant subdirectory watched for human drops;
+// Outbox and workspace root are never watched to structurally forbid self-trigger loops.
 const (
-	// DropInboxDirName is the only assistant subdirectory watched for human drops.
-	// Outbox and workspace root are never watched to structurally forbid self-trigger loops.
 	DropInboxDirName     = "Inbox"
 	DropOutboxDirName    = "Outbox"
 	DropProcessedDirName = "_processed"
