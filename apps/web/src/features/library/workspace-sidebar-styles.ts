@@ -31,7 +31,7 @@ export const workspaceHeadingActionClass =
 /** Folder chevrons, and the gap files keep where a chevron would sit. */
 export const WORKSPACE_TREE_CHEVRON_SIZE = 14;
 
-export type LibraryCollectionTab = "owned" | "shared" | "meetings";
+export type LibraryCollectionTab = "owned" | "shared" | "meetings" | "gallery";
 
 export function libraryCollectionPath(
   tenantId: string,
@@ -48,9 +48,14 @@ export function isLibraryCollectionCurrent(
   tab: LibraryCollectionTab,
 ): boolean {
   const base = `/t/${encodeURIComponent(tenantId)}/library`;
+  if (tab === "gallery" && pathname === `${base}/gallery`) return true;
   if (pathname !== base) return false;
   const activeTab = new URLSearchParams(search).get("tab");
   const normalizedTab: LibraryCollectionTab =
-    activeTab === "shared" || activeTab === "meetings" ? activeTab : "owned";
+    activeTab === "shared" ||
+    activeTab === "meetings" ||
+    activeTab === "gallery"
+      ? activeTab
+      : "owned";
   return normalizedTab === tab;
 }

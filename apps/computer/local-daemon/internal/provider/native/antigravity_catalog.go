@@ -43,6 +43,7 @@ type AntigravityProbe struct {
 	Stage                       string
 	AuthenticationRequired      bool
 	Models                      ModelList
+	AvailableCommands           []RuntimeCommand
 	AccountEmail                string
 	AccountIdentityKnown        bool                                            `json:"-"`
 	AccountIdentityInconclusive bool                                            `json:"-"`
@@ -260,6 +261,10 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 		session, needsAuth, err := openSession()
 		if err != nil || needsAuth || opts.SkipModelCatalog {
 			result.AuthenticationRequired = needsAuth
+			if err == nil && !needsAuth {
+				observer.waitCommands(ctx, session.SessionID, antigravityProbeUsageSettle)
+				result.AvailableCommands = observer.availableCommands(session.SessionID)
+			}
 			return err
 		}
 		if !antigravitySessionHasModels(session) {
@@ -305,8 +310,11 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 			windowCtx, windowCancel := antigravityContextWindowContext(ctx)
 			windows = probeAntigravityContextWindows(windowCtx, conn, env, workDir, observer, session)
 			windowCancel()
+		} else {
+			observer.waitCommands(ctx, session.SessionID, antigravityProbeUsageSettle)
 		}
 		result.Models = antigravityCatalog(session, windows)
+		result.AvailableCommands = observer.availableCommands(session.SessionID)
 		return nil
 	}
 	err = exchange(proc.conn)
@@ -416,10 +424,11 @@ func antigravityContextWindowContext(ctx context.Context) (context.Context, cont
 }
 
 type antigravitySessionUsage struct {
-	latestSize    int
-	usageSeq      uint64
-	cmdSeq        uint64
-	configOptions []acpConfigOption
+	latestSize        int
+	usageSeq          uint64
+	cmdSeq            uint64
+	configOptions     []acpConfigOption
+	availableCommands []RuntimeCommand
 }
 
 type antigravityUsageObserver struct {
@@ -451,9 +460,10 @@ func (o *antigravityUsageObserver) handle(frame acpFrame) {
 	var envelope struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			SessionUpdate string            `json:"sessionUpdate"`
-			Size          json.RawMessage   `json:"size"`
-			ConfigOptions []acpConfigOption `json:"configOptions"`
+			SessionUpdate     string            `json:"sessionUpdate"`
+			Size              json.RawMessage   `json:"size"`
+			ConfigOptions     []acpConfigOption `json:"configOptions"`
+			AvailableCommands json.RawMessage   `json:"availableCommands"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(frame.Params, &envelope) != nil || envelope.SessionID == "" {
@@ -472,9 +482,13 @@ func (o *antigravityUsageObserver) handle(frame acpFrame) {
 		o.mu.Unlock()
 		o.signal()
 	case "available_commands_update":
+		commands := parseACPAvailableCommands(envelope.Update.AvailableCommands)
 		o.mu.Lock()
 		state := o.sessionLocked(envelope.SessionID)
 		state.cmdSeq++
+		if len(commands) > 0 {
+			state.availableCommands = commands
+		}
 		o.mu.Unlock()
 		o.signal()
 	case "config_option_update":
@@ -576,6 +590,46 @@ func (o *antigravityUsageObserver) snapshot(sessionID string) (usageSeq, cmdSeq 
 		return 0, 0
 	}
 	return state.usageSeq, state.cmdSeq
+}
+
+func (o *antigravityUsageObserver) availableCommands(sessionID string) []RuntimeCommand {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if state := o.sessions[sessionID]; state != nil && len(state.availableCommands) > 0 {
+		return CloneRuntimeCommands(state.availableCommands)
+	}
+	for _, state := range o.sessions {
+		if len(state.availableCommands) > 0 {
+			return CloneRuntimeCommands(state.availableCommands)
+		}
+	}
+	return nil
+}
+
+func (o *antigravityUsageObserver) waitCommands(ctx context.Context, sessionID string, maxWait time.Duration) {
+	hasCmd := func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		state := o.sessions[sessionID]
+		return state != nil && state.cmdSeq > 0
+	}
+	if hasCmd() || maxWait <= 0 {
+		return
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-o.notifyCh:
+			if hasCmd() {
+				return
+			}
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // wait blocks until a new usage_update arrives for sessionID after

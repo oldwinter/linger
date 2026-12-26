@@ -7,10 +7,27 @@
 </p>
 
 <p align="center">
+  <a href="https://lingerx.oldwinter.top"><img height="28" alt="LingerX Homepage" src="https://img.shields.io/badge/Homepage-lingerx.oldwinter.top-163E7A?style=for-the-badge"></a>
   <a href="https://docs.heylinger.com/"><img height="28" alt="Documentation" src="https://img.shields.io/badge/Docs-0975ce?style=for-the-badge"></a>
   <a href="https://github.com/simplexai-labs/PolyStrata"><img height="28" alt="Powered by PolyStrata" src="https://img.shields.io/badge/Powered%20by-PolyStrata-1a1a16?logo=github&logoColor=white&amp;style=for-the-badge"></a>
   <a href="https://github.com/Niko1221/Strata"><img height="28" alt="Powered by Strata" src="https://img.shields.io/badge/Powered%20by-Strata-1a1a16?logo=github&logoColor=white&amp;style=for-the-badge"></a>
 </p>
+
+## One-line desktop install
+
+Visit the **[LingerX Homepage](https://lingerx.oldwinter.top)** or install the latest Ed25519-verified Desktop release directly from your terminal (zero `sudo` / UAC required, SHA-256 verified, preserves `~/.lingerx`):
+
+```sh
+# macOS (Apple Silicon) & Linux (x86_64)
+curl -fsSL https://lingerx.oldwinter.top/install.sh | sh
+```
+
+```powershell
+# Windows (x64, PowerShell 5.1 / 7)
+powershell -c "irm https://lingerx.oldwinter.top/install.ps1 | iex"
+```
+
+Set `LINGERX_DRY_RUN=1` to inspect the resolved version, download URL, size, and SHA-256 checksum without writing to disk. See [NOTICE](NOTICE) for open-source attributions.
 
 <p align="center">
   <a href="https://discord.gg/bmgnw6pdZ7"><img height="28" alt="Join our Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white&amp;style=for-the-badge"></a>
