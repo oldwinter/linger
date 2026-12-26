@@ -38,6 +38,21 @@ SELECT document.id,document.tenant_id,document.title,document.format,
                         WHERE reg.actor_id=document.owner_actor_id
                           AND reg.tenant_id=document.tenant_id
                           AND COALESCE(reg.user_artifact_owner_actor_id,reg.represented_human_actor_id,reg.created_by_actor_id)=access.actor_id))),
+       EXISTS(SELECT 1
+              FROM document_context_bindings binding
+              JOIN personal_wikis wiki
+                ON wiki.id=binding.wiki_id AND wiki.tenant_id=binding.tenant_id
+              JOIN document_wiki_pages page
+                ON page.document_id=binding.document_id
+               AND page.tenant_id=binding.tenant_id
+               AND page.wiki_id=wiki.id
+              WHERE binding.document_id=document.id
+                AND binding.tenant_id=document.tenant_id
+                AND binding.binding_kind='wiki_page'
+                AND binding.status='active'
+                AND wiki.owner_actor_id=access.actor_id
+                AND wiki.deleted_at IS NULL
+                AND coalesce(wiki.current_revision_id,'')<>''),
        ` + documentSizeBytesExprSQL + `,
        access.actor_id,clock_timestamp()`
 
@@ -69,7 +84,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 	var value Document
 	var versionID, versionSHA *string
 	var versionNumber *int
-	var manage, write, comment, draftAvailable, wikiPage, hasAnyWikiPageBinding, isEffectiveOwner bool
+	var manage, write, comment, draftAvailable, wikiPage, hasAnyWikiPageBinding, isEffectiveOwner, canRollbackWikiVersion bool
 	var projection documentAccessProjection
 	err := scanner.Scan(
 		&value.ID, &value.TenantID, &value.Title, &value.Format, &value.RepresentationFormat, &value.Status,
@@ -79,6 +94,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 		&versionID, &versionNumber, &versionSHA,
 		&manage, &write, &comment, &draftAvailable,
 		&projection.role, &projection.sourcesJSON, &wikiPage, &hasAnyWikiPageBinding, &isEffectiveOwner,
+		&canRollbackWikiVersion,
 		&value.SizeBytes,
 		&value.currentActorID, &value.readAt,
 	)
@@ -116,6 +132,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 		value.DraftCapability = "read"
 		value.CanEditNativeContent = false
 	}
+	value.CanRollbackWikiVersion = active && wikiPage && canRollbackWikiVersion && value.CurrentVersion != nil
 	return value, nil
 }
 

@@ -115,6 +115,7 @@ type Action struct {
 	Model          string   `json:"model,omitempty"`
 	UnloadFirst    []string `json:"unload_first,omitempty"`
 	Force          bool     `json:"force,omitempty"`
+	RespectLeases  bool     `json:"-"`
 	DeferUntilIdle bool     `json:"-"`
 	ForceTerminate bool     `json:"-"`
 	StageOnly      bool     `json:"stage_only,omitempty"`

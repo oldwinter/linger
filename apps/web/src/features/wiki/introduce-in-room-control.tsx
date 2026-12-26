@@ -51,8 +51,10 @@ export function IntroduceInRoom({
         roomName: room.direct_peer?.display_name ?? room.name,
       }),
   });
-  const sendable = (rooms.data?.items ?? []).filter(
+  const roomItems = Array.isArray(rooms.data?.items) ? rooms.data.items : [];
+  const sendable = roomItems.filter(
     (room) =>
+      Boolean(room) &&
       room.kind !== "thread" &&
       !room.archived_at &&
       room.participation !== "left",

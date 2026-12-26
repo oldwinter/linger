@@ -413,8 +413,12 @@ function UnifiedDocumentHeader({
       ) : null}
       {/* A Wiki page stays read-only: Living Actions, Copy link, and Send to
           Room stand beside the overflow menu so the action row stays compact. */}
-      {isWikiPage && document?.capabilities.export ? (
+      {isWikiPage && document?.capabilities.read ? (
         <WikiLivingActions
+          canRestore={
+            document.status === "active" &&
+            document.can_rollback_wiki_version === true
+          }
           documentId={document.id}
           onTimelineOpenExternalChange={setWikiTimelineOpen}
           pageKey={wikiPageKey}

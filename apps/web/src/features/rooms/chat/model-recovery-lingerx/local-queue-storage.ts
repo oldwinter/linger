@@ -747,6 +747,7 @@ function ensureHydratedResult(
           ...runtime,
           editingDraft: "",
           editingItemId: null,
+          editingSessionId: undefined,
         });
       }
     }
@@ -802,6 +803,18 @@ export function isCurrentLocalQueueItem(
   );
 }
 
+function normalizeLocalQueueRuntimeState(
+  state: LocalQueueRuntimeState,
+): LocalQueueRuntimeState {
+  if (state.editingItemId !== null || state.editingSessionId === undefined) {
+    return state;
+  }
+  return {
+    ...state,
+    editingSessionId: undefined,
+  };
+}
+
 export function getLocalQueueRuntimeState(
   scope: LocalQueueScope,
 ): LocalQueueRuntimeState {
@@ -820,7 +833,7 @@ export function updateLocalQueueRuntimeState(
   }
   const key = localQueueStorageKey(scope);
   const current = runtimeStateByKey.get(key) ?? EMPTY_RUNTIME_STATE;
-  const next = updater(current);
+  const next = normalizeLocalQueueRuntimeState(updater(current));
   if (next === current) return;
   runtimeStateByKey.set(key, next);
   notifyKey(key);
@@ -1115,11 +1128,18 @@ export function reconcileCommittedLocalQueueItem(
     return persisted;
   }
   memorySnapshots.set(key, next);
-  if (runtime && runtime.editingItemId === itemId) {
+  if (
+    runtime &&
+    (runtime.editingItemId === itemId ||
+      (remaining.length === 0 &&
+        (runtime.editingItemId !== null ||
+          runtime.editingSessionId !== undefined)))
+  ) {
     runtimeStateByKey.set(key, {
       ...runtime,
       editingDraft: "",
       editingItemId: null,
+      editingSessionId: undefined,
     });
   }
   notifyKey(key);
@@ -1163,11 +1183,18 @@ export function tryRemoveLocalQueueItem(
   }
   memorySnapshots.set(key, next);
   const runtime = runtimeStateByKey.get(key);
-  if (runtime && runtime.editingItemId === itemId) {
+  if (
+    runtime &&
+    (runtime.editingItemId === itemId ||
+      (remaining.length === 0 &&
+        (runtime.editingItemId !== null ||
+          runtime.editingSessionId !== undefined)))
+  ) {
     runtimeStateByKey.set(key, {
       ...runtime,
       editingDraft: "",
       editingItemId: null,
+      editingSessionId: undefined,
     });
   }
   notifyKey(key);
