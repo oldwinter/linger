@@ -1,11 +1,20 @@
 // @vitest-environment node
 
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, type Plugin } from "vite";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import viteConfig from "../../vite.config";
+import viteConfig, { webNoticeAssets } from "../../vite.config";
 
 vi.mock("vite", async (importOriginal) => ({
   ...(await importOriginal<typeof import("vite")>()),
@@ -128,7 +137,7 @@ describe("Vite build configuration", () => {
     },
   );
 
-  it("packages the terminal font notices and licenses in the Web and Desktop UI", async () => {
+  it("packages the Web and Desktop UI notices and licenses", async () => {
     const config = viteConfig({ command: "build", mode: "production" });
     const result = await build({
       configFile: false,
@@ -155,6 +164,11 @@ describe("Vite build configuration", () => {
           : [],
       ),
     );
+    const root = new URL("../../../../", import.meta.url);
+    for (const file of ["NOTICE", "third_party/licenses/alma-MIT.txt"]) {
+      expect(assets.get(file)).toBe(readFileSync(new URL(file, root), "utf8"));
+    }
+    expect(assets.has("third_party/licenses/imsg-MIT.txt")).toBe(false);
     const authors = "Copyright 2020 The JetBrains Mono Project Authors";
     expect(assets.get("NOTICE")).toContain(authors);
     expect(assets.get("third_party/licenses/OFL-1.1.txt")).toContain(authors);
@@ -166,6 +180,28 @@ describe("Vite build configuration", () => {
       const file = "third_party/licenses/" + name + ".txt";
       expect(assets.get("NOTICE")).toContain(file);
       expect(assets.get(file)).toMatch(/copyright/i);
+    }
+  });
+
+  it("requires the infographic license only when NOTICE references it", () => {
+    const root = mkdtempSync(join(tmpdir(), "web-notice-"));
+    const fileName = "third_party/licenses/antv-infographic-MIT.txt";
+    const notice = join(root, "NOTICE");
+    try {
+      writeFileSync(notice, "License text: " + fileName);
+      expect(() => webNoticeAssets(root)).toThrow(/antv-infographic-MIT\.txt/);
+
+      mkdirSync(join(root, "third_party/licenses"), { recursive: true });
+      const source = "Local license fixture\r\n";
+      writeFileSync(join(root, fileName), source);
+      expect(webNoticeAssets(root)).toContainEqual({ fileName, source });
+
+      writeFileSync(notice, "License text: " + fileName + ".bak");
+      expect(webNoticeAssets(root).map((asset) => asset.fileName)).toEqual([
+        "NOTICE",
+      ]);
+    } finally {
+      rmSync(root, { force: true, recursive: true });
     }
   });
 
