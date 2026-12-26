@@ -616,7 +616,7 @@ exit(runLidHold(path: "lock", restoreOnly: mode.hasPrefix("restore"), docked: { 
         """A thin Mach-O with one LC_CODE_SIGNATURE: a CodeDirectory with flags
         and a CMS blob of cms bytes."""
         be = lambda value: value.to_bytes(4, "big")  # noqa: E731
-        directory = be(0xFADE0C02) + be(16) + be(0x20400) + be(flags)
+        directory = be(0xFADE0C02) + be(88) + be(0x20400) + be(flags) + b"\0" * 72
         blob = be(0xFADE0B01) + be(8 + len(cms)) + cms
         superblob = be(0xFADE0CC0) + be(28 + len(directory) + len(blob)) + be(2) \
             + be(0) + be(28) + be(0x10000) + be(28 + len(directory)) + directory + blob

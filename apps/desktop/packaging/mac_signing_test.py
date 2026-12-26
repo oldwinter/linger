@@ -32,24 +32,51 @@ def _le32(value):
     return value.to_bytes(4, "little")
 
 
-def _code_directory(flags, version=0x20500, runtime_version=0x000F0200, pre_encrypt=0):
-    if version >= 0x20500:
+def _code_directory(
+    flags,
+    version=0x20500,
+    runtime_version=0x000F0200,
+    pre_encrypt=0,
+    linkage_offset=0,
+    linkage_size=0,
+    tail_bytes=b"",
+):
+    if version >= 0x20600:
+        header_len = 108
         body = (
             _be32(0xFADE0C02)
-            + _be32(96)
+            + _be32(header_len + len(tail_bytes))
             + _be32(version)
             + _be32(flags)
             + b"\0" * 72
             + _be32(runtime_version)
             + _be32(pre_encrypt)
+            + b"\0" * 4
+            + _be32(linkage_offset)
+            + _be32(linkage_size)
+            + tail_bytes
         )
-    else:
+    elif version >= 0x20500:
+        header_len = 96
         body = (
             _be32(0xFADE0C02)
-            + _be32(88)
+            + _be32(header_len + len(tail_bytes))
             + _be32(version)
             + _be32(flags)
             + b"\0" * 72
+            + _be32(runtime_version)
+            + _be32(pre_encrypt)
+            + tail_bytes
+        )
+    else:
+        header_len = 88
+        body = (
+            _be32(0xFADE0C02)
+            + _be32(header_len + len(tail_bytes))
+            + _be32(version)
+            + _be32(flags)
+            + b"\0" * 72
+            + tail_bytes
         )
     return body
 
@@ -70,6 +97,9 @@ def _signed_macho(
     pre_encrypt=0,
     alternate_flags=None,
     magic=b"\xcf\xfa\xed\xfe",
+    linkage_offset=0,
+    linkage_size=0,
+    tail_bytes=b"",
 ):
     """Builds a synthetic thin Mach-O (32/64-bit, LE/BE) carrying LC_CODE_SIGNATURE."""
     header_specs = {
@@ -80,7 +110,20 @@ def _signed_macho(
     }
     header_size, endian = header_specs[magic]
 
-    blobs = [(0, _code_directory(flags, version, runtime_version, pre_encrypt))]
+    blobs = [
+        (
+            0,
+            _code_directory(
+                flags,
+                version,
+                runtime_version,
+                pre_encrypt,
+                linkage_offset=linkage_offset,
+                linkage_size=linkage_size,
+                tail_bytes=tail_bytes,
+            ),
+        )
+    ]
     if alternate_flags is not None:
         blobs.append((0x1000, _code_directory(alternate_flags, version, runtime_version, pre_encrypt)))
     if cms is not None:
@@ -201,7 +244,13 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
             self.assertEqual(self.mac._be32(stripped, cd_off + 12), 0x0)
 
     def test_strip_keeps_v20500_when_pre_encrypt_offset_is_set(self):
-        binary = _signed_macho(0x10000, version=0x20500, runtime_version=0x000F0200, pre_encrypt=0x4000)
+        binary = _signed_macho(
+            0x10000,
+            version=0x20500,
+            runtime_version=0x000F0200,
+            pre_encrypt=96,
+            tail_bytes=b"\0" * 32,
+        )
         stripped, changed = self.mac.strip_macho_runtime_flags(binary)
         self.assertTrue(changed)
         self.assertFalse(self.mac.has_runtime_or_lv_flags(stripped))
@@ -530,15 +579,90 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
                 self.assertFalse(self.mac.developer_id_signed(mutated))
                 self.assertEqual(list(self.mac._iter_code_directory_ranges(mutated)), [])
 
+    def test_truncated_or_malformed_code_directory_fails_closed(self):
+        valid_205 = _signed_macho(0x10000, cms=b"cms-cert", version=0x20500, tail_bytes=b"ident\0" + b"\0" * 26)
+        self.assertTrue(self.mac.developer_id_signed(valid_205))
+        sig_start = 48
+        cd_off = sig_start + self.mac._be32(valid_205, sig_start + 16)
+
+        def patch(source, offset, value):
+            mutated = bytearray(source)
+            mutated[offset:offset + 4] = _be32(value)
+            return bytes(mutated)
+
+        # Truncating v0x20500 CodeDirectory length below its 96-byte fixed header must fail closed.
+        for bad_len in (16, 20, 32, 87, 88, 95):
+            with self.subTest(v20500_len=bad_len):
+                mutated = patch(valid_205, cd_off + 4, bad_len)
+                self.assertFalse(self.mac.developer_id_signed(mutated))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(mutated)), [])
+
+        # v0x20600 requires at least 108 bytes plus valid linkage bounds.
+        valid_206 = _signed_macho(
+            0x10000,
+            cms=b"cms-cert",
+            version=0x20600,
+            linkage_offset=108,
+            linkage_size=16,
+            tail_bytes=b"\0" * 20,
+        )
+        self.assertTrue(self.mac.developer_id_signed(valid_206))
+        cd206_off = sig_start + self.mac._be32(valid_206, sig_start + 16)
+        for bad_len in (96, 107):
+            with self.subTest(v20600_len=bad_len):
+                mutated = patch(valid_206, cd206_off + 4, bad_len)
+                self.assertFalse(self.mac.developer_id_signed(mutated))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(mutated)), [])
+
+        # Version < 0x20000 and out-of-bounds internal offsets must all fail closed.
+        cd205_len = self.mac._be32(valid_205, cd_off + 4)
+        bad_offset_cases = (
+            ("version_below_20000", patch(valid_205, cd_off + 8, 0x1FFFF)),
+            ("ident_inside_header", patch(valid_205, cd_off + 20, 16)),
+            ("ident_past_end", patch(valid_205, cd_off + 20, cd205_len)),
+            ("hash_past_end", patch(valid_205, cd_off + 16, cd205_len + 4)),
+            ("slots_without_hash_offset", patch(valid_205, cd_off + 28, 1)),
+            ("scatter_past_end", patch(valid_205, cd_off + 44, cd205_len)),
+            ("team_past_end", patch(valid_205, cd_off + 48, cd205_len)),
+            ("pre_encrypt_past_end", patch(valid_205, cd_off + 92, cd205_len)),
+            ("linkage_past_end", patch(valid_206, cd206_off + 104, 64)),
+            ("linkage_inside_header", patch(valid_206, cd206_off + 100, 32)),
+            ("linkage_zero_size", patch(valid_206, cd206_off + 104, 0)),
+        )
+        for label, mutated in bad_offset_cases:
+            with self.subTest(case=label):
+                self.assertFalse(self.mac.developer_id_signed(mutated))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(mutated)), [])
+
+        # A malformed alternate CodeDirectory alongside a valid primary slot 0 must fail developer_id_signed.
+        dual_cd = _signed_macho(0x10000, cms=b"cms-cert", alternate_flags=0x10000)
+        self.assertTrue(self.mac.developer_id_signed(dual_cd))
+        alt_off = sig_start + self.mac._be32(dual_cd, sig_start + 24)
+        bad_alt = patch(dual_cd, alt_off + 4, 16)
+        self.assertFalse(self.mac.developer_id_signed(bad_alt))
+
     def test_stream_slice_validation_matches_bytes_on_truncated_streams(self):
-        # Thin streams shorter than header or shorter than stale st_size must return [].
+        # Thin streams shorter than header or with mismatched explicit total must return [].
+        self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_64)), [])
         self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_64), 32), [])
         self.assertEqual(list(self.mac._macho_slices(self.mac.MH_MAGIC_64)), [])
         self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_32), 28), [])
         self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(MACHO_UNSIGNED), 64), [])
         self.assertEqual(
-            self.mac._macho_slices_from_stream(io.BytesIO(MACHO_UNSIGNED), len(MACHO_UNSIGNED)),
+            self.mac._macho_slices_from_stream(io.BytesIO(MACHO_UNSIGNED)),
             [(0, len(MACHO_UNSIGNED))],
+        )
+
+        # Passing an explicit total smaller or larger than a valid thin stream must fail closed (never fake-truncate).
+        valid_thin = _signed_macho(0x10000, cms=b"cms-cert")
+        self.assertEqual(
+            self.mac._macho_slices_from_stream(io.BytesIO(valid_thin)),
+            [(0, len(valid_thin))],
+        )
+        self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(valid_thin), 32), [])
+        self.assertEqual(
+            self.mac._macho_slices_from_stream(io.BytesIO(valid_thin), len(valid_thin) + 16),
+            [],
         )
 
         # FAT streams shorter than stale total (either missing slice header bytes or trailing byte) must return [].
@@ -547,6 +671,10 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         valid_fat = _fat_macho([slice_a, slice_b], magic=self.mac.FAT_MAGIC)
         expected_slices = list(self.mac._macho_slices(valid_fat))
         self.assertEqual(len(expected_slices), 2)
+        self.assertEqual(
+            self.mac._macho_slices_from_stream(io.BytesIO(valid_fat)),
+            expected_slices,
+        )
         self.assertEqual(
             self.mac._macho_slices_from_stream(io.BytesIO(valid_fat), len(valid_fat)),
             expected_slices,
@@ -564,6 +692,10 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
                 short_bytes = valid_fat[:cut]
                 self.assertEqual(
                     self.mac._macho_slices_from_stream(io.BytesIO(short_bytes), len(valid_fat)),
+                    [],
+                )
+                self.assertEqual(
+                    self.mac._macho_slices_from_stream(io.BytesIO(short_bytes)),
                     [],
                 )
                 self.assertEqual(list(self.mac._macho_slices(short_bytes)), [])

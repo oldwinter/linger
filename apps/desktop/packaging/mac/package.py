@@ -366,7 +366,7 @@ def check_window_share_helper(arch, required=False):
             )
         return
     with open(path, "rb") as source:
-        if not _macho_slices_from_stream(source, os.path.getsize(path)):
+        if not _macho_slices_from_stream(source):
             sys.exit(f"{path} is not a Mach-O executable")
 
 
@@ -524,13 +524,24 @@ def _macho_slices(data):
     yield from _validate_macho_slices(lambda offset, length: data[offset:offset + length], len(data))
 
 
-def _macho_slices_from_stream(source, total):
-    """Returns validated [(start, end), ...] thin Mach-O slices from a seekable binary stream."""
+def _macho_slices_from_stream(source, total=None):
+    """Returns validated [(start, end), ...] thin Mach-O slices from a seekable binary stream.
+
+    Measures the stream's actual byte length via SEEK_END so results match
+    _macho_slices() even if a caller's stat size is stale; if an explicit total
+    is provided and disagrees with the stream's actual length, fails closed and
+    returns [].
+    """
+    source.seek(0, os.SEEK_END)
+    actual_size = source.tell()
+    if total is not None and total != actual_size:
+        return []
+
     def read_at(offset, length):
         source.seek(offset)
         return source.read(length)
 
-    return _validate_macho_slices(read_at, total)
+    return _validate_macho_slices(read_at, actual_size)
 
 
 def _is_macho_bytes(data):
@@ -547,12 +558,83 @@ def macho_files(app):
                 st = os.lstat(path)
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+            if not stat.S_ISREG(st.st_mode):
                 continue
             with open(path, "rb") as source:
-                if _macho_slices_from_stream(source, st.st_size):
+                if _macho_slices_from_stream(source):
                     found.append(os.path.relpath(path, app).replace(os.sep, "/"))
     return sorted(found)
+
+
+def _code_directory_min_length(version):
+    """Minimum fixed header length in bytes for a CS_CodeDirectory version."""
+    if version < 0x20000:
+        return None
+    if version >= 0x20600:
+        return 108
+    if version >= 0x20500:
+        return 96
+    if version >= 0x20400:
+        return 88
+    if version >= 0x20300:
+        return 64
+    if version >= 0x20200:
+        return 52
+    if version >= 0x20100:
+        return 48
+    return 44
+
+
+def _is_valid_code_directory(data, cd_off, cd_end):
+    """Validates a CS_CodeDirectory blob's version header length and internal offsets."""
+    cd_len = cd_end - cd_off
+    if cd_len < 16 or _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
+        return False
+    version = _be32(data, cd_off + 8)
+    min_len = _code_directory_min_length(version)
+    if min_len is None or cd_len < min_len:
+        return False
+    hash_offset = _be32(data, cd_off + 16)
+    ident_offset = _be32(data, cd_off + 20)
+    n_special = _be32(data, cd_off + 24)
+    n_code = _be32(data, cd_off + 28)
+    hash_size = data[cd_off + 36]
+    if ident_offset and (ident_offset < min_len or ident_offset >= cd_len):
+        return False
+    if hash_offset:
+        special_bytes = n_special * hash_size
+        code_bytes = n_code * hash_size
+        if (
+            hash_offset < min_len + special_bytes
+            or hash_offset > cd_len
+            or hash_offset + code_bytes > cd_len
+        ):
+            return False
+    elif n_special or n_code:
+        return False
+    if version >= 0x20100:
+        scatter_offset = _be32(data, cd_off + 44)
+        if scatter_offset and (scatter_offset < min_len or scatter_offset >= cd_len):
+            return False
+    if version >= 0x20200:
+        team_offset = _be32(data, cd_off + 48)
+        if team_offset and (team_offset < min_len or team_offset >= cd_len):
+            return False
+    if version >= 0x20500:
+        pre_encrypt_offset = _be32(data, cd_off + 92)
+        if pre_encrypt_offset and (pre_encrypt_offset < min_len or pre_encrypt_offset >= cd_len):
+            return False
+    if version >= 0x20600:
+        linkage_offset = _be32(data, cd_off + 100)
+        linkage_size = _be32(data, cd_off + 104)
+        if linkage_offset or linkage_size:
+            if (
+                linkage_size == 0
+                or linkage_offset < min_len
+                or linkage_offset + linkage_size > cd_len
+            ):
+                return False
+    return True
 
 
 def _slice_signature_blobs(data, slice_start, slice_end):
@@ -607,13 +689,13 @@ def _slice_signature_blobs(data, slice_start, slice_end):
 
 
 def _iter_code_directory_ranges(data):
-    """Yields (start, end) byte ranges of every CodeDirectory blob in data."""
+    """Yields (start, end) byte ranges of every valid CodeDirectory blob in data."""
     for slice_start, slice_end in _macho_slices(data):
         blobs = _slice_signature_blobs(data, slice_start, slice_end)
         if not blobs:
             continue
         for _, blob_off, blob_end in blobs:
-            if blob_end - blob_off >= 16 and _be32(data, blob_off) == CSMAGIC_CODEDIRECTORY:
+            if _is_valid_code_directory(data, blob_off, blob_end):
                 yield blob_off, blob_end
 
 
@@ -722,14 +804,16 @@ def developer_id_signed(data):
         blobs = _slice_signature_blobs(data, slice_start, slice_end)
         if not blobs:
             return False
-        cd_range = next(
-            (
-                (off, end)
-                for slot, off, end in blobs
-                if slot == 0 and end - off >= 16 and _be32(data, off) == CSMAGIC_CODEDIRECTORY
-            ),
-            None,
-        )
+        cd_blobs = [
+            (slot, off, end)
+            for slot, off, end in blobs
+            if _be32(data, off) == CSMAGIC_CODEDIRECTORY or slot == 0
+        ]
+        if not cd_blobs or any(
+            not _is_valid_code_directory(data, off, end) for _, off, end in cd_blobs
+        ):
+            return False
+        cd_range = next(((off, end) for slot, off, end in cd_blobs if slot == 0), None)
         cms_range = next(
             (
                 (off, end)
@@ -796,10 +880,10 @@ def check_flattened_native_signed(app):
                 st = os.lstat(path)
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+            if not stat.S_ISREG(st.st_mode):
                 continue
             with open(path, "rb") as source:
-                if not _macho_slices_from_stream(source, st.st_size):
+                if not _macho_slices_from_stream(source):
                     continue
                 source.seek(0)
                 data = source.read()
@@ -826,10 +910,10 @@ def signing_scopes(app, path):
         st = os.lstat(full)
     except OSError:
         return [f"{path}@0"]
-    if not stat.S_ISREG(st.st_mode) or st.st_size < 28:
+    if not stat.S_ISREG(st.st_mode):
         return [f"{path}@0"]
     with open(full, "rb") as source:
-        slices = _macho_slices_from_stream(source, st.st_size)
+        slices = _macho_slices_from_stream(source)
     count = len(slices) if slices else 1
     return [f"{path}@{index}" for index in range(count)]
 
