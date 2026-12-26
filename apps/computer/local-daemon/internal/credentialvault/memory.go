@@ -280,9 +280,13 @@ func (s *SecretScrubber) ScrubString(text string) string {
 			out = strings.ReplaceAll(out, tok, RedactedPlaceholder)
 		}
 	}
-	if strings.ContainsAny(out, "%&\\") {
-		out = scrubEncodedEchoes(out, tokens, encodedEcho)
+	if !strings.ContainsAny(out, "%&\\") {
+		if strings.Contains(out, "+") {
+			out = scrubEncodedEchoes(out, tokens, encodedQueryEcho)
+		}
+		return out
 	}
+	out = scrubEncodedEchoes(out, tokens, encodedEcho)
 	// A plus is literal in a path but represents a space in a query.
 	if strings.Contains(out, "+") || strings.Contains(out, "%2B") || strings.Contains(out, "%2b") {
 		out = scrubEncodedEchoes(out, tokens, encodedQueryEcho)
