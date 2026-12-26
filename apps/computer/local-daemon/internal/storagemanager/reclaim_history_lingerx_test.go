@@ -1608,3 +1608,38 @@ func TestHistoryReclaimMovesExactFileName(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryReclaimRechecksArchivedTaskAfterActivityRead(t *testing.T) {
+	state := t.TempDir()
+	relID := "tenants/t1/agents/a/rooms/r1/tasks/workitem_1"
+	task := filepath.Join(state, "task-workspaces", filepath.FromSlash(relID))
+	if err := os.MkdirAll(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(task, "deliverable.md")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTreeModTime(t, task, time.Now().Add(-30*24*time.Hour))
+	var calls atomic.Int32
+	svc := NewService(Dependencies{StateDirectory: state, HomeDirectory: t.TempDir(),
+		ActiveOperations: func() []ActiveOperation {
+			if calls.Add(1) == 2 {
+				if err := os.WriteFile(path, []byte("new work"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return nil
+		},
+	})
+	result, err := svc.ExecuteHistoryReclaim(t.Context(), HistoryReclaimExecuteRequest{
+		Categories: []CleanupCategory{CategoryTaskWorkspacesArchived},
+		Mode:       HistoryReclaimModePermanent, IdleDays: 14, ConfirmPermanent: true, SelectedItemIDs: []string{relID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new work" || result.CleanedItems != 0 || result.SkippedActiveItems != 1 {
+		t.Fatalf("fresh task content = %q, err = %v, cleaned = %d, protected = %d", data, err, result.CleanedItems, result.SkippedActiveItems)
+	}
+}

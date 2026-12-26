@@ -1387,11 +1387,12 @@ func (s *Service) executeTaskWorkspacesArchived(
 				return
 			}
 
-			// Query fresh active state BEFORE scanning live mtime so any
-			// concurrent op or file write happening right before mutation is caught.
 			active := s.historyActiveSnapshot()
-			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
 			dirtyWt := countDirtyWorktreesInTask(ctx, taskRoot, taskFullPath, stateDir)
+			// A deliverable may change while Git or the activity provider is
+			// being queried. Check the tree after both, as for cache cleanup.
+			finalActive := s.historyActiveSnapshot()
+			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
 			_ = taskRoot.Close()
 
 			if sub.Truncated || sub.Incomplete {
@@ -1401,6 +1402,7 @@ func (s *Service) executeTaskWorkspacesArchived(
 			if now.Sub(sub.ModTime) < threshold ||
 				isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) ||
 				directoryHasAnyActiveLock(taskFullPath) ||
+				finalActive.matchesTask(taskFullPath, taskName, agentKey) ||
 				active.matchesTask(taskFullPath, taskName, agentKey) {
 				res.SkippedActiveItems++
 				res.SkippedItems++
@@ -1408,12 +1410,6 @@ func (s *Service) executeTaskWorkspacesArchived(
 			}
 			if dirtyWt > 0 {
 				res.SkippedDirtyWorktrees += dirtyWt
-				res.SkippedItems++
-				return
-			}
-			// Final fresh active/lock recheck immediately before mutating.
-			if finalActive := s.historyActiveSnapshot(); finalActive.matchesTask(taskFullPath, taskName, agentKey) || directoryHasAnyActiveLock(taskFullPath) {
-				res.SkippedActiveItems++
 				res.SkippedItems++
 				return
 			}
