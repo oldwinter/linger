@@ -1,0 +1,520 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import {
+  localizePage,
+  resolvePageMessages,
+  type ResolvedPageMessages,
+} from "../i18n/page.js";
+import { quickNoteMessages } from "./quick-note.messages.js";
+
+const shellFile = (name: string): string =>
+  readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), name),
+    "utf8",
+  );
+
+const rawPage = shellFile("quick-note.html");
+const messagesRuntime = shellFile("messages.html");
+
+interface MountOptions {
+  language?: "en" | "zh-CN";
+  platform?: string;
+  submitResult?: { ok: true } | { ok: false; message: string };
+}
+
+function mountQuickNote(options: MountOptions = {}) {
+  const language = options.language ?? "en";
+  const submit = vi.fn(
+    async (_text: string) => options.submitResult ?? ({ ok: true } as const),
+  );
+  const cancel = vi.fn();
+  const cancelAutoClose = vi.fn();
+  const setAutoClosePaused = vi.fn();
+  let langListener: ((payload: ResolvedPageMessages) => void) | undefined;
+
+  Object.defineProperty(window, "lingerQuickNote", {
+    configurable: true,
+    value: {
+      platform: options.platform ?? "darwin",
+      submit,
+      cancel,
+      cancelAutoClose,
+      setAutoClosePaused,
+      onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
+        langListener = cb;
+        return () => {
+          langListener = undefined;
+        };
+      },
+    },
+  });
+
+  const page = localizePage(
+    rawPage,
+    messagesRuntime,
+    quickNoteMessages,
+    language,
+  );
+  const bodyMatch = /<body[^>]*>([\s\S]*)<\/body>/u.exec(page);
+  expect(bodyMatch).not.toBeNull();
+  const body = bodyMatch![1]!;
+  const jsonMatch =
+    /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
+      body,
+    );
+  expect(jsonMatch).not.toBeNull();
+  const scriptMatches = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+  expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
+
+  document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  const json = document.createElement("script");
+  json.type = "application/json";
+  json.id = "linger-messages";
+  json.textContent = jsonMatch![1]!;
+  document.body.appendChild(json);
+
+  for (const match of scriptMatches) {
+    new Function(match[1]!)();
+  }
+
+  return {
+    submit,
+    cancel,
+    cancelAutoClose,
+    setAutoClosePaused,
+    pushLanguage: (nextLang: "en" | "zh-CN") => {
+      langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
+    },
+  };
+}
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    clear: () => store.clear(),
+    getItem: (key: string) => store.get(key) ?? null,
+    key: (index: number) => [...store.keys()][index] ?? null,
+    get length() {
+      return store.size;
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+}
+
+let storage: Storage;
+const registeredListeners: {
+  target: EventTarget;
+  type: string;
+  listener: EventListenerOrEventListenerObject;
+  options?: boolean | AddEventListenerOptions;
+}[] = [];
+const origDocAdd = document.addEventListener.bind(document);
+const origWinAdd = window.addEventListener.bind(window);
+
+beforeEach(() => {
+  storage = createMemoryStorage();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  document.body.innerHTML = "";
+  vi.spyOn(document, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: document, type, listener, options });
+      origDocAdd(type, listener, options);
+    },
+  );
+  vi.spyOn(window, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: window, type, listener, options });
+      origWinAdd(type, listener, options);
+    },
+  );
+});
+
+afterEach(() => {
+  for (const item of registeredListeners.splice(0)) {
+    item.target.removeEventListener(item.type, item.listener, item.options);
+  }
+  storage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("quick-note.html draft safety, UX controls, and live language update", () => {
+  it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
+    const first = mountQuickNote({ platform: "darwin" });
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      "⌘↵ to save · Esc to close",
+    );
+
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.value = "Draft thought to keep";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Pressing Escape preserves the draft locally and requests window close.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(first.cancel).toHaveBeenCalledOnce();
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBe(
+      "Draft thought to keep",
+    );
+
+    // Reopening restores the draft, reveals the restored pill, and Clear wipes it.
+    const second = mountQuickNote({ platform: "win32" });
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      "Ctrl+Enter to save · Esc to close",
+    );
+    const restoredTextarea = document.getElementById(
+      "note",
+    ) as HTMLTextAreaElement;
+    expect(restoredTextarea.value).toBe("Draft thought to keep");
+    expect(document.getElementById("draft-pill")?.hidden).toBe(false);
+
+    document.getElementById("clear-draft")!.click();
+    expect(restoredTextarea.value).toBe("");
+    expect(document.getElementById("draft-pill")?.hidden).toBe(true);
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Explicit Cancel button also closes cleanly.
+    document.getElementById("cancel")!.click();
+    expect(second.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels auto-close on new input after a successful save and updates language in place without wiping draft", async () => {
+    const mounted = mountQuickNote({ platform: "darwin" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+
+    textarea.value = "First saved note";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mounted.submit).toHaveBeenCalledWith("First saved note");
+    expect(textarea.value).toBe("");
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Typing a second note immediately cancels the auto-close timer.
+    textarea.value = "Second note in progress";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(mounted.cancelAutoClose).toHaveBeenCalledOnce();
+
+    // Switching language updates UI strings in place without losing textarea text.
+    mounted.pushLanguage("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.querySelector('label[for="note"]')?.textContent).toBe(
+      zhCN.quickNote.label,
+    );
+    expect(document.getElementById("cancel")?.textContent).toBe(
+      zhCN.quickNote.cancel,
+    );
+    expect(textarea.value).toBe("Second note in progress");
+  });
+
+  it("shows the character counter near the 20,000-character limit and blocks oversized submits", () => {
+    const mounted = mountQuickNote({ platform: "darwin" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const counter = document.getElementById("char-count")!;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+
+    expect(counter.hidden).toBe(true);
+
+    textarea.value = "a".repeat(16_000);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(counter.hidden).toBe(false);
+    expect(counter.dataset.tone).toBeUndefined();
+    expect(saveBtn.disabled).toBe(false);
+
+    textarea.value = "a".repeat(20_005);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(counter.dataset.tone).toBe("error");
+    expect(saveBtn.disabled).toBe(true);
+
+    saveBtn.click();
+    expect(mounted.submit).not.toHaveBeenCalled();
+  });
+
+  it("clarifies Save draft & close vs Clear button and pauses auto-close while hovering after save", async () => {
+    const mounted = mountQuickNote({ platform: "darwin", language: "en" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const cancelBtn = document.getElementById("cancel") as HTMLButtonElement;
+    const clearBtn = document.getElementById("clear") as HTMLButtonElement;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+    const mainEl = document.querySelector("main")!;
+
+    expect(cancelBtn.textContent).toBe("Save draft & close");
+    expect(clearBtn.hidden).toBe(true);
+
+    // Typing shows the lightweight Clear action; clicking it genuinely discards the draft.
+    textarea.value = "Temporary scratch text";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(clearBtn.hidden).toBe(false);
+    expect(clearBtn.textContent).toBe("Clear");
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBe(
+      "Temporary scratch text",
+    );
+
+    clearBtn.click();
+    expect(textarea.value).toBe("");
+    expect(clearBtn.hidden).toBe(true);
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Saving succeeds -> hovering pauses auto-close, leaving resumes it.
+    textarea.value = "Confirmed thought";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clearBtn.hidden).toBe(true);
+
+    mainEl.dispatchEvent(new MouseEvent("mouseenter"));
+    expect(mounted.setAutoClosePaused).toHaveBeenLastCalledWith(true);
+
+    mainEl.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(mounted.setAutoClosePaused).toHaveBeenLastCalledWith(false);
+
+    // zh-CN localizes Save draft & close and Clear cleanly.
+    mounted.pushLanguage("zh-CN");
+    expect(cancelBtn.textContent).toBe(zhCN.quickNote.cancel);
+    expect(clearBtn.textContent).toBe(zhCN.quickNote.clearDraft);
+  });
+
+  it("supports Ask mode preview with safe Markdown rendering and Cmd+O promote to Side Chat", async () => {
+    let modeListener: ((mode: "ask" | "dispatch" | "note") => void) | undefined;
+    const askStart = vi.fn(async () => ({
+      ok: true as const,
+      snapshot: {
+        sideChatId: "sc-preview-1",
+        title: "Explain build error",
+        reasoningEffortOverride: "low",
+        runStatus: "idle" as const,
+        messages: [
+          {
+            id: "m1",
+            authorKind: "human" as const,
+            authorName: "You",
+            body: "Explain build error",
+            createdAt: "2026-12-09T12:00:00Z",
+          },
+          {
+            id: "m2",
+            authorKind: "agent" as const,
+            authorName: "Another Me",
+            body: "Check `<img src=x onerror=alert(1)>` and **main.ts**.",
+            createdAt: "2026-12-09T12:00:01Z",
+          },
+        ],
+      },
+    }));
+    const askPromote = vi.fn(async () => ({ ok: true as const }));
+    const getContext = vi.fn(async () => ({
+      connected: true,
+      signedIn: true,
+      anotherMeAvailable: true,
+      anotherMeName: "Another Me",
+      anotherMeRoomId: "room-am",
+      model: "claude-opus-4-6",
+      allowedReasoningEfforts: ["low", "medium", "high"],
+      askReasoningEffort: "low",
+      recentQuickAsks: [],
+    }));
+    const resize = vi.fn();
+
+    mountQuickNote({ platform: "darwin" });
+    Object.assign(
+      (
+        window as unknown as {
+          lingerQuickNote: Record<string, unknown>;
+        }
+      ).lingerQuickNote,
+      {
+        getContext,
+        askStart,
+        askPromote,
+        resize,
+        askStopPolling: vi.fn(),
+        onModeChanged: (cb: (mode: "ask" | "dispatch" | "note") => void) => {
+          modeListener = cb;
+          return () => {
+            modeListener = undefined;
+          };
+        },
+      },
+    );
+    // Switch to Ask mode via tab click (triggers refreshContext & Ask UI).
+    document.getElementById("tab-ask")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getContext).toHaveBeenCalled();
+
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.value = "Explain build error";
+    textarea.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(askStart).toHaveBeenCalledWith({
+      prompt: "Explain build error",
+      reasoningEffort: "low",
+    });
+    expect(document.getElementById("preview-pane")?.hidden).toBe(false);
+    // Safe DOM rendering: no <img> injected from Markdown.
+    expect(document.querySelectorAll("#preview-messages img")).toHaveLength(0);
+    expect(document.getElementById("preview-messages")?.textContent).toContain(
+      "main.ts",
+    );
+
+    // Cmd+O promotes the preview into Another Me Side Chat.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "o", metaKey: true, bubbles: true }),
+    );
+    await Promise.resolve();
+    expect(askPromote).toHaveBeenCalledWith("sc-preview-1");
+    expect(modeListener).toBeUndefined();
+  });
+
+  it("supports Raycast keyboard flow: arrow selection in recent asks, Cmd+K actions popover with Esc back-step, effort selection, and Cmd+1/2/3 mode jump", async () => {
+    const askOpenRecent = vi.fn(async (sideChatId: string) => ({
+      ok: true as const,
+      snapshot: {
+        sideChatId,
+        title: "Explain vibrancy",
+        runStatus: "idle" as const,
+        messages: [
+          {
+            id: "m1",
+            authorKind: "agent" as const,
+            authorName: "Another Me",
+            body: "Use `under-window`.",
+            createdAt: "2026-12-12T10:00:00Z",
+          },
+        ],
+      },
+    }));
+    const setAskEffort = vi.fn(async (effort: string) => ({
+      askReasoningEffort: effort,
+    }));
+    const getContext = vi.fn(async () => ({
+      connected: true,
+      signedIn: true,
+      anotherMeAvailable: true,
+      anotherMeName: "Another Me",
+      anotherMeRoomId: "room-am",
+      model: "claude-opus-4-6",
+      allowedReasoningEfforts: ["low", "medium", "high"],
+      askReasoningEffort: "low",
+      recentQuickAsks: [
+        {
+          id: "sc-r1",
+          title: "First recent ask",
+          updatedAt: "2026-12-12T10:00:00Z",
+          runState: "idle" as const,
+        },
+        {
+          id: "sc-r2",
+          title: "Explain vibrancy",
+          updatedAt: "2026-12-12T09:00:00Z",
+          runState: "idle" as const,
+        },
+      ],
+    }));
+
+    const mounted = mountQuickNote({ platform: "darwin" });
+    Object.assign(
+      (
+        window as unknown as {
+          lingerQuickNote: Record<string, unknown>;
+        }
+      ).lingerQuickNote,
+      {
+        getContext,
+        askOpenRecent,
+        setAskEffort,
+        askStopPolling: vi.fn(),
+        resize: vi.fn(),
+      },
+    );
+
+    // Cmd+1 jumps straight to Ask mode.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "1", metaKey: true, bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      document.getElementById("tab-ask")?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    // ArrowDown moves selection to second recent quick ask, Enter opens it.
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    const rows = document.querySelectorAll('[data-role="list-item"]');
+    expect(rows[1]?.getAttribute("aria-selected")).toBe("true");
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(askOpenRecent).toHaveBeenCalledWith("sc-r2");
+    expect(document.getElementById("preview-pane")?.hidden).toBe(false);
+
+    // Cmd+K opens Actions popover; first Escape closes popover without dismissing window.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    const popover = document.getElementById("actions-popover")!;
+    expect(popover.hidden).toBe(false);
+
+    // Selecting "High" effort inside the Actions popover persists via setAskEffort.
+    const highBtn = [
+      ...popover.querySelectorAll('[data-role="action-item"]'),
+    ].find((el) => el.textContent?.includes("High")) as
+      | HTMLButtonElement
+      | undefined;
+    expect(highBtn).toBeDefined();
+    highBtn!.click();
+    await Promise.resolve();
+    expect(setAskEffort).toHaveBeenCalledWith("high");
+    expect(popover.hidden).toBe(true);
+
+    // Reopen Cmd+K, press Escape -> closes popover only (cancel NOT called yet).
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    expect(popover.hidden).toBe(false);
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(popover.hidden).toBe(true);
+    expect(mounted.cancel).not.toHaveBeenCalled();
+
+    // Second Escape dismisses the window cleanly.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(mounted.cancel).toHaveBeenCalledOnce();
+  });
+});

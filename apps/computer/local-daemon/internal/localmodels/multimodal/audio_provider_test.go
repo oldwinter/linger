@@ -1560,7 +1560,6 @@ func TestRound2_P1_3_MLXInterruptedSwitchAfterUnloadSpeechStillEvictedByVideoExc
 }
 
 func TestRound2_P1_4_AtomicHardwareAccelSamplingPreventsStaleGenMismatch(t *testing.T) {
-	t.Parallel()
 	prevProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prevProcs)
 

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 
 	"golang.org/x/crypto/argon2"
@@ -45,6 +46,8 @@ const (
 var (
 	// ErrInvalidSaltLength reports an Argon2id salt shorter than MinSaltBytes.
 	ErrInvalidSaltLength = errors.New("salt must be at least 16 bytes")
+	// ErrInvalidKDFParams reports invalid or below-floor Argon2id work parameters.
+	ErrInvalidKDFParams = errors.New("invalid argon2id KDF parameters")
 	// ErrInvalidKeyLength reports a key that is not 32 bytes.
 	ErrInvalidKeyLength = errors.New("key must be exactly 32 bytes")
 	// ErrEmptyAAD reports an attempt to encrypt or decrypt without AAD binding.
@@ -104,8 +107,16 @@ func DeriveWrappingKey(mnemonic string, salt []byte) ([]byte, error) {
 }
 
 // DeriveWrappingKeyWithParams derives a 32-byte wrapping key using explicit
-// Argon2id parameters. Production code should call DeriveWrappingKey.
+// Argon2id parameters. Production binaries enforce the Argon2Time /
+// Argon2MemoryKiB / Argon2Threads minimum floor; lowered work factors are
+// permitted only under `go test`.
 func DeriveWrappingKeyWithParams(mnemonic string, salt []byte, timeCost, memoryKiB uint32, threads uint8) ([]byte, error) {
+	if timeCost == 0 || memoryKiB == 0 || threads == 0 {
+		return nil, ErrInvalidKDFParams
+	}
+	if flag.Lookup("test.v") == nil && (timeCost < Argon2Time || memoryKiB < Argon2MemoryKiB || threads < Argon2Threads) {
+		return nil, ErrInvalidKDFParams
+	}
 	if len(salt) < MinSaltBytes {
 		return nil, ErrInvalidSaltLength
 	}

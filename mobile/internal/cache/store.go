@@ -102,9 +102,15 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// latestCacheSchemaVersion is the highest schema_migrations version applied by
+// Store.migrate. Keep in lockstep with every migration step below; enforced by
+// TestLatestCacheSchemaVersionMatchesMigrations.
+const latestCacheSchemaVersion int64 = 5
+
 func (s *Store) migrate(ctx context.Context) error {
 	// Fast path for already-migrated databases: skip DDL parsing and write
-	// transactions when all schema versions are present.
+	// transactions when every schema version up to latestCacheSchemaVersion is
+	// already present.
 	applied := map[int64]bool{}
 	if rows, qErr := s.db.Query(ctx, `SELECT version FROM schema_migrations`); qErr == nil {
 		for _, row := range rows.Values {
@@ -114,7 +120,14 @@ func (s *Store) migrate(ctx context.Context) error {
 				}
 			}
 		}
-		if applied[1] && applied[2] && applied[3] && applied[4] && applied[5] {
+		allApplied := true
+		for v := int64(1); v <= latestCacheSchemaVersion; v++ {
+			if !applied[v] {
+				allApplied = false
+				break
+			}
+		}
+		if allApplied {
 			return nil
 		}
 	}

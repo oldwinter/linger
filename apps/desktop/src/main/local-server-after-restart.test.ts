@@ -1426,10 +1426,12 @@ describe("LocalServerModule after a restart", () => {
       await waitForInstaller(() =>
         expect(f.module.status().phase).toBe("ready"),
       );
-      await vi.waitFor(() =>
-        expect(info).toHaveBeenCalledWith("local_server.source_in_use", {
-          source: "previous",
-        }),
+      await vi.waitFor(
+        () =>
+          expect(info).toHaveBeenCalledWith("local_server.source_in_use", {
+            source: "previous",
+          }),
+        { timeout: 5_000 },
       );
       expect(readdirSync(sources).sort()).toEqual(
         [archive.sha256.slice(0, 16), "previous"].sort(),

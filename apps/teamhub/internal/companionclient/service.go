@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -107,9 +108,9 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		autoSyncInterval = defaultAutoSyncInterval
 	}
 
-	deriveWrappingKey := opts.DeriveWrappingKeyForTest
-	if deriveWrappingKey == nil {
-		deriveWrappingKey = companioncrypto.DeriveWrappingKey
+	deriveWrappingKey := companioncrypto.DeriveWrappingKey
+	if opts.DeriveWrappingKeyForTest != nil && flag.Lookup("test.v") != nil {
+		deriveWrappingKey = opts.DeriveWrappingKeyForTest
 	}
 
 	s := &Service{

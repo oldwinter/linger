@@ -1069,7 +1069,6 @@ func TestAntigravitySelfHealsWhenResumedSessionReplaysNoPrompts(t *testing.T) {
 }
 
 func TestAntigravityWaitsForACommandItMovedToTheBackground(t *testing.T) {
-	t.Parallel()
 	quiet := antigravityQuietWindow
 	antigravityQuietWindow = 300 * time.Millisecond
 	t.Cleanup(func() { antigravityQuietWindow = quiet })
@@ -1107,7 +1106,6 @@ func TestAntigravityEndsTheBackgroundWaitWhenAgyExits(t *testing.T) {
 }
 
 func TestAntigravityBoundsTheBackgroundWait(t *testing.T) {
-	t.Parallel()
 	limit := antigravityBackgroundLimit
 	antigravityBackgroundLimit = 300 * time.Millisecond
 	t.Cleanup(func() { antigravityBackgroundLimit = limit })

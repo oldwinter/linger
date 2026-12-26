@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"database/sql"
+	"flag"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,8 +16,12 @@ type sqliteDB struct{ *sql.DB }
 // NewFastTestOpener returns a SQLite Opener for unit tests that seeds newly
 // created database files from an in-memory copy of a once-migrated empty schema
 // and sets PRAGMA synchronous = OFF to avoid per-test DDL parsing and disk
-// fsync overhead while keeping real on-disk SQLite and FTS5 behavior.
+// fsync overhead while keeping real on-disk SQLite and FTS5 behavior. Outside
+// `go test` binaries it falls back to builtinDefaultOpener.
 func NewFastTestOpener() Opener {
+	if flag.Lookup("test.v") == nil {
+		return builtinDefaultOpener
+	}
 	var (
 		tmplOnce  sync.Once
 		tmplBytes []byte

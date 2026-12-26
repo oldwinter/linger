@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -141,8 +142,12 @@ func (s *Service) SetClock(fn func() time.Time) {
 }
 
 // SetScryptCostForTest overrides the scrypt N work factor for tests that do not
-// exercise password KDF cost. Production callers must leave the default (16384).
+// exercise password KDF cost. It is a no-op outside `go test` binaries so
+// production callers always retain the default (16384).
 func (s *Service) SetScryptCostForTest(n int) {
+	if flag.Lookup("test.v") == nil {
+		return
+	}
 	if n > 1 && n&(n-1) == 0 {
 		s.scryptN = n
 	}

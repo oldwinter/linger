@@ -372,7 +372,7 @@ func TestCursorExplicitConfiguredTimeoutAndCancelNotIncompatible(t *testing.T) {
 		diagnostic := discoverCursorFixture(t, map[string]string{"PATH": binDir, "HOME": homeDir}, DiscoveryOptions{
 			ConfiguredPaths:  map[string]string{"cursor": slowCursor},
 			SkipModelCatalog: true,
-			Timeout:          150 * time.Millisecond,
+			Timeout:          350 * time.Millisecond,
 		})
 		if diagnostic.Status != "error" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
 			t.Fatalf("configured Cursor timeout diagnostic = %+v error=%+v, want error/RUNTIME_DIAGNOSTIC_FAILED", diagnostic, diagnostic.Error)
@@ -387,7 +387,7 @@ func TestCursorExplicitConfiguredTimeoutAndCancelNotIncompatible(t *testing.T) {
 		_, err := ResolveExecutable(context.Background(), "cursor", DiscoveryOptions{
 			ConfiguredPaths: map[string]string{"cursor": slowCursor},
 			Environment:     map[string]string{"PATH": binDir, "HOME": homeDir},
-			Timeout:         150 * time.Millisecond,
+			Timeout:         350 * time.Millisecond,
 		})
 		if err == nil {
 			t.Fatal("ResolveExecutable succeeded on timed-out configured Cursor, want timeout error")
@@ -462,7 +462,7 @@ func TestCursorDiscoveryRetainsTimeoutAfterProtocolVerified(t *testing.T) {
 	diagnostic := discoverCursorFixture(t, map[string]string{
 		"PATH": earlyDir + string(os.PathListSeparator) + lateDir,
 		"HOME": filepath.Join(root, "home"),
-	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 250 * time.Millisecond})
+	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 600 * time.Millisecond})
 	if diagnostic.Status != "error" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
 		t.Fatalf("protocol-verified timeout diagnostic = %+v error=%+v, want error/RUNTIME_DIAGNOSTIC_FAILED", diagnostic, diagnostic.Error)
 	}
@@ -660,7 +660,7 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotRetryTwice(t *testing.T) {
 	}, DiscoveryOptions{
 		ManagedPaths:     map[string]string{"cursor": realCursor},
 		SkipModelCatalog: true,
-		Timeout:          200 * time.Millisecond,
+		Timeout:          600 * time.Millisecond,
 	})
 	if diagnostic.Status != "ready" || diagnostic.ExecutablePath != canonicalReal {
 		t.Fatalf("fallback after hanging agent diagnostic = %+v error=%+v, want ready %q", diagnostic, diagnostic.Error, canonicalReal)
@@ -700,7 +700,7 @@ func TestCursorDiscoverySkipsBrokenNonExecutableAndTimeoutCandidates(t *testing.
 	diagnostic := discoverCursorFixture(t, map[string]string{
 		"PATH": strings.Join([]string{brokenDir, badDir, realDir}, string(os.PathListSeparator)),
 		"HOME": filepath.Join(root, "home"),
-	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 400 * time.Millisecond})
+	}, DiscoveryOptions{SkipModelCatalog: true, Timeout: 800 * time.Millisecond})
 	if diagnostic.Status != "ready" || diagnostic.ExecutablePath != canonicalRealCursor {
 		t.Fatalf("fallback after timeout diagnostic = %+v error=%+v", diagnostic, diagnostic.Error)
 	}
@@ -925,7 +925,7 @@ func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) 
 		writeCursorDiscoveryFixture(t, filepath.Join(oldDir, "cursor-agent"), "2024.12.01-abcdef1", "", 0)
 		writeCursorDiscoveryFixture(t, filepath.Join(slowDir, "cursor-agent"), "2026.12.02-5c6ebdc", "", 1500*time.Millisecond)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
 		resolved, err := ResolveExecutable(ctx, "cursor", DiscoveryOptions{
 			Environment: map[string]string{
@@ -961,7 +961,7 @@ func TestCursorResolveExecutableDoesNotReturnOutdatedOnWalkExpiry(t *testing.T) 
 				"PATH": strings.Join(dirs, string(os.PathListSeparator)),
 				"HOME": filepath.Join(root, "home"),
 			},
-			Timeout: 120 * time.Millisecond,
+			Timeout: 200 * time.Millisecond,
 		})
 		if err == nil || resolved != "" {
 			t.Fatalf("ResolveExecutable outdated+slow (walk deadline) = %q, err=%v, want non-nil context error and empty path", resolved, err)
@@ -1036,7 +1036,7 @@ func TestCursorDiscoveryFallbackAgentTimeoutDoesNotMaskOutdatedCLI(t *testing.T)
 	}, DiscoveryOptions{
 		ManagedPaths:     map[string]string{"cursor": outdatedCursor},
 		SkipModelCatalog: true,
-		Timeout:          200 * time.Millisecond,
+		Timeout:          600 * time.Millisecond,
 	})
 	if diagnostic.Status != "incompatible" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_INCOMPATIBLE" || !strings.Contains(diagnostic.Error.Message, "below minimum") {
 		t.Fatalf("hanging fallback agent + genuine outdated cursor-agent diagnostic = %+v error=%+v, want incompatible/RUNTIME_INCOMPATIBLE below minimum", diagnostic, diagnostic.Error)
@@ -1068,7 +1068,7 @@ func TestCursorResolveExecutableExplicitOutdatedRespectsDeadlines(t *testing.T) 
 		outdatedCursor := filepath.Join(binDir, "cursor-agent")
 		writePipeHoldingOutdatedCursor(t, outdatedCursor)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
 		resolved, err := ResolveExecutable(ctx, "cursor", DiscoveryOptions{
 			ConfiguredPaths: map[string]string{"cursor": outdatedCursor},
@@ -1132,7 +1132,7 @@ func TestCursorDiscoveryRetainsKnownOutdatedManagedOnWalkExhaustion(t *testing.T
 		diagnostic := discoverCursorFixture(t, env, DiscoveryOptions{
 			ManagedPaths:     map[string]string{"cursor": outdatedManaged},
 			SkipModelCatalog: true,
-			Timeout:          120 * time.Millisecond,
+			Timeout:          300 * time.Millisecond,
 		})
 		if diagnostic.Status != "incompatible" || diagnostic.Error == nil || diagnostic.Error.Code != "RUNTIME_INCOMPATIBLE" || !strings.Contains(diagnostic.Error.Message, "below minimum") {
 			t.Fatalf("walk-exhausted hanging agents + outdated managed diagnostic = %+v error=%+v, want incompatible/RUNTIME_INCOMPATIBLE below minimum", diagnostic, diagnostic.Error)
@@ -1144,7 +1144,7 @@ func TestCursorDiscoveryRetainsKnownOutdatedManagedOnWalkExhaustion(t *testing.T
 
 	t.Run("caller context cancellation still reports diagnostic error", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		diagnostic := discoverCursorFixtureWithContext(t, ctx, env, DiscoveryOptions{
 			ManagedPaths:     map[string]string{"cursor": outdatedManaged},

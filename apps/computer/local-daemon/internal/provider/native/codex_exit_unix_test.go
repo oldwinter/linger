@@ -23,7 +23,7 @@ func TestCodexExternalLeaderExit(t *testing.T) {
 			// The sleeper grandchild outlives the leader, and in one case holds
 			// stdout, so a stop grace expires; newCodexFake's cleanup restores
 			// the grace.
-			codexSetStopGraceForTest(t, 60*time.Millisecond)
+			codexSetStopGraceForTest(t, 300*time.Millisecond)
 			receipt := filepath.Join(fake.root, "pids")
 			fake.env["FAKE_GRANDCHILD"] = receipt
 			if tc.holdStdout {

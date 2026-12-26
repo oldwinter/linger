@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -15898,5 +15899,105 @@ return { ok: true };
 `)
 	if !clicked || !strings.Contains(string(res.Value), `"ok":true`) {
 		t.Fatalf("expected follow-up click after unavailable Windows bringToFront to succeed, clicked=%v val=%s", clicked, res.Value)
+	}
+}
+
+func TestPooledRuntimeResetCoversAllStructFields(t *testing.T) {
+	t.Parallel()
+
+	// Every field of Runtime and Options must be explicitly accounted for as
+	// either immutable across pooled reuses or reset in nodeRuntimeWithOptions.
+	// Adding a new field fails this test until the pool reset is audited.
+	wantRuntimeFields := map[string]string{
+		"life":                    "immutable",
+		"cancel":                  "immutable",
+		"opts":                    "audited-below",
+		"platform":                "pool-key",
+		"slot":                    "immutable",
+		"mu":                      "immutable",
+		"child":                   "reset-via-Reset",
+		"humanSession":            "reset",
+		"lastHumanTakeoverRev":    "reset",
+		"humanTakeoverOpID":       "reset",
+		"humanTakeoverLeaseToken": "reset",
+		"releaseHumanTakeover":    "reset",
+		"browserPageGen":          "reset",
+		"lastBrowserURL":          "reset",
+		"generation":              "reset",
+		"execution":               "reset",
+		"closed":                  "checked",
+		"poisoned":                "checked",
+	}
+	rtType := reflect.TypeOf(Runtime{})
+	if rtType.NumField() != len(wantRuntimeFields) {
+		t.Fatalf("Runtime field count changed (%d != %d); update nodeRuntimeWithOptions reset and wantRuntimeFields", rtType.NumField(), len(wantRuntimeFields))
+	}
+	for i := range rtType.NumField() {
+		name := rtType.Field(i).Name
+		if _, ok := wantRuntimeFields[name]; !ok {
+			t.Fatalf("unaccounted Runtime field %q; audit pooled reset in nodeRuntimeWithOptions", name)
+		}
+	}
+
+	wantOptionsFields := map[string]string{
+		"QuickJSDirectory":     "immutable",
+		"NodePath":             "immutable",
+		"Platform":             "pool-key",
+		"Features":             "restored-from-baseFeatures",
+		"HumanTakeover":        "reset",
+		"Operation":            "reset",
+		"ValidateHumanSession": "reset",
+		"Dispatch":             "rebound-via-pooledDispatch",
+		"Limits":               "bypassed-when-non-zero",
+	}
+	optsType := reflect.TypeOf(Options{})
+	if optsType.NumField() != len(wantOptionsFields) {
+		t.Fatalf("Options field count changed (%d != %d); update nodeRuntimeWithOptions reset and wantOptionsFields", optsType.NumField(), len(wantOptionsFields))
+	}
+	for i := range optsType.NumField() {
+		name := optsType.Field(i).Name
+		if _, ok := wantOptionsFields[name]; !ok {
+			t.Fatalf("unaccounted Options field %q; audit pooled reset in nodeRuntimeWithOptions", name)
+		}
+	}
+}
+
+func TestColdStartFreshRuntime(t *testing.T) {
+	t.Parallel()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("bundled-compatible Node is unavailable")
+	}
+	node, err = filepath.Abs(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineDir, err := filepath.Abs("../../../node_modules/quickjs-wasi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(t.Context(), Options{
+		NodePath:         node,
+		QuickJSDirectory: engineDir,
+		Dispatch: func(_ context.Context, _ Call) (json.RawMessage, error) {
+			return nil, errors.New("unexpected dispatch")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New cold runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := r.Close(ctx); err != nil {
+			t.Errorf("close cold runtime: %v", err)
+		}
+	})
+	res, err := r.Exec(t.Context(), t.Context(), `return { coldStart: 2 + 2 };`)
+	if err != nil {
+		t.Fatalf("Exec cold runtime: %v", err)
+	}
+	if res.Generation != 1 || !strings.Contains(string(res.Value), `"coldStart":4`) {
+		t.Fatalf("unexpected cold-start result: generation=%d value=%s", res.Generation, res.Value)
 	}
 }

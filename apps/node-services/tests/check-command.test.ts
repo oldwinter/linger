@@ -183,7 +183,24 @@ it("keeps node-services CI projects and PostgreSQL test list in sync", async () 
       entry.projects.trim().split(/\s+/).filter(Boolean),
     ) ?? [];
   expect(ciProjects.length).toBe(new Set(ciProjects).size);
-  expect([...ciProjects].sort()).toEqual([...declaredProjects].sort());
+
+  const makefile = (await readRepositoryFile("Makefile")).replace(
+    /\r\n/g,
+    "\n",
+  );
+  // Makefile expands each partitioned base project (`roles`, `agent`, `document`)
+  // to run both its shared (`isolate: false`) and `-isolated` (`isolate: true`)
+  // Vitest projects so CI never drops mocked/env-mutating files.
+  const isolatedBasesMatch = makefile.match(
+    /check-node-services-tests:[\s\S]*?\$\(foreach project,\$\(filter ([^,]+),\$\(PROJECTS\)\), --project \$\(project\)-isolated\)/,
+  );
+  const isolatedBases = new Set(
+    (isolatedBasesMatch?.[1] ?? "").trim().split(/\s+/).filter(Boolean),
+  );
+  const effectiveCiProjects = ciProjects.flatMap((project) =>
+    isolatedBases.has(project) ? [project, `${project}-isolated`] : [project],
+  );
+  expect([...effectiveCiProjects].sort()).toEqual([...declaredProjects].sort());
 
   const nodeServicesRoot = fileURLToPath(
     new URL("apps/node-services", repositoryRoot),
@@ -210,10 +227,6 @@ it("keeps node-services CI projects and PostgreSQL test list in sync", async () 
   }
   expect(postgresTestFiles.length).toBeGreaterThan(0);
 
-  const makefile = (await readRepositoryFile("Makefile")).replace(
-    /\r\n/g,
-    "\n",
-  );
   const listMatch = makefile.match(
     /^NODE_SERVICES_POSTGRES_TESTS\s*:?=\s*((?:.*\\\n)*.*)$/m,
   );

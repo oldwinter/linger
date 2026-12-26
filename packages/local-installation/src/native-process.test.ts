@@ -1330,7 +1330,9 @@ posix(
         signal: controller.signal,
       }),
     ).rejects.toThrow(/cancelled startup/i);
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    // Promptly aborted well before the 30 s default startup timeout, leaving
+    // headroom for /bin/ps process-tree cleanup on loaded hosts.
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
     expect(await inspectNativeProcess(root, "web")).toMatchObject({
       running: false,
     });

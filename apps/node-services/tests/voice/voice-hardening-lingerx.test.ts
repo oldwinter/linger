@@ -736,7 +736,12 @@ describe("Companion local ASR relay hardening", () => {
 
     // 3. Slow loopback HTTP upstream aborted by client.
     let upstreamAborted = false;
+    let markUpstreamReceived: (() => void) | undefined;
+    const upstreamReceived = new Promise<void>((resolve) => {
+      markUpstreamReceived = resolve;
+    });
     const { port } = await listenHttpServer((req) => {
+      markUpstreamReceived?.();
       req.resume();
       req.on("close", () => {
         upstreamAborted = true;
@@ -750,7 +755,8 @@ describe("Companion local ASR relay hardening", () => {
       logger,
       timeoutMs: 10_000,
     });
-    setTimeout(() => httpAbort.abort(), 40);
+    await upstreamReceived;
+    httpAbort.abort();
     const httpRes = await httpPromise;
     expect(httpRes.status).toBe(499);
     await vi.waitFor(() => expect(upstreamAborted).toBe(true));

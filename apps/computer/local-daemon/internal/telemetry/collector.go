@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -379,9 +380,9 @@ func matchesLocalModelForRollup(m wire.LocalModel, rawNeedle, normalizedKey stri
 
 // SetSyntheticUnifiedHost replaces the live host hardware probe with a
 // deterministic unified-memory host sample. Used by tests that verify UMA
-// retrieval accounting independently of host GPUs (e.g. discrete NVIDIA Linux).
+// retrieval accounting independently of host GPUs; no-op outside `go test`.
 func (c *Collector) SetSyntheticUnifiedHost(ramTotalBytes uint64) {
-	if c == nil {
+	if c == nil || flag.Lookup("test.v") == nil {
 		return
 	}
 	if ramTotalBytes == 0 {

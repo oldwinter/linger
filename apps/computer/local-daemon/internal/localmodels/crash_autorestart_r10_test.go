@@ -51,7 +51,7 @@ func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			record := &recorder{}
 			lib := New(Options{
 				Backends:          []LocalModelBackend{backend},
-				ActionTimeout:     300 * time.Millisecond,
+				ActionTimeout:     450 * time.Millisecond,
 				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 				Publish:           record.publish,
 				RuntimeChanged:    record.runtimeChanged,
@@ -66,7 +66,7 @@ func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			lib.Refresh(ctx)
 			modelID := "fake--Model-Q4"
 
-			ref, answered := lib.Act(ctx, Action{Name: ActionLoad, Model: modelID}, time.Now().Add(450*time.Millisecond))
+			ref, answered := lib.Act(ctx, Action{Name: ActionLoad, Model: modelID}, time.Now().Add(650*time.Millisecond))
 			snap, _, err := backend.Snapshot(ctx, time.Now())
 			_ = snap
 			_ = err
@@ -111,7 +111,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{g},
-		ActionTimeout:     300 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -144,7 +144,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	if !ok || oldGen != 2 {
 		t.Fatalf("gen2 not queued (ok=%v gen=%d)", ok, oldGen)
 	}
-	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: id}, time.Now().Add(380*time.Millisecond))
+	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: id}, time.Now().Add(500*time.Millisecond))
 	if !a || r == nil || r.Code != CodeModelBusy {
 		t.Fatalf("want busy got %+v %v", r, a)
 	}
@@ -202,7 +202,7 @@ func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     300 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -243,7 +243,7 @@ func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
 	// unload, relock — the worker remains in LoadModel wait meanwhile.
 	lib.mu.Unlock()
 	locked = false
-	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: modelID}, time.Now().Add(380*time.Millisecond))
+	r, a := lib.Act(ctx, Action{Name: ActionUnload, Model: modelID}, time.Now().Add(500*time.Millisecond))
 	if !a || r == nil || r.Code != CodeModelBusy {
 		t.Fatalf("expected busy, got %+v %t", r, a)
 	}

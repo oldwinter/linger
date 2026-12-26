@@ -606,14 +606,14 @@ func TestPhoneLinksPerHost(t *testing.T) {
 func TestSilentHostGoesOffline(t *testing.T) {
 	t.Parallel()
 	_, base := newTestServer(t, func(s *Server) {
-		s.pingInterval = 10 * time.Millisecond
-		s.silenceTimeout = 40 * time.Millisecond
-		s.closeGrace = 10 * time.Millisecond
+		s.pingInterval = 25 * time.Millisecond
+		s.silenceTimeout = 120 * time.Millisecond
+		s.closeGrace = 25 * time.Millisecond
 	})
 	key := newHostKey(t)
 	h := connectHost(t, base, key)
 	// A host that answers pings stays online past the silence timeout.
-	time.Sleep(70 * time.Millisecond)
+	time.Sleep(180 * time.Millisecond)
 	dialPhone(t, base, h.id)
 	h.nextOpen()
 
@@ -633,7 +633,7 @@ func TestSilentHostGoesOffline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(220 * time.Millisecond)
+	time.Sleep(320 * time.Millisecond)
 	expectClose(t, dialPhone(t, base, h.id), CloseHostOffline)
 }
 

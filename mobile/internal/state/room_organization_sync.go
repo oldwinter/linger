@@ -449,10 +449,26 @@ func (s *AppStore) runRoomOrgGetWorker(
 	s.mu.Unlock()
 }
 
+// closeContext returns the store-scoped context cancelled when Close begins.
+func (s *AppStore) closeContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closeCtx == nil {
+		s.closeCtx, s.closeCancel = context.WithCancel(context.Background())
+	}
+	return s.closeCtx
+}
+
 // Close disconnects the active session, stops background discovery and push bridge,
 // cancels pending sync timers and HTTP requests, and waits for in-flight sidebar
 // organization sync goroutines to exit cleanly.
 func (s *AppStore) Close() {
+	s.mu.Lock()
+	cancel := s.closeCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.StopDiscovery()
 	s.StopPushBridge()
 	s.Disconnect()

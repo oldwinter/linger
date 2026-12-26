@@ -3,7 +3,6 @@ import { formatLocale, type Translation } from "@/i18n/language";
 
 export const APP_LOCALE = "en-US";
 
-const NativeDateTimeFormat = Intl.DateTimeFormat;
 const DEFAULT_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
   dateStyle: "medium",
   timeStyle: "short",
@@ -46,9 +45,6 @@ function toValidDate(
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
-const customDateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
-const MAX_CACHED_DATE_TIME_FORMATTERS = 64;
-
 /**
  * Text that is translated passes the locale of the language on screen
  * (`formatLocale()` of `@/i18n/language`); everything else stays in English.
@@ -57,19 +53,7 @@ export function dateTimeFormat(
   options?: Intl.DateTimeFormatOptions,
   locale: string = APP_LOCALE,
 ): Intl.DateTimeFormat {
-  if (Intl.DateTimeFormat !== NativeDateTimeFormat) {
-    return new Intl.DateTimeFormat(locale, options);
-  }
-  const key = options ? `${locale}|${JSON.stringify(options)}` : locale;
-  let formatter = customDateTimeFormatters.get(key);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(locale, options);
-    if (customDateTimeFormatters.size >= MAX_CACHED_DATE_TIME_FORMATTERS) {
-      customDateTimeFormatters.clear();
-    }
-    customDateTimeFormatters.set(key, formatter);
-  }
-  return formatter;
+  return new Intl.DateTimeFormat(locale, options);
 }
 
 export function formatDateTime(

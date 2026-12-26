@@ -115,11 +115,16 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 				go cancelAfterAttempts(ctx, cancel, filepath.Join(root, "attempts"), tc.cancelAfter)
 			}
 			started := time.Now()
-			// A fast failure never waits on the budget, so a generous one keeps
-			// a loaded host from turning it into a timeout and a retry.
+			// A fast failure never waits on the budget, so keep a generous 2s
+			// budget to avoid loaded-host timeouts/retries; only explicit
+			// timeout/cancellation fixtures use a bounded 300ms timeout.
+			timeout := 2 * time.Second
+			if tc.body == wait {
+				timeout = 300 * time.Millisecond
+			}
 			result, err := Discover(ctx, DiscoveryOptions{
 				Environment:     map[string]string{"HOME": root, "PATH": root, "FIXTURE_BODY": tc.body, "PROBE_CHILD": probeChildExecutable(t)},
-				ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 250 * time.Millisecond,
+				ConfiguredPaths: map[string]string{"pi": executable}, Timeout: timeout,
 			})
 			if err != nil {
 				t.Fatal(err)

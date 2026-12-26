@@ -57,6 +57,10 @@ func realAppGoFiles(t *testing.T) []parsedGoFile {
 }
 
 func parseGoTree(root fs.FS, topLevelOnly bool, skipDir string) ([]parsedGoFile, error) {
+	return parseGoTreeOptions(root, topLevelOnly, skipDir, false, 0)
+}
+
+func parseGoTreeOptions(root fs.FS, topLevelOnly bool, skipDir string, includeTests bool, mode parser.Mode) ([]parsedGoFile, error) {
 	var paths []string
 	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -72,7 +76,10 @@ func parseGoTree(root fs.FS, topLevelOnly bool, skipDir string) ([]parsedGoFile,
 			return nil
 		}
 		base := path.Base(name)
-		if !strings.HasSuffix(base, ".go") || strings.HasSuffix(base, "_test.go") {
+		if !strings.HasSuffix(base, ".go") {
+			return nil
+		}
+		if !includeTests && strings.HasSuffix(base, "_test.go") {
 			return nil
 		}
 		paths = append(paths, name)
@@ -84,7 +91,7 @@ func parseGoTree(root fs.FS, topLevelOnly bool, skipDir string) ([]parsedGoFile,
 	out := make([]parsedGoFile, len(paths))
 	if len(paths) <= 4 {
 		for i, name := range paths {
-			pf, parseErr := parseOneGoFile(root, name)
+			pf, parseErr := parseOneGoFileWithMode(root, name, mode)
 			if parseErr != nil {
 				return nil, parseErr
 			}
@@ -114,7 +121,7 @@ func parseGoTree(root fs.FS, topLevelOnly bool, skipDir string) ([]parsedGoFile,
 				if failed {
 					return
 				}
-				pf, parseErr := parseOneGoFile(root, paths[idx])
+				pf, parseErr := parseOneGoFileWithMode(root, paths[idx], mode)
 				if parseErr != nil {
 					errMu.Lock()
 					if firstErr == nil {
@@ -135,12 +142,16 @@ func parseGoTree(root fs.FS, topLevelOnly bool, skipDir string) ([]parsedGoFile,
 }
 
 func parseOneGoFile(root fs.FS, name string) (parsedGoFile, error) {
+	return parseOneGoFileWithMode(root, name, 0)
+}
+
+func parseOneGoFileWithMode(root fs.FS, name string, mode parser.Mode) (parsedGoFile, error) {
 	data, err := fs.ReadFile(root, name)
 	if err != nil {
 		return parsedGoFile{}, err
 	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, name, data, 0)
+	file, err := parser.ParseFile(fset, name, data, mode)
 	if err != nil {
 		return parsedGoFile{}, err
 	}

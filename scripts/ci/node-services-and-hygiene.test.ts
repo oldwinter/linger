@@ -125,7 +125,7 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     );
   });
 
-  it("raises node-services Vitest maxWorkers to 3 on CI while keeping stateful suites isolated (CI-06)", async () => {
+  it("raises node-services Vitest maxWorkers to 3 on CI while keeping stateful and mocked suites isolated (CI-06)", async () => {
     const configUrl = pathToFileURL(
       path.join(repositoryRoot, "apps/node-services/vitest.config.ts"),
     ).href;
@@ -134,9 +134,14 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     const ciConfig = (await import(`${configUrl}?ci=true`)).default as {
       test: {
         maxWorkers: number;
+        unstubEnvs?: boolean;
+        unstubGlobals?: boolean;
         projects: Array<{
           test: {
             name: string;
+            isolate?: boolean;
+            include?: string[];
+            exclude?: string[];
             fileParallelism?: boolean;
             sequence?: { groupOrder?: number };
           };
@@ -144,6 +149,8 @@ describe("CI node-services split and build/test hygiene invariants", () => {
       };
     };
     expect(ciConfig.test.maxWorkers).toBe(3);
+    expect(ciConfig.test.unstubEnvs).toBe(true);
+    expect(ciConfig.test.unstubGlobals).toBe(true);
 
     vi.stubEnv("CI", "");
     const localConfig = (await import(`${configUrl}?ci=false`))
@@ -158,6 +165,15 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     );
     expect(byName.document?.fileParallelism).toBe(true);
     expect(byName.document?.sequence?.groupOrder).toBe(1);
+    expect(byName["document-isolated"]?.isolate).toBe(true);
+    expect(byName["roles-isolated"]?.isolate).toBe(true);
+    expect(byName["roles-isolated"]?.include).toContain("tests/main.test.ts");
+    expect(byName.roles?.exclude).toContain("tests/main.test.ts");
+    expect(byName["agent-isolated"]?.isolate).toBe(true);
+    expect(byName["agent-isolated"]?.include).toContain(
+      "tests/agent/observability/agent-log.test.ts",
+    );
+    expect(byName["agent-process"]?.isolate).toBe(true);
     expect(byName["agent-process"]?.fileParallelism).toBe(false);
     expect(byName["agent-process"]?.sequence?.groupOrder).toBe(3);
   });

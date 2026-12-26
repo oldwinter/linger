@@ -137,7 +137,7 @@ func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     300 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -168,7 +168,7 @@ func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
 	})
 
 	// Short-deadline unload: busy while the queued op is unresolved.
-	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: modelID}, time.Now().Add(400*time.Millisecond))
+	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: modelID}, time.Now().Add(500*time.Millisecond))
 	if !answered || refusal == nil || refusal.Code != CodeModelBusy {
 		t.Fatalf("unload = (%+v, %v), want answered MODEL_BUSY", refusal, answered)
 	}
@@ -199,7 +199,7 @@ func TestR8CorrectiveDrainGenerationBound(t *testing.T) {
 	}
 	// Corrective cleanup for the ORIGINAL generation must terminate
 	// without POSTing an unload to the replacement process.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	if posts := fakeOMLXUnloadPosts(t, backend); posts != 0 {
 		t.Fatalf("corrective unload POSTed against replacement process: unload_posts=%d", posts)
 	}

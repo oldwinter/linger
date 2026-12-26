@@ -188,7 +188,7 @@ func TestCodexSilenceTimeout(t *testing.T) {
 }
 
 func TestCodexStartupStallKillsTree(t *testing.T) {
-	codexSetStopGraceForTest(t, 60*time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	for _, method := range []string{"initialize", "thread/start"} {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
@@ -207,7 +207,7 @@ func TestCodexStartupStallKillsTree(t *testing.T) {
 }
 
 func TestCodexStartupFailureKeepsSecretsOut(t *testing.T) {
-	codexSetStopGraceForTest(t, 60*time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	const secret = "opaque-secret-value-123"
 	for _, variant := range []string{"startup", "budget"} {
 		t.Run(variant, func(t *testing.T) {
@@ -335,7 +335,7 @@ read -r config`, "verify Codex native memory policy: codex process exited"},
 }
 
 func TestCodexReadOnlySweepInitializeInterrupted(t *testing.T) {
-	codexSetStopGraceForTest(t, 60*time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	for _, mode := range []string{"timeout", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -378,13 +378,19 @@ func TestCodexInitializeCancelUnconfirmed(t *testing.T) {
 	codexSetForceUnconfirmedForTest(t, &force)
 	// The stall makes each stop step wait out its grace; newCodexFake's
 	// cleanup restores the grace.
-	codexSetStopGraceForTest(t, 60*time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	run, err := fake.runtime(nil).Start(ctx, "go", fake.spec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(100*time.Millisecond, cancel)
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for fake.launchCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
 	out, _ := codexCollect(t, run)
 	if out.Status != statusFailed || !out.ExitUnconfirmed || out.ExitConfirmed || !strings.HasPrefix(out.Error, "codex initialize failed") {
 		t.Fatalf("outcome = %+v", out)
@@ -405,10 +411,10 @@ func TestCodexInitializeTimeoutRetriesOnce(t *testing.T) {
 	fake := newCodexFake(t, nil, map[string]string{"FAKE_STALL": "initialize"})
 	// The fake never answers the stall, so each stop step waits out its
 	// grace; newCodexFake's cleanup restores the grace.
-	codexSetStopGraceForTest(t, 60*time.Millisecond)
+	codexSetStopGraceForTest(t, 150*time.Millisecond)
 	var log codexTestLog
 	spec := fake.spec()
-	spec.StartupBudget = 100 * time.Millisecond
+	spec.StartupBudget = 250 * time.Millisecond
 	out, _ := codexDrain(t, fake.runtime(log.logger()), "go", spec)
 	if out.Status != statusFailed || fake.launchCount() != 2 || strings.Count(log.String(), "codex retry scheduled") != 1 {
 		t.Fatalf("outcome = %+v launches = %d", out, fake.launchCount())

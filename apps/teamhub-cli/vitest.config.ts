@@ -1,12 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
-const mockedTestFiles = [
-  "src/connector-behavior.test.ts",
-  "src/cli.errors.test.ts",
-  "src/business-routes.test.ts",
-  "src/files/host-file-system.test.ts",
-  "src/files/teamhub-workspace-files.test.ts",
-];
+import { partitionTeamhubCliTestFiles } from "./vitest.isolation.js";
+
+const root = fileURLToPath(new URL(".", import.meta.url));
+const { isolated: isolatedTestFiles } = partitionTeamhubCliTestFiles(root);
 
 const sharedProjectConfig = {
   testTimeout: process.env.CI ? 15_000 : 5_000,
@@ -14,6 +12,8 @@ const sharedProjectConfig = {
   retry: 0,
   slowTestThreshold: 300,
   setupFiles: ["./vitest.setup.ts"],
+  unstubEnvs: true,
+  unstubGlobals: true,
   maxConcurrency: process.platform === "win32" ? 3 : 5,
 };
 
@@ -32,7 +32,7 @@ export default defineConfig({
           ...sharedProjectConfig,
           name: "shared",
           include: ["src/**/*.test.ts"],
-          exclude: mockedTestFiles,
+          exclude: isolatedTestFiles,
           isolate: false,
         },
       },
@@ -40,7 +40,7 @@ export default defineConfig({
         test: {
           ...sharedProjectConfig,
           name: "isolated",
-          include: mockedTestFiles,
+          include: isolatedTestFiles,
           isolate: true,
         },
       },

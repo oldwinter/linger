@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dependencyLoads = vi.hoisted(() => ({ citations: 0, creation: 0 }));
 vi.mock("./domains/collaboration/message-citations.js", async (loadActual) => {
@@ -13,13 +13,15 @@ vi.mock(
   },
 );
 
-import {
-  decodeAgentCommandResult,
-  encodeAgentCommandBody,
-} from "./business-routes.js";
-
 describe("command dependency initialization", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    dependencyLoads.citations = 0;
+    dependencyLoads.creation = 0;
+  });
+
   it("encodes an ordinary message without initializing unrelated creation or Markdown parsing", async () => {
+    const { encodeAgentCommandBody } = await import("./business-routes.js");
     expect(
       await encodeAgentCommandBody(
         "send_direct_message",
@@ -31,6 +33,7 @@ describe("command dependency initialization", () => {
   });
 
   it("checks decoded citation candidates with the full Markdown parser", async () => {
+    const { encodeAgentCommandBody } = await import("./business-routes.js");
     await expect(
       encodeAgentCommandBody("send_direct_message", {
         messages: ["Source: &#xe200;cite&#xe202;turn1search0&#xe201;"],
@@ -45,6 +48,7 @@ describe("command dependency initialization", () => {
 
 describe("connected app execution", () => {
   it("decodes a tool result and a write held for confirmation", async () => {
+    const { decodeAgentCommandResult } = await import("./business-routes.js");
     expect(
       await decodeAgentCommandResult("execute_app_tool", { data: null }),
     ).toEqual({ data: null });

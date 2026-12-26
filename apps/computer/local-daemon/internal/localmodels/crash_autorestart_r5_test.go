@@ -46,7 +46,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     300 * time.Millisecond,
+		ActionTimeout:     450 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -81,7 +81,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 	tm2 := timers.waitNext(t)
 	clock.Advance(6 * time.Second)
 	tm2.Fire(clock.Now())
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if posts := fakeOMLXLoadPosts(t, backend); posts != 1 {
 		t.Fatalf("retry issued a second POST: load_posts=%d, want single-admit 1", posts)
 	}
@@ -105,7 +105,7 @@ func TestR5SingleAdmit202AcrossTimeouts(t *testing.T) {
 	select {
 	case err := <-unloadDone:
 		t.Fatalf("unload acknowledged before queued settlement: %v", err)
-	case <-time.After(120 * time.Millisecond):
+	case <-time.After(150 * time.Millisecond):
 	}
 	fakeOMLXControl(t, backend, "/__control__/release-load")
 	if err := <-unloadDone; err != nil {

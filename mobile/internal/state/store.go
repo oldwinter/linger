@@ -308,6 +308,8 @@ type AppStore struct {
 	orgGetCancel         context.CancelFunc
 	orgSyncWG            sync.WaitGroup
 	bgWG                 sync.WaitGroup
+	closeCtx             context.Context
+	closeCancel          context.CancelFunc
 
 	studioRefreshDebounce      time.Duration
 	studioRefreshTimer         *time.Timer
@@ -365,8 +367,11 @@ func NewAppStore(opts Options) *AppStore {
 	if studioDebounce <= 0 {
 		studioDebounce = DefaultStudioRefreshDebounce
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &AppStore{
 		cfg:                   cfgStore,
+		closeCtx:              closeCtx,
+		closeCancel:           closeCancel,
 		dataDir:               opts.DataDir,
 		deviceName:            sanitizeDeviceName(opts.DeviceName),
 		onNotify:              opts.OnNotify,
@@ -1100,7 +1105,7 @@ func (s *AppStore) SetOnline(online bool) {
 	}
 	if recover {
 		if ctx == nil {
-			ctx = context.Background()
+			ctx = s.closeContext()
 		}
 		s.bgWG.Go(func() {
 			s.TryLANUpgrade(ctx)
@@ -1145,7 +1150,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	}
 	if !suspended && client != nil {
 		if sessCtx == nil {
-			sessCtx = context.Background()
+			sessCtx = s.closeContext()
 		}
 		s.onRoomOrgOnlineRecovered()
 		go s.TryLANUpgrade(sessCtx)

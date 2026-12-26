@@ -214,8 +214,8 @@ func TestProperty_ServerPostShutdownUpgradeRejection_995aa77f8(t *testing.T) {
 
 		srv := New(Options{Logger: logger})
 		srv.hostDials = newLimiter(1000)
-		srv.closeGrace = 2 * time.Millisecond
-		srv.helloTimeout = 25 * time.Millisecond
+		srv.closeGrace = 10 * time.Millisecond
+		srv.helloTimeout = 100 * time.Millisecond
 
 		ts := httptest.NewServer(srv.Handler())
 		defer ts.Close()

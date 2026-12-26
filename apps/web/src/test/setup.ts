@@ -28,6 +28,7 @@ interface SavedGlobalDescriptor {
 }
 
 interface DomHarness {
+  document: Document;
   cleanup: () => void;
   focusManager: { setFocused: (focused?: boolean) => void };
   onlineManager: { setOnline: (online: boolean) => void };
@@ -53,7 +54,10 @@ const assertRegistry = (globalRegistry[ASSERT_REGISTRY] ??= new Set());
 
 // Pure logic tests opt into Node and pay zero React/DOM/store setup cost.
 let domHarness: DomHarness | undefined = globalRegistry[DOM_HARNESS];
-if (typeof document !== "undefined" && !domHarness) {
+if (
+  typeof document !== "undefined" &&
+  (!domHarness || domHarness.document !== document)
+) {
   // React 19's react-dom-client captures `setTimeout` and `console.createTask`
   // once at module load. Temporarily intercept both while loading React DOM so:
   // 1) React's 300 ms Suspense fallback-reveal throttle (`bound commitRootWhenReady`)
@@ -444,7 +448,10 @@ if (typeof document !== "undefined" && !domHarness) {
     const LIST_ANCESTORS = new Set(["ol", "ul", "dir", "menu"]);
     const NON_INHERITED_STYLE_RE =
       /^(?:width|height|min-|max-|opacity|transform|left|top|right|bottom|inset|position|z-index|flex|grid|padding|margin|gap|background|border|overflow|display|transition|animation|will-change|box-shadow|outline|aspect-ratio|object-fit|translate|scale|rotate|align-|justify-|place-|order|float|clear|clip)/;
-    const cachedStyles = new Map<string, CSSStyleDeclaration>();
+    const cachedStylesByDocument = new WeakMap<
+      Document,
+      Map<string, CSSStyleDeclaration>
+    >();
     const HTML_NS = "http://www.w3.org/1999/xhtml";
 
     const hasInheritedInlineStyle = (style: CSSStyleDeclaration): boolean => {
@@ -551,7 +558,12 @@ if (typeof document !== "undefined" && !domHarness) {
       element: Element,
       info: StyleKeyInfo,
     ): CSSStyleDeclaration => {
-      let style = cachedStyles.get(info.key);
+      let docCache = cachedStylesByDocument.get(doc);
+      if (!docCache) {
+        docCache = new Map<string, CSSStyleDeclaration>();
+        cachedStylesByDocument.set(doc, docCache);
+      }
+      let style = docCache.get(info.key);
       if (!style) {
         const ns = element.namespaceURI;
         const probe =
@@ -581,11 +593,14 @@ if (typeof document !== "undefined" && !domHarness) {
           current = wrapper;
         }
         style = rawGetComputedStyle(probe);
-        cachedStyles.set(info.key, style);
+        docCache.set(info.key, style);
       }
       return style;
     };
 
+    const RAW_GET_COMPUTED_STYLE = Symbol.for(
+      "linger.test.rawGetComputedStyle",
+    );
     Object.defineProperty(window, "getComputedStyle", {
       configurable: true,
       enumerable: true,
@@ -599,13 +614,17 @@ if (typeof document !== "undefined" && !domHarness) {
           }
           return rawGetComputedStyle(element, pseudoElt);
         },
-        { [SETUP_WRAPPED]: true },
+        {
+          [SETUP_WRAPPED]: true,
+          [RAW_GET_COMPUTED_STYLE]: rawGetComputedStyle,
+        },
       ),
       writable: true,
     });
   }
 
   domHarness = {
+    document,
     cleanup,
     focusManager,
     onlineManager,

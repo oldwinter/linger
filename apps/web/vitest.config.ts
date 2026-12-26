@@ -98,12 +98,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
-      "react/jsx-dev-runtime": fileURLToPath(
-        new URL("./src/test/fast-jsx-runtime.ts", import.meta.url),
-      ),
-      "react/jsx-runtime": fileURLToPath(
-        new URL("./src/test/fast-jsx-runtime.ts", import.meta.url),
-      ),
     },
     dedupe: ["react", "react-dom"],
   },

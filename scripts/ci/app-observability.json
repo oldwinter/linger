@@ -8,7 +8,10 @@
       ]
     },
     "apps/desktop": {
-      "evidence": ["apps/desktop/src/main/desktop-log.ts"]
+      "evidence": [
+        "apps/desktop/src/main/desktop-log.ts",
+        "apps/desktop/src/main/desktop-log.test.ts"
+      ]
     },
     "apps/node-services": {
       "evidence": [

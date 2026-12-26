@@ -2,6 +2,8 @@ package networkactivity
 
 import (
 	"encoding/json"
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -165,25 +167,26 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
+	hexOrUUIDPattern := regexp.MustCompile(`^[0-9a-fA-F-]+$`)
+	secrets := []string{"user", "pw", "groovesalad", "leak", "frag", "secret", "nope", "8000", "8443"}
 	for i, item := range decoded {
-		if id, ok := item["id"].(string); !ok || id == "" {
-			t.Fatalf("event[%d] missing non-empty id: %+v", i, item)
+		id, ok := item["id"].(string)
+		if !ok || id == "" || !hexOrUUIDPattern.MatchString(id) {
+			t.Fatalf("event[%d] expected strict hex/UUID id, got %#v", i, item["id"])
 		}
 		if at, ok := item["at"].(float64); !ok || at <= 0 {
 			t.Fatalf("event[%d] missing positive timestamp: %+v", i, item)
 		}
-		// Strip random hex ID and Unix ms timestamp so numeric URL ports (e.g.
-		// "8000") cannot false-positive match random IDs or current timestamps.
-		delete(item, "id")
-		delete(item, "at")
-	}
-	scrubbed, err := json.Marshal(decoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, secret := range []string{"user", "pw", "groovesalad", "leak", "frag", "secret", "nope", "8000", "8443"} {
-		if strings.Contains(string(scrubbed), secret) {
-			t.Fatalf("event payload leaked sensitive URL component %q: %s", secret, string(scrubbed))
+		for field, value := range item {
+			if field == "id" || field == "at" {
+				continue
+			}
+			rendered := fmt.Sprint(value)
+			for _, secret := range secrets {
+				if strings.Contains(rendered, secret) {
+					t.Fatalf("event[%d].%s leaked sensitive URL component %q: %q", i, field, secret, rendered)
+				}
+			}
 		}
 	}
 }

@@ -1262,16 +1262,31 @@ describe("LibraryGalleryView", () => {
       room_name: "Poster Lab",
     });
 
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
-      hidden_count: 1,
-      items: [posterItem],
-      page: { has_more: false },
-      rooms: [
-        { id: "room-studio", image_count: 1, name: "Shared Studio" },
-        { id: "room-posters", image_count: 1, name: "Poster Lab" },
-      ],
-      total_count: 1,
-    }));
+    let observedRetroQuery = false;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ request }) => {
+        const search = new URL(request.url).searchParams;
+        if (
+          search.get("q") === "retro" &&
+          search.get("room_id") === "room-posters" &&
+          search.get("hidden_only") === "true"
+        ) {
+          observedRetroQuery = true;
+        }
+        return {
+          hidden_count: 1,
+          items: [posterItem],
+          page: { has_more: false },
+          rooms: [
+            { id: "room-studio", image_count: 1, name: "Shared Studio" },
+            { id: "room-posters", image_count: 1, name: "Poster Lab" },
+          ],
+          total_count: 1,
+        };
+      },
+    );
 
     const { router } = renderGallery(
       runtime,
@@ -1309,7 +1324,11 @@ describe("LibraryGalleryView", () => {
       expect(params.get("hidden")).toBe("1");
     });
 
-    // Jump to conversation pushes history entry.
+    // Wait for the filtered query to settle before jumping so we never click
+    // a card that is mid-transition from the pre-search query key.
+    await waitFor(() => {
+      expect(observedRetroQuery).toBe(true);
+    });
     const filteredCard = await screen.findByTestId("gallery-card");
     fireEvent.click(within(filteredCard).getByTestId("gallery-card-jump"));
     await waitFor(() => {

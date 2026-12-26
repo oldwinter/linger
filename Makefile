@@ -155,7 +155,7 @@ check-node-services-static:
 		"$(NODE_SERVICES_LINT)"
 
 check-node-services-tests:
-	pnpm --filter @linger/node-services exec vitest run$(foreach project,$(PROJECTS), --project $(project))
+	pnpm --filter @linger/node-services exec vitest run$(foreach project,$(PROJECTS), --project $(project))$(foreach project,$(filter roles agent document,$(PROJECTS)), --project $(project)-isolated)
 
 check-node-services-postgres:
 	@test -n "$${MEMORY_CHUNK_TEST_DATABASE_URL:-}" && test -n "$${MEMORY_SOURCE_TEST_DATABASE_URL:-}" || { \
@@ -169,7 +169,7 @@ check-computer:
 	pnpm --filter @linger/computer lint
 	$(COMPUTER_TEST_RUNNER) pnpm --filter @linger/computer test
 	$(MAKE) check-computer-go
-	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
+	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent --project agent-isolated tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
 
 check-teamhub-cli:
 	pnpm --filter @linger/teamhub-cli typecheck
