@@ -27,6 +27,9 @@ const utf8LossyDecoder = new TextDecoder("utf-8", { fatal: false });
 const gb18030StrictDecoder = new TextDecoder("gb18030", { fatal: true });
 
 export const MAX_WORKBOOK_TOTAL_CELLS = 100_000;
+const ZIP_HOST_OS_UNIX = 3;
+const ZIP_HOST_OS_OSX = 19;
+const FORBIDDEN_SVG_TAGS = new Set(["script", "style", "metadata"]);
 const SPARSE_PDF_NATIVE_TEXT_MAX_CHARS = 24;
 const MIN_SPARSE_PDF_OCR_IMAGE_DIMENSION = 64;
 const MAX_PDF_IMAGE_OBJECT_RESOLVE_MS = 5_000;
@@ -113,16 +116,20 @@ export function decodeZipEntryFilename(
 }
 
 /**
- * Detects Unix symbolic link entries (S_IFLNK = 0o120000) recorded in a ZIP
- * central directory header.
+ * Detects POSIX symbolic link entries (S_IFLNK = 0o120000) recorded in a ZIP
+ * central directory header for UNIX (hostOs === 3) and OS X / Darwin
+ * (hostOs === 19) per PKWARE APPNOTE 4.4.2.2.
  */
 export function isUnixSymlinkZipEntry(
   versionMadeBy: number,
   externalFileAttributes: number,
 ): boolean {
-  const hostOs = versionMadeBy >> 8;
+  const hostOs = (versionMadeBy >>> 8) & 0xff;
+  if (hostOs !== ZIP_HOST_OS_UNIX && hostOs !== ZIP_HOST_OS_OSX) {
+    return false;
+  }
   const unixMode = (externalFileAttributes >>> 16) & 0o170000;
-  return hostOs === 3 && unixMode === 0o120000;
+  return unixMode === 0o120000;
 }
 
 /**
@@ -397,6 +404,180 @@ function isLineBreakingTspanTag(attrs: string): boolean {
   return Number.isFinite(numeric) && numeric !== 0;
 }
 
+function isAsciiWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0c
+  );
+}
+
+function isXmlNameStartChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f
+  );
+}
+
+function isXmlNameChar(code: number): boolean {
+  return (
+    isXmlNameStartChar(code) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2d ||
+    code === 0x2e ||
+    code === 0x3a
+  );
+}
+
+function isForbiddenSvgTagName(lowerTagName: string): boolean {
+  const colonIdx = lowerTagName.indexOf(":");
+  if (colonIdx === -1) {
+    return FORBIDDEN_SVG_TAGS.has(lowerTagName);
+  }
+  return (
+    colonIdx > 0 &&
+    lowerTagName.indexOf(":", colonIdx + 1) === -1 &&
+    FORBIDDEN_SVG_TAGS.has(lowerTagName.slice(colonIdx + 1))
+  );
+}
+
+function findOpeningTagEnd(xml: string, fromIndex: number): number {
+  let quote = 0;
+  for (let i = fromIndex; i < xml.length; i += 1) {
+    const code = xml.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+      continue;
+    }
+    if (code === 0x22 || code === 0x27) {
+      quote = code;
+      continue;
+    }
+    if (code === 0x3e) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findClosingTagEnd(
+  xml: string,
+  fromIndex: number,
+  lowerTagName: string,
+): number {
+  const len = xml.length;
+  const tagLen = lowerTagName.length;
+  let searchPos = fromIndex;
+  while (searchPos < len) {
+    const closeStart = xml.indexOf("</", searchPos);
+    if (closeStart === -1) return -1;
+    const nameStart = closeStart + 2;
+    const nameEnd = nameStart + tagLen;
+    if (nameEnd >= len) return -1;
+    if (xml.slice(nameStart, nameEnd).toLowerCase() !== lowerTagName) {
+      searchPos = nameStart;
+      continue;
+    }
+    let p = nameEnd;
+    while (p < len && isAsciiWhitespace(xml.charCodeAt(p))) {
+      p += 1;
+    }
+    if (p < len && xml.charCodeAt(p) === 0x3e) {
+      return p + 1;
+    }
+    searchPos = p;
+  }
+  return -1;
+}
+
+/**
+ * Strips XML comments and `<script>`, `<style>`, and `<metadata>` elements
+ * (closed, self-closing, or unclosed) in a single linear-time pass. Unclosed
+ * comments and forbidden blocks truncate to end-of-input so inner nodes cannot
+ * leak as visible text.
+ */
+function stripSvgNonContentBlocks(xml: string): string {
+  const len = xml.length;
+  const parts: string[] = [];
+  let cursor = 0;
+  let i = 0;
+
+  while (i < len) {
+    const lt = xml.indexOf("<", i);
+    if (lt === -1) break;
+
+    if (xml.startsWith("<!--", lt)) {
+      if (lt > cursor) parts.push(xml.slice(cursor, lt));
+      const closeComment = xml.indexOf("-->", lt + 4);
+      if (closeComment === -1) {
+        cursor = len;
+        break;
+      }
+      cursor = closeComment + 3;
+      i = cursor;
+      continue;
+    }
+
+    const nameStart = lt + 1;
+    if (nameStart >= len || !isXmlNameStartChar(xml.charCodeAt(nameStart))) {
+      i = lt + 1;
+      continue;
+    }
+    let nameEnd = nameStart + 1;
+    while (nameEnd < len && isXmlNameChar(xml.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    if (nameEnd < len) {
+      const boundary = xml.charCodeAt(nameEnd);
+      if (
+        !isAsciiWhitespace(boundary) &&
+        boundary !== 0x3e &&
+        boundary !== 0x2f
+      ) {
+        i = nameEnd;
+        continue;
+      }
+    }
+
+    const lowerTagName = xml.slice(nameStart, nameEnd).toLowerCase();
+    if (!isForbiddenSvgTagName(lowerTagName)) {
+      i = nameEnd;
+      continue;
+    }
+
+    if (lt > cursor) parts.push(xml.slice(cursor, lt));
+    const tagEnd = findOpeningTagEnd(xml, nameEnd);
+    if (tagEnd === -1) {
+      cursor = len;
+      break;
+    }
+
+    const isSelfClosing =
+      tagEnd > nameEnd && xml.charCodeAt(tagEnd - 1) === 0x2f;
+    if (isSelfClosing) {
+      cursor = tagEnd + 1;
+      i = cursor;
+      continue;
+    }
+
+    const closeEnd = findClosingTagEnd(xml, tagEnd + 1, lowerTagName);
+    if (closeEnd === -1) {
+      cursor = len;
+      break;
+    }
+    cursor = closeEnd;
+    i = cursor;
+  }
+
+  if (cursor < len) {
+    parts.push(xml.slice(cursor));
+  }
+  return parts.join("");
+}
+
 /**
  * Extracts visible text blocks (`title`, `desc`, `text`) from an SVG document
  * while stripping `<script>`, `<style>`, `<metadata>`, and XML comments,
@@ -416,14 +597,7 @@ export function extractSvgTextBlocks(xml: string): string[] {
     return `${tokenBase}${index}__`;
   });
 
-  const cleaned = shielded
-    .replace(/<!--[\s\S]*?-->/gu, "")
-    .replace(/<script(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<script(?:\s+[^>]*)?>[\s\S]*?<\/script\s*>/giu, "")
-    .replace(/<style(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<style(?:\s+[^>]*)?>[\s\S]*?<\/style\s*>/giu, "")
-    .replace(/<metadata(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<metadata(?:\s+[^>]*)?>[\s\S]*?<\/metadata\s*>/giu, "");
+  const cleaned = stripSvgNonContentBlocks(shielded);
 
   if (!/<svg(?:\s|>|\/)/iu.test(cleaned)) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
@@ -475,11 +649,15 @@ export interface EffectiveSheetRange {
   readonly cellCount: number;
 }
 
+function isNonNegativeSafeInt(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * Resolves the effective populated range of an XLSX worksheet within a
  * remaining cumulative workbook cell budget. Rescues sheets whose declared
- * `<dimension ref>` is inflated by column/row formatting while still rejecting
- * truly oversized or sparse-corner tables.
+ * `<dimension ref>` is inflated by column/row formatting while normalizing
+ * reversed ranges and rejecting oversized or sparse-corner tables.
  */
 export function resolveEffectiveSheetRange(
   sheet: Record<string, unknown>,
@@ -492,11 +670,40 @@ export function resolveEffectiveSheetRange(
   if (typeof declaredRef !== "string" || !declaredRef) {
     return null;
   }
+  const budget =
+    Number.isFinite(remainingCells) && remainingCells > 0
+      ? Math.floor(remainingCells)
+      : 0;
   const declared = decodeRange(declaredRef);
-  const declaredCells =
-    (declared.e.r - declared.s.r + 1) * (declared.e.c - declared.s.c + 1);
-  if (declaredCells <= remainingCells) {
-    return { range: declaredRef, cellCount: declaredCells };
+  if (
+    isNonNegativeSafeInt(declared.s.r) &&
+    isNonNegativeSafeInt(declared.s.c) &&
+    isNonNegativeSafeInt(declared.e.r) &&
+    isNonNegativeSafeInt(declared.e.c)
+  ) {
+    const minDeclaredR = Math.min(declared.s.r, declared.e.r);
+    const maxDeclaredR = Math.max(declared.s.r, declared.e.r);
+    const minDeclaredC = Math.min(declared.s.c, declared.e.c);
+    const maxDeclaredC = Math.max(declared.s.c, declared.e.c);
+    const declaredCells =
+      (maxDeclaredR - minDeclaredR + 1) * (maxDeclaredC - minDeclaredC + 1);
+    if (
+      Number.isSafeInteger(declaredCells) &&
+      declaredCells >= 1 &&
+      declaredCells <= budget
+    ) {
+      const isReversed =
+        declared.e.r < declared.s.r || declared.e.c < declared.s.c;
+      return {
+        range: isReversed
+          ? encodeRange({
+              s: { r: minDeclaredR, c: minDeclaredC },
+              e: { r: maxDeclaredR, c: maxDeclaredC },
+            })
+          : declaredRef,
+        cellCount: declaredCells,
+      };
+    }
   }
 
   let populatedCount = 0;
@@ -506,7 +713,7 @@ export function resolveEffectiveSheetRange(
   let maxC = -1;
 
   for (const key of Object.keys(sheet)) {
-    if (key.startsWith("!") || !/^[A-Z]+\d+$/u.test(key)) continue;
+    if (key.startsWith("!") || !/^[A-Z]+[1-9]\d*$/u.test(key)) continue;
     const cell = sheet[key] as
       | { v?: unknown; w?: unknown; f?: unknown }
       | undefined;
@@ -516,11 +723,14 @@ export function resolveEffectiveSheetRange(
     ) {
       continue;
     }
+    const point = decodeCell(key);
+    if (!isNonNegativeSafeInt(point.r) || !isNonNegativeSafeInt(point.c)) {
+      continue;
+    }
     populatedCount += 1;
-    if (populatedCount > remainingCells) {
+    if (populatedCount > budget) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
-    const point = decodeCell(key);
     if (point.r < minR) minR = point.r;
     if (point.r > maxR) maxR = point.r;
     if (point.c < minC) minC = point.c;
@@ -531,7 +741,11 @@ export function resolveEffectiveSheetRange(
     return null;
   }
   const actualCells = (maxR - minR + 1) * (maxC - minC + 1);
-  if (actualCells > remainingCells) {
+  if (
+    !Number.isSafeInteger(actualCells) ||
+    actualCells < 1 ||
+    actualCells > budget
+  ) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
   }
   return {
