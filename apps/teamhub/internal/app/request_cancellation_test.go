@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +74,21 @@ type cyclicMultiUnwrapError struct{}
 func (cyclicMultiUnwrapError) Error() string { return "cyclic multi unwrap error" }
 
 func (e cyclicMultiUnwrapError) Unwrap() []error { return []error{e} }
+
+type guardedFormatCycleError struct {
+	child       error
+	formatCalls atomic.Int64
+}
+
+func (e *guardedFormatCycleError) Error() string {
+	e.formatCalls.Add(1)
+	if e.child != nil {
+		return "guarded cycle: " + e.child.Error()
+	}
+	return "guarded cycle"
+}
+
+func (e *guardedFormatCycleError) Unwrap() error { return e.child }
 
 func TestInternalErrorOnlySuppressesCanceledRequest(t *testing.T) {
 	testCanceledRequestErrorBoundary(t, func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) })
@@ -719,6 +735,124 @@ func TestRequestCancellationMalformedHandlerErrorsDoNotPanicOrHang(t *testing.T)
 					t.Fatalf("status=%d want 502; body=%s logs=%s", rec.Code, rec.Body.String(), logs.String())
 				}
 			})
+		})
+	}
+}
+
+func TestRequestCancellationFallbackErrorLoggingGuardsRecursiveFormatCycles(t *testing.T) {
+	type handlerSpec struct {
+		name       string
+		call       func(a *App, c *gin.Context, err error)
+		wantStatus int
+	}
+	handlers := []handlerSpec{
+		{
+			name:       "internalError",
+			call:       func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) },
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name: "writeAgentRuntimeStateError",
+			call: func(a *App, c *gin.Context, err error) {
+				if !a.writeAgentRuntimeStateError(c, "touch Local Computer", err) {
+					t.Fatal("error not handled")
+				}
+			},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "writeSystemTelemetryFailure",
+			call:       func(a *App, c *gin.Context, err error) { a.writeSystemTelemetryFailure(c, "computer_1", err) },
+			wantStatus: http.StatusBadGateway,
+		},
+	}
+
+	makeCases := func() []struct {
+		name        string
+		err         error
+		guard       *guardedFormatCycleError
+		wantLogText string
+	} {
+		directGuarded := &guardedFormatCycleError{}
+		directGuarded.child = directGuarded
+
+		multiGuarded := &guardedFormatCycleError{}
+		multiGuarded.child = errors.Join(multiGuarded, io.ErrUnexpectedEOF)
+
+		directURL := &url.Error{Op: "Get", URL: "http://agent-service/system-telemetry"}
+		directURL.Err = directURL
+
+		multiURL := &url.Error{Op: "Get", URL: "http://agent-service/system-telemetry"}
+		multiURL.Err = errors.Join(multiURL, io.ErrUnexpectedEOF)
+
+		var typedNilURL *url.Error
+		wrappedTypedNilURL := &url.Error{Op: "Get", URL: "http://agent-service/system-telemetry", Err: typedNilURL}
+
+		return []struct {
+			name        string
+			err         error
+			guard       *guardedFormatCycleError
+			wantLogText string
+		}{
+			{
+				name:        "direct guarded format cycle",
+				err:         directGuarded,
+				guard:       directGuarded,
+				wantLogText: "malformed error (*app.guardedFormatCycleError): unwrap cycle",
+			},
+			{
+				name:        "multi-error guarded format cycle",
+				err:         multiGuarded,
+				guard:       multiGuarded,
+				wantLogText: "malformed error (*app.guardedFormatCycleError): unwrap cycle",
+			},
+			{
+				name:        "direct cyclic *url.Error",
+				err:         directURL,
+				wantLogText: "malformed error (*url.Error): unwrap cycle",
+			},
+			{
+				name:        "multi-error cyclic *url.Error",
+				err:         multiURL,
+				wantLogText: "malformed error (*url.Error): unwrap cycle",
+			},
+			{
+				name:        "wrapped typed-nil *url.Error",
+				err:         wrappedTypedNilURL,
+				wantLogText: "malformed error (*url.Error): typed nil",
+			},
+			{
+				name:        "normal well-formed error preserves original message",
+				err:         fmt.Errorf("probe failed: %w", io.ErrUnexpectedEOF),
+				wantLogText: "probe failed: unexpected EOF",
+			},
+		}
+	}
+
+	for _, h := range handlers {
+		t.Run(h.name, func(t *testing.T) {
+			for _, tc := range makeCases() {
+				t.Run(tc.name, func(t *testing.T) {
+					var logs bytes.Buffer
+					a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v0/test", nil)
+					c.Set("request_id", "req-format-cycle")
+
+					h.call(a, c, tc.err)
+
+					if tc.guard != nil && tc.guard.formatCalls.Load() != 0 {
+						t.Fatalf("Error() was invoked %d times on cyclic error", tc.guard.formatCalls.Load())
+					}
+					if rec.Code != h.wantStatus {
+						t.Fatalf("status = %d, want %d; body=%s logs=%s", rec.Code, h.wantStatus, rec.Body.String(), logs.String())
+					}
+					if !strings.Contains(logs.String(), tc.wantLogText) {
+						t.Fatalf("log = %s, want substring %q", logs.String(), tc.wantLogText)
+					}
+				})
+			}
 		})
 	}
 }

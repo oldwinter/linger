@@ -265,7 +265,7 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 			}
 			return
 		}
-		a.log().Warn("system_telemetry.failed", "computer_id", computerID, "error", err)
+		a.log().Warn("system_telemetry.failed", "computer_id", computerID, "error", safeErrorLogValue(err))
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeFailed)
 	}
 }

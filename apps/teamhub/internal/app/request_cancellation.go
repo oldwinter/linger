@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 )
 
@@ -488,4 +489,62 @@ func matchErrorType[T error](err error) (val T, matched, ok bool) {
 		return val, true, true
 	}
 	return val, false, true
+}
+
+// safeErrorLogValue returns err unchanged when its unwrap tree is acyclic,
+// bounded, and free of typed-nil or panicking Unwrap nodes. For malformed
+// error trees (such as cyclic *url.Error chains whose Error() method would
+// overflow the stack inside slog), it returns a fixed diagnostic string
+// without invoking err.Error().
+func safeErrorLogValue(err error) any {
+	if err == nil {
+		return nil
+	}
+	if isNilError(err) {
+		return fmt.Sprintf("malformed error (%T): typed nil", err)
+	}
+	steps := 0
+	if reason := validateErrorLogTree(err, nil, &steps); reason != "" {
+		return fmt.Sprintf("malformed error (%T): %s", err, reason)
+	}
+	return err
+}
+
+func validateErrorLogTree(err error, path []error, steps *int) string {
+	if isNilError(err) {
+		return "typed nil"
+	}
+	if !consumeErrorStep(steps) {
+		return "unwrap depth exceeded"
+	}
+	for _, ancestor := range path {
+		if sameErrorValue(err, ancestor) {
+			return "unwrap cycle"
+		}
+	}
+	path = append(path, err)
+
+	children, hasMulti, ok := safeUnwrapMulti(err)
+	if !ok {
+		return "unwrap panic"
+	}
+	if hasMulti {
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			if reason := validateErrorLogTree(child, path, steps); reason != "" {
+				return reason
+			}
+		}
+		return ""
+	}
+	hasSingle, ok, inner := safeUnwrapSingle(err)
+	if !ok {
+		return "unwrap panic"
+	}
+	if hasSingle && inner != nil {
+		return validateErrorLogTree(inner, path, steps)
+	}
+	return ""
 }

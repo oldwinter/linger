@@ -269,6 +269,6 @@ func (a *App) internalError(c *gin.Context, action string, err error) {
 	if a.writeDatabaseFailure(c, action, err) {
 		return
 	}
-	a.logger.Error(action, "request_id", requestID, "error", err)
+	a.logger.Error(action, "request_id", requestID, "error", safeErrorLogValue(err))
 	a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "an unexpected error occurred")
 }

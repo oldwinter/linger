@@ -855,7 +855,7 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 		status, code, message = http.StatusServiceUnavailable, "AGENT_RUNTIME_DEPENDENCY_FAILED", "Agent Runtime State dependency is unavailable"
 	default:
 		if a.logger != nil {
-			a.logger.Error(operation, "request_id", c.GetString("request_id"), "error", err)
+			a.logger.Error(operation, "request_id", c.GetString("request_id"), "error", safeErrorLogValue(err))
 		}
 	}
 	a.writeErrorWithDetails(c, status, code, message, details)
