@@ -26,9 +26,11 @@ const (
 	SchemaVersionV1 = "lingerpack/v1"
 	// FileExtension is the canonical filename suffix for declarative playbook packs.
 	FileExtension = ".lingerpack.json"
+)
 
-	// Hard fail-closed size and cardinality caps protecting against prompt bombs
-	// and oversized untrusted blueprints.
+// Hard fail-closed size and cardinality caps protecting against prompt bombs
+// and oversized untrusted blueprints.
+const (
 	MaxPackBytes               = 256 * 1024 // 256 KiB total serialized JSON
 	MaxSystemPromptBytes       = 64 * 1024  // 64 KiB hard system_prompt cap
 	MaxNameRunes               = 120
@@ -217,7 +219,7 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 	genericDec := json.NewDecoder(bytes.NewReader(raw))
 	genericDec.UseNumber()
 	if err := genericDec.Decode(&generic); err != nil {
-		return Pack{}, fmt.Errorf("%w: %v", ErrInvalidPack, err)
+		return Pack{}, fmt.Errorf("%w: %w", ErrInvalidPack, err)
 	}
 	var trailing any
 	if err := genericDec.Decode(&trailing); !errors.Is(err, io.EOF) {
@@ -236,7 +238,7 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 	strictDec := json.NewDecoder(bytes.NewReader(raw))
 	strictDec.DisallowUnknownFields()
 	if err := strictDec.Decode(&pack); err != nil {
-		return Pack{}, fmt.Errorf("%w: %v", ErrInvalidPack, err)
+		return Pack{}, fmt.Errorf("%w: %w", ErrInvalidPack, err)
 	}
 
 	// Ensure required root and nested fields match contracts/lingerpack/v1.schema.json.
@@ -377,7 +379,7 @@ func ValidatePack(pack Pack) error {
 		return fmt.Errorf("%w: author_label must not contain URLs", ErrInvalidPack)
 	}
 	if _, err := time.Parse(time.RFC3339, pack.ExportedAt); err != nil {
-		return fmt.Errorf("%w: exported_at must be RFC3339: %v", ErrInvalidPack, err)
+		return fmt.Errorf("%w: exported_at must be RFC3339: %w", ErrInvalidPack, err)
 	}
 
 	// VerificationSeal bounds.
@@ -431,7 +433,7 @@ func ValidatePack(pack Pack) error {
 		}
 		seenTemplateIDs[tpl.ID] = struct{}{}
 		if err := validateTextBounds(fmt.Sprintf("fill_in_templates[%d].title", i), tpl.Title, 1, MaxFillInTemplateTitle); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidFillInTemplate, err)
+			return fmt.Errorf("%w: %w", ErrInvalidFillInTemplate, err)
 		}
 		if !allowedTemplateIcons[tpl.Icon] {
 			return fmt.Errorf("%w: unsupported icon %q", ErrInvalidFillInTemplate, tpl.Icon)
