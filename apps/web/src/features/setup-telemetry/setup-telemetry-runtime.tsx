@@ -52,6 +52,8 @@ export function hasBlockingOverlay(): boolean {
   return false;
 }
 
+type ToastKind = "shared" | "error" | null;
+
 /**
  * Lazy-loaded desktop controller for the one-time post-update setup telemetry
  * prompt. Waits until any update completion toast or modal dialog clears
@@ -63,7 +65,11 @@ export function SetupTelemetryRuntime() {
   const [eligible, setEligible] = useState(false);
   const [open, setOpen] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [showSharedToast, setShowSharedToast] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [shareError, setShareError] = useState(false);
+  const [toastKind, setToastKind] = useState<ToastKind>(null);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
   const respondedRef = useRef(false);
   const closeTimerRef = useRef<number | undefined>(undefined);
 
@@ -126,43 +132,91 @@ export function SetupTelemetryRuntime() {
     };
   }, [eligible, open]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (closeTimerRef.current !== undefined) {
         window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = undefined;
       }
-    },
-    [],
-  );
+    };
+  }, []);
 
   useEffect(() => {
-    if (!showSharedToast) return;
+    if (!toastKind) return;
     const timer = window.setTimeout(() => {
-      setShowSharedToast(false);
+      setToastKind(null);
     }, SHARED_TOAST_MS);
     return () => window.clearTimeout(timer);
-  }, [showSharedToast]);
+  }, [toastKind]);
+
+  const beginClose = useCallback(() => {
+    setEligible(false);
+    setClosing(true);
+    if (closeTimerRef.current !== undefined) {
+      window.clearTimeout(closeTimerRef.current);
+    }
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = undefined;
+      if (!mountedRef.current) return;
+      setOpen(false);
+      setClosing(false);
+    }, CLOSE_ANIMATION_MS);
+  }, []);
 
   const finish = useCallback(
     (decision: "share" | "dismiss") => {
-      if (respondedRef.current) return;
-      respondedRef.current = true;
-      setEligible(false);
-      setClosing(true);
-      if (api) {
-        void api
-          .respond(decision)
-          .then(() => {
-            if (decision === "share") setShowSharedToast(true);
-          })
-          .catch(() => undefined);
+      if (respondedRef.current || inFlightRef.current) return;
+      if (!api) {
+        respondedRef.current = true;
+        setShareError(false);
+        beginClose();
+        return;
       }
-      closeTimerRef.current = window.setTimeout(() => {
-        setOpen(false);
-        setClosing(false);
-      }, CLOSE_ANIMATION_MS);
+
+      inFlightRef.current = true;
+      setSubmitting(true);
+      setShareError(false);
+
+      // Route synchronous throws and async rejections through the same failure
+      // path before entering closing state so the dialog never wedges open.
+      let pending: Promise<void>;
+      try {
+        pending = Promise.resolve(api.respond(decision));
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+
+      void pending.then(
+        () => {
+          inFlightRef.current = false;
+          if (!mountedRef.current) return;
+          respondedRef.current = true;
+          setSubmitting(false);
+          if (decision === "share") {
+            setToastKind("shared");
+          }
+          beginClose();
+        },
+        () => {
+          inFlightRef.current = false;
+          if (!mountedRef.current) return;
+          setSubmitting(false);
+          if (decision === "share") {
+            respondedRef.current = false;
+            setClosing(false);
+            setShareError(true);
+            return;
+          }
+          // Never trap the user in a top-layer dialog when dismiss IPC fails.
+          respondedRef.current = true;
+          setToastKind("error");
+          beginClose();
+        },
+      );
     },
-    [api],
+    [api, beginClose],
   );
 
   const handleDismiss = useCallback(() => finish("dismiss"), [finish]);
@@ -175,11 +229,13 @@ export function SetupTelemetryRuntime() {
       {open ? (
         <SetupTelemetryModal
           closing={closing}
+          errorMessage={shareError ? t(m.shareError) : null}
           onDismiss={handleDismiss}
           onShare={handleShare}
+          submitting={submitting}
         />
       ) : null}
-      {showSharedToast
+      {toastKind === "shared"
         ? createPortal(
             <div
               aria-live="polite"
@@ -189,6 +245,24 @@ export function SetupTelemetryRuntime() {
             >
               <span aria-hidden="true" className="linger-telemetry-toast-dot" />
               <span>{t(m.sharedToast)}</span>
+            </div>,
+            document.body,
+          )
+        : null}
+      {toastKind === "error"
+        ? createPortal(
+            <div
+              aria-live="assertive"
+              className="linger-telemetry-toast"
+              data-testid="setup-telemetry-error-toast"
+              role="alert"
+            >
+              <span
+                aria-hidden="true"
+                className="linger-telemetry-toast-dot"
+                data-tone="error"
+              />
+              <span>{t(m.dismissError)}</span>
             </div>,
             document.body,
           )

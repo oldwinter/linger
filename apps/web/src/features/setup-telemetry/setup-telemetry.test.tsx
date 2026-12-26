@@ -292,7 +292,7 @@ describe("SetupTelemetryRuntime", () => {
     ).toBeInTheDocument();
   });
 
-  it("calls respond('share') once, shows 2.5s porcelain confirmation toast, and unmounts cleanly", async () => {
+  it("calls respond('share') once, waits for acceptance before closing, shows 2.5s porcelain confirmation toast, and unmounts cleanly", async () => {
     let accept!: () => void;
     const response = new Promise<void>((resolve) => {
       accept = resolve;
@@ -314,26 +314,43 @@ describe("SetupTelemetryRuntime", () => {
     const shareButton = screen.getByRole("button", { name: "Share once" });
     await act(async () => {
       fireEvent.click(shareButton);
-      // Duplicate click during 100ms fade-out must not double-send.
+      // Duplicate click while IPC is in flight must not double-send.
       fireEvent.click(shareButton);
     });
 
     expect(api.respond).toHaveBeenCalledTimes(1);
     expect(api.respond).toHaveBeenCalledWith("share");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByTestId("setup-telemetry-dialog")).not.toHaveAttribute(
+      "data-closing",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "Share once" })).toBeDisabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
 
     await act(async () => {
       vi.advanceTimersByTime(150);
     });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
 
     await act(async () => accept());
+    expect(screen.getByTestId("setup-telemetry-dialog")).toHaveAttribute(
+      "data-closing",
+      "true",
+    );
     expect(screen.getByTestId("setup-telemetry-toast")).toHaveTextContent(
       "Thanks for choosing to share",
     );
 
     await act(async () => {
-      vi.advanceTimersByTime(2_499);
+      vi.advanceTimersByTime(150);
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeVisible();
+
+    await act(async () => {
+      vi.advanceTimersByTime(2_349);
     });
     expect(screen.getByRole("status")).toBeVisible();
     await act(async () => {
@@ -344,14 +361,19 @@ describe("SetupTelemetryRuntime", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("closes without a success toast when the desktop rejects sharing", async () => {
+  it("surfaces localized error feedback and allows retry when respond('share') rejects asynchronously", async () => {
+    let attempts = 0;
     const api: DesktopSetupTelemetryApi = {
       getState: vi.fn(async () => ({ eligible: true })),
       respond: vi.fn(async () => {
-        throw new Error("Desktop unavailable");
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("Desktop unavailable");
+        }
       }),
     };
     installDesktopTelemetry(api);
+
     render(<SetupTelemetryRuntime />);
     await act(async () => {
       await Promise.resolve();
@@ -359,17 +381,259 @@ describe("SetupTelemetryRuntime", () => {
     await act(async () => {
       vi.advanceTimersByTime(900);
     });
+
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Share once" }));
     });
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByTestId("setup-telemetry-dialog")).not.toHaveAttribute(
+      "data-closing",
+      "true",
+    );
+    expect(screen.getByTestId("setup-telemetry-error")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.getByTestId("setup-telemetry-error")).toHaveTextContent(
+      "Couldn't save your choice right now. Try again or dismiss.",
+    );
+    expect(
+      screen.getByRole("button", { name: "Share once" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "No thanks" }),
+    ).not.toBeDisabled();
+
+    // Retry succeeds, clears the error banner, closes the modal, and shows the toast.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+    });
+    expect(api.respond).toHaveBeenCalledTimes(2);
+    expect(api.respond).toHaveBeenNthCalledWith(1, "share");
+    expect(api.respond).toHaveBeenNthCalledWith(2, "share");
+    expect(
+      screen.queryByTestId("setup-telemetry-error"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("setup-telemetry-toast")).toHaveTextContent(
+      "Thanks for choosing to share",
+    );
+
     await act(async () => {
       vi.advanceTimersByTime(150);
     });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("renders Simplified Chinese error feedback on share rejection and still allows dismiss", async () => {
+    await setLanguage("zh-CN");
+    const api: DesktopSetupTelemetryApi = {
+      getState: vi.fn(async () => ({ eligible: true })),
+      respond: vi.fn(async (decision) => {
+        if (decision === "share") {
+          throw new Error("IPC rejected");
+        }
+      }),
+    };
+    installDesktopTelemetry(api);
+
+    render(<SetupTelemetryRuntime />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: zhCN.setupTelemetry.share }),
+      );
+    });
+    expect(screen.getByTestId("setup-telemetry-error")).toHaveTextContent(
+      zhCN.setupTelemetry.shareError,
+    );
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: zhCN.setupTelemetry.dismiss }),
+      );
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(api.respond).toHaveBeenNthCalledWith(1, "share");
+    expect(api.respond).toHaveBeenNthCalledWith(2, "dismiss");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
-    expect(api.respond).toHaveBeenCalledOnce();
-    expect(api.respond).toHaveBeenCalledWith("share");
+  });
+
+  it("handles synchronous throw from respond('share') without wedging closing state and allows retry", async () => {
+    let attempts = 0;
+    const api: DesktopSetupTelemetryApi = {
+      getState: vi.fn(async () => ({ eligible: true })),
+      respond: vi.fn(() => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("Sync preload bridge error");
+        }
+        return Promise.resolve();
+      }),
+    };
+    installDesktopTelemetry(api);
+
+    render(<SetupTelemetryRuntime />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByTestId("setup-telemetry-dialog")).not.toHaveAttribute(
+      "data-closing",
+      "true",
+    );
+    expect(screen.getByRole("dialog")).not.toHaveClass("is-closing");
+    expect(screen.getByTestId("setup-telemetry-error")).toHaveTextContent(
+      "Couldn't save your choice right now. Try again or dismiss.",
+    );
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    // Retrying after a synchronous throw still works cleanly.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(api.respond).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByTestId("setup-telemetry-toast")).toHaveTextContent(
+      "Thanks for choosing to share",
+    );
+  });
+
+  it("closes cleanly with error feedback when respond('dismiss') throws synchronously", async () => {
+    const api: DesktopSetupTelemetryApi = {
+      getState: vi.fn(async () => ({ eligible: true })),
+      respond: vi.fn(() => {
+        throw new Error("Sync dismiss error");
+      }),
+    };
+    installDesktopTelemetry(api);
+
+    render(<SetupTelemetryRuntime />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(900);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "No thanks" }));
+    });
+    expect(screen.getByTestId("setup-telemetry-error-toast")).toHaveTextContent(
+      "Couldn't save your choice right now.",
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(2_400);
+    });
+    expect(
+      screen.queryByTestId("setup-telemetry-error-toast"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("cleans up safely without state updates or leaked timers when unmounted while respond('share') is pending", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let resolvePending!: () => void;
+      const pendingResolve = new Promise<void>((resolve) => {
+        resolvePending = resolve;
+      });
+      const resolveApi: DesktopSetupTelemetryApi = {
+        getState: vi.fn(async () => ({ eligible: true })),
+        respond: vi.fn(() => pendingResolve),
+      };
+      installDesktopTelemetry(resolveApi);
+
+      const first = render(<SetupTelemetryRuntime />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(900);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+      });
+      first.unmount();
+      const timersAfterFirstUnmount = vi.getTimerCount();
+
+      await act(async () => {
+        resolvePending();
+        await Promise.resolve();
+      });
+      expect(vi.getTimerCount()).toBe(timersAfterFirstUnmount);
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(
+        screen.queryByTestId("setup-telemetry-toast"),
+      ).not.toBeInTheDocument();
+
+      let rejectPending!: (reason?: unknown) => void;
+      const pendingReject = new Promise<void>((_, reject) => {
+        rejectPending = reject;
+      });
+      const rejectApi: DesktopSetupTelemetryApi = {
+        getState: vi.fn(async () => ({ eligible: true })),
+        respond: vi.fn(() => pendingReject),
+      };
+      installDesktopTelemetry(rejectApi);
+
+      const second = render(<SetupTelemetryRuntime />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(900);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Share once" }));
+      });
+      second.unmount();
+      const timersAfterSecondUnmount = vi.getTimerCount();
+
+      await act(async () => {
+        rejectPending(new Error("Unmounted rejection"));
+        await Promise.resolve();
+      });
+      expect(vi.getTimerCount()).toBe(timersAfterSecondUnmount);
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(
+        screen.queryByTestId("setup-telemetry-error"),
+      ).not.toBeInTheDocument();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it("calls respond('dismiss') once with no toast on No thanks / Close / Escape", async () => {

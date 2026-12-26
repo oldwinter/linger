@@ -9,4 +9,6 @@ export const setupTelemetryMessages = defineMessages("setupTelemetry", {
   dismiss: "No thanks",
   share: "Share once",
   sharedToast: "Thanks for choosing to share",
+  shareError: "Couldn't save your choice right now. Try again or dismiss.",
+  dismissError: "Couldn't save your choice right now.",
 });
