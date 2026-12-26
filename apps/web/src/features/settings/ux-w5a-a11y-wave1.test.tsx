@@ -941,6 +941,13 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       expect(tabbableBars).toHaveLength(1);
       const firstBar = tabbableBars[0] as HTMLElement;
       firstBar.focus();
+      expect(
+        fireEvent.keyDown(firstBar, { key: "ArrowRight", altKey: true }),
+      ).toBe(true);
+      expect(fireEvent.keyDown(firstBar, { key: "End", ctrlKey: true })).toBe(
+        true,
+      );
+      expect(document.activeElement).toBe(firstBar);
       fireEvent.keyDown(firstBar, { key: "ArrowRight" });
       expect(document.activeElement?.getAttribute("data-day")).toBe(
         buckets[1]!.date,
@@ -1061,6 +1068,17 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       const buttons = within(scenarioGroup).getAllByRole("button");
       expect(buttons).toHaveLength(3);
       buttons[0]!.focus();
+      for (const key of [
+        { key: "ArrowLeft", altKey: true },
+        { key: "ArrowRight", metaKey: true },
+        { key: "End", shiftKey: true },
+        { key: "ArrowRight", isComposing: true },
+        { key: "ArrowRight", keyCode: 229 },
+      ]) {
+        expect(fireEvent.keyDown(buttons[0]!, key)).toBe(true);
+        expect(buttons[0]).toHaveFocus();
+        expect(buttons[0]).toHaveAttribute("aria-pressed", "true");
+      }
       fireEvent.keyDown(buttons[0]!, { key: "ArrowRight" });
       expect(document.activeElement).toBe(buttons[1]);
       expect(buttons[1]).toHaveAttribute("aria-pressed", "true");
