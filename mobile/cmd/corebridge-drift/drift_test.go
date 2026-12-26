@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,6 +349,75 @@ func TestNegativeUnknownKotlinAction(t *testing.T) {
 		`"rooms.deletedAction"`,
 	)
 	assertViolationContains(t, root, `kotlin/actions: unknown CoreBridge action "rooms.deletedAction"`)
+}
+
+func TestNegativeMalformedKotlinDispatchLiteral(t *testing.T) {
+	for _, call := range []string{
+		`CoreBridge.dispatch("rooms-sendMessage", null)`,
+		`CoreBridge.dispatch(type = "rooms-sendMessage", payload = null)`,
+		`CoreBridge.dispatch(visit, "rooms-sendMessage", null)`,
+	} {
+		t.Run(call, func(t *testing.T) {
+			root := writeSyntheticRepo(t)
+			mutateFile(t, root,
+				"mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/CoreBridge.kt",
+				`CoreBridge.dispatch("rooms.sendMessage", null)`, call)
+			assertViolationContains(t, root, `kotlin/actions: unknown CoreBridge action "rooms-sendMessage"`)
+		})
+	}
+}
+
+func TestKotlinDispatchLiteralValues(t *testing.T) {
+	for _, tc := range []struct{ call, want string }{
+		{`CoreBridge.dispatch("", null)`, ""},
+		{`dispatch(type = "", payload = null)`, ""},
+		{`dispatch(visit, "", null)`, ""},
+		{`dispatch(payload = null, type = "   ")`, "   "},
+		{`dispatchTeardown(owner, type = "\t", payload = null)`, "\t"},
+		{`dispatch("rooms.\$name", null)`, "rooms.$name"},
+		{`dispatch(visit, "rooms.\u0024name", null)`, "rooms.$name"},
+		{`dispatch(type = "rooms.\\(name)")`, `rooms.\(name)`},
+		{`dispatch("rooms.$", null)`, "rooms.$"},
+		{`dispatch("""rooms\u002esendMessage""", null)`, `rooms\u002esendMessage`},
+	} {
+		t.Run(tc.call, func(t *testing.T) {
+			root := writeSyntheticRepo(t)
+			mutateFile(t, root,
+				"mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/CoreBridge.kt",
+				`CoreBridge.dispatch("rooms.sendMessage", null)`, tc.call)
+			assertViolationContains(t, root, fmt.Sprintf("kotlin/actions: unknown CoreBridge action %q at ", tc.want))
+		})
+	}
+}
+
+func TestKotlinDispatchEscapesAndTemplates(t *testing.T) {
+	root := writeSyntheticRepo(t)
+	mutateFile(t, root,
+		"mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/CoreBridge.kt",
+		`CoreBridge.dispatch("rooms.sendMessage", null)`,
+		`CoreBridge.dispatch("rooms\u002esendMessage", null)
+        dispatch(visit, type = "\u0072ooms\u002EsendMessage", payload = null)
+        dispatch("""rooms.sendMessage""", null)
+        dispatch("rooms.$name", null)
+        dispatch(payload = null, type = "rooms.${name}")
+        dispatchTeardown(owner, "rooms.\\$name", null)
+        dispatch("""rooms.\$name""", null)`)
+	report, err := runDriftCheck(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.OK || report.Summary.KotlinDispatchCalls != 3 {
+		t.Fatalf("expected exactly three registered literals, got %+v", report)
+	}
+}
+
+func TestSwiftDispatchInterpolation(t *testing.T) {
+	var c SwiftContract
+	extractSwiftCalls(lexCLike(`bridge.dispatch(type: "rooms.\(name)")
+        bridge.dispatch(type: #"rooms.sendMessage"#)`, true), "Fixture.swift", &c)
+	if len(c.DispatchCalls) != 1 || c.DispatchCalls[0].Value != "rooms.sendMessage" {
+		t.Fatalf("unexpected Swift dispatch calls: %+v", c.DispatchCalls)
+	}
 }
 
 func TestNegativeMissingHostOpInSwiftAndKotlin(t *testing.T) {
