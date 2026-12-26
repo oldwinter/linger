@@ -2,12 +2,12 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { writeClipboardText } from "@/lib/clipboard";
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
 
 import {
   appendRecoveredDraftText,
   clearEditTargetRecoveryState,
-  copyTextSynchronously,
   dismissRecoveredEditDraft,
   EDIT_TARGET_RECOVERY_STORAGE_KEY,
   type EditRecoveryScope,
@@ -244,17 +244,17 @@ describe("edit-target-recovery-store", () => {
     );
   });
 
-  it("invokes navigator.clipboard.writeText synchronously before any microtask", () => {
+  it("invokes navigator.clipboard.writeText synchronously before any microtask", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
     });
 
-    const ok = copyTextSynchronously("Synchronous clipboard payload");
-    expect(ok).toBe(true);
+    const result = writeClipboardText("Synchronous clipboard payload");
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText).toHaveBeenCalledWith("Synchronous clipboard payload");
+    await expect(result).resolves.toBeUndefined();
   });
 
   it("truncates long recovered drafts without splitting UTF-16 surrogate pairs at the boundary", () => {
