@@ -71,7 +71,23 @@ function entryDisplayTitle(entry: HerdrCoreArchiveEntry): string {
   return entry.id;
 }
 
-export function ArchiveSessionsDrawer({
+export function ArchiveSessionsDrawer(props: ArchiveSessionsDrawerProps) {
+  // Archive IDs and pending confirmations belong to a single computer.
+  const { client, initialEntryId } = props;
+  return (
+    <ArchiveDrawerContent
+      key={JSON.stringify([
+        client.computerId,
+        client.transportMode,
+        initialEntryId,
+        props.open,
+      ])}
+      {...props}
+    />
+  );
+}
+
+function ArchiveDrawerContent({
   open,
   client,
   simple,
@@ -86,7 +102,7 @@ export function ArchiveSessionsDrawer({
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [filterTab, setFilterTab] = useState<ArchiveFilterTab>("all");
-  const [selectedId, setSelectedId] = useState<string | null>(initialEntryId);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mobileShowPreview, setMobileShowPreview] = useState(
     Boolean(initialEntryId),
   );
@@ -122,6 +138,7 @@ export function ArchiveSessionsDrawer({
   const earlierAbortRef = useRef<AbortController | null>(null);
   const earlierLockRef = useRef(false);
   const startOffsetRef = useRef(0);
+  const sessionIdRef = useRef<string | undefined>(undefined);
   const itemsRef = useRef<readonly HerdrCoreConversationItem[]>([]);
   const reopenBusyRef = useRef(false);
   const reopenAbortRef = useRef<AbortController | null>(null);
@@ -148,14 +165,6 @@ export function ArchiveSessionsDrawer({
     };
   }, [open, triggerEl]);
 
-  // Sync initialEntryId when opening
-  useEffect(() => {
-    if (open && initialEntryId) {
-      setSelectedId(initialEntryId);
-      setMobileShowPreview(true);
-    }
-  }, [initialEntryId, open]);
-
   // Guarded Escape: closes inner delete confirm or ONLY this drawer
   useEffect(() => {
     if (!open) return;
@@ -167,7 +176,7 @@ export function ArchiveSessionsDrawer({
       event.stopPropagation();
       event.stopImmediatePropagation?.();
       if (confirmDeleteEntry) {
-        setConfirmDeleteEntry(null);
+        if (!deleteBusyRef.current) setConfirmDeleteEntry(null);
         return;
       }
       onClose();
@@ -177,6 +186,7 @@ export function ArchiveSessionsDrawer({
   }, [confirmDeleteEntry, lightboxImage, onClose, open]);
 
   const loadArchiveList = useCallback(() => {
+    if (reopenBusyRef.current || deleteBusyRef.current) return;
     if (typeof client.listArchive !== "function") {
       setEntries([]);
       setListLoading(false);
@@ -197,6 +207,11 @@ export function ArchiveSessionsDrawer({
         const nextEntries = Array.isArray(res?.entries) ? res.entries : [];
         entriesRef.current = nextEntries;
         setEntries(nextEntries);
+        if (
+          initialEntryId &&
+          !nextEntries.some((entry) => entry.id === initialEntryId)
+        )
+          setMobileShowPreview(false);
         setSelectedId((prev) => {
           if (prev && nextEntries.some((item) => item.id === prev)) return prev;
           if (
@@ -205,7 +220,8 @@ export function ArchiveSessionsDrawer({
           ) {
             return initialEntryId;
           }
-          return nextEntries[0]?.id ?? null;
+          // A stale search hit must not select a different session.
+          return initialEntryId ? null : (nextEntries[0]?.id ?? null);
         });
       })
       .catch((error: unknown) => {
@@ -277,6 +293,7 @@ export function ArchiveSessionsDrawer({
     earlierAbortRef.current?.abort();
     earlierAbortRef.current = null;
     earlierLockRef.current = false;
+    sessionIdRef.current = undefined;
     startOffsetRef.current = 0;
     itemsRef.current = [];
     pendingScrollRestoreRef.current = null;
@@ -310,6 +327,7 @@ export function ArchiveSessionsDrawer({
       .then((page) => {
         if (convEpochRef.current !== epoch || controller.signal.aborted) return;
         const nextItems = page.items ?? [];
+        sessionIdRef.current = page.session_id;
         startOffsetRef.current = page.start;
         itemsRef.current = nextItems;
         setAgent(page.agent);
@@ -392,6 +410,15 @@ export function ArchiveSessionsDrawer({
         controller.signal,
       );
       if (convEpochRef.current !== epoch || controller.signal.aborted) return;
+      if (
+        sessionIdRef.current &&
+        page.session_id &&
+        sessionIdRef.current !== page.session_id
+      ) {
+        setHasMore(false);
+        setActionError(t(ux.archivePreviewLoadError));
+        return;
+      }
       const merged = mergeConversationItemsPrepend(
         page.items ?? [],
         itemsRef.current,
@@ -452,6 +479,9 @@ export function ArchiveSessionsDrawer({
   const handleReopen = useCallback(async () => {
     if (
       !selectedEntry ||
+      listAbortRef.current ||
+      deleteBusyRef.current ||
+      confirmDeleteEntry ||
       reopenBusyRef.current ||
       typeof client.reopenArchive !== "function"
     ) {
@@ -490,11 +520,21 @@ export function ArchiveSessionsDrawer({
         setReopening(false);
       }
     }
-  }, [client, onClose, onReopened, selectedEntry, simple, t]);
+  }, [
+    client,
+    confirmDeleteEntry,
+    onClose,
+    onReopened,
+    selectedEntry,
+    simple,
+    t,
+  ]);
 
   const handleConfirmDelete = useCallback(async () => {
     if (
       !confirmDeleteEntry ||
+      listAbortRef.current ||
+      reopenBusyRef.current ||
       deleteBusyRef.current ||
       typeof client.deleteArchive !== "function"
     ) {
@@ -586,6 +626,7 @@ export function ArchiveSessionsDrawer({
           <div className="flex shrink-0 items-center gap-1">
             <Button
               aria-label={t(m.refresh)}
+              disabled={reopening || deleting || Boolean(confirmDeleteEntry)}
               loading={listLoading}
               onClick={loadArchiveList}
               size="compactIcon"
@@ -824,6 +865,12 @@ export function ArchiveSessionsDrawer({
                               className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-[var(--app-status-danger-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               data-testid={`herdr-archive-delete-${entry.id}`}
                               data-voice-risk="never"
+                              disabled={
+                                listLoading ||
+                                deleting ||
+                                reopening ||
+                                Boolean(confirmDeleteEntry)
+                              }
                               onClick={() => setConfirmDeleteEntry(entry)}
                               title={t(ux.archiveDeleteEntryAction)}
                               type="button"
@@ -888,7 +935,12 @@ export function ArchiveSessionsDrawer({
                   <Button
                     data-testid="herdr-archive-reopen-btn"
                     data-voice-risk="never"
-                    disabled={reopening}
+                    disabled={
+                      listLoading ||
+                      deleting ||
+                      reopening ||
+                      Boolean(confirmDeleteEntry)
+                    }
                     loading={reopening}
                     onClick={() => void handleReopen()}
                     size="compact"
