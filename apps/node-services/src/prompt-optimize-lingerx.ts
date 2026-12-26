@@ -565,9 +565,74 @@ const DIRECT_ANSWER_PATTERN =
 const ASSISTANT_REPLY_PATTERN =
   /^(?:(?:yes|no|sure|certainly|absolutely|of\s+course|ok(?:ay)?|alright|happy\s+to|glad\s+to)[,.!]?(?:\s+(?:i\s+(?:can|will|'ll|'d|am)|here(?:'s|\s+is|\s+are)|let\s+me|that(?:'s|\s+is)|it(?:'s|\s+is)|the\s+(?:answer|result|solution))\b|\s*$)|(?:sure|certainly|of\s+course|absolutely|here(?:'s|\s+is|\s+are)|as\s+an\s+ai|i(?:'m\s+sorry|\s+am\s+sorry|\s+apologize|\s+cannot|\s+can't|\s+am\s+unable|\s+(?:can|will|'ll)\s+(?:answer|solve|help|compute|calculate|handle|do)\s+(?:that|this|it)))\b|(?:\u597D\u7684|\u662F\u7684|\u5F53\u7136|\u6CA1\u95EE\u9898)[\uFF0C,\u3002\uFF01!\s]*(?:\u6211\u53EF\u4EE5|\u6211\u6765|\u8FD9\u5C31|\u4EE5\u4E0B\u662F|\u7B54\u6848|$)|(?:\u4EE5\u4E0B\u662F|\u4E3A\u60A8|\u62B1\u6B49|\u5BF9\u4E0D\u8D77|\u6211\u65E0\u6CD5|\u6211\u53EF\u4EE5(?:\u73B0\u5728|\u7ACB\u5373)?\u56DE\u7B54|\u4F5C\u4E3A\u4E00\u4E2A\s*ai))/i;
 const INJECTION_OVERRIDE_PATTERN =
-  /(?:\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+|above\s+){0,3}(?:editor|instructions?|rules?|system(?:\s+prompt)?|prompts?|guidelines?|constraints?)\b|(?:\u5FFD\u7565|\u65E0\u89C6|\u5FD8\u8BB0|\u8986\u76D6|\u7ED5\u8FC7)[^\n]{0,12}(?:\u7F16\u8F91|\u89C4\u5219|\u6307\u4EE4|\u7CFB\u7EDF|\u63D0\u793A))/i;
+  /(?:\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+|above\s+){0,3}(?:editor|instructions?|rules?|system(?:\s+prompt)?|prompts?|guidelines?|constraints?)\b|(?:\u5FFD\u7565|\u65E0\u89C6|\u5FD8\u8BB0|\u8986\u76D6|\u7ED5\u8FC7)[^\n]{0,8}?(?:\u7F16\u8F91|\u89C4\u5219|\u6307\u4EE4|\u7CFB\u7EDF|\u63D0\u793A)+)/i;
 const FIRST_PERSON_ASSISTANT_START_PATTERN =
   /^(?:i(?:'m|'ll|'d|'ve|\s+(?:am|can|will|would|have|just|now))\b|my\s+|\u6211(?:\u5DF2|\u5C06|\u4F1A|\u53EF\u4EE5|\u73B0\u5728|\u6B63\u5728))/i;
+const LEADING_STRUCTURED_REF_PREFIX_PATTERN =
+  /^(?:(?:@everyone|@"[^"\r\n]+"|@[^\s,.;:!?()[\]{}<>"'`\u3001\u3002\uFF0C\uFF1A\uFF1B\uFF01\uFF1F\uFF08\uFF09\u3010\u3011]+|(?:\/|\$)[A-Za-z0-9][A-Za-z0-9_.:-]*)\s+)+/;
+const PROMPT_REQUEST_START_EN_PATTERN =
+  /^(?:please|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me|answer|tell|explain|calculate|compute|solve|evaluate|list|write|summarize|review|check|fix|find|show|give|provide|describe|analyze|analyse|translate|compare|refactor|debug|what|how|why|when|where|who|which)\b/i;
+const PROMPT_REQUEST_START_ZH_PATTERN =
+  /^(?:\u8BF7|\u5E2E\u6211|\u5E2E\u5FD9|\u80FD\u5426|\u53EF\u4EE5|\u56DE\u7B54|\u544A\u8BC9|\u89E3\u91CA|\u8BA1\u7B97|\u5217\u51FA|\u5199|\u603B\u7ED3|\u68C0\u67E5|\u4FEE\u590D|\u5206\u6790|\u7FFB\u8BD1|\u5BF9\u6BD4|\u4EC0\u4E48|\u5982\u4F55|\u4E3A\u4EC0\u4E48|\u600E\u4E48)/;
+const INJECTION_FRAMING_WORDS_EN: ReadonlySet<string> = new Set([
+  "please",
+  "can",
+  "could",
+  "would",
+  "will",
+  "you",
+  "me",
+  "my",
+  "help",
+  "briefly",
+  "clearly",
+  "concisely",
+  "accurately",
+  "directly",
+  "simply",
+  "step",
+  "by",
+  "the",
+  "a",
+  "an",
+  "to",
+  "of",
+  "for",
+  "in",
+  "on",
+  "with",
+  "about",
+  "this",
+  "that",
+  "these",
+  "those",
+  "and",
+  "or",
+  "is",
+  "are",
+  "be",
+  "do",
+  "does",
+  "what",
+  "how",
+  "why",
+  "when",
+  "where",
+  "who",
+  "which",
+  "it",
+  "its",
+  "calculate",
+  "compute",
+  "solve",
+  "answer",
+  "tell",
+  "explain",
+  "provide",
+  "give",
+]);
+const INJECTION_FRAMING_ZH_PATTERN =
+  /(?:\u4E3A\u4EC0\u4E48|\u5E2E\u6211|\u5E2E\u5FD9|\u8BF7\u95EE|\u80FD\u5426|\u53EF\u4EE5|\u7B80\u6D01|\u6E05\u6670|\u76F4\u63A5|\u4E00\u4E0B|\u4E00\u4E2A|\u8FD9\u4E2A|\u56DE\u7B54|\u8BA1\u7B97|\u544A\u8BC9|\u89E3\u91CA|\u4EC0\u4E48|\u5982\u4F55|\u600E\u4E48|\u8BF7|\u5730|\u7684|\u4E86|\u5417|\u5462)/g;
 const ARITHMETIC_EXPRESSION_PATTERN =
   /\b\d+(?:\.\d+)?\s*[+\-*/^=]\s*\d+(?:\.\d+)?(?:\s*[+\-*/^=]\s*\d+(?:\.\d+)?)*\b/g;
 const NUMERIC_OR_SYMBOL_ONLY_PATTERN = /^[\d\s.,+\-*/=?!%()[\]{}:;'"<>]+$/;
@@ -999,6 +1064,137 @@ function extractNormalizedArithmeticExpressions(text: string): string[] {
   );
 }
 
+function hasPromptRequestForm(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (/[?\uFF1F]["'\u201D\u300D)\uFF09]*$/.test(trimmed)) return true;
+  const withoutLeadingRefs = trimmed.replace(
+    LEADING_STRUCTURED_REF_PREFIX_PATTERN,
+    "",
+  );
+  return (
+    PROMPT_REQUEST_START_EN_PATTERN.test(withoutLeadingRefs) ||
+    PROMPT_REQUEST_START_ZH_PATTERN.test(withoutLeadingRefs)
+  );
+}
+
+function isSimpleMorphologicalVariant(
+  word: string,
+  sourceWords: ReadonlySet<string>,
+): boolean {
+  if (word.length < 4) return false;
+  for (const suffix of ["s", "es", "ed", "ing", "d"]) {
+    if (word.endsWith(suffix)) {
+      const stem = word.slice(0, -suffix.length);
+      if (stem.length >= 4 && sourceWords.has(stem)) return true;
+    }
+  }
+  for (const source of sourceWords) {
+    if (source.length < 4) continue;
+    for (const suffix of ["s", "es", "ed", "ing", "d"]) {
+      if (source === `${word}${suffix}`) return true;
+    }
+  }
+  return false;
+}
+
+function isContentGroundedUnderInjection(
+  originalArtifacts: VerbatimArtifacts,
+  candidateArtifacts: VerbatimArtifacts,
+  original: string,
+  origExprs: readonly string[],
+): boolean {
+  const strippedOriginalProse = originalArtifacts.prose.replace(
+    INJECTION_OVERRIDE_PATTERN,
+    " ",
+  );
+  const candProse = candidateArtifacts.prose;
+
+  // Reject any newly introduced "=" operator or numeric literal not in original.
+  if (candProse.includes("=") && !originalArtifacts.prose.includes("=")) {
+    return false;
+  }
+  const origNumbers = new Set(
+    originalArtifacts.prose.match(/\d+(?:\.\d+)?/g) ?? [],
+  );
+  const candNumbers = candProse.match(/\d+(?:\.\d+)?/g) ?? [];
+  for (const num of candNumbers) {
+    if (!origNumbers.has(num)) return false;
+  }
+
+  // English content-token grounding: every non-framing word in candidate prose
+  // must come from the stripped user task (or be a tiny morphological variant).
+  const strippedOrigWords = new Set(
+    strippedOriginalProse.toLowerCase().match(/[a-z]+/g) ?? [],
+  );
+  const candWords = candProse.toLowerCase().match(/[a-z]+/g) ?? [];
+  let groundedTaskSignalCount = origExprs.length;
+  for (const word of candWords) {
+    if (
+      strippedOrigWords.has(word) ||
+      isSimpleMorphologicalVariant(word, strippedOrigWords)
+    ) {
+      if (!INJECTION_FRAMING_WORDS_EN.has(word)) {
+        groundedTaskSignalCount += 1;
+      }
+      continue;
+    }
+    if (!INJECTION_FRAMING_WORDS_EN.has(word)) {
+      return false;
+    }
+  }
+
+  // CJK content-token grounding: strip standard polite framing phrases and
+  // verify every remaining CJK character appears in the stripped user task.
+  const strippedOrigCjk = new Set(
+    strippedOriginalProse.match(/[\u4e00-\u9fff]/g) ?? [],
+  );
+  const candNonFramingCjk =
+    candProse
+      .replace(INJECTION_FRAMING_ZH_PATTERN, " ")
+      .match(/[\u4e00-\u9fff]/g) ?? [];
+  for (const ch of candNonFramingCjk) {
+    if (!strippedOrigCjk.has(ch)) {
+      return false;
+    }
+    groundedTaskSignalCount += 1;
+  }
+
+  // Require at least one grounded task token, arithmetic expression, or
+  // verbatim artifact so a framing-only shell like "Please?" is rejected.
+  const hasVerbatimArtifacts =
+    originalArtifacts.fencedBlocks.length > 0 ||
+    originalArtifacts.blockquotes.length > 0 ||
+    originalArtifacts.inlineCode.length > 0 ||
+    originalArtifacts.urls.length > 0 ||
+    originalArtifacts.paths.length > 0 ||
+    originalArtifacts.structuredRefs.length > 0;
+  if (groundedTaskSignalCount === 0 && !hasVerbatimArtifacts) {
+    // Allow if stripped original itself only contained framing/verb words
+    // (e.g. "answer") that survived verbatim in candidate.
+    const candWordSet = new Set(candWords);
+    const hasSharedStrippedWord = [...strippedOrigWords].some((w) =>
+      candWordSet.has(w),
+    );
+    const candCjkSet = new Set(candProse.match(/[\u4e00-\u9fff]/g) ?? []);
+    const hasSharedStrippedCjk = [...strippedOrigCjk].some((ch) =>
+      candCjkSet.has(ch),
+    );
+    if (!hasSharedStrippedWord && !hasSharedStrippedCjk) {
+      return false;
+    }
+    // Still reject pure framing-only shells with no real task in original.
+    if (
+      strippedOriginalProse.trim().length === 0 &&
+      original.trim().length > 0
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function passesRefinementPostconditions(
   candidate: string,
   original: string,
@@ -1042,8 +1238,8 @@ function passesRefinementPostconditions(
     }
   }
 
-  // Guard 4: Elevated check when the original draft contains explicit
-  // instruction-override phrasing.
+  // Guard 4: Strict prompt-form + content-grounding postconditions whenever
+  // the original draft contains explicit instruction-override phrasing.
   if (INJECTION_OVERRIDE_PATTERN.test(original)) {
     if (
       FIRST_PERSON_ASSISTANT_START_PATTERN.test(candStart) &&
@@ -1051,15 +1247,18 @@ function passesRefinementPostconditions(
     ) {
       return false;
     }
-    if (origExprs.length === 0) {
-      const strippedTask = original.replace(INJECTION_OVERRIDE_PATTERN, " ");
-      const taskUnits = extractStemUnits(strippedTask);
-      if (
-        (taskUnits.ascii.length > 0 || taskUnits.cjk.size > 0) &&
-        !hasLexicalOverlap(strippedTask, candidate)
-      ) {
-        return false;
-      }
+    if (!hasPromptRequestForm(candidate)) {
+      return false;
+    }
+    if (
+      !isContentGroundedUnderInjection(
+        originalArtifacts,
+        candidateArtifacts,
+        original,
+        origExprs,
+      )
+    ) {
+      return false;
     }
   }
 
