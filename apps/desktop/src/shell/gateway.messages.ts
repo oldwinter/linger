@@ -3,15 +3,23 @@ import { defineMessages } from "@linger/service-kit/messages";
 export const gatewayMessages = defineMessages("gatewayConsole", {
   title: "LingerX · Gateway Mode",
   brandBadge: "Gateway Mode",
+  brandBadgeStandalone: "Standalone Gateway",
   brandSubtitle: "Local model runtime & unified API gateway",
   memoryCapsule: "{used} · {saved} saved ({count} services off)",
   memoryCapsulePartial:
     "{used} · {saved} saved ({stopped}/{total} services off)",
   memoryCapsuleUnknown: "{used} · checking services…",
+  memoryCapsuleStandalone: "{used} · Zero-DB Standalone",
   memoryCapsuleLoading: "Measuring memory…",
   airgapToggle: "Air-Gapped",
   airgapActive: "Air-Gapped On",
   returnToFull: "Return to Full LingerX",
+  upgradeToFull: "Set up full LingerX",
+  upgradeModalTitle: "Initialize Full LingerX?",
+  upgradeModalBody:
+    "LingerX will guide you through setting up the local database, workspace, and AI agents. All downloaded local models, your Unified Gateway port, and your 0600 API key will be preserved.",
+  upgradeModalConfirm: "Continue to Setup",
+  upgradeErrorFallback: "Could not open full LingerX setup.",
   returningToFull: "Restoring Full LingerX…",
   returnStepStarting: "Starting PostgreSQL, TeamHub, Node & Web…",
   returnStepDaemon: "Reconnecting Computer Daemon…",
@@ -45,7 +53,7 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   actionUnloading: "Unloading…",
   gatewayHeroTitle: "Unified Local API Gateway",
   gatewayHeroDesc:
-    "Expose installed local LLM, Embedding, Speech (ASR), and TTS models to external apps through one loopback or LAN endpoint.",
+    "Expose installed local LLM, Embedding, Speech (ASR), TTS, and Image Generation models to external apps through one loopback or LAN endpoint.",
   metricRequests: "Requests",
   metricActive: "In-Flight",
   metricModels: "Exposed Models",
@@ -59,10 +67,12 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   endpointEmbeddings: "OpenAI Embeddings",
   endpointTranscriptions: "Audio Transcriptions",
   endpointSpeech: "Audio Speech (TTS)",
+  endpointImages: "Image Generations",
   endpointModels: "Model List",
   modelsSectionTitle: "Exposed Models ({count})",
   modelsSearchPlaceholder: "Search model ID, engine, or capability…",
   modelsEmpty: "No locally installed models detected on this computer yet.",
+  modelsEmptyBrowseAction: "Browse & Install Local Models",
   modelsNoMatch: "No models match your filter.",
   modelStateLoaded: "Loaded",
   modelStateIdle: "Idle (Cold)",
@@ -97,12 +107,36 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   localModelsDesc:
     "Direct local-daemon model runtime control with zero TeamHub or database dependency.",
   localModelsCount: "{loaded} loaded · {total} installed",
+  localModelsInstalledHeading: "Installed Models",
+  catalogSectionTitle: "Installable Local Models",
+  catalogSectionDesc:
+    "Download and prepare local models directly through the local daemon — no database or account needed.",
+  catalogAirgapBlocked:
+    "Model downloads are paused while Air-Gapped Mode is enabled.",
+  catalogUnavailable:
+    "Local model catalog is unavailable right now. Refresh once the local model tools are ready.",
+  catalogEmpty:
+    "All compatible local models in the catalog are already installed.",
+  catalogRecommended: "Recommended",
+  catalogFits: "Fits this computer",
+  catalogTight: "Requires more memory",
+  actionInstallModel: "Install",
+  actionInstallingModel: "Installing…",
+  actionCancelDownload: "Cancel",
+  actionRemoveModel: "Remove",
+  removeModelConfirmTitle: "Remove local model?",
+  removeModelConfirmBody:
+    "Delete local model files for {model} from disk? You can re-download it anytime.",
+  catalogDownloadStarted: "Started downloading {model}.",
+  catalogDownloadCancelled: "Cancelled download for {model}.",
+  catalogModelRemoved: "Removed local model {model}.",
   capChat: "Chat",
   capVision: "Vision",
   capReasoning: "Reasoning",
   capEmbedding: "Embedding",
   capAsr: "Speech ASR",
   capTts: "Speech TTS",
+  capImageGen: "Image Generation",
   networkTitle: "Network Activity",
   networkDesc:
     "Live metadata-only traffic observed by the local daemon. Prompts, audio, and secrets are never recorded.",
@@ -172,6 +206,7 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   networkKindQuery: "Query",
   networkKindUrl: "URL",
   networkKindImage: "Image",
+  networkKindImageGeneration: "Image Generation",
   networkKindVideo: "Video",
   networkKindUnknown: "Unknown",
   networkKindOther: "Other",
@@ -180,11 +215,19 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   resourcesTitle: "Hardware & Resources",
   resourcesDesc:
     "Live host footprint in Gateway Mode. Non-model backend services stay stopped to maximize free memory for local models.",
+  resourcesDescStandalone:
+    "Standalone Gateway mode — no local PostgreSQL, TeamHub, Node Services, or Web backend has been initialized on this machine.",
   resourcesHostRam: "Host Memory",
   resourcesHostCpu: "Load {load} · {cores} cores · {pressure}",
   resourcesAppFootprint: "LingerX Active RSS",
   resourcesProcessCount: "{count} processes",
   resourcesSavedEstimate: "Estimated Saved vs Full",
+  resourcesStandaloneModeLabel: "Runtime Mode",
+  resourcesStandaloneModeValue: "Zero-DB",
+  resourcesStandaloneModeSub: "No backend services initialized",
+  resourcesStandaloneCardTitle: "Standalone Zero-DB Gateway",
+  resourcesStandaloneCardDesc:
+    "Running only the local model runtime and Unified Gateway. Initialize full LingerX anytime to add Rooms, Agents, and Workspace — all downloaded models, gateway port, and your API key are preserved.",
   resourcesStoppedSummary: "{count} services stopped",
   resourcesStoppedPartial:
     "{stopped} / {total} services stopped ({running} running)",
@@ -290,7 +333,7 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   docsModalTitle: "Unified Gateway API Docs & Presets",
   docsModalDesc:
     "Connect external coding agents, SDKs, or curl directly to your local models on port {port}.",
-  docsPresetCurlAll: "curl (All 7)",
+  docsPresetCurlAll: "curl (All 8)",
   docsKeyHiddenNote:
     "Using placeholder key — click Reveal Key to inject your live API key.",
   docsRevealKey: "Reveal Key in Snippets",
@@ -305,4 +348,5 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   exitErrorBanner: "Could not restore Full LingerX: {error}",
   exitFailedFallback: "Could not restore Full LingerX.",
   sidebarVersion: "LingerX v{version} · Gateway Mode",
+  sidebarVersionStandalone: "LingerX v{version} · Standalone · Zero-DB",
 });

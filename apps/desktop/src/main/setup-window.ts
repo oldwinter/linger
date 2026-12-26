@@ -48,10 +48,12 @@ import {
 } from "../shared/setup.js";
 import { appWindow } from "./app-window.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
+import { isStandaloneGatewayInstall } from "./config.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
+import type { GatewayModeController } from "./gateway-mode-controller.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalServerModule } from "./local-server.js";
 import { MODEL_LOGOS } from "./model-logos.js";
@@ -176,6 +178,7 @@ export class SetupWindowModule implements Module {
   #permissions: PermissionStatuses | undefined;
   #diagnostics: SetupState["diagnostics"];
   #account: SetupAccount | undefined;
+  #standaloneUpgrade = false;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: SetupWindowOptions) {
@@ -303,14 +306,27 @@ export class SetupWindowModule implements Module {
   }
 
   // Opens Linger again: setup until this computer is connected, the main
-  // window after.
+  // window after (or Gateway Console in zero-DB standalone gateway mode).
   showApp(): void {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping) return;
-    const enrolled = !!ctx.config.get().computerId;
+    const config = ctx.config.get();
+    if (isStandaloneGatewayInstall(config) && config.appMode === "gateway") {
+      ctx.get<WindowManagerModule>("WindowManager").showGatewayConsole();
+      return;
+    }
+    const enrolled = !!config.computerId;
     if (appWindow({ enrolled, setupOpen: this.visible() }) === "setup")
       this.show();
     else ctx.get<WindowManagerModule>("WindowManager").show();
+  }
+
+  // Opens Setup in upgrade mode from a zero-DB Standalone Gateway install.
+  // Closing Setup before full install completes preserves standalone mode.
+  openForStandaloneUpgrade(): void {
+    this.#standaloneUpgrade = true;
+    this.show();
+    this.#push();
   }
 
   show(): void {
@@ -399,6 +415,16 @@ export class SetupWindowModule implements Module {
       // A report waiting on this page's consent would block other sends.
       const sender = this.#ctx?.get<DiagnosticsModule>("Diagnostics").sender;
       if (sender?.state().phase === "confirm") void sender.cancel();
+      const wasStandaloneUpgrade = this.#standaloneUpgrade;
+      this.#standaloneUpgrade = false;
+      const ctx = this.#ctx;
+      if (
+        wasStandaloneUpgrade &&
+        ctx &&
+        isStandaloneGatewayInstall(ctx.config.get())
+      ) {
+        ctx.get<WindowManagerModule>("WindowManager").showGatewayConsole();
+      }
       if (this.#shouldQuitOnClose()) {
         this.#options.onClosedWithoutApp?.();
       }
@@ -425,7 +451,9 @@ export class SetupWindowModule implements Module {
     if (this.#stopping) return false;
     const ctx = this.#ctx;
     if (!ctx) return false;
-    if (ctx.config.get().computerId) return false;
+    const config = ctx.config.get();
+    if (config.computerId) return false;
+    if (isStandaloneGatewayInstall(config)) return false;
     const localStatus = ctx.get<LocalServerModule>("LocalServer").status();
     if (
       localStatus.phase === "preparing" ||
@@ -719,10 +747,40 @@ export class SetupWindowModule implements Module {
           await clipboard.writeText(state.reportId);
         return;
       }
-      case "finish":
+      case "gateway.start-standalone": {
+        const controller = ctx.get<GatewayModeController>(
+          "GatewayModeController",
+        );
+        const res = await controller.enterStandaloneGateway();
+        if (!res.ok) {
+          throw new Error(res.message);
+        }
+        this.#standaloneUpgrade = false;
         this.#window?.close();
+        return;
+      }
+      case "finish": {
+        const wasStandaloneUpgrade = this.#standaloneUpgrade;
+        this.#standaloneUpgrade = false;
+        this.#window?.close();
+        let controller: GatewayModeController | undefined;
+        try {
+          controller = ctx.get<GatewayModeController>("GatewayModeController");
+        } catch {
+          controller = undefined;
+        }
+        if (
+          controller &&
+          (wasStandaloneUpgrade ||
+            controller.getState().phase === "gateway" ||
+            controller.getState().installKind === "standalone")
+        ) {
+          await controller.completeStandaloneUpgrade();
+          return;
+        }
         await windows.openFromSetup();
         return;
+      }
     }
   }
 
@@ -750,6 +808,7 @@ export class SetupWindowModule implements Module {
         ctx.get<LocalServerModule>("LocalServer"),
         this.#account?.view(),
       ),
+      ...(this.#standaloneUpgrade ? { standaloneUpgrade: true } : {}),
       windowShown: Boolean(
         this.#windowShown ||
         (this.#window &&

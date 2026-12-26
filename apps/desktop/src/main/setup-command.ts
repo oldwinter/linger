@@ -240,6 +240,7 @@ const setupCommand = z.discriminatedUnion("op", [
       id: z.enum(["full-disk", "folders", "automation"]),
     })
     .strict(),
+  z.object({ op: z.literal("gateway.start-standalone") }).strict(),
   z.object({ op: z.literal("finish") }).strict(),
   z.object({ op: z.literal("logs.open") }).strict(),
   z.object({ op: z.literal("diagnostics.save") }).strict(),

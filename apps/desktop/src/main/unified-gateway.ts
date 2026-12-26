@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import type { GatewayConsoleNetworkEvent } from "../shared/gateway-mode-api.js";
 import type {
   DesktopUnifiedGatewayApi,
+  DesktopUnifiedGatewayCatalogModel,
+  DesktopUnifiedGatewayCatalogSnapshot,
   DesktopUnifiedGatewayConfigPatch,
   DesktopUnifiedGatewayMetrics,
   DesktopUnifiedGatewayModelEntry,
@@ -41,6 +43,7 @@ interface RawStatus {
     readonly openai_embeddings?: unknown;
     readonly audio_transcriptions?: unknown;
     readonly audio_speech?: unknown;
+    readonly images_generations?: unknown;
     readonly models?: unknown;
   };
   readonly lan_enabled?: unknown;
@@ -162,6 +165,7 @@ function defaultOfflineStatus(): DesktopUnifiedGatewayStatus {
       openaiEmbeddings: `${base}/embeddings`,
       audioTranscriptions: `${base}/audio/transcriptions`,
       audioSpeech: `${base}/audio/speech`,
+      imagesGenerations: `${base}/images/generations`,
       models: `${base}/models`,
     },
     lanEnabled: false,
@@ -245,6 +249,10 @@ function mapStatus(
       audioSpeech: asString(
         raw.endpoints?.audio_speech,
         `${base}/audio/speech`,
+      ),
+      imagesGenerations: asString(
+        raw.endpoints?.images_generations,
+        `${base}/images/generations`,
       ),
       models: asString(raw.endpoints?.models, `${base}/models`),
     },
@@ -350,6 +358,93 @@ function mapMetrics(raw: RawMetrics | undefined): DesktopUnifiedGatewayMetrics {
     promptTokens: asNumber(raw?.prompt_tokens, 0),
     completionTokens: asNumber(raw?.completion_tokens, 0),
     recent: recentRaw.map(mapMetric),
+  };
+}
+
+interface RawCatalogModel {
+  readonly id?: unknown;
+  readonly name?: unknown;
+  readonly publisher?: unknown;
+  readonly quant?: unknown;
+  readonly engine?: unknown;
+  readonly capabilities?: unknown;
+  readonly context_tokens?: unknown;
+  readonly download_bytes?: unknown;
+  readonly memory_bytes?: unknown;
+  readonly fits?: unknown;
+  readonly recommended?: unknown;
+  readonly installed?: unknown;
+  readonly state?: unknown;
+  readonly download_percent?: unknown;
+  readonly downloaded_bytes?: unknown;
+  readonly total_bytes?: unknown;
+  readonly speed_bps?: unknown;
+  readonly error?: unknown;
+}
+
+interface RawCatalogSnapshot {
+  readonly available?: unknown;
+  readonly airgap_blocked?: unknown;
+  readonly reason?: unknown;
+  readonly models?: unknown;
+}
+
+function mapCatalogModel(
+  raw: RawCatalogModel,
+): DesktopUnifiedGatewayCatalogModel {
+  const publisher = asString(raw.publisher);
+  const quant = asString(raw.quant);
+  const engine = asString(raw.engine);
+  const capabilities = asStringArray(raw.capabilities);
+  const contextTokens = asNumber(raw.context_tokens, 0);
+  const downloadBytes = asNumber(raw.download_bytes, 0);
+  const memoryBytes = asNumber(raw.memory_bytes, 0);
+  const downloadPercent =
+    typeof raw.download_percent === "number" &&
+    Number.isFinite(raw.download_percent)
+      ? raw.download_percent
+      : undefined;
+  const downloadedBytes = asNumber(raw.downloaded_bytes, 0);
+  const totalBytes = asNumber(raw.total_bytes, 0);
+  const speedBps = asNumber(raw.speed_bps, 0);
+  const error = asString(raw.error);
+  return {
+    id: asString(raw.id),
+    name: asString(raw.name, asString(raw.id)),
+    ...(publisher ? { publisher } : {}),
+    ...(quant ? { quant } : {}),
+    ...(engine ? { engine } : {}),
+    ...(capabilities.length > 0 ? { capabilities } : {}),
+    ...(contextTokens > 0 ? { contextTokens } : {}),
+    ...(downloadBytes > 0 ? { downloadBytes } : {}),
+    ...(memoryBytes > 0 ? { memoryBytes } : {}),
+    fits: asBool(raw.fits),
+    recommended: asBool(raw.recommended),
+    installed: asBool(raw.installed),
+    state: asString(raw.state, "available"),
+    ...(downloadPercent !== undefined ? { downloadPercent } : {}),
+    ...(downloadedBytes > 0 ? { downloadedBytes } : {}),
+    ...(totalBytes > 0 ? { totalBytes } : {}),
+    ...(speedBps > 0 ? { speedBps } : {}),
+    ...(error ? { error } : {}),
+  };
+}
+
+function mapCatalogSnapshot(
+  raw: RawCatalogSnapshot | undefined,
+): DesktopUnifiedGatewayCatalogSnapshot {
+  if (!raw || typeof raw !== "object") {
+    return { available: false, airgapBlocked: false, models: [] };
+  }
+  const reason = asString(raw.reason);
+  const modelsRaw = Array.isArray(raw.models)
+    ? (raw.models as RawCatalogModel[])
+    : [];
+  return {
+    available: asBool(raw.available),
+    airgapBlocked: asBool(raw.airgap_blocked),
+    ...(reason ? { reason } : {}),
+    models: modelsRaw.map(mapCatalogModel),
   };
 }
 
@@ -626,6 +721,148 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
     );
     this.#emitActivityChange();
     return res;
+  }
+
+  async getCatalog(
+    refresh = false,
+  ): Promise<DesktopUnifiedGatewayCatalogSnapshot> {
+    try {
+      const path = refresh
+        ? "/v1/unified-gateway/catalog?refresh=1"
+        : "/v1/unified-gateway/catalog";
+      const res = await this.#requestDaemon("GET", path, undefined, {
+        timeoutMs: 20_000,
+      });
+      const env = res.body as ControlEnvelope<RawCatalogSnapshot> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        return mapCatalogSnapshot(env.data);
+      }
+      const err = extractError(env, "Unable to read local model catalog.");
+      return {
+        available: false,
+        airgapBlocked: err.code === "AIRGAP_BLOCKED",
+        reason: err.message,
+        models: [],
+      };
+    } catch (error) {
+      return {
+        available: false,
+        airgapBlocked: false,
+        reason:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+        models: [],
+      };
+    }
+  }
+
+  async downloadModel(
+    modelId: string,
+  ): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/models/download",
+        { model_id: modelId },
+        { timeoutMs: 30_000 },
+      );
+      const env = res.body as ControlEnvelope<RawCatalogSnapshot> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        this.#emitActivityChange();
+        return { ok: true, data: mapCatalogSnapshot(env.data) };
+      }
+      const err = extractError(env, "Failed to start local model download.");
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async cancelModelDownload(
+    modelId: string,
+  ): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/models/cancel-download",
+        { model_id: modelId },
+        { timeoutMs: 15_000 },
+      );
+      const env = res.body as ControlEnvelope<RawCatalogSnapshot> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        this.#emitActivityChange();
+        return { ok: true, data: mapCatalogSnapshot(env.data) };
+      }
+      const err = extractError(env, "Failed to cancel local model download.");
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async removeModel(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly catalog: DesktopUnifiedGatewayCatalogSnapshot;
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  > {
+    try {
+      const res = await this.#requestDaemon(
+        "POST",
+        "/v1/unified-gateway/models/remove",
+        { model_id: modelId },
+        { timeoutMs: 30_000 },
+      );
+      const env = res.body as ControlEnvelope<{
+        readonly catalog?: RawCatalogSnapshot;
+        readonly models?: RawModelEntry[];
+        readonly status?: RawStatus;
+      }> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+        this.#emitActivityChange();
+        return {
+          ok: true,
+          data: {
+            catalog: mapCatalogSnapshot(env.data?.catalog),
+            models: Array.isArray(env.data?.models)
+              ? env.data.models.map(mapModel)
+              : [],
+            status: mapStatus(env.data?.status, true),
+          },
+        };
+      }
+      const err = extractError(env, "Failed to remove local model.");
+      return { ok: false, ...err };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
   }
 
   async getDaemonMode(): Promise<"full" | "gateway_only" | undefined> {

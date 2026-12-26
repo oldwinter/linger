@@ -86,6 +86,7 @@ export const TRAY_MENU_SF_SYMBOLS = {
   "gateway-stop": "stop.circle",
   "gateway-copy-url": "link",
   "return-full-mode": "arrow.uturn.backward.circle",
+  "upgrade-full-mode": "arrow.up.circle",
   reconnect: "arrow.clockwise",
   "mobile-companion": "iphone",
   "pair-phone": "qrcode",
@@ -163,6 +164,7 @@ export type TrayAction =
   | "set-interface-mode"
   | "enter-gateway-mode"
   | "exit-gateway-mode"
+  | "upgrade-standalone-to-full"
   | "open-gateway-console"
   | "start-unified-gateway"
   | "stop-unified-gateway"
@@ -275,6 +277,7 @@ export interface TrayMenuState {
   readonly resourceHealth?: DesktopResourceHealth;
   // Machine-level desktop mode ("full" | "gateway") and Unified Gateway summary.
   readonly appMode?: DesktopAppMode;
+  readonly gatewayInstallKind?: "managed" | "standalone";
   readonly gatewayStatus?: {
     readonly running: boolean;
     readonly port: number;
@@ -340,16 +343,27 @@ export function trayToolTip(
     readonly computerUseApps?: readonly ComputerUseApp[];
     readonly unreadCount?: number;
     readonly appMode?: DesktopAppMode;
+    readonly gatewayInstallKind?: "managed" | "standalone";
     readonly gatewayStatus?: TrayMenuState["gatewayStatus"];
   },
   t: Translate,
 ): string {
   if (input.appMode === "gateway") {
     const gw = input.gatewayStatus;
+    const standalone = input.gatewayInstallKind === "standalone";
     if (gw?.running) {
-      return t(m.gatewayModeTooltipRunning, { port: gw.port });
+      return t(
+        standalone
+          ? m.standaloneGatewayModeTooltipRunning
+          : m.gatewayModeTooltipRunning,
+        { port: standalone ? String(gw.port) : gw.port },
+      );
     }
-    return t(m.gatewayModeTooltipStopped);
+    return t(
+      standalone
+        ? m.standaloneGatewayModeTooltipStopped
+        : m.gatewayModeTooltipStopped,
+    );
   }
   const firstApp = input.computerUseApps?.[0];
   if (firstApp) {
@@ -1751,13 +1765,17 @@ function gatewayModeTrayMenu(
   t: Translate,
 ): TrayMenuItem[] {
   const gw = state.gatewayStatus;
+  const isStandalone = state.gatewayInstallKind === "standalone";
   const running = Boolean(gw?.running);
   const port = gw?.port ?? 23333;
   const baseUrl = gw?.baseUrl || `http://127.0.0.1:${port}/v1`;
   const loadedCount = sanitizeNonNegativeInt(gw?.loadedModelCount);
 
-  const baseSublabel =
-    loadedCount > 0
+  const baseSublabel = isStandalone
+    ? loadedCount > 0
+      ? t(m.standaloneGatewayModeSublabelLoaded, { count: loadedCount })
+      : t(m.standaloneGatewayModeSublabelZeroDb)
+    : loadedCount > 0
       ? t(m.gatewayModeSublabelLoaded, { count: loadedCount })
       : t(m.gatewayModeSublabelLowMem);
   const awakeHeaderSuffix =
@@ -1771,9 +1789,13 @@ function gatewayModeTrayMenu(
   const headerSection: TrayMenuItem[] = [
     {
       kind: "label",
-      label: running
-        ? t(m.gatewayModeStatusRunning, { port })
-        : t(m.gatewayModeStatusStopped),
+      label: isStandalone
+        ? running
+          ? t(m.standaloneGatewayModeStatusRunning, { port: String(port) })
+          : t(m.standaloneGatewayModeStatusStopped)
+        : running
+          ? t(m.gatewayModeStatusRunning, { port })
+          : t(m.gatewayModeStatusStopped),
       sublabel: awakeHeaderSuffix
         ? `${baseSublabel} · ${awakeHeaderSuffix}`
         : baseSublabel,
@@ -1863,45 +1885,63 @@ function gatewayModeTrayMenu(
         powerAwakeSubmenu(state, t),
         ...(gatewayAwakeItem ? [gatewayAwakeItem] : []),
       ],
-      [
-        {
-          kind: "action",
-          action: "set-interface-mode",
-          icon: "interface-simple",
-          label: t(m.interfaceModeSimple),
-          radio: true,
-          checked: false,
-          interfaceMode: "simple",
-        },
-        {
-          kind: "action",
-          action: "set-interface-mode",
-          icon: "interface-expert",
-          label: t(m.interfaceModeExpert),
-          radio: true,
-          checked: false,
-          interfaceMode: "expert",
-        },
-        {
-          kind: "action",
-          action: "open-gateway-console",
-          icon: "gateway-mode",
-          label: t(m.interfaceModeGateway),
-          radio: true,
-          checked: true,
-        },
-      ],
+      isStandalone
+        ? [
+            {
+              kind: "action",
+              action: "open-gateway-console",
+              icon: "gateway-mode",
+              label: t(m.standaloneGatewayModeMenuItem),
+              radio: true,
+              checked: true,
+            },
+          ]
+        : [
+            {
+              kind: "action",
+              action: "set-interface-mode",
+              icon: "interface-simple",
+              label: t(m.interfaceModeSimple),
+              radio: true,
+              checked: false,
+              interfaceMode: "simple",
+            },
+            {
+              kind: "action",
+              action: "set-interface-mode",
+              icon: "interface-expert",
+              label: t(m.interfaceModeExpert),
+              radio: true,
+              checked: false,
+              interfaceMode: "expert",
+            },
+            {
+              kind: "action",
+              action: "open-gateway-console",
+              icon: "gateway-mode",
+              label: t(m.interfaceModeGateway),
+              radio: true,
+              checked: true,
+            },
+          ],
     ]),
   };
 
   const modeSection: TrayMenuItem[] = [
     modesSubmenu,
-    {
-      kind: "action",
-      action: "exit-gateway-mode",
-      icon: "return-full-mode",
-      label: t(m.returnToFullLinger),
-    },
+    isStandalone
+      ? {
+          kind: "action",
+          action: "upgrade-standalone-to-full",
+          icon: "upgrade-full-mode",
+          label: t(m.upgradeToFullLinger),
+        }
+      : {
+          kind: "action",
+          action: "exit-gateway-mode",
+          icon: "return-full-mode",
+          label: t(m.returnToFullLinger),
+        },
   ];
 
   const footerSection: TrayMenuItem[] = [

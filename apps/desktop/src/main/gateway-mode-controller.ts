@@ -10,6 +10,7 @@ import type {
   DesktopUnifiedGatewayResult,
   DesktopUnifiedGatewayStatus,
 } from "../shared/unified-gateway-api.js";
+import { isStandaloneGatewayInstall } from "./config.js";
 import type { Module, ModuleContext } from "./modules.js";
 
 export const GATEWAY_STOPPED_SERVICES = [
@@ -65,6 +66,7 @@ export interface GatewayModeTargets {
       readonly error?: string;
     }>;
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
+    ensureStandaloneGatewayStarted?(timeoutMs?: number): Promise<boolean>;
   };
   readonly localServer?: {
     suspendRecovery(reason?: string): Promise<() => void>;
@@ -75,6 +77,7 @@ export interface GatewayModeTargets {
       readonly timeoutMs?: number;
     }): Promise<void>;
     resumeLocalServicesFromGatewayMode(): Promise<boolean>;
+    prepareStandaloneLocalModelsRuntime?(): Promise<void>;
   };
   readonly coreModules?: {
     setGatewayModeSuspended(suspended: boolean): Promise<void>;
@@ -89,6 +92,9 @@ export interface GatewayModeTargets {
       readonly preferredInterfaceMode?: "simple" | "expert";
     }): void;
     show(): void;
+  };
+  readonly setupWindow?: {
+    openForStandaloneUpgrade(): void;
   };
   readonly releaseOrchestrator?: {
     isTransitioning(): boolean;
@@ -173,7 +179,66 @@ export class GatewayModeController implements Module {
     this.#serviceBaselineBytes = undefined;
     this.#spaSavedBaselineBytes = 0;
     if (this.#stopping) return;
-    const savedAppMode = ctx.config.get().appMode ?? "full";
+    const currentConfig = ctx.config.get();
+    const savedAppMode = currentConfig.appMode ?? "full";
+    if (
+      savedAppMode === "gateway" &&
+      isStandaloneGatewayInstall(currentConfig)
+    ) {
+      const targets = this.#resolveTargets();
+      const coldBootErrors: string[] = [];
+      targets.windows?.showGatewayConsole({ respectBackground: true });
+      try {
+        await targets.coreModules?.setGatewayModeSuspended(true);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        coldBootErrors.push(`Core modules suspend failed: ${msg}`);
+        ctx.log.warn("gateway_mode.standalone_cold_boot_modules_failed", {
+          error: msg,
+        });
+      }
+      if (targets.localServer?.prepareStandaloneLocalModelsRuntime) {
+        await targets.localServer
+          .prepareStandaloneLocalModelsRuntime()
+          .catch(() => undefined);
+      }
+      if (targets.daemon?.ensureStandaloneGatewayStarted) {
+        try {
+          const started = await targets.daemon.ensureStandaloneGatewayStarted();
+          if (!started) {
+            coldBootErrors.push(
+              "Standalone Local Computer Daemon did not reach ready state.",
+            );
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          coldBootErrors.push(`Standalone daemon failed: ${msg}`);
+          ctx.log.warn("gateway_mode.standalone_cold_boot_daemon_failed", {
+            error: msg,
+          });
+        }
+      }
+      let gatewayAutoStartError: string | undefined;
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+        gatewayAutoStartError = await this.#ensureGatewayRunning();
+      }
+      const coldBootError =
+        coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
+      this.#pendingGatewaySnapshot = undefined;
+      this.#setState({
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 0,
+        ...(coldBootError ? { lastError: coldBootError } : {}),
+        ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
+        updatedAt: this.#now(),
+      });
+      return;
+    }
     if (savedAppMode === "gateway") {
       const targets = this.#resolveTargets();
       const coldBootErrors: string[] = [];
@@ -293,6 +358,7 @@ export class GatewayModeController implements Module {
       const appliedSeq = this.#latestAppliedResourceSnapshotSeq;
       this.#setState({
         appMode: "gateway",
+        installKind: "managed",
         phase: "gateway",
         stoppedServicesCount: stoppedServices.length,
         stoppedServices,
@@ -370,6 +436,19 @@ export class GatewayModeController implements Module {
       return this.#state;
     }
     this.#latestAppliedResourceSnapshotSeq = effectiveSeq;
+    if (this.#state.installKind === "standalone") {
+      if (this.#state.resourceSnapshotSeq !== effectiveSeq) {
+        this.#setState({
+          ...this.#state,
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          estimatedSavedBytes: 0,
+          resourceSnapshotSeq: effectiveSeq,
+          updatedAt: this.#now(),
+        });
+      }
+      return this.#state;
+    }
     if (this.#state.serviceReconcileVerified === false) {
       if (
         this.#state.stoppedServicesCount !== 0 ||
@@ -490,6 +569,71 @@ export class GatewayModeController implements Module {
       });
     }
     const run = this.#transitionChain.then(() => this.#exitSerialized(options));
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Cold-installs zero-database Standalone Local Model Gateway mode from the
+   * first-run Setup screen without initializing PostgreSQL, TeamHub, or a
+   * local account. Serialized through `#transitionChain` with full rollback if
+   * the standalone daemon fails to launch.
+   */
+  enterStandaloneGateway(): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
+    const run = this.#transitionChain.then(() =>
+      this.#enterStandaloneGatewaySerialized(),
+    );
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Opens the standard Setup wizard from Standalone Gateway mode so the user
+   * can initialize full LingerX while preserving downloaded local models,
+   * gateway port, and 0600 API key. Closing/cancelling Setup leaves standalone
+   * config untouched and returns cleanly to Gateway Console.
+   */
+  upgradeStandaloneToFull(): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
+    const run = this.#transitionChain.then(() =>
+      this.#upgradeStandaloneToFullSerialized(),
+    );
+    this.#transitionChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Finalizes a Standalone -> Full LingerX upgrade once Setup has completed
+   * full installation and enrollment: clears standalone flags, restores
+   * desktop core modules, and swaps the Gateway Console view to full LingerX.
+   */
+  completeStandaloneUpgrade(): Promise<DesktopGatewayModeResult> {
+    if (this.#stopping) {
+      return Promise.resolve({
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is stopping.",
+        state: this.#state,
+      });
+    }
+    const run = this.#transitionChain.then(() =>
+      this.#completeStandaloneUpgradeSerialized(),
+    );
     this.#transitionChain = run.catch(() => undefined);
     return run;
   }
@@ -719,6 +863,7 @@ export class GatewayModeController implements Module {
 
       this.#setState({
         appMode: "gateway",
+        installKind: "managed",
         phase: "gateway",
         stoppedServicesCount: GATEWAY_STOPPED_SERVICES.length,
         stoppedServices: [...GATEWAY_STOPPED_SERVICES],
@@ -917,6 +1062,18 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
+    if (
+      this.#state.installKind === "standalone" &&
+      isStandaloneGatewayInstall(ctx.config.get())
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message:
+          "Initialize full LingerX before switching out of standalone gateway mode.",
+        state: this.#state,
+      };
+    }
     const modulesStillSuspended = Boolean(
       targets.coreModules?.isGatewayModeSuspended?.(),
     );
@@ -1325,6 +1482,221 @@ export class GatewayModeController implements Module {
     }
   }
 
+  async #enterStandaloneGatewaySerialized(): Promise<DesktopGatewayModeResult> {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is not initialized.",
+        state: this.#state,
+      };
+    }
+    const current = ctx.config.get();
+    if (current.computerId || current.localServer === true) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message:
+          "Standalone gateway setup is only available on an uninitialized machine.",
+        state: this.#state,
+      };
+    }
+    if (
+      this.#state.phase === "gateway" &&
+      this.#state.installKind === "standalone"
+    ) {
+      this.#resolveTargets().windows?.showGatewayConsole();
+      return { ok: true, state: this.#state };
+    }
+
+    const targets = this.#resolveTargets();
+    const prevAppMode = current.appMode;
+    const prevStandalone = current.standaloneGatewaySetup;
+    let configCommitted = false;
+    let modulesSuspended = false;
+
+    try {
+      this.#setState({
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "entering_gateway",
+        step: "starting_gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: this.#now(),
+      });
+
+      ctx.config.update({
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      configCommitted = true;
+
+      if (targets.localServer?.prepareStandaloneLocalModelsRuntime) {
+        await targets.localServer
+          .prepareStandaloneLocalModelsRuntime()
+          .catch(() => undefined);
+      }
+
+      if (targets.daemon?.ensureStandaloneGatewayStarted) {
+        const started = await targets.daemon.ensureStandaloneGatewayStarted();
+        if (!started) {
+          throw new Error(
+            "Local Computer Daemon did not become ready in standalone gateway mode.",
+          );
+        }
+      }
+
+      if (targets.coreModules) {
+        await targets.coreModules.setGatewayModeSuspended(true);
+        modulesSuspended = true;
+      }
+      targets.pinnedCards?.closeAll?.();
+      await targets.piPrewarmer?.stop?.();
+
+      targets.windows?.showGatewayConsole();
+
+      let gatewayAutoStartError: string | undefined;
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+        gatewayAutoStartError = await this.#ensureGatewayRunning();
+      }
+
+      this.#pendingGatewaySnapshot = undefined;
+      this.#setState({
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 0,
+        ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.standalone_entered", {
+        ...(gatewayAutoStartError
+          ? { gateway_autostart_error: gatewayAutoStartError }
+          : {}),
+      });
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.standalone_enter_failed", { error: message });
+      if (modulesSuspended && targets.coreModules) {
+        await targets.coreModules
+          .setGatewayModeSuspended(false)
+          .catch(() => undefined);
+      }
+      if (configCommitted) {
+        try {
+          ctx.config.update({
+            appMode: prevAppMode,
+            standaloneGatewaySetup: prevStandalone,
+          });
+        } catch {
+          // Best-effort rollback of standalone flags.
+        }
+      }
+      this.#setState({
+        appMode: "full",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: message,
+        updatedAt: this.#now(),
+      });
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message,
+        state: this.#state,
+      };
+    }
+  }
+
+  async #upgradeStandaloneToFullSerialized(): Promise<DesktopGatewayModeResult> {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is not initialized.",
+        state: this.#state,
+      };
+    }
+    const targets = this.#resolveTargets();
+    if (!isStandaloneGatewayInstall(ctx.config.get())) {
+      return this.#exitSerialized();
+    }
+    if (!targets.setupWindow) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Setup window is unavailable for full LingerX initialization.",
+        state: this.#state,
+      };
+    }
+    targets.setupWindow.openForStandaloneUpgrade();
+    ctx.log.info("gateway_mode.standalone_upgrade_opened");
+    return { ok: true, state: this.#state };
+  }
+
+  async #completeStandaloneUpgradeSerialized(): Promise<DesktopGatewayModeResult> {
+    const ctx = this.#ctx;
+    if (!ctx || this.#stopping) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode controller is not initialized.",
+        state: this.#state,
+      };
+    }
+    const targets = this.#resolveTargets();
+    try {
+      const cur = ctx.config.get();
+      if (cur.standaloneGatewaySetup || cur.appMode !== "full") {
+        ctx.config.update({
+          standaloneGatewaySetup: false,
+          appMode: "full",
+        });
+      }
+      if (targets.coreModules) {
+        await targets.coreModules.setGatewayModeSuspended(false);
+      }
+      targets.windows?.exitGatewayConsole();
+      this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = undefined;
+      this.#spaSavedBaselineBytes = 0;
+      this.#pendingGatewaySnapshot = undefined;
+      this.#setState({
+        appMode: "full",
+        installKind: "managed",
+        phase: "full",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: this.#now(),
+      });
+      ctx.log.info("gateway_mode.standalone_upgrade_completed");
+      return { ok: true, state: this.#state };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.log.error("gateway_mode.standalone_upgrade_complete_failed", {
+        error: message,
+      });
+      return {
+        ok: false,
+        code: "TRANSITION_FAILED",
+        message,
+        state: this.#state,
+      };
+    }
+  }
+
   async #ensureGatewayRunning(): Promise<string | undefined> {
     const gw = this.#options.unifiedGateway;
     if (!gw) return undefined;
@@ -1502,6 +1874,7 @@ export class GatewayModeController implements Module {
       localServer: getOptional("LocalServer"),
       coreModules: getOptional("CoreModulesController"),
       windows: getOptional("WindowManager"),
+      setupWindow: getOptional("SetupWindow"),
       releaseOrchestrator: getOptional("ReleaseOrchestrator"),
       pinnedCards: getOptional("PinnedCards"),
       piPrewarmer: getOptional("BundledPiPrewarm"),

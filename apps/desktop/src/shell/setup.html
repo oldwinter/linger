@@ -2011,6 +2011,13 @@
          or a background download pill under Continue, reclaim vertical
          breathing room so every action stays inside the fixed window without
          clipping or scrolling. */
+      section[data-stage="choose"]:has(
+          #standalone-gw-wrap:not([hidden]),
+          #standalone-upgrade-note:not([hidden])
+        )
+        .wz-stage {
+        padding-top: clamp(44px, calc(100vh - 592px), 68px);
+      }
       section[data-stage="choose"]:has(#model-behind:not([hidden])) .wz-stage {
         padding-top: clamp(44px, calc(100vh - 568px), 96px);
       }
@@ -2052,6 +2059,95 @@
         display: flex;
         justify-content: center;
         margin-top: 10px;
+      }
+      .standalone-gw-wrap {
+        width: 100%;
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
+      }
+      .standalone-gw-btn {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        padding: 10px 14px;
+        border: 1px solid var(--border-subtle);
+        border-radius: 12px;
+        background: var(--surface-subtle);
+        color: var(--ink);
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+        transition:
+          background 0.16s var(--ease),
+          border-color 0.16s var(--ease),
+          transform 0.12s var(--ease);
+      }
+      .standalone-gw-btn:hover:not(:disabled) {
+        background: var(--surface-hover);
+        border-color: var(--border-hover);
+      }
+      .standalone-gw-btn:active:not(:disabled) {
+        transform: scale(0.99);
+      }
+      .standalone-gw-btn:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 2px;
+      }
+      .standalone-gw-btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .standalone-gw-ico {
+        display: grid;
+        place-items: center;
+        flex: none;
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        background: var(--field);
+        color: var(--ink);
+      }
+      .standalone-gw-ico svg {
+        width: 16px;
+        height: 16px;
+      }
+      .standalone-gw-tx {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .standalone-gw-tx strong {
+        font-size: 13px;
+        font-weight: 560;
+        color: var(--ink);
+        line-height: 1.3;
+      }
+      .standalone-gw-tx span {
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.35;
+      }
+      .standalone-gw-arrow {
+        flex: none;
+        color: var(--muted);
+        width: 15px;
+        height: 15px;
+      }
+      .standalone-upgrade-note {
+        width: 100%;
+        margin: 12px 0 0;
+        padding: 9px 12px;
+        border: 1px solid var(--border-subtle);
+        border-radius: 10px;
+        background: var(--surface-subtle);
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.4;
+        text-align: center;
       }
 
       /* Buttons */
@@ -4921,6 +5017,51 @@
             <p class="plan-line" id="plan-line"></p>
             <p class="error" id="local-error" role="alert"></p>
           </div>
+          <div class="standalone-gw-wrap" id="standalone-gw-wrap" hidden>
+            <button
+              class="standalone-gw-btn"
+              id="btn-standalone-gateway"
+              data-testid="standalone-gateway-entry"
+              type="button"
+            >
+              <span class="standalone-gw-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <rect x="3" y="4" width="18" height="6" rx="2" />
+                  <rect x="3" y="14" width="18" height="6" rx="2" />
+                  <circle cx="7.5" cy="7" r="1" fill="currentColor" />
+                  <circle cx="7.5" cy="17" r="1" fill="currentColor" />
+                </svg>
+              </span>
+              <span class="standalone-gw-tx">
+                <strong
+                  id="standalone-gw-title"
+                  data-t="standaloneGatewayTitle"
+                ></strong>
+                <span data-t="standaloneGatewayDesc"></span>
+              </span>
+              <svg
+                class="standalone-gw-arrow"
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 3.5 10.5 8 6 12.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+          <p
+            class="standalone-upgrade-note"
+            id="standalone-upgrade-note"
+            data-testid="standalone-upgrade-note"
+            data-t="standaloneUpgradeBanner"
+            hidden
+          ></p>
           <div class="wz-behind stage-bar" id="stage-bar">
             <span class="eyebrow behind" id="model-behind" hidden
               ><span class="behind-bar"
@@ -9479,6 +9620,23 @@
         );
         // One short line under the button, on step 2 only.
         $("plan-line").hidden = !available || checkingStage;
+        const showStandaloneEntry =
+          choosing && !behind && !state.standaloneUpgrade;
+        const standaloneWrap = $("standalone-gw-wrap");
+        if (standaloneWrap) standaloneWrap.hidden = !showStandaloneEntry;
+        const standaloneBtn = $("btn-standalone-gateway");
+        const standaloneTitle = $("standalone-gw-title");
+        if (standaloneBtn && standaloneTitle) {
+          const startingStandalone = pending === "gateway.start-standalone";
+          standaloneBtn.disabled = busy || startingStandalone;
+          standaloneTitle.textContent = startingStandalone
+            ? t("standaloneGatewayStarting")
+            : t("standaloneGatewayTitle");
+        }
+        const upgradeNote = $("standalone-upgrade-note");
+        if (upgradeNote) {
+          upgradeNote.hidden = !(choosing && Boolean(state.standaloneUpgrade));
+        }
         $("plan-line").textContent =
           !settings || source !== "subscription"
             ? ""
@@ -10420,6 +10578,12 @@
       $("source-continue").addEventListener("click", () =>
         setStage("settings", "forward"),
       );
+      const standaloneGwBtn = $("btn-standalone-gateway");
+      if (standaloneGwBtn) {
+        standaloneGwBtn.addEventListener("click", () => {
+          void run({ op: "gateway.start-standalone" }, "local-error");
+        });
+      }
       $("source-back").addEventListener("click", () => {
         if (byokTesting) return;
         setStage(stage === "profile" ? "settings" : "choose", "back");
