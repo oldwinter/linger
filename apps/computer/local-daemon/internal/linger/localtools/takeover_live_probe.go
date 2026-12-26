@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
-	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -35,36 +34,9 @@ function run(argv) {
 }`
 
 var (
-	takeoverLiveProbeMu          sync.RWMutex
-	takeoverLiveProbeFn          = defaultLiveForegroundBoundaryProbe
-	takeoverDesktopReadyFn       = desktopReady
-	takeoverAirgapEnabledFn      = airgap.Enabled
-	takeoverWindowsWindowTitleFn = windowsWindowTitleOS
+	takeoverLiveProbeMu sync.RWMutex
+	takeoverLiveProbeFn = defaultLiveForegroundBoundaryProbe
 )
-
-func isTakeoverDesktopLockedOrAirgap() bool {
-	takeoverLiveProbeMu.RLock()
-	readyFn := takeoverDesktopReadyFn
-	airgapFn := takeoverAirgapEnabledFn
-	takeoverLiveProbeMu.RUnlock()
-	if airgapFn != nil && airgapFn() {
-		return true
-	}
-	if readyFn != nil && readyFn() != nil {
-		return true
-	}
-	return false
-}
-
-func lookupWindowsWindowTitle(hwnd int64) string {
-	takeoverLiveProbeMu.RLock()
-	fn := takeoverWindowsWindowTitleFn
-	takeoverLiveProbeMu.RUnlock()
-	if fn == nil {
-		return ""
-	}
-	return strings.TrimSpace(fn(hwnd))
-}
 
 func probeLiveForegroundBoundary(ctx context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
 	takeoverLiveProbeMu.RLock()
@@ -90,48 +62,7 @@ func setTakeoverLiveForegroundProbeForTest(
 	}
 }
 
-func setTakeoverDesktopReadyForTest(fn func() error) func() {
-	takeoverLiveProbeMu.Lock()
-	prev := takeoverDesktopReadyFn
-	takeoverDesktopReadyFn = fn
-	takeoverLiveProbeMu.Unlock()
-	return func() {
-		takeoverLiveProbeMu.Lock()
-		takeoverDesktopReadyFn = prev
-		takeoverLiveProbeMu.Unlock()
-	}
-}
-
-func setTakeoverAirgapEnabledForTest(fn func() bool) func() {
-	takeoverLiveProbeMu.Lock()
-	prev := takeoverAirgapEnabledFn
-	takeoverAirgapEnabledFn = fn
-	takeoverLiveProbeMu.Unlock()
-	return func() {
-		takeoverLiveProbeMu.Lock()
-		takeoverAirgapEnabledFn = prev
-		takeoverLiveProbeMu.Unlock()
-	}
-}
-
-func setTakeoverWindowsWindowTitleForTest(fn func(int64) string) func() {
-	takeoverLiveProbeMu.Lock()
-	prev := takeoverWindowsWindowTitleFn
-	takeoverWindowsWindowTitleFn = fn
-	takeoverLiveProbeMu.Unlock()
-	return func() {
-		takeoverLiveProbeMu.Lock()
-		takeoverWindowsWindowTitleFn = prev
-		takeoverLiveProbeMu.Unlock()
-	}
-}
-
 func defaultLiveForegroundBoundaryProbe(ctx context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
-	if isTakeoverDesktopLockedOrAirgap() {
-		return uiruntime.TakeoverBoundarySnapshot{
-			IsSecureFocused: true,
-		}, true
-	}
 	probeCtx, cancel := context.WithTimeout(ctx, takeoverLiveProbeTimeout)
 	defer cancel()
 
@@ -153,31 +84,25 @@ func defaultLiveForegroundBoundaryProbe(ctx context.Context) (uiruntime.Takeover
 		}), true
 
 	case "windows":
-		return probeWindowsForegroundBoundary(probeCtx)
+		pid, hwnd, err := windowsForegroundWindow(probeCtx)
+		if err != nil || pid <= 0 {
+			return uiruntime.TakeoverBoundarySnapshot{}, false
+		}
+		id := windowsInspectWindowOS(int64(pid), hwnd)
+		exe := firstNonEmptyString(id.HostedExeBase, id.ExeBase, windowsProcessExeBaseOS(int64(pid)))
+		aumid := firstNonEmptyString(id.HostedAUMID, id.AUMID)
+		bundleID := firstNonEmptyString(aumid, exe)
+		if bundleID == "" && exe == "" {
+			return uiruntime.TakeoverBoundarySnapshot{}, false
+		}
+		return uiruntime.SanitizeTakeoverBoundarySnapshot(uiruntime.TakeoverBoundarySnapshot{
+			AppBundleID: bundleID,
+			AppName:     exe,
+		}), true
 
 	default:
 		return uiruntime.TakeoverBoundarySnapshot{}, false
 	}
-}
-
-func probeWindowsForegroundBoundary(ctx context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
-	pid, hwnd, err := windowsForegroundWindow(ctx)
-	if err != nil || pid <= 0 {
-		return uiruntime.TakeoverBoundarySnapshot{}, false
-	}
-	id := windowsInspectWindow(int64(pid), hwnd)
-	exe := firstNonEmptyString(id.HostedExeBase, id.ExeBase, windowsProcessExeBaseOS(int64(pid)))
-	aumid := firstNonEmptyString(id.HostedAUMID, id.AUMID)
-	bundleID := firstNonEmptyString(aumid, exe)
-	title := lookupWindowsWindowTitle(hwnd)
-	if bundleID == "" && exe == "" && title == "" {
-		return uiruntime.TakeoverBoundarySnapshot{}, false
-	}
-	return uiruntime.SanitizeTakeoverBoundarySnapshot(uiruntime.TakeoverBoundarySnapshot{
-		AppBundleID: bundleID,
-		AppName:     exe,
-		WindowTitle: title,
-	}), true
 }
 
 func lookupMacFrontmostWindowTitle(ctx context.Context, pid int) string {

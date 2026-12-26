@@ -6,7 +6,6 @@ import {
   clipboard,
   dialog,
   ipcMain,
-  Notification,
   safeStorage,
   shell,
   type IpcMainInvokeEvent,
@@ -58,14 +57,9 @@ import {
 } from "./dock-visibility-lingerx.js";
 import { registerWatchPipIpc } from "./watch-pip-lingerx/ipc.js";
 import type { WatchPipModule } from "./watch-pip-lingerx/module.js";
-import {
-  type HapticsLingerxModule,
-  registerHapticsIpc,
-} from "./haptics-lingerx.js";
 import type { PowerAwakeLingerxModule } from "./power-awake-lingerx.js";
 import { DEVELOPER_CDP_HOST } from "../shared/developer-mode-api.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
-import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
@@ -75,10 +69,7 @@ import {
   registerCompanionVaultIpc,
   type CompanionAirGapAdapter,
   type CompanionVaultKeysHost,
-  type ManualVirtualNetHostsSyncRequest,
-  type ManualVirtualNetHostsSyncResult,
 } from "./companion-vault-keys.js";
-import { validateManualVirtualNetHosts } from "./companion/network.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
@@ -169,7 +160,6 @@ import {
   shellUpdateView,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
-import { resolveEffectiveAppVersion } from "./v2-runtime-helpers.js";
 import type { WindowManagerModule } from "./window-manager.js";
 import type { WorkspaceGrantsModule } from "./workspace-grants.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
@@ -182,19 +172,16 @@ import {
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
 import { registerAtlasVideosIpc } from "./atlas-videos/gateway-reader.js";
 import { registerWorldRadioIpc } from "./world-radio/ipc.js";
-import { registerSoulGrowthIpc } from "./desktop-ipc-soul-growth-lingerx.js";
 
 export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
   runCommand(rawCommand: unknown): Promise<MobileCompanionState>;
   show(): void;
-  refreshManualVirtualNetHosts?(): Promise<void> | void;
 }
 
 export interface DesktopTailscaleMeshHost {
   state(): TailscaleMeshState;
   runCommand(rawCommand: unknown): Promise<TailscaleMeshState>;
-  refreshManualVirtualNetHosts?(): Promise<TailscaleMeshState | void> | void;
 }
 
 export interface DesktopAboutHost {
@@ -532,7 +519,6 @@ export class DesktopIpcModule implements Module {
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
   readonly #shellVersion: string | undefined;
-  readonly #isLocalMode: (() => Promise<boolean> | boolean) | undefined;
   // Whether the IMessage module runs (macOS only).
   readonly #imessage: boolean;
   // Set on macOS only.
@@ -554,15 +540,6 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
-  readonly #syncManualVirtualNetHosts:
-    | ((
-        hosts: readonly string[],
-        request?: ManualVirtualNetHostsSyncRequest,
-      ) =>
-        | Promise<ManualVirtualNetHostsSyncResult | void>
-        | ManualVirtualNetHostsSyncResult
-        | void)
-    | undefined;
   readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #developerModeHost: DesktopDeveloperModeHost | undefined;
   readonly #setupTelemetry: SetupTelemetryHost | undefined;
@@ -572,7 +549,6 @@ export class DesktopIpcModule implements Module {
     badge?: DesktopBadgeHost;
     defaultDisplayName: string;
     shellVersion?: string;
-    isLocalMode?: () => Promise<boolean> | boolean;
     permissions?: DesktopPermissionHost;
     tray?: DesktopTrayHost;
     driverUpdater?: DriverUpdaterHost;
@@ -591,13 +567,6 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
-    syncManualVirtualNetHosts?: (
-      hosts: readonly string[],
-      request?: ManualVirtualNetHostsSyncRequest,
-    ) =>
-      | Promise<ManualVirtualNetHostsSyncResult | void>
-      | ManualVirtualNetHostsSyncResult
-      | void;
     localVaultsHost?: DesktopLocalVaultsIpcHost;
     developerModeHost?: DesktopDeveloperModeHost;
     setupTelemetry?: SetupTelemetryHost;
@@ -606,7 +575,6 @@ export class DesktopIpcModule implements Module {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
     this.#shellVersion = options.shellVersion;
-    this.#isLocalMode = options.isLocalMode;
     this.#imessage = options.imessage ?? false;
     this.dependsOn = [
       "Enrollment",
@@ -636,7 +604,6 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
-    this.#syncManualVirtualNetHosts = options.syncManualVirtualNetHosts;
     this.#localVaultsHost = options.localVaultsHost;
     this.#developerModeHost = options.developerModeHost;
     this.#setupTelemetry = options.setupTelemetry;
@@ -657,7 +624,6 @@ export class DesktopIpcModule implements Module {
     const power = ctx.get<PowerGuardModule>("PowerGuard");
     const dockVisibility =
       optionalModule<DockVisibilityLingerxModule>("DockVisibility");
-    const haptics = optionalModule<HapticsLingerxModule>("Haptics");
     const powerAwake =
       optionalModule<PowerAwakeLingerxModule>("PowerAwakeGuard");
     const watchPip = optionalModule<WatchPipModule>("WatchPip");
@@ -964,56 +930,31 @@ export class DesktopIpcModule implements Module {
         throw new Error(failureMessage);
       }
     });
-    const resolveLocalMode = (): Promise<boolean> | boolean => {
-      if (this.#isLocalMode) return this.#isLocalMode();
-      if (typeof localServer?.hasLocalInstance === "function") {
-        return localServer.hasLocalInstance(ctx.config.get());
-      }
-      return true;
-    };
-
-    const computeMergedUpdateState = (localMode: boolean): DesktopUpdateState =>
+    const mergedUpdateState = (): DesktopUpdateState =>
       mergeDesktopUpdateState({
         shellState: shellUpdateView(
           updater.state(),
           updater.downloadProgress?.(),
         ),
-        orchestratorState: localMode ? orchestrator?.state() : undefined,
-        bundleState: localMode ? bundleUpdater?.state() : undefined,
-        bundleLastCheckSucceeded: localMode
-          ? bundleUpdater?.lastCheckSucceeded()
-          : undefined,
+        orchestratorState: orchestrator?.state(),
+        bundleState: bundleUpdater?.state(),
+        bundleLastCheckSucceeded: bundleUpdater?.lastCheckSucceeded(),
         hasCustomV2Feed: Boolean(configuredUpdateFeedUrl(ctx.config.get())),
       });
 
-    const mergedUpdateState = async (): Promise<DesktopUpdateState> => {
-      if (!orchestrator && !bundleUpdater) {
-        return computeMergedUpdateState(false);
-      }
-      return computeMergedUpdateState(Boolean(await resolveLocalMode()));
-    };
-
     const versionInfo = async (): Promise<DesktopVersionInfo> => {
       const cfg = ctx.config.get();
-      const shellVersion = this.#shellVersion ?? app.getVersion();
-      const localMode = Boolean(await resolveLocalMode());
-      const appVersion = await resolveEffectiveAppVersion({
-        isLocalMode: () => localMode,
-        shellVersion,
-        readCurrentVersion: async () =>
-          (await bundleStore?.readCurrent())?.appVersion,
-      });
-      const notice = localMode ? orchestrator?.rollbackNotice() : undefined;
-      const completed = localMode
-        ? orchestrator?.completedUpdate?.()
-        : undefined;
+      const current = await bundleStore?.readCurrent();
+      const notice = orchestrator?.rollbackNotice();
+      const completed = orchestrator?.completedUpdate?.();
       const showCompleted =
         completed && cfg.lastSeenChangelogVersion !== completed.version
           ? completed
           : undefined;
+      const shellVersion = this.#shellVersion ?? app.getVersion();
       return {
         shellVersion,
-        appVersion,
+        appVersion: current?.appVersion ?? shellVersion,
         channel: cfg.updateChannel ?? "stable",
         ...(cfg.lastSeenChangelogVersion
           ? { lastSeenChangelogVersion: cfg.lastSeenChangelogVersion }
@@ -1198,18 +1139,18 @@ export class DesktopIpcModule implements Module {
 
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
-      const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
         updater,
-        ...(localMode ? { orchestrator, bundleUpdater } : {}),
+        orchestrator,
+        bundleUpdater,
         userInitiated: true,
       });
     });
     handle(IPC.updateInstallNow, async () => {
-      const localMode = Boolean(await resolveLocalMode());
       await installDesktopUpdate({
         updater,
-        ...(localMode ? { orchestrator, bundleUpdater } : {}),
+        orchestrator,
+        bundleUpdater,
         force: true,
         userInitiated: true,
       });
@@ -1221,11 +1162,7 @@ export class DesktopIpcModule implements Module {
       await cancelDownloadingDesktopUpdate({ updater });
     });
     handle(IPC.updateOpenDownloadPage, async () => {
-      const localMode = Boolean(await resolveLocalMode());
-      await openDesktopUpdateDownloadPage({
-        updater,
-        ...(localMode ? { bundleUpdater } : {}),
-      });
+      await openDesktopUpdateDownloadPage({ updater, bundleUpdater });
     });
     handle(IPC.updateDownload, async () => {
       const shellState = updater.state();
@@ -1236,16 +1173,10 @@ export class DesktopIpcModule implements Module {
         await updater.download();
         return;
       }
-      const localMode = Boolean(await resolveLocalMode());
-      const bundleState = localMode ? bundleUpdater?.state() : undefined;
+      const bundleState = bundleUpdater?.state();
       if (bundleState?.kind === "failed" && bundleState.phase === "download") {
-        await checkDesktopUpdates({
-          updater,
-          ...(localMode ? { bundleUpdater } : {}),
-        });
-        if (localMode) {
-          await orchestrator?.waitForStaging?.();
-        }
+        await checkDesktopUpdates({ updater, bundleUpdater });
+        await orchestrator?.waitForStaging?.();
         return;
       }
       if (typeof updater.download === "function") {
@@ -1254,19 +1185,14 @@ export class DesktopIpcModule implements Module {
       }
       await installDesktopUpdate({
         updater,
-        ...(localMode ? { orchestrator, bundleUpdater } : {}),
+        orchestrator,
+        bundleUpdater,
         userInitiated: true,
       });
     });
     handle(IPC.updateCheck, async () => {
-      const localMode = Boolean(await resolveLocalMode());
-      await checkDesktopUpdates({
-        updater,
-        ...(localMode ? { bundleUpdater } : {}),
-      });
-      if (localMode) {
-        await orchestrator?.waitForStaging?.();
-      }
+      await checkDesktopUpdates({ updater, bundleUpdater });
+      await orchestrator?.waitForStaging?.();
     });
     handle(IPC.updateInfo, () => versionInfo());
     handle(IPC.updateSetChannel, async (channel) => {
@@ -1280,12 +1206,10 @@ export class DesktopIpcModule implements Module {
         recheck: true,
         resetPending: true,
       });
-      if (await resolveLocalMode()) {
-        if (typeof bundleUpdater?.onPreferencesChanged === "function") {
-          bundleUpdater.onPreferencesChanged({ recheck: true });
-        } else {
-          void bundleUpdater?.check();
-        }
+      if (typeof bundleUpdater?.onPreferencesChanged === "function") {
+        bundleUpdater.onPreferencesChanged({ recheck: true });
+      } else {
+        void bundleUpdater?.check();
       }
       this.#optionalPacks?.invalidateManifest();
       return versionInfo();
@@ -1326,10 +1250,7 @@ export class DesktopIpcModule implements Module {
         recheck: sourceChanged,
         resetPending: sourceChanged,
       });
-      const localMode = Boolean(await resolveLocalMode());
-      bundleUpdater?.onPreferencesChanged?.({
-        recheck: sourceChanged && localMode,
-      });
+      bundleUpdater?.onPreferencesChanged?.({ recheck: sourceChanged });
       if (sourceChanged) {
         this.#optionalPacks?.invalidateManifest();
       }
@@ -1582,22 +1503,6 @@ export class DesktopIpcModule implements Module {
       );
     }
 
-    const refreshVirtualNetModules = async (): Promise<void> => {
-      const companion =
-        this.#mobileCompanion ??
-        optionalModule<DesktopMobileCompanionHost & Module>("MobileCompanion");
-      const mesh =
-        this.#tailscaleMesh ??
-        optionalModule<DesktopTailscaleMeshHost & Module>("TailscaleMesh");
-      await Promise.allSettled([
-        Promise.resolve(companion?.refreshManualVirtualNetHosts?.()),
-        Promise.resolve(mesh?.refreshManualVirtualNetHosts?.()),
-      ]);
-    };
-
-    let manualVirtualNetHostsEpoch = 0;
-    let startupSyncRunId = 0;
-
     registerCompanionVaultIpc({
       handle: handleMainFrame,
       ctx,
@@ -1611,95 +1516,7 @@ export class DesktopIpcModule implements Module {
           log: ctx.log,
         }),
       ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
-      ...(this.#syncManualVirtualNetHosts
-        ? { syncManualVirtualNetHosts: this.#syncManualVirtualNetHosts }
-        : {}),
-      onManualVirtualNetHostsWritten: () => {
-        manualVirtualNetHostsEpoch += 1;
-      },
-      onManualVirtualNetHostsChanged: () => refreshVirtualNetModules(),
     });
-
-    if (this.#syncManualVirtualNetHosts) {
-      const sameHosts = (a: readonly string[], b: readonly string[]): boolean =>
-        a.length === b.length && a.every((item, idx) => item === b[idx]);
-      const syncSavedManualHosts = (): void => {
-        const companionCfg = ctx.config.get().companion;
-        const saved = companionCfg?.manualVirtualNetHosts;
-        const hadSaved = saved !== undefined;
-        const hasPendingSync =
-          companionCfg?.manualVirtualNetHostsPendingSync === true;
-        const hostsToSync = saved ?? [];
-        const startEpoch = manualVirtualNetHostsEpoch;
-        const runId = ++startupSyncRunId;
-        void Promise.resolve(
-          this.#syncManualVirtualNetHosts?.(hostsToSync, {
-            mode: "startup",
-            hasPendingSync,
-          }),
-        )
-          .then(async (result) => {
-            if (!result || !result.ok) return;
-            // Discard stale startup responses if a newer startup pass started
-            // or the user saved manual hosts locally while GET/PATCH was in flight.
-            if (
-              runId !== startupSyncRunId ||
-              manualVirtualNetHostsEpoch !== startEpoch
-            ) {
-              return;
-            }
-            const latestCompanion = ctx.config.get().companion;
-            const latestSaved = latestCompanion?.manualVirtualNetHosts;
-            const latestPending =
-              latestCompanion?.manualVirtualNetHostsPendingSync === true;
-            if (hasPendingSync) {
-              if (latestPending && sameHosts(latestSaved ?? [], hostsToSync)) {
-                ctx.config.update({
-                  companion: {
-                    ...latestCompanion,
-                    manualVirtualNetHosts: [...hostsToSync],
-                    manualVirtualNetHostsPendingSync: undefined,
-                  },
-                });
-              }
-              return;
-            }
-            if (
-              !latestPending &&
-              result.skippedPush &&
-              Array.isArray(result.remoteHosts) &&
-              (hadSaved
-                ? sameHosts(latestSaved ?? [], hostsToSync)
-                : latestSaved === undefined)
-            ) {
-              const validated = validateManualVirtualNetHosts(
-                result.remoteHosts,
-              );
-              if (
-                validated.ok &&
-                (latestSaved === undefined
-                  ? validated.hosts.length > 0
-                  : !sameHosts(latestSaved, validated.hosts))
-              ) {
-                ctx.config.update({
-                  companion: {
-                    ...latestCompanion,
-                    manualVirtualNetHosts: [...validated.hosts],
-                    manualVirtualNetHostsPendingSync: undefined,
-                  },
-                });
-                await refreshVirtualNetModules();
-              }
-            }
-          })
-          .catch(() => undefined);
-      };
-      this.#unsubscribe.push(
-        ctx.bus.on("local-server.changed", syncSavedManualHosts),
-        ctx.bus.on("server.changed", syncSavedManualHosts),
-      );
-      syncSavedManualHosts();
-    }
 
     registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
 
@@ -1915,46 +1732,16 @@ export class DesktopIpcModule implements Module {
         }),
       );
     }
-    let stopped = false;
-    let pushUpdateSeq = 0;
     const push = (): void => {
       sendToWindow(IPC.computerStatusEvent, status());
     };
     const pushUpdate = (): void => {
-      const seq = ++pushUpdateSeq;
-      if (!orchestrator && !bundleUpdater) {
-        sendToWindow(IPC.updateStateEvent, computeMergedUpdateState(false));
-        return;
-      }
-      const modeOrPromise = resolveLocalMode();
-      if (typeof modeOrPromise === "boolean") {
-        sendToWindow(
-          IPC.updateStateEvent,
-          computeMergedUpdateState(modeOrPromise),
-        );
-        return;
-      }
-      void modeOrPromise
-        .then((localMode) => {
-          if (stopped || seq !== pushUpdateSeq) return;
-          sendToWindow(
-            IPC.updateStateEvent,
-            computeMergedUpdateState(Boolean(localMode)),
-          );
-        })
-        .catch((error) => {
-          ctx.log.warn("ipc.push_update_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+      sendToWindow(IPC.updateStateEvent, mergedUpdateState());
     };
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
     this.#unsubscribe.push(
-      () => {
-        stopped = true;
-      },
       ctx.bus.on("computer.connection", push),
       ctx.bus.on("runtime.state", push),
       ctx.bus.on("runtime.activity", push),
@@ -1988,7 +1775,6 @@ export class DesktopIpcModule implements Module {
         pendingUpdateOpenPanel = null;
       },
       ctx.bus.on("bundle.update_changed", pushUpdate),
-      ctx.bus.on("server.changed", pushUpdate),
       offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
@@ -2134,51 +1920,12 @@ export class DesktopIpcModule implements Module {
         sendToWindow,
         rejectForbiddenKeys,
       }),
-      registerHapticsIpc({
-        ctx,
-        haptics,
-        handleMainFrame,
-        sendToWindow,
-      }),
       registerWatchPipIpc({
         ctx,
         watchPip,
         handleMainFrame,
         sendToWindow,
         rejectForbiddenKeys,
-      }),
-      registerSoulGrowthIpc(
-        handleMainFrame,
-        () => app.getPath("userData"),
-        ctx,
-        undefined,
-        localServer,
-      ),
-      registerRearviewIpcHandlers({
-        handleMainFrame,
-        rejectForbiddenKeys,
-        getRearviewDir: () =>
-          process.env.LINGER_REARVIEW_DIR?.trim() ||
-          path.join(app.getPath("userData"), "rearview"),
-        notifyMilestone: (milestone) => {
-          try {
-            if (
-              typeof Notification?.isSupported === "function" &&
-              Notification.isSupported()
-            ) {
-              const notification = new Notification({
-                title: "Rearview Trail Milestone",
-                body: `Your local execution trail reached ${milestone} entries. Freeze a public snapshot in Settings whenever you want to review it.`,
-                silent: true,
-              });
-              notification.show();
-            }
-          } catch {
-            // Graceful fallback when native notifications are unavailable.
-          }
-        },
-        openPath: (targetPath) => shell.openPath(targetPath),
-        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
     );
   }

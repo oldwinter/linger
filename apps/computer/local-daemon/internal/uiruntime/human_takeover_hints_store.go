@@ -67,162 +67,16 @@ type cuaHintsDiskFile struct {
 	Hints   []CUAHintEntry `json:"hints"`
 }
 
-type cuaHintsRefLock struct {
-	mu   sync.Mutex
-	refs int
-}
-
-type cuaHintTouchState struct {
-	lastUsedAt string
-	useCount   int
-}
-
-const maxCUAHintsMemoryTouchWorkspaces = 64
-
-var (
-	// cuaHintsLocks serializes concurrent CUAHintsStore instances pointing at
-	// the same canonical workspace directory across HTTP handlers and CUA
-	// recall, refcounted so idle lock entries are evicted cleanly.
-	cuaHintsLocksMu sync.Mutex
-	cuaHintsLocks   = map[string]*cuaHintsRefLock{}
-
-	// cuaHintsMemoryTouches tracks in-memory LRU recall metadata (LastUsedAt,
-	// UseCount) so read-only MatchForWindow never rewrites .linger-cua-hints.json
-	// on disk; metadata is flushed only on explicit user Remember writes.
-	cuaHintsTouchMu       sync.Mutex
-	cuaHintsMemoryTouches = map[string]map[string]cuaHintTouchState{}
-)
-
-func canonicalCUAHintsWorkspaceKey(workspaceDir string) string {
-	trimmed := strings.TrimSpace(workspaceDir)
-	if trimmed == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(trimmed)
-	if err != nil {
-		abs = filepath.Clean(trimmed)
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	var suffix []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(abs)
-		}
-		suffix = append(suffix, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			slices.Reverse(suffix)
-			return filepath.Clean(filepath.Join(append([]string{resolved}, suffix...)...))
-		}
-	}
-}
+// cuaHintsPathLocks serializes concurrent CUAHintsStore instances pointing at
+// the same canonical workspace directory across HTTP handlers and CUA recall.
+var cuaHintsPathLocks sync.Map // map[string]*sync.Mutex
 
 func lockCUAHintsWorkspace(workspaceDir string) func() {
-	key := canonicalCUAHintsWorkspaceKey(workspaceDir)
-	cuaHintsLocksMu.Lock()
-	entry := cuaHintsLocks[key]
-	if entry == nil {
-		entry = &cuaHintsRefLock{}
-		cuaHintsLocks[key] = entry
-	}
-	entry.refs++
-	cuaHintsLocksMu.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		cuaHintsLocksMu.Lock()
-		entry.refs--
-		if entry.refs == 0 && cuaHintsLocks[key] == entry {
-			delete(cuaHintsLocks, key)
-		}
-		cuaHintsLocksMu.Unlock()
-	}
-}
-
-func applyCUAHintsMemoryTouches(workspaceDir string, entries []CUAHintEntry) []CUAHintEntry {
-	if len(entries) == 0 {
-		return entries
-	}
-	key := canonicalCUAHintsWorkspaceKey(workspaceDir)
-	cuaHintsTouchMu.Lock()
-	touches := cuaHintsMemoryTouches[key]
-	if len(touches) == 0 {
-		cuaHintsTouchMu.Unlock()
-		return entries
-	}
-	for i := range entries {
-		if t, ok := touches[entries[i].ID]; ok {
-			if compareRFC3339Desc(t.lastUsedAt, entries[i].LastUsedAt) < 0 {
-				entries[i].LastUsedAt = t.lastUsedAt
-			}
-			if t.useCount > entries[i].UseCount {
-				entries[i].UseCount = t.useCount
-			}
-		}
-	}
-	cuaHintsTouchMu.Unlock()
-	return entries
-}
-
-func recordCUAHintsMemoryTouches(workspaceDir string, updated []CUAHintEntry) {
-	if len(updated) == 0 {
-		return
-	}
-	key := canonicalCUAHintsWorkspaceKey(workspaceDir)
-	cuaHintsTouchMu.Lock()
-	defer cuaHintsTouchMu.Unlock()
-	ws := cuaHintsMemoryTouches[key]
-	if ws == nil {
-		if len(cuaHintsMemoryTouches) >= maxCUAHintsMemoryTouchWorkspaces {
-			clear(cuaHintsMemoryTouches)
-		}
-		ws = map[string]cuaHintTouchState{}
-		cuaHintsMemoryTouches[key] = ws
-	}
-	for _, item := range updated {
-		if item.ID == "" {
-			continue
-		}
-		ws[item.ID] = cuaHintTouchState{
-			lastUsedAt: item.LastUsedAt,
-			useCount:   item.UseCount,
-		}
-	}
-	if len(ws) > MaxCUAHintsPerWorkspace*2 {
-		clear(ws)
-		for _, item := range updated {
-			if item.ID != "" {
-				ws[item.ID] = cuaHintTouchState{
-					lastUsedAt: item.LastUsedAt,
-					useCount:   item.UseCount,
-				}
-			}
-		}
-	}
-}
-
-func deleteCUAHintMemoryTouch(workspaceDir, hintID string) {
-	key := canonicalCUAHintsWorkspaceKey(workspaceDir)
-	cuaHintsTouchMu.Lock()
-	if ws := cuaHintsMemoryTouches[key]; ws != nil {
-		delete(ws, hintID)
-		if len(ws) == 0 {
-			delete(cuaHintsMemoryTouches, key)
-		}
-	}
-	cuaHintsTouchMu.Unlock()
-}
-
-func clearCUAHintsMemoryTouches(workspaceDir string) {
-	key := canonicalCUAHintsWorkspaceKey(workspaceDir)
-	cuaHintsTouchMu.Lock()
-	delete(cuaHintsMemoryTouches, key)
-	cuaHintsTouchMu.Unlock()
+	key := filepath.Clean(strings.TrimSpace(workspaceDir))
+	muAny, _ := cuaHintsPathLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // CUAHintsStore manages explicit persistence, 50-entry LRU eviction, deletion,
@@ -314,6 +168,7 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 	var saved CUAHintEntry
 	if updatedIdx >= 0 {
 		existing[updatedIdx].LastUsedAt = nowStr
+		existing[updatedIdx].UseCount++
 		if appName != "" {
 			existing[updatedIdx].AppName = appName
 		}
@@ -335,7 +190,7 @@ func (s *CUAHintsStore) Remember(entry CUAHintEntry, exclusions []PrivacyExclusi
 			ConciseHint:        hint,
 			CreatedAt:          createdAt,
 			LastUsedAt:         nowStr,
-			UseCount:           max(0, entry.UseCount),
+			UseCount:           max(1, entry.UseCount),
 		}
 		existing = append(existing, saved)
 	}
@@ -378,7 +233,6 @@ func (s *CUAHintsStore) Delete(hintID string) (bool, error) {
 	if err := s.saveLocked(filtered); err != nil {
 		return false, err
 	}
-	deleteCUAHintMemoryTouch(s.workspaceDir, targetID)
 	return true, nil
 }
 
@@ -414,18 +268,13 @@ func (s *CUAHintsStore) ClearAll() error {
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return ErrCUAHintUnsafePath
 	}
-	if err := s.saveLocked(nil); err != nil {
-		return err
-	}
-	clearCUAHintsMemoryTouches(s.workspaceDir)
-	return nil
+	return s.saveLocked(nil)
 }
 
 // MatchForWindow returns up to limit (capped at MaxInjectedCUAHints = 3)
 // persisted hints matching appBundleID and windowTitle, ordered by most
-// recently used. When touchLRU is true, LastUsedAt and UseCount are updated
-// strictly in memory (zero disk writes during read-only recall) and persisted
-// only on explicit user Remember mutations.
+// recently used. When touchLRU is true and matches exist on disk, LastUsedAt
+// and UseCount are updated in place; a missing hints file is never created.
 func (s *CUAHintsStore) MatchForWindow(
 	appBundleID, windowTitle string,
 	exclusions []PrivacyExclusionRule,
@@ -469,14 +318,7 @@ func (s *CUAHintsStore) MatchForWindow(
 		if !strings.EqualFold(strings.TrimSpace(item.AppBundleID), normBundle) {
 			continue
 		}
-		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive {
-			continue
-		}
-		if EvaluateTakeoverSnapshotPrivacy(&TakeoverBoundarySnapshot{
-			AppBundleID: item.AppBundleID,
-			AppName:     item.AppName,
-			WindowTitle: item.WindowTitlePattern,
-		}, exclusions).Sensitive {
+		if EvaluateTakeoverTextPrivacy(item.ConciseHint).Sensitive {
 			continue
 		}
 		pat := strings.TrimSpace(item.WindowTitlePattern)
@@ -521,16 +363,15 @@ func (s *CUAHintsStore) MatchForWindow(
 	result := make([]CUAHintEntry, 0, len(candidates))
 	for _, cand := range candidates {
 		if touchLRU {
-			updated := existing[cand.idx]
-			updated.LastUsedAt = nowStr
-			updated.UseCount++
-			result = append(result, updated)
+			existing[cand.idx].LastUsedAt = nowStr
+			existing[cand.idx].UseCount++
+			result = append(result, existing[cand.idx])
 		} else {
 			result = append(result, cand.entry)
 		}
 	}
 	if touchLRU {
-		recordCUAHintsMemoryTouches(s.workspaceDir, result)
+		_ = s.saveLocked(existing)
 	}
 	return result
 }
@@ -661,12 +502,8 @@ func (s *CUAHintsStore) loadLocked() ([]CUAHintEntry, error) {
 		if item.ID == "" || item.AppBundleID == "" || item.ConciseHint == "" {
 			continue
 		}
-		if evaluateTakeoverSummaryTextPrivacy(item.ConciseHint).Sensitive {
-			continue
-		}
 		out = append(out, item)
 	}
-	out = applyCUAHintsMemoryTouches(s.workspaceDir, out)
 	return evictCUAHintsLRU(out, MaxCUAHintsPerWorkspace), nil
 }
 

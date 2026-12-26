@@ -36,54 +36,12 @@ export interface OpenKitchenCursor {
   readonly seq: number;
 }
 
-export type OpenKitchenSessionSourceKind = "browser" | "cua";
-
-export type OpenKitchenFeedStatus =
-  | "live"
-  | "input_yield"
-  | "watchdog_timeout"
-  | "paused";
-
-export interface WatchPipScreenRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface NativeCuaPipState {
-  readonly supported: boolean;
-  readonly active: boolean;
-  readonly visible: boolean;
-  readonly taskCount: number;
-  readonly corner?: number;
-  readonly bounds?: WatchPipScreenRect;
-}
-
-export interface WatchPipDaemonPolicyPatch {
-  readonly autoShow?: boolean;
-  readonly alwaysOnTop?: boolean;
-  readonly hideInFullscreen?: boolean;
-  readonly contentProtection?: boolean;
-  readonly locked?: boolean;
-  readonly privacyVeil?: boolean;
-  readonly privacyReason?: string;
-  readonly airgapPaused?: boolean;
-  readonly avoidRect?: WatchPipScreenRect;
-  readonly clearAvoidRect?: boolean;
-  readonly watchPipVisible?: boolean;
-  readonly nativePipCapable?: boolean;
-}
-
 export interface OpenKitchenSessionView {
   readonly sessionId: string;
   readonly agentId?: string;
   readonly roomId?: string;
   readonly runRef?: string;
   readonly taskId?: string;
-  readonly sourceKind?: OpenKitchenSessionSourceKind;
-  readonly appName?: string;
-  readonly bundleId?: string;
   readonly state: OpenKitchenSessionState;
   readonly pageTitle?: string;
   readonly displayUrl?: string;
@@ -105,9 +63,6 @@ export interface OpenKitchenSessionView {
   readonly envColor?: string;
   readonly envLabel?: string;
   readonly vaultFillActive?: boolean;
-  readonly feedStatus?: OpenKitchenFeedStatus;
-  readonly feedDegraded?: boolean;
-  readonly inputYieldUntil?: string;
 }
 
 export type CuaHumanTakeoverResumeDelaySeconds = 0 | 2 | 3 | 5 | 10;
@@ -214,7 +169,6 @@ export interface OpenKitchenSnapshot {
   readonly airgapEnabled: boolean;
   readonly activeSessionId?: string;
   readonly sessions: readonly OpenKitchenSessionView[];
-  readonly nativeCuaPip?: NativeCuaPipState;
   readonly humanTakeover?: CuaHumanTakeoverState;
   readonly humanTakeoverPrefs?: CuaHumanTakeoverPreferences;
   readonly updatedAt: string;

@@ -214,8 +214,7 @@ export function createDesktopLocalVaultsHost(options: {
   readonly daemonDirectory: string;
   readonly daemonExecutable: () => string | Promise<string>;
   readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
-  readonly config: Pick<ConfigStore, "get" | "update"> &
-    Partial<Pick<ConfigStore, "pointChatPrivacyExclusionsCorrupted">>;
+  readonly config: Pick<ConfigStore, "get" | "update">;
   readonly userData: string;
   readonly home: string;
   readonly lifecycle: { handleActivate: () => void };
@@ -312,8 +311,6 @@ export function createDesktopLocalVaultsHost(options: {
     resolveStateDirectory: resolveDaemonStateDir,
     platform: process.platform,
     getPrivacyExclusions: () => config.get().pointChat?.privacyExclusions ?? [],
-    isPrivacyExclusionsCorrupted: () =>
-      Boolean(config.pointChatPrivacyExclusionsCorrupted?.()),
     ...(optionalPacks
       ? {
           resolveComputerUsePackState: async () => {
