@@ -424,6 +424,11 @@
         "GOMEMLIMIT",
         "LINGERX_CHILD_RESOURCE_GUARD"
       ]
+    },
+    "daemon-gctune": {
+      "owner": "code-default",
+      "description": "Optional Local Computer Daemon adaptive Go GC pacer escape hatches (internal/gctune): LINGER_DAEMON_GCTUNE=off disables adaptive GC pacing, MaxProcs=4 capping, and idle OS memory return; LINGER_DAEMON_MEMLIMIT overrides the default 256 MiB adaptive base soft memory limit (or off to leave memory limits unmanaged); GOGC is inspected alongside GOMAXPROCS and GOMEMLIMIT so explicit caller Go runtime settings are never overwritten. Not part of .env.",
+      "names": ["GOGC", "LINGER_DAEMON_GCTUNE", "LINGER_DAEMON_MEMLIMIT"]
     }
   }
 }
