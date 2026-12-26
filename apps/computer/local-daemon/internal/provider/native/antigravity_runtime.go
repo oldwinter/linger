@@ -1251,12 +1251,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		if t.adopted {
 			t.proc.shape = t.parkShape
 		}
-		defaultModel := acpConfigValue(session.ConfigOptions, "model")
-		defaultEffort := acpConfigValue(session.ConfigOptions, "thought_level")
-		offeredModels, offeredPairs, offeredEfforts := antigravitySessionOfferedOptions(session)
-		offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
-			sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
-		)
+		offeredModels, offeredPairs, defaultModel, effort := t.initialSessionOptions(session)
 		t.mu.Lock()
 		t.sessionID = sessionID
 		t.mu.Unlock()
@@ -1265,17 +1260,15 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.sessionMCPServers = slices.Clone(servers)
 		t.proc.systemPromptHash = antigravityPromptHash(spec.SystemPrompt)
 		t.proc.defaultModel = defaultModel
-		t.proc.defaultEffort = defaultEffort
+		t.proc.defaultEffort = effort.current
 		t.proc.offeredModels = slices.Clone(offeredModels)
 		t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-		t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+		t.proc.effort = effort
 		t.proc.appliedModel = defaultModel
-		t.proc.appliedEffort = defaultEffort
 		t.proc.explicitModelSet = false
 		t.proc.explicitEffortSet = false
 		t.proc.mu.Unlock()
 
-		appliedEffort := defaultEffort
 		if spec.Model != "" && spec.Model != antigravityDefaultModel && spec.Model != defaultModel {
 			var options []acpConfigOption
 			var failOut *Outcome
@@ -1283,28 +1276,17 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			if failOut != nil {
 				return *failOut
 			}
-			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
-				offeredEfforts = updatedEfforts
-			}
+			effort = effort.refreshed(options)
 			t.proc.mu.Lock()
 			t.proc.appliedModel = spec.Model
 			t.proc.explicitModelSet = true
-			appliedEffort = acpConfigValue(options, "thought_level")
-			t.proc.appliedEffort = appliedEffort
-			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+			t.proc.effort = effort
 			t.proc.mu.Unlock()
 		}
-		if spec.Effort != "" && spec.Effort != appliedEffort {
-			if len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, spec.Effort) {
-				return t.thinkingLevelNotOfferedOutcome(started, spec.Effort, offeredEfforts, "session_config", nil)
+		if spec.Effort != "" && spec.Effort != effort.current {
+			if failure := t.configureEffort(started, sessionID, effort, spec.Effort, true); failure != nil {
+				return *failure
 			}
-			if _, err := t.configure(sessionID, "thought_level", spec.Effort); err != nil {
-				return t.optionFailedOutcome(started, "thought_level", spec.Effort, offeredEfforts, nil, defaultModel, err)
-			}
-			t.proc.mu.Lock()
-			t.proc.appliedEffort = spec.Effort
-			t.proc.explicitEffortSet = true
-			t.proc.mu.Unlock()
 		}
 	} else {
 		t.proc.mu.Lock()
@@ -1315,9 +1297,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		defaultEffort := t.proc.defaultEffort
 		offeredModels := slices.Clone(t.proc.offeredModels)
 		offeredPairs := slices.Clone(t.proc.offeredModelPairs)
-		offeredEfforts := slices.Clone(t.proc.offeredEfforts)
+		effort := t.proc.effort
 		appliedModel := t.proc.appliedModel
-		appliedEffort := t.proc.appliedEffort
 		explicitModelSet := t.proc.explicitModelSet
 		explicitEffortSet := t.proc.explicitEffortSet
 		t.proc.mu.Unlock()
@@ -1353,14 +1334,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 					return *failOut
 				}
 				sessionID = freshSession.SessionID
-				defaultModel = acpConfigValue(freshSession.ConfigOptions, "model")
-				defaultEffort = acpConfigValue(freshSession.ConfigOptions, "thought_level")
-				offeredModels, offeredPairs, offeredEfforts = antigravitySessionOfferedOptions(freshSession)
-				offeredModels, offeredEfforts, defaultModel, defaultEffort = t.hydrateSessionOptionsFromUpdates(
-					sessionID, offeredModels, offeredEfforts, defaultModel, defaultEffort,
-				)
+				offeredModels, offeredPairs, defaultModel, effort = t.initialSessionOptions(freshSession)
+				defaultEffort = effort.current
 				appliedModel = defaultModel
-				appliedEffort = defaultEffort
 				explicitModelSet = false
 				explicitEffortSet = false
 				t.proc.mu.Lock()
@@ -1370,9 +1346,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				t.proc.defaultEffort = defaultEffort
 				t.proc.offeredModels = slices.Clone(offeredModels)
 				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+				t.proc.effort = effort
 				t.proc.appliedModel = appliedModel
-				t.proc.appliedEffort = appliedEffort
 				t.proc.explicitModelSet = false
 				t.proc.explicitEffortSet = false
 				t.proc.mu.Unlock()
@@ -1382,26 +1357,21 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				var session acpSession
 				if json.Unmarshal(raw, &session) == nil && len(session.ConfigOptions) > 0 {
 					appliedModel = acpConfigValue(session.ConfigOptions, "model")
-					appliedEffort = acpConfigValue(session.ConfigOptions, "thought_level")
-					if refreshedModels, refreshedPairs, refreshedEfforts := antigravitySessionOfferedOptions(session); len(refreshedModels) > 0 || len(refreshedPairs) > 0 || len(refreshedEfforts) > 0 {
-						if len(refreshedModels) > 0 {
-							offeredModels = refreshedModels
-						}
-						if len(refreshedPairs) > 0 {
-							offeredPairs = refreshedPairs
-						}
-						if len(refreshedEfforts) > 0 {
-							offeredEfforts = refreshedEfforts
-						}
+					effort = effort.refreshed(session.ConfigOptions)
+					refreshedModels, refreshedPairs := antigravitySessionModels(session)
+					if len(refreshedModels) > 0 {
+						offeredModels = refreshedModels
+					}
+					if len(refreshedPairs) > 0 {
+						offeredPairs = refreshedPairs
 					}
 				}
 				t.proc.mu.Lock()
 				t.proc.systemPromptHash = wantPromptHash
 				t.proc.offeredModels = slices.Clone(offeredModels)
 				t.proc.offeredModelPairs = slices.Clone(offeredPairs)
-				t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+				t.proc.effort = effort
 				t.proc.appliedModel = appliedModel
-				t.proc.appliedEffort = appliedEffort
 				t.proc.mu.Unlock()
 			}
 		}
@@ -1430,14 +1400,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			appliedModel = targetModel
 			explicitModelSet = modelRequested
 			modelChanged = true
-			appliedEffort = acpConfigValue(options, "thought_level")
-			if updatedEfforts := antigravityConfigOptionValues(options, "thought_level"); len(updatedEfforts) > 0 {
-				offeredEfforts = updatedEfforts
-			}
+			effort = effort.refreshed(options)
 			t.proc.mu.Lock()
 			t.proc.appliedModel = appliedModel
-			t.proc.appliedEffort = appliedEffort
-			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
+			t.proc.effort = effort
 			t.proc.explicitModelSet = explicitModelSet
 			t.proc.mu.Unlock()
 		} else if !modelRequested && explicitModelSet {
@@ -1453,17 +1419,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		} else if explicitEffortSet {
 			targetEffort = defaultEffort
 		}
-		if targetEffort != "" && (targetEffort != appliedEffort || modelChanged) {
-			if effortRequested && len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, targetEffort) {
-				return t.thinkingLevelNotOfferedOutcome(started, targetEffort, offeredEfforts, "session_config", nil)
+		if targetEffort != "" && (targetEffort != effort.current || modelChanged) {
+			if failure := t.configureEffort(started, sessionID, effort, targetEffort, effortRequested); failure != nil {
+				return *failure
 			}
-			if _, err := t.configure(sessionID, "thought_level", targetEffort); err != nil {
-				return t.optionFailedOutcome(started, "thought_level", targetEffort, offeredEfforts, nil, defaultModel, err)
-			}
-			t.proc.mu.Lock()
-			t.proc.appliedEffort = targetEffort
-			t.proc.explicitEffortSet = effortRequested
-			t.proc.mu.Unlock()
 		} else if !effortRequested && explicitEffortSet {
 			t.proc.mu.Lock()
 			t.proc.explicitEffortSet = false
