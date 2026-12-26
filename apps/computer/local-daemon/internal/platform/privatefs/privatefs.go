@@ -48,11 +48,7 @@ func WriteFileContext(ctx context.Context, path string, data []byte, exclusive b
 		return err
 	}
 	parent := filepath.Dir(path)
-	if err := CheckPath(parent, "directory", false); errors.Is(err, os.ErrNotExist) {
-		if err := EnsureDir(parent); err != nil {
-			return err
-		}
-	} else if err != nil {
+	if err := ensureParentDir(parent); err != nil {
 		return err
 	}
 	if !exclusive {

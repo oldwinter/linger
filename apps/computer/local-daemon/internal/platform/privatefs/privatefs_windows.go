@@ -385,6 +385,15 @@ func EnsureDir(path string) error {
 	return validateHandle(file, "directory", true)
 }
 
+func ensureParentDir(parent string) error {
+	if err := CheckPath(parent, "directory", false); errors.Is(err, os.ErrNotExist) {
+		return EnsureDir(parent)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
 // ProtectDirectory applies EnsureDir to path and then gives each regular file
 // directly inside it that this user owns the same protected owner-only DACL.
 // Files that an earlier version wrote without one (Node's mode bits do nothing

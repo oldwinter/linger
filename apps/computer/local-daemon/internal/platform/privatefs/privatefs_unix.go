@@ -7,8 +7,12 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/user"
+	"strconv"
 	"syscall"
 )
+
+var errUnsafePathPermissions = errors.New("path permissions are unsafe")
 
 func safe(file *os.File, kind string, ownerOnly bool) error {
 	info, err := file.Stat()
@@ -35,9 +39,112 @@ func safe(file *os.File, kind string, ownerOnly bool) error {
 		mask = 0o077
 	}
 	if info.Mode().Perm()&mask != 0 {
-		return errors.New("path permissions are unsafe")
+		return errUnsafePathPermissions
 	}
 	return nil
+}
+
+// isTightenableUPGDir reports whether an existing directory that failed the
+// 0o022 permission check is a plain self-owned Linux User Private Group (UPG)
+// directory whose solely unsafe bit is group-write (such as 0775 or 0770
+// created under default Linux umask 0002).
+//
+// Threat model invariants:
+//   - Symlinks are rejected earlier via O_NOFOLLOW.
+//   - World-writable directories (mode & 0o002 != 0, e.g. 0777 or 0757) are
+//     always rejected fail-closed without modification.
+//   - Special-bit directories (setuid, setgid team directories like 2775, or
+//     sticky shared roots like 1777) are always rejected without modification.
+//   - Directories owned by another UID or assigned to a non-UPG group (such as
+//     macOS staff, Linux users, docker, or sudo) are always rejected without
+//     modification.
+func isTightenableUPGDir(
+	mode fs.FileMode,
+	dirUID, dirGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+) bool {
+	if !mode.IsDir() {
+		return false
+	}
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return false
+	}
+	if dirUID != currentUID {
+		return false
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 || perm&0o020 == 0 {
+		return false
+	}
+	if dirGID != currentGID {
+		return false
+	}
+	return isUPG(dirUID, dirGID)
+}
+
+func isUserPrivateGroup(uid, gid uint32) bool {
+	u, uErr := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	g, gErr := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
+	if uErr == nil && gErr == nil {
+		return u.Username != "" && g.Name == u.Username
+	}
+	// Minimal containers without /etc/passwd or /etc/group follow the Linux UPG
+	// convention where a user's private primary group shares the same numeric ID.
+	return gid == uid
+}
+
+func isCurrentUserHomeDir(dirInfo os.FileInfo) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	homeInfo, err := os.Stat(home)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(dirInfo, homeInfo)
+}
+
+// ensureParentDir validates an existing parent directory for WriteFileContext,
+// creates it with 0700 via EnsureDir if absent, and preserves already-safe
+// permissions (such as 0755). When a self-owned Linux UPG directory was created
+// under umask 0002 (0775 / 0770), it tightens permissions in place on the
+// O_NOFOLLOW handle (0700 for private state dirs, or stripping only 0o020 if
+// the target is the user's HOME directory) and re-validates fail-closed.
+func ensureParentDir(parent string) error {
+	file, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return EnsureDir(parent)
+		}
+		return err
+	}
+	defer file.Close()
+
+	if err := safe(file, "directory", false); err == nil {
+		return nil
+	} else if !errors.Is(err, errUnsafePathPermissions) {
+		return err
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !isTightenableUPGDir(info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid()), isUserPrivateGroup) {
+		return errUnsafePathPermissions
+	}
+	targetMode := os.FileMode(0o700)
+	ownerOnlyCheck := true
+	if isCurrentUserHomeDir(info) {
+		targetMode = info.Mode().Perm() &^ 0o020
+		ownerOnlyCheck = false
+	}
+	if err := file.Chmod(targetMode); err != nil {
+		return err
+	}
+	return safe(file, "directory", ownerOnlyCheck)
 }
 func CheckPath(path, kind string, ownerOnly bool) error {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -80,7 +187,10 @@ func EnsureDir(path string) error {
 	if !ok || !info.IsDir() || uint64(stat.Uid) != uint64(os.Getuid()) {
 		return errors.New("private directory is unsafe")
 	}
-	return file.Chmod(0o700)
+	if err := file.Chmod(0o700); err != nil {
+		return err
+	}
+	return safe(file, "directory", true)
 }
 
 // ProtectFile tightens an existing regular file owned by the current user to

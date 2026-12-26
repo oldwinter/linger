@@ -986,7 +986,10 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 						Category: "PROPRIETARY",
 					}
 				}
-				glossResp := ctrl.updateGlossary(entries)
+				glossResp, err := ctrl.updateGlossary(entries)
+				if err != nil {
+					rt.Fatalf("updateGlossary: %v", err)
+				}
 				entries[0].Term = "MUTATED_INPUT_TERM"
 				if retEntries, ok := glossResp["entries"].([]LocalAiGlossaryEntry); ok && len(retEntries) > 0 {
 					retEntries[0].Term = "MUTATED_RETURN_TERM"
