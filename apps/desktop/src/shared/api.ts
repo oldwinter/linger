@@ -1139,6 +1139,7 @@ export interface LingerDesktopApi {
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
+  readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
