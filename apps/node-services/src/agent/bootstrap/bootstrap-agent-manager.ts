@@ -64,6 +64,8 @@ export interface BootstrapAgentManagerOptions {
   shutdownProgress?: ShutdownProgress;
   /** Per-Agent roots shared with Memory's projections (`contextHostRoot`). */
   contextHostRoot: string;
+  /** Local zero-privacy Rearview trail ledger directory; off when absent. */
+  rearviewDir?: string;
   roomBaseUrl: string;
   /** Presented to TeamHub on teamhub-internal calls. */
   serviceToken: string;
@@ -216,6 +218,7 @@ export const bootstrapAgentManager = async (
           waitingBackgroundIdleTimeoutMs:
             options.waitingBackgroundIdleTimeoutMs,
         }),
+    ...(options.rearviewDir ? { rearviewDir: options.rearviewDir } : {}),
   });
   const { agentManager } = application;
   const runtimeContextRefresh = createRuntimeContextRefresh(

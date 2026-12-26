@@ -52,7 +52,6 @@ func (m *Manager) recordComputerUseWindow(op *operation, pid int, bundleID, appN
 	bundleID = strings.TrimSpace(bundleID)
 	appName = strings.TrimSpace(appName)
 	m.computerUseMu.Lock()
-	defer m.computerUseMu.Unlock()
 	if m.computerUseWindows == nil {
 		m.computerUseWindows = map[*operation]map[uint32]activeComputerUseWindow{}
 	}
@@ -73,6 +72,10 @@ func (m *Manager) recordComputerUseWindow(op *operation, pid int, bundleID, appN
 	}
 	existing.windowID = windowID
 	windows[windowID] = existing
+	m.computerUseMu.Unlock()
+	if m.cuaPip != nil {
+		m.cuaPip.RecordWindow(op, pid, bundleID, appName, windowID)
+	}
 }
 
 func (m *Manager) clearComputerUseOperation(op *operation) {
@@ -82,6 +85,9 @@ func (m *Manager) clearComputerUseOperation(op *operation) {
 	m.computerUseMu.Lock()
 	delete(m.computerUseWindows, op)
 	m.computerUseMu.Unlock()
+	if m.cuaPip != nil {
+		m.cuaPip.ClearOperation(op)
+	}
 }
 
 // ActiveComputerUseApps returns the deduplicated list of desktop applications
@@ -353,6 +359,9 @@ func (m *Manager) StopAllComputerUse() {
 	if shared := m.sharedWindowShareIfStarted(); shared != nil {
 		shared.stopAll()
 	}
+	if m.cuaPip != nil {
+		m.cuaPip.ClearAll()
+	}
 	for op := range matchedSet {
 		var watcher *windowShareWatcher
 		var isShared bool
@@ -386,6 +395,10 @@ func (m *Manager) sharedWindowShare() *windowShareWatcher {
 	if m.features().PiP {
 		w.setPiPEnabled(true)
 		w.setOnPauseToggled(m.handleWindowSharePauseToggled)
+		if m.cuaPip != nil {
+			w.setOnBoundsChanged(m.cuaPip.HandleNativeBoundsChanged)
+			w.setPiPPolicy(m.cuaPip.EffectivePolicy())
+		}
 	}
 	m.windowShare = w
 	return w

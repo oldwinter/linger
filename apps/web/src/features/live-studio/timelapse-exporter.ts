@@ -286,43 +286,45 @@ export async function exportTimelapseWebm(
 
   const stream = canvas.captureStream(WEBM_FPS);
   const chunks: Blob[] = [];
-  const recorder = new MediaRecorder(stream, {
-    mimeType,
-    videoBitsPerSecond: WEBM_VIDEO_BITS_PER_SECOND,
-  });
-  recorder.ondataavailable = (event) => {
-    if (event.data.size > 0) {
-      chunks.push(event.data);
-    }
-  };
-
-  const recorderState: { error: Error | null } = { error: null };
+  let activeRecorder: MediaRecorder | undefined;
   let abortListener: (() => void) | null = null;
-  const stopped = new Promise<Blob>((resolve, reject) => {
-    recorder.onerror = () => {
-      const error = new Error("MediaRecorder failed while recording WebM.");
-      recorderState.error = error;
-      reject(error);
-    };
-    recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-    if (signal) {
-      abortListener = () => {
-        reject(new DOMException("Export canceled", "AbortError"));
-      };
-      if (signal.aborted) {
-        abortListener();
-      } else {
-        signal.addEventListener("abort", abortListener, { once: true });
-      }
-    }
-  });
-  stopped.catch(() => {});
-
-  recorder.start(250);
-  const startedAtMs = now();
-
   let blob: Blob;
   try {
+    const recorder = new MediaRecorder(stream, {
+      mimeType,
+      videoBitsPerSecond: WEBM_VIDEO_BITS_PER_SECOND,
+    });
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) {
+        chunks.push(event.data);
+      }
+    };
+
+    const recorderState: { error: Error | null } = { error: null };
+    const stopped = new Promise<Blob>((resolve, reject) => {
+      recorder.onerror = () => {
+        const error = new Error("MediaRecorder failed while recording WebM.");
+        recorderState.error = error;
+        reject(error);
+      };
+      recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+      if (signal) {
+        abortListener = () => {
+          reject(new DOMException("Export canceled", "AbortError"));
+        };
+        if (signal.aborted) {
+          abortListener();
+        } else {
+          signal.addEventListener("abort", abortListener, { once: true });
+        }
+      }
+    });
+    stopped.catch(() => {});
+
+    activeRecorder = recorder;
+    recorder.start(250);
+    const startedAtMs = now();
+
     for (let index = 0; index < WEBM_FRAME_COUNT; index += 1) {
       throwIfAborted(signal);
       if (recorderState.error) throw recorderState.error;
@@ -359,13 +361,12 @@ export async function exportTimelapseWebm(
     throwIfAborted(signal);
   } catch (error) {
     try {
-      if (recorder.state !== "inactive") {
-        recorder.stop();
+      if (activeRecorder && activeRecorder.state !== "inactive") {
+        activeRecorder.stop();
       }
     } catch {
       // Ignore cleanup stop errors so AbortError is never masked.
     }
-    for (const track of stream.getTracks()) track.stop();
     if (signal?.aborted) {
       if (error instanceof DOMException && error.name === "AbortError") {
         throw error;
@@ -377,9 +378,9 @@ export async function exportTimelapseWebm(
     if (signal && abortListener) {
       signal.removeEventListener("abort", abortListener);
     }
+    for (const track of stream.getTracks()) track.stop();
   }
 
-  for (const track of stream.getTracks()) track.stop();
   onProgress?.(100);
   onStageProgress?.("frames", 100);
   return blob;

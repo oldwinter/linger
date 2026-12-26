@@ -10,7 +10,7 @@ export interface TailscaleMeshConfigState {
   readonly customHost?: string;
 }
 
-export type TailscaleMeshEndpointKind = "custom" | "tailscale" | "lan";
+export type TailscaleMeshEndpointKind = "custom" | "tailscale" | "vpn" | "lan";
 
 export interface TailscaleMeshEndpoint {
   readonly url: string;
@@ -53,6 +53,7 @@ export interface TailscaleMeshState {
   readonly hubUrls: readonly string[];
   readonly hubEndpoints: readonly TailscaleMeshEndpoint[];
   readonly lanAddresses: readonly string[];
+  readonly vpnAddresses?: readonly string[];
   readonly currentServerUrl?: string;
   readonly hostName: string;
   readonly hasLocalInstance: boolean;

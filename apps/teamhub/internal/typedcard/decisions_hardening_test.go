@@ -792,9 +792,18 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		if len(args) > 22 {
 			mentionEveryone, _ = args[22].(bool)
 		}
+		var runtimeDirectives []byte
+		if len(args) > 23 {
+			runtimeDirectives, _ = args[23].([]byte)
+		}
+		var cancelGoal bool
+		if len(args) > 24 {
+			cancelGoal, _ = args[24].(bool)
+		}
 		return fakeRow{vals: []any{
 			msgID, st.tenantID, st.roomID, args[3].(string), body, args[5].([]byte),
 			args[6].(pgtype.Text), args[7].(string), deliveryMode, now, pgtype.Text{}, pgtype.Text{}, mentionEveryone,
+			runtimeDirectives, cancelGoal,
 		}}
 
 	case strings.Contains(sql, "-- name: AllocateRoomSeq "):

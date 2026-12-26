@@ -3,6 +3,8 @@ import {
   ArrowExpand01Icon,
   ArrowShrink01Icon,
   Attachment01Icon,
+  BellIcon,
+  BellOffIcon,
   Cancel01Icon,
   Delete02Icon,
   EraserIcon,
@@ -17,8 +19,11 @@ import {
   MaximizeScreenIcon,
   MinimizeScreenIcon,
   MinusSignIcon,
+  Moon02Icon,
   MoreHorizontalIcon,
   PanelLeftIcon,
+  PinIcon,
+  PinOffIcon,
   RefreshIcon,
   Search01Icon,
   TextFontIcon,
@@ -61,6 +66,14 @@ import {
   PtyCapacityAlert,
   SessionRepairBar,
 } from "./alma-ux-lingerx/session-repair-bar";
+import {
+  PaneMutePinBadges,
+  SleepingPaneBadge,
+} from "./alma-ux-lingerx/sleep-settings-panel";
+import {
+  hasSearchFeature,
+  hasSleepFeature,
+} from "./alma-ux-lingerx/wave-3a-capabilities";
 import type { HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -158,6 +171,13 @@ interface Props {
   ) => ReactNode;
   onLaunchOpen: (open: boolean) => void;
   launchOpen: boolean;
+  mutatingMuteAddress?: string | null;
+  mutatingPinAddress?: string | null;
+  pendingAttachTerminal?: HerdrCoreTerminal | null;
+  onConsumedPendingAttach?: () => void;
+  onOpenSleepSettings?: (triggerEl?: HTMLElement | null) => void;
+  onToggleMute?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
+  onTogglePin?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
 }
 
 function position({ x, y, w, h }: Box) {
@@ -193,6 +213,13 @@ export function TerminalWorkspace({
   renderLaunch,
   onLaunchOpen,
   launchOpen,
+  mutatingMuteAddress,
+  mutatingPinAddress,
+  pendingAttachTerminal,
+  onConsumedPendingAttach,
+  onOpenSleepSettings,
+  onToggleMute,
+  onTogglePin,
 }: Props) {
   const t = useT();
   const { portalContainer } = useHerdrFullscreenPortal();
@@ -438,6 +465,44 @@ export function TerminalWorkspace({
     targetKey,
     terminals,
   ]);
+
+  const [pendingAttachAddress, setPendingAttachAddress] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    setPendingAttachAddress(null);
+  }, [client.computerId, client.transportMode]);
+
+  // Attach newly reopened terminal from Archive drawer
+  useEffect(() => {
+    if (!pendingAttachTerminal) return;
+    setList(false);
+    onLaunchOpen(false);
+    const pane = paneFor(coreId, pendingAttachTerminal, true);
+    setPaneWriteGrants((prev) =>
+      prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+    );
+    setLayout((prev) => addPane(prev, pane));
+    onConsumedPendingAttach?.();
+  }, [coreId, onConsumedPendingAttach, onLaunchOpen, pendingAttachTerminal]);
+
+  // Attach newly branched terminal once refreshed terminals include its address
+  useEffect(() => {
+    if (!pendingAttachAddress) return;
+    const match = terminals.find(
+      (item) => item.address === pendingAttachAddress,
+    );
+    if (!match) return;
+    setPendingAttachAddress(null);
+    setList(false);
+    onLaunchOpen(false);
+    const pane = paneFor(coreId, match, true);
+    setPaneWriteGrants((prev) =>
+      prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+    );
+    setLayout((prev) => addPane(prev, pane));
+  }, [coreId, onLaunchOpen, pendingAttachAddress, terminals]);
 
   // Layered Escape stack so pressing Esc inside Vim/Claude Code/Codex or while
   // dismissing inner controls never destroys running PTY sessions.
@@ -910,6 +975,19 @@ export function TerminalWorkspace({
           {tool(KeyboardIcon, t(m.workspaceShortcuts), () =>
             setHelp((v) => !v),
           )}
+          {hasSleepFeature(status) && onOpenSleepSettings ? (
+            <Button
+              aria-label={t(ux.sleepSettingsTrigger)}
+              data-testid="herdr-sleep-settings-trigger"
+              onClick={(event) => onOpenSleepSettings(event.currentTarget)}
+              size="compactIcon"
+              title={t(ux.sleepSettingsTrigger)}
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Moon02Icon} size={15} />
+            </Button>
+          ) : null}
           {tool(RefreshIcon, t(m.refresh), refresh)}
           {onToggleFullscreen ? (
             <Button
@@ -992,7 +1070,9 @@ export function TerminalWorkspace({
           >
             {renderList({
               onSelect: (address) => {
-                const term = visible.find((item) => item.address === address);
+                const term =
+                  visible.find((item) => item.address === address) ??
+                  terminals.find((item) => item.address === address);
                 if (term) attach(term);
               },
               selectedAddress: current?.address ?? null,
@@ -1297,7 +1377,14 @@ export function TerminalWorkspace({
                   >
                     {term ? terminalDisplayName(term) : pane.address}
                   </button>
+                  {term ? (
+                    <PaneMutePinBadges
+                      muted={term.muted}
+                      pinned={term.pinned}
+                    />
+                  ) : null}
                   {term?.keep ? <KeepBadge /> : null}
+                  {term?.sleeping ? <SleepingPaneBadge /> : null}
                   {!isCompactPaneHeader && workItem && onOpenWorkItem ? (
                     <button
                       className="max-w-24 truncate text-xs hover:underline"
@@ -1391,6 +1478,63 @@ export function TerminalWorkspace({
                   className="flex shrink-0 items-center gap-0.5"
                   data-testid="pane-trailing-actions"
                 >
+                  {!isCompactPaneHeader &&
+                  term &&
+                  hasSearchFeature(status) &&
+                  (onTogglePin || onToggleMute) ? (
+                    <>
+                      {onTogglePin ? (
+                        <Button
+                          aria-label={t(
+                            term.pinned ? ux.paneUnpinTarget : ux.panePinTarget,
+                            { target: paneTargetName },
+                          )}
+                          aria-pressed={Boolean(term.pinned)}
+                          data-voice-risk="never"
+                          disabled={mutatingPinAddress === term.address}
+                          onClick={() => void onTogglePin(term)}
+                          size="compactIcon"
+                          title={t(
+                            term.pinned ? ux.paneUnpinAction : ux.panePinAction,
+                          )}
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon
+                            icon={term.pinned ? PinOffIcon : PinIcon}
+                            size={13}
+                          />
+                        </Button>
+                      ) : null}
+                      {onToggleMute ? (
+                        <Button
+                          aria-label={t(
+                            term.muted
+                              ? ux.paneUnmuteTarget
+                              : ux.paneMuteTarget,
+                            { target: paneTargetName },
+                          )}
+                          aria-pressed={Boolean(term.muted)}
+                          data-voice-risk="never"
+                          disabled={mutatingMuteAddress === term.address}
+                          onClick={() => void onToggleMute(term)}
+                          size="compactIcon"
+                          title={t(
+                            term.muted
+                              ? ux.paneUnmuteAction
+                              : ux.paneMuteAction,
+                          )}
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon
+                            icon={term.muted ? BellOffIcon : BellIcon}
+                            size={13}
+                          />
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : null}
                   {isCompactPaneHeader ? (
                     <ActionMenu
                       buttonClassName="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1553,6 +1697,7 @@ export function TerminalWorkspace({
                             <WorktreeDiffStepInView
                               client={client}
                               desktopApi={desktopApi ?? undefined}
+                              status={status}
                               focusTarget={diffFocusByPane[pane.id] ?? null}
                               isDesktopLocalComputer={isDesktopLocalComputer}
                               key={`${term.address}:${term.created_ms ?? ""}`}
@@ -1622,6 +1767,17 @@ export function TerminalWorkspace({
                                     }
                                   : undefined
                               }
+                              onJumpToTerminal={(nextAddress) => {
+                                const match = terminals.find(
+                                  (item) => item.address === nextAddress,
+                                );
+                                if (match) {
+                                  attach(match, true);
+                                } else {
+                                  setPendingAttachAddress(nextAddress);
+                                  refresh();
+                                }
+                              }}
                               onReconnect={
                                 isLive
                                   ? () => {

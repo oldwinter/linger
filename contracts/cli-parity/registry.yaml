@@ -2606,6 +2606,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/restore-all
+    operation_id: restoreAllLibraryGalleryImages
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI batch restore action removing all soft-hide tombstones in one Tenant.
   - method: DELETE
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
     operation_id: hideLibraryGalleryImage
@@ -2613,6 +2620,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
+  - method: POST
+    path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore
+    operation_id: restoreLibraryGalleryImage
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Per-account Library gallery UI restore action removing one soft-hide tombstone.
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction
@@ -3558,6 +3572,17 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Personal Wiki UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate
+    operation_id: regenerateMeetingSummary
+    domain: personal-wiki
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - regenerate
+    server_action: regenerate_meeting_summary
+    notes: Queues regeneration of an unavailable personal meeting summary; mapped to teamhub meetings regenerate.
   - method: GET
     path: /v0/tenants/{tenantId}/me/pocket-notes
     operation_id: listPocketNotes
@@ -5607,6 +5632,13 @@ operations:
     status: exempt
     exemption_reason: sse_or_realtime_stream
     notes: Stateless NDJSON stream for a Human's browser-only temporary conversation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/prompt-optimize
+    operation_id: optimizePrompt
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stateless one-click composer draft refinement for unsent Human prompts without persistence.
   - method: GET
     path: /v0/tenants/{tenantId}/companion/status
     operation_id: getCompanionStatus
@@ -6055,3 +6087,38 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Read-only theatrical annual and 30-day LingerX Wrapped visual review summary for browser and desktop UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/snapshot
+    operation_id: getOpsCanvasSnapshot
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Read-only Agent Operations Canvas 2D topology snapshot for the interactive browser and desktop canvas.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/queue-after
+    operation_id: createOpsCanvasQueueAfter
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas queue-after dependency orchestration rule creation.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}
+    operation_id: cancelOpsCanvasQueueAfter
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas queue-after dependency rule cancellation.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/ops-canvas/layout
+    operation_id: putOpsCanvasLayout
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned 2D canvas node coordinates, group frames, viewport, and view mode persistence.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/export.canvas
+    operation_id: exportOpsCanvasDocument
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Redacted Obsidian JSON Canvas 1.0 (.canvas) downloadable attachment export.

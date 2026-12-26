@@ -71,6 +71,7 @@ import { BrowserPreferencesSettings } from "./browser-preferences-settings";
 import { ChangeAccountDialog } from "./change-account-dialog";
 import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
+import { DesktopHapticsSettingsLingerx } from "./desktop-haptics-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
@@ -238,6 +239,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         <DesktopPowerAwakeSettings />
         <DesktopPreventSleep />
         <DesktopDockVisibilitySettingsLingerx />
+        <DesktopHapticsSettingsLingerx />
         <ChatUxSettingsRow />
       </SettingsCard>
       {navCustomizerOpen && layoutPolicy.showPrimaryRailCustomization ? (

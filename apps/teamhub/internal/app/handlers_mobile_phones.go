@@ -34,6 +34,7 @@ type pairingCodePayload struct {
 	Relay  *string               `json:"relay"`
 	Relays []mobilegateway.Relay `json:"relays"`
 	LAN    []string              `json:"lan"`
+	VPN    []string              `json:"vpn,omitempty"`
 }
 
 // maxPairingRelays keeps the pairing QR code small enough to render and scan.
@@ -51,15 +52,20 @@ func (a *App) createPhonePairingCode(c *gin.Context) {
 		return
 	}
 	lan := a.mobileGateway.LANEndpoints()
+	vpn := a.mobileGateway.VPNEndpoints()
 	payload := pairingCodePayload{
 		Version: 1, Name: a.mobileGateway.ComputerName(),
 		HostKey:   base64.RawURLEncoding.EncodeToString(a.mobileGateway.PublicKey()),
 		Invite:    invite.Token,
 		ExpiresAt: invite.ExpiresAt.UTC().Format(time.RFC3339),
 		LAN:       lan,
+		VPN:       vpn,
 	}
 	response := httpapi.PhonePairingCode{
 		ComputerName: payload.Name, ExpiresAt: invite.ExpiresAt, HostId: a.mobileGateway.HostID(), LanUrls: lan,
+	}
+	if len(vpn) > 0 {
+		response.VpnUrls = &vpn
 	}
 	relays := a.mobileGateway.Relays()
 	// The QR code holds only the first few nodes, enough for a first

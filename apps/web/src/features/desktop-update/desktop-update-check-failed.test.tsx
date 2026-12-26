@@ -126,8 +126,9 @@ describe("DesktopUpdate check-failed vs download-failed states", () => {
       desktopUpdateMessages.notesEmptyFallback.source,
     );
     expect(dialog).toHaveTextContent(
-      `Update check failed: ${restrictedIpError}`,
+      desktopUpdateMessages.checkFailedGenericBanner.source,
     );
+    expect(dialog.textContent).not.toContain(restrictedIpError);
     expect(
       within(dialog).queryByRole("button", { name: "Download in Browser" }),
     ).toBeNull();
@@ -150,11 +151,9 @@ describe("DesktopUpdate check-failed vs download-failed states", () => {
     expect(dialog).toHaveTextContent(zhCN.desktopUpdate.titleCheckFailed);
     expect(dialog).toHaveTextContent(zhCN.desktopUpdate.notesCheckFailed);
     expect(dialog).toHaveTextContent(
-      zhCN.desktopUpdate.checkFailedBanner.replace(
-        "{error}",
-        restrictedIpError,
-      ),
+      zhCN.desktopUpdate.checkFailedGenericBanner,
     );
+    expect(dialog.textContent).not.toContain(restrictedIpError);
     expect(
       within(dialog).getByRole("button", {
         name: zhCN.desktopUpdate.checkAgain,
@@ -191,7 +190,10 @@ describe("DesktopUpdate check-failed vs download-failed states", () => {
     fireEvent.click(orb);
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("LingerX 0.8.0");
-    expect(dialog).toHaveTextContent("Update failed: HTTP 503");
+    expect(dialog).toHaveTextContent(
+      "Could not complete the update. Please try again later.",
+    );
+    expect(dialog).not.toHaveTextContent("HTTP 503");
     expect(
       within(dialog).getByRole("button", { name: "Download in Browser" }),
     ).toBeVisible();

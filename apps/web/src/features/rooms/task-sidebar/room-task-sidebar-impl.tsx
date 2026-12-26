@@ -39,6 +39,7 @@ import {
   restoreClosedPanelTab,
   retargetAgentInfoTab,
   setActivePanelTab,
+  updatePanelTabTitle,
 } from "./panel-tab-store";
 import {
   PANEL_COLLECTION_TAB_TITLES,
@@ -422,6 +423,13 @@ export function RoomTaskSidebarImpl({
       }}
       onReorderTab={(tabId, targetId) =>
         setTabState(movePanelTab(scope, tabId, targetId))
+      }
+      onUpdateTabTitle={(tabId, title) =>
+        setTabState((previous) =>
+          previous.tabs[tabId]?.title === title
+            ? previous
+            : updatePanelTabTitle(scope, tabId, title),
+        )
       }
       onCloseTab={(tabId) => {
         const closedTab = tabState.tabs[tabId];

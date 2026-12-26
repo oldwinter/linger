@@ -17,6 +17,7 @@ import {
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { canHandleRovingKey } from "@/lib/roving-key";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -600,6 +601,7 @@ export function LocalSkillsPanel({
                       key={harnessOption}
                       onClick={() => setSelectedHarness(harnessOption)}
                       onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                        if (!canHandleRovingKey(event.nativeEvent)) return;
                         let nextIndex: number | null = null;
                         if (event.key === "ArrowRight") {
                           nextIndex = (index + 1) % allOptions.length;

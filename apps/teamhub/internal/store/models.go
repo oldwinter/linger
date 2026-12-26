@@ -2356,6 +2356,8 @@ type Message struct {
 	ExternalTrigger         bool               `json:"external_trigger"`
 	ExternalNonOwner        bool               `json:"external_non_owner"`
 	MentionEveryone         bool               `json:"mention_everyone"`
+	RuntimeDirectives       []byte             `json:"runtime_directives"`
+	CancelGoal              bool               `json:"cancel_goal"`
 }
 
 type MessageCard struct {

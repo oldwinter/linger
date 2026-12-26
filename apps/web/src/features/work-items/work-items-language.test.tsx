@@ -111,7 +111,7 @@ describe("the Dashboard in the language on screen", () => {
       expect(screen.getByRole("region", { name: column })).toBeVisible();
     }
 
-    const card = await screen.findByRole("link", { name: /Ship release/ });
+    const card = await screen.findByRole("link", { name: "Ship release" });
     expect(within(card).getByText(words.priorityHigh)).toBeVisible();
     expect(
       within(card).getByRole("group", {
@@ -130,7 +130,7 @@ describe("the Dashboard in the language on screen", () => {
         }).format(new Date("2026-07-30T00:00:00Z")),
       ),
     ).toBeVisible();
-    const task = screen.getByRole("link", { name: /Retire old release/ });
+    const task = screen.getByRole("link", { name: "Retire old release" });
     expect(
       within(task).getByText(words.taskNumber.replace("{number}", "7")),
     ).toBeVisible();

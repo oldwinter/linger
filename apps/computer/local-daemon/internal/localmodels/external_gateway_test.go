@@ -1,10 +1,12 @@
 package localmodels
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -317,6 +319,38 @@ func TestStrictLoopbackDialRejectsPrivateLANAndHostnames(t *testing.T) {
 	}
 }
 
+// Keep the prober's HTTP codec, deadlines and redirect policy, but give only
+// this client access to the handler so unrelated probes cannot reach it.
+func serveGatewayInMemory(t *testing.T, prober *ExternalGatewayProber, handler http.Handler) {
+	t.Helper()
+	var exchanges sync.WaitGroup
+	t.Cleanup(exchanges.Wait)
+	wantAddr := fmt.Sprintf("127.0.0.1:%d", prober.PortOverride())
+	transport := prober.client.Transport.(*http.Transport)
+	transport.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr != wantAddr {
+			return nil, fmt.Errorf("unexpected gateway address %q", addr)
+		}
+		client, server := net.Pipe()
+		exchanges.Go(func() {
+			defer server.Close()
+			req, err := http.ReadRequest(bufio.NewReader(server))
+			if err != nil {
+				t.Errorf("read gateway request: %v", err)
+				return
+			}
+			defer req.Body.Close()
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			resp := rec.Result()
+			defer resp.Body.Close()
+			// The slow response intentionally outlives the client deadline.
+			_ = resp.Write(server)
+		})
+		return client, nil
+	}
+}
+
 func TestExternalGatewayProberBackoffSingleFlightAndStatusCodes(t *testing.T) {
 	// Ensure ambient HTTP_PROXY cannot intercept loopback probes.
 	t.Setenv("HTTP_PROXY", "http://192.0.2.1:9999")
@@ -327,7 +361,7 @@ func TestExternalGatewayProberBackoffSingleFlightAndStatusCodes(t *testing.T) {
 	gate := make(chan struct{})
 	var gateActive atomic.Bool
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/hello":
 			hits.Add(1)
@@ -367,10 +401,8 @@ func TestExternalGatewayProberBackoffSingleFlightAndStatusCodes(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	port := serverPort(t, srv)
 	currentTime := time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC)
 	var timeMu sync.Mutex
 	nowFn := func() time.Time {
@@ -385,11 +417,12 @@ func TestExternalGatewayProberBackoffSingleFlightAndStatusCodes(t *testing.T) {
 	}
 
 	prober := NewExternalGatewayProber(ExternalGatewayProberOptions{
-		PortOverride: port,
+		PortOverride: 18085,
 		Timeout:      120 * time.Millisecond,
 		Now:          nowFn,
 		IsInstalled:  func() bool { return true },
 	})
+	serveGatewayInMemory(t, prober, handler)
 
 	// 1. Single-flight coalescing: 8 concurrent callers -> 1 upstream /api/hello call.
 	gateActive.Store(true)

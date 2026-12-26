@@ -7,7 +7,10 @@ import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client
 import {
   buildMetrics,
   installComputerProbes,
-  observeModelErrors,
+  navigateAndAwaitEnterprise,
+  runAndAwaitResponse,
+  runWithModelErrorObservation,
+  waitForComposerPrivacyShield,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -49,13 +52,38 @@ interface LocalComputerRecord {
   status: string;
 }
 
-async function signIn(page: Page) {
+async function signIn(
+  page: Page,
+  tenantId: string,
+  settleObservedRequests: () => Promise<void>,
+) {
   await blockExternalFonts(page);
   await page.goto("/login");
   await page.getByLabel("Email").fill("alice@example.com");
   await page.getByLabel("Password", { exact: true }).fill("teamhub-dev-alice");
-  await page.getByRole("button", { name: "Log in", exact: true }).click();
-  await expect(page).toHaveURL(/\/t\/[^/]+\//);
+  const isLocalOrigin = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
+    new URL(page.url()).hostname,
+  );
+  // Seeded chat room landing mounts both AirgapProvider (local hosts) and
+  // lazy ComposerPrivacyShield (all hosts); wait for composer readiness too
+  // so two Airgap polls cannot satisfy the wait before the composer mounts.
+  await runAndAwaitResponse(
+    page,
+    (response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname ===
+        `/v0/tenants/${tenantId}/enterprise/security-policy`,
+    async () => {
+      await page.getByRole("button", { name: "Log in", exact: true }).click();
+      await expect(page).toHaveURL(/\/t\/[^/]+\//);
+    },
+    {
+      count: isLocalOrigin ? 2 : 1,
+      description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
+      settleObservedRequests,
+      waitForReady: () => waitForComposerPrivacyShield(page),
+    },
+  );
 }
 
 function absentFirstLocalModelsSnapshot(
@@ -139,377 +167,408 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
   const harness = new RoomDocumentE2EHarnessClient(request);
   const fixture = await harness.reset();
   const tenantId = fixture.tenant_id;
-  const pageErrors: string[] = [];
-  const checkConsole = observeModelErrors(page);
-  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await runWithModelErrorObservation(
+    page,
+    {},
+    async ({ addCleanup, settleObservedRequests }) => {
+      await harness.connectOwnerComputer();
+      await installComputerProbes(page, tenantId);
+      await signIn(page, tenantId, settleObservedRequests);
 
-  let originalRuntime: TenantAgentRecord["runtime"] | undefined;
-  let patchedRevision: number | undefined;
+      const agentsResponse = await page.request.get(
+        `/v0/tenants/${tenantId}/agents?limit=200`,
+      );
+      expect(agentsResponse.ok(), await agentsResponse.text()).toBe(true);
+      const agentsBody = (await agentsResponse.json()) as {
+        items: TenantAgentRecord[];
+      };
+      const official = agentsBody.items.find(
+        (item) => item.actor.id === AGENT_ACTOR_ID,
+      );
+      expect(official).toBeDefined();
+      expect(official?.runtime.placement?.type).toBe("local");
+      expect(official?.runtime.placement?.runtime_type).toBe("codex");
+      const placement = official!.runtime.placement!;
+      const computerId = placement.computer_id;
+      const originalRuntime = official!.runtime;
 
-  try {
-    await harness.connectOwnerComputer();
-    await installComputerProbes(page, tenantId);
-    await signIn(page);
+      const computersResponse = await page.request.get(
+        `/v0/tenants/${tenantId}/local-computers`,
+      );
+      expect(computersResponse.ok(), await computersResponse.text()).toBe(true);
+      const computersBody = (await computersResponse.json()) as {
+        items: LocalComputerRecord[];
+      };
+      const computer = computersBody.items.find(
+        (item) => item.computer_id === computerId,
+      );
+      expect(computer?.status).toBe("online");
+      const codexCatalogModel = computer?.runtimes
+        .find((item) => item.type === "codex")
+        ?.models.find((item) => item.id === official!.runtime.model);
+      expect(codexCatalogModel).toBeDefined();
+      const expectedModelLabel = codexCatalogModel!.label;
 
-    const agentsResponse = await page.request.get(
-      `/v0/tenants/${tenantId}/agents?limit=200`,
-    );
-    expect(agentsResponse.ok(), await agentsResponse.text()).toBe(true);
-    const agentsBody = (await agentsResponse.json()) as {
-      items: TenantAgentRecord[];
-    };
-    const official = agentsBody.items.find(
-      (item) => item.actor.id === AGENT_ACTOR_ID,
-    );
-    expect(official).toBeDefined();
-    expect(official?.runtime.placement?.type).toBe("local");
-    expect(official?.runtime.placement?.runtime_type).toBe("codex");
-    const placement = official!.runtime.placement!;
-    const computerId = placement.computer_id;
-    originalRuntime = official!.runtime;
-
-    const computersResponse = await page.request.get(
-      `/v0/tenants/${tenantId}/local-computers`,
-    );
-    expect(computersResponse.ok(), await computersResponse.text()).toBe(true);
-    const computersBody = (await computersResponse.json()) as {
-      items: LocalComputerRecord[];
-    };
-    const computer = computersBody.items.find(
-      (item) => item.computer_id === computerId,
-    );
-    expect(computer?.status).toBe("online");
-    const codexCatalogModel = computer?.runtimes
-      .find((item) => item.type === "codex")
-      ?.models.find((item) => item.id === official!.runtime.model);
-    expect(codexCatalogModel).toBeDefined();
-    const expectedModelLabel = codexCatalogModel!.label;
-
-    const patchResponse = await page.request.patch(
-      `/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`,
-      {
-        data: {
-          expected_configuration_revision: official!.configuration_revision,
-          runtime: {
-            model: official!.runtime.model,
-            placement,
-            reasoning_effort: "xhigh",
+      const patchResponse = await page.request.patch(
+        `/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`,
+        {
+          data: {
+            expected_configuration_revision: official!.configuration_revision,
+            runtime: {
+              model: official!.runtime.model,
+              placement,
+              reasoning_effort: "xhigh",
+            },
           },
         },
-      },
-    );
-    expect(patchResponse.ok(), await patchResponse.text()).toBe(true);
-    const patchedAgent = (await patchResponse.json()) as TenantAgentRecord;
-    patchedRevision = patchedAgent.configuration_revision;
-    expect(patchedAgent.runtime.reasoning_effort).toBe("xhigh");
-
-    const directRoomResponse = await page.request.post(
-      `/v0/tenants/${tenantId}/direct-rooms`,
-      {
-        data: { peer_actor_id: AGENT_ACTOR_ID },
-      },
-    );
-    expect(directRoomResponse.ok(), await directRoomResponse.text()).toBe(true);
-    const directRoom = (await directRoomResponse.json()) as { id: string };
-    const directRoomPath = `/t/${tenantId}/rooms/${directRoom.id}/chat`;
-
-    // Provide deterministic daemon-backed responses for this Computer while
-    // keeping TeamHub's real Room, Agent, and local-computers endpoints live.
-    await page.route(
-      `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-health`,
-      async (route) => {
-        expect(route.request().method()).toBe("GET");
-        const health: Schemas["LocalHealthOverviewResponse"] = {
-          computer_id: computerId,
-          supported: true,
-          online: true,
-          viewer_is_owner: true,
-          writable: true,
-          engine_kind: "llamacpp",
-          status: "healthy",
-          health_score: 96,
-          daemon_config_gen: 1,
-          current_metrics: buildMetrics({ oom_stepdown_count: 0 }),
-          latest_report: null,
-          recent_reports: [],
-          active_verification: null,
-          snapshots: [],
-          policy: {
-            auto_rollback_enabled: false,
-            max_auto_risk_level: "low",
-            min_sample_turns: 20,
-            mode: "recommend_only",
-            periodic_interval_hours: 168,
-            updated_at_ms: Date.now(),
-            verification_hours: 48,
+      );
+      expect(patchResponse.ok(), await patchResponse.text()).toBe(true);
+      const patchedAgent = (await patchResponse.json()) as TenantAgentRecord;
+      const patchedRevision = patchedAgent.configuration_revision;
+      addCleanup("restoreAgentRuntime", async () => {
+        const restoreResponse = await page.request.patch(
+          `/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`,
+          {
+            data: {
+              expected_configuration_revision: patchedRevision,
+              runtime: originalRuntime,
+            },
           },
-          sampling_progress: {
-            active_hours: 48,
-            min_active_hours: 24,
-            min_sample_turns: 20,
-            ready: true,
-            valid_turns: 64,
-            window_days: 7,
-          },
-        };
-        await route.fulfill({ json: health });
-      },
-    );
-    let localModelsGetCount = 0;
-    const localModelsPattern = `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`;
-    await page.route(localModelsPattern, async (route) => {
-      if (route.request().method() === "GET") {
-        localModelsGetCount += 1;
-        await route.fulfill({
-          contentType: "application/json",
-          json: absentFirstLocalModelsSnapshot(
-            computerId,
-            computer!.display_name,
-          ),
-          status: 200,
-        });
-        return;
-      }
-      if (route.request().method() === "POST") {
-        const refreshAccepted: Schemas["LocalModelsRefreshAccepted"] = {
-          action: "refresh",
-          computer_id: computerId,
-        };
-        await route.fulfill({
-          contentType: "application/json",
-          json: refreshAccepted,
-          status: 202,
-        });
-        return;
-      }
-      await route.continue();
-    });
-    await page.route(
-      `**/v0/tenants/${tenantId}/local-computers/${computerId}/model-source`,
-      async (route) => {
-        if (route.request().method() === "GET") {
-          const modelSource: Schemas["ModelSourceView"] = {
+        );
+        if (!restoreResponse.ok()) {
+          throw new Error(
+            `restoreAgentRuntime failed with HTTP ${restoreResponse.status()}: ${await restoreResponse.text()}`,
+          );
+        }
+      });
+      expect(patchedAgent.runtime.reasoning_effort).toBe("xhigh");
+
+      const directRoomResponse = await page.request.post(
+        `/v0/tenants/${tenantId}/direct-rooms`,
+        {
+          data: { peer_actor_id: AGENT_ACTOR_ID },
+        },
+      );
+      expect(directRoomResponse.ok(), await directRoomResponse.text()).toBe(
+        true,
+      );
+      const directRoom = (await directRoomResponse.json()) as { id: string };
+      const directRoomPath = `/t/${tenantId}/rooms/${directRoom.id}/chat`;
+
+      // Provide deterministic daemon-backed responses for this Computer while
+      // keeping TeamHub's real Room, Agent, and local-computers endpoints live.
+      await page.route(
+        `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-health`,
+        async (route) => {
+          expect(route.request().method()).toBe("GET");
+          const health: Schemas["LocalHealthOverviewResponse"] = {
             computer_id: computerId,
+            supported: true,
             online: true,
             viewer_is_owner: true,
+            writable: true,
+            engine_kind: "llamacpp",
+            status: "healthy",
+            health_score: 96,
+            daemon_config_gen: 1,
+            current_metrics: buildMetrics({ oom_stepdown_count: 0 }),
+            latest_report: null,
+            recent_reports: [],
+            active_verification: null,
+            snapshots: [],
+            policy: {
+              auto_rollback_enabled: false,
+              max_auto_risk_level: "low",
+              min_sample_turns: 20,
+              mode: "recommend_only",
+              periodic_interval_hours: 168,
+              updated_at_ms: Date.now(),
+              verification_hours: 48,
+            },
+            sampling_progress: {
+              active_hours: 48,
+              min_active_hours: 24,
+              min_sample_turns: 20,
+              ready: true,
+              valid_turns: 64,
+              window_days: 7,
+            },
           };
+          await route.fulfill({ json: health });
+        },
+      );
+      let localModelsGetCount = 0;
+      const localModelsPattern = `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`;
+      await page.route(localModelsPattern, async (route) => {
+        if (route.request().method() === "GET") {
+          localModelsGetCount += 1;
           await route.fulfill({
             contentType: "application/json",
-            json: modelSource,
+            json: absentFirstLocalModelsSnapshot(
+              computerId,
+              computer!.display_name,
+            ),
             status: 200,
           });
           return;
         }
-        await route.continue();
-      },
-    );
-    await page.route(
-      `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models/download-source`,
-      async (route) => {
-        if (route.request().method() === "GET") {
-          const downloadSource: Schemas["DownloadSourceView"] = {
+        if (route.request().method() === "POST") {
+          const refreshAccepted: Schemas["LocalModelsRefreshAccepted"] = {
+            action: "refresh",
             computer_id: computerId,
-            effective_region: "global",
-            env_forced: false,
-            method: "probe",
-            online: true,
-            preference: "auto",
-            viewer_is_owner: true,
           };
           await route.fulfill({
             contentType: "application/json",
-            json: downloadSource,
-            status: 200,
+            json: refreshAccepted,
+            status: 202,
           });
           return;
         }
         await route.continue();
-      },
-    );
-
-    let initialPillText = "";
-    let initialPillTitle: string | null = null;
-    const expectedPillTitle = `${expectedModelLabel} · Thinking: Extra`;
-
-    await test.step("Open the non-Pi Agent direct Room and record the baseline model pill", async () => {
-      await page.goto(directRoomPath);
-      await expect(
-        page.getByRole("textbox", { name: "Message Room", exact: true }),
-      ).toBeVisible();
-
-      const pill = page.locator(".agent-model-switch-trigger");
-      await expect(pill).toBeVisible();
-      await expect(
-        pill.locator(".agent-model-switch-trigger-label"),
-      ).toHaveText(expectedModelLabel);
-      await expect(
-        pill.locator(".agent-model-switch-trigger-effort"),
-      ).toHaveCount(0);
-
-      initialPillText = normalizeWhitespace(await pill.textContent());
-      initialPillTitle = await pill.getAttribute("title");
-      expect(initialPillText).toBe(expectedModelLabel);
-      expect(initialPillText).not.toContain(ABSENT_MODEL_DISPLAY_NAME);
-      expect(initialPillTitle).toBe(expectedPillTitle);
-      await expect(pill).toHaveAttribute("aria-label", expectedPillTitle);
-      expect(localModelsGetCount).toBe(0);
-
-      // Stamp window state to prove every subsequent route change stays inside
-      // one SPA session with the same in-memory QueryClient cache.
-      await page.evaluate(() => {
-        (window as unknown as Record<string, unknown>).__modXpage01SpaAlive =
-          true;
       });
-    });
-
-    await test.step("Navigate via SPA UI to Settings Models and warm localModelsQueryKey with absent-first catalog", async () => {
-      await page
-        .getByRole("button", { name: "Account menu", exact: true })
-        .click();
-      await page
-        .getByRole("menuitem", { name: "Settings", exact: true })
-        .click();
-      await expect(page).toHaveURL(
-        new RegExp(`/t/${tenantId}/settings/general$`),
+      await page.route(
+        `**/v0/tenants/${tenantId}/local-computers/${computerId}/model-source`,
+        async (route) => {
+          if (route.request().method() === "GET") {
+            const modelSource: Schemas["ModelSourceView"] = {
+              computer_id: computerId,
+              online: true,
+              viewer_is_owner: true,
+            };
+            await route.fulfill({
+              contentType: "application/json",
+              json: modelSource,
+              status: 200,
+            });
+            return;
+          }
+          await route.continue();
+        },
+      );
+      await page.route(
+        `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models/download-source`,
+        async (route) => {
+          if (route.request().method() === "GET") {
+            const downloadSource: Schemas["DownloadSourceView"] = {
+              computer_id: computerId,
+              effective_region: "global",
+              env_forced: false,
+              method: "probe",
+              online: true,
+              preference: "auto",
+              viewer_is_owner: true,
+            };
+            await route.fulfill({
+              contentType: "application/json",
+              json: downloadSource,
+              status: 200,
+            });
+            return;
+          }
+          await route.continue();
+        },
       );
 
-      const localModelsLoaded = page.waitForResponse(
-        (response) =>
-          response.request().method() === "GET" &&
-          response.status() === 200 &&
-          new URL(response.url()).pathname ===
-            `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
-      );
-      await page
-        .getByRole("navigation", { name: "Settings sections", exact: true })
-        .getByRole("link", { name: "Models", exact: true })
-        .click();
-      await expect(page).toHaveURL(
-        new RegExp(`/t/${tenantId}/settings/models`),
-      );
-      await localModelsLoaded;
+      let initialPillText = "";
+      let initialPillTitle: string | null = null;
+      const expectedPillTitle = `${expectedModelLabel} · Thinking: Extra`;
 
-      expect(localModelsGetCount).toBeGreaterThanOrEqual(1);
-      await expect(
-        page.getByText(ABSENT_MODEL_DISPLAY_NAME, { exact: true }),
-      ).toBeVisible();
-      expect(
-        await page.evaluate(
-          () =>
-            (window as unknown as Record<string, unknown>)
-              .__modXpage01SpaAlive === true,
-        ),
-      ).toBe(true);
-    });
+      await test.step("Open the non-Pi Agent direct Room and record the baseline model pill", async () => {
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          directRoomPath,
+          {
+            requirePolicy: true,
+            settleObservedRequests,
+            waitForReady: () => waitForComposerPrivacyShield(page),
+          },
+          () => page.goto(directRoomPath),
+        );
+        await expect(
+          page.getByRole("textbox", { name: "Message Room", exact: true }),
+        ).toBeVisible();
 
-    await test.step("Navigate back via SPA UI to the non-Pi Agent direct Room and verify all four surfaces remain uncontaminated", async () => {
-      await page
-        .getByRole("navigation", { name: "Primary navigation", exact: true })
-        .getByRole("link", { name: "Messages", exact: true })
-        .click();
-      await expect(page).toHaveURL(new RegExp(`/t/${tenantId}/rooms/`));
+        const pill = page.locator(".agent-model-switch-trigger");
+        await expect(pill).toBeVisible();
+        await expect(
+          pill.locator(".agent-model-switch-trigger-label"),
+        ).toHaveText(expectedModelLabel);
+        await expect(
+          pill.locator(".agent-model-switch-trigger-effort"),
+        ).toHaveCount(0);
 
-      if (new URL(page.url()).pathname !== directRoomPath) {
-        const directRoomLink = page.locator(`a[href="${directRoomPath}"]`);
-        await expect(directRoomLink.first()).toBeVisible();
-        await directRoomLink.first().click();
-      }
-      await expect(page).toHaveURL(new RegExp(`${directRoomPath}$`));
-      await expect(
-        page.getByRole("textbox", { name: "Message Room", exact: true }),
-      ).toBeVisible();
-      expect(
-        await page.evaluate(
-          () =>
-            (window as unknown as Record<string, unknown>)
-              .__modXpage01SpaAlive === true,
-        ),
-      ).toBe(true);
+        initialPillText = normalizeWhitespace(await pill.textContent());
+        initialPillTitle = await pill.getAttribute("title");
+        expect(initialPillText).toBe(expectedModelLabel);
+        expect(initialPillText).not.toContain(ABSENT_MODEL_DISPLAY_NAME);
+        expect(initialPillTitle).toBe(expectedPillTitle);
+        await expect(pill).toHaveAttribute("aria-label", expectedPillTitle);
+        expect(localModelsGetCount).toBe(0);
 
-      // Composer model switcher pill visible text matches the pre-Models baseline.
-      const pill = page.locator(".agent-model-switch-trigger");
-      await expect(pill).toBeVisible();
-      await expect(
-        pill.locator(".agent-model-switch-trigger-label"),
-      ).toHaveText(expectedModelLabel);
-      await expect(
-        pill.locator(".agent-model-switch-trigger-effort"),
-      ).toHaveCount(0);
-      const returnedPillText = normalizeWhitespace(await pill.textContent());
-      expect(returnedPillText).toBe(initialPillText);
-      expect(returnedPillText).not.toContain(ABSENT_MODEL_DISPLAY_NAME);
-
-      // Composer model switcher pill tooltip and aria-label match the pre-Models baseline with no local-model leak.
-      const returnedPillTitle = await pill.getAttribute("title");
-      expect(returnedPillTitle).toBe(initialPillTitle);
-      expect(returnedPillTitle ?? "").not.toContain(ABSENT_MODEL_DISPLAY_NAME);
-      expect(returnedPillTitle ?? "").not.toContain(ABSENT_MODEL_QUANT);
-      await expect(pill).toHaveAttribute("aria-label", expectedPillTitle);
-
-      // Runtime settings dialog shows the non-Pi Agent's real runtime and model.
-      await pill.click();
-      const dialog = page.getByRole("dialog", {
-        name: "Runtime settings",
-        exact: true,
+        // Stamp window state to prove every subsequent route change stays inside
+        // one SPA session with the same in-memory QueryClient cache.
+        await page.evaluate(() => {
+          (window as unknown as Record<string, unknown>).__modXpage01SpaAlive =
+            true;
+        });
       });
-      await expect(dialog).toBeVisible();
-      await expect(
-        dialog.getByRole("combobox", { name: "Agent runtime", exact: true }),
-      ).toContainText("Codex");
-      await expect(
-        dialog.getByRole("combobox", { name: "Agent model", exact: true }),
-      ).toContainText(expectedModelLabel);
-      await expect(
-        dialog.getByRole("combobox", {
-          name: "Agent thinking depth",
-          exact: true,
-        }),
-      ).toContainText("Extra");
-      await expect(dialog).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
-      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-      await expect(dialog).toHaveCount(0);
 
-      // Agent profile (actor-profile.tsx -> useResolvedAgentModelLabel)
-      // renders the non-Pi Agent's real model without local-model leak.
-      const agentInfoPanel = page.getByTestId("panel-tab-agent-info");
-      if (!(await agentInfoPanel.isVisible())) {
+      await test.step("Navigate via SPA UI to Settings Models and warm localModelsQueryKey with absent-first catalog", async () => {
         await page
-          .getByRole("button", { name: "Open @official details", exact: true })
+          .getByRole("button", { name: "Account menu", exact: true })
           .click();
-      }
-      await expect(agentInfoPanel).toBeVisible();
-      await expect(agentInfoPanel).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
-      await agentInfoPanel
-        .getByRole("tab", { name: "Details", exact: true })
-        .click();
-      await agentInfoPanel
-        .getByRole("button", { name: "Model & Runtime", exact: true })
-        .click();
-      const runtimeConfig = agentInfoPanel.locator(
-        'section[aria-label="Runtime configuration"]',
-      );
-      await expect(runtimeConfig).toBeAttached();
-      await expect(runtimeConfig).toContainText("Codex");
-      await expect(runtimeConfig).toContainText(
-        `${expectedModelLabel} · Extra`,
-      );
-      await expect(runtimeConfig).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
-      await expect(agentInfoPanel).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
-    });
+        await page
+          .getByRole("menuitem", { name: "Settings", exact: true })
+          .click();
+        await expect(page).toHaveURL(
+          new RegExp(`/t/${tenantId}/settings/general$`),
+        );
 
-    expect(pageErrors).toEqual([]);
-    await checkConsole();
-  } finally {
-    await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
-    if (originalRuntime !== undefined && patchedRevision !== undefined) {
-      await page.request
-        .patch(`/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`, {
-          data: {
-            expected_configuration_revision: patchedRevision,
-            runtime: originalRuntime,
+        await runAndAwaitResponse(
+          page,
+          (response) =>
+            response.request().method() === "GET" &&
+            response.status() === 200 &&
+            new URL(response.url()).pathname ===
+              `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
+          async () => {
+            await page
+              .getByRole("navigation", {
+                name: "Settings sections",
+                exact: true,
+              })
+              .getByRole("link", { name: "Models", exact: true })
+              .click();
+            await expect(page).toHaveURL(
+              new RegExp(`/t/${tenantId}/settings/models`),
+            );
           },
-        })
-        .catch(() => undefined);
-    }
-  }
+          {
+            description: `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
+          },
+        );
+
+        expect(localModelsGetCount).toBeGreaterThanOrEqual(1);
+        await expect(
+          page.getByText(ABSENT_MODEL_DISPLAY_NAME, { exact: true }),
+        ).toBeVisible();
+        expect(
+          await page.evaluate(
+            () =>
+              (window as unknown as Record<string, unknown>)
+                .__modXpage01SpaAlive === true,
+          ),
+        ).toBe(true);
+      });
+
+      await test.step("Navigate back via SPA UI to the non-Pi Agent direct Room and verify all four surfaces remain uncontaminated", async () => {
+        await page
+          .getByRole("navigation", { name: "Primary navigation", exact: true })
+          .getByRole("link", { name: "Messages", exact: true })
+          .click();
+        await expect(page).toHaveURL(new RegExp(`/t/${tenantId}/rooms/`));
+
+        if (new URL(page.url()).pathname !== directRoomPath) {
+          const directRoomLink = page.locator(`a[href="${directRoomPath}"]`);
+          await expect(directRoomLink.first()).toBeVisible();
+          await directRoomLink.first().click();
+        }
+        await expect(page).toHaveURL(new RegExp(`${directRoomPath}$`));
+        await expect(
+          page.getByRole("textbox", { name: "Message Room", exact: true }),
+        ).toBeVisible();
+        expect(
+          await page.evaluate(
+            () =>
+              (window as unknown as Record<string, unknown>)
+                .__modXpage01SpaAlive === true,
+          ),
+        ).toBe(true);
+
+        // Composer model switcher pill visible text matches the pre-Models baseline.
+        const pill = page.locator(".agent-model-switch-trigger");
+        await expect(pill).toBeVisible();
+        await expect(
+          pill.locator(".agent-model-switch-trigger-label"),
+        ).toHaveText(expectedModelLabel);
+        await expect(
+          pill.locator(".agent-model-switch-trigger-effort"),
+        ).toHaveCount(0);
+        const returnedPillText = normalizeWhitespace(await pill.textContent());
+        expect(returnedPillText).toBe(initialPillText);
+        expect(returnedPillText).not.toContain(ABSENT_MODEL_DISPLAY_NAME);
+
+        // Composer model switcher pill tooltip and aria-label match the pre-Models baseline with no local-model leak.
+        const returnedPillTitle = await pill.getAttribute("title");
+        expect(returnedPillTitle).toBe(initialPillTitle);
+        expect(returnedPillTitle ?? "").not.toContain(
+          ABSENT_MODEL_DISPLAY_NAME,
+        );
+        expect(returnedPillTitle ?? "").not.toContain(ABSENT_MODEL_QUANT);
+        await expect(pill).toHaveAttribute("aria-label", expectedPillTitle);
+
+        // Runtime settings dialog shows the non-Pi Agent's real runtime and model.
+        await pill.click();
+        const dialog = page.getByRole("dialog", {
+          name: "Runtime settings",
+          exact: true,
+        });
+        await expect(dialog).toBeVisible();
+        await expect(
+          dialog.getByRole("combobox", { name: "Agent runtime", exact: true }),
+        ).toContainText("Codex");
+        await expect(
+          dialog.getByRole("combobox", { name: "Agent model", exact: true }),
+        ).toContainText(expectedModelLabel);
+        await expect(
+          dialog.getByRole("combobox", {
+            name: "Agent thinking depth",
+            exact: true,
+          }),
+        ).toContainText("Extra");
+        await expect(dialog).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
+        await dialog
+          .getByRole("button", { name: "Cancel", exact: true })
+          .click();
+        await expect(dialog).toHaveCount(0);
+
+        // Agent profile (actor-profile.tsx -> useResolvedAgentModelLabel)
+        // renders the non-Pi Agent's real model without local-model leak.
+        const agentInfoPanel = page.getByTestId("panel-tab-agent-info");
+        if (!(await agentInfoPanel.isVisible())) {
+          await page
+            .getByRole("button", {
+              name: "Open @official details",
+              exact: true,
+            })
+            .click();
+        }
+        await expect(agentInfoPanel).toBeVisible();
+        await expect(agentInfoPanel).not.toContainText(
+          ABSENT_MODEL_DISPLAY_NAME,
+        );
+        await agentInfoPanel
+          .getByRole("tab", { name: "Details", exact: true })
+          .click();
+        await agentInfoPanel
+          .getByRole("button", { name: "Model & Runtime", exact: true })
+          .click();
+        const runtimeConfig = agentInfoPanel.locator(
+          'section[aria-label="Runtime configuration"]',
+        );
+        await expect(runtimeConfig).toBeAttached();
+        await expect(runtimeConfig).toContainText("Codex");
+        await expect(runtimeConfig).toContainText(
+          `${expectedModelLabel} · Extra`,
+        );
+        await expect(runtimeConfig).not.toContainText(
+          ABSENT_MODEL_DISPLAY_NAME,
+        );
+        await expect(agentInfoPanel).not.toContainText(
+          ABSENT_MODEL_DISPLAY_NAME,
+        );
+      });
+    },
+  );
 });

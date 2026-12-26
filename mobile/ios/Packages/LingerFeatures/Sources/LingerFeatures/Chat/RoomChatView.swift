@@ -738,10 +738,24 @@ public struct RoomChatView: View {
                 }
 
                 Button {
-                    guard let workspace, workspace === store.currentWorkspace else { return }
-                    contextTelemetryWorkspace = workspace
+                    store.toggleInterfaceMode()
                 } label: {
-                    Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
+                    Label(
+                        TownL10n.string(
+                            store.layoutPolicy.isEveryday ? "mode_switch_to_engineering" : "mode_switch_to_everyday",
+                            language: language
+                        ),
+                        systemImage: store.layoutPolicy.isEveryday ? "wrench.and.screwdriver" : "sparkles"
+                    )
+                }
+
+                if store.layoutPolicy.showContextTelemetryMenu {
+                    Button {
+                        guard let workspace, workspace === store.currentWorkspace else { return }
+                        contextTelemetryWorkspace = workspace
+                    } label: {
+                        Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
+                    }
                 }
 
                 if store.experimentalFeaturesSession.isEffectiveEnabled(.localJury, simpleMode: store.isSimpleMode) || store.core.demoMode {

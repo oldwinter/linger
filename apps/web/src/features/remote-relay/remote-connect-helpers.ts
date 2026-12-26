@@ -11,6 +11,7 @@ import {
   type RouteTier,
 } from "./relay-mux-client";
 import { remoteRelayMessages as m } from "./remote-relay.messages";
+import { virtualLanDirectLingerxMessages as vl } from "./virtual-lan-direct-lingerx.messages";
 
 export type TenantList = components["schemas"]["TenantList"];
 export type Tenant = components["schemas"]["Tenant"];
@@ -119,9 +120,20 @@ export function formatSafeRoomCursor(rawCursor: number | undefined): number {
 }
 
 export function routeTierLabel(tier: RouteTier, t: Translate): string {
-  if (tier === "lan") return t(m.routeTierLan);
-  if (tier === "tailscale") return t(m.routeTierTailscale);
-  return t(m.routeTierRelay);
+  switch (tier) {
+    case "lan":
+      return t(vl.routeTierLan);
+    case "tailscale":
+      return t(vl.routeTierTailscale);
+    case "vpn":
+      return t(vl.routeTierVpn);
+    case "relay":
+      return t(vl.routeTierRelay);
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
 }
 
 export function classifyConnectionError(error: unknown, t: Translate): string {

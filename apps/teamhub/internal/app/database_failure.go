@@ -1,7 +1,6 @@
 package app
 
 import (
-	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,8 +11,7 @@ import (
 )
 
 func databaseFailureCode(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := safeErrorAs[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "53100":
 			return "DATABASE_DISK_FULL"
@@ -22,8 +20,7 @@ func databaseFailureCode(err error) string {
 		}
 		return ""
 	}
-	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) || errors.Is(err, pgconn.ErrConnClosed) {
+	if _, ok := safeErrorAs[*pgconn.ConnectError](err); ok || safeErrorIs(err, pgconn.ErrConnClosed) {
 		return "DATABASE_UNAVAILABLE"
 	}
 	return ""
