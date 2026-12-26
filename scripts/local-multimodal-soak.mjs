@@ -196,6 +196,19 @@ function inside(root, file) {
   );
 }
 
+function pathKey(filePath, platform = process.platform) {
+  return platform === "darwin" || platform === "win32"
+    ? filePath.toLowerCase()
+    : filePath;
+}
+
+export function ledgerPathsOverlap(pathA, pathB, platform = process.platform) {
+  if (!pathA || !pathB) return false;
+  const keyA = pathKey(pathA, platform);
+  const keyB = pathKey(pathB, platform);
+  return inside(keyA, keyB) || inside(keyB, keyA);
+}
+
 async function ledgerEntry(file) {
   try {
     return await lstat(file);
@@ -1674,6 +1687,14 @@ export async function runChatProbe(
   }
 }
 
+const transportNames = new Set([
+  "TimeoutError",
+  "NetworkError",
+  "AbortError",
+  "HTTPParserError",
+  "HeadersOverflowError",
+]);
+
 const transportCodes = new Set([
   "ERR_STREAM_PREMATURE_CLOSE",
   "ECONNREFUSED",
@@ -1690,20 +1711,44 @@ const transportCodes = new Set([
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_HEADERS_OVERFLOW",
+  "UND_ERR_TRAILERS_OVERFLOW",
   "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+  "UND_ERR_RES_EXCEEDED_MAX_SIZE",
+  "UND_ERR_RESPONSE_STATUS_CODE",
+  "UND_ERR_DESTROYED",
+  "UND_ERR_CLOSED",
   "Z_DATA_ERROR",
   "Z_BUF_ERROR",
+  "Z_NEED_DICT",
+  "Z_STREAM_ERROR",
+  "Z_VERSION_ERROR",
 ]);
 
+function isDecompressionWireCode(code) {
+  if (typeof code !== "string") return false;
+  if (code.startsWith("ZSTD_error_")) return true;
+  // Node's Brotli decoder formats corrupt-stream libbrotli errors as
+  // ERR__ERROR_FORMAT_* (and ERR__ERROR_DICTIONARY_NOT_SET). Keep caller
+  // argument errors (ERR_BROTLI_INVALID_PARAM, ERR__ERROR_INVALID_ARGUMENTS)
+  // outside this allowlist so programming bugs still propagate.
+  return (
+    code.startsWith("ERR__ERROR_FORMAT_") ||
+    code === "ERR__ERROR_DICTIONARY_NOT_SET"
+  );
+}
+
+// Classify network, undici wire, and response-decompression errors as failed
+// exchanges counted against the 2% error budget. Keep programming bugs (e.g.
+// UND_ERR_INVALID_ARG, ERR_BROTLI_INVALID_PARAM, plain TypeError,
+// ReferenceError, RangeError, mixed-bug AggregateError) and HTTP redirect
+// refusals (`redirect: "error"`, an intentional fail-closed security abort
+// against off-loopback corpus exfiltration) propagating.
 function isTransportError(err, depth = 0) {
   if (!err || depth > 3) return false;
-  if (
-    ["TimeoutError", "NetworkError", "AbortError", "HTTPParserError"].includes(
-      err.name,
-    )
-  )
+  if (transportNames.has(err.name)) return true;
+  if (transportCodes.has(err.code) || isDecompressionWireCode(err.code))
     return true;
-  if (transportCodes.has(err.code)) return true;
   if (
     Array.isArray(err.errors) &&
     err.errors.length > 0 &&
@@ -1714,7 +1759,9 @@ function isTransportError(err, depth = 0) {
 }
 
 // Count failed exchanges in the same denominator as HTTP failures. Keep
-// deadlines with probeUntil and let construction and scoring errors surface.
+// deadlines with probeUntil, keep HTTP redirect refusal (`redirect: "error"`)
+// as an intentional fail-closed security abort against off-loopback
+// exfiltration, and let construction and scoring errors surface.
 async function fetchSample(started, url, init, reader = "json") {
   let response;
   try {
@@ -2016,15 +2063,12 @@ export function formatMarkdownLedger(report) {
 /** Runs the full local multimodal soak benchmark in mock or live mode. */
 export async function runMultimodalSoak(opts, deps = {}) {
   // Check both paths before discovery or startup. Nothing is reserved here.
+  const platform = deps.platform ?? process.platform;
   const jsonPath =
     opts.jsonOut && (await ledgerDestination(opts.jsonOut, false));
   const markdownPath =
     opts.markdownOut && (await ledgerDestination(opts.markdownOut, false));
-  if (
-    jsonPath &&
-    markdownPath &&
-    (inside(jsonPath, markdownPath) || inside(markdownPath, jsonPath))
-  )
+  if (ledgerPathsOverlap(jsonPath, markdownPath, platform))
     throw new Error("Ledger outputs must use distinct, non-overlapping paths");
 
   const sampleTree = deps.sampleProcessTree ?? sampleProcessTreeMetrics;

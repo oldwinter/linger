@@ -85,9 +85,11 @@ The gateway at `de676857539f` accepts multipart transcription uploads with
 register `/v1/ocr`. The harness skips OCR unless `/v1/models` advertises
 `linger.capabilities.ocr: true` for the model, even with an explicit override.
 A five-route live run requires that support.
-All local clients reject redirects. Labeled inputs share a 64 MiB retained
-sample budget. Repeated entries count separately. ASR and TTS require
-PCM or float WAVE with complete, nonempty aligned data.
+All local clients use `redirect: "error"` and treat HTTP redirect refusal as an
+intentional fail-closed security abort (rather than a budgeted transport error)
+so labeled corpus inputs cannot be exfiltrated off loopback. Labeled inputs
+share a 64 MiB retained sample budget. Repeated entries count separately. ASR
+and TTS require PCM or float WAVE with complete, nonempty aligned data.
 
 Run against a dedicated non-production Local Computer Daemon Unified Gateway loopback
 endpoint (never point at a production `/Applications/LingerX.app` instance). Pass

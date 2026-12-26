@@ -23,6 +23,7 @@ import {
   computeWER,
   evaluateHardwareFitFeedback,
   isCurrentWorkerResponse,
+  ledgerPathsOverlap,
   loadLabeledCorpus,
   parseArgs,
   runMultimodalSoak,
@@ -837,6 +838,53 @@ describe("soak preflight", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects case-colliding ledger outputs during preflight on case-insensitive platforms", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "soak-case-preflight-"));
+    const lower = path.join(dir, "report.json");
+    const upper = path.join(dir, "REPORT.json");
+    const nestedLower = path.join(dir, "nested", "report.json");
+    const parentUpper = path.join(dir, "NESTED");
+    const sibling = path.join(dir, "ledger.md");
+
+    for (const platform of ["darwin", "win32"] as const) {
+      expect(ledgerPathsOverlap(lower, upper, platform)).toBe(true);
+      expect(ledgerPathsOverlap(nestedLower, parentUpper, platform)).toBe(true);
+      expect(ledgerPathsOverlap(lower, sibling, platform)).toBe(false);
+    }
+    expect(ledgerPathsOverlap(lower, upper, "linux")).toBe(false);
+    expect(ledgerPathsOverlap(nestedLower, parentUpper, "linux")).toBe(false);
+
+    const opts = parseArgs(["--gateway-url", "http://127.0.0.1:8000"]);
+    const request = vi.fn(async () => {
+      throw new Error("Unexpected discovery");
+    });
+    vi.stubGlobal("fetch", request);
+    const sampleVmStat = vi.fn(() => null);
+    try {
+      for (const platform of ["darwin", "win32"] as const) {
+        await expect(
+          runMultimodalSoak(
+            { ...opts, jsonOut: lower, markdownOut: upper },
+            { sampleVmStat, platform },
+          ),
+        ).rejects.toThrow(/distinct/);
+      }
+      expect(request).not.toHaveBeenCalled();
+      expect(sampleVmStat).not.toHaveBeenCalled();
+
+      await expect(
+        runMultimodalSoak(
+          { ...opts, jsonOut: lower, markdownOut: upper },
+          { sampleVmStat, platform: "linux" },
+        ),
+      ).rejects.toThrow(/Unexpected discovery/);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("soak probe error budget", () => {
@@ -972,6 +1020,334 @@ describe("soak probe error budget", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("classifies undici overflow/wire and decompression codes while propagating programming bugs", async () => {
+    const wireErrors = [
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("headers overflow"), {
+          name: "HeadersOverflowError",
+          code: "UND_ERR_HEADERS_OVERFLOW",
+        }),
+      }),
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("headers overflow by name"), {
+          name: "HeadersOverflowError",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("trailers overflow"), {
+          code: "UND_ERR_TRAILERS_OVERFLOW",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("max size"), {
+          code: "UND_ERR_RES_EXCEEDED_MAX_SIZE",
+        }),
+      }),
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("status code"), {
+          code: "UND_ERR_RESPONSE_STATUS_CODE",
+        }),
+      }),
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("client destroyed"), {
+          code: "UND_ERR_DESTROYED",
+        }),
+      }),
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("client closed"), {
+          code: "UND_ERR_CLOSED",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("zstd prefix"), {
+          code: "ZSTD_error_prefix_unknown",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("zstd corrupt"), {
+          code: "ZSTD_error_corruption_detected",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("need dict"), { code: "Z_NEED_DICT" }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("stream error"), {
+          code: "Z_STREAM_ERROR",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("version error"), {
+          code: "Z_VERSION_ERROR",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("brotli format"), {
+          code: "ERR__ERROR_FORMAT_PADDING_2",
+        }),
+      }),
+      new TypeError("terminated", {
+        cause: Object.assign(new Error("brotli dict"), {
+          code: "ERR__ERROR_DICTIONARY_NOT_SET",
+        }),
+      }),
+    ];
+    const programmingErrors = [
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("invalid arg"), {
+          code: "UND_ERR_INVALID_ARG",
+        }),
+      }),
+      Object.assign(new RangeError("bad brotli param"), {
+        code: "ERR_BROTLI_INVALID_PARAM",
+      }),
+      Object.assign(new RangeError("bad zstd param"), {
+        code: "ERR_ZSTD_INVALID_PARAM",
+      }),
+      Object.assign(new Error("bad brotli args"), {
+        code: "ERR__ERROR_INVALID_ARGUMENTS",
+      }),
+      new TypeError("plain type error"),
+      new ReferenceError("missing ref"),
+      new RangeError("out of range"),
+      new TypeError("fetch failed", {
+        cause: new AggregateError([
+          Object.assign(new Error("v4"), { code: "ECONNREFUSED" }),
+          new ReferenceError("mixed bug"),
+        ]),
+      }),
+    ];
+    const probe = () =>
+      runAsrProbe(
+        "http://127.0.0.1:8000",
+        "",
+        "asr",
+        buildMinimalWavBuffer(),
+        "sample.wav",
+        0,
+        null,
+        false,
+      );
+    for (const err of wireErrors) {
+      vi.stubGlobal("fetch", async () => {
+        throw err;
+      });
+      try {
+        expect(await probe()).toMatchObject({ ok: false, wer: null });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+    for (const err of programmingErrors) {
+      vi.stubGlobal("fetch", async () => {
+        throw err;
+      });
+      try {
+        await expect(probe()).rejects.toBe(err);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("handles real loopback header overflow, corrupt zstd/br bodies in budget, and aborts fail-closed on redirects", async () => {
+    let mode:
+      | "big-header"
+      | "big-trailer"
+      | "zstd"
+      | "br"
+      | "redirect"
+      | "rotate" = "big-header";
+    let rotateIdx = 0;
+    const srv = createServer(async (req, res) => {
+      for await (const _chunk of req) {
+        // Drain request body before replying.
+      }
+      if (req.url === "/v1/models" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "funasr-nano",
+                object: "model",
+                linger: {
+                  kind: "audio_transcription",
+                  capabilities: { audio_transcription: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      const active =
+        mode === "rotate"
+          ? (["big-header", "zstd", "br"] as const)[rotateIdx++ % 3]
+          : mode;
+      if (active === "big-header") {
+        res.socket?.write(
+          `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`,
+        );
+        res.socket?.end();
+        return;
+      }
+      if (active === "big-trailer") {
+        res.socket?.write(
+          `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Big: ${"a".repeat(40_000)}\r\n\r\n`,
+        );
+        res.socket?.end();
+        return;
+      }
+      if (active === "zstd") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+        });
+        res.end(Buffer.from("not-valid-zstd-payload"));
+        return;
+      }
+      if (active === "br") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Encoding": "br",
+        });
+        res.end(Buffer.from("not-valid-brotli-payload-xyz-1234567890"));
+        return;
+      }
+      res.writeHead(302, { Location: "http://127.0.0.1:1/exfil" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP loopback address");
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const dir = await mkdtemp(path.join(os.tmpdir(), "soak-loopback-wire-"));
+    const probe = () =>
+      runAsrProbe(
+        baseUrl,
+        "",
+        "funasr-nano",
+        buildMinimalWavBuffer(),
+        "sample.wav",
+        0,
+        null,
+        false,
+      );
+    try {
+      const expectedWireErrors = [
+        {
+          wireMode: "big-header" as const,
+          assertCause: (cause: unknown) =>
+            expect(cause).toMatchObject({
+              name: "HeadersOverflowError",
+              code: "UND_ERR_HEADERS_OVERFLOW",
+            }),
+        },
+        {
+          wireMode: "big-trailer" as const,
+          assertCause: (cause: unknown) =>
+            expect(cause).toMatchObject({
+              name: "HeadersOverflowError",
+              code: "UND_ERR_HEADERS_OVERFLOW",
+            }),
+        },
+        {
+          wireMode: "zstd" as const,
+          assertCause: (cause: unknown) =>
+            expect(cause).toMatchObject({
+              code: "ZSTD_error_prefix_unknown",
+            }),
+        },
+        {
+          wireMode: "br" as const,
+          assertCause: (cause: unknown) =>
+            expect(cause).toMatchObject({
+              code: expect.stringMatching(/^ERR__ERROR_FORMAT_/u),
+            }),
+        },
+      ];
+      for (const { wireMode, assertCause } of expectedWireErrors) {
+        mode = wireMode;
+        let rawErr: unknown;
+        try {
+          const resp = await fetch(`${baseUrl}/v1/audio/transcriptions`, {
+            method: "POST",
+            redirect: "error",
+          });
+          await resp.text();
+        } catch (err) {
+          rawErr = err;
+        }
+        expect(rawErr).toBeInstanceOf(TypeError);
+        assertCause(rawErr instanceof Error ? rawErr.cause : undefined);
+        expect(await probe()).toMatchObject({ ok: false, wer: null });
+      }
+
+      // Live soak counts real wire/decompression faults against the 2% budget
+      // and still writes its ledger rather than aborting uncaught.
+      mode = "rotate";
+      const jsonOut = path.join(dir, "wire-report.json");
+      const opts = parseArgs([
+        "--mode",
+        "live",
+        "--gateway-url",
+        baseUrl,
+        "--duration-sec",
+        "0.4",
+        "--json-out",
+        jsonOut,
+      ]);
+      const { report } = await runMultimodalSoak(opts, {
+        sampleVmStat: () => null,
+      });
+      expect(report.metrics.asr.total).toBeGreaterThanOrEqual(3);
+      expect(report.metrics.asr.ok).toBe(0);
+      expect(report.gates.asr).toBe("fail");
+      expect(report.verdict).toBe("FAIL");
+      expect(JSON.parse(await readFile(jsonOut, "utf8")).verdict).toBe("FAIL");
+
+      // HTTP redirect refusal remains an intentional fail-closed security abort.
+      mode = "redirect";
+      let redirectErr: unknown;
+      try {
+        await probe();
+      } catch (err) {
+        redirectErr = err;
+      }
+      expect(redirectErr).toBeInstanceOf(TypeError);
+      expect(
+        redirectErr instanceof Error ? redirectErr.cause : undefined,
+      ).toMatchObject({ message: expect.stringMatching(/redirect/i) });
+      const redirectOut = path.join(dir, "redirect-report.json");
+      await expect(
+        runMultimodalSoak(
+          parseArgs([
+            "--mode",
+            "live",
+            "--gateway-url",
+            baseUrl,
+            "--duration-sec",
+            "0.25",
+            "--json-out",
+            redirectOut,
+          ]),
+          { sampleVmStat: () => null },
+        ),
+      ).rejects.toThrow(/fetch failed|redirect/i);
+      await expect(readFile(redirectOut)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it("propagates programming errors and caller cancellation", async () => {
     const controller = new AbortController();
