@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import path from "node:path";
+import { queryObjects } from "node:v8";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -2377,6 +2378,48 @@ describe("DockVisibilityLingerxModule", () => {
       if (lifecycleEnd === "prepareQuit") {
         await h3.host.stop("quit");
       }
+    }
+  });
+
+  it("releases timed-out restore requests while native Dock shows remain unsettled", async () => {
+    vi.useFakeTimers();
+    const h = createTestHost({
+      platform: "darwin",
+      dock: {
+        hide: () => {},
+        isVisible: () => false,
+        show: () => new Promise<void>(() => {}),
+      },
+      checkTrayAvailable: () => true,
+      isTrayAvailableSync: () => true,
+      isNoFocus: () => false,
+      trayHealthIntervalMs: 0,
+      dockShowTimeoutMs: 10,
+    });
+    await h.host.start();
+    // queryObjects collects before counting. Only the returned promise owns
+    // its marker, and the fake Dock retains neither the show nor its resolver.
+    class RestoreMarker {}
+    function startRestore() {
+      const pending = h.dockVisibility.restoreDock("window_show");
+      void Object.defineProperty(pending, "marker", {
+        value: new RestoreMarker(),
+      });
+    }
+    try {
+      startRestore();
+      expect(queryObjects(RestoreMarker, { format: "count" })).toBe(1);
+      vi.advanceTimersByTime(10);
+      for (let i = 1; i < 20; i++) {
+        startRestore();
+        vi.advanceTimersByTime(10);
+      }
+      expect(
+        h.logs.filter((entry) => entry.event === "dock_visibility.show_failed"),
+      ).toHaveLength(20);
+      expect(queryObjects(RestoreMarker, { format: "count" })).toBe(0);
+    } finally {
+      await h.host.stop("quit");
     }
   });
 
