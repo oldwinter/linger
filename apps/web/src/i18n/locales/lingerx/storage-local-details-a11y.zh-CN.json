@@ -1,0 +1,8 @@
+{
+  "storageLocalDetailsA11y": {
+    "openFolderFor": "打开「{title}」文件夹",
+    "manageModelsFor": "前往模型管理（{title}）",
+    "unknownContextSimple": "其他助手目录",
+    "unknownContextExpert": "其他助手目录"
+  }
+}

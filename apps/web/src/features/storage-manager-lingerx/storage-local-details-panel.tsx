@@ -18,6 +18,7 @@ import {
   type DesktopStorageDirectoryEntry,
   type DesktopStorageSummary,
 } from "./storage-manager-client";
+import { storageLocalDetailsA11yMessages as a11y } from "./storage-local-details-a11y.messages";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface StorageLocalDetailsPanelProps {
@@ -100,7 +101,9 @@ export function StorageLocalDetailsPanel({
           ? t(m.dirBrowserProfilesSimple)
           : t(m.dirBrowserProfilesExpert);
       default:
-        return simple ? t(m.dirContextViewsSimple) : key;
+        return simple
+          ? t(a11y.unknownContextSimple)
+          : t(a11y.unknownContextExpert);
     }
   }
 
@@ -282,6 +285,9 @@ export function StorageLocalDetailsPanel({
                 <div className="flex shrink-0 items-center gap-2">
                   {isModelRow ? (
                     <Link
+                      aria-label={t(a11y.manageModelsFor, {
+                        title: entryTitle(entry.key),
+                      })}
                       className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
                       to={modelsHref}
                     >
@@ -293,6 +299,9 @@ export function StorageLocalDetailsPanel({
                   entry.openFolderTarget &&
                   entry.exists ? (
                     <Button
+                      aria-label={t(a11y.openFolderFor, {
+                        title: entryTitle(entry.key),
+                      })}
                       data-testid={`storage-open-folder-${entry.openFolderTarget}`}
                       loading={openingTarget === entry.openFolderTarget}
                       onClick={() => void onOpenFolder(entry.openFolderTarget!)}
@@ -348,7 +357,7 @@ export function StorageLocalDetailsPanel({
                     {ctxItem.label}
                   </span>
                   <span className="truncate font-mono text-[11px] text-muted-foreground">
-                    {ctxItem.category}
+                    {entryTitle(ctxItem.category)}
                   </span>
                 </div>
                 <span className="shrink-0 font-medium text-foreground tabular-nums">
