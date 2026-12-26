@@ -720,6 +720,8 @@ export function useResultSections({
         );
         const visibleNavigation = navigation.filter(
           (command) =>
+            (!interfaceModeContext?.simple ||
+              isSearchPlaceVisibleInSimpleMode(command.id)) &&
             labs.isJumpPlaceVisible(command.id) &&
             coreModules.isSearchCommandVisible(command.id) &&
             (!command.experimentalFeatureId ||

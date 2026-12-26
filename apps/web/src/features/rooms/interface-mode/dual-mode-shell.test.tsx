@@ -713,6 +713,7 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
   it("hides Engineering-only studio and connectors places from Cmd+K Everyday Mode search", () => {
     expect(isSearchPlaceVisibleInSimpleMode("studio")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("connectors")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("services")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("library")).toBe(true);
   });
 });

@@ -102,8 +102,12 @@ export const EVERYDAY_SETTINGS_ALLOWED_SEGMENTS: ReadonlySet<string> = new Set([
 
 export function isEngineeringOnlySettingsSegment(
   segment: string | undefined,
+  tab?: string | null,
 ): boolean {
   if (!segment) return false;
+  if (segment === "system" || segment === "resources") {
+    return tab === "network" || tab === "hardware" || tab === "usage";
+  }
   return !EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has(segment);
 }
 

@@ -250,10 +250,6 @@ export function SystemMonitorPage({
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams, setSearchParams] = useSearchParams();
 
-  if (!layoutPolicy.showSystemEngineeringTabs) {
-    return <EverydayPrivacyStoragePage tenantId={tenantId} />;
-  }
-
   const tabParam = searchParams.get("tab");
   const activeSurfaceTab: SystemMonitorSurfaceTab =
     tabParam === "storage"
@@ -267,6 +263,14 @@ export function SystemMonitorPage({
             : tabParam === "hardware"
               ? "hardware"
               : defaultTab;
+  // Both the critical-memory alert and the legacy alias link here. The
+  // resource manager already provides its own Everyday summary.
+  if (
+    !layoutPolicy.showSystemEngineeringTabs &&
+    activeSurfaceTab !== "resources"
+  ) {
+    return <EverydayPrivacyStoragePage tenantId={tenantId} />;
+  }
   const surfaceTabs: readonly SegmentedTab<SystemMonitorSurfaceTab>[] = [
     { id: "hardware", label: t(usageTelemetryMessages.tabHardwareMonitor) },
     { id: "resources", label: t(resourceManagerMessages.tabTitle) },
@@ -292,14 +296,16 @@ export function SystemMonitorPage({
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col pb-6">
-      <div className="mb-4 flex min-w-0 items-center justify-between gap-2 overflow-x-auto pb-0.5">
-        <SegmentedTabs
-          items={surfaceTabs}
-          label={t(usageTelemetryMessages.surfaceTabsAria)}
-          onChange={selectSurfaceTab}
-          value={activeSurfaceTab}
-        />
-      </div>
+      {layoutPolicy.showSystemEngineeringTabs ? (
+        <div className="mb-4 flex min-w-0 items-center justify-between gap-2 overflow-x-auto pb-0.5">
+          <SegmentedTabs
+            items={surfaceTabs}
+            label={t(usageTelemetryMessages.surfaceTabsAria)}
+            onChange={selectSurfaceTab}
+            value={activeSurfaceTab}
+          />
+        </div>
+      ) : null}
       {activeSurfaceTab === "resources" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" />}>
           <ResourceManagerTab tenantId={tenantId} />

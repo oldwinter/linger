@@ -1517,7 +1517,8 @@ function Library({
     setFitsOnly(readPersistedFitsOnly(computerId));
     setSelectedVariantByGroup({});
   }
-  const applyVisionFilter = selectedAngle === "chat_vision" && visionOnly;
+  const effectiveAngle = showModelEngineering ? selectedAngle : "all";
+  const applyVisionFilter = effectiveAngle === "chat_vision" && visionOnly;
   const activeFilterCriteria = {
     fitsOnly,
     visionOnly: applyVisionFilter,
@@ -2316,16 +2317,12 @@ function Library({
   const filteredBlockedGroups = fitsOnly
     ? []
     : blockedGroups.filter(matchesChatFilters);
-  const hasActiveChatFilter =
-    (selectedAngle === "chat_vision" && visionOnly) || fitsOnly;
+  const hasActiveChatFilter = applyVisionFilter || fitsOnly;
   const filteredSpotlightNode = hasActiveChatFilter
     ? sections.spotlight && matchesChatFilters(sections.spotlight)
       ? spotlightNode
       : null
     : spotlightNode;
-  const effectiveAngle: LocalModelAngle = showModelEngineering
-    ? selectedAngle
-    : "all";
   const showAllOverview = effectiveAngle === "all";
   const showChatList =
     effectiveAngle === "all" || effectiveAngle === "chat_vision";
@@ -2991,7 +2988,7 @@ function Library({
           {showChatList ? (
             <>
               {entries.length > 0 ? (
-                selectedAngle === "chat_vision" ? (
+                effectiveAngle === "chat_vision" ? (
                   <div className="mt-4 flex flex-wrap items-center gap-1.5 [&>[data-chat-vision-filter]]:mt-0">
                     <ChatVisionFilterBar
                       onChangeVisionOnly={setVisionOnly}
@@ -3030,8 +3027,7 @@ function Library({
                     setVisionOnly(false);
                   }}
                 />
-              ) : selectedAngle === "chat_vision" &&
-                visionOnly &&
+              ) : applyVisionFilter &&
                 filteredMyModels.length === 0 &&
                 !filteredSpotlightNode &&
                 filteredMarketGroups.length === 0 &&
