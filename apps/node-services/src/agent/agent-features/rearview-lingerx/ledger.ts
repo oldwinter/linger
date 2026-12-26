@@ -644,6 +644,8 @@ export class RearviewLedger {
   ): LingerWaypoint | undefined {
     const chain = this.#openChains.get(key);
     if (!chain) return undefined;
+    const pending = callId ? chain.pendingCalls.get(callId) : undefined;
+    if (pending !== undefined) return pending;
     const waypoint = toolToWaypoint(toolName);
     const normalizedCallId = callId || `anon_${chain.pendingCalls.size + 1}`;
     chain.pendingCalls.set(normalizedCallId, waypoint);

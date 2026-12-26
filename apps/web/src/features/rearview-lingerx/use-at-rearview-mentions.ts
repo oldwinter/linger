@@ -4,7 +4,6 @@ import type { NavigateFunction } from "react-router";
 import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import type { RoomDraftScope } from "@/features/rooms/room-drafts";
-import { replaceComposerToken } from "@/features/rooms/chat/message-composer-references";
 import type { MessageMentionQuery } from "@/features/rooms/chat/message-mentions";
 
 import {
@@ -186,7 +185,7 @@ export function useAtRearviewMentions({
   const isLoading =
     awaitingDebounce || Boolean(fetchKey && fetchState.key !== fetchKey);
   const visibleEntries =
-    parsedQuery.matched && desktopAvailable && fetchKey
+    fetchKey && fetchState.key === fetchKey
       ? fetchState.entries
       : EMPTY_ENTRIES;
 
@@ -200,17 +199,10 @@ export function useAtRearviewMentions({
   const selectEntry = useCallback(
     (entry: RearviewEntry) => {
       if (mentionQuery) {
-        const next = replaceComposerToken(
-          draft.bodyRef.current,
-          mentionQuery,
-          "",
-        );
-        const cleanedBody = next.body.replace(/\s{2,}/g, " ").trimStart();
-        draft.pendingCaretRef.current = Math.min(
-          next.cursor,
-          cleanedBody.length,
-        );
-        draft.updateBody(cleanedBody);
+        const { start, end } = mentionQuery;
+        const body = draft.bodyRef.current;
+        draft.pendingCaretRef.current = start;
+        draft.updateBody(body.slice(0, start) + body.slice(end));
       }
       setAttachedEntries((current) => {
         if (current.some((item) => item.i === entry.i)) return current;

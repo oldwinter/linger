@@ -1,7 +1,14 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -343,6 +350,37 @@ describe("RearviewLedgerCard", () => {
     });
   });
 
+  it("keeps pagination usable when a previous filter's page finishes late", async () => {
+    let finishPage!: (rows: readonly RearviewEntry[]) => void;
+    const pending = new Promise<readonly RearviewEntry[]>((resolve) => {
+      finishPage = resolve;
+    });
+    const client = createMockClient({
+      entries: async ({ filter, offset = 0 } = {}) => {
+        if (filter === "all" && offset) return pending;
+        const rows =
+          filter === "issues"
+            ? SAMPLE_ENTRIES.slice(0, 2)
+            : [...SAMPLE_ENTRIES].reverse();
+        return rows.slice(offset);
+      },
+    });
+    render(
+      <RearviewEntriesDrawer
+        client={client}
+        onAskInChat={vi.fn()}
+        onClose={vi.fn()}
+        onFreeze={vi.fn()}
+        pageSize={1}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("rearview-drawer-load-more"));
+    fireEvent.click(screen.getByRole("button", { name: "Issues (! ?)" }));
+    await screen.findByTestId("rearview-drawer-row-rv_err12345");
+    await act(async () => finishPage([]));
+    expect(screen.getByTestId("rearview-drawer-load-more")).toBeEnabled();
+  });
+
   it("degrades quietly with zero network calls when Desktop IPC is unavailable", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     render(
@@ -393,6 +431,70 @@ describe("RearviewLedgerCard", () => {
 });
 
 describe("rearview @mention picker, public-only composer chip, and settings search", () => {
+  it("removes only the selected mention from a multiline draft", () => {
+    const prefix = "  Check this:\n\n    if ready:\n        return result\n";
+    const suffix = "\n\nKeep  both spaces.";
+    const draft = {
+      bodyRef: { current: prefix + "@rearview" + suffix },
+      pendingCaretRef: { current: null as number | null },
+      updateBody: vi.fn(),
+    };
+    const { result } = renderHook(() =>
+      useAtRearviewMentions({
+        client: null,
+        closePicker: vi.fn(),
+        draft,
+        mentionQuery: {
+          start: prefix.length,
+          end: prefix.length + 9,
+          query: "rearview",
+        },
+        open: true,
+        tab: "all",
+      }),
+    );
+    act(() => result.current.selectEntry(SAMPLE_ENTRIES[0]!));
+    expect(draft.updateBody).toHaveBeenCalledWith(prefix + suffix);
+    expect(draft.pendingCaretRef.current).toBe(prefix.length);
+  });
+
+  it("hides previous selectable entries while a different ID is loading", async () => {
+    let resolveSearch!: (rows: readonly RearviewEntry[]) => void;
+    const pending = new Promise<readonly RearviewEntry[]>((resolve) => {
+      resolveSearch = resolve;
+    });
+    const client = createMockClient({
+      entries: vi.fn(async (req?: { query?: string }) =>
+        req?.query ? pending : SAMPLE_ENTRIES,
+      ),
+    });
+    const { result, rerender } = renderHook(
+      (query: string) =>
+        useAtRearviewMentions({
+          client,
+          closePicker: vi.fn(),
+          draft: {
+            bodyRef: { current: "@" + query },
+            pendingCaretRef: { current: null },
+            updateBody: vi.fn(),
+          },
+          mentionQuery: { start: 0, end: query.length + 1, query },
+          open: true,
+          tab: "all",
+        }),
+      { initialProps: "rearview" },
+    );
+    await waitFor(() => expect(result.current.selectableCount).toBe(3));
+    rerender("rv_new12345");
+    await waitFor(() =>
+      expect(client.entries).toHaveBeenCalledWith(
+        expect.objectContaining({ query: "rv_new12345" }),
+      ),
+    );
+    expect(result.current.selectableCount).toBe(0);
+    await act(async () => resolveSearch([]));
+  });
+
   it("matches @\u8db3\u8ff9, @\u5012\u540e\u955c, @rearview, @rv_ triggers and prioritizes issue entries", () => {
     expect(parseRearviewMentionQuery("\u8db3\u8ff9").matched).toBe(true);
     expect(parseRearviewMentionQuery("\u5012\u540e\u955c").matched).toBe(true);

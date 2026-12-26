@@ -117,6 +117,24 @@ describe("rearview closed vocabulary & prototype defenses", () => {
 });
 
 describe("rearview honest receipts (monotonic downgrade ✓ -> ? -> !)", () => {
+  it("counts a replayed pending call only once and keeps distinct calls pending", async () => {
+    const ledger = new RearviewLedger({
+      directory: await makeTempDir(),
+      disableStaleTimer: true,
+    });
+    try {
+      ledger.begin("replay");
+      ledger.toolCalled("replay", "c1", "read");
+      ledger.toolCalled("replay", "c1", "read");
+      ledger.toolCalled("replay", "c2", "read");
+      ledger.toolReturned("replay", "c1", "read", false);
+      ledger.toolReturned("replay", "c2", "read", false);
+      expect(ledger.end("replay", MARK_OK)?.c).toBe("turn>read");
+    } finally {
+      await ledger.close();
+    }
+  });
+
   it("never overwrites ! back to ✓ when a retried tool call succeeds", async () => {
     const dir = await makeTempDir();
     const ledger = new RearviewLedger({

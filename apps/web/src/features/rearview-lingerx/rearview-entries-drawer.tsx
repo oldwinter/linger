@@ -253,6 +253,7 @@ export function RearviewEntriesDrawer({
       })
       .then((rows) => {
         if (requestSeqRef.current !== seq) return;
+        setLoadingMore(false);
         const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
         setPageState({
           key: requestKey,
