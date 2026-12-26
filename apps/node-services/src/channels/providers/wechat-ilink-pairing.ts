@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 
+import {
+  AIRGAP_ERROR_CODE,
+  AirgapBlockedError,
+} from "@linger/service-kit/airgap";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  isNodeAirgapBlockingOutbound,
+  recordNodeAirgapBlocked,
+} from "../../airgap-runtime.js";
 import type { ChannelPairingProvider, PairingPollResult } from "../adapter.js";
 import {
   assertSafeWeChatUrl,
@@ -11,6 +19,7 @@ import {
   ilinkPost,
   PAIRING_TTL_MS,
   QR_POLL_TIMEOUT_MS,
+  resolveWeChatActivityTarget,
   WECHAT_ILINK_DEFAULT_BASE_URL,
   type QRCodeResp,
   type QRStatusResp,
@@ -58,6 +67,7 @@ export class WeChatPairingManager implements ChannelPairingProvider {
       body: { local_token_list: [] },
       timeoutMs: DEFAULT_API_TIMEOUT_MS,
       label: "getBotQrcode",
+      activityKind: "auth",
       fetchImpl: this.#fetchImpl,
     });
     const parsed = JSON.parse(raw) as QRCodeResp;
@@ -119,6 +129,19 @@ export class WeChatPairingManager implements ChannelPairingProvider {
   }
 
   async #pollOnce(session: ActiveWeChatPairing): Promise<PairingPollResult> {
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked(
+        "channel",
+        "auth",
+        resolveWeChatActivityTarget(session.currentBaseUrl),
+      );
+      return {
+        pairingId: session.pairingId,
+        provider: "wechat",
+        status: "failed",
+        errorCode: AIRGAP_ERROR_CODE,
+      };
+    }
     // Consume any submitted verification code once so wrong or timed-out codes
     // are never replayed by subsequent background polls into verify_code_blocked.
     const verifyCode = session.pendingVerifyCode;
@@ -134,10 +157,19 @@ export class WeChatPairingManager implements ChannelPairingProvider {
         endpoint,
         timeoutMs: QR_POLL_TIMEOUT_MS,
         label: "getQrcodeStatus",
+        activityKind: "auth",
         fetchImpl: this.#fetchImpl,
       });
       resp = JSON.parse(raw) as QRStatusResp;
     } catch (err) {
+      if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
+        return {
+          pairingId: session.pairingId,
+          provider: "wechat",
+          status: "failed",
+          errorCode: AIRGAP_ERROR_CODE,
+        };
+      }
       if (err instanceof Error && err.name === "TimeoutError") {
         return {
           pairingId: session.pairingId,

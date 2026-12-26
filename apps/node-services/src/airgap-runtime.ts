@@ -176,7 +176,8 @@ function resolveDispatchUrl(options: Dispatcher.DispatchOptions): string {
 /**
  * Installs a process-wide Undici dispatcher interceptor once so every `fetch()`
  * and `undici.request()` call fails closed with 0 bytes sent and zero DNS
- * queries when Air-Gapped Mode is enabled.
+ * queries whenever Air-Gapped Mode is blocking outbound traffic (in-memory,
+ * disk-persisted, or while initial TeamHub airgap sync is pending/failed).
  */
 export function installNodeAirgapGlobalGuard(): void {
   if (guardInstalled) return;
@@ -184,7 +185,7 @@ export function installNodeAirgapGlobalGuard(): void {
   const original = getGlobalDispatcher();
   baseDispatcher = original;
   const guarded = original.compose((dispatch) => (options, handler) => {
-    if (!airgapEnabled) {
+    if (!isNodeAirgapBlockingOutbound()) {
       return dispatch(options, handler);
     }
     const targetUrl = resolveDispatchUrl(options);
@@ -200,7 +201,7 @@ export function installNodeAirgapGlobalGuard(): void {
 function readDiskStamp(filePath: string): string {
   try {
     const st = fs.statSync(filePath);
-    return `${String(st.mtimeMs)}:${String(st.size)}`;
+    return `${String(st.ino)}:${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.size)}`;
   } catch (err) {
     const code =
       err && typeof err === "object" && "code" in err
@@ -320,6 +321,9 @@ export function setNodeAirgapSyncState(state: NodeAirgapSyncState): void {
   if (airgapSyncState === state) return;
   airgapSyncState = state;
   const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (nextEffective && !prevEffective) {
+    evictIdlePools();
+  }
   if (prevEffective !== nextEffective) {
     notifyAirgapListeners();
   }
@@ -380,6 +384,7 @@ export function clearNodeAirgapLedger(): void {
 }
 
 export function getNodeAirgapSnapshot(): NodeAirgapSnapshot {
+  refreshAirgapFromDiskIfChanged();
   pruneActivityEvents(Date.now());
   return {
     enabled: airgapEnabled,

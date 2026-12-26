@@ -28,7 +28,7 @@ import {
   isAirgapPermittedUrl,
 } from "@linger/service-kit/airgap";
 import {
-  isNodeAirgapEnabled,
+  isNodeAirgapBlockingOutbound,
   recordNodeAirgapBlocked,
 } from "../../airgap-runtime.js";
 
@@ -563,7 +563,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
         typeof authority.target === "string"
           ? authority.target
           : authority.target.toString();
-      if (isNodeAirgapEnabled() && !isAirgapPermittedUrl(targetUrl)) {
+      if (isNodeAirgapBlockingOutbound() && !isAirgapPermittedUrl(targetUrl)) {
         let targetHost = "unknown";
         try {
           targetHost = new URL(targetUrl).hostname || "unknown";

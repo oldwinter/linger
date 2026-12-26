@@ -1,3 +1,4 @@
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import {
   isCanonicalIpLiteral,
   isLocalOrInternalHostname,
@@ -10,6 +11,11 @@ import {
 import { lookup as dnsLookup } from "node:dns";
 import { lookup as dnsLookupPromise } from "node:dns/promises";
 import { Agent } from "undici";
+
+import {
+  isNodeAirgapBlockingOutbound,
+  recordNodeAirgapBlocked,
+} from "../../airgap-runtime.js";
 
 const MAX_SELF_HOSTED_URL_BYTES = 2048;
 
@@ -260,6 +266,12 @@ export async function fetchSelfHosted(
   lookupImpl: SelfHostedLookup | undefined = undefined,
   onBeforePhysicalFetch?: () => void,
 ): Promise<Response> {
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", "sync", url);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode blocked self-hosted channel traffic.",
+    );
+  }
   const requestUrl = new URL(url);
   const validation = assertSafeSelfHostedTarget(
     url,
@@ -295,6 +307,12 @@ export async function fetchSelfHosted(
   const normalized = normalizedUrl.toString();
   if (signal?.aborted)
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", "sync", normalized);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode blocked self-hosted channel traffic.",
+    );
+  }
   if (fetchImpl) {
     onBeforePhysicalFetch?.();
     return fetchImpl(normalized, { ...init, redirect: "manual" });

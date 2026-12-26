@@ -1,10 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
+import { readBoundedBytes } from "@linger/service-kit/channel-bridge";
+
+import {
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
+  recordNodeAirgapBlocked,
+  recordNodeNetworkActivity,
+} from "../../airgap-runtime.js";
 import type { ChannelCapabilities } from "../adapter.js";
 
 // Protocol constants aligned with @tencent-weixin/openclaw-weixin v2.4.10.
 export const WECHAT_ILINK_DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
+export const WECHAT_ILINK_DEFAULT_HOST = "ilinkai.weixin.qq.com";
 export const WECHAT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
 const ILINK_APP_ID = "bot";
 const ILINK_CHANNEL_VERSION = "2.4.10";
@@ -290,7 +300,62 @@ function buildPostHeaders(token?: string): Record<string, string> {
   return headers;
 }
 
-import { readBoundedBytes } from "@linger/service-kit/channel-bridge";
+export type WeChatActivityKind = "auth" | "sync" | "text" | "media";
+
+export interface WeChatGuardedSignal {
+  readonly signal: AbortSignal;
+  readonly isAirgapAborted: () => boolean;
+  readonly cleanup: () => void;
+}
+
+export function resolveWeChatActivityTarget(urlOrBase: string): string {
+  try {
+    const host = new URL(urlOrBase).hostname.trim().toLowerCase();
+    if (host) return host;
+  } catch {
+    // Fall back to default iLink host.
+  }
+  return WECHAT_ILINK_DEFAULT_HOST;
+}
+
+/**
+ * Combines a timeout signal, an optional caller AbortSignal, and a live
+ * Air-Gapped Mode abort controller so toggling Air-Gapped Mode ON aborts
+ * in-flight WeChat iLink or CDN HTTP requests immediately.
+ */
+export function buildWeChatAirgapGuard(params: {
+  readonly timeoutMs: number;
+  readonly callerSignal?: AbortSignal;
+  readonly activityKind: WeChatActivityKind;
+  readonly targetHost: string;
+}): WeChatGuardedSignal {
+  const airgapController = new AbortController();
+  const triggerAirgap = (): void => {
+    if (airgapController.signal.aborted) return;
+    recordNodeAirgapBlocked("channel", params.activityKind, params.targetHost);
+    airgapController.abort(
+      new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat iLink request aborted.",
+      ),
+    );
+  };
+  const off = onNodeAirgapChange((blocking) => {
+    if (blocking) triggerAirgap();
+  });
+  if (isNodeAirgapBlockingOutbound()) {
+    triggerAirgap();
+  }
+  const signals: AbortSignal[] = [
+    AbortSignal.timeout(params.timeoutMs),
+    airgapController.signal,
+  ];
+  if (params.callerSignal) signals.push(params.callerSignal);
+  return {
+    signal: AbortSignal.any(signals),
+    isAirgapAborted: () => airgapController.signal.aborted,
+    cleanup: off,
+  };
+}
 
 export class HttpStatusError extends Error {
   readonly status: number;
@@ -302,17 +367,8 @@ export class HttpStatusError extends Error {
 }
 
 const MAX_ILINK_RESPONSE_BYTES = 4 * 1024 * 1024;
+const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-
-async function readBoundedText(res: Response, label: string): Promise<string> {
-  const bytes = await readBoundedBytes(res, MAX_ILINK_RESPONSE_BYTES);
-  if (!bytes) {
-    throw new Error(
-      `${label} response exceeded ${String(MAX_ILINK_RESPONSE_BYTES)} bytes`,
-    );
-  }
-  return textDecoder.decode(bytes);
-}
 
 export async function ilinkGet(params: {
   baseUrl: string;
@@ -320,16 +376,126 @@ export async function ilinkGet(params: {
   timeoutMs: number;
   label: string;
   fetchImpl: typeof fetch;
+  abortSignal?: AbortSignal;
+  activityKind?: WeChatActivityKind;
 }): Promise<string> {
   const url = new URL(params.endpoint, ensureTrailingSlash(params.baseUrl));
-  const res = await params.fetchImpl(url.toString(), {
-    method: "GET",
-    headers: buildCommonHeaders(),
-    redirect: "error",
-    signal: AbortSignal.timeout(params.timeoutMs),
+  const activityKind = params.activityKind ?? "sync";
+  const targetHost = resolveWeChatActivityTarget(url.toString());
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", activityKind, targetHost);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+    );
+  }
+  const guarded = buildWeChatAirgapGuard({
+    timeoutMs: params.timeoutMs,
+    ...(params.abortSignal ? { callerSignal: params.abortSignal } : {}),
+    activityKind,
+    targetHost,
   });
-  const raw = await readBoundedText(res, params.label);
-  if (!res.ok) throw new HttpStatusError(params.label, res.status, raw);
+  if (guarded.isAirgapAborted()) {
+    guarded.cleanup();
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+    );
+  }
+
+  let res: Response;
+  try {
+    res = await params.fetchImpl(url.toString(), {
+      method: "GET",
+      headers: buildCommonHeaders(),
+      redirect: "error",
+      signal: guarded.signal,
+    });
+  } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state:
+        params.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    guarded.cleanup();
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+      );
+    }
+    throw err;
+  }
+
+  let rawBytes: Uint8Array | undefined;
+  try {
+    rawBytes = await readBoundedBytes(res, MAX_ILINK_RESPONSE_BYTES);
+  } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state:
+        params.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+      );
+    }
+    throw err;
+  } finally {
+    guarded.cleanup();
+  }
+
+  if (!rawBytes) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: MAX_ILINK_RESPONSE_BYTES,
+      estimated: true,
+      state: "failed",
+    });
+    throw new Error(
+      `${params.label} response exceeded ${String(MAX_ILINK_RESPONSE_BYTES)} bytes`,
+    );
+  }
+
+  const raw = textDecoder.decode(rawBytes);
+  if (!res.ok) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: rawBytes.byteLength,
+      state: "failed",
+    });
+    throw new HttpStatusError(params.label, res.status, raw);
+  }
+
+  recordNodeNetworkActivity({
+    source: "channel",
+    kind: activityKind,
+    targetUrlOrHost: targetHost,
+    boundary: "internet",
+    sent: 0,
+    received: rawBytes.byteLength,
+    state: "complete",
+  });
   return raw;
 }
 
@@ -342,20 +508,127 @@ export async function ilinkPost(params: {
   label: string;
   fetchImpl: typeof fetch;
   abortSignal?: AbortSignal;
+  activityKind?: WeChatActivityKind;
 }): Promise<string> {
   const url = new URL(params.endpoint, ensureTrailingSlash(params.baseUrl));
-  const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
-  const signal = params.abortSignal
-    ? AbortSignal.any([timeoutSignal, params.abortSignal])
-    : timeoutSignal;
-  const res = await params.fetchImpl(url.toString(), {
-    method: "POST",
-    headers: buildPostHeaders(params.token),
-    body: JSON.stringify(params.body),
-    redirect: "error",
-    signal,
+  const activityKind = params.activityKind ?? "sync";
+  const targetHost = resolveWeChatActivityTarget(url.toString());
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", activityKind, targetHost);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+    );
+  }
+  const serialized = JSON.stringify(params.body);
+  const sentBytes = textEncoder.encode(serialized).byteLength;
+  const guarded = buildWeChatAirgapGuard({
+    timeoutMs: params.timeoutMs,
+    ...(params.abortSignal ? { callerSignal: params.abortSignal } : {}),
+    activityKind,
+    targetHost,
   });
-  const raw = await readBoundedText(res, params.label);
-  if (!res.ok) throw new HttpStatusError(params.label, res.status, raw);
+  if (guarded.isAirgapAborted()) {
+    guarded.cleanup();
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+    );
+  }
+
+  let res: Response;
+  try {
+    res = await params.fetchImpl(url.toString(), {
+      method: "POST",
+      headers: buildPostHeaders(params.token),
+      body: serialized,
+      redirect: "error",
+      signal: guarded.signal,
+    });
+  } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: sentBytes,
+      received: 0,
+      state:
+        params.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    guarded.cleanup();
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+      );
+    }
+    throw err;
+  }
+
+  let rawBytes: Uint8Array | undefined;
+  try {
+    rawBytes = await readBoundedBytes(res, MAX_ILINK_RESPONSE_BYTES);
+  } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: sentBytes,
+      received: 0,
+      state:
+        params.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat iLink requests are blocked.",
+      );
+    }
+    throw err;
+  } finally {
+    guarded.cleanup();
+  }
+
+  if (!rawBytes) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: sentBytes,
+      received: MAX_ILINK_RESPONSE_BYTES,
+      estimated: true,
+      state: "failed",
+    });
+    throw new Error(
+      `${params.label} response exceeded ${String(MAX_ILINK_RESPONSE_BYTES)} bytes`,
+    );
+  }
+
+  const raw = textDecoder.decode(rawBytes);
+  if (!res.ok) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: activityKind,
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: sentBytes,
+      received: rawBytes.byteLength,
+      state: "failed",
+    });
+    throw new HttpStatusError(params.label, res.status, raw);
+  }
+
+  recordNodeNetworkActivity({
+    source: "channel",
+    kind: activityKind,
+    targetUrlOrHost: targetHost,
+    boundary: "internet",
+    sent: sentBytes,
+    received: rawBytes.byteLength,
+    state: "complete",
+  });
   return raw;
 }

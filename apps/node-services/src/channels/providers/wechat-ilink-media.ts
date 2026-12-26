@@ -5,9 +5,15 @@ import {
   randomBytes,
 } from "node:crypto";
 
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import { readBoundedBytes } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  isNodeAirgapBlockingOutbound,
+  recordNodeAirgapBlocked,
+  recordNodeNetworkActivity,
+} from "../../airgap-runtime.js";
 import type {
   InboundChannelAttachment,
   OutboundChannelMedia,
@@ -15,6 +21,7 @@ import type {
 import {
   assertSafeWeChatUrl,
   buildBaseInfo,
+  buildWeChatAirgapGuard,
   COOLDOWN_DURATION_MS,
   DEFAULT_API_TIMEOUT_MS,
   DEFAULT_CDN_TIMEOUT_MS,
@@ -23,6 +30,7 @@ import {
   ITEM_TYPE_IMAGE,
   ITEM_TYPE_VIDEO,
   MAX_INBOUND_MEDIA_BYTES,
+  resolveWeChatActivityTarget,
   STALE_TOKEN_ERRCODE,
   UPLOAD_MEDIA_FILE,
   UPLOAD_MEDIA_IMAGE,
@@ -179,26 +187,69 @@ export async function downloadWeChatMediaItem(
     return undefined;
   }
 
+  const targetHost = resolveWeChatActivityTarget(downloadUrl);
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", "media", targetHost);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat media download is blocked.",
+    );
+  }
+
+  const guarded = buildWeChatAirgapGuard({
+    timeoutMs: DEFAULT_CDN_TIMEOUT_MS,
+    ...(options.abortSignal ? { callerSignal: options.abortSignal } : {}),
+    activityKind: "media",
+    targetHost,
+  });
+  if (guarded.isAirgapAborted()) {
+    guarded.cleanup();
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat media download is blocked.",
+    );
+  }
+
   try {
-    const fetchSignal = options.abortSignal
-      ? AbortSignal.any([
-          AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
-          options.abortSignal,
-        ])
-      : AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS);
     const res = await options.fetchImpl(downloadUrl, {
       method: "GET",
       redirect: "error",
-      signal: fetchSignal,
+      signal: guarded.signal,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: "media",
+        targetUrlOrHost: targetHost,
+        boundary: "internet",
+        sent: 0,
+        received: 0,
+        state: "failed",
+      });
       return undefined;
     }
     const rawBytes = await readBoundedBytes(res, MAX_INBOUND_MEDIA_BYTES);
     if (!rawBytes || rawBytes.byteLength === 0) {
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: "media",
+        targetUrlOrHost: targetHost,
+        boundary: "internet",
+        sent: 0,
+        received: rawBytes ? 0 : MAX_INBOUND_MEDIA_BYTES,
+        estimated: !rawBytes,
+        state: "failed",
+      });
       return undefined;
     }
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: rawBytes.byteLength,
+      state: "complete",
+    });
     const plain = aesKey
       ? new Uint8Array(decryptAesEcb(rawBytes, aesKey))
       : rawBytes;
@@ -214,12 +265,31 @@ export async function downloadWeChatMediaItem(
       bytes: plain,
     };
   } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: targetHost,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state:
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat media download is blocked.",
+      );
+    }
     options.logger.log("warn", "channels.wechat_inbound_media_failed", {
       binding_id: options.bindingId,
       item_type: item.type,
       error: String(err),
     });
     return undefined;
+  } finally {
+    guarded.cleanup();
   }
 }
 
@@ -290,6 +360,7 @@ export async function uploadWeChatMediaToCdn(
     token: options.botToken,
     timeoutMs: DEFAULT_API_TIMEOUT_MS,
     label: "getUploadUrl",
+    activityKind: "media",
     fetchImpl: options.fetchImpl,
     ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
   });
@@ -344,19 +415,68 @@ export async function uploadWeChatMediaToCdn(
   }
 
   const ciphertext = encryptAesEcb(media.bytes, aeskey);
-  const timeoutSignal = AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS);
-  const cdnSignal = options.abortSignal
-    ? AbortSignal.any([timeoutSignal, options.abortSignal])
-    : timeoutSignal;
-  const cdnRes = await options.fetchImpl(cdnUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream" },
-    body: new Uint8Array(ciphertext),
-    redirect: "error",
-    signal: cdnSignal,
+  const cdnTargetHost = resolveWeChatActivityTarget(cdnUrl);
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", "media", cdnTargetHost);
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat media upload is blocked.",
+    );
+  }
+  const guarded = buildWeChatAirgapGuard({
+    timeoutMs: DEFAULT_CDN_TIMEOUT_MS,
+    ...(options.abortSignal ? { callerSignal: options.abortSignal } : {}),
+    activityKind: "media",
+    targetHost: cdnTargetHost,
   });
+  if (guarded.isAirgapAborted()) {
+    guarded.cleanup();
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: WeChat media upload is blocked.",
+    );
+  }
+
+  let cdnRes: Response;
+  try {
+    cdnRes = await options.fetchImpl(cdnUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(ciphertext),
+      redirect: "error",
+      signal: guarded.signal,
+    });
+  } catch (err) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: cdnTargetHost,
+      boundary: "internet",
+      sent: ciphertext.byteLength,
+      received: 0,
+      state:
+        options.abortSignal?.aborted || guarded.isAirgapAborted()
+          ? "cancelled"
+          : "failed",
+    });
+    guarded.cleanup();
+    if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: WeChat media upload is blocked.",
+      );
+    }
+    throw err;
+  }
+  guarded.cleanup();
   if (!cdnRes.ok) {
     await cdnRes.body?.cancel().catch(() => undefined);
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: cdnTargetHost,
+      boundary: "internet",
+      sent: ciphertext.byteLength,
+      received: 0,
+      state: "failed",
+    });
     return {
       ok: false,
       retryable:
@@ -366,6 +486,15 @@ export async function uploadWeChatMediaToCdn(
   }
   const downloadParam = cdnRes.headers.get("x-encrypted-param")?.trim();
   await cdnRes.body?.cancel().catch(() => undefined);
+  recordNodeNetworkActivity({
+    source: "channel",
+    kind: "media",
+    targetUrlOrHost: cdnTargetHost,
+    boundary: "internet",
+    sent: ciphertext.byteLength,
+    received: 0,
+    state: downloadParam ? "complete" : "failed",
+  });
   if (!downloadParam) {
     return {
       ok: false,

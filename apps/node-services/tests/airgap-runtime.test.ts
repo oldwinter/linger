@@ -16,6 +16,7 @@ import {
   mountNodeAirgapRoutes,
   resetNodeAirgapForTest,
   setNodeAirgapEnabled,
+  setNodeAirgapSyncState,
 } from "../src/airgap-runtime.js";
 import { LocalMcpRelay } from "../src/agent/runner-gateway/local-mcp-relay.js";
 import { startHttpHost } from "../src/http-host.js";
@@ -271,11 +272,82 @@ describe("node-services Air-Gapped Mode runtime", () => {
       });
       expect(localRes.status).toBe(200);
       expect(loopbackMcpCalls).toBe(1);
+
+      // Pending airgap sync state also fails closed for remote MCP relay targets.
+      setNodeAirgapEnabled(false, "test", false);
+      setNodeAirgapSyncState("pending");
+      const pendingRemoteRes = await fetch(remoteDesc.relay_url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${remoteDesc.relay_token}`,
+          "x-linger-operation-id": "op_3",
+          "x-linger-execution-lease-id": "lease_3",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/list",
+        }),
+      });
+      expect(pendingRemoteRes.status).toBe(503);
+      const pendingRemoteJson = (await pendingRemoteRes.json()) as {
+        error?: { code?: string };
+      };
+      expect(pendingRemoteJson.error?.code).toBe("AIRGAP_BLOCKED");
     } finally {
       unmountRelay();
       await relay.close();
       await httpHost.close();
       await localMcp.close();
+    }
+  });
+
+  it("blocks external global fetch on disk-activated airgap-state.json and pending/failed sync states while permitting strict loopback", async () => {
+    const tmpHome = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-airgap-guard-"),
+    );
+    const stateFile = path.join(tmpHome, "airgap-state.json");
+    let loopbackHits = 0;
+    const localSrv = await startLocalServer((_req, res) => {
+      loopbackHits += 1;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    try {
+      initNodeAirgapFromEnvOrFile({ LINGER_HOME: tmpHome });
+
+      // Pending startup state fails closed for external hosts and allows loopback.
+      setNodeAirgapSyncState("pending");
+      const beforePending = getNodeAirgapSnapshot().blocked_count;
+      await expect(
+        fetch("http://192.0.2.1:81/pending-probe"),
+      ).rejects.toSatisfy(
+        (err: { cause?: { code?: string } }) =>
+          err?.cause?.code === "AIRGAP_BLOCKED",
+      );
+      expect(getNodeAirgapSnapshot().blocked_count - beforePending).toBe(1);
+      expect((await fetch(`${localSrv.url}/ping`)).status).toBe(200);
+
+      // After synced/off in memory, desktop disk activation immediately blocks external fetch.
+      setNodeAirgapEnabled(false, "test", false);
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ version: 1, enabled: true, source: "desktop" }),
+      );
+      const beforeDisk = getNodeAirgapSnapshot().blocked_count;
+      await expect(fetch("http://192.0.2.1:81/disk-probe")).rejects.toSatisfy(
+        (err: { cause?: { code?: string } }) =>
+          err?.cause?.code === "AIRGAP_BLOCKED",
+      );
+      expect(getNodeAirgapSnapshot().blocked_count - beforeDisk).toBe(1);
+      expect((await fetch(`${localSrv.url}/ping`)).status).toBe(200);
+      expect(loopbackHits).toBe(2);
+    } finally {
+      await localSrv.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });
