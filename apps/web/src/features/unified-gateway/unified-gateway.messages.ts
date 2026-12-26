@@ -33,6 +33,7 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   endpointEmbeddingsLabel: "OpenAI Embeddings",
   endpointTranscriptionsLabel: "Audio Transcriptions",
   endpointSpeechLabel: "Audio Speech (TTS)",
+  endpointImagesLabel: "Image Generations",
   gatewayModeCardTitle: "Gateway Mode (Low-Memory Dedicated Runtime)",
   gatewayModeCardDescription:
     "Pause Rooms, Agents, Voice, PostgreSQL, TeamHub, Node Services, and the full Web UI while keeping installed local models and the Unified Gateway running in a lightweight desktop console.",
@@ -65,6 +66,7 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   modelCapabilityEmbedding: "Embedding",
   modelCapabilityAsr: "Speech ASR",
   modelCapabilityTts: "Speech TTS",
+  modelCapabilityImageGen: "Image Generation",
   modelSlots: {
     one: "1 slot",
     other: "{count} slots",
@@ -161,14 +163,17 @@ export const unifiedGatewayMessages = defineMessages("unifiedGateway", {
   presetCherryModels: "Models",
   presetCherryManageHint: "Fetch from {url} or add {model} manually",
   presetSdkChatComment: "Chat Completions",
-  presetSdkResponsesComment: "Or Responses API",
+  presetSdkResponsesComment: "Multi-turn Responses API (previous_response_id)",
+  presetSdkImagesComment: "Local Image Generation (b64_json)",
   presetCurlListComment: "List exposed models",
   presetCurlChatComment: "OpenAI Chat Completions",
-  presetCurlResponsesComment: "OpenAI Responses",
+  presetCurlResponsesComment:
+    "OpenAI Responses (with previous_response_id continuation)",
   presetCurlAnthropicComment: "Anthropic Messages",
   presetCurlEmbeddingsComment: "OpenAI Embeddings",
   presetCurlTranscriptionsComment: "Audio Transcriptions (ASR)",
   presetCurlSpeechComment: "Audio Speech (TTS)",
+  presetCurlImagesComment: "Image Generations (b64_json)",
   errorInvalidConfig: "Invalid Unified Gateway configuration.",
   errorLanAuthRequired:
     "API key authentication is required while LAN Sharing is enabled.",
