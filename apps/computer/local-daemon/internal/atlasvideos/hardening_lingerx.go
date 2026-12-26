@@ -314,17 +314,22 @@ func ensureRootSubdir(root *os.Root, name string) error {
 	return nil
 }
 
-func createRootTempFile(root *os.Root, version string) (string, *os.File, error) {
+func (g *Gateway) createTrackedRootTempFile(root *os.Root, version string) (string, *os.File, error) {
 	for i := 0; i < 16; i++ {
 		suffix, err := randomHexToken(12)
 		if err != nil {
 			return "", nil, err
 		}
 		relTmpPath := tempSubdirName + "/" + version + "-" + suffix + ".tmp"
+		// Register before OpenFile so any concurrent orphan sweep that observes
+		// this entry via ReadDir is guaranteed to see it active in a post-ReadDir
+		// snapshot until after Rename or failed Remove completes.
+		g.trackActiveTmpPath(relTmpPath)
 		file, err := root.OpenFile(relTmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			return relTmpPath, file, nil
 		}
+		g.untrackActiveTmpPath(relTmpPath)
 		if !errors.Is(err, os.ErrExist) {
 			return "", nil, err
 		}
@@ -362,23 +367,26 @@ func (g *Gateway) writeStreamToCacheRoot(
 		return 0, err
 	}
 
-	relTmpPath, tmpFile, err := createRootTempFile(root, version)
+	relTmpPath, tmpFile, err := g.createTrackedRootTempFile(root, version)
 	if err != nil {
 		return 0, err
 	}
-	g.trackActiveTmpPath(relTmpPath)
-	defer g.untrackActiveTmpPath(relTmpPath)
-
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = root.Remove(relTmpPath)
-	}
+	committed := false
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+			tmpFile = nil
+		}
+		if !committed {
+			_ = root.Remove(relTmpPath)
+		}
+		g.untrackActiveTmpPath(relTmpPath)
+	}()
 
 	hasher := sha256.New()
 	limited := io.LimitReader(body, maxBytes+1)
 	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
 	if copyErr != nil {
-		cleanupTmp()
 		if g.IsAirGapped() {
 			return written, &downloadError{
 				status:  http.StatusForbidden,
@@ -396,7 +404,6 @@ func (g *Gateway) writeStreamToCacheRoot(
 		}
 	}
 	if ctx.Err() != nil {
-		cleanupTmp()
 		if g.IsAirGapped() {
 			return written, &downloadError{
 				status:  http.StatusForbidden,
@@ -407,7 +414,6 @@ func (g *Gateway) writeStreamToCacheRoot(
 		return written, ctx.Err()
 	}
 	if written <= 0 {
-		cleanupTmp()
 		return 0, &downloadError{
 			status:  http.StatusBadGateway,
 			code:    CodeUpstreamFailed,
@@ -415,7 +421,6 @@ func (g *Gateway) writeStreamToCacheRoot(
 		}
 	}
 	if written > maxBytes {
-		cleanupTmp()
 		return written, &downloadError{
 			status:  http.StatusBadGateway,
 			code:    CodeTooLarge,
@@ -423,7 +428,6 @@ func (g *Gateway) writeStreamToCacheRoot(
 		}
 	}
 	if (contentLength >= 0 && written != contentLength) || (expectedSize > 0 && written != expectedSize) {
-		cleanupTmp()
 		return written, &downloadError{
 			status:  http.StatusBadGateway,
 			code:    CodeIntegrityMismatch,
@@ -433,7 +437,6 @@ func (g *Gateway) writeStreamToCacheRoot(
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
 	if expectedSHA != "" && subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
-		cleanupTmp()
 		return written, &downloadError{
 			status:  http.StatusBadGateway,
 			code:    CodeIntegrityMismatch,
@@ -442,29 +445,26 @@ func (g *Gateway) writeStreamToCacheRoot(
 	}
 
 	if err := tmpFile.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
-		cleanupTmp()
 		return written, err
 	}
 	if err := tmpFile.Sync(); err != nil {
-		cleanupTmp()
 		return written, err
 	}
-	if err := tmpFile.Close(); err != nil {
-		_ = root.Remove(relTmpPath)
+	f := tmpFile
+	tmpFile = nil
+	if err := f.Close(); err != nil {
 		return written, err
 	}
 	if dirInfo, lstatErr := root.Lstat(versionDir); lstatErr != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		_ = root.Remove(relTmpPath)
 		return written, errors.New("refusing to commit into symlinked cache version directory")
 	}
 	if info, lstatErr := root.Lstat(relFinalPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		_ = root.Remove(relTmpPath)
 		return written, errors.New("refusing to overwrite symlinked cache target")
 	}
 	if err := root.Rename(relTmpPath, relFinalPath); err != nil {
-		_ = root.Remove(relTmpPath)
 		return written, err
 	}
+	committed = true
 	return written, nil
 }
 
@@ -616,6 +616,10 @@ func (g *Gateway) sweepOrphanedTempFiles() {
 	if err != nil {
 		return
 	}
+	// Snapshot activeTmpPaths strictly AFTER ReadDir: createTrackedRootTempFile
+	// registers random temp paths before OpenFile and only unregisters after
+	// Rename/Remove, so any live temp file visible in entries is guaranteed to
+	// appear in active.
 	g.mu.Lock()
 	active := make(map[string]struct{}, len(g.activeTmpPaths))
 	for p := range g.activeTmpPaths {

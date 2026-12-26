@@ -1455,3 +1455,207 @@ func TestHardeningRangeWhitespaceAndGuaranteedContentRangeOn416(t *testing.T) {
 		}
 	}
 }
+
+type panicAfterChunkReader struct {
+	sent bool
+}
+
+func (p *panicAfterChunkReader) Read(buf []byte) (int, error) {
+	if !p.sent {
+		p.sent = true
+		n := copy(buf, "partial-before-panic-")
+		return n, nil
+	}
+	panic("simulated panic in response body Read")
+}
+
+func (p *panicAfterChunkReader) Close() error { return nil }
+
+func TestHardeningConcurrentCacheDeletePreservesActiveTempAndSweepsOrphans(t *testing.T) {
+	payload := bytes.Repeat([]byte("ACTIVE-TMP-SURVIVES-SWEEP-"), 64)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		half := len(payload) / 2
+		_, _ = w.Write(payload[:half])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		_, _ = w.Write(payload[half:])
+	}))
+	defer upstream.Close()
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	tmpDir := filepath.Join(cacheDir, tempSubdirName)
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatalf("mkdir tmpDir: %v", err)
+	}
+	orphan := filepath.Join(tmpDir, "v0.9.0-stale-orphan.tmp")
+	if err := os.WriteFile(orphan, []byte("stale-orphan-bytes"), 0o600); err != nil {
+		t.Fatalf("write orphan: %v", err)
+	}
+
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: cacheDir,
+		BearerToken:    "concurrent-del-token",
+		BaseURL:        upstream.URL,
+		Manifest:       testManifestWithHashes(payload, []byte("poster")),
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	dlRes := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get(srv.URL + "/v0/atlas-videos/media/v0.9.0/video?token=concurrent-del-token")
+		if reqErr != nil {
+			dlRes <- reqErr
+			return
+		}
+		got, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+			dlRes <- errors.New("download failed or payload mismatch during concurrent cache delete")
+			return
+		}
+		dlRes <- nil
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("download did not start in time")
+	}
+
+	// Hammer full cache DELETE concurrently while the download holds an active .tmp file.
+	var delWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		delWG.Add(1)
+		go func() {
+			defer delWG.Done()
+			req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v0/atlas-videos/cache", nil)
+			req.Header.Set("Authorization", "Bearer concurrent-del-token")
+			resp, delErr := http.DefaultClient.Do(req)
+			if delErr == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	delWG.Wait()
+
+	// Stale orphan must be swept while active download temp file survived.
+	if _, statErr := os.Lstat(orphan); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale orphan to be removed by concurrent DELETE, statErr=%v", statErr)
+	}
+
+	close(release)
+	if err := <-dlRes; err != nil {
+		t.Fatalf("active download must survive concurrent full cache DELETE: %v", err)
+	}
+
+	gw.mu.Lock()
+	remainingActive := len(gw.activeTmpPaths)
+	gw.mu.Unlock()
+	if remainingActive != 0 {
+		t.Fatalf("expected 0 active temp paths after download completion, got %d", remainingActive)
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected 0 leftover temp files in .tmp, entries=%v err=%v", entries, err)
+	}
+}
+
+func TestHardeningBodyReadPanicCleansUpTempFileAndActiveSet(t *testing.T) {
+	var shouldPanic atomic.Bool
+	shouldPanic.Store(true)
+	validPayload := []byte("RECOVERED-AFTER-BODY-PANIC-VIDEO")
+
+	rt := &stubRoundTripper{
+		fn: func(req *http.Request) (*http.Response, error) {
+			if shouldPanic.Load() {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: -1,
+					Header:        http.Header{"Content-Type": []string{"video/mp4"}},
+					Body:          &panicAfterChunkReader{},
+					Request:       req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(validPayload)),
+				Header:        http.Header{"Content-Type": []string{"video/mp4"}},
+				Body:          io.NopCloser(bytes.NewReader(validPayload)),
+				Request:       req,
+			}, nil
+		},
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: cacheDir,
+		BearerToken:    "panic-clean-token",
+		BaseURL:        "https://pub-demo.r2.dev",
+		Manifest:       testManifestWithHashes(validPayload, []byte("poster")),
+		HTTPClient:     &http.Client{Transport: rt},
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	// 1) First request panics mid-io.Copy: flightGroup recovers cleanly (502),
+	//    and zero .tmp files or active entries leak.
+	resp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.9.0/video?token=panic-clean-token")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 after recovered Body.Read panic, got %d", resp.StatusCode)
+	}
+
+	tmpDir := filepath.Join(cacheDir, tempSubdirName)
+	entries, readErr := os.ReadDir(tmpDir)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatalf("read .tmp dir failed: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("panic in io.Copy leaked %d temp file(s): %v", len(entries), entries)
+	}
+	gw.mu.Lock()
+	remainingActive := len(gw.activeTmpPaths)
+	gw.mu.Unlock()
+	if remainingActive != 0 {
+		t.Fatalf("panic in io.Copy leaked %d activeTmpPaths entries", remainingActive)
+	}
+
+	// 2) Subsequent normal request succeeds cleanly with full payload.
+	shouldPanic.Store(false)
+	okResp, err := http.Get(srv.URL + "/v0/atlas-videos/media/v0.9.0/video?token=panic-clean-token")
+	if err != nil {
+		t.Fatalf("follow-up request failed: %v", err)
+	}
+	got, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || !bytes.Equal(got, validPayload) {
+		t.Fatalf("expected 200 valid payload after panic recovery, got status=%d len=%d", okResp.StatusCode, len(got))
+	}
+}
