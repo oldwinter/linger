@@ -10,9 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -314,22 +316,47 @@ func (c *countingCloser) CloseIdleConnections() {
 func TestRegisterAndUnregisterTransportNoLeak(t *testing.T) {
 	resetAirgapForTest(t)
 
+	runtime.GC()
 	before := RegisteredTransportCount()
 	tr := &http.Transport{IdleConnTimeout: 5 * time.Second}
+	wp := weak.Make(tr)
 	RegisterTransport(tr)
+	afterFirst := RegisteredTransportCount()
+	if afterFirst > before+1 {
+		t.Fatalf("RegisteredTransportCount after register = %d, want <= %d", afterFirst, before+1)
+	}
 	RegisterTransport(tr) // idempotent
-	if got := RegisteredTransportCount(); got != before+1 {
-		t.Fatalf("RegisteredTransportCount after duplicate register = %d, want %d", got, before+1)
+	if got := RegisteredTransportCount(); got > afterFirst {
+		t.Fatalf("RegisteredTransportCount grew on duplicate register: got %d, want <= %d", got, afterFirst)
+	}
+	stateMu.RLock()
+	_, trRegistered := weakTransports[wp]
+	stateMu.RUnlock()
+	if !trRegistered {
+		t.Fatal("expected *http.Transport to be present in weakTransports after RegisterTransport")
 	}
 	UnregisterTransport(tr)
-	if got := RegisteredTransportCount(); got != before {
-		t.Fatalf("RegisteredTransportCount after unregister = %d, want %d", got, before)
+	stateMu.RLock()
+	_, trStillRegistered := weakTransports[wp]
+	stateMu.RUnlock()
+	if trStillRegistered {
+		t.Fatal("expected *http.Transport to be removed from weakTransports after UnregisterTransport")
 	}
+	if got := RegisteredTransportCount(); got > before {
+		t.Fatalf("RegisteredTransportCount after unregister = %d, want <= %d", got, before)
+	}
+	runtime.KeepAlive(tr)
 
 	cc := &countingCloser{}
 	RegisterTransport(cc)
-	if got := RegisteredTransportCount(); got != before+1 {
-		t.Fatalf("RegisteredTransportCount with closer = %d, want %d", got, before+1)
+	stateMu.RLock()
+	_, ccRegistered := transports[cc]
+	stateMu.RUnlock()
+	if !ccRegistered {
+		t.Fatal("expected closer to be present in transports after RegisterTransport")
+	}
+	if got := RegisteredTransportCount(); got > before+1 {
+		t.Fatalf("RegisteredTransportCount with closer = %d, want <= %d", got, before+1)
 	}
 	if _, err := SetEnabled(true, "test-evict", false); err != nil {
 		t.Fatal(err)
@@ -338,6 +365,12 @@ func TestRegisterAndUnregisterTransportNoLeak(t *testing.T) {
 		t.Fatalf("CloseIdleConnections calls = %d, want 1", cc.closed.Load())
 	}
 	UnregisterTransport(cc)
+	stateMu.RLock()
+	_, ccStillRegistered := transports[cc]
+	stateMu.RUnlock()
+	if ccStillRegistered {
+		t.Fatal("expected closer to be removed from transports after UnregisterTransport")
+	}
 	if _, err := SetEnabled(false, "test-reset", false); err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +380,7 @@ func TestRegisterAndUnregisterTransportNoLeak(t *testing.T) {
 	if cc.closed.Load() != 1 {
 		t.Fatalf("CloseIdleConnections called after UnregisterTransport: got %d, want 1", cc.closed.Load())
 	}
-	if got := RegisteredTransportCount(); got != before {
-		t.Fatalf("RegisteredTransportCount final = %d, want %d", got, before)
+	if got := RegisteredTransportCount(); got > before {
+		t.Fatalf("RegisteredTransportCount final = %d, want <= %d", got, before)
 	}
 }

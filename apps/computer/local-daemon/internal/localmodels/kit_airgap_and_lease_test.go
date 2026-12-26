@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -478,26 +479,31 @@ func TestNewKitClientAndRemoteAudioDoNotGrowAirgapTransports(t *testing.T) {
 		failure: func(code, msg string) error { return fmt.Errorf("%s: %s", code, msg) },
 	}
 
+	runtime.GC()
 	before := airgap.RegisteredTransportCount()
+	clients := make([]*KitClient, 0, 64)
 	for range 32 {
 		c, err := NewKitClient(srv.URL, token)
 		if err != nil {
 			t.Fatalf("NewKitClient loop: %v", err)
 		}
 		c.Close()
+		clients = append(clients, c)
 
 		// Exercise remote audio-only paths where lib.remote[selector] is nil.
 		ac, err := transport.prepareAudio(t.Context())
 		if err != nil || ac == nil {
 			t.Fatalf("prepareAudio loop = (%v, %v)", ac, err)
 		}
+		clients = append(clients, ac)
 		if _, _, err := lib.remoteAudioStatus(t.Context(), selector, kitASR); err != nil {
 			t.Fatalf("remoteAudioStatus loop: %v", err)
 		}
 	}
-	if got := airgap.RegisteredTransportCount(); got != before {
+	if got := airgap.RegisteredTransportCount(); got > before {
 		t.Fatalf("airgap.RegisteredTransportCount grew from %d to %d across 32 KitClient/audio iterations", before, got)
 	}
+	runtime.KeepAlive(clients)
 	if audioHits.Load() != 32 {
 		t.Fatalf("remoteAudioStatus hits = %d, want 32", audioHits.Load())
 	}

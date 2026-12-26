@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -578,7 +579,9 @@ func TestNewHTTPClientDoesNotGrowAirgapTransportsAndBlocksUnderAirgap(t *testing
 	})
 	_, _ = airgap.SetEnabled(false, "test-off", false)
 
+	runtime.GC()
 	before := airgap.RegisteredTransportCount()
+	clients := make([]*http.Client, 0, 32)
 	var lastClient *http.Client
 	for i := range 32 {
 		var env map[string]string
@@ -591,11 +594,13 @@ func TestNewHTTPClientDoesNotGrowAirgapTransportsAndBlocksUnderAirgap(t *testing
 			t.Fatalf("expected *http.Transport with DisableKeepAlives=true, got %T", client.Transport)
 		}
 		client.CloseIdleConnections()
+		clients = append(clients, client)
 		lastClient = client
 	}
-	if got := airgap.RegisteredTransportCount(); got != before {
+	if got := airgap.RegisteredTransportCount(); got > before {
 		t.Fatalf("airgap.RegisteredTransportCount grew from %d to %d across 32 NewHTTPClient calls", before, got)
 	}
+	runtime.KeepAlive(clients)
 
 	// Enabling Air-Gapped Mode must still block requests on an already-created client.
 	_, _ = airgap.SetEnabled(true, "test-on", false)
