@@ -327,10 +327,61 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 		}
 		return
 	}
+	normModels := make([]string, 0, len(res.Models))
+	modelSet := make(map[string]struct{}, len(res.Models))
+	for _, rawID := range res.Models {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := modelSet[id]; dup {
+			continue
+		}
+		modelSet[id] = struct{}{}
+		normModels = append(normModels, id)
+	}
+
+	normDetails := make([]BridgeModelInfo, 0, len(res.ModelDetails))
+	detailByID := make(map[string]BridgeModelInfo, len(res.ModelDetails))
+	for _, d := range res.ModelDetails {
+		id := strings.TrimSpace(d.ID)
+		if id == "" {
+			continue
+		}
+		d.ID = id
+		d.Quantization = strings.TrimSpace(d.Quantization)
+		rawStatus := strings.TrimSpace(string(d.Status))
+		if normStatus, ok := NormalizeModelState(rawStatus); ok {
+			d.Status = normStatus
+		} else {
+			d.Status = ModelState(rawStatus)
+		}
+		normDetails = append(normDetails, d)
+		if prev, exists := detailByID[id]; exists {
+			merged := prev
+			if d.Quantization != "" {
+				merged.Quantization = d.Quantization
+			}
+			if prev.Status == ModelStateLoaded || d.Status == ModelStateLoaded {
+				merged.Status = ModelStateLoaded
+			} else if d.Status != "" {
+				merged.Status = d.Status
+			}
+			if prev.MemoryMB < 0 || d.MemoryMB < 0 {
+				merged.MemoryMB = -1
+			} else if d.MemoryMB > prev.MemoryMB {
+				merged.MemoryMB = d.MemoryMB
+			}
+			detailByID[id] = merged
+		} else {
+			detailByID[id] = d
+		}
+	}
+
 	m.bridgeReachable = true
 	m.bridgeBackend = res.Backend
-	m.bridgeModels = append([]string(nil), res.Models...)
-	m.bridgeModelDetails = append([]BridgeModelInfo(nil), res.ModelDetails...)
+	m.bridgeModels = normModels
+	m.bridgeModelDetails = normDetails
 	m.bridgeHealth = cloneBridgeHealth(res.Health)
 	if res.Health != nil {
 		m.bridgeHealthSynced = now
@@ -339,14 +390,10 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 	}
 	m.lastProbeErr = ""
 
-	detailByID := make(map[string]BridgeModelInfo, len(res.ModelDetails))
-	for _, d := range res.ModelDetails {
-		detailByID[d.ID] = d
-	}
 	catalogBytesByID := make(map[string]int64, len(m.models))
 	for i := range m.models {
 		idStr := string(m.models[i].ID)
-		if slices.Contains(res.Models, idStr) {
+		if _, advertised := modelSet[idStr]; advertised {
 			m.models[i].ActiveBackend = res.Backend
 			if detail, ok := detailByID[idStr]; ok {
 				if detail.Quantization != "" {
@@ -382,12 +429,8 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 	}
 
 	resident := make(map[string]int64)
-	for _, d := range res.ModelDetails {
+	for id, d := range detailByID {
 		if d.Status != ModelStateLoaded {
-			continue
-		}
-		id := strings.TrimSpace(d.ID)
-		if id == "" {
 			continue
 		}
 		dc := d
@@ -406,6 +449,12 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 			}
 			var detailPtr *BridgeModelInfo
 			if d, ok := detailByID[id]; ok {
+				// Explicit non-loaded status in /v1/models takes precedence over
+				// /v1/health.loaded_models, which native mobile bridges populate
+				// with READY models whenever no model is currently LOADED.
+				if d.Status != "" && d.Status != ModelStateLoaded {
+					continue
+				}
 				dc := d
 				detailPtr = &dc
 			}
@@ -428,7 +477,7 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 			}
 			continue
 		}
-		if !slices.Contains(res.Models, idStr) {
+		if _, advertised := modelSet[idStr]; !advertised {
 			if m.models[i].ActiveBackend != "" && m.models[i].ActiveBackend != BackendBuiltin {
 				m.models[i].ActiveBackend = BackendBuiltin
 			}
@@ -550,12 +599,16 @@ func (m *EdgeModel) GuardrailStatus() GuardrailStatus {
 	return guardrails
 }
 
-// EvaluateBudget evaluates memory, battery, and thermal guardrails for modelID,
-// including any already-resident bridge models in the cumulative memory footprint.
+// EvaluateBudget evaluates memory, battery, and thermal guardrails for modelID.
+// When modelID will be served on the reachable bridge, it evaluates modelID plus
+// all other resident bridge models. When modelID will run on the built-in backend,
+// it checks both the model's standalone catalog footprint and the resident bridge
+// footprint plus built-in fallback overhead so unadvertised models are not double-
+// charged as bridge-resident loads alongside already-loaded bridge models.
 func (m *EdgeModel) EvaluateBudget(modelID ModelID) BudgetDecision {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	reqBytes := m.cumulativeBridgeRequestBytesLocked(modelID)
+	reqBytes := m.effectiveBudgetBytesLocked(modelID)
 	_, dec, _ := m.evaluateGuardrailsLocked(m.prefs.Enabled, reqBytes)
 	return dec
 }
@@ -704,13 +757,29 @@ func (m *EdgeModel) cumulativeBridgeRequestBytesLocked(modelID ModelID) int64 {
 	return addInt64BytesSaturating(m.residentBridgeBytesLocked(modelID), targetBytes)
 }
 
-func (m *EdgeModel) cumulativeLoadBytesLocked(targetIdx int, willBridge bool) int64 {
-	if willBridge {
-		return m.cumulativeBridgeRequestBytesLocked(m.models[targetIdx].ID)
+// effectiveRequestedBytesLocked computes the runtime memory footprint required
+// to load or serve modelID on its effective backend (bridge if advertised or
+// resident on the reachable bridge, otherwise pure-Go built-in fallback) plus
+// any models currently resident on the bridge.
+func (m *EdgeModel) effectiveRequestedBytesLocked(modelID ModelID) int64 {
+	if m.willServeOnBridgeLocked(modelID) {
+		return m.cumulativeBridgeRequestBytesLocked(modelID)
 	}
 	// Pure-Go built-in fallback runs in <16 MB regardless of GGUF footprint,
 	// while still respecting any models already resident on the bridge.
 	return addInt64BytesSaturating(m.residentBridgeBytesLocked(""), builtinModelBytes)
+}
+
+// effectiveBudgetBytesLocked computes the memory footprint checked by EvaluateBudget:
+// cumulative bridge memory when modelID will run on the bridge, or the stricter of
+// modelID's standalone catalog footprint and the built-in fallback footprint when
+// modelID is not served by the bridge.
+func (m *EdgeModel) effectiveBudgetBytesLocked(modelID ModelID) int64 {
+	if m.willServeOnBridgeLocked(modelID) {
+		return m.cumulativeBridgeRequestBytesLocked(modelID)
+	}
+	fallbackBytes := addInt64BytesSaturating(m.residentBridgeBytesLocked(""), builtinModelBytes)
+	return maxFootprintBytes(m.modelMemoryBytesLocked(modelID), fallbackBytes)
 }
 
 // LoadModel marks a catalog model as loaded if it fits within active resource guardrails.
@@ -730,7 +799,7 @@ func (m *EdgeModel) LoadModel(id ModelID) error {
 	// Charge the footprint of the backend that will actually serve this model
 	// plus any models already resident on the bridge.
 	willBridge := m.willServeOnBridgeLocked(id)
-	reqBytes := m.cumulativeLoadBytesLocked(idx, willBridge)
+	reqBytes := m.effectiveRequestedBytesLocked(id)
 	_, dec, _ := m.evaluateGuardrailsLocked(true, reqBytes)
 	if !dec.Allowed {
 		m.models[idx].State = ModelStatePaused
@@ -813,14 +882,13 @@ func (m *EdgeModel) Status() EngineStatus {
 }
 
 // activeBridgeIfAllowed returns the configured local bridge Engine only when
-// bridge mode is enabled, reachable, and allowed by memory/battery/thermal guardrails.
+// bridge mode is enabled, reachable, advertises or hosts modelID, and is allowed
+// by cumulative memory/battery/thermal guardrails.
 func (m *EdgeModel) activeBridgeIfAllowed(modelID ModelID) (Engine, BackendKind) {
 	m.mu.RLock()
-	prefs := m.prefs
 	bridge := m.bridge
-	reachable := m.bridgeReachable
 	backend := m.bridgeBackend
-	if bridge == nil || !reachable || prefs.EffectiveBackend() == string(BackendBuiltin) {
+	if bridge == nil || !m.willServeOnBridgeLocked(modelID) {
 		m.mu.RUnlock()
 		return nil, BackendBuiltin
 	}
