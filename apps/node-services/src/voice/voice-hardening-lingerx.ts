@@ -105,9 +105,27 @@ export function isRedirectResponse(response: Response): boolean {
 }
 
 /**
+ * Re-decodes valid percent-escape runs on already wire-decoded text without
+ * rejecting literal `%` characters produced by wire `%25`, falling back to
+ * individual 7-bit ASCII escapes when a run contains invalid multi-byte UTF-8.
+ */
+function decodeValidPercentEscapesLenient(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/gu, (match) => {
+    try {
+      return decodeURIComponent(match);
+    } catch {
+      return match.replace(/%[0-7][0-9a-fA-F]/gu, (asciiEscape) =>
+        String.fromCharCode(Number.parseInt(asciiEscape.slice(1), 16)),
+      );
+    }
+  });
+}
+
+/**
  * Iteratively percent-decodes `input` up to `maxRounds` until a fixed point,
- * returning every intermediate and final form, or `undefined` on malformed
- * percent escapes or nested encoding that still changes after `maxRounds`.
+ * enforcing strict `decodeURIComponent` on wire round 0 and lenient run-level
+ * decoding on rounds >= 1 so literal `%25` (e.g. `100%25`) succeeds while
+ * smuggled nested traversal and >=5x deep nesting remain rejected.
  */
 function iterativePercentDecode(
   input: string,
@@ -120,10 +138,14 @@ function iterativePercentDecode(
       return forms;
     }
     let next: string;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return undefined;
+    if (round === 0) {
+      try {
+        next = decodeURIComponent(current);
+      } catch {
+        return undefined;
+      }
+    } else {
+      next = decodeValidPercentEscapesLenient(current);
     }
     if (next === current) {
       return forms;
@@ -131,14 +153,11 @@ function iterativePercentDecode(
     forms.push(next);
     current = next;
   }
-  if (current.includes("%")) {
-    try {
-      if (decodeURIComponent(current) !== current) {
-        return undefined;
-      }
-    } catch {
-      return undefined;
-    }
+  if (
+    current.includes("%") &&
+    decodeValidPercentEscapesLenient(current) !== current
+  ) {
+    return undefined;
   }
   return forms;
 }

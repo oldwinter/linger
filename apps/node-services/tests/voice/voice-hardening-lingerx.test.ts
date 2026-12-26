@@ -1850,3 +1850,114 @@ describe("PR #2474 R2 review fixes (P1-1, P2-1, P2-2, P2-3)", () => {
     }
   });
 });
+
+describe("PR #2474 R3 review fix (literal %25 preservation)", () => {
+  it("accepts valid wire-encoded literal %25 segments in companion proxy and ASR endpoint normalization", async () => {
+    const seenUrls: string[] = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+      seenUrls.push(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const { logger } = makeLogger();
+
+    for (const validSegment of [
+      "100%25",
+      "discount-50%25-off",
+      "a%25b",
+      "%E4%B8%AD%E6%96%87-100%25",
+    ]) {
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(
+          `http://127.0.0.1:4319/v1/voice-companion/voices/${validSegment}`,
+          {
+            headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+          },
+        ),
+        credential: INTERNAL_CREDENTIAL,
+        target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+        logger,
+        fetchImpl: fetchSpy,
+      });
+      expect(res.status).toBe(200);
+    }
+    expect(seenUrls).toEqual([
+      "http://127.0.0.1:41100/v1/voice-companion/voices/100%25",
+      "http://127.0.0.1:41100/v1/voice-companion/voices/discount-50%25-off",
+      "http://127.0.0.1:41100/v1/voice-companion/voices/a%25b",
+      "http://127.0.0.1:41100/v1/voice-companion/voices/%E4%B8%AD%E6%96%87-100%25",
+    ]);
+
+    const seenAsrPaths: string[] = [];
+    const { port } = await listenHttpServer((req, res) => {
+      seenAsrPaths.push(req.url ?? "");
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ text: "percent ok", language: "en" }));
+      });
+    });
+    const asrRes = await handleCompanionLocalAsrRequest({
+      request: makeMultipartAsrRequest({}),
+      token: "asr-cap-token-0123456789",
+      getReconciledLocalAsrUrl: () =>
+        `http://127.0.0.1:${port}/models/100%25-ready`,
+      logger,
+    });
+    expect(asrRes.status).toBe(200);
+    expect(seenAsrPaths).toEqual([
+      "/models/100%25-ready/v1/audio/transcriptions",
+    ]);
+  });
+
+  it("still blocks smuggled traversal beside literal %25, wire-malformed escapes, bare %, deep nesting, and ASR self-recursion beside %25", async () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const { logger } = makeLogger();
+
+    for (const badSegment of [
+      "foo%25252fbar%25",
+      "foo%25255cbar%25",
+      "%252500%25",
+      "foo%25E0%252fbar%25",
+      "%ZZ",
+      "%E0%A4%A",
+      "100%",
+      "%25252525252e%25252525252e",
+    ]) {
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(
+          `http://127.0.0.1:4319/v1/voice-companion/voices/${badSegment}`,
+          {
+            headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+          },
+        ),
+        credential: INTERNAL_CREDENTIAL,
+        target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+        logger,
+        fetchImpl: fetchSpy,
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("INVALID_REQUEST_URL");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const asrFetchSpy = vi.fn<typeof fetch>();
+    const asrSelfRes = await handleCompanionLocalAsrRequest({
+      request: makeMultipartAsrRequest({}),
+      token: "asr-cap-token-0123456789",
+      getReconciledLocalAsrUrl: () =>
+        "http://127.0.0.1:4319/internal/v1/%2576oice-companion/local-asr/100%25/v1/audio/transcriptions",
+      environment: {},
+      fetchImpl: asrFetchSpy,
+      logger,
+    });
+    expect(asrSelfRes.status).toBe(503);
+    expect(asrFetchSpy).not.toHaveBeenCalled();
+  });
+});
