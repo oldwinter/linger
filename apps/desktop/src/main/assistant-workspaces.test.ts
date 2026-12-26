@@ -3258,6 +3258,14 @@ describe("AssistantWorkspacesBridge", () => {
 
       let migRefreshStarted = false;
       let releaseMigRefresh!: () => void;
+      let markGrantEntered!: () => void;
+      const grantEntered = new Promise<void>((r) => {
+        markGrantEntered = r;
+      });
+      let markMigRefreshEntered!: () => void;
+      const migRefreshEntered = new Promise<void>((r) => {
+        markMigRefreshEntered = r;
+      });
 
       const bridge = new AssistantWorkspacesBridge({
         requestDaemon: withHeaderInstanceId(async (method, urlPath, body) => {
@@ -3292,6 +3300,7 @@ describe("AssistantWorkspacesBridge", () => {
           migRefreshStarted = true;
           await new Promise<void>((r) => {
             releaseMigRefresh = r;
+            markMigRefreshEntered();
           });
           return {
             status: 200,
@@ -3315,6 +3324,7 @@ describe("AssistantWorkspacesBridge", () => {
           ensureAuthorizedPath: async (dir) => {
             await new Promise<void>((r) => {
               releaseGrant = r;
+              markGrantEntered();
             });
             return {
               created: true,
@@ -3345,7 +3355,7 @@ describe("AssistantWorkspacesBridge", () => {
       // 1. Switch homeA -> homeB while ensureAuthorizedPath is awaiting -> MUST revoke
       // new grant, send 0 PUTs, and return CANCELLED!
       const pickPromise = bridge.pickAndSetDefaultRoot();
-      await new Promise((r) => setTimeout(r, 20));
+      await grantEntered;
       activeHome = homeB;
       releaseGrant();
       const pickRes = await pickPromise;
@@ -3357,7 +3367,7 @@ describe("AssistantWorkspacesBridge", () => {
       // 2. Migrate on homeB, switch to homeA while summary refresh is in flight ->
       // receipt MUST NOT carry homeA's summary!
       const migPromise = bridge.migrateLegacyOutputs({ agentId: "mgmt-mig-a" });
-      await new Promise((r) => setTimeout(r, 20));
+      await migRefreshEntered;
       expect(migRefreshStarted).toBe(true);
       activeHome = homeA;
       releaseMigRefresh();

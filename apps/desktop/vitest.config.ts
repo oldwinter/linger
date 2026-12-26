@@ -6,5 +6,6 @@ export default defineConfig({
     setupFiles: ["src/test/wait-for-interval.ts"],
     pool: "forks",
     slowTestThreshold: 300,
+    testTimeout: 15_000,
   },
 });

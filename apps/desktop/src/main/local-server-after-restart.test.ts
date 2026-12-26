@@ -1305,7 +1305,7 @@ describe("LocalServerModule after a restart", () => {
       origin: "http://localhost:3000",
       version: APP_VERSION,
     });
-    await vi.waitFor(() =>
+    await waitForInstaller(() =>
       expect(readdirSync(sources)).toEqual([path.basename(current)]),
     );
     await f.host.stop("quit");
@@ -1407,7 +1407,7 @@ describe("LocalServerModule after a restart", () => {
         readFileSync(path.join(f.home, "desktop", "local-server.json"), "utf8"),
       ),
     ).toMatchObject({ repo: current });
-    await vi.waitFor(() =>
+    await waitForInstaller(() =>
       expect(readdirSync(sources)).toEqual([path.basename(current)]),
     );
     await f.host.stop("quit");
@@ -1455,7 +1455,7 @@ describe("LocalServerModule after a restart", () => {
       origin: "http://localhost:3000",
       version: APP_VERSION,
     });
-    await vi.waitFor(() =>
+    await waitForInstaller(() =>
       expect(readdirSync(sources)).toEqual([path.basename(current)]),
     );
     await f.host.stop("quit");
@@ -2072,7 +2072,7 @@ describe("LocalServerModule after a restart", () => {
         readFileSync(path.join(f.home, "desktop", "local-server.json"), "utf8"),
       ),
     ).toMatchObject({ repo: current });
-    await vi.waitFor(() =>
+    await waitForInstaller(() =>
       expect(readdirSync(sources)).toEqual([path.basename(current)]),
     );
     await f.host.stop("quit");

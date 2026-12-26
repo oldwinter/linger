@@ -5554,25 +5554,29 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         progressThrottleMs: 250,
         fetch: async (url) => {
           if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+          const chunks: ReadonlyArray<{
+            advanceMs: number;
+            bytes: Uint8Array;
+          }> = [
+            // 3 quick bursts within 250ms should be throttled.
+            { advanceMs: 0, bytes: payload.subarray(0, 512) },
+            { advanceMs: 50, bytes: payload.subarray(512, 1024) },
+            { advanceMs: 50, bytes: payload.subarray(1024, 1536) },
+            // Cross 250ms throttle window -> emits intermediate update with speed.
+            { advanceMs: 200, bytes: payload.subarray(1536, 2560) },
+            // Next window -> another update.
+            { advanceMs: 300, bytes: payload.subarray(2560, 4096) },
+          ];
+          let chunkIndex = 0;
           const stream = new ReadableStream<Uint8Array>({
-            async start(controller) {
-              // 3 quick bursts within 250ms should be throttled.
-              controller.enqueue(payload.subarray(0, 512));
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              now += 50;
-              controller.enqueue(payload.subarray(512, 1024));
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              now += 50;
-              controller.enqueue(payload.subarray(1024, 1536));
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              // Cross 250ms throttle window -> emits intermediate update with speed.
-              now += 200;
-              controller.enqueue(payload.subarray(1536, 2560));
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              // Next window -> another update.
-              now += 300;
-              controller.enqueue(payload.subarray(2560, 4096));
-              controller.close();
+            pull(controller) {
+              const next = chunks[chunkIndex++];
+              if (!next) {
+                controller.close();
+                return;
+              }
+              now += next.advanceMs;
+              controller.enqueue(next.bytes);
             },
           });
           return new Response(stream, {

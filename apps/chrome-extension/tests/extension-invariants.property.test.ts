@@ -915,6 +915,7 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
             }
             await vi.advanceTimersByTimeAsync(10);
 
+            const pushTimestampMs = Date.now() - 10;
             const helloBeforeManage = helloCount;
             await vi.advanceTimersByTimeAsync(advanceAfterPushMs);
             currentHelloMode = helloStalls ? "stall" : "ok";
@@ -933,7 +934,7 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
               },
             );
 
-            const expectedStale = advanceAfterPushMs >= 5_000;
+            const expectedStale = Date.now() - pushTimestampMs >= 5_000;
             if (!expectedStale || !helloStalls || hasActiveSession) {
               await vi.advanceTimersByTimeAsync(20);
               expect(manageResponse).toBeDefined();

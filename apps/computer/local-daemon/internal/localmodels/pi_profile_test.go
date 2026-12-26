@@ -1786,7 +1786,7 @@ func TestSyncLocalPiProfileThinkingControlAndPreservation(t *testing.T) {
 }
 
 func TestPiModelsSchemaRepairHealsLegacyZeroMaxTokensAndPreservesCustomFields(t *testing.T) {
-	t.Parallel()
+	// Reads deltas on package-global managedPiModelsCache.loads, so keep sequential.
 	stateDir := t.TempDir()
 	piDir := ManagedPiDir(stateDir)
 	modelsPath := filepath.Join(piDir, "models.json")

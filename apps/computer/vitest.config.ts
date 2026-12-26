@@ -7,7 +7,7 @@ export default defineConfig({
     pool: "forks",
     maxWorkers: 4,
     slowTestThreshold: 300,
-    testTimeout: Number(process.env.COMPUTER_TEST_TIMEOUT_MS ?? 5_000),
+    testTimeout: Number(process.env.COMPUTER_TEST_TIMEOUT_MS ?? 15_000),
     include: ["tests/**/*.test.ts"],
   },
 });

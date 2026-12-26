@@ -914,7 +914,7 @@ describe("Voice Mode without a voice key", () => {
 
   it("clears starting state when enter() is aborted during the legacy voice-settings fallback read", async () => {
     const runtime = createTestTeamHubRuntime();
-    let resolveSettings: (() => void) | undefined;
+    const resolveSettings: Array<() => void> = [];
     let settingsRequests = 0;
     runtime.server
       .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () => ({
@@ -931,7 +931,7 @@ describe("Voice Mode without a voice key", () => {
       .on("GET", "/v0/tenants/{tenantId}/voice-settings", () => {
         settingsRequests += 1;
         return new Promise((resolve) => {
-          resolveSettings = () =>
+          resolveSettings.push(() =>
             resolve({
               keep_loaded_seconds: 900,
               language: "auto",
@@ -940,7 +940,8 @@ describe("Voice Mode without a voice key", () => {
               silence_timeout_seconds: 0,
               speech_provider: "local" as const,
               use_gpu: true,
-            });
+            }),
+          );
         });
       });
 
@@ -969,14 +970,17 @@ describe("Voice Mode without a voice key", () => {
       name: "Start Voice Mode",
     });
 
-    // Click while the initial effect's voice-settings read is still pending, so enter() starts its own fallback read.
+    // Wait for the initial effect's voice-settings read to start (and stay pending),
+    // then click so enter() starts its own second fallback read.
+    await waitFor(() => expect(settingsRequests).toBe(1));
     fireEvent.click(button);
     await waitFor(() => expect(settingsRequests).toBeGreaterThanOrEqual(2));
     expect(button).toBeDisabled();
 
-    // Typing in the composer aborts the in-flight fallback read; once the composer clears again, the button must recover.
+    // Typing in the composer aborts the in-flight fallback read; resolve that aborted
+    // second request (keeping the initial effect's request pending) and verify recovery.
     view.rerender(renderControls(false));
-    resolveSettings?.();
+    resolveSettings[1]?.();
     view.rerender(renderControls(true));
 
     await waitFor(() =>

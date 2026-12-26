@@ -6,9 +6,11 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -75,16 +77,22 @@ done
 `
 	}
 	script += "exec \"$FAKE_CLI\" \"$@\"\n"
-	if err := os.WriteFile(path+".next", []byte(script), 0o700); err != nil {
-		t.Fatal(err)
+	// Write the executable wrapper in a short-lived child process so the parent
+	// Go test process never holds an O_WRONLY fd that parallel subtests' fork()
+	// calls could inherit and trigger Linux ETXTBSY (golang/go#22315).
+	nextPath := path + ".next"
+	cmd := exec.Command("/bin/sh", "-c", `cat > "$1" && chmod 0700 "$1"`, "--", nextPath)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("write wrapper %s: %v (%s)", nextPath, err, string(out))
 	}
 	if revision != "v1" {
 		stamp := time.Now().Add(-time.Hour)
-		if err := os.Chtimes(path+".next", stamp, stamp); err != nil {
+		if err := os.Chtimes(nextPath, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Rename(path+".next", path); err != nil {
+	if err := os.Rename(nextPath, path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -116,7 +124,7 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 	initial := discoverResolved(realCtx, opts)
 	d := initial.Installations["antigravity"]
 	if d.Status != "ready" || d.AntigravityFileLogin.Script == nil || d.AccountKeyHash == "" || len(d.Models) == 0 {
-		t.Fatalf("initial wrapper not verified: %s", initial.Diagnostics[0].Status)
+		t.Fatalf("initial wrapper not verified: status=%s err=%q", initial.Diagnostics[0].Status, initial.Diagnostics[0].Error)
 	}
 	if scenario.name == "peer" {
 		peer := RuntimeDiagnostic{Type: "codex", Status: "ready", Version: "0.171.0", ExecutablePath: filepath.Join(home, "codex")}

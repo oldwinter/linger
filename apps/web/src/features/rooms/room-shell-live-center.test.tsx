@@ -675,7 +675,11 @@ describe("RoomShell Live Center state preservation", () => {
         );
       });
 
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      const drawer = await screen.findByTestId("action-center-drawer");
+      expect(drawer).toBeVisible();
+      await waitFor(() =>
+        expect(drawer.contains(document.activeElement)).toBe(true),
+      );
       expect(router.state.location.pathname).toBe(`/t/${tenant.id}/evolution`);
       expect(screen.getByTestId("evolution-surface")).toBeInTheDocument();
 

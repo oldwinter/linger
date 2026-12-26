@@ -97,13 +97,9 @@ func TestBIP39GenerateAndValidationRejectsTampering(t *testing.T) {
 	if err := ValidateMnemonic24(strings.Join(badWords, " ")); !errors.Is(err, ErrUnknownMnemonicWord) {
 		t.Fatalf("unknown word err = %v, want ErrUnknownMnemonicWord", err)
 	}
-	// Bad checksum (flip last word to a different valid word).
+	// Bad checksum (flip LSB of word 23 so the 256-bit entropy is unchanged while the 8-bit checksum always differs).
 	badChecksum := append([]string(nil), words...)
-	if badChecksum[23] == "abandon" {
-		badChecksum[23] = "ability"
-	} else {
-		badChecksum[23] = "abandon"
-	}
+	badChecksum[23] = EnglishWordlist[englishWordIndex()[words[23]]^1]
 	if err := ValidateMnemonic24(strings.Join(badChecksum, " ")); !errors.Is(err, ErrInvalidMnemonicChecksum) {
 		t.Fatalf("bad checksum err = %v, want ErrInvalidMnemonicChecksum", err)
 	}

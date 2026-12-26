@@ -146,10 +146,11 @@ if (typeof document !== "undefined" && !domHarness) {
     }
   }
   expect.extend(jestDomMatchers);
-  // Testing Library findBy/waitFor and vi.waitFor share the 5s budget. They resolve
-  // as soon as the condition holds, so this only bounds how long a genuinely
-  // failing wait takes; first-use lazy chunk transforms can exceed 1s on a loaded machine.
-  configure({ asyncUtilTimeout: 5_000 });
+  // Testing Library findBy/waitFor and vi.waitFor share the 12s budget. They resolve
+  // as soon as the condition holds (in ~1ms via adaptive polling), so this only bounds
+  // how long a genuinely failing wait takes; cold Vite lazy-chunk transforms can exceed
+  // 5s on a heavily loaded CI runner or multi-lane host.
+  configure({ asyncUtilTimeout: 12_000 });
   MotionGlobalConfig.skipAnimations = true;
 
   // jsdom has no layout observer. Geometry tests supply measured entries;
@@ -668,7 +669,7 @@ if (!(SETUP_WRAPPED in vi.waitFor)) {
         callback,
         typeof options === "number"
           ? { interval: 10, timeout: options }
-          : { interval: 10, timeout: 5_000, ...options },
+          : { interval: 10, timeout: 12_000, ...options },
       )) as typeof vi.waitFor,
     { [SETUP_WRAPPED]: true },
   );

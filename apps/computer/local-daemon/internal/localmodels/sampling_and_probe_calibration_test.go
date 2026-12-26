@@ -1056,6 +1056,7 @@ func TestConcurrencyProbeFirstLoadPiSpecOnlyWithoutPrepopulatedSpecs(t *testing.
 	if err := os.WriteFile(keyPath, []byte("first-load-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clock, complete := newParallelProbeCompletion(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer first-load-secret" {
 			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
@@ -1066,9 +1067,7 @@ func TestConcurrencyProbeFirstLoadPiSpecOnlyWithoutPrepopulatedSpecs(t *testing.
 			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		complete(w, r)
 	}))
 	defer srv.Close()
 
@@ -1098,6 +1097,7 @@ func TestConcurrencyProbeFirstLoadPiSpecOnlyWithoutPrepopulatedSpecs(t *testing.
 	record := &recorder{}
 	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
 	lib.progressInterval = time.Hour
+	lib.prober.now = clock.Now
 	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
 
 	// Confirm lib.specs starts completely empty before first Refresh.
@@ -1231,6 +1231,11 @@ func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *
 				t.Fatal(err)
 			}
 
+			var clock *testClock
+			var complete http.HandlerFunc
+			if tc.serverAccepts {
+				clock, complete = newParallelProbeCompletion(t)
+			}
 			var serverHits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				serverHits.Add(1)
@@ -1243,9 +1248,7 @@ func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *
 					_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
 					return
 				}
-				time.Sleep(15 * time.Millisecond)
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+				complete(w, r)
 			}))
 			defer srv.Close()
 
@@ -1267,6 +1270,9 @@ func TestConcurrencyProbePrimaryEmptyWithPinnedKeyReadableDoesNotLoopRefresh(t *
 			record := &recorder{}
 			lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
 			lib.progressInterval = time.Hour
+			if clock != nil {
+				lib.prober.now = clock.Now
+			}
 			lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
 			lib.prober.cfg.readinessTimeout = 50 * time.Millisecond
 			// Pre-populate published PiSpec pointing to deploy_dir/api-key.
@@ -1326,6 +1332,7 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 	if err := os.WriteFile(keyPathA, []byte("secret-endpoint-A\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clock, complete := newParallelProbeCompletion(t)
 	var mu sync.Mutex
 	var seenModels []string
 	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1346,9 +1353,7 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 		mu.Lock()
 		seenModels = append(seenModels, req.Model)
 		mu.Unlock()
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		complete(w, r)
 	}))
 	defer srvA.Close()
 
@@ -1420,6 +1425,7 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 
 	// Prove end-to-end HTTP probe against endpointA sends request body model="spark-cross-layer", never "Spark-B".
 	prober := newConcurrencyProber(t.TempDir(), stateDir)
+	prober.now = clock.Now
 	prober.authLookupWithBinding = func(wire.LocalModel, string) (string, string, string, bool) {
 		return "", "", "", false
 	}
@@ -1518,6 +1524,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 	if err := os.WriteFile(keyPathB, []byte(""), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clockB, completeB := newParallelProbeCompletion(t)
 	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer written-in-place" {
 			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
@@ -1528,9 +1535,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		completeB(w, r)
 	}))
 	defer srvB.Close()
 
@@ -1559,6 +1564,7 @@ func TestConcurrencyProbeEmptyCallbackDoesNotShadowIndexAndInPlaceKeyWriteInvali
 	record := &recorder{}
 	libB := newProbeTestLibrary(t, fake, t.TempDir(), record)
 	libB.progressInterval = time.Hour
+	libB.prober.now = clockB.Now
 	libB.prober.cfg.readinessPollInterval = 1 * time.Millisecond
 	libB.prober.cfg.readinessTimeout = 50 * time.Millisecond
 
@@ -1620,6 +1626,7 @@ func TestConcurrencyProbeRuntimeIndexStrictPathNoCrossModelSecretLeak(t *testing
 		t.Fatal(err)
 	}
 
+	clockB, completeB := newParallelProbeCompletion(t)
 	var sawModelASecretOnB atomic.Bool
 	var hitsOnB atomic.Int32
 	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1639,9 +1646,7 @@ func TestConcurrencyProbeRuntimeIndexStrictPathNoCrossModelSecretLeak(t *testing
 			_, _ = io.WriteString(w, `{"data":[{"id":"Model-B"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		completeB(w, r)
 	}))
 	defer srvB.Close()
 
@@ -1719,6 +1724,7 @@ func TestConcurrencyProbeRuntimeIndexStrictPathNoCrossModelSecretLeak(t *testing
 	record := &recorder{}
 	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
 	lib.progressInterval = time.Hour
+	lib.prober.now = clockB.Now
 	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
 	lib.mu.Lock()
 	lib.specs = []DirectPiModelSpec{{
@@ -1770,6 +1776,7 @@ func TestConcurrencyProbeExplicitPinnedKeyRotationInvalidatesProbeUnknownEvenWhe
 		t.Fatal(err)
 	}
 
+	clock, complete := newParallelProbeCompletion(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer valid-pinned-key" {
 			http.Error(w, "Invalid API Key", http.StatusUnauthorized)
@@ -1780,9 +1787,7 @@ func TestConcurrencyProbeExplicitPinnedKeyRotationInvalidatesProbeUnknownEvenWhe
 			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen3-4B"}]}`)
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		complete(w, r)
 	}))
 	defer srv.Close()
 
@@ -1813,6 +1818,7 @@ func TestConcurrencyProbeExplicitPinnedKeyRotationInvalidatesProbeUnknownEvenWhe
 	record := &recorder{}
 	lib := newProbeTestLibrary(t, fake, t.TempDir(), record)
 	lib.progressInterval = time.Hour
+	lib.prober.now = clock.Now
 	lib.prober.cfg.readinessPollInterval = 1 * time.Millisecond
 	lib.prober.cfg.readinessTimeout = 50 * time.Millisecond
 

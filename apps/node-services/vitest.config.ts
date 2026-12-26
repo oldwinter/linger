@@ -10,7 +10,7 @@ export default defineConfig({
     // fileParallelism: false and groupOrder.
     maxWorkers: process.env.CI ? 3 : 2,
     slowTestThreshold: 300,
-    testTimeout: 5_000,
+    testTimeout: 15_000,
     setupFiles: ["tests/wait-for-interval.ts"],
     environment: "node",
     // Memory's days follow the process time zone; pin one so dates in tests

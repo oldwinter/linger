@@ -453,13 +453,11 @@ func TestR4_P1F_PeriodicReconcileRevokesLANWhenSecretDeletedWithUnchangedIPs(t *
 		t.Fatalf("remove secret: %v", err)
 	}
 
-	// Wait for the periodic refresh ticker (no manual ReconcileLANListeners call).
+	// Wait for the periodic refresh ticker to revoke LAN AND publish the error code.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		svc.airgapMu.RLock()
-		eff := svc.lanEffective
-		svc.airgapMu.RUnlock()
-		if !eff {
+		snap := svc.Status(context.Background())
+		if !snap.LANEffective && snap.LastErrorCode == ErrCodeAuthRequiredForLAN {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

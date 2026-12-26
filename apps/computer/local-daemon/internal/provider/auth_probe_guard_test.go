@@ -744,11 +744,11 @@ fi
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      sleep 0.08
+      sleep 0.15
       printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
       ;;
     *'"method":"session/new"'*)
-      sleep 0.08
+      sleep 0.15
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"M1"}]}}}\n'
       ;;
   esac
@@ -757,7 +757,7 @@ done
 	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Warm the temp shell fixture outside the 200ms probe budget so macOS first-exec scanning does not flake.
+	// Warm the temp shell fixture outside the probe budget so macOS first-exec scanning does not flake.
 	if out, err := exec.CommandContext(t.Context(), cursorPath, "--version").CombinedOutput(); err != nil {
 		t.Fatalf("warm fixture: %v (%s)", err, out)
 	}
@@ -765,7 +765,7 @@ done
 		Runtimes:        []string{"cursor"},
 		ConfiguredPaths: map[string]string{"cursor": cursorPath},
 		Environment:     map[string]string{"HOME": root, "PATH": "/usr/bin:/bin"},
-		Timeout:         250 * time.Millisecond,
+		Timeout:         450 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)

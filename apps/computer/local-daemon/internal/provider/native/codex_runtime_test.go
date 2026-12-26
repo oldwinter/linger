@@ -762,10 +762,10 @@ func TestCodexWarmMCPReadiness(t *testing.T) {
 	t.Run("budget and nil observer", func(t *testing.T) {
 		other := newCodexFake(t, nil, nil)
 		spec := other.spec()
-		spec.PrepareOnly, spec.WarmMCP, spec.StartupBudget = true, true, 50*time.Millisecond
+		spec.PrepareOnly, spec.WarmMCP, spec.StartupBudget = true, true, 300*time.Millisecond
 		spec.MCPReady = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 		out, _ := codexDrain(t, other.runtime(nil), "", spec)
-		if out.Status != statusFailed || !strings.Contains(out.Error, "mcp/readiness exceeded 50ms") {
+		if out.Status != statusFailed || !strings.Contains(out.Error, "mcp/readiness exceeded 300ms") {
 			t.Fatalf("budget = %+v", out)
 		}
 		spec.MCPReady = nil
@@ -1283,8 +1283,9 @@ func TestCodexSteerNeedsConsumptionEvidence(t *testing.T) {
 				t.Fatalf("steer requests = %v", steers)
 			}
 			// A steer Codex may still hold is never carried into a later turn.
-			if _, _, parked := residentEntryOf(codexResidents, fake.home); parked != tc.parked {
-				t.Fatalf("parked = %v, want %v", parked, tc.parked)
+			_, retiring, present := residentEntryOf(codexResidents, fake.home)
+			if parked := present && !retiring; parked != tc.parked {
+				t.Fatalf("parked = %v (present=%v retiring=%v), want %v", parked, present, retiring, tc.parked)
 			}
 		})
 	}

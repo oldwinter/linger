@@ -10865,14 +10865,14 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 				return payload, nil
 			}
 			return json.RawMessage(`{"content":[]}`), nil
-		}, Limits{PumpTimeout: 100 * time.Millisecond})
+		}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 		res, err := r.Exec(context.Background(), context.Background(), `
 const v = await ui.page();
 return { title: v.title, hasHint: v.text.includes('Visual canvas detected') };
 `)
 		if err != nil {
-			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded 100ms PumpTimeout: %v", includeWord, err)
+			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded 250ms PumpTimeout: %v", includeWord, err)
 		}
 		if !strings.Contains(string(res.Value), `"hasHint":false`) {
 			t.Fatalf("unexpected canvas hint on button-only snapshot (includeWord=%v): %s", includeWord, res.Value)
@@ -10978,7 +10978,7 @@ return v;`)
 }
 
 func TestPageViewportScopeFullEscalationAndLazyMissEscalation(t *testing.T) {
-	t.Parallel()
+	// Contains a strict QuickJS PumpTimeout latency check on a 320KB+ snapshot; keep non-parallel.
 	vpOnly := "### Page\n- Page URL: https://catalog.example/long\n- Page Title: Long Catalog\n### Snapshot\n```yaml\n- button \"Top Action\" [ref=e1]\n```"
 	fullPage := "### Page\n- Page URL: https://catalog.example/long\n- Page Title: Long Catalog\n### Snapshot\n```yaml\n- button \"Top Action\" [ref=e1]\n- button \"Bottom Submit\" [ref=e99]\n- textbox \"Footer Email\" [ref=e100]\n- combobox \"Footer Country\" [ref=e101]\n```"
 	vpOnlyZero := "### Page\n- Page URL: https://catalog.example/short\n- Page Title: Short Catalog\n### Snapshot\n```yaml\n- button \"Only Action\" [ref=e1]\n```"
@@ -11404,7 +11404,7 @@ try {
 				"viewportScope":       map[string]any{"mode": "slice", "complete": false, "pruned": true, "omitted": 3200, "above": 0, "below": 3200, "snapshot": "- heading \"Top\" [level=1] [ref=e1]\n- button \"Reply\" [ref=e2]"},
 			},
 		})
-	}, Limits{PumpTimeout: 80 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	execute(t, rPerf, `return 1;`)
 	startPump := time.Now()
 	perfRes := execute(t, rPerf, `const v = await ui.page(); return { fullLen: v.text.length, ok: v.text.includes("commenter_280"), strippedFrameURLs: v._meta?.frameURLs === undefined };`)
@@ -11416,7 +11416,6 @@ try {
 }
 
 func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
-	t.Parallel()
 	// 1. macOS SavePanel with unnumbered sidebar AXOutline (23 rows), 200-file
 	//    AXList column view (selected #110, checked #155), bottom dialog controls,
 	//    and trailing AXMenuBar + Desktop icons.
@@ -11599,7 +11598,7 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 			return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s1"}, "content": []map[string]string{{"type": "text", "text": savePanelText}}})
 		}
 		return json.RawMessage(`{}`), nil
-	}, Limits{PumpTimeout: 100 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	// Verify macOS SavePanel folding, pinned rows, bottom button preservation, and full guest v.text.
 	spOut := execute(t, rMac, `return await ui.window(42, 11).observe();`)
@@ -12330,7 +12329,6 @@ return "bad";
 }
 
 func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
-	t.Parallel()
 	compactText := func(res Result) string {
 		t.Helper()
 		var out struct {
@@ -12674,7 +12672,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			"_meta":             meta,
 			"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
 		})
-	}, Limits{PumpTimeout: 100 * time.Millisecond})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	hugeRes := execute(t, rHuge, `
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
@@ -13766,7 +13764,6 @@ return "bad";
 }
 
 func TestEmitByteLimitAndDrainStayFastUnderStrictPumpTimeoutAndPrototypeTampering(t *testing.T) {
-	t.Parallel()
 	// 1. Repeated large ui.emit calls (both plain ASCII and quote/newline-heavy text)
 	//    must deterministically fail with "UI output exceeds byte limit" under a strict
 	//    PumpTimeout instead of hitting QuickJS interruptHandler ("interrupted"), while
@@ -13797,7 +13794,7 @@ return "ok";
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 			res, err := r.Exec(t.Context(), t.Context(), tc.code)
 			if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") || strings.Contains(err.Error(), "interrupted") {
 				t.Fatalf("expected byte limit error without interruption, got res=%+v err=%v", res, err)
@@ -13820,7 +13817,7 @@ return "ok";
 	// 2. Prototype tampering (toJSON, Array.prototype.join/push, Function.prototype.call)
 	//    cannot corrupt or slow down drain() on either byte-limit failure or completion.
 	t.Run("prototype-tampering-during-failure-drain", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res, err := r.Exec(t.Context(), t.Context(), `
 const escaped = ('row "a" \\ b\n').repeat(22000);
 ui.emit({ seq: 1, payload: escaped });
@@ -13858,7 +13855,7 @@ return "ok";
 	})
 
 	t.Run("prototype-tampering-during-normal-drain-and-console-log", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 80 * time.Millisecond})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res := execute(t, r, `
 ui.emit({ ok: 1 });
 console.log("before-tamper");

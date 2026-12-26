@@ -98,6 +98,7 @@ func providerPrepareFixture(t *testing.T, backend *providerPrepareBackend) (*Dae
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.touchParkedResident = func(string, string) bool { return false }
 	return d, stream
 }
 

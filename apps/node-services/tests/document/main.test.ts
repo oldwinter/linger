@@ -64,6 +64,22 @@ async function occupyPort(server: Server): Promise<number> {
 }
 
 async function freePort(): Promise<number> {
+  // Pick a free loopback port outside standard OS ephemeral ranges (Linux
+  // 32768..60999, macOS/Windows 49152..65535) so parallel listen(0) tests
+  // cannot steal the port between probe-close and worker bind.
+  const base = 18000 + Math.floor(Math.random() * 10000);
+  for (let offset = 0; offset < 200; offset += 1) {
+    const candidate = 18000 + ((base - 18000 + offset) % 10000);
+    const server = createServer();
+    const ok = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(candidate, "127.0.0.1", () => resolve(true));
+    });
+    if (ok) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      return candidate;
+    }
+  }
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();

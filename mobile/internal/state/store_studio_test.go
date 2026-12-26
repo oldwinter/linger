@@ -96,6 +96,9 @@ func TestAppStoreStudioSnapshotTimelapseDisconnectAndSSEDebounce(t *testing.T) {
 	}
 
 	// 5. SSE run/card burst triggers a debounced RefreshStudioSnapshot.
+	if !srv.WaitSSESubscribers(1, 3*time.Second) {
+		t.Fatal("timed out waiting for SSE subscriber to connect before burst")
+	}
 	srv.ConfigureStudio(func(st *testutil.StudioServerState) {
 		st.Snapshot.StudioLighting = api.StudioLightingDay
 	})

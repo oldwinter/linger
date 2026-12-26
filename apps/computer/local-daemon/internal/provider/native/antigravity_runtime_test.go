@@ -157,7 +157,6 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 }
 
 func TestAntigravityLeavesPromptUnchangedWithoutHooks(t *testing.T) {
-	t.Parallel()
 	previous := antigravityHookEndpointFunc
 	t.Cleanup(func() { antigravityHookEndpointFunc = previous })
 	antigravityHookEndpointFunc = func() (*AntigravityHookEndpoint, error) {
@@ -2243,13 +2242,13 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 }
 
 func TestAntigravityProbeCatalogDeadline(t *testing.T) {
-	shortenForTest(t, &antigravityProbeCatalogWait, 100*time.Millisecond)
+	shortenForTest(t, &antigravityProbeCatalogWait, 300*time.Millisecond)
 	for _, tc := range []struct {
 		stage   string
 		timeout time.Duration
 	}{
-		{"catalog", 70 * time.Millisecond},
-		{"catalog_retry", 180 * time.Millisecond},
+		{"catalog", 200 * time.Millisecond},
+		{"catalog_retry", 450 * time.Millisecond},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			t.Parallel()

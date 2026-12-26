@@ -882,6 +882,10 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 	var activeRefreshes atomic.Int32
 	var maxConcurrentRefreshes atomic.Int32
 	var totalRefreshes atomic.Int32
+	var gateMu sync.Mutex
+	var firstEntered chan struct{}
+	var releaseFirst chan struct{}
+	var firstEnteredOnce sync.Once
 	refreshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/v0/me") {
 			cur := activeRefreshes.Add(1)
@@ -891,8 +895,14 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 					break
 				}
 			}
-			totalRefreshes.Add(1)
-			time.Sleep(500 * time.Microsecond)
+			n := totalRefreshes.Add(1)
+			gateMu.Lock()
+			entered, release := firstEntered, releaseFirst
+			gateMu.Unlock()
+			if n == 1 && entered != nil && release != nil {
+				firstEnteredOnce.Do(func() { close(entered) })
+				<-release
+			}
 			activeRefreshes.Add(-1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{
@@ -912,6 +922,16 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 		activeRefreshes.Store(0)
 		maxConcurrentRefreshes.Store(0)
 		totalRefreshes.Store(0)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		gateMu.Lock()
+		firstEntered = entered
+		releaseFirst = release
+		firstEnteredOnce = sync.Once{}
+		gateMu.Unlock()
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unblock()
 
 		cl, err := api.NewClient(api.ClientConfig{BaseURL: refreshSrv.URL, AllowPlainHTTP: true})
 		if err != nil {
@@ -946,6 +966,13 @@ func TestProperty_StoreConnectGenerationAndCoalescedRefresh_b43871516(t *testing
 			}(stale)
 		}
 		wg.Wait()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			unblock()
+			t.Fatal("timed out waiting for initial coalesced refresh to start")
+		}
+		unblock()
 
 		// Wait for the coalesced refresh loop to settle.
 		deadline := time.Now().Add(2 * time.Second)

@@ -1,4 +1,8 @@
 import { createServer, type Server } from "node:http";
+import {
+  createServer as createTcpServer,
+  type Server as TcpServer,
+} from "node:net";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,7 +22,7 @@ import {
 } from "./v2-runtime-helpers.js";
 
 const tempDirs: string[] = [];
-const servers: Server[] = [];
+const servers: Array<Server | TcpServer> = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), prefix));
@@ -76,6 +80,16 @@ async function listenJson(
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   return { server, port: typeof addr === "object" && addr ? addr.port : 0 };
+}
+
+async function listenUnreachable(): Promise<number> {
+  // Keep the loopback port bound and reset every incoming connection so no
+  // parallel test can steal the ephemeral port before health probes run.
+  const server = createTcpServer((socket) => socket.destroy());
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  return typeof addr === "object" && addr ? addr.port : 0;
 }
 
 afterEach(async () => {
@@ -204,15 +218,8 @@ describe("buildV2HealthProbes (P0-C)", () => {
       status: 200,
       body: { status: "ok" },
     }));
-    // TeamHub simulates exit code 42 -> port closed / unreachable.
-    const closedTeamhub = await listenJson(() => ({
-      status: 200,
-      body: { ok: true },
-    }));
-    const deadTeamhubPort = closedTeamhub.port;
-    await new Promise<void>((resolve) =>
-      closedTeamhub.server.close(() => resolve()),
-    );
+    // TeamHub simulates exit code 42 -> port unreachable (connection reset while port stays held).
+    const deadTeamhubPort = await listenUnreachable();
 
     const store = new BundleStoreModule({ home, target: "darwin-arm64" });
     const watchdog = new HealthWatchdogModule();
@@ -291,12 +298,7 @@ describe("buildV2HealthProbes (P0-C)", () => {
       status: 200,
       body: { ok: true },
     }));
-    const deadNs = await listenJson(() => ({
-      status: 200,
-      body: { status: "ok" },
-    }));
-    const deadNsPort = deadNs.port;
-    await new Promise<void>((resolve) => deadNs.server.close(() => resolve()));
+    const deadNsPort = await listenUnreachable();
 
     const probes = buildV2HealthProbes({
       changed: ["backend"],
