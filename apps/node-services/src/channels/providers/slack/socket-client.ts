@@ -197,7 +197,11 @@ export class SlackSocketClient {
         await waitForAbort(signal);
         return;
       }
-      failures += 1;
+      if (result === "disconnected") {
+        failures = 0;
+      } else {
+        failures += 1;
+      }
       await this.#sleepImpl(backoff(failures, this.#randomImpl), signal).catch(
         () => undefined,
       );
@@ -207,7 +211,7 @@ export class SlackSocketClient {
   async #connect(
     endpoint: string,
     signal: AbortSignal,
-  ): Promise<"aborted" | "closed" | SlackPermanentError> {
+  ): Promise<"aborted" | "closed" | "disconnected" | SlackPermanentError> {
     if (isNodeAirgapBlockingOutbound()) {
       recordNodeAirgapBlocked("channel", "socket", SLACK_API_HOST);
       return "aborted";
@@ -271,7 +275,9 @@ export class SlackSocketClient {
         if (this.#connectionClose === onAbort)
           this.#connectionClose = undefined;
       };
-      const finish = (result: "aborted" | "closed" | SlackPermanentError) => {
+      const finish = (
+        result: "aborted" | "closed" | "disconnected" | SlackPermanentError,
+      ) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -345,6 +351,7 @@ export class SlackSocketClient {
         closeSocket("cancelled");
         finish("closed");
       }, this.#options.connectTimeoutMs ?? SLACK_WS_CONNECT_TIMEOUT_MS);
+      this.#connectTimer.unref?.();
       ws.onopen = () => {
         connected = true;
         recordNodeNetworkActivity({
@@ -360,6 +367,7 @@ export class SlackSocketClient {
         this.#pingTimer = setInterval(() => {
           send({ type: "ping" });
         }, pingEvery);
+        this.#pingTimer.unref?.();
       };
       ws.onmessage = (event) => {
         const decoded = decodeMessage(event.data);
@@ -392,7 +400,7 @@ export class SlackSocketClient {
                 : undefined;
           const permanent = permanentForDisconnect(reason, undefined);
           closeSocket(permanent ? "complete" : "cancelled");
-          finish(permanent ?? "closed");
+          finish(permanent ?? (connected ? "disconnected" : "closed"));
           return;
         }
         if (envelope.type === "hello") {
@@ -419,7 +427,7 @@ export class SlackSocketClient {
           targetUrlOrHost: host,
           state: "complete",
         });
-        finish(permanent ?? (connected ? "closed" : "closed"));
+        finish(permanent ?? (connected ? "disconnected" : "closed"));
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });

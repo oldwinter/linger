@@ -1,19 +1,12 @@
 import { channelPlainText } from "@linger/service-kit/channel-bridge";
 
+import { graphemeSafeSliceLength } from "../../channel-resilience-lingerx.js";
 import { DINGTALK_MAX_TEXT_CHARS } from "./protocol.js";
 
 const FENCE_LINE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/u;
 
 export function graphemeSafeCut(text: string, maxChars: number): number {
-  const limit = Math.max(1, Math.floor(maxChars));
-  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  let cut = 0;
-  for (const part of segmenter.segment(text)) {
-    const end = part.index + part.segment.length;
-    if (end > limit) break;
-    cut = end;
-  }
-  return cut || Math.min(limit, text.length);
+  return graphemeSafeSliceLength(text, maxChars);
 }
 
 function fenceMarker(
@@ -45,6 +38,7 @@ function hasFence(text: string): boolean {
 }
 
 interface FenceBlock {
+  readonly start: number;
   readonly openingLine: string;
   readonly openingEnd: number;
   readonly marker: string;
@@ -55,7 +49,12 @@ interface FenceBlock {
 function findFenceBlock(text: string): FenceBlock | undefined {
   let offset = 0;
   let opening:
-    | { readonly line: string; readonly end: number; readonly marker: string }
+    | {
+        readonly start: number;
+        readonly line: string;
+        readonly end: number;
+        readonly marker: string;
+      }
     | undefined;
   while (offset < text.length) {
     const newline = text.indexOf("\n", offset);
@@ -65,6 +64,7 @@ function findFenceBlock(text: string): FenceBlock | undefined {
     const marker = fenceMarker(line);
     if (marker && !opening)
       opening = {
+        start: offset,
         line,
         end: next,
         marker: line.trimStart().slice(0, marker.size),
@@ -77,6 +77,7 @@ function findFenceBlock(text: string): FenceBlock | undefined {
       /^\s*$/u.test(line.replace(/^ {0,3}/u, "").slice(marker.size))
     )
       return {
+        start: opening.start,
         openingLine: opening.line,
         openingEnd: opening.end,
         marker: opening.marker,
@@ -87,6 +88,7 @@ function findFenceBlock(text: string): FenceBlock | undefined {
   }
   return opening
     ? {
+        start: opening.start,
         openingLine: opening.line,
         openingEnd: opening.end,
         marker: opening.marker,
@@ -129,7 +131,7 @@ function splitFence(
   const bodyEnd = block.closeStart ?? text.length;
   const body = text.slice(block.openingEnd, bodyEnd);
   const wrapper = block.openingLine.length + close.length + 2;
-  if (wrapper > limit) {
+  if (wrapper >= limit) {
     // A pair of fences cannot fit in one provider chunk. Remove only the
     // syntax and preserve the code payload as ordinary text, so no chunk has
     // an unclosed fence and the splitter still consumes the whole block.
@@ -140,18 +142,26 @@ function splitFence(
       rest: text.slice(block.end).trimStart(),
     };
   }
-  const bodyLimit = Math.max(1, limit - wrapper);
+  const bodyLimit = limit - wrapper;
   const chunks: string[] = [];
   let remaining = body;
   while (remaining.length > bodyLimit) {
-    const cut = graphemeSafeCut(remaining, bodyLimit);
+    const maxSlice = Math.max(1, graphemeSafeCut(remaining, bodyLimit));
+    const nl = remaining.slice(0, maxSlice).lastIndexOf("\n");
+    if (nl > 0) {
+      chunks.push(`${block.openingLine}\n${remaining.slice(0, nl)}\n${close}`);
+      remaining = remaining.slice(nl + 1);
+      continue;
+    }
     chunks.push(
-      `${block.openingLine}\n${remaining.slice(0, Math.max(1, cut))}\n${close}`,
+      `${block.openingLine}\n${remaining.slice(0, maxSlice)}\n${close}`,
     );
-    remaining = remaining.slice(Math.max(1, cut));
+    remaining = remaining.slice(maxSlice);
   }
-  if (remaining || chunks.length === 0)
-    chunks.push(`${block.openingLine}\n${remaining}\n${close}`);
+  if (remaining || chunks.length === 0) {
+    const tail = remaining.endsWith("\n") ? remaining.slice(0, -1) : remaining;
+    chunks.push(`${block.openingLine}\n${tail}\n${close}`);
+  }
   return { chunks, rest: text.slice(block.end).trimStart() };
 }
 
@@ -173,14 +183,12 @@ export function splitDingTalkPlainText(
       rest = rest.slice(used).trimStart();
       continue;
     }
-    const fenceStart = rest.indexOf(fence.openingLine);
-    if (fenceStart > 0) {
-      const cut = Math.min(fenceStart, limit);
-      chunks.push(...splitRaw(rest.slice(0, cut), limit));
-      rest = rest.slice(cut).trimStart();
+    if (fence.start > 0) {
+      chunks.push(...splitRaw(rest.slice(0, fence.start), limit));
+      rest = rest.slice(fence.start).trimStart();
       continue;
     }
-    if (fence.end <= limit) {
+    if (fence.end - fence.start <= limit) {
       chunks.push(rest.slice(0, fence.end).trim());
       rest = rest.slice(fence.end).trimStart();
       continue;

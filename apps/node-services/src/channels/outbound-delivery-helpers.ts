@@ -478,6 +478,8 @@ export function isConfirmedNotSentOutcome(
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
     outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
+    outcome.errorCode === "FEISHU_RATE_LIMITED" ||
+    outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
     outcome.errorCode === "WECHAT_SESSION_COOLDOWN" ||
     outcome.errorCode === "DISCORD_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
@@ -529,6 +531,8 @@ export function isPermanentSendRejection(
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
     outcome.errorCode === "SLACK_NOT_PAIRED" ||
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
+    outcome.errorCode === "FEISHU_RATE_LIMITED" ||
+    outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
@@ -541,7 +545,8 @@ export function isPermanentSendRejection(
     outcome.errorCode === "TELEGRAM_SEND_REJECTED" ||
     outcome.errorCode === "TELEGRAM_BOT_BLOCKED" ||
     outcome.errorCode === "DISCORD_SEND_REJECTED" ||
-    outcome.errorCode === "DISCORD_DM_BLOCKED"
+    outcome.errorCode === "DISCORD_DM_BLOCKED" ||
+    outcome.errorCode === "WECHAT_SEND_REJECTED"
   );
 }
 
@@ -623,6 +628,8 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "DISCORD_RATE_LIMITED" ||
     outcome.errorCode === "SLACK_NOT_PAIRED" ||
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
+    outcome.errorCode === "FEISHU_RATE_LIMITED" ||
+    outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||

@@ -8,6 +8,7 @@ import {
   recordNodeAirgapBlocked,
   recordNodeNetworkActivity,
 } from "../../../airgap-runtime.js";
+import { computeJitteredBackoffMs } from "../../channel-resilience-lingerx.js";
 import {
   assertSafeFeishuApiUrl,
   assertSafeFeishuWsUrl,
@@ -352,6 +353,8 @@ export interface FeishuWsClientOptions {
   readonly fetchImpl: typeof fetch;
   readonly webSocketFactory?: FeishuWebSocketFactory;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly randomImpl?: () => number;
+  readonly connectTimeoutMs?: number;
   readonly baseOriginOverride?: string;
   readonly onData: (
     frame: FeishuFrame,
@@ -400,8 +403,11 @@ export class FeishuWsClient {
   readonly #options: FeishuWsClientOptions;
   readonly #wsFactory: FeishuWebSocketFactory;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #randomImpl: () => number;
+  readonly #connectTimeoutMs: number;
   readonly #assembler = new FeishuFragmentAssembler();
   #socket: FeishuWebSocketLike | undefined;
+  #connectTimer: ReturnType<typeof setTimeout> | undefined;
   #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   #lastPongAt = 0;
   #pingMs = FEISHU_WS_DEFAULT_PING_MS;
@@ -411,11 +417,17 @@ export class FeishuWsClient {
     this.#options = options;
     this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#connectTimeoutMs = Math.max(
+      10,
+      options.connectTimeoutMs ?? FEISHU_WS_CONNECT_TIMEOUT_MS,
+    );
   }
 
   async start(signal: AbortSignal): Promise<void> {
     let failures = 0;
     while (!signal.aborted && !isNodeAirgapBlockingOutbound()) {
+      let openedThisAttempt = false;
       try {
         const endpoint = await fetchFeishuWsEndpoint({
           region: this.#options.region,
@@ -427,8 +439,25 @@ export class FeishuWsClient {
             ? { baseOriginOverride: this.#options.baseOriginOverride }
             : {}),
         });
-        await this.#runSocket(endpoint.url, endpoint.clientConfig, signal);
-        failures = 0;
+        await this.#runSocket(
+          endpoint.url,
+          endpoint.clientConfig,
+          signal,
+          () => {
+            openedThisAttempt = true;
+            failures = 0;
+          },
+        );
+        if (!openedThisAttempt && !signal.aborted) {
+          failures += 1;
+          const backoffMs = computeJitteredBackoffMs({
+            attempt: failures,
+            baseMs: 1_000,
+            maxMs: 60_000,
+            random: this.#randomImpl,
+          });
+          await this.#sleepImpl(backoffMs, signal).catch(() => undefined);
+        }
       } catch (error) {
         this.#closeSocket();
         if (signal.aborted || error instanceof AirgapBlockedError) return;
@@ -436,15 +465,19 @@ export class FeishuWsClient {
           await this.#options.onFatalError(error);
           return;
         }
-        failures += 1;
+        failures = openedThisAttempt ? 1 : failures + 1;
+        const backoffMs = computeJitteredBackoffMs({
+          attempt: failures,
+          baseMs: 1_000,
+          maxMs: 60_000,
+          random: this.#randomImpl,
+        });
         this.#options.logger.log("warn", "channels.feishu_ws_reconnect", {
           binding_id: this.#options.bindingId,
           failures,
+          backoff_ms: backoffMs,
         });
-        await this.#sleepImpl(
-          Math.min(60_000, 1_000 * 2 ** Math.min(failures - 1, 6)),
-          signal,
-        ).catch(() => undefined);
+        await this.#sleepImpl(backoffMs, signal).catch(() => undefined);
       }
     }
   }
@@ -457,6 +490,7 @@ export class FeishuWsClient {
     url: string,
     clientConfig: Record<string, unknown> | undefined,
     signal: AbortSignal,
+    onOpened: () => void,
   ): Promise<void> {
     this.#pingMs = pingInterval(clientConfig);
     this.#lastPongAt = Date.now();
@@ -482,12 +516,31 @@ export class FeishuWsClient {
       let settled = false;
       let sentBytes = 0;
       let receivedBytes = 0;
+      const clearConnectTimer = (): void => {
+        if (this.#connectTimer !== undefined) {
+          clearTimeout(this.#connectTimer);
+          this.#connectTimer = undefined;
+        }
+      };
+      const safeCloseSocket = (code: number, reason: string): void => {
+        try {
+          socket.close(code, reason);
+        } catch {
+          // Ignore close errors on already-closed sockets.
+        }
+      };
       const finish = (error?: Error): void => {
         if (settled) return;
         settled = true;
+        clearConnectTimer();
         this.#stopHeartbeat();
         offAirgap();
         signal.removeEventListener("abort", abort);
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        if (this.#socket === socket) this.#socket = undefined;
         this.#options.onDisconnected?.();
         recordNodeNetworkActivity({
           source: "channel",
@@ -502,7 +555,7 @@ export class FeishuWsClient {
         else resolve();
       };
       const abort = (): void => {
-        socket.close(1000, "aborted");
+        clearConnectTimer();
         recordNodeNetworkActivity({
           source: "channel",
           kind: "sync",
@@ -512,11 +565,19 @@ export class FeishuWsClient {
           received: receivedBytes,
           state: "cancelled",
         });
+        safeCloseSocket(1000, "aborted");
         finish();
       };
       const offAirgap = onNodeAirgapChange((blocking) => {
         if (blocking) abort();
       });
+      this.#connectTimer = setTimeout(() => {
+        this.#connectTimer = undefined;
+        if (settled || signal.aborted) return;
+        safeCloseSocket(4000, "connect timeout");
+        finish(new Error("Feishu WebSocket handshake timed out"));
+      }, this.#connectTimeoutMs);
+      this.#connectTimer.unref?.();
       const sendFrame = (frame: FeishuFrame): void => {
         if (socket.readyState !== WS_OPEN) return;
         const bytes = encodeFeishuFrame(frame);
@@ -585,6 +646,8 @@ export class FeishuWsClient {
         void this.#options.onData(frame, payload);
       };
       socket.onopen = () => {
+        clearConnectTimer();
+        onOpened();
         recordNodeNetworkActivity({
           source: "channel",
           kind: "sync",
@@ -666,11 +729,24 @@ export class FeishuWsClient {
   }
 
   #closeSocket(): void {
+    if (this.#connectTimer !== undefined) {
+      clearTimeout(this.#connectTimer);
+      this.#connectTimer = undefined;
+    }
     this.#stopHeartbeat();
     this.#assembler.clear();
     if (this.#socket) {
-      this.#socket.close(1000, "stopped");
+      const socket = this.#socket;
       this.#socket = undefined;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try {
+        socket.close(1000, "stopped");
+      } catch {
+        // Ignore close errors on already-closed sockets.
+      }
     }
   }
 }

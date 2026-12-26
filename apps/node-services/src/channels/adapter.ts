@@ -302,6 +302,8 @@ export function isRateLimitRuntimeErrorCode(
     errorCode === "DISCORD_RATE_LIMITED" ||
     errorCode === "TELEGRAM_RATE_LIMITED" ||
     errorCode === "SLACK_RATE_LIMITED" ||
+    errorCode === "FEISHU_RATE_LIMITED" ||
+    errorCode === "DINGTALK_RATE_LIMITED" ||
     errorCode === "WECHAT_SESSION_COOLDOWN"
   );
 }

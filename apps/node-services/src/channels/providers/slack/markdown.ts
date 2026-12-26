@@ -1,19 +1,12 @@
 import { channelPlainText } from "@linger/service-kit/channel-bridge";
 
+import { graphemeSafeSliceLength } from "../../channel-resilience-lingerx.js";
 import { SLACK_MAX_TEXT_CHARS } from "./protocol.js";
 
 const FENCE_LINE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/u;
 
 export function graphemeSafeCut(text: string, maxChars: number): number {
-  const limit = Math.max(1, Math.floor(maxChars));
-  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  let cut = 0;
-  for (const segment of segmenter.segment(text)) {
-    const end = segment.index + segment.segment.length;
-    if (end > limit) break;
-    cut = end;
-  }
-  return cut || Math.min(limit, text.length);
+  return graphemeSafeSliceLength(text, maxChars);
 }
 
 function fenceMarker(
@@ -139,21 +132,36 @@ function splitFenceBlock(
   const bodyEnd = block.closeStart ?? text.length;
   const body = text.slice(block.openingEnd, bodyEnd);
   const wrapperLength = block.openingLine.length + closing.length + 2;
-  if (wrapperLength > limit)
+  if (wrapperLength >= limit) {
+    const language = block.openingLine.replace(block.marker, "").trim();
+    const payload = language ? `${language}\n${body}` : body;
     return {
-      chunks: splitRaw(text.slice(block.start, block.end), limit),
+      chunks: splitRaw(payload, limit),
       rest: text.slice(block.end),
     };
-  const bodyLimit = Math.max(1, limit - wrapperLength);
+  }
+  const bodyLimit = limit - wrapperLength;
   const chunks: string[] = [];
   let remaining = body;
   while (remaining.length > bodyLimit) {
-    const cut = Math.max(1, graphemeSafeCut(remaining, bodyLimit));
-    chunks.push(`${block.openingLine}\n${remaining.slice(0, cut)}\n${closing}`);
-    remaining = remaining.slice(cut);
+    const maxSlice = Math.max(1, graphemeSafeCut(remaining, bodyLimit));
+    const nl = remaining.slice(0, maxSlice).lastIndexOf("\n");
+    if (nl > 0) {
+      chunks.push(
+        `${block.openingLine}\n${remaining.slice(0, nl)}\n${closing}`,
+      );
+      remaining = remaining.slice(nl + 1);
+      continue;
+    }
+    chunks.push(
+      `${block.openingLine}\n${remaining.slice(0, maxSlice)}\n${closing}`,
+    );
+    remaining = remaining.slice(maxSlice);
   }
-  if (remaining || !chunks.length)
-    chunks.push(`${block.openingLine}\n${remaining}\n${closing}`);
+  if (remaining || !chunks.length) {
+    const tail = remaining.endsWith("\n") ? remaining.slice(0, -1) : remaining;
+    chunks.push(`${block.openingLine}\n${tail}\n${closing}`);
+  }
   return { chunks, rest: text.slice(block.end) };
 }
 

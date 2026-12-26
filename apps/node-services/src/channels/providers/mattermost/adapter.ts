@@ -1,3 +1,4 @@
+import { sleep } from "@linger/service-kit";
 import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import {
   formatChannelPairedGreeting,
@@ -6,6 +7,7 @@ import {
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
+import { computeJitteredBackoffMs } from "../../channel-resilience-lingerx.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
@@ -59,6 +61,8 @@ export interface MattermostAdapterOptions {
   readonly fetchImpl?: typeof fetch;
   readonly lookupImpl?: SelfHostedLookup;
   readonly webSocketFactory?: MattermostWebSocketFactory;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly randomImpl?: () => number;
 }
 
 export class MattermostAdapter implements ChannelAdapter {
@@ -72,6 +76,8 @@ export class MattermostAdapter implements ChannelAdapter {
   readonly #fetchImpl: typeof fetch | undefined;
   readonly #lookupImpl: SelfHostedLookup | undefined;
   readonly #webSocketFactory: MattermostWebSocketFactory | undefined;
+  readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #randomImpl: () => number;
   #botId: string | undefined;
   #remoteUserId: string | undefined;
   #channelId: string | undefined;
@@ -100,6 +106,8 @@ export class MattermostAdapter implements ChannelAdapter {
     this.#fetchImpl = options.fetchImpl;
     this.#lookupImpl = options.lookupImpl;
     this.#webSocketFactory = options.webSocketFactory;
+    this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#randomImpl = options.randomImpl ?? Math.random;
   }
   canSend(): SendPreflight {
     return isNodeAirgapBlockingOutbound()
@@ -123,111 +131,176 @@ export class MattermostAdapter implements ChannelAdapter {
 
   async start(ctx: AdapterRunContext): Promise<void> {
     this.#runSignal = ctx.signal;
+    let consecutiveFailures = 0;
     try {
-      const me = await mattermostWhoAmI({
-        serverUrl: this.#serverUrl,
-        accessToken: this.#accessToken,
-        allowPrivateNetwork: this.#allowPrivateNetwork,
-        abortSignal: ctx.signal,
-        fetchImpl: this.#fetchImpl,
-        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-      });
-      this.#botId = me.id;
-      if (this.#remoteUserId) {
-        const channel = await mattermostGetDirectChannel({
-          serverUrl: this.#serverUrl,
-          accessToken: this.#accessToken,
-          allowPrivateNetwork: this.#allowPrivateNetwork,
-          botId: this.#botId,
-          ownerId: this.#remoteUserId,
-          abortSignal: ctx.signal,
-          fetchImpl: this.#fetchImpl,
-          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-        });
-        this.#channelId = channel.id;
-        if (channel.type !== "D")
-          throw new MattermostPermanentError(
-            "MATTERMOST_NOT_DIRECT_CHANNEL",
-            "Mattermost channel is not direct.",
-          );
-        this.#verifiedDirectChannels.add(channel.id);
-      }
-      await ctx.onStatus({
-        runtimeStatus: "connected",
-        errorCode: null,
-        cooldownUntil: null,
-      });
-      this.#ws = new MattermostWebSocketClient({
-        serverUrl: this.#serverUrl,
-        accessToken: this.#accessToken,
-        allowPrivateNetwork: this.#allowPrivateNetwork,
-        signal: ctx.signal,
-        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-        ...(this.#webSocketFactory ? { factory: this.#webSocketFactory } : {}),
-        onEvent: (event) => {
-          void this.#handleEvent(event, ctx);
-        },
-        onFatalError: (errorCode) => {
-          void ctx.onStatus({
-            runtimeStatus: "error",
-            errorCode,
+      while (!ctx.signal.aborted && !isNodeAirgapBlockingOutbound()) {
+        let connectedThisAttempt = false;
+        try {
+          if (!this.#botId) {
+            const me = await mattermostWhoAmI({
+              serverUrl: this.#serverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              abortSignal: ctx.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            this.#botId = me.id;
+          }
+          if (this.#remoteUserId && !this.#verifiedDirectChannels.size) {
+            const channel = await mattermostGetDirectChannel({
+              serverUrl: this.#serverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              botId: this.#botId,
+              ownerId: this.#remoteUserId,
+              abortSignal: ctx.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            this.#channelId = channel.id;
+            if (channel.type !== "D")
+              throw new MattermostPermanentError(
+                "MATTERMOST_NOT_DIRECT_CHANNEL",
+                "Mattermost channel is not direct.",
+              );
+            this.#verifiedDirectChannels.add(channel.id);
+          }
+          this.#ws = new MattermostWebSocketClient({
+            serverUrl: this.#serverUrl,
+            accessToken: this.#accessToken,
+            allowPrivateNetwork: this.#allowPrivateNetwork,
+            signal: ctx.signal,
+            ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            ...(this.#webSocketFactory
+              ? { factory: this.#webSocketFactory }
+              : {}),
+            onEvent: (event) => {
+              void this.#handleEvent(event, ctx);
+            },
+            onFatalError: (errorCode) => {
+              void ctx.onStatus({
+                runtimeStatus: "error",
+                errorCode,
+                cooldownUntil: null,
+              });
+            },
+          });
+          await this.#ws.connect();
+          connectedThisAttempt = true;
+          consecutiveFailures = 0;
+          await ctx.onStatus({
+            runtimeStatus: "connected",
+            errorCode: null,
             cooldownUntil: null,
           });
-        },
-      });
-      await this.#ws.connect();
-    } catch (error) {
-      if (
-        ctx.signal.aborted ||
-        isNodeAirgapBlockingOutbound() ||
-        error instanceof AirgapBlockedError
-      )
-        return;
-      if (error instanceof SelfHostedUrlError) {
-        this.#clearRuntimeState();
-        await ctx.onStatus({
-          runtimeStatus: "error",
-          errorCode: error.errorCode,
-          cooldownUntil: null,
-        });
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) return resolve();
-          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return;
+          await this.#ws.waitUntilClosed();
+          this.#ws.close();
+          this.#ws = undefined;
+          if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
+          consecutiveFailures = 1;
+          const reconnectMs = computeJitteredBackoffMs({
+            attempt: consecutiveFailures,
+            baseMs: 2_000,
+            maxMs: 60_000,
+            random: this.#randomImpl,
+          });
+          await ctx.onStatus({
+            runtimeStatus: "error",
+            errorCode: "MATTERMOST_NETWORK_ERROR",
+            cooldownUntil: null,
+          });
+          await this.#sleepImpl(reconnectMs, ctx.signal).catch(() => undefined);
+        } catch (error) {
+          this.#ws?.close();
+          this.#ws = undefined;
+          if (
+            ctx.signal.aborted ||
+            isNodeAirgapBlockingOutbound() ||
+            error instanceof AirgapBlockedError
+          )
+            return;
+          if (error instanceof SelfHostedUrlError) {
+            this.#clearRuntimeState();
+            await ctx.onStatus({
+              runtimeStatus: "error",
+              errorCode: error.errorCode,
+              cooldownUntil: null,
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          if (error instanceof MattermostPermanentError) {
+            this.#clearRuntimeState();
+            await ctx.onStatus({
+              runtimeStatus:
+                error.errorCode === "MATTERMOST_AUTH_EXPIRED"
+                  ? "auth_expired"
+                  : "error",
+              errorCode: error.errorCode,
+              cooldownUntil: null,
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          const auth =
+            error instanceof MattermostApiError &&
+            (error.httpStatus === 401 || error.httpStatus === 403);
+          if (auth) {
+            await ctx.onStatus({
+              runtimeStatus: "auth_expired",
+              errorCode: "MATTERMOST_AUTH_EXPIRED",
+              cooldownUntil: null,
+            });
+            this.#logger.log("warn", "channels.mattermost_start_failed", {
+              binding_id: this.#bindingId,
+              error_code: "MATTERMOST_AUTH_EXPIRED",
+            });
+            await new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) return resolve();
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+            });
+            return;
+          }
+          consecutiveFailures = connectedThisAttempt
+            ? 1
+            : consecutiveFailures + 1;
+          const backoffMs = computeJitteredBackoffMs({
+            attempt: consecutiveFailures,
+            baseMs: 2_000,
+            maxMs: 60_000,
+            random: this.#randomImpl,
+          });
+          await ctx.onStatus({
+            runtimeStatus: "error",
+            errorCode: "MATTERMOST_NETWORK_ERROR",
+            cooldownUntil: null,
+          });
+          this.#logger.log("warn", "channels.mattermost_start_failed", {
+            binding_id: this.#bindingId,
+            error_code: "MATTERMOST_NETWORK_ERROR",
+            failures: consecutiveFailures,
+            backoff_ms: backoffMs,
+          });
+          await this.#sleepImpl(backoffMs, ctx.signal).catch(() => undefined);
+        }
       }
-      if (error instanceof MattermostPermanentError) {
-        this.#clearRuntimeState();
-        await ctx.onStatus({
-          runtimeStatus: "error",
-          errorCode: error.errorCode,
-          cooldownUntil: null,
-        });
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) return resolve();
-          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return;
-      }
-      const auth =
-        error instanceof MattermostApiError &&
-        (error.httpStatus === 401 || error.httpStatus === 403);
-      await ctx.onStatus({
-        runtimeStatus: auth ? "auth_expired" : "error",
-        errorCode: auth
-          ? "MATTERMOST_AUTH_EXPIRED"
-          : "MATTERMOST_NETWORK_ERROR",
-        cooldownUntil: null,
-      });
-      this.#logger.log("warn", "channels.mattermost_start_failed", {
-        binding_id: this.#bindingId,
-        error_code: auth
-          ? "MATTERMOST_AUTH_EXPIRED"
-          : "MATTERMOST_NETWORK_ERROR",
-      });
     } finally {
       this.#ws?.close();
       this.#ws = undefined;
+      this.#runSignal = undefined;
       if (ctx.signal.aborted || isNodeAirgapBlockingOutbound())
         this.#clearRuntimeState();
     }
@@ -530,12 +603,25 @@ export class MattermostAdapter implements ChannelAdapter {
         confirmedNotSent: true,
         errorCode: error.errorCode,
       };
-    if (error instanceof MattermostApiError)
+    if (error instanceof MattermostApiError) {
+      const permanentRejection =
+        !error.retryable &&
+        !error.ambiguousDelivery &&
+        !error.intentCasConflict &&
+        error.confirmedNotSent &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.httpStatus !== 401 &&
+        error.httpStatus !== 403 &&
+        error.httpStatus !== 408 &&
+        error.httpStatus !== 409 &&
+        error.httpStatus !== 429;
       return {
         ok: false,
         retryable: error.retryable,
         confirmedNotSent: error.confirmedNotSent,
         ambiguousDelivery: error.ambiguousDelivery,
+        ...(permanentRejection ? { permanentRejection: true } : {}),
         ...(error.intentCasConflict ? { intentCasConflict: true } : {}),
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
@@ -543,6 +629,7 @@ export class MattermostAdapter implements ChannelAdapter {
             ? "CHANNEL_INTENT_CAS_CONFLICT"
             : `MATTERMOST_HTTP_${String(error.httpStatus)}`,
       };
+    }
     if (error instanceof MattermostPermanentError)
       return {
         ok: false,
