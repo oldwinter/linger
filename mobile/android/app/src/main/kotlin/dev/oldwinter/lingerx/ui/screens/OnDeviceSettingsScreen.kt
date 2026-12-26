@@ -199,6 +199,7 @@ fun OnDeviceSettingsScreen(
                 options = listOf(
                     DownloadMirrorSource.HUGGINGFACE.name to stringResource(R.string.ondevice_mirror_hf),
                     DownloadMirrorSource.HF_MIRROR.name to stringResource(R.string.ondevice_mirror_cn),
+                    DownloadMirrorSource.MODELSCOPE.name to stringResource(R.string.ondevice_mirror_modelscope),
                 ),
                 selectedKey = state.config.downloadMirror.name,
                 onSelect = { key ->
@@ -675,6 +676,8 @@ private fun ModelCatalogRow(
         ModelTierBadge.LIGHTWEIGHT -> R.string.ondevice_tier_lightweight
         ModelTierBadge.FLAGSHIP_GOOGLE -> R.string.ondevice_tier_flagship_google
         ModelTierBadge.ULTRA_FAST -> R.string.ondevice_tier_ultra_fast
+        ModelTierBadge.VISION_MULTIMODAL -> R.string.ondevice_tier_vision_multimodal
+        ModelTierBadge.COMING_SOON -> R.string.ondevice_tier_coming_soon
         ModelTierBadge.IMPORTED -> R.string.ondevice_tier_imported
     }
     val tierDot = when (spec.tier) {

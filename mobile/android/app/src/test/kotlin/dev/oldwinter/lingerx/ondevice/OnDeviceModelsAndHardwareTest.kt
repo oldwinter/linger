@@ -13,8 +13,8 @@ import java.nio.file.Files
 class OnDeviceModelsAndHardwareTest {
 
     @Test
-    fun `curated catalog includes all 5 expected models with HF and CN mirror URLs`() {
-        val ids = OnDeviceModelCatalog.curatedModels.map { it.id }
+    fun `curated catalog includes legacy litertlm models and Phase 1-2 Q4 GGML models with 3-mirror URLs`() {
+        val liteRtIds = OnDeviceModelCatalog.curatedLiteRtModels.map { it.id }
         assertEquals(
             listOf(
                 "qwen3-4b-instruct-2507",
@@ -23,7 +23,18 @@ class OnDeviceModelsAndHardwareTest {
                 "gemma-4-e4b",
                 "qwen3-0.6b",
             ),
-            ids,
+            liteRtIds,
+        )
+
+        val fastIds = OnDeviceModelCatalog.curatedFastGgmlModels.map { it.id }
+        assertEquals(
+            listOf(
+                "spark-x2.6-4b-q4km",
+                "minicpm-v-4.7-1b-q4km",
+                "minicpm5-15b-a2.5b-q4",
+                "qwen4-35b-a3b-q4",
+            ),
+            fastIds,
         )
 
         val qwen4b = OnDeviceModelCatalog.findById("qwen3-4b-instruct-2507")!!
@@ -35,6 +46,49 @@ class OnDeviceModelsAndHardwareTest {
             "https://hf-mirror.com/litert-community/Qwen3-4B-Instruct-2507/resolve/main/qwen3_4b_instruct_2507_mixed_int4.litertlm?download=true",
             qwen4b.downloadUrl(DownloadMirrorSource.HF_MIRROR),
         )
+
+        val spark = OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!
+        assertEquals(OnDeviceEngineFamily.LINGER_FAST_GGML, spark.engineFamily)
+        assertEquals("spark2_5", spark.modelFamilyHint)
+        assertTrue(spark.downloadUrl(DownloadMirrorSource.MODELSCOPE).startsWith("https://modelscope.cn/models/"))
+
+        val minicpmV = OnDeviceModelCatalog.findById("minicpm-v-4.7-1b-q4km")!!
+        assertTrue(minicpmV.supportsVision)
+        assertEquals(listOf(256, 512, 1024), minicpmV.supportedVisionResolutions)
+        assertEquals(2, minicpmV.resolvedArtifacts().size)
+        assertTrue(minicpmV.resolvedArtifacts().any { it.role == ModelArtifactRole.MMPROJ })
+
+        val qwen4Moe = OnDeviceModelCatalog.findById("qwen4-35b-a3b-q4")!!
+        assertTrue(qwen4Moe.comingSoon)
+        assertEquals("qwen4", qwen4Moe.modelFamilyHint)
+        assertEquals(12, qwen4Moe.minRecommendedRamGb)
+        assertTrue(qwen4Moe.requiresFastUfs)
+    }
+
+    @Test
+    fun `legacy config json with enableThinking boolean migrates cleanly to ThinkingEffort`() {
+        val dir = Files.createTempDirectory("linger-legacy-cfg").toFile()
+        try {
+            File(dir, "config.json").writeText(
+                """
+                {
+                  "activeSource": "on_device_litert",
+                  "selectedModelId": "qwen3-1.7b",
+                  "enableThinking": true,
+                  "maxContextTokens": 16384,
+                  "unknownLegacyField": "ignored"
+                }
+                """.trimIndent(),
+            )
+            val store = LocalChatStore(dir)
+            val cfg = store.loadConfig(DeviceHardwareProfile())
+            assertEquals(LocalExecutionSource.ON_DEVICE_LITERT, cfg.activeSource)
+            assertEquals(ThinkingEffort.MEDIUM, cfg.effectiveThinkingEffort())
+            assertEquals(16384, cfg.maxContextTokens)
+            assertTrue(cfg.enableThinking)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

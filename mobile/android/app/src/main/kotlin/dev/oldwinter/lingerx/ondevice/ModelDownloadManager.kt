@@ -1,76 +1,412 @@
 package dev.oldwinter.lingerx.ondevice
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * Resumable HTTP downloader and Android SAF `.litertlm` importer.
- * Stores all model weights under `filesDir/ondevice-llm/models/` so nothing is
- * bundled into the APK and nothing touches desktop sync storage.
+ * Monotonic progress and EMA throughput/ETA tracker preventing progress bar regressions
+ * or NaN/zero-jitter spikes across HTTP Range reconnects, retries, and mirror failovers.
+ */
+class SteadyDownloadTracker(
+    private val initialTotalBytes: Long,
+    private val initialBytes: Long = 0L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private var maxDownloadedBytes: Long = initialBytes.coerceAtLeast(0L)
+    private var totalBytes: Long = maxOf(initialTotalBytes.coerceAtLeast(0L), maxDownloadedBytes)
+    private var lastSampleBytes: Long = maxDownloadedBytes
+    private var lastSampleTimeMs: Long = clockMs()
+    private var emaBytesPerSecond: Double = 0.0
+
+    data class Snapshot(
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val bytesPerSecond: Long,
+        val etaSeconds: Long?,
+    )
+
+    fun update(currentBytes: Long, reportedTotalBytes: Long = totalBytes): Snapshot {
+        val now = clockMs()
+        val safeCurrent = currentBytes.coerceAtLeast(0L)
+        if (safeCurrent > maxDownloadedBytes) {
+            maxDownloadedBytes = safeCurrent
+        }
+        if (reportedTotalBytes > 0L) {
+            totalBytes = maxOf(reportedTotalBytes, maxDownloadedBytes)
+        } else {
+            totalBytes = maxOf(totalBytes, maxDownloadedBytes)
+        }
+
+        val elapsedMs = now - lastSampleTimeMs
+        val deltaBytes = (maxDownloadedBytes - lastSampleBytes).coerceAtLeast(0L)
+        if (elapsedMs >= MIN_SAMPLE_WINDOW_MS) {
+            val instantRate = (deltaBytes.toDouble() * 1000.0) / elapsedMs.toDouble()
+            if (instantRate.isFinite() && instantRate >= 0.0) {
+                emaBytesPerSecond = if (emaBytesPerSecond <= 0.0) {
+                    instantRate
+                } else {
+                    (EMA_ALPHA * instantRate) + ((1.0 - EMA_ALPHA) * emaBytesPerSecond)
+                }
+            }
+            lastSampleBytes = maxDownloadedBytes
+            lastSampleTimeMs = now
+        }
+
+        val speed = if (emaBytesPerSecond.isFinite() && emaBytesPerSecond > 0.0) {
+            emaBytesPerSecond.toLong()
+        } else {
+            0L
+        }
+        val remaining = (totalBytes - maxDownloadedBytes).coerceAtLeast(0L)
+        val eta = if (speed > 0L && totalBytes > 0L) {
+            (remaining + speed - 1L) / speed
+        } else {
+            null
+        }
+        return Snapshot(
+            downloadedBytes = maxDownloadedBytes,
+            totalBytes = totalBytes,
+            bytesPerSecond = speed,
+            etaSeconds = eta,
+        )
+    }
+
+    /** Explicitly resets monotonic high-water mark after a verified ETag 200 full restart. */
+    fun resetForRestart(newTotalBytes: Long = totalBytes) {
+        maxDownloadedBytes = 0L
+        totalBytes = newTotalBytes.coerceAtLeast(0L)
+        lastSampleBytes = 0L
+        lastSampleTimeMs = clockMs()
+        emaBytesPerSecond = 0.0
+    }
+
+    companion object {
+        private const val MIN_SAMPLE_WINDOW_MS = 250L
+        private const val EMA_ALPHA = 0.35
+    }
+}
+
+data class DownloadPreflightPolicy(
+    val wifiOnly: Boolean = false,
+    val pauseOnLowBattery: Boolean = true,
+    val minBatteryPercent: Int = 15,
+    val pauseOnThermalThrottling: Boolean = true,
+    val minAbsoluteHeadroomBytes: Long = TWO_GIB,
+    val remainingMultiplier: Long = 2L,
+) {
+    companion object {
+        const val TWO_GIB: Long = 2L * 1024L * 1024L * 1024L
+    }
+}
+
+data class DownloadPreflightResult(
+    val allowed: Boolean,
+    val requiredFreeBytes: Long,
+    val availableFreeBytes: Long,
+    val blockReason: String? = null,
+    val ufsAdvisory: String? = null,
+)
+
+@Serializable
+internal data class ArtifactResumeMetadata(
+    val etag: String = "",
+    val lastModified: String = "",
+    val totalBytes: Long = 0L,
+    val mirror: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+internal data class BundleCommitManifest(
+    val modelId: String,
+    val artifacts: Map<String, String>, // fileName -> verified sha256 or size marker
+    val committedAtMs: Long,
+)
+
+/**
+ * Resumable multi-artifact HTTP downloader v2 and Android SAF `.litertlm` / `.gguf` importer.
+ *
+ * Security & reliability invariants:
+ * - Multi-file manifest bundle atomic download (only marks installed once every artifact completes).
+ * - Mandatory streaming SHA-256 verification on ALL completion paths including HTTP 416
+ *   (never trusts local `.part` file size alone to bypass integrity checks).
+ * - `ETag` / `If-Range` consistency: if a remote file changes and server responds `200 OK`,
+ *   truncates `.part` to 0 bytes and restarts cleanly instead of appending corrupt bytes.
+ * - 3-source automatic failover across ModelScope, HF-Mirror, and HuggingFace.
+ * - Pre-flight disk (`max(2 * remainingBytes, 2 GiB)`), UFS speed advisory, Wi-Fi, battery & thermal checks.
  */
 class OnDeviceModelStorage(
     private val modelsRootDir: File,
+    private val availableStorageProvider: () -> Long = { defaultAvailableStorageBytes(modelsRootDir) },
+    private val enforceTwoGiBHeadroom: Boolean = true,
 ) {
     private val importedDir: File = File(modelsRootDir, "imported")
+    private val bundlesDir: File = File(modelsRootDir, "bundles")
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     init {
         modelsRootDir.mkdirs()
         importedDir.mkdirs()
+        bundlesDir.mkdirs()
+    }
+
+    fun bundleDir(spec: OnDeviceModelSpec): File = File(bundlesDir, sanitizeSegment(spec.id))
+
+    private fun bundleCommitMarker(spec: OnDeviceModelSpec): File =
+        File(bundleDir(spec), ".bundle-complete.json")
+
+    fun artifactFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
+        if (!spec.localPathOverride.isNullOrBlank() && artifact.role == ModelArtifactRole.WEIGHTS) {
+            val overrideFile = File(spec.localPathOverride)
+            return if (overrideFile.isDirectory) File(overrideFile, artifact.fileName) else overrideFile
+        }
+        return if (spec.isMultiFileBundle) {
+            File(bundleDir(spec), artifact.fileName)
+        } else {
+            File(modelsRootDir, artifact.fileName)
+        }
+    }
+
+    fun artifactPartFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
+        val target = artifactFile(spec, artifact)
+        return File(target.parentFile ?: modelsRootDir, "${target.name}.part")
+    }
+
+    fun artifactMetaFile(spec: OnDeviceModelSpec, artifact: ModelArtifactSpec): File {
+        val target = artifactFile(spec, artifact)
+        return File(target.parentFile ?: modelsRootDir, "${target.name}.meta.json")
     }
 
     fun modelFile(spec: OnDeviceModelSpec): File {
         if (!spec.localPathOverride.isNullOrBlank()) {
-            return File(spec.localPathOverride)
+            val f = File(spec.localPathOverride)
+            if (f.isDirectory) {
+                val primary = spec.resolvedArtifacts().firstOrNull { it.role == ModelArtifactRole.WEIGHTS }
+                return File(f, primary?.fileName ?: spec.fileName)
+            }
+            return f
         }
-        return File(modelsRootDir, spec.fileName)
+        val primary = spec.resolvedArtifacts().firstOrNull { it.role == ModelArtifactRole.WEIGHTS }
+            ?: spec.resolvedArtifacts().first()
+        return artifactFile(spec, primary)
     }
 
-    fun partialFile(spec: OnDeviceModelSpec): File =
-        File(modelsRootDir, "${spec.fileName}.part")
+    fun partialFile(spec: OnDeviceModelSpec): File {
+        val primary = spec.resolvedArtifacts().firstOrNull { it.role == ModelArtifactRole.WEIGHTS }
+            ?: spec.resolvedArtifacts().first()
+        return artifactPartFile(spec, primary)
+    }
+
+    fun resolveBundle(spec: OnDeviceModelSpec): EngineModelBundle? {
+        if (!isDownloaded(spec)) return null
+        val artifacts = spec.resolvedArtifacts()
+        val primaryArtifact = artifacts.firstOrNull { it.role == ModelArtifactRole.WEIGHTS } ?: artifacts.first()
+        val primaryFile = artifactFile(spec, primaryArtifact)
+        if (!primaryFile.isFile || primaryFile.length() <= 0L) return null
+
+        val mmproj = artifacts.firstOrNull { it.role == ModelArtifactRole.MMPROJ }
+            ?.let { artifactFile(spec, it) }
+            ?.takeIf { it.isFile && it.length() > 0L }
+        val shards = artifacts.filter { it.role == ModelArtifactRole.SHARD }
+            .map { artifactFile(spec, it) }
+            .filter { it.isFile && it.length() > 0L }
+        val engramPle = artifacts.firstOrNull { it.role == ModelArtifactRole.ENGRAM_PLE }
+            ?.let { artifactFile(spec, it) }
+            ?.takeIf { it.isFile && it.length() > 0L }
+        val draft = artifacts.firstOrNull { it.role == ModelArtifactRole.DRAFT }
+            ?.let { artifactFile(spec, it) }
+            ?.takeIf { it.isFile && it.length() > 0L }
+        val expertsDir = artifacts.firstOrNull { it.role == ModelArtifactRole.EXPERTS_INDEX }
+            ?.let { artifactFile(spec, it).parentFile }
+            ?.takeIf { it.isDirectory }
+
+        return EngineModelBundle(
+            spec = spec,
+            primaryFile = primaryFile,
+            mmprojFile = mmproj,
+            shardFiles = shards,
+            engramPleFile = engramPle,
+            draftFile = draft,
+            expertsDir = expertsDir,
+        )
+    }
 
     fun isDownloaded(spec: OnDeviceModelSpec): Boolean {
-        val f = modelFile(spec)
-        return f.isFile && f.length() > 0L
+        if (spec.comingSoon) return false
+        val requiredArtifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        if (spec.isMultiFileBundle && !spec.isImported) {
+            if (!bundleCommitMarker(spec).isFile) return false
+        }
+        return requiredArtifacts.all { artifact ->
+            val f = artifactFile(spec, artifact)
+            f.isFile && f.length() > 0L
+        }
     }
 
     fun currentDownloadState(spec: OnDeviceModelSpec): ModelDownloadProgress {
-        val finalFile = modelFile(spec)
-        if (finalFile.isFile && finalFile.length() > 0L) {
+        val artifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        val totalExpected = artifacts.sumOf { it.expectedSizeBytes }.coerceAtLeast(spec.expectedSizeBytes)
+        if (isDownloaded(spec)) {
+            val actualTotal = artifacts.sumOf { artifactFile(spec, it).length() }
             return ModelDownloadProgress(
                 modelId = spec.id,
                 phase = DownloadPhase.DOWNLOADED,
-                downloadedBytes = finalFile.length(),
-                totalBytes = finalFile.length(),
+                downloadedBytes = actualTotal,
+                totalBytes = actualTotal,
+                completedArtifactCount = artifacts.size,
+                totalArtifactCount = artifacts.size,
             )
         }
-        val part = partialFile(spec)
-        if (part.isFile && part.length() > 0L) {
+
+        var partialSum = 0L
+        var completedCount = 0
+        for (artifact in artifacts) {
+            val finalFile = artifactFile(spec, artifact)
+            val part = artifactPartFile(spec, artifact)
+            when {
+                finalFile.isFile && finalFile.length() > 0L -> {
+                    partialSum += finalFile.length()
+                    completedCount += 1
+                }
+                part.isFile && part.length() > 0L -> {
+                    partialSum += part.length()
+                }
+            }
+        }
+        if (partialSum > 0L) {
             return ModelDownloadProgress(
                 modelId = spec.id,
                 phase = DownloadPhase.PAUSED,
-                downloadedBytes = part.length(),
-                totalBytes = spec.expectedSizeBytes.coerceAtLeast(part.length()),
+                downloadedBytes = partialSum,
+                totalBytes = maxOf(totalExpected, partialSum),
+                completedArtifactCount = completedCount,
+                totalArtifactCount = artifacts.size,
             )
         }
         return ModelDownloadProgress(
             modelId = spec.id,
             phase = DownloadPhase.NOT_DOWNLOADED,
             downloadedBytes = 0L,
-            totalBytes = spec.expectedSizeBytes,
+            totalBytes = totalExpected,
+            completedArtifactCount = 0,
+            totalArtifactCount = artifacts.size,
+        )
+    }
+
+    fun remainingBytesFor(spec: OnDeviceModelSpec): Long {
+        val artifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        var remaining = 0L
+        for (artifact in artifacts) {
+            val finalFile = artifactFile(spec, artifact)
+            if (finalFile.isFile && finalFile.length() > 0L) continue
+            val partLen = artifactPartFile(spec, artifact).takeIf { it.isFile }?.length() ?: 0L
+            val expected = artifact.expectedSizeBytes.takeIf { it > 0L } ?: spec.expectedSizeBytes
+            remaining += (expected - partLen).coerceAtLeast(0L)
+        }
+        return remaining
+    }
+
+    fun evaluatePreflight(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        policy: DownloadPreflightPolicy = DownloadPreflightPolicy(),
+        isMeteredNetwork: Boolean = false,
+    ): DownloadPreflightResult {
+        val remaining = remainingBytesFor(spec)
+        val avail = availableStorageBytes()
+        val minHeadroom = if (enforceTwoGiBHeadroom) policy.minAbsoluteHeadroomBytes else MIN_LEGACY_HEADROOM_BYTES
+        val requiredFree = if (remaining > 0L) {
+            maxOf(remaining * policy.remainingMultiplier, minHeadroom)
+        } else {
+            0L
+        }
+
+        val ufsAdvisory = if (
+            spec.requiresFastUfs &&
+            hardware.ufsSequentialReadMbPerSec > 0.0 &&
+            hardware.ufsSequentialReadMbPerSec < RECOMMENDED_FAST_UFS_MB_PER_SEC
+        ) {
+            "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s) is below recommended ${RECOMMENDED_FAST_UFS_MB_PER_SEC.toInt()} MB/s for MoE streaming."
+        } else {
+            null
+        }
+
+        if (spec.comingSoon) {
+            return DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = requiredFree,
+                availableFreeBytes = avail,
+                blockReason = spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." },
+                ufsAdvisory = ufsAdvisory,
+            )
+        }
+        if (avail != Long.MAX_VALUE && requiredFree > 0L && avail < requiredFree) {
+            return DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = requiredFree,
+                availableFreeBytes = avail,
+                blockReason = "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free).",
+                ufsAdvisory = ufsAdvisory,
+            )
+        }
+        if (policy.wifiOnly && isMeteredNetwork) {
+            return DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = requiredFree,
+                availableFreeBytes = avail,
+                blockReason = "Wi-Fi-only downloads enabled; connect to an unmetered Wi-Fi network to resume.",
+                ufsAdvisory = ufsAdvisory,
+            )
+        }
+        if (policy.pauseOnLowBattery && !hardware.charging && hardware.batteryPercent < policy.minBatteryPercent) {
+            return DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = requiredFree,
+                availableFreeBytes = avail,
+                blockReason = "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models.",
+                ufsAdvisory = ufsAdvisory,
+            )
+        }
+        if (policy.pauseOnThermalThrottling &&
+            (hardware.thermalStatus == "serious" || hardware.thermalStatus == "critical")
+        ) {
+            return DownloadPreflightResult(
+                allowed = false,
+                requiredFreeBytes = requiredFree,
+                availableFreeBytes = avail,
+                blockReason = "Device thermal state is ${hardware.thermalStatus}; pausing download until device cools down.",
+                ufsAdvisory = ufsAdvisory,
+            )
+        }
+        return DownloadPreflightResult(
+            allowed = true,
+            requiredFreeBytes = requiredFree,
+            availableFreeBytes = avail,
+            ufsAdvisory = ufsAdvisory,
         )
     }
 
@@ -86,117 +422,361 @@ class OnDeviceModelStorage(
         return sumDir(modelsRootDir)
     }
 
-    fun availableStorageBytes(): Long = runCatching {
-        modelsRootDir.mkdirs()
-        StatFs(modelsRootDir.absolutePath).availableBytes
-    }.getOrDefault(Long.MAX_VALUE)
+    fun availableStorageBytes(): Long = runCatching { availableStorageProvider() }.getOrDefault(Long.MAX_VALUE)
 
     fun deleteModel(spec: OnDeviceModelSpec): Boolean {
-        val finalFile = modelFile(spec)
-        val part = partialFile(spec)
         var deleted = false
-        if (part.exists()) deleted = part.delete() || deleted
-        if (finalFile.exists()) deleted = finalFile.delete() || deleted
+        for (artifact in spec.resolvedArtifacts()) {
+            val finalFile = artifactFile(spec, artifact)
+            val part = artifactPartFile(spec, artifact)
+            val meta = artifactMetaFile(spec, artifact)
+            if (part.exists()) deleted = part.delete() || deleted
+            if (meta.exists()) deleted = meta.delete() || deleted
+            if (finalFile.exists()) deleted = finalFile.delete() || deleted
+        }
+        if (spec.isMultiFileBundle && !spec.isImported) {
+            val bDir = bundleDir(spec)
+            if (bDir.exists()) {
+                deleted = bDir.deleteRecursively() || deleted
+            }
+        }
         return deleted
     }
 
     /**
-     * Downloads a `.litertlm` file with HTTP Range resume support, redirect handling
-     * (Hugging Face / Xet CDN / hf-mirror.com), speed calculation, and atomic rename.
+     * Downloads a single-file or multi-file manifest model bundle with:
+     * - 3-source automatic failover (ModelScope / HF-Mirror / HuggingFace),
+     * - `ETag` / `If-Range` resume validation,
+     * - Mandatory streaming SHA-256 verification on every completion path (including HTTP 416),
+     * - Atomic bundle commit & monotonic [SteadyDownloadTracker] progress/ETA reporting.
      */
     suspend fun downloadModel(
         spec: OnDeviceModelSpec,
         mirror: DownloadMirrorSource,
         onProgress: (ModelDownloadProgress) -> Unit,
+        hardware: DeviceHardwareProfile = DeviceHardwareProfile(),
+        preflightPolicy: DownloadPreflightPolicy = DownloadPreflightPolicy(),
+        isMeteredNetwork: Boolean = false,
+        urlResolver: (DownloadMirrorSource, ModelArtifactSpec) -> String = { m, art ->
+            spec.downloadUrlForArtifact(m, art)
+        },
     ): File = withContext(Dispatchers.IO) {
-        val urlStr = spec.downloadUrl(mirror)
-        require(urlStr.startsWith("https://") || urlStr.startsWith("http://127.0.0.1")) {
-            "Model download URL must use HTTPS"
+        val preflight = evaluatePreflight(spec, hardware, preflightPolicy, isMeteredNetwork)
+        if (!preflight.allowed) {
+            throw IOException(preflight.blockReason ?: "Download blocked by pre-flight policy")
         }
+
         modelsRootDir.mkdirs()
-        val destFile = modelFile(spec)
-        if (destFile.isFile && destFile.length() > 0L) {
+        if (spec.isMultiFileBundle) {
+            bundleDir(spec).mkdirs()
+        }
+
+        val artifacts = spec.resolvedArtifacts().filterNot { it.optional }
+        if (isDownloaded(spec)) {
+            val total = artifacts.sumOf { artifactFile(spec, it).length() }
             onProgress(
                 ModelDownloadProgress(
                     modelId = spec.id,
                     phase = DownloadPhase.DOWNLOADED,
-                    downloadedBytes = destFile.length(),
-                    totalBytes = destFile.length(),
+                    downloadedBytes = total,
+                    totalBytes = total,
+                    completedArtifactCount = artifacts.size,
+                    totalArtifactCount = artifacts.size,
                 ),
             )
-            return@withContext destFile
+            return@withContext modelFile(spec)
         }
 
-        val partFile = partialFile(spec)
+        val totalBundleExpected = artifacts.sumOf { it.expectedSizeBytes }.coerceAtLeast(spec.expectedSizeBytes)
+        val initialBytes = artifacts.sumOf { art ->
+            val fin = artifactFile(spec, art)
+            val part = artifactPartFile(spec, art)
+            when {
+                fin.isFile && fin.length() > 0L -> fin.length()
+                part.isFile && part.length() > 0L -> part.length()
+                else -> 0L
+            }
+        }
+        val tracker = SteadyDownloadTracker(
+            initialTotalBytes = totalBundleExpected,
+            initialBytes = initialBytes,
+        )
+
+        val verifiedHashes = LinkedHashMap<String, String>()
+        var completedBytesBeforeCurrent = 0L
+        var completedArtifactCount = 0
+
+        for (artifact in artifacts) {
+            currentCoroutineContext().ensureActive()
+            val destFile = artifactFile(spec, artifact)
+            if (destFile.isFile && destFile.length() > 0L) {
+                if (artifact.sha256.isNotBlank()) {
+                    val actual = computeFileSha256(destFile)
+                    if (!digestsEqual(actual, artifact.sha256)) {
+                        destFile.delete()
+                    } else {
+                        verifiedHashes[artifact.fileName] = actual
+                        completedBytesBeforeCurrent += destFile.length()
+                        completedArtifactCount += 1
+                        continue
+                    }
+                } else {
+                    verifiedHashes[artifact.fileName] = "size:${destFile.length()}"
+                    completedBytesBeforeCurrent += destFile.length()
+                    completedArtifactCount += 1
+                    continue
+                }
+            }
+
+            val mirrorChain = resolveMirrorFailoverOrder(mirror, spec, artifact, urlResolver)
+            if (mirrorChain.isEmpty()) {
+                throw IOException("No valid download URL available for ${artifact.fileName}")
+            }
+
+            val verifiedDigest = downloadArtifactWithFailover(
+                spec = spec,
+                artifact = artifact,
+                mirrorChain = mirrorChain,
+                completedBytesBeforeCurrent = completedBytesBeforeCurrent,
+                completedArtifactCount = completedArtifactCount,
+                totalArtifactCount = artifacts.size,
+                totalBundleExpected = totalBundleExpected,
+                tracker = tracker,
+                onProgress = onProgress,
+            )
+            verifiedHashes[artifact.fileName] = verifiedDigest
+            completedBytesBeforeCurrent += destFile.length()
+            completedArtifactCount += 1
+        }
+
+        if (spec.isMultiFileBundle) {
+            val commit = BundleCommitManifest(
+                modelId = spec.id,
+                artifacts = verifiedHashes,
+                committedAtMs = System.currentTimeMillis(),
+            )
+            val marker = bundleCommitMarker(spec)
+            val tmpMarker = File(marker.parentFile, "${marker.name}.tmp")
+            tmpMarker.writeText(json.encodeToString(commit), Charsets.UTF_8)
+            if (!tmpMarker.renameTo(marker)) {
+                tmpMarker.copyTo(marker, overwrite = true)
+                tmpMarker.delete()
+            }
+        }
+
+        val finalTotal = artifacts.sumOf { artifactFile(spec, it).length() }
+        onProgress(
+            ModelDownloadProgress(
+                modelId = spec.id,
+                phase = DownloadPhase.DOWNLOADED,
+                downloadedBytes = finalTotal,
+                totalBytes = finalTotal,
+                completedArtifactCount = artifacts.size,
+                totalArtifactCount = artifacts.size,
+            ),
+        )
+        modelFile(spec)
+    }
+
+    private suspend fun downloadArtifactWithFailover(
+        spec: OnDeviceModelSpec,
+        artifact: ModelArtifactSpec,
+        mirrorChain: List<Pair<DownloadMirrorSource, String>>,
+        completedBytesBeforeCurrent: Long,
+        completedArtifactCount: Int,
+        totalArtifactCount: Int,
+        totalBundleExpected: Long,
+        tracker: SteadyDownloadTracker,
+        onProgress: (ModelDownloadProgress) -> Unit,
+    ): String {
+        var lastError: Throwable? = null
+        for ((sourceMirror, url) in mirrorChain) {
+            currentCoroutineContext().ensureActive()
+            try {
+                return downloadSingleArtifact(
+                    spec = spec,
+                    artifact = artifact,
+                    sourceMirror = sourceMirror,
+                    urlStr = url,
+                    completedBytesBeforeCurrent = completedBytesBeforeCurrent,
+                    completedArtifactCount = completedArtifactCount,
+                    totalArtifactCount = totalArtifactCount,
+                    totalBundleExpected = totalBundleExpected,
+                    tracker = tracker,
+                    onProgress = onProgress,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                lastError = err
+            }
+        }
+        throw (lastError as? IOException) ?: IOException(
+            lastError?.message ?: "All download mirrors failed for ${artifact.fileName}",
+            lastError,
+        )
+    }
+
+    private suspend fun downloadSingleArtifact(
+        spec: OnDeviceModelSpec,
+        artifact: ModelArtifactSpec,
+        sourceMirror: DownloadMirrorSource,
+        urlStr: String,
+        completedBytesBeforeCurrent: Long,
+        completedArtifactCount: Int,
+        totalArtifactCount: Int,
+        totalBundleExpected: Long,
+        tracker: SteadyDownloadTracker,
+        onProgress: (ModelDownloadProgress) -> Unit,
+    ): String {
+        require(urlStr.startsWith("https://") || urlStr.startsWith("http://127.0.0.1")) {
+            "Model download URL must use HTTPS"
+        }
+        val destFile = artifactFile(spec, artifact)
+        destFile.parentFile?.mkdirs()
+        val partFile = artifactPartFile(spec, artifact)
+        val metaFile = artifactMetaFile(spec, artifact)
+
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
-        val neededBytes = (spec.expectedSizeBytes - existingBytes).coerceAtLeast(0L)
-        val avail = availableStorageBytes()
-        if (avail != Long.MAX_VALUE && neededBytes > 0L && avail < neededBytes + MIN_STORAGE_HEADROOM_BYTES) {
-            throw IOException("Not enough free storage on device for ${spec.displayName}")
-        }
+        val savedMeta = readMeta(metaFile)
+        val ifRangeToken = savedMeta?.etag?.takeIf { it.isNotBlank() }
+            ?: savedMeta?.lastModified?.takeIf { it.isNotBlank() }
 
+        val snap0 = tracker.update(completedBytesBeforeCurrent + existingBytes, totalBundleExpected)
         onProgress(
             ModelDownloadProgress(
                 modelId = spec.id,
                 phase = DownloadPhase.DOWNLOADING,
-                downloadedBytes = existingBytes,
-                totalBytes = spec.expectedSizeBytes,
+                downloadedBytes = snap0.downloadedBytes,
+                totalBytes = snap0.totalBytes,
+                bytesPerSecond = snap0.bytesPerSecond,
+                etaSeconds = snap0.etaSeconds,
+                activeMirror = sourceMirror,
+                activeArtifactFileName = artifact.fileName,
+                completedArtifactCount = completedArtifactCount,
+                totalArtifactCount = totalArtifactCount,
             ),
         )
 
         var conn: HttpURLConnection? = null
         try {
-            conn = openFollowingRedirects(urlStr, existingBytes)
+            conn = openFollowingRedirects(urlStr, existingBytes, ifRangeToken)
             val code = conn.responseCode
+            val responseEtag = conn.getHeaderField("ETag")?.trim().orEmpty()
+            val responseLastMod = conn.getHeaderField("Last-Modified")?.trim().orEmpty()
 
             val appendMode: Boolean
-            val totalBytes: Long
+            val artifactTotalBytes: Long
+
             when (code) {
                 HttpURLConnection.HTTP_PARTIAL -> {
+                    // Guard against silent mirror/ETag drift if server returned 206 with a mismatched ETag.
+                    if (savedMeta != null &&
+                        savedMeta.etag.isNotBlank() &&
+                        responseEtag.isNotBlank() &&
+                        savedMeta.etag != responseEtag
+                    ) {
+                        conn.disconnect()
+                        partFile.delete()
+                        metaFile.delete()
+                        tracker.resetForRestart(totalBundleExpected)
+                        return downloadSingleArtifact(
+                            spec = spec,
+                            artifact = artifact,
+                            sourceMirror = sourceMirror,
+                            urlStr = urlStr,
+                            completedBytesBeforeCurrent = completedBytesBeforeCurrent,
+                            completedArtifactCount = completedArtifactCount,
+                            totalArtifactCount = totalArtifactCount,
+                            totalBundleExpected = totalBundleExpected,
+                            tracker = tracker,
+                            onProgress = onProgress,
+                        )
+                    }
                     appendMode = true
                     val contentRangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
                     val contentLen = conn.contentLengthLong
-                    totalBytes = when {
+                    artifactTotalBytes = when {
                         contentRangeTotal > 0L -> contentRangeTotal
                         contentLen > 0L -> existingBytes + contentLen
-                        else -> spec.expectedSizeBytes
+                        else -> artifact.expectedSizeBytes
                     }
                 }
+
                 HttpURLConnection.HTTP_OK -> {
-                    // Server ignored Range header; restart cleanly from byte 0.
+                    // Server returned full representation (either Range unsupported or If-Range ETag changed).
+                    // Truncate stale partial bytes cleanly from byte 0; never append!
                     appendMode = false
+                    if (existingBytes > 0L) {
+                        tracker.resetForRestart(totalBundleExpected)
+                    }
                     existingBytes = 0L
                     val contentLen = conn.contentLengthLong
-                    totalBytes = if (contentLen > 0L) contentLen else spec.expectedSizeBytes
+                    artifactTotalBytes = if (contentLen > 0L) contentLen else artifact.expectedSizeBytes
                 }
+
                 416 -> {
-                    // Range not satisfiable: either already complete or stale partial.
-                    if (existingBytes > 0L && spec.expectedSizeBytes > 0L && existingBytes >= spec.expectedSizeBytes) {
-                        if (!partFile.renameTo(destFile)) {
-                            partFile.copyTo(destFile, overwrite = true)
+                    // NEVER trust local file size alone on HTTP 416!
+                    // Always verify streaming SHA-256 (when declared) AND exact remote Content-Range total.
+                    val remoteTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+                    val exactSizeMatches = when {
+                        remoteTotal > 0L -> existingBytes == remoteTotal
+                        artifact.expectedSizeBytes > 0L -> existingBytes == artifact.expectedSizeBytes
+                        else -> false
+                    }
+                    if (existingBytes > 0L && partFile.isFile && exactSizeMatches) {
+                        if (artifact.sha256.isNotBlank()) {
+                            onProgress(
+                                ModelDownloadProgress(
+                                    modelId = spec.id,
+                                    phase = DownloadPhase.DOWNLOADING,
+                                    downloadedBytes = completedBytesBeforeCurrent + existingBytes,
+                                    totalBytes = maxOf(totalBundleExpected, completedBytesBeforeCurrent + existingBytes),
+                                    activeMirror = sourceMirror,
+                                    activeArtifactFileName = artifact.fileName,
+                                    completedArtifactCount = completedArtifactCount,
+                                    totalArtifactCount = totalArtifactCount,
+                                    verifyingChecksum = true,
+                                ),
+                            )
+                            val actualSha = computeFileSha256(partFile)
+                            if (digestsEqual(actualSha, artifact.sha256)) {
+                                promotePartFile(partFile, metaFile, destFile)
+                                return actualSha
+                            }
+                            // Corrupted partial file failed SHA-256 on 416: purge and reject!
                             partFile.delete()
+                            metaFile.delete()
+                            throw IOException(
+                                "SHA-256 mismatch on HTTP 416 resume for ${artifact.fileName}; deleted corrupted partial file.",
+                            )
+                        } else if (remoteTotal > 0L && existingBytes == remoteTotal) {
+                            val actualSha = computeFileSha256(partFile)
+                            promotePartFile(partFile, metaFile, destFile)
+                            return actualSha
                         }
-                        onProgress(
-                            ModelDownloadProgress(
-                                modelId = spec.id,
-                                phase = DownloadPhase.DOWNLOADED,
-                                downloadedBytes = destFile.length(),
-                                totalBytes = destFile.length(),
-                            ),
-                        )
-                        return@withContext destFile
                     }
                     partFile.delete()
-                    throw IOException("Partial download out of range (HTTP 416); retry to restart")
+                    metaFile.delete()
+                    throw IOException("Partial download out of range (HTTP 416) for ${artifact.fileName}; purged stale partial.")
                 }
-                else -> throw IOException("Download failed with HTTP $code")
+
+                else -> throw IOException("Download failed with HTTP $code from $sourceMirror")
             }
 
+            writeMeta(
+                metaFile,
+                ArtifactResumeMetadata(
+                    etag = responseEtag.ifBlank { savedMeta?.etag.orEmpty() },
+                    lastModified = responseLastMod.ifBlank { savedMeta?.lastModified.orEmpty() },
+                    totalBytes = artifactTotalBytes,
+                    mirror = sourceMirror.name,
+                    updatedAtMs = System.currentTimeMillis(),
+                ),
+            )
+
             var written = existingBytes
-            var windowBytes = 0L
-            var windowStartMs = System.currentTimeMillis()
             var lastEmitMs = 0L
-            var currentSpeed = 0L
 
             RandomAccessFile(partFile, "rw").use { raf ->
                 if (appendMode) {
@@ -214,60 +794,80 @@ class OnDeviceModelStorage(
                         if (read == 0) continue
                         raf.write(buffer, 0, read)
                         written += read
-                        windowBytes += read
                         val now = System.currentTimeMillis()
-                        val elapsed = now - windowStartMs
-                        if (elapsed >= 500L) {
-                            currentSpeed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
-                            windowBytes = 0L
-                            windowStartMs = now
-                        }
                         if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
                             lastEmitMs = now
+                            val snap = tracker.update(
+                                currentBytes = completedBytesBeforeCurrent + written,
+                                reportedTotalBytes = maxOf(totalBundleExpected, completedBytesBeforeCurrent + artifactTotalBytes),
+                            )
                             onProgress(
                                 ModelDownloadProgress(
                                     modelId = spec.id,
                                     phase = DownloadPhase.DOWNLOADING,
-                                    downloadedBytes = written,
-                                    totalBytes = totalBytes.coerceAtLeast(written),
-                                    bytesPerSecond = currentSpeed,
+                                    downloadedBytes = snap.downloadedBytes,
+                                    totalBytes = snap.totalBytes,
+                                    bytesPerSecond = snap.bytesPerSecond,
+                                    etaSeconds = snap.etaSeconds,
+                                    activeMirror = sourceMirror,
+                                    activeArtifactFileName = artifact.fileName,
+                                    completedArtifactCount = completedArtifactCount,
+                                    totalArtifactCount = totalArtifactCount,
                                 ),
                             )
                         }
                     }
                 }
+                raf.fd.sync()
             }
 
             if (written <= 0L) {
                 partFile.delete()
-                throw IOException("Downloaded file was empty")
+                metaFile.delete()
+                throw IOException("Downloaded file was empty: ${artifact.fileName}")
             }
-            if (totalBytes > 0L && written < totalBytes) {
-                throw IOException("Download ended early ($written / $totalBytes bytes)")
-            }
-
-            if (destFile.exists()) destFile.delete()
-            if (!partFile.renameTo(destFile)) {
-                partFile.copyTo(destFile, overwrite = true)
-                partFile.delete()
+            if (artifactTotalBytes > 0L && written < artifactTotalBytes) {
+                throw IOException("Download ended early ($written / $artifactTotalBytes bytes)")
             }
 
+            // Mandatory full-file streaming SHA-256 check on every completed artifact.
+            val snapVerify = tracker.update(completedBytesBeforeCurrent + written, totalBundleExpected)
             onProgress(
                 ModelDownloadProgress(
                     modelId = spec.id,
-                    phase = DownloadPhase.DOWNLOADED,
-                    downloadedBytes = destFile.length(),
-                    totalBytes = destFile.length(),
+                    phase = DownloadPhase.DOWNLOADING,
+                    downloadedBytes = snapVerify.downloadedBytes,
+                    totalBytes = snapVerify.totalBytes,
+                    bytesPerSecond = snapVerify.bytesPerSecond,
+                    etaSeconds = 0L,
+                    activeMirror = sourceMirror,
+                    activeArtifactFileName = artifact.fileName,
+                    completedArtifactCount = completedArtifactCount,
+                    totalArtifactCount = totalArtifactCount,
+                    verifyingChecksum = true,
                 ),
             )
-            destFile
+            val actualSha = computeFileSha256(partFile)
+            if (artifact.sha256.isNotBlank() && !digestsEqual(actualSha, artifact.sha256)) {
+                partFile.delete()
+                metaFile.delete()
+                throw IOException("SHA-256 verification failed for ${artifact.fileName}; corrupted file removed.")
+            }
+
+            promotePartFile(partFile, metaFile, destFile)
+            return actualSha
         } catch (ce: CancellationException) {
+            val partBytes = if (partFile.isFile) partFile.length() else 0L
             onProgress(
                 ModelDownloadProgress(
                     modelId = spec.id,
-                    phase = if (partFile.isFile && partFile.length() > 0L) DownloadPhase.PAUSED else DownloadPhase.NOT_DOWNLOADED,
-                    downloadedBytes = if (partFile.isFile) partFile.length() else 0L,
-                    totalBytes = spec.expectedSizeBytes,
+                    phase = if (completedBytesBeforeCurrent + partBytes > 0L) DownloadPhase.PAUSED else DownloadPhase.NOT_DOWNLOADED,
+                    downloadedBytes = completedBytesBeforeCurrent + partBytes,
+                    totalBytes = totalBundleExpected,
+                    activeMirror = sourceMirror,
+                    activeArtifactFileName = artifact.fileName,
+                    completedArtifactCount = completedArtifactCount,
+                    totalArtifactCount = totalArtifactCount,
                 ),
             )
             throw ce
@@ -277,8 +877,8 @@ class OnDeviceModelStorage(
     }
 
     /**
-     * Imports a user-selected `.litertlm` file via Android Storage Access Framework (OpenDocument)
-     * into app-private storage so MediaTek NPU precompiled packages or community bundles work offline.
+     * Imports a user-selected `.litertlm`, `.task`, or `.gguf` file via Android SAF
+     * into app-private storage.
      */
     suspend fun importFromUri(context: Context, uri: Uri): OnDeviceModelSpec = withContext(Dispatchers.IO) {
         importedDir.mkdirs()
@@ -286,8 +886,8 @@ class OnDeviceModelStorage(
         val rawName = queryDisplayName(context, uri) ?: "imported_model_${System.currentTimeMillis()}.litertlm"
         val cleanName = sanitizeImportedFileName(rawName)
         val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
-        if (ext != "litertlm" && ext != "task") {
-            throw IOException("Unsupported model file format. Please select a .litertlm file.")
+        if (ext !in SUPPORTED_IMPORT_EXTENSIONS) {
+            throw IOException("Unsupported model file format. Please select a .litertlm, .task, or .gguf file.")
         }
 
         val uniqueName = if (File(importedDir, cleanName).exists()) {
@@ -319,7 +919,7 @@ class OnDeviceModelStorage(
 
             if (totalBytes < MIN_IMPORT_FILE_BYTES) {
                 tempFile.delete()
-                throw IOException("Selected file is too small to be a valid .litertlm model")
+                throw IOException("Selected file is too small to be a valid on-device model")
             }
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
@@ -330,23 +930,196 @@ class OnDeviceModelStorage(
             throw t
         }
 
+        buildImportedSingleFileSpec(cleanName, uniqueName, targetFile, totalBytes, ext)
+    }
+
+    /**
+     * Imports a multi-file GGUF directory (e.g. primary `.gguf` + `mmproj*.gguf` or split shards)
+     * selected via Android SAF `ACTION_OPEN_DOCUMENT_TREE`.
+     */
+    suspend fun importBundleFromTreeUri(context: Context, treeUri: Uri): OnDeviceModelSpec = withContext(Dispatchers.IO) {
+        val resolver = context.applicationContext.contentResolver
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val dirLabel = sanitizeSegment(docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "gguf_bundle" })
+        val stagingDir = File(importedDir, "bundle_${dirLabel}_${System.currentTimeMillis()}").apply { mkdirs() }
+
+        try {
+            val copied = mutableListOf<File>()
+            resolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val rawName = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else continue
+                    val cleanName = sanitizeImportedFileName(rawName)
+                    val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
+                    if (ext != "gguf") continue
+                    val childId = cursor.getString(idIdx)
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val dst = File(stagingDir, cleanName)
+                    resolver.openInputStream(childUri)?.use { input ->
+                        FileOutputStream(dst).use { out ->
+                            val buf = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n > 0) out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    }
+                    if (dst.isFile && dst.length() >= MIN_IMPORT_FILE_BYTES) {
+                        copied += dst
+                    }
+                }
+            }
+            if (copied.isEmpty()) {
+                throw IOException("Selected folder contains no valid .gguf model files")
+            }
+            importBundleFromLocalDir(dirLabel, stagingDir)
+        } catch (t: Throwable) {
+            stagingDir.deleteRecursively()
+            throw t
+        }
+    }
+
+    /**
+     * Pure JVM-testable helper that classifies a directory of `.gguf` files into a structured
+     * multi-artifact [OnDeviceModelSpec] (primary weights + optional `mmproj` + shards).
+     */
+    fun importBundleFromLocalDir(displayTitle: String, bundleFolder: File): OnDeviceModelSpec {
+        require(bundleFolder.isDirectory) { "Bundle folder does not exist: ${bundleFolder.absolutePath}" }
+        val ggufFiles = bundleFolder.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 0L }
+            ?.sortedBy { it.name.lowercase(Locale.US) }
+            .orEmpty()
+        if (ggufFiles.isEmpty()) {
+            throw IOException("Folder ${bundleFolder.name} contains no .gguf files")
+        }
+
+        val mmprojFile = ggufFiles.firstOrNull { it.name.lowercase(Locale.US).contains("mmproj") }
+        val nonMmproj = ggufFiles.filterNot { it == mmprojFile }
+        val primaryFile = nonMmproj.firstOrNull { !isSecondaryShard(it.name) }
+            ?: nonMmproj.firstOrNull()
+            ?: ggufFiles.first()
+        val shardFiles = nonMmproj.filter { it != primaryFile }
+
+        val artifacts = buildList {
+            add(
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.WEIGHTS,
+                    fileName = primaryFile.name,
+                    expectedSizeBytes = primaryFile.length(),
+                ),
+            )
+            shardFiles.forEach { shard ->
+                add(
+                    ModelArtifactSpec(
+                        role = ModelArtifactRole.SHARD,
+                        fileName = shard.name,
+                        expectedSizeBytes = shard.length(),
+                    ),
+                )
+            }
+            if (mmprojFile != null) {
+                add(
+                    ModelArtifactSpec(
+                        role = ModelArtifactRole.MMPROJ,
+                        fileName = mmprojFile.name,
+                        expectedSizeBytes = mmprojFile.length(),
+                    ),
+                )
+            }
+        }
+        val totalBytes = artifacts.sumOf { it.expectedSizeBytes }
+        val format = if (shardFiles.isNotEmpty()) ModelArtifactFormat.GGUF_SHARDED else ModelArtifactFormat.GGUF_SINGLE
+        val cleanId = "imported_bundle_${sanitizeSegment(displayTitle.lowercase(Locale.US))}"
+
+        return OnDeviceModelSpec(
+            id = cleanId,
+            displayName = displayTitle.replace('_', ' ').trim().ifBlank { primaryFile.nameWithoutExtension },
+            family = "Local GGUF",
+            fileName = primaryFile.name,
+            expectedSizeBytes = totalBytes,
+            estimatedRamMb = ((totalBytes / (1024L * 1024L)).toInt() + 1024).coerceAtLeast(1536),
+            defaultContextTokens = 8192,
+            quantization = if (mmprojFile != null) "GGUF + mmproj" else "GGUF",
+            tier = ModelTierBadge.IMPORTED,
+            supportsThinking = true,
+            supportsTools = true,
+            isImported = true,
+            localPathOverride = bundleFolder.absolutePath,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = format,
+            artifacts = artifacts,
+            supportsVision = mmprojFile != null,
+            supportedVisionResolutions = if (mmprojFile != null) listOf(256, 512, 1024) else emptyList(),
+        )
+    }
+
+    private fun buildImportedSingleFileSpec(
+        cleanName: String,
+        uniqueName: String,
+        targetFile: File,
+        totalBytes: Long,
+        ext: String,
+    ): OnDeviceModelSpec {
+        val isGguf = ext == "gguf"
         val displayTitle = cleanName.substringBeforeLast('.').replace('_', ' ').trim().ifBlank { cleanName }
         val id = "imported_${uniqueName.substringBeforeLast('.').lowercase(Locale.US).replace(Regex("[^a-z0-9._-]"), "_")}"
-        OnDeviceModelSpec(
+        return OnDeviceModelSpec(
             id = id,
             displayName = displayTitle,
-            family = "Local",
+            family = if (isGguf) "Local GGUF" else "Local",
             fileName = uniqueName,
             expectedSizeBytes = totalBytes,
             estimatedRamMb = ((totalBytes / (1024L * 1024L)).toInt() + 800).coerceAtLeast(1024),
-            defaultContextTokens = 4096,
-            quantization = "Local",
+            defaultContextTokens = if (isGguf) 8192 else 4096,
+            quantization = if (isGguf) "GGUF" else "Local",
             tier = ModelTierBadge.IMPORTED,
-            supportsThinking = false,
+            supportsThinking = isGguf,
             supportsTools = true,
             isImported = true,
             localPathOverride = targetFile.absolutePath,
+            engineFamily = if (isGguf) OnDeviceEngineFamily.LINGER_FAST_GGML else OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = if (isGguf) ModelArtifactFormat.GGUF_SINGLE else ModelArtifactFormat.LITERTLM,
         )
+    }
+
+    private fun promotePartFile(partFile: File, metaFile: File, destFile: File) {
+        if (destFile.exists()) destFile.delete()
+        if (!partFile.renameTo(destFile)) {
+            partFile.copyTo(destFile, overwrite = true)
+            partFile.delete()
+        }
+        metaFile.delete()
+    }
+
+    private fun readMeta(file: File): ArtifactResumeMetadata? {
+        if (!file.isFile) return null
+        return runCatching { json.decodeFromString<ArtifactResumeMetadata>(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun writeMeta(file: File, meta: ArtifactResumeMetadata) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(json.encodeToString(meta), Charsets.UTF_8)
+        }
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
@@ -366,7 +1139,11 @@ class OnDeviceModelStorage(
         }
     }.getOrNull()
 
-    private fun openFollowingRedirects(startUrl: String, rangeOffset: Long): HttpURLConnection {
+    private fun openFollowingRedirects(
+        startUrl: String,
+        rangeOffset: Long,
+        ifRangeToken: String?,
+    ): HttpURLConnection {
         var current = startUrl
         repeat(MAX_REDIRECTS) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
@@ -374,10 +1151,13 @@ class OnDeviceModelStorage(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "LingerX-Android-OnDevice/1.0")
+                setRequestProperty("User-Agent", "LingerX-Android-OnDevice/2.0")
                 setRequestProperty("Accept", "application/octet-stream, */*")
                 if (rangeOffset > 0L) {
                     setRequestProperty("Range", "bytes=$rangeOffset-")
+                    if (!ifRangeToken.isNullOrBlank()) {
+                        setRequestProperty("If-Range", ifRangeToken)
+                    }
                 }
             }
             val code = conn.responseCode
@@ -405,8 +1185,61 @@ class OnDeviceModelStorage(
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 30_000
         private const val MAX_REDIRECTS = 8
-        private const val MIN_STORAGE_HEADROOM_BYTES = 128L * 1024L * 1024L
+        private const val MIN_LEGACY_HEADROOM_BYTES = 128L * 1024L * 1024L
         private const val MIN_IMPORT_FILE_BYTES = 64L * 1024L
+        private const val RECOMMENDED_FAST_UFS_MB_PER_SEC = 1500.0
+        private val SUPPORTED_IMPORT_EXTENSIONS = setOf("litertlm", "task", "gguf")
+        private val SHARD_SUFFIX_REGEX = Regex("-(\\d{5})-of-(\\d{5})\\.gguf$", RegexOption.IGNORE_CASE)
+
+        fun isActiveNetworkMetered(context: Context): Boolean = runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.isActiveNetworkMetered == true
+        }.getOrDefault(false)
+
+        fun resolveMirrorFailoverOrder(
+            preferred: DownloadMirrorSource,
+            spec: OnDeviceModelSpec,
+            artifact: ModelArtifactSpec? = null,
+            urlResolver: (DownloadMirrorSource, ModelArtifactSpec) -> String = { m, a ->
+                spec.downloadUrlForArtifact(m, a)
+            },
+        ): List<Pair<DownloadMirrorSource, String>> {
+            val targetArtifact = artifact ?: spec.resolvedArtifacts().first()
+            val ordered = buildList {
+                add(preferred)
+                for (candidate in listOf(
+                    DownloadMirrorSource.MODELSCOPE,
+                    DownloadMirrorSource.HF_MIRROR,
+                    DownloadMirrorSource.HUGGINGFACE,
+                )) {
+                    if (candidate != preferred) add(candidate)
+                }
+            }
+            return ordered.mapNotNull { source ->
+                val url = urlResolver(source, targetArtifact).trim()
+                if (url.isNotEmpty()) source to url else null
+            }
+        }
+
+        fun computeFileSha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) digest.update(buf, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+        }
+
+        fun digestsEqual(aHex: String, bHex: String): Boolean {
+            val a = aHex.trim().lowercase(Locale.ROOT)
+            val b = bHex.trim().lowercase(Locale.ROOT)
+            if (a.length != 64 || b.length != 64) return false
+            return MessageDigest.isEqual(a.toByteArray(Charsets.US_ASCII), b.toByteArray(Charsets.US_ASCII))
+        }
 
         internal fun parseContentRangeTotal(header: String?): Long {
             if (header.isNullOrBlank()) return -1L
@@ -420,5 +1253,19 @@ class OnDeviceModelStorage(
             val cleaned = base.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             return cleaned.ifBlank { "model.litertlm" }
         }
+
+        private fun sanitizeSegment(raw: String): String =
+            raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "bundle" }
+
+        private fun isSecondaryShard(fileName: String): Boolean {
+            val match = SHARD_SUFFIX_REGEX.find(fileName) ?: return false
+            val shardIdx = match.groupValues.getOrNull(1)?.toIntOrNull() ?: return false
+            return shardIdx > 1
+        }
+
+        private fun defaultAvailableStorageBytes(rootDir: File): Long = runCatching {
+            rootDir.mkdirs()
+            StatFs(rootDir.absolutePath).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
     }
 }

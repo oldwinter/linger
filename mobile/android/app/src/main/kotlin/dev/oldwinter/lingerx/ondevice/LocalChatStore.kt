@@ -35,9 +35,18 @@ class LocalChatStore(
     fun loadConfig(defaultHardware: DeviceHardwareProfile): OnDeviceSettingsConfig = synchronized(lock) {
         val loaded = readJson<OnDeviceSettingsConfig>(configFile)
         if (loaded != null) {
+            val migratedEffort = loaded.thinkingEffort ?: ThinkingEffort.fromLegacyBoolean(loaded.enableThinking)
+            val safeVisionEdge = when {
+                loaded.visionResolution <= 256 -> 256
+                loaded.visionResolution <= 512 -> 512
+                else -> 1024
+            }
             return loaded.copy(
-                maxContextTokens = loaded.maxContextTokens.coerceIn(512, 8192),
+                maxContextTokens = loaded.maxContextTokens.coerceIn(512, 65536),
                 shareServerPort = loaded.shareServerPort.coerceIn(1024, 65535),
+                thinkingEffort = migratedEffort,
+                enableThinking = migratedEffort != ThinkingEffort.NONE,
+                visionResolution = safeVisionEdge,
             )
         }
         val recommendedModel = if (defaultHardware.isHighMemoryTier) {
