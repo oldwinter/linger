@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -22,6 +23,100 @@ import {
 } from "./local-vaults.js";
 
 describe("OpenKitchenBridge & Desktop IPC", () => {
+  it("keeps a shared session live until both PiP and the renderer release it", async () => {
+    const calls: unknown[] = [];
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async (_, path, payload) => {
+        calls.push([path, payload]);
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+    });
+    const path = "/open-kitchen/sessions/demo/watch";
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", false);
+    expect(calls).toEqual(Array(3).fill([path, { watching: true }]));
+    await bridge.setWatching("demo", false, "pip");
+    expect(calls.at(-1)).toEqual([path, { watching: false }]);
+
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", false, "pip");
+    expect(calls.at(-1)).toEqual([path, { watching: true }]);
+    bridge.stopEventStream();
+    await vi.waitFor(() => {
+      expect(calls.at(-1)).toEqual([path, { watching: false }]);
+    });
+  });
+
+  it("ignores late disconnects and destruction from a replaced renderer", async () => {
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }),
+    });
+    const start = vi
+      .spyOn(bridge, "startEventStream")
+      .mockImplementation(() => {});
+    const stop = vi.spyOn(bridge, "stopEventStream");
+    const old = new EventEmitter();
+    let current = old;
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+      () => current,
+    );
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", true, "pip");
+    current = new EventEmitter();
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    expect(start).toHaveBeenCalledTimes(2);
+    stop.mockClear();
+    old.emit("render-process-gone");
+    old.emit("destroyed");
+    expect(stop).not.toHaveBeenCalled();
+    expect(old.listenerCount("destroyed")).toBe(0);
+    handlers.get(IPC.openKitchenUnsubscribe)!();
+    expect(stop).toHaveBeenCalledTimes(1);
+    await bridge.setWatching("demo", false, "pip");
+    cleanup();
+    expect(current.listenerCount("destroyed")).toBe(0);
+  });
+
+  it("orders rapid reopens per session without stalling another session", async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async (_, path, payload) => {
+        if (!(payload as { watching: boolean }).watching) await pending;
+        calls.push(path);
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+    });
+    await bridge.setWatching("a", true);
+    const closing = bridge.setWatching("a", false);
+    const reopening = bridge.setWatching("a", true, "pip");
+    await bridge.setWatching("b", true);
+    release();
+    await Promise.all([closing, reopening]);
+    expect(calls).toEqual(
+      ["a", "b", "a", "a"].map((id) => `/open-kitchen/sessions/${id}/watch`),
+    );
+  });
+
   it("normalizes daemon snake_case snapshots with optional-pack and Flight Mode enrichment", () => {
     const snapshot = normalizeOpenKitchenSnapshot(
       {
