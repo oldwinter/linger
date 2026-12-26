@@ -18,8 +18,8 @@ var operationIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
 
 type queueAfterEngine struct {
 	store      *sidecarStore
-	inflightMu sync.Mutex
-	inflight   map[string]struct{}
+	instanceID string
+	claimTTL   time.Duration
 	cbMu       sync.RWMutex
 	wakeCB     WakeCallback
 	publisher  EventPublisher
@@ -32,6 +32,7 @@ func newQueueAfterEngine(
 	wakeCB WakeCallback,
 	publisher EventPublisher,
 	logger *slog.Logger,
+	claimTTL time.Duration,
 	now func() time.Time,
 ) *queueAfterEngine {
 	if now == nil {
@@ -40,13 +41,17 @@ func newQueueAfterEngine(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if claimTTL <= 0 {
+		claimTTL = DefaultWakeClaimTTL
+	}
 	return &queueAfterEngine{
-		store:     store,
-		inflight:  make(map[string]struct{}),
-		wakeCB:    wakeCB,
-		publisher: publisher,
-		logger:    logger,
-		now:       now,
+		store:      store,
+		instanceID: newRandomHexID("ocinst"),
+		claimTTL:   claimTTL,
+		wakeCB:     wakeCB,
+		publisher:  publisher,
+		logger:     logger,
+		now:        now,
 	}
 }
 
@@ -68,32 +73,8 @@ func (e *queueAfterEngine) getWakeCallback() WakeCallback {
 	return e.wakeCB
 }
 
-func inflightKey(tenantID, ruleID string) string {
-	return tenantID + "\x00" + ruleID
-}
-
-func (e *queueAfterEngine) isInflight(tenantID, ruleID string) bool {
-	e.inflightMu.Lock()
-	defer e.inflightMu.Unlock()
-	_, ok := e.inflight[inflightKey(tenantID, ruleID)]
-	return ok
-}
-
-func (e *queueAfterEngine) markInflight(tenantID, ruleID string) bool {
-	e.inflightMu.Lock()
-	defer e.inflightMu.Unlock()
-	k := inflightKey(tenantID, ruleID)
-	if _, exists := e.inflight[k]; exists {
-		return false
-	}
-	e.inflight[k] = struct{}{}
-	return true
-}
-
-func (e *queueAfterEngine) clearInflight(tenantID, ruleID string) {
-	e.inflightMu.Lock()
-	delete(e.inflight, inflightKey(tenantID, ruleID))
-	e.inflightMu.Unlock()
+func hasActiveWakeClaim(rule QueueRule, now time.Time) bool {
+	return rule.ClaimToken != "" && rule.ClaimExpiresAt != nil && rule.ClaimExpiresAt.After(now)
 }
 
 // ListRulesForAccount returns stored queue-after rules owned by scope.AccountID
@@ -259,11 +240,14 @@ func (e *queueAfterEngine) Create(
 	}
 
 	// If waitForNodeId is already terminal done at creation time, dispatch immediately
-	// rather than stranding the rule forever in queued state.
+	// rather than stranding the rule forever in queued state. Ensure an ops-canvas
+	// invalidation is ALWAYS published for the newly created rule even if immediate
+	// dispatch returns early.
 	if immediateWakeID != "" {
-		if _, wakeErr := e.dispatchRules(ctx, scope.TenantID, func(r QueueRule) bool {
+		_, published, wakeErr := e.dispatchRules(ctx, scope.TenantID, func(r QueueRule) bool {
 			return r.RuleID == immediateWakeID
-		}); wakeErr != nil {
+		})
+		if wakeErr != nil {
 			e.logger.WarnContext(ctx, "ops_canvas.immediate_wake_failed",
 				"tenant_id", scope.TenantID,
 				"rule_id", immediateWakeID,
@@ -271,6 +255,9 @@ func (e *queueAfterEngine) Create(
 				"queued_node_id", queued,
 				"error", wakeErr,
 			)
+		}
+		if !published {
+			e.publishUpdate(ctx, scope.TenantID)
 		}
 		if refreshed, ok := e.findRuleByID(scope.TenantID, scope.AccountID, immediateWakeID); ok {
 			result.Rule = refreshed
@@ -282,18 +269,17 @@ func (e *queueAfterEngine) Create(
 	return result, nil
 }
 
-// Cancel transitions a queued or ready rule owned by scope.AccountID to
-// terminal cancelled status so it will never trigger a wake. Re-cancelling an
-// already cancelled rule owned by the same account is idempotent.
+// Cancel transitions a queued or unclaimed ready rule owned by scope.AccountID
+// to terminal cancelled status so it will never trigger a wake. If any process
+// currently holds an unexpired persisted wake claim or has already dispatched
+// the rule, Cancel rejects with ErrRuleAlreadyDispatched.
 func (e *queueAfterEngine) Cancel(ctx context.Context, scope Scope, ruleID string) (QueueRule, error) {
 	ruleID = strings.TrimSpace(ruleID)
 	if !validOpaqueID(ruleID, 128) {
 		return QueueRule{}, fmt.Errorf("%w: ruleId is invalid", ErrInvalidInput)
 	}
 
-	var (
-		updated ruleCancelOutcome
-	)
+	var updated ruleCancelOutcome
 	err := e.store.withQueueLock(scope.TenantID, func() error {
 		rules, err := e.store.readQueueRulesUnlocked(scope.TenantID)
 		if err != nil {
@@ -319,14 +305,18 @@ func (e *queueAfterEngine) Cancel(ctx context.Context, scope Scope, ruleID strin
 		case QueueRuleStatusDispatched:
 			return ErrRuleAlreadyDispatched
 		}
-		if e.isInflight(scope.TenantID, rule.RuleID) {
+
+		now := e.now().UTC()
+		if hasActiveWakeClaim(rule, now) {
 			return ErrRuleAlreadyDispatched
 		}
 
-		now := e.now().UTC()
 		rule.Status = QueueRuleStatusCancelled
 		rule.CancelledAt = &now
 		rule.UpdatedAt = now
+		rule.ClaimToken = ""
+		rule.ClaimOwner = ""
+		rule.ClaimExpiresAt = nil
 		rules[idx] = rule
 		rules = trimTerminalQueueRules(rules, MaxTerminalQueueRulesRetained)
 
@@ -351,40 +341,49 @@ type ruleCancelOutcome struct {
 	changed bool
 }
 
+type claimedWake struct {
+	event      WakeEvent
+	claimToken string
+}
+
 // ObserveNodeState advances any armed queue-after rules waiting on nodeID when
-// nodeID enters terminal NodeStatusDone. Phase 1 persists queued -> ready under
-// the cross-process lock and claims an in-flight lease; Phase 2 invokes the
-// WakeCallback unlocked; Phase 3 marks ready -> dispatched ONLY for deliveries
-// that returned nil error, keeping failed deliveries in ready state for retry.
+// nodeID enters terminal NodeStatusDone. Phase 1 persists queued -> ready with
+// a cross-process ClaimToken/ClaimExpiresAt lease under flock; Phase 2 invokes
+// WakeCallback unlocked; Phase 3 checks ClaimToken match under flock before
+// marking ready -> dispatched (or releasing the claim on delivery failure).
 func (e *queueAfterEngine) ObserveNodeState(ctx context.Context, tenantID, nodeID string, status NodeStatus) ([]WakeEvent, error) {
 	if status != NodeStatusDone || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(nodeID) == "" {
 		return nil, nil
 	}
 	nodeID = strings.TrimSpace(nodeID)
-	return e.dispatchRules(ctx, tenantID, func(r QueueRule) bool {
+	wakes, _, err := e.dispatchRules(ctx, tenantID, func(r QueueRule) bool {
 		return r.WaitForNodeID == nodeID && (r.Status == QueueRuleStatusQueued || r.Status == QueueRuleStatusReady)
 	})
+	return wakes, err
 }
 
-// RetryReadyRules re-attempts delivery for any rules in tenantID that previously
-// transitioned to ready but failed wake delivery.
+// RetryReadyRules re-attempts delivery for any unclaimed (or expired-claim)
+// rules in tenantID that previously transitioned to ready but failed wake delivery.
 func (e *queueAfterEngine) RetryReadyRules(ctx context.Context, tenantID string) ([]WakeEvent, error) {
 	if strings.TrimSpace(tenantID) == "" {
 		return nil, nil
 	}
-	return e.dispatchRules(ctx, tenantID, func(r QueueRule) bool {
+	wakes, _, err := e.dispatchRules(ctx, tenantID, func(r QueueRule) bool {
 		return r.Status == QueueRuleStatusReady
 	})
+	return wakes, err
 }
 
 func (e *queueAfterEngine) dispatchRules(
 	ctx context.Context,
 	tenantID string,
 	match func(QueueRule) bool,
-) ([]WakeEvent, error) {
-	var claimed []WakeEvent
+) ([]WakeEvent, bool, error) {
+	var claimed []claimedWake
 
-	// Phase 1: Transition matching queued rules -> ready and take in-flight leases.
+	// Phase 1: Atomically claim eligible queued/ready rules under cross-process
+	// flock, persisting ClaimToken + ClaimOwner + ClaimExpiresAt so another
+	// process cannot concurrently redeliver or cancel an in-flight wake.
 	err := e.store.withQueueLock(tenantID, func() error {
 		rules, err := e.store.readQueueRulesUnlocked(tenantID)
 		if err != nil {
@@ -399,31 +398,35 @@ func (e *queueAfterEngine) dispatchRules(
 			if rules[i].Status == QueueRuleStatusDispatched || rules[i].Status == QueueRuleStatusCancelled {
 				continue
 			}
-			if !e.markInflight(tenantID, rules[i].RuleID) {
+			if hasActiveWakeClaim(rules[i], now) {
 				continue
 			}
-			if rules[i].Status == QueueRuleStatusQueued {
-				rules[i].Status = QueueRuleStatusReady
-				rules[i].UpdatedAt = now
-				changed = true
-			}
-			claimed = append(claimed, WakeEvent{
-				TenantID:      tenantID,
-				AccountID:     rules[i].AccountID,
-				HumanActorID:  rules[i].HumanActorID,
-				RuleID:        rules[i].RuleID,
-				OperationID:   rules[i].OperationID,
-				WaitForNodeID: rules[i].WaitForNodeID,
-				QueuedNodeID:  rules[i].QueuedNodeID,
-				Note:          rules[i].Note,
-				TriggeredAt:   now,
+			token := newRandomHexID("wclaim")
+			exp := now.Add(e.claimTTL)
+			rules[i].Status = QueueRuleStatusReady
+			rules[i].ClaimToken = token
+			rules[i].ClaimOwner = e.instanceID
+			rules[i].ClaimExpiresAt = &exp
+			rules[i].UpdatedAt = now
+			changed = true
+
+			claimed = append(claimed, claimedWake{
+				claimToken: token,
+				event: WakeEvent{
+					TenantID:      tenantID,
+					AccountID:     rules[i].AccountID,
+					HumanActorID:  rules[i].HumanActorID,
+					RuleID:        rules[i].RuleID,
+					OperationID:   rules[i].OperationID,
+					WaitForNodeID: rules[i].WaitForNodeID,
+					QueuedNodeID:  rules[i].QueuedNodeID,
+					Note:          rules[i].Note,
+					TriggeredAt:   now,
+				},
 			})
 		}
 		if changed {
 			if err := e.store.writeQueueRulesUnlocked(tenantID, rules); err != nil {
-				for _, ev := range claimed {
-					e.clearInflight(tenantID, ev.RuleID)
-				}
 				claimed = nil
 				return err
 			}
@@ -431,31 +434,30 @@ func (e *queueAfterEngine) dispatchRules(
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(claimed) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
-	defer func() {
-		for _, ev := range claimed {
-			e.clearInflight(tenantID, ev.RuleID)
-		}
-	}()
-
-	// Phase 2: Deliver wakes outside the file lock. If WakeCallback is unset or
-	// returns an error, leave the rule in QueueRuleStatusReady (NEVER mark dispatched).
+	// Phase 2: Deliver wakes outside flock. If WakeCallback is unset or returns
+	// an error, release our persisted claim in Phase 3 while keeping status ready
+	// (NEVER mark dispatched).
 	cb := e.getWakeCallback()
 	if cb == nil {
+		releaseErr := e.releaseClaims(tenantID, claimed)
 		e.publishUpdate(ctx, tenantID)
-		return nil, fmt.Errorf("%w: ops canvas wake callback is not configured", ErrUnavailable)
+		return nil, true, errors.Join(fmt.Errorf("%w: ops canvas wake callback is not configured", ErrUnavailable), releaseErr)
 	}
 
-	succeeded := make(map[string]WakeEvent, len(claimed))
+	succeeded := make(map[string]claimedWake, len(claimed))
+	failed := make(map[string]claimedWake)
 	dispatched := make([]WakeEvent, 0, len(claimed))
 	var deliveryErrs []error
-	for _, ev := range claimed {
+	for _, entry := range claimed {
+		ev := entry.event
 		if wakeErr := cb(ctx, ev); wakeErr != nil {
+			failed[ev.RuleID] = entry
 			deliveryErrs = append(deliveryErrs, fmt.Errorf("wake rule %s (%s -> %s): %w", ev.RuleID, ev.WaitForNodeID, ev.QueuedNodeID, wakeErr))
 			e.logger.WarnContext(ctx, "ops_canvas.wake_delivery_failed",
 				"tenant_id", tenantID,
@@ -466,46 +468,92 @@ func (e *queueAfterEngine) dispatchRules(
 			)
 			continue
 		}
-		succeeded[ev.RuleID] = ev
+		succeeded[ev.RuleID] = entry
 		dispatched = append(dispatched, ev)
 	}
 
-	// Phase 3: Persist ready -> dispatched strictly for successfully delivered wakes.
-	if len(succeeded) > 0 {
-		commitErr := e.store.withQueueLock(tenantID, func() error {
-			rules, err := e.store.readQueueRulesUnlocked(tenantID)
-			if err != nil {
-				return err
-			}
-			now := e.now().UTC()
-			changed := false
-			for i := range rules {
-				ev, ok := succeeded[rules[i].RuleID]
-				if !ok || rules[i].Status != QueueRuleStatusReady {
+	// Phase 3: Re-acquire cross-process flock, verify ClaimToken ownership on
+	// every rule, commit ready -> dispatched for successes, and clear claims for
+	// failures so subsequent retries can reclaim cleanly.
+	commitErr := e.store.withQueueLock(tenantID, func() error {
+		rules, err := e.store.readQueueRulesUnlocked(tenantID)
+		if err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		changed := false
+		for i := range rules {
+			if entry, ok := succeeded[rules[i].RuleID]; ok {
+				if rules[i].Status != QueueRuleStatusReady || rules[i].ClaimToken != entry.claimToken {
 					continue
 				}
-				ts := ev.TriggeredAt
+				ts := entry.event.TriggeredAt
 				if ts.IsZero() {
 					ts = now
 				}
 				rules[i].Status = QueueRuleStatusDispatched
 				rules[i].TriggeredAt = &ts
 				rules[i].UpdatedAt = now
+				rules[i].ClaimToken = ""
+				rules[i].ClaimOwner = ""
+				rules[i].ClaimExpiresAt = nil
+				changed = true
+			} else if entry, ok := failed[rules[i].RuleID]; ok {
+				if rules[i].Status != QueueRuleStatusReady || rules[i].ClaimToken != entry.claimToken {
+					continue
+				}
+				rules[i].ClaimToken = ""
+				rules[i].ClaimOwner = ""
+				rules[i].ClaimExpiresAt = nil
+				rules[i].UpdatedAt = now
 				changed = true
 			}
-			if !changed {
-				return nil
-			}
-			rules = trimTerminalQueueRules(rules, MaxTerminalQueueRulesRetained)
-			return e.store.writeQueueRulesUnlocked(tenantID, rules)
-		})
-		if commitErr != nil {
-			deliveryErrs = append(deliveryErrs, commitErr)
 		}
+		if !changed {
+			return nil
+		}
+		rules = trimTerminalQueueRules(rules, MaxTerminalQueueRulesRetained)
+		return e.store.writeQueueRulesUnlocked(tenantID, rules)
+	})
+	if commitErr != nil {
+		deliveryErrs = append(deliveryErrs, commitErr)
 	}
 
 	e.publishUpdate(ctx, tenantID)
-	return dispatched, errors.Join(deliveryErrs...)
+	return dispatched, true, errors.Join(deliveryErrs...)
+}
+
+func (e *queueAfterEngine) releaseClaims(tenantID string, claimed []claimedWake) error {
+	if len(claimed) == 0 {
+		return nil
+	}
+	byID := make(map[string]string, len(claimed))
+	for _, entry := range claimed {
+		byID[entry.event.RuleID] = entry.claimToken
+	}
+	return e.store.withQueueLock(tenantID, func() error {
+		rules, err := e.store.readQueueRulesUnlocked(tenantID)
+		if err != nil {
+			return err
+		}
+		now := e.now().UTC()
+		changed := false
+		for i := range rules {
+			token, ok := byID[rules[i].RuleID]
+			if !ok || rules[i].ClaimToken != token {
+				continue
+			}
+			rules[i].ClaimToken = ""
+			rules[i].ClaimOwner = ""
+			rules[i].ClaimExpiresAt = nil
+			rules[i].UpdatedAt = now
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return e.store.writeQueueRulesUnlocked(tenantID, rules)
+	})
 }
 
 func (e *queueAfterEngine) findRuleByID(tenantID, accountID, ruleID string) (QueueRule, bool) {
@@ -658,7 +706,11 @@ func sortQueueRules(rules []QueueRule) {
 }
 
 func newQueueRuleID() string {
+	return newRandomHexID("qrule")
+}
+
+func newRandomHexID(prefix string) string {
 	var buf [8]byte
 	_, _ = rand.Read(buf[:])
-	return "qrule_" + hex.EncodeToString(buf[:])
+	return prefix + "_" + hex.EncodeToString(buf[:])
 }

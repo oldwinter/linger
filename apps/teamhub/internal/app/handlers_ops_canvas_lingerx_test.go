@@ -280,9 +280,13 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 			Rooms: []opscanvas.RoomRecord{
 				{ID: "room_1", Name: "Ops HQ", ActiveRunCount: 1, UpdatedAt: now},
 			},
+			Agents: []opscanvas.AgentRecord{
+				{ActorID: "ag_1", DisplayName: "Agent 1", ComputerID: "comp_1", WorkspaceGrantID: "wg_1", ActiveRunID: "run_1", ActiveRunTaskID: "t1", ActiveRunStatus: "running", UpdatedAt: now},
+				{ActorID: "ag_2", DisplayName: "Agent 2", ComputerID: "comp_1", WorkspaceGrantID: "wg_2", ActiveRunID: "run_2", ActiveRunTaskID: "t2", ActiveRunStatus: "running", UpdatedAt: now},
+			},
 			Tasks: []opscanvas.TaskRecord{
-				{ID: "t1", Title: "Deploy " + syntheticSecret, State: "in_progress", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
-				{ID: "t2", Title: "Smoke check", State: "in_progress", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
+				{ID: "t1", Title: "Deploy " + syntheticSecret, State: "in_progress", ActiveRunID: "run_1", ActiveRunAgentID: "ag_1", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
+				{ID: "t2", Title: "Smoke check", State: "in_progress", ActiveRunID: "run_2", ActiveRunAgentID: "ag_2", ActiveRunStatus: "running", OriginRoomID: "room_1", BranchRef: "release/1", UpdatedAt: now},
 				{ID: "t3", Title: "Announce", State: "waiting", OriginRoomID: "room_1", UpdatedAt: now},
 			},
 		},
@@ -305,8 +309,17 @@ func TestOpsCanvasHandlersSnapshotQueueLayoutExportAndRealtime(t *testing.T) {
 	if err := json.Unmarshal(recSnap.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("unmarshal snapshot: %v", err)
 	}
-	if len(snap.Conflicts) != 1 || snap.Conflicts[0].ReasonKind != httpapi.OpsCanvasConflictReasonBranchOverlap {
-		t.Fatalf("expected 1 branch_overlap conflict, got %+v", snap.Conflicts)
+	hasTaskBranchConflict := false
+	for _, cfl := range snap.Conflicts {
+		if cfl.ReasonKind != httpapi.OpsCanvasConflictReasonBranchOverlap {
+			t.Fatalf("unexpected conflict reason: %+v", cfl)
+		}
+		if cfl.NodeA == "task:t1" && cfl.NodeB == "task:t2" && cfl.ResourceKey == "branch:comp_1/release/1" {
+			hasTaskBranchConflict = true
+		}
+	}
+	if !hasTaskBranchConflict {
+		t.Fatalf("expected task:t1 <-> task:t2 branch_overlap conflict, got %+v", snap.Conflicts)
 	}
 
 	// 2. Non-completable waitForNodeId (room:room_1) returns 400 INVALID_REQUEST.

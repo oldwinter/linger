@@ -3,6 +3,7 @@ package reminder
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -12,13 +13,22 @@ import (
 
 // Caller is the Human or Agent a Routine write runs for.
 type Caller struct {
-	accountID string
-	agent     Authority
+	accountID        string
+	deduplicateHuman bool
+	agent            Authority
 }
 
 // HumanCaller writes for the Human of an Account, who must still be an active
 // member of the Routine's Room when the write runs.
 func HumanCaller(accountID string) Caller { return Caller{accountID: accountID} }
+
+// IdempotentHumanCaller writes for the Human of an Account while enabling
+// transactional replay deduplication via idempotency.AccountKey whenever a
+// non-empty idempotency key is passed. Internal orchestrators such as Ops
+// Canvas queue-after use this so post-commit retries never create duplicate runs.
+func IdempotentHumanCaller(accountID string) Caller {
+	return Caller{accountID: accountID, deduplicateHuman: true}
+}
 
 // AgentCaller writes for an Agent admitted to one Room. Its credential and
 // membership are rechecked when the write runs, even for a replay; an
@@ -27,13 +37,17 @@ func AgentCaller(authority Authority) Caller { return Caller{agent: authority} }
 
 func (c Caller) isAgent() bool { return c.accountID == "" }
 
-// replayKey deduplicates an Agent's write by its invocation key. A Human's
-// write is not deduplicated.
+// replayKey deduplicates an Agent's write by its invocation key, and
+// deduplicates an IdempotentHumanCaller write by AccountKey when key is non-empty.
+// Ordinary HumanCaller writes remain non-deduplicated.
 func (c Caller) replayKey(operation, key string) idempotency.Key {
-	if !c.isAgent() {
-		return idempotency.Key{}
+	if c.isAgent() {
+		return idempotency.AgentKey(c.agent.ActorID, operation, key)
 	}
-	return idempotency.AgentKey(c.agent.ActorID, operation, key)
+	if c.deduplicateHuman && strings.TrimSpace(c.accountID) != "" && strings.TrimSpace(key) != "" {
+		return idempotency.AccountKey(c.accountID, operation, key)
+	}
+	return idempotency.Key{}
 }
 
 // routineRoom is the Room a write on routineID authorizes in. An Agent acts

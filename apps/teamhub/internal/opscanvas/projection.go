@@ -326,13 +326,11 @@ func BuildSnapshot(now time.Time, raw RawState, rules []QueueRule, layout Layout
 			}
 		}
 
-		// Record real observable occupancy ONLY for actively running task
-		// executions or live bound herdr terminals (never queued-only or
-		// in_progress tasks without an active run/terminal). Evaluating this
-		// independently of NodeStatusNeedsYou ensures blocked terminals still
-		// report their real Cwd and terminal locks.
-		hasRunningExecution := strings.EqualFold(strings.TrimSpace(tk.ActiveRunStatus), "running") ||
-			strings.EqualFold(strings.TrimSpace(tk.ExecutionStatus), "running")
+		// Record real observable occupancy ONLY for actively running Local Runs
+		// or live bound herdr terminals. Managed tasks set ExecutionStatus="running"
+		// before their Local Run is claimed (ActiveRunStatus="queued"); queued-only
+		// runs and non-running in_progress tasks MUST NOT produce occupancy signals.
+		hasRunningExecution := strings.EqualFold(strings.TrimSpace(tk.ActiveRunStatus), "running")
 		if hasRunningExecution {
 			occupancyAgentID := executingAgentID
 			if occupancyAgentID == "" && len(tk.AssigneeActorIDs) == 1 {
@@ -642,7 +640,7 @@ func deriveTaskStatus(tk TaskRecord, hasApproval, hasBlockedTerminal bool) NodeS
 	if hasApproval || hasBlockedTerminal || execStatus == "waiting_for_approval" {
 		return NodeStatusNeedsYou
 	}
-	if runStatus == "running" || execStatus == "running" {
+	if runStatus == "running" {
 		return NodeStatusWorking
 	}
 	if state == "resolved" {
@@ -657,7 +655,7 @@ func deriveTaskStatus(tk TaskRecord, hasApproval, hasBlockedTerminal bool) NodeS
 	if runStatus == "queued" || execStatus == "queued" {
 		return NodeStatusWaiting
 	}
-	if state == "in_progress" {
+	if execStatus == "running" || state == "in_progress" {
 		return NodeStatusWorking
 	}
 	return NodeStatusWaiting

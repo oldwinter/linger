@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -25,14 +26,57 @@ type WakeDispatcherConfig struct {
 	RoutineRunner  RoutineRunner
 	EventPublisher EventPublisher
 	Logger         *slog.Logger
+	backend        wakeStoreBackend
+}
+
+type wakeTaskMeta struct {
+	Found          bool
+	Number         int64
+	Title          string
+	State          string
+	Archived       bool
+	CreatedByActor string
+	AgentActorID   string
+}
+
+type wakeRoomMeta struct {
+	Found            bool
+	Archived         bool
+	MembershipRoomID string
+	SideChatKind     string
+	OwnerHumanID     string
+	DirectAgentID    string
+}
+
+// wakeStoreBackend abstracts the transactional database queries and message
+// publication performed by WakeDispatcher so production PostgreSQL execution
+// and pure-Go authorization unit tests execute the exact same dispatch rules.
+type wakeStoreBackend interface {
+	WithTx(ctx context.Context, fn func(tx wakeTx) error) error
+}
+
+type wakeTx interface {
+	LoadTaskMeta(ctx context.Context, tenantID, taskID string) (wakeTaskMeta, error)
+	FindAuthorizedTaskRoom(ctx context.Context, tenantID, taskID, humanActorID, agentActorID string) (string, error)
+	HasAuthorizedTaskAccess(ctx context.Context, tenantID, taskID, humanActorID string) (bool, error)
+	IsAgentActive(ctx context.Context, tenantID, agentActorID string) (bool, error)
+	LookupAuthorizedSharedRoom(ctx context.Context, tenantID, agentActorID, humanActorID string) (string, error)
+	LoadRoomMeta(ctx context.Context, tenantID, roomID string) (wakeRoomMeta, error)
+	IsParticipatingMember(ctx context.Context, tenantID, roomID, actorID string) (bool, error)
+	FindParticipatingRoomAgent(ctx context.Context, tenantID, roomID, directAgentID string) (string, error)
+	PublishAuthorizedAgentWake(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text string) error
+	Invalidate(ctx context.Context, tenantID, resource string) error
 }
 
 // WakeDispatcher translates an OpsCanvas WakeEvent into a real TeamHub wake
-// action (agent_runtime handoff message for tasks/agents/rooms, RunNow for
-// automations, and durable realtime invalidation). Any transient delivery error
-// is returned so the queue-after engine leaves the rule in ready state for retry.
+// action (authorized agent_runtime handoff message for tasks/agents/rooms,
+// idempotent RunNow for automations, and durable realtime invalidation).
+// Any authorization failure or transient delivery error is returned so the
+// queue-after engine never silently swallows failures or marks unauthorized
+// deliveries as dispatched.
 type WakeDispatcher struct {
 	pool          *pgxpool.Pool
+	backend       wakeStoreBackend
 	routineRunner RoutineRunner
 	publisher     EventPublisher
 	logger        *slog.Logger
@@ -44,8 +88,13 @@ func NewWakeDispatcher(cfg WakeDispatcherConfig) *WakeDispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	backend := cfg.backend
+	if backend == nil && cfg.Pool != nil {
+		backend = &pgWakeBackend{pool: cfg.Pool}
+	}
 	return &WakeDispatcher{
 		pool:          cfg.Pool,
+		backend:       backend,
 		routineRunner: cfg.RoutineRunner,
 		publisher:     cfg.EventPublisher,
 		logger:        logger,
@@ -95,45 +144,203 @@ func (d *WakeDispatcher) dispatchAutomation(ctx context.Context, event WakeEvent
 }
 
 func (d *WakeDispatcher) dispatchTask(ctx context.Context, event WakeEvent, taskID string) error {
-	if d.pool == nil {
+	if d.backend == nil {
 		return fmt.Errorf("%w: database pool is not configured for task wake", ErrUnavailable)
 	}
-	tx, err := d.pool.Begin(ctx)
+	authorID := strings.TrimSpace(event.HumanActorID)
+	if authorID == "" {
+		return fmt.Errorf("%w: missing human actor identity for task wake", ErrWakeUnauthorized)
+	}
+
+	return d.backend.WithTx(ctx, func(tx wakeTx) error {
+		meta, err := tx.LoadTaskMeta(ctx, event.TenantID, taskID)
+		if err != nil {
+			return fmt.Errorf("load queued task %s: %w", taskID, err)
+		}
+		if !meta.Found || meta.Archived || meta.State == "resolved" {
+			return nil
+		}
+
+		if meta.AgentActorID != "" {
+			// Select ONLY a room where BOTH event.HumanActorID and the assigned
+			// agent are active participating members (preferring an authorized
+			// work room, then origin room, then an authorized direct/shared room).
+			roomID, err := tx.FindAuthorizedTaskRoom(ctx, event.TenantID, taskID, authorID, meta.AgentActorID)
+			if err != nil {
+				return fmt.Errorf("resolve authorized room for task %s: %w", taskID, err)
+			}
+			if roomID == "" {
+				allowed, err := tx.HasAuthorizedTaskAccess(ctx, event.TenantID, taskID, authorID)
+				if err != nil {
+					return fmt.Errorf("verify task access %s: %w", taskID, err)
+				}
+				if !allowed && meta.CreatedByActor != authorID {
+					return fmt.Errorf("%w: actor %s is no longer authorized for task %s", ErrWakeUnauthorized, authorID, taskID)
+				}
+				roomID, err = tx.LookupAuthorizedSharedRoom(ctx, event.TenantID, meta.AgentActorID, authorID)
+				if err != nil {
+					return fmt.Errorf("resolve shared room for task %s: %w", taskID, err)
+				}
+			}
+			if roomID == "" {
+				return fmt.Errorf("%w: actor %s has no authorized participating room with agent %s for task %s",
+					ErrWakeUnauthorized, authorID, meta.AgentActorID, taskID)
+			}
+			wakeBody := formatWakeMessage(event, fmt.Sprintf("Task #%d (%s)", meta.Number, SanitizeSingleLine(meta.Title, 80)))
+			if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, meta.AgentActorID, wakeBody); err != nil {
+				return err
+			}
+		} else {
+			allowed, err := tx.HasAuthorizedTaskAccess(ctx, event.TenantID, taskID, authorID)
+			if err != nil {
+				return fmt.Errorf("verify task access %s: %w", taskID, err)
+			}
+			if !allowed && meta.CreatedByActor != authorID {
+				return fmt.Errorf("%w: actor %s is not authorized for task %s", ErrWakeUnauthorized, authorID, taskID)
+			}
+		}
+
+		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateWorkItems); err != nil {
+			return fmt.Errorf("invalidate work items on task wake: %w", err)
+		}
+		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateOpsCanvas); err != nil {
+			return fmt.Errorf("invalidate ops canvas on task wake: %w", err)
+		}
+		return nil
+	})
+}
+
+func (d *WakeDispatcher) dispatchAgent(ctx context.Context, event WakeEvent, agentActorID string) error {
+	if d.backend == nil {
+		return fmt.Errorf("%w: database pool is not configured for agent wake", ErrUnavailable)
+	}
+	authorID := strings.TrimSpace(event.HumanActorID)
+	if authorID == "" {
+		return fmt.Errorf("%w: missing human actor identity for agent wake", ErrWakeUnauthorized)
+	}
+
+	return d.backend.WithTx(ctx, func(tx wakeTx) error {
+		active, err := tx.IsAgentActive(ctx, event.TenantID, agentActorID)
+		if err != nil {
+			return fmt.Errorf("load queued agent %s: %w", agentActorID, err)
+		}
+		if !active {
+			return fmt.Errorf("%w: agent %s is not active", ErrWakeTargetUnavailable, agentActorID)
+		}
+
+		roomID, err := tx.LookupAuthorizedSharedRoom(ctx, event.TenantID, agentActorID, authorID)
+		if err != nil {
+			return fmt.Errorf("lookup shared room for agent %s: %w", agentActorID, err)
+		}
+		if roomID == "" {
+			return fmt.Errorf("%w: no authorized direct or shared room for agent %s", ErrWakeTargetUnavailable, agentActorID)
+		}
+
+		if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued agent work")); err != nil {
+			return err
+		}
+		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateAgents); err != nil {
+			return fmt.Errorf("invalidate agents on agent wake: %w", err)
+		}
+		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateOpsCanvas); err != nil {
+			return fmt.Errorf("invalidate ops canvas on agent wake: %w", err)
+		}
+		return nil
+	})
+}
+
+func (d *WakeDispatcher) dispatchRoom(ctx context.Context, event WakeEvent, roomID string) error {
+	if d.backend == nil {
+		return fmt.Errorf("%w: database pool is not configured for room wake", ErrUnavailable)
+	}
+	authorID := strings.TrimSpace(event.HumanActorID)
+	if authorID == "" {
+		return fmt.Errorf("%w: missing human actor identity for room wake", ErrWakeUnauthorized)
+	}
+
+	return d.backend.WithTx(ctx, func(tx wakeTx) error {
+		meta, err := tx.LoadRoomMeta(ctx, event.TenantID, roomID)
+		if err != nil {
+			return fmt.Errorf("load queued room %s: %w", roomID, err)
+		}
+		if !meta.Found || meta.Archived {
+			return fmt.Errorf("%w: room %s is unavailable or archived", ErrWakeTargetUnavailable, roomID)
+		}
+		if meta.SideChatKind == "btw" && meta.OwnerHumanID != authorID {
+			return fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorID, roomID)
+		}
+
+		// Re-verify live room membership and participation at delivery time so
+		// an actor removed after rule creation can never inject a wake.
+		participating, err := tx.IsParticipatingMember(ctx, event.TenantID, roomID, authorID)
+		if err != nil {
+			return fmt.Errorf("verify room membership for %s: %w", roomID, err)
+		}
+		if !participating {
+			return fmt.Errorf("%w: actor %s is no longer a participating member of room %s", ErrWakeUnauthorized, authorID, roomID)
+		}
+
+		agentActorID, err := tx.FindParticipatingRoomAgent(ctx, event.TenantID, roomID, meta.DirectAgentID)
+		if err != nil {
+			return fmt.Errorf("find participating agent in room %s: %w", roomID, err)
+		}
+		if agentActorID != "" {
+			if err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued room handoff")); err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Invalidate(ctx, event.TenantID, realtime.InvalidateOpsCanvas); err != nil {
+			return fmt.Errorf("invalidate ops canvas on room wake: %w", err)
+		}
+		return nil
+	})
+}
+
+type pgWakeBackend struct {
+	pool *pgxpool.Pool
+}
+
+func (b *pgWakeBackend) WithTx(ctx context.Context, fn func(tx wakeTx) error) error {
+	tx, err := b.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin task wake tx: %w", err)
+		return fmt.Errorf("begin wake tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var (
-		number         int64
-		title          string
-		state          string
-		archived       bool
-		createdByActor string
-	)
-	err = tx.QueryRow(ctx, `
+	wtx := &pgWakeTx{tx: tx, queries: store.New(tx)}
+	if err := fn(wtx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit wake tx: %w", err)
+	}
+	return nil
+}
+
+type pgWakeTx struct {
+	tx      pgx.Tx
+	queries *store.Queries
+}
+
+func (t *pgWakeTx) LoadTaskMeta(ctx context.Context, tenantID, taskID string) (wakeTaskMeta, error) {
+	var meta wakeTaskMeta
+	err := t.tx.QueryRow(ctx, `
 SELECT number, title, state, (archived_at IS NOT NULL)::boolean, created_by_actor_id
 FROM work_items
-WHERE tenant_id = $1 AND id = $2`, event.TenantID, taskID).Scan(&number, &title, &state, &archived, &createdByActor)
+WHERE tenant_id = $1 AND id = $2`, tenantID, taskID).Scan(
+		&meta.Number, &meta.Title, &meta.State, &meta.Archived, &meta.CreatedByActor,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return wakeTaskMeta{}, nil
 	}
 	if err != nil {
-		return fmt.Errorf("load queued task %s: %w", taskID, err)
+		return wakeTaskMeta{}, err
 	}
-	if archived || state == "resolved" {
-		return nil
-	}
+	meta.Found = true
 
-	queries := store.New(tx)
-	authorID := strings.TrimSpace(event.HumanActorID)
-	if authorID == "" {
-		authorID = createdByActor
-	}
-
-	// Resolve an active assigned Agent for the task, if any.
-	var agentActorID string
-	_ = tx.QueryRow(ctx, `
+	var agentID string
+	agentErr := t.tx.QueryRow(ctx, `
 SELECT a.actor_id
 FROM work_item_assignments a
 JOIN agent_registrations reg
@@ -142,221 +349,303 @@ JOIN agent_registrations reg
  AND reg.status = 'active'
 WHERE a.work_item_id = $2
 ORDER BY a.assigned_at ASC, a.actor_id ASC
-LIMIT 1`, event.TenantID, taskID).Scan(&agentActorID)
+LIMIT 1`, tenantID, taskID).Scan(&agentID)
+	if agentErr != nil && !errors.Is(agentErr, pgx.ErrNoRows) {
+		return wakeTaskMeta{}, agentErr
+	}
+	meta.AgentActorID = agentID
+	return meta, nil
+}
 
-	// Prefer the task's work room, then origin room, then the agent's direct room.
+func (t *pgWakeTx) FindAuthorizedTaskRoom(ctx context.Context, tenantID, taskID, humanActorID, agentActorID string) (string, error) {
 	var roomID string
-	_ = tx.QueryRow(ctx, `
+	err := t.tx.QueryRow(ctx, `
 SELECT l.room_id
 FROM work_item_room_links l
 JOIN rooms rm ON rm.id = l.room_id
+JOIN active_room_members m_human
+  ON m_human.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_human.tenant_id = $1
+ AND m_human.actor_id = $3
+JOIN active_room_members m_agent
+  ON m_agent.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_agent.tenant_id = $1
+ AND m_agent.actor_id = $4
 WHERE l.tenant_id = $1
   AND l.work_item_id = $2
   AND rm.deleted_at IS NULL
   AND rm.deletion_started_at IS NULL
   AND rm.archived_at IS NULL
+  AND (rm.side_chat_kind <> 'btw' OR rm.owner_human_actor_id = $3)
+  AND room_actor_participating(rm.id, $3)
+  AND room_actor_participating(rm.id, $4)
 ORDER BY (l.link_type = 'work') DESC, l.created_at ASC
-LIMIT 1`, event.TenantID, taskID).Scan(&roomID)
-
-	if roomID == "" && agentActorID != "" {
-		roomID = lookupDirectOrSharedRoomTx(ctx, tx, event.TenantID, agentActorID, authorID)
+LIMIT 1`, tenantID, taskID, humanActorID, agentActorID).Scan(&roomID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
 	}
-
-	if agentActorID != "" && roomID != "" && authorID != "" {
-		if wakeErr := publishAgentRuntimeWakeTx(ctx, queries, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, fmt.Sprintf("Task #%d (%s)", number, SanitizeSingleLine(title, 80)))); wakeErr != nil {
-			return wakeErr
-		}
-	}
-
-	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
-		TenantID: event.TenantID,
-		Resource: realtime.InvalidateWorkItems,
-		ID:       event.TenantID,
-	}); err != nil {
-		return fmt.Errorf("invalidate work items on task wake: %w", err)
-	}
-	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
-		TenantID: event.TenantID,
-		Resource: realtime.InvalidateOpsCanvas,
-		ID:       event.TenantID,
-	}); err != nil {
-		return fmt.Errorf("invalidate ops canvas on task wake: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit task wake tx: %w", err)
-	}
-	return nil
+	return roomID, err
 }
 
-func (d *WakeDispatcher) dispatchAgent(ctx context.Context, event WakeEvent, agentActorID string) error {
-	if d.pool == nil {
-		return fmt.Errorf("%w: database pool is not configured for agent wake", ErrUnavailable)
-	}
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin agent wake tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+func (t *pgWakeTx) HasAuthorizedTaskAccess(ctx context.Context, tenantID, taskID, humanActorID string) (bool, error) {
+	var ok bool
+	err := t.tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1
+    FROM work_item_room_links l
+    JOIN rooms rm ON rm.id = l.room_id
+    JOIN active_room_members m_human
+      ON m_human.room_id = COALESCE(rm.parent_room_id, rm.id)
+     AND m_human.tenant_id = $1
+     AND m_human.actor_id = $3
+    WHERE l.tenant_id = $1
+      AND l.work_item_id = $2
+      AND rm.deleted_at IS NULL
+      AND rm.deletion_started_at IS NULL
+      AND rm.archived_at IS NULL
+      AND (rm.side_chat_kind <> 'btw' OR rm.owner_human_actor_id = $3)
+      AND room_actor_participating(rm.id, $3)
+)`, tenantID, taskID, humanActorID).Scan(&ok)
+	return ok, err
+}
 
+func (t *pgWakeTx) IsAgentActive(ctx context.Context, tenantID, agentActorID string) (bool, error) {
 	var status string
-	err = tx.QueryRow(ctx, `
+	err := t.tx.QueryRow(ctx, `
 SELECT status
 FROM agent_registrations
-WHERE tenant_id = $1 AND actor_id = $2`, event.TenantID, agentActorID).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) || status != "active" {
-		return nil
+WHERE tenant_id = $1 AND actor_id = $2`, tenantID, agentActorID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("load queued agent %s: %w", agentActorID, err)
+		return false, err
 	}
-
-	queries := store.New(tx)
-	authorID := strings.TrimSpace(event.HumanActorID)
-	roomID := lookupDirectOrSharedRoomTx(ctx, tx, event.TenantID, agentActorID, authorID)
-	if roomID != "" && authorID != "" {
-		if wakeErr := publishAgentRuntimeWakeTx(ctx, queries, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued agent work")); wakeErr != nil {
-			return wakeErr
-		}
-	}
-
-	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
-		TenantID: event.TenantID,
-		Resource: realtime.InvalidateAgents,
-		ID:       event.TenantID,
-	}); err != nil {
-		return fmt.Errorf("invalidate agents on agent wake: %w", err)
-	}
-	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
-		TenantID: event.TenantID,
-		Resource: realtime.InvalidateOpsCanvas,
-		ID:       event.TenantID,
-	}); err != nil {
-		return fmt.Errorf("invalidate ops canvas on agent wake: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit agent wake tx: %w", err)
-	}
-	return nil
+	return status == "active", nil
 }
 
-func (d *WakeDispatcher) dispatchRoom(ctx context.Context, event WakeEvent, roomID string) error {
-	if d.pool == nil {
-		return fmt.Errorf("%w: database pool is not configured for room wake", ErrUnavailable)
+func (t *pgWakeTx) LookupAuthorizedSharedRoom(ctx context.Context, tenantID, agentActorID, humanActorID string) (string, error) {
+	if humanActorID == "" || agentActorID == "" {
+		return "", nil
 	}
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin room wake tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var (
-		directAgentID string
-		archived      bool
-	)
-	err = tx.QueryRow(ctx, `
-SELECT coalesce(direct_agent_actor_id, '')::text, (archived_at IS NOT NULL)::boolean
-FROM rooms
-WHERE tenant_id = $1
-  AND id = $2
-  AND deleted_at IS NULL
-  AND deletion_started_at IS NULL`, event.TenantID, roomID).Scan(&directAgentID, &archived)
-	if errors.Is(err, pgx.ErrNoRows) || archived {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("load queued room %s: %w", roomID, err)
-	}
-
-	agentActorID := directAgentID
-	if agentActorID == "" {
-		_ = tx.QueryRow(ctx, `
-SELECT m.actor_id
-FROM active_room_members m
-JOIN agent_registrations reg
-  ON reg.actor_id = m.actor_id
- AND reg.tenant_id = $1
- AND reg.status = 'active'
-WHERE m.room_id = $2
-ORDER BY m.actor_id ASC
-LIMIT 1`, event.TenantID, roomID).Scan(&agentActorID)
-	}
-
-	queries := store.New(tx)
-	authorID := strings.TrimSpace(event.HumanActorID)
-	if agentActorID != "" && authorID != "" {
-		if wakeErr := publishAgentRuntimeWakeTx(ctx, queries, event.TenantID, roomID, authorID, agentActorID, formatWakeMessage(event, "Queued room handoff")); wakeErr != nil {
-			return wakeErr
-		}
-	}
-
-	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
-		TenantID: event.TenantID,
-		Resource: realtime.InvalidateOpsCanvas,
-		ID:       event.TenantID,
-	}); err != nil {
-		return fmt.Errorf("invalidate ops canvas on room wake: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit room wake tx: %w", err)
-	}
-	return nil
-}
-
-func lookupDirectOrSharedRoomTx(ctx context.Context, tx pgx.Tx, tenantID, agentActorID, humanActorID string) string {
 	var roomID string
-	if humanActorID != "" {
-		_ = tx.QueryRow(ctx, `
-SELECT id
-FROM rooms
-WHERE tenant_id = $1
-  AND deleted_at IS NULL
-  AND deletion_started_at IS NULL
-  AND archived_at IS NULL
-  AND direct_agent_actor_id = $2
-  AND direct_human_actor_id = $3
-ORDER BY updated_at DESC, id ASC
-LIMIT 1`, tenantID, agentActorID, humanActorID).Scan(&roomID)
-		if roomID != "" {
-			return roomID
-		}
-		_ = tx.QueryRow(ctx, `
+	err := t.tx.QueryRow(ctx, `
 SELECT rm.id
 FROM rooms rm
-JOIN active_room_members m_agent ON m_agent.room_id = rm.id AND m_agent.actor_id = $2
-JOIN active_room_members m_human ON m_human.room_id = rm.id AND m_human.actor_id = $3
+JOIN active_room_members m_agent
+  ON m_agent.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_agent.tenant_id = $1
+ AND m_agent.actor_id = $2
+JOIN active_room_members m_human
+  ON m_human.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_human.tenant_id = $1
+ AND m_human.actor_id = $3
 WHERE rm.tenant_id = $1
   AND rm.deleted_at IS NULL
   AND rm.deletion_started_at IS NULL
   AND rm.archived_at IS NULL
+  AND rm.direct_agent_actor_id = $2
+  AND rm.direct_human_actor_id = $3
+  AND (rm.side_chat_kind <> 'btw' OR rm.owner_human_actor_id = $3)
+  AND room_actor_participating(rm.id, $2)
+  AND room_actor_participating(rm.id, $3)
 ORDER BY rm.updated_at DESC, rm.id ASC
 LIMIT 1`, tenantID, agentActorID, humanActorID).Scan(&roomID)
+	if err == nil && roomID != "" {
+		return roomID, nil
 	}
-	return roomID
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+
+	err = t.tx.QueryRow(ctx, `
+SELECT rm.id
+FROM rooms rm
+JOIN active_room_members m_agent
+  ON m_agent.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_agent.tenant_id = $1
+ AND m_agent.actor_id = $2
+JOIN active_room_members m_human
+  ON m_human.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m_human.tenant_id = $1
+ AND m_human.actor_id = $3
+WHERE rm.tenant_id = $1
+  AND rm.deleted_at IS NULL
+  AND rm.deletion_started_at IS NULL
+  AND rm.archived_at IS NULL
+  AND (rm.side_chat_kind <> 'btw' OR rm.owner_human_actor_id = $3)
+  AND room_actor_participating(rm.id, $2)
+  AND room_actor_participating(rm.id, $3)
+ORDER BY rm.updated_at DESC, rm.id ASC
+LIMIT 1`, tenantID, agentActorID, humanActorID).Scan(&roomID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return roomID, err
 }
 
-func publishAgentRuntimeWakeTx(
+func (t *pgWakeTx) LoadRoomMeta(ctx context.Context, tenantID, roomID string) (wakeRoomMeta, error) {
+	var meta wakeRoomMeta
+	err := t.tx.QueryRow(ctx, `
+SELECT COALESCE(parent_room_id, id)::text,
+       coalesce(side_chat_kind, '')::text,
+       coalesce(owner_human_actor_id, '')::text,
+       coalesce(direct_agent_actor_id, '')::text,
+       (archived_at IS NOT NULL)::boolean
+FROM rooms
+WHERE tenant_id = $1
+  AND id = $2
+  AND deleted_at IS NULL
+  AND deletion_started_at IS NULL`, tenantID, roomID).Scan(
+		&meta.MembershipRoomID,
+		&meta.SideChatKind,
+		&meta.OwnerHumanID,
+		&meta.DirectAgentID,
+		&meta.Archived,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return wakeRoomMeta{}, nil
+	}
+	if err != nil {
+		return wakeRoomMeta{}, err
+	}
+	meta.Found = true
+	return meta, nil
+}
+
+func (t *pgWakeTx) IsParticipatingMember(ctx context.Context, tenantID, roomID, actorID string) (bool, error) {
+	var ok bool
+	err := t.tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1
+    FROM rooms rm
+    JOIN active_room_members m
+      ON m.room_id = COALESCE(rm.parent_room_id, rm.id)
+     AND m.actor_id = $3
+     AND m.tenant_id = $1
+    WHERE rm.tenant_id = $1
+      AND rm.id = $2
+      AND rm.deleted_at IS NULL
+      AND rm.deletion_started_at IS NULL
+      AND rm.archived_at IS NULL
+      AND room_actor_participating(rm.id, $3)
+)`, tenantID, roomID, actorID).Scan(&ok)
+	return ok, err
+}
+
+func (t *pgWakeTx) FindParticipatingRoomAgent(ctx context.Context, tenantID, roomID, directAgentID string) (string, error) {
+	if directAgentID != "" {
+		ok, err := t.IsParticipatingMember(ctx, tenantID, roomID, directAgentID)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			active, err := t.IsAgentActive(ctx, tenantID, directAgentID)
+			if err != nil {
+				return "", err
+			}
+			if active {
+				return directAgentID, nil
+			}
+		}
+	}
+	var agentActorID string
+	err := t.tx.QueryRow(ctx, `
+SELECT m.actor_id
+FROM rooms rm
+JOIN active_room_members m
+  ON m.room_id = COALESCE(rm.parent_room_id, rm.id)
+ AND m.tenant_id = $1
+JOIN agent_registrations reg
+  ON reg.actor_id = m.actor_id
+ AND reg.tenant_id = $1
+ AND reg.status = 'active'
+WHERE rm.tenant_id = $1
+  AND rm.id = $2
+  AND rm.deleted_at IS NULL
+  AND rm.deletion_started_at IS NULL
+  AND rm.archived_at IS NULL
+  AND room_actor_participating(rm.id, m.actor_id)
+ORDER BY m.actor_id ASC
+LIMIT 1`, tenantID, roomID).Scan(&agentActorID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return agentActorID, err
+}
+
+// PublishAuthorizedAgentWake locks room membership before room mutation,
+// re-verifies that both authorActorID and agentActorID are current active,
+// participating members (and respects /btw ownership), and only then publishes
+// the hidden agent_runtime wake message.
+func (t *pgWakeTx) PublishAuthorizedAgentWake(
 	ctx context.Context,
-	queries *store.Queries,
 	tenantID, roomID, authorActorID, agentActorID, text string,
 ) error {
-	author, err := queries.GetActor(ctx, store.GetActorParams{ID: authorActorID, TenantID: tenantID})
+	if tenantID == "" || roomID == "" || authorActorID == "" || agentActorID == "" {
+		return fmt.Errorf("%w: incomplete wake publication identity", ErrWakeUnauthorized)
+	}
+	meta, err := t.LoadRoomMeta(ctx, tenantID, roomID)
+	if err != nil {
+		return fmt.Errorf("load target room %s: %w", roomID, err)
+	}
+	if !meta.Found || meta.Archived {
+		return fmt.Errorf("%w: target room %s is unavailable or archived", ErrWakeUnauthorized, roomID)
+	}
+	if meta.SideChatKind == "btw" && meta.OwnerHumanID != authorActorID {
+		return fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorActorID, roomID)
+	}
+
+	// Lock membership BEFORE room mutation, matching TeamHub's canonical lock
+	// order (agentroomhandoff/service.go) so concurrent removal serializes cleanly.
+	if err := roomcreation.LockMembership(ctx, t.queries, meta.MembershipRoomID); err != nil {
+		return fmt.Errorf("lock wake room membership %s: %w", meta.MembershipRoomID, err)
+	}
+	if activeRoomID, err := t.queries.LockActiveRoomForMutation(ctx, roomID); errors.Is(err, pgx.ErrNoRows) || (err == nil && activeRoomID != roomID) {
+		return fmt.Errorf("%w: room %s is no longer active", ErrWakeUnauthorized, roomID)
+	} else if err != nil {
+		return fmt.Errorf("lock wake room %s: %w", roomID, err)
+	}
+
+	author, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
+		RoomID:  meta.MembershipRoomID,
+		ActorID: authorActorID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return fmt.Errorf("%w: human actor %s is not an active participating member of room %s", ErrWakeUnauthorized, authorActorID, roomID)
 	}
 	if err != nil {
-		return fmt.Errorf("load wake author actor %s: %w", authorActorID, err)
+		return fmt.Errorf("verify wake author membership %s: %w", authorActorID, err)
 	}
-	agent, err := queries.GetActor(ctx, store.GetActorParams{ID: agentActorID, TenantID: tenantID})
+	if author.TenantID != tenantID || author.Kind != "human" {
+		return fmt.Errorf("%w: wake author %s tenant or kind mismatch", ErrWakeUnauthorized, authorActorID)
+	}
+
+	agent, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
+		RoomID:  meta.MembershipRoomID,
+		ActorID: agentActorID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return fmt.Errorf("%w: agent actor %s is not an active participating member of room %s", ErrWakeUnauthorized, agentActorID, roomID)
 	}
 	if err != nil {
-		return fmt.Errorf("load wake target agent %s: %w", agentActorID, err)
+		return fmt.Errorf("verify wake agent membership %s: %w", agentActorID, err)
 	}
-	persisted, err := messagecreation.CardHandoff(ctx, queries, messagecreation.Draft{
+	if agent.TenantID != tenantID || agent.Kind != "agent" {
+		return fmt.Errorf("%w: wake agent %s tenant or kind mismatch", ErrWakeUnauthorized, agentActorID)
+	}
+
+	var bothParticipating bool
+	if err := t.tx.QueryRow(ctx, `
+SELECT (room_actor_participating($1, $2) AND room_actor_participating($1, $3))::boolean`,
+		roomID, authorActorID, agentActorID).Scan(&bothParticipating); err != nil {
+		return fmt.Errorf("verify room_actor_participating on room %s: %w", roomID, err)
+	}
+	if !bothParticipating {
+		return fmt.Errorf("%w: human or agent is no longer participating in room %s", ErrWakeUnauthorized, roomID)
+	}
+
+	persisted, err := messagecreation.CardHandoff(ctx, t.queries, messagecreation.Draft{
 		TenantID:     tenantID,
 		RoomID:       roomID,
 		Author:       author,
@@ -365,10 +654,18 @@ func publishAgentRuntimeWakeTx(
 	if err != nil {
 		return fmt.Errorf("persist queue-after wake message: %w", err)
 	}
-	if _, err := messagecreation.Publish(ctx, queries, persisted); err != nil {
+	if _, err := messagecreation.Publish(ctx, t.queries, persisted); err != nil {
 		return fmt.Errorf("publish queue-after wake message: %w", err)
 	}
 	return nil
+}
+
+func (t *pgWakeTx) Invalidate(ctx context.Context, tenantID, resource string) error {
+	return realtime.Invalidate(ctx, t.queries, realtime.Invalidation{
+		TenantID: tenantID,
+		Resource: resource,
+		ID:       tenantID,
+	})
 }
 
 func formatWakeMessage(event WakeEvent, targetLabel string) string {

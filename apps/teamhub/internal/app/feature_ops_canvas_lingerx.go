@@ -71,7 +71,7 @@ func (a *App) runOpsCanvasRoutineNow(
 	if strings.TrimSpace(accountID) == "" {
 		return opscanvas.ErrInvalidInput
 	}
-	_, err := a.reminders.RunNow(ctx, reminder.HumanCaller(accountID), routineID, idempotencyKey, requestHash)
+	_, err := a.reminders.RunNow(ctx, reminder.IdempotentHumanCaller(accountID), routineID, idempotencyKey, requestHash)
 	if errors.Is(err, reminder.ErrNotFound) || errors.Is(err, reminder.ErrRoomArchived) {
 		return nil
 	}

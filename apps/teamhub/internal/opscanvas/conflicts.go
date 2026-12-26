@@ -73,19 +73,16 @@ func DetectConflicts(signals []OccupancySignal) []Conflict {
 				addConflict(a, b, ConflictReasonResourceLock, "lock:"+lockKey, ConflictSeverityCritical)
 			}
 
-			// 2. Identical Git worktree target.
+			// 2. Identical Git worktree target on the same known host computer.
 			wtA, wtB := normalizeRef(a.WorktreeRef), normalizeRef(b.WorktreeRef)
-			if wtA != "" && wtA == wtB && sameOptionalComputer(a.ComputerID, b.ComputerID) {
+			if wtA != "" && wtA == wtB && sameComputer(a.ComputerID, b.ComputerID) {
 				addConflict(a, b, ConflictReasonWorktreeOverlap, "worktree:"+wtA, ConflictSeverityCritical)
 			}
 
-			// 3. Identical mutable Git branch target.
+			// 3. Identical mutable Git branch target on the same known host computer.
 			brA, brB := normalizeRef(a.BranchRef), normalizeRef(b.BranchRef)
-			if brA != "" && brA == brB && sameOptionalComputer(a.ComputerID, b.ComputerID) {
-				scopePrefix := "branch:"
-				if a.ComputerID != "" && a.ComputerID == b.ComputerID {
-					scopePrefix = "branch:" + a.ComputerID + "/"
-				}
+			if brA != "" && brA == brB && sameComputer(a.ComputerID, b.ComputerID) {
+				scopePrefix := "branch:" + strings.TrimSpace(a.ComputerID) + "/"
 				addConflict(a, b, ConflictReasonBranchOverlap, scopePrefix+brA, ConflictSeverityCritical)
 			}
 
@@ -157,12 +154,12 @@ func isSameExecution(a, b OccupancySignal) bool {
 	return false
 }
 
-func sameOptionalComputer(a, b string) bool {
+// sameComputer requires both signals to name the same non-empty host computer
+// so two executions on unknown or distinct machines never trigger false
+// host-local ref or path conflicts.
+func sameComputer(a, b string) bool {
 	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return true
-	}
-	return a == b
+	return a != "" && a == b
 }
 
 func sharedResourceLocks(locksA, locksB []string) []string {
@@ -194,7 +191,7 @@ func sharedResourceLocks(locksA, locksB []string) []string {
 }
 
 func overlappingWorkspacePath(a, b OccupancySignal) (string, bool) {
-	if !sameOptionalComputer(a.ComputerID, b.ComputerID) {
+	if !sameComputer(a.ComputerID, b.ComputerID) {
 		return "", false
 	}
 	pathA := normalizeWorkspacePath(a.WorkspacePath)

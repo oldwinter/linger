@@ -25,10 +25,28 @@ type persistedLayoutEnvelope struct {
 	Layout        Layout `json:"layout"`
 }
 
+type persistedQueueRule struct {
+	RuleID         string          `json:"ruleId"`
+	AccountID      string          `json:"accountId,omitempty"`
+	HumanActorID   string          `json:"humanActorId,omitempty"`
+	OperationID    string          `json:"operationId"`
+	WaitForNodeID  string          `json:"waitForNodeId"`
+	QueuedNodeID   string          `json:"queuedNodeId"`
+	Status         QueueRuleStatus `json:"status"`
+	Note           string          `json:"note,omitempty"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	UpdatedAt      time.Time       `json:"updatedAt"`
+	TriggeredAt    *time.Time      `json:"triggeredAt,omitempty"`
+	CancelledAt    *time.Time      `json:"cancelledAt,omitempty"`
+	ClaimToken     string          `json:"claimToken,omitempty"`
+	ClaimOwner     string          `json:"claimOwner,omitempty"`
+	ClaimExpiresAt *time.Time      `json:"claimExpiresAt,omitempty"`
+}
+
 type persistedQueueRulesEnvelope struct {
-	SchemaVersion int         `json:"schemaVersion"`
-	TenantID      string      `json:"tenantId"`
-	Rules         []QueueRule `json:"rules"`
+	SchemaVersion int                  `json:"schemaVersion"`
+	TenantID      string               `json:"tenantId"`
+	Rules         []persistedQueueRule `json:"rules"`
 }
 
 // sidecarStore persists per-tenant/account canvas layouts and per-tenant
@@ -199,8 +217,24 @@ func (s *sidecarStore) readQueueRulesUnlocked(tenantID string) ([]QueueRule, err
 	}
 	out := make([]QueueRule, 0, len(env.Rules))
 	for _, r := range env.Rules {
-		r.TenantID = tenantID
-		out = append(out, cloneQueueRule(r))
+		out = append(out, cloneQueueRule(QueueRule{
+			RuleID:         r.RuleID,
+			TenantID:       tenantID,
+			AccountID:      r.AccountID,
+			HumanActorID:   r.HumanActorID,
+			OperationID:    r.OperationID,
+			WaitForNodeID:  r.WaitForNodeID,
+			QueuedNodeID:   r.QueuedNodeID,
+			Status:         r.Status,
+			Note:           r.Note,
+			CreatedAt:      r.CreatedAt,
+			UpdatedAt:      r.UpdatedAt,
+			TriggeredAt:    r.TriggeredAt,
+			CancelledAt:    r.CancelledAt,
+			ClaimToken:     r.ClaimToken,
+			ClaimOwner:     r.ClaimOwner,
+			ClaimExpiresAt: r.ClaimExpiresAt,
+		}))
 	}
 	return out, nil
 }
@@ -209,14 +243,31 @@ func (s *sidecarStore) writeQueueRulesUnlocked(tenantID string, rules []QueueRul
 	if s == nil || s.root == "" {
 		return nil
 	}
-	copied := make([]QueueRule, len(rules))
+	persisted := make([]persistedQueueRule, len(rules))
 	for i := range rules {
-		copied[i] = cloneQueueRule(rules[i])
+		c := cloneQueueRule(rules[i])
+		persisted[i] = persistedQueueRule{
+			RuleID:         c.RuleID,
+			AccountID:      c.AccountID,
+			HumanActorID:   c.HumanActorID,
+			OperationID:    c.OperationID,
+			WaitForNodeID:  c.WaitForNodeID,
+			QueuedNodeID:   c.QueuedNodeID,
+			Status:         c.Status,
+			Note:           c.Note,
+			CreatedAt:      c.CreatedAt,
+			UpdatedAt:      c.UpdatedAt,
+			TriggeredAt:    c.TriggeredAt,
+			CancelledAt:    c.CancelledAt,
+			ClaimToken:     c.ClaimToken,
+			ClaimOwner:     c.ClaimOwner,
+			ClaimExpiresAt: c.ClaimExpiresAt,
+		}
 	}
 	env := persistedQueueRulesEnvelope{
 		SchemaVersion: 1,
 		TenantID:      tenantID,
-		Rules:         copied,
+		Rules:         persisted,
 	}
 	encoded, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
@@ -428,6 +479,10 @@ func cloneQueueRule(in QueueRule) QueueRule {
 	if in.CancelledAt != nil {
 		ts := in.CancelledAt.UTC()
 		out.CancelledAt = &ts
+	}
+	if in.ClaimExpiresAt != nil {
+		ts := in.ClaimExpiresAt.UTC()
+		out.ClaimExpiresAt = &ts
 	}
 	return out
 }

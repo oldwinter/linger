@@ -345,6 +345,58 @@ func TestConflictRadarIsolatedWorktreesBaseBranchZeroConflictsAndRealSignalsOnly
 		t.Fatalf("expected 1 real workspace_overlap between live blocked terminals, got %+v", snapBlockedTerminal.Conflicts)
 	}
 
+	// P2-3: Managed tasks with ExecutionStatus="running" while their Local Run
+	// is still "queued" MUST NOT fabricate workspace_overlap conflicts (and must
+	// project as waiting, not working). Only when ActiveRunStatus="running" does
+	// workspace_overlap fire.
+	snapManagedQueued := BuildSnapshot(now, RawState{
+		Agents: []AgentRecord{
+			{ActorID: "ag_mq1", DisplayName: "MQ1", ComputerID: "comp_1", WorkspaceGrantID: "wg_1", ActiveRunID: "run_mq1", ActiveRunTaskID: "t_mq1", ActiveRunStatus: "queued", UpdatedAt: now},
+			{ActorID: "ag_mq2", DisplayName: "MQ2", ComputerID: "comp_1", WorkspaceGrantID: "wg_1", ActiveRunID: "run_mq2", ActiveRunTaskID: "t_mq2", ActiveRunStatus: "queued", UpdatedAt: now},
+		},
+		Tasks: []TaskRecord{
+			{ID: "t_mq1", Title: "Managed Queued 1", State: "in_progress", ExecutionStatus: "running", AssigneeActorIDs: []string{"ag_mq1"}, ActiveRunID: "run_mq1", ActiveRunAgentID: "ag_mq1", ActiveRunStatus: "queued", UpdatedAt: now},
+			{ID: "t_mq2", Title: "Managed Queued 2", State: "in_progress", ExecutionStatus: "running", AssigneeActorIDs: []string{"ag_mq2"}, ActiveRunID: "run_mq2", ActiveRunAgentID: "ag_mq2", ActiveRunStatus: "queued", UpdatedAt: now},
+		},
+	}, nil, DefaultLayout(now))
+	if len(snapManagedQueued.Conflicts) != 0 {
+		t.Fatalf("managed tasks with ExecutionStatus=running and ActiveRunStatus=queued MUST yield 0 conflicts, got %+v", snapManagedQueued.Conflicts)
+	}
+	for _, n := range snapManagedQueued.Nodes {
+		if n.Kind == NodeKindTask && n.Status != NodeStatusWaiting {
+			t.Fatalf("queued managed task %s status = %q, want waiting", n.ID, n.Status)
+		}
+	}
+
+	snapManagedRunning := BuildSnapshot(now, RawState{
+		Agents: []AgentRecord{
+			{ActorID: "ag_mr1", DisplayName: "MR1", ComputerID: "comp_1", WorkspaceGrantID: "wg_1", ActiveRunID: "run_mr1", ActiveRunTaskID: "t_mr1", ActiveRunStatus: "running", UpdatedAt: now},
+			{ActorID: "ag_mr2", DisplayName: "MR2", ComputerID: "comp_1", WorkspaceGrantID: "wg_1", ActiveRunID: "run_mr2", ActiveRunTaskID: "t_mr2", ActiveRunStatus: "running", UpdatedAt: now},
+		},
+		Tasks: []TaskRecord{
+			{ID: "t_mr1", Title: "Managed Running 1", State: "in_progress", ExecutionStatus: "running", AssigneeActorIDs: []string{"ag_mr1"}, ActiveRunID: "run_mr1", ActiveRunAgentID: "ag_mr1", ActiveRunStatus: "running", UpdatedAt: now},
+			{ID: "t_mr2", Title: "Managed Running 2", State: "in_progress", ExecutionStatus: "running", AssigneeActorIDs: []string{"ag_mr2"}, ActiveRunID: "run_mr2", ActiveRunAgentID: "ag_mr2", ActiveRunStatus: "running", UpdatedAt: now},
+		},
+	}, nil, DefaultLayout(now))
+	hasWSOverlap := false
+	for _, c := range snapManagedRunning.Conflicts {
+		if c.ReasonKind == ConflictReasonWorkspaceOverlap {
+			hasWSOverlap = true
+		}
+	}
+	if !hasWSOverlap {
+		t.Fatalf("managed tasks with ActiveRunStatus=running on shared comp_1/wg_1 MUST trigger workspace_overlap, got %+v", snapManagedRunning.Conflicts)
+	}
+
+	// P3-5: Unknown empty ComputerID must NOT fabricate host-local branch/worktree/workspace conflicts.
+	unknownHost := DetectConflicts([]OccupancySignal{
+		{NodeID: "task:u1", NodeKind: NodeKindTask, Active: true, TaskID: "u1", WorktreeRef: "wt-1", BranchRef: "release/1", WorkspacePath: "/repo"},
+		{NodeID: "task:u2", NodeKind: NodeKindTask, Active: true, TaskID: "u2", WorktreeRef: "wt-1", BranchRef: "release/1", WorkspacePath: "/repo"},
+	})
+	if len(unknownHost) != 0 {
+		t.Fatalf("empty ComputerID signals must produce 0 ref/path conflicts, got %+v", unknownHost)
+	}
+
 	// Real overlap detection via DetectConflicts: workspace, worktree, branch, lock.
 	detected := DetectConflicts([]OccupancySignal{
 		{
@@ -1093,6 +1145,11 @@ func TestJSONCanvasExportWhitelistRedactionPathsAndSecrets(t *testing.T) {
 	// that MUST NEVER appear in exported .canvas files.
 	privateQuestionPrompt := "Should we approve Bob's confidential compensation package of $420k?"
 	macSSHPath := "/Users/alice/.ssh/id_rsa"
+	atPrefixedPath := "@/Users/alice/.ssh/prod_key"
+	hashPrefixedPath := "#/Users/alice/private_token.txt"
+	ampPrefixedPath := "&/tmp/leaked_dump.sql"
+	quotedSpaceUnixPath := `"/Users/alice/My Documents/secret plan.pdf"`
+	quotedSpaceWinPath := `'C:\Users\alice\My Secret\vault key.pem'`
 	tmpReportPath := "/tmp/report.pdf"
 	linuxHomePath := "/home/alice/secrets/prod.env"
 	winPath := `C:\Users\alice\Documents\private-ledger.xlsx`
@@ -1123,6 +1180,11 @@ func TestJSONCanvasExportWhitelistRedactionPathsAndSecrets(t *testing.T) {
 	}
 	forbiddenInCanvasExportOnly := []string{
 		macSSHPath,
+		"/Users/alice/.ssh/prod_key",
+		"/Users/alice/private_token.txt",
+		"/tmp/leaked_dump.sql",
+		"My Documents/secret plan.pdf",
+		`My Secret\vault key.pem`,
 		tmpReportPath,
 		linuxHomePath,
 		winPath,
@@ -1138,7 +1200,7 @@ func TestJSONCanvasExportWhitelistRedactionPathsAndSecrets(t *testing.T) {
 		Rooms: []RoomRecord{
 			{
 				ID:             "r1",
-				Name:           "Ops Room " + openAIKey + " " + macSSHPath,
+				Name:           "Ops Room " + openAIKey + " " + macSSHPath + " " + atPrefixedPath + " " + hashPrefixedPath + " " + ampPrefixedPath,
 				ActiveRunCount: 1,
 				ActiveRunTitle: "Header Cookie: teamhub_session=" + sessionCookieVal + " " + slackWebhook,
 				UpdatedAt:      now,
@@ -1147,7 +1209,7 @@ func TestJSONCanvasExportWhitelistRedactionPathsAndSecrets(t *testing.T) {
 		Agents: []AgentRecord{
 			{
 				ActorID:         "ag1",
-				DisplayName:     "Deploy Bot " + githubClassic + " " + googleOAuth,
+				DisplayName:     "Deploy Bot " + githubClassic + " " + googleOAuth + " " + quotedSpaceUnixPath,
 				ActiveRunStatus: "failed",
 				LastError:       privateErrorProse + " Bearer " + jwtToken + " https://" + urlCreds + "@git.example.internal/repo.git?X-Amz-Credential=" + awsSigV4Cred + "&X-Amz-Signature=" + awsSigV4Sig,
 				UpdatedAt:       now,
@@ -1156,7 +1218,7 @@ func TestJSONCanvasExportWhitelistRedactionPathsAndSecrets(t *testing.T) {
 		Tasks: []TaskRecord{
 			{
 				ID:               "t1",
-				Title:            "Rotate " + githubFine + " and " + slackBot + " at " + winPath,
+				Title:            "Rotate " + githubFine + " and " + slackBot + " at " + winPath + " " + quotedSpaceWinPath,
 				State:            "waiting",
 				OriginRoomID:     "r1",
 				AssigneeActorIDs: []string{"ag1"},

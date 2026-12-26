@@ -974,13 +974,20 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if err := recordManualFireOutcomeTx(ctx, queries, record.ID, now, fireDetail); err != nil {
 		return Result{}, err
 	}
-	if err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, delivery.FallbackNote); err != nil {
+	finalRunStatus, err := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, delivery.FallbackNote)
+	if err != nil {
 		return Result{}, err
 	}
 	record.LastFireStatus = pgtype.Text{String: "fired", Valid: true}
 	record.LastFireAt = requiredTimestamptz(now)
 	record.LastFireDetail = fireDetail
-	return Result{Value: reminderFromRecord(record), Status: http.StatusOK}, nil
+	res := Result{Value: reminderFromRecord(record), Status: http.StatusOK}
+	if finalRunStatus != RunStatusRunning {
+		res.settledTenantID = record.TenantID
+		res.settledRoutineID = record.ID
+		res.settledRunStatus = finalRunStatus
+	}
+	return res, nil
 }
 
 // DeleteTrackingItemRoutinesTx deletes the Routines serving Tracking Items
@@ -1081,7 +1088,13 @@ func (s *Service) write(ctx context.Context, caller Caller, operation, key strin
 	}); err != nil {
 		return Result{}, err
 	}
-	return result, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Result{}, err
+	}
+	if result.settledRunStatus != "" {
+		s.notifyRoutineRunSettled(ctx, result.settledTenantID, result.settledRoutineID, result.settledRunStatus)
+	}
+	return result, nil
 }
 
 // routineWrite is write for a command on one Routine, which apply gets locked.

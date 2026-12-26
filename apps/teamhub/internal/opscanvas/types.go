@@ -128,6 +128,7 @@ const (
 	MaxGroupNodeIDs               = 500
 	MaxQueueRulesPerTenant        = 1000
 	MaxTerminalQueueRulesRetained = 200
+	DefaultWakeClaimTTL           = 2 * time.Minute
 	MaxNodeIDLength               = 200
 	MaxOperationIDLength          = 128
 	MaxNoteRunes                  = 500
@@ -156,6 +157,8 @@ var (
 	ErrRuleNotFound          = errors.New("queue-after rule not found")
 	ErrRuleAlreadyDispatched = errors.New("queue-after rule has already dispatched and cannot be cancelled")
 	ErrQueueLimitExceeded    = errors.New("tenant active queue-after rule limit exceeded")
+	ErrWakeUnauthorized      = errors.New("wake target room is not authorized for this actor")
+	ErrWakeTargetUnavailable = errors.New("wake target has no reachable authorized room")
 	ErrPayloadTooLarge       = errors.New("ops canvas payload exceeds maximum allowed size")
 	ErrLayoutLimitExceeded   = errors.New("ops canvas layout exceeds configured node or group limits")
 	ErrUnavailable           = errors.New("ops canvas service unavailable")
@@ -233,21 +236,25 @@ type Conflict struct {
 }
 
 // QueueRule persists an idempotent A -> B queue-after orchestration rule scoped
-// to its creating account inside a tenant.
+// to its creating account inside a tenant. Internal ownership and cross-process
+// wake claim fields are persisted by sidecarStore and never exposed on wire JSON.
 type QueueRule struct {
-	RuleID        string          `json:"ruleId"`
-	TenantID      string          `json:"-"`
-	AccountID     string          `json:"accountId,omitempty"`
-	HumanActorID  string          `json:"humanActorId,omitempty"`
-	OperationID   string          `json:"operationId"`
-	WaitForNodeID string          `json:"waitForNodeId"`
-	QueuedNodeID  string          `json:"queuedNodeId"`
-	Status        QueueRuleStatus `json:"status"`
-	Note          string          `json:"note,omitempty"`
-	CreatedAt     time.Time       `json:"createdAt"`
-	UpdatedAt     time.Time       `json:"updatedAt"`
-	TriggeredAt   *time.Time      `json:"triggeredAt,omitempty"`
-	CancelledAt   *time.Time      `json:"cancelledAt,omitempty"`
+	RuleID         string          `json:"ruleId"`
+	TenantID       string          `json:"-"`
+	AccountID      string          `json:"-"`
+	HumanActorID   string          `json:"-"`
+	OperationID    string          `json:"operationId"`
+	WaitForNodeID  string          `json:"waitForNodeId"`
+	QueuedNodeID   string          `json:"queuedNodeId"`
+	Status         QueueRuleStatus `json:"status"`
+	Note           string          `json:"note,omitempty"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	UpdatedAt      time.Time       `json:"updatedAt"`
+	TriggeredAt    *time.Time      `json:"triggeredAt,omitempty"`
+	CancelledAt    *time.Time      `json:"cancelledAt,omitempty"`
+	ClaimToken     string          `json:"-"`
+	ClaimOwner     string          `json:"-"`
+	ClaimExpiresAt *time.Time      `json:"-"`
 }
 
 // NodeGeometry stores a persisted 2D bounding box for a single canvas node.

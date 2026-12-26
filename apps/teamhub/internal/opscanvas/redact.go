@@ -28,10 +28,13 @@ const (
 var (
 	slackWebhookURLPattern = regexp.MustCompile(`https?://hooks\.slack(?:-gov)?\.com/services/[A-Za-z0-9/_-]+`)
 	// Export-only local path scrubbing patterns strip macOS/Linux/Windows
-	// absolute paths, home directory paths, and UNC shares.
-	exportWindowsPathPattern = regexp.MustCompile(`(?:[A-Za-z]:[\\/][^\s"'<>)\],;]+|\\\\[A-Za-z0-9._-]+\\[^\s"'<>)\],;]+)`)
-	exportHomePathPattern    = regexp.MustCompile(`(^|[\s"'(\[:=,;])(~[A-Za-z0-9._-]*/[^\s"'<>)\],;]+)`)
-	exportUnixPathPattern    = regexp.MustCompile(`(^|[\s"'(\[:=,;])(/(?:Users|home|tmp|var|etc|opt|root|private|Volumes|mnt|srv|proc|sys|usr|Library|Applications|workspace|workspaces|data|app|Documents|Desktop)(?:/[^\s"'<>)\],;]*)*|/[A-Za-z0-9._~-]+/[A-Za-z0-9._~/@+-]+(?:/[A-Za-z0-9._~/@+-]*)*)`)
+	// absolute paths (including quoted paths with spaces and @/#/& prefixes),
+	// home directory paths, and UNC shares.
+	exportDoubleQuotedPathPattern = regexp.MustCompile(`"(?:[A-Za-z]:[\\/][^"\r\n]+|\\\\[A-Za-z0-9._-]+\\[^"\r\n]+|~[A-Za-z0-9._-]*/[^"\r\n]+|/(?:Users|home|tmp|var|etc|opt|root|private|Volumes|mnt|srv|proc|sys|usr|Library|Applications|workspace|workspaces|data|app|Documents|Desktop)(?:/[^"\r\n]*)?)"`)
+	exportSingleQuotedPathPattern = regexp.MustCompile(`'(?:[A-Za-z]:[\\/][^'\r\n]+|\\\\[A-Za-z0-9._-]+\\[^'\r\n]+|~[A-Za-z0-9._-]*/[^'\r\n]+|/(?:Users|home|tmp|var|etc|opt|root|private|Volumes|mnt|srv|proc|sys|usr|Library|Applications|workspace|workspaces|data|app|Documents|Desktop)(?:/[^'\r\n]*)?)'`)
+	exportWindowsPathPattern      = regexp.MustCompile(`(?:[A-Za-z]:[\\/][^\s"'<>)\],;]+|\\\\[A-Za-z0-9._-]+\\[^\s"'<>)\],;]+)`)
+	exportHomePathPattern         = regexp.MustCompile(`(^|[\s"'(\[:=,;@&#?+])(~[A-Za-z0-9._-]*/[^\s"'<>)\],;]+)`)
+	exportUnixPathPattern         = regexp.MustCompile(`(^|[\s"'(\[:=,;@&#?+])(/(?:Users|home|tmp|var|etc|opt|root|private|Volumes|mnt|srv|proc|sys|usr|Library|Applications|workspace|workspaces|data|app|Documents|Desktop)(?:/[^\s"'<>)\],;]*)*|/[A-Za-z0-9._~-]+/[A-Za-z0-9._~/@+-]+(?:/[A-Za-z0-9._~/@+-]*)*)`)
 )
 
 type redactSpan struct {
@@ -243,6 +246,8 @@ func RedactExportText(input string) string {
 		return ""
 	}
 	out := RedactText(input)
+	out = exportDoubleQuotedPathPattern.ReplaceAllString(out, `"`+redactedPathTag+`"`)
+	out = exportSingleQuotedPathPattern.ReplaceAllString(out, `'`+redactedPathTag+`'`)
 	out = exportWindowsPathPattern.ReplaceAllString(out, redactedPathTag)
 	out = exportHomePathPattern.ReplaceAllString(out, "${1}"+redactedPathTag)
 	out = exportUnixPathPattern.ReplaceAllString(out, "${1}"+redactedPathTag)

@@ -18,6 +18,7 @@ type Config struct {
 	Reader         Reader
 	DataRoot       string
 	WakeCallback   WakeCallback
+	WakeClaimTTL   time.Duration
 	EventPublisher EventPublisher
 	Logger         *slog.Logger
 	Now            func() time.Time
@@ -51,7 +52,7 @@ func New(cfg Config) *Service {
 		reader = newPostgresReader(cfg.Pool, cfg.NeedsYou, logger)
 	}
 	store := newSidecarStore(cfg.DataRoot)
-	queue := newQueueAfterEngine(store, cfg.WakeCallback, cfg.EventPublisher, logger, nowFn)
+	queue := newQueueAfterEngine(store, cfg.WakeCallback, cfg.EventPublisher, logger, cfg.WakeClaimTTL, nowFn)
 	return &Service{
 		reader:    reader,
 		store:     store,

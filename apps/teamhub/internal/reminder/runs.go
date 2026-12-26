@@ -154,7 +154,7 @@ func finalizeRoutineRunDeliveryTx(
 	delivery deliveryResult,
 	now time.Time,
 	summary string,
-) error {
+) (string, error) {
 	runStatus := RunStatusRunning
 	var finishedAt *time.Time
 	if !delivery.WokeAgent {
@@ -169,7 +169,7 @@ func finalizeRoutineRunDeliveryTx(
 		ID:         run.ID,
 		TenantID:   run.TenantID,
 	})
-	return err
+	return runStatus, err
 }
 
 func hasInvalidRunText(s string) bool {
