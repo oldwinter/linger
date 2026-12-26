@@ -24078,6 +24078,8 @@ export interface components {
     SideChatUpdateRequest: {
       title?: string;
       archived?: boolean;
+      /** @description Send true on its own to archive an active standard Side Chat only if it is still idle. Returns 409 SIDE_CHAT_NOT_IDLE for unread messages, visible work, unresolved failures or an ineligible chat. Do not retry as an unconditional archive on older servers. */
+      archive_if_idle?: boolean;
       /** @description When true, promotes an ephemeral Quick Ask Side Chat into a regular visible Side Chat, clears any reasoning_effort_override so follow-up turns use the Agent's primary effort, and restores it if archived. */
       promote?: boolean;
       /** @description Sets a per-Side-Chat reasoning effort override. Cannot be combined with promote=true or clear_reasoning_effort_override=true. */
