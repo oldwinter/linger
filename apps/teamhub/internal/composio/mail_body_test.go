@@ -116,3 +116,97 @@ func TestGmailPollOversizedPlainPartUsesOnlyVisibleHTML(t *testing.T) {
 		}
 	}
 }
+
+func TestHTMLTextVisibilityCollapseAndInheritance(t *testing.T) {
+	tests := []struct {
+		name     string
+		html     string
+		authored bool
+		want     string
+	}{
+		{
+			name: "visibility collapse hides element text",
+			html: `<p>Before</p><div style="visibility:collapse">Hidden</div><p>After</p>`,
+			want: "Before\nAfter",
+		},
+		{
+			name: "visibility collapse overridden inline by visibility visible",
+			html: `<p style="visibility:collapse;visibility:visible">Shown</p>`,
+			want: "Shown",
+		},
+		{
+			name: "visibility collapse important stays hidden despite later visible",
+			html: `<p style="visibility:collapse !important;visibility:visible">Hidden</p>`,
+			want: "",
+		},
+		{
+			name: "visibility hidden parent with visibility visible direct child",
+			html: `<div style="visibility:hidden"><span style="visibility:visible">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "visibility collapse parent with visibility visible child",
+			html: `<div style="visibility:collapse">Hidden <span style="visibility:visible">Shown</span> Tail</div>`,
+			want: "Shown",
+		},
+		{
+			name: "deeply nested visibility visible descendant preserves block lines",
+			html: `<div style="visibility:hidden">Secret<p><span style="visibility:visible">First</span></p><p><span style="visibility:visible">Second</span></p></div>`,
+			want: "First\nSecond",
+		},
+		{
+			name: "nested re-hide and re-show across hidden and collapse",
+			html: `<div style="visibility:hidden">A<span style="visibility:visible">B <em style="visibility:hidden">C<b style="visibility:visible">D</b></em> E <i style="visibility:collapse">F<u style="visibility:visible">G</u></i> H</span>I</div>`,
+			want: "B D E G H",
+		},
+		{
+			name: "visibility inherit and unset stay hidden while initial overrides",
+			html: `<div style="visibility:hidden"><span style="visibility:inherit">A</span><span style="visibility:unset">B</span><span style="visibility:initial">Shown</span></div>`,
+			want: "Shown",
+		},
+		{
+			name: "display none parent drops visibility visible and display block children",
+			html: `<div style="display:none"><span style="visibility:visible">Hidden1</span><div style="display:block !important">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name: "hidden attribute parent drops visibility visible and display block children",
+			html: `<div hidden><span style="visibility:visible">Hidden1</span><div style="display:block">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name: "mso-hide all parent drops visibility visible and display block children",
+			html: `<div style="mso-hide:all"><span style="visibility:visible">Hidden1</span><div style="display:block;mso-hide:none">Hidden2</div></div>`,
+			want: "",
+		},
+		{
+			name:     "authored body keeps visible child inside visibility hidden while dropping quotes",
+			html:     `<div style="visibility:hidden">Secret<p><span style="visibility:visible">Reply text.</span></p><blockquote class="gmail_quote"><span style="visibility:visible">Quoted text.</span></blockquote></div>`,
+			authored: true,
+			want:     "Reply text.",
+		},
+		{
+			name:     "authored body drops visibility visible child under display none",
+			html:     `<div style="display:none"><span style="visibility:visible">Hidden reply.</span></div><p>Real reply.</p>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderHTMLText(tc.html, tc.authored); got != tc.want {
+				t.Fatalf("renderHTMLText(%v) = %q, want %q", tc.authored, got, tc.want)
+			}
+			if tc.authored {
+				got, err := authoredBody(authoredTestPart("text/html", tc.html), 64<<10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.want {
+					t.Fatalf("authoredBody() = %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+}

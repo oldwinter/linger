@@ -10,6 +10,22 @@ const RUNNING_STATUSES = new Set([
   "authorizing",
 ]);
 
+/** Only a timeout permits a fresh draft. A supplied terminal reason, even
+ * one from a newer TeamHub, leaves the original decision read-only. */
+export function supportsApprovalRerequest(card: DecisionMessageCard): boolean {
+  return (
+    !card.outcome_code &&
+    !card.room_creation?.created_room_id &&
+    [
+      "connector_write",
+      "runtime_permission",
+      "cli_action_confirmation",
+      "room_creation",
+      "agent_change",
+    ].includes(card.kind)
+  );
+}
+
 /**
  * Returns the local deadline after which a card can no longer be decided or
  * consumed. Timed runtime approvals expire once their deadline passes, while

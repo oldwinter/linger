@@ -3,7 +3,9 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -1147,5 +1150,315 @@ func TestLocalMediaServicePinnedRetrievalResidencyFourStates(t *testing.T) {
 	rec, _, _ = svc.reconcilePinnedRetrievalResidency(context.Background(), nil, onnxMixed)
 	if rec.ResidentBytes != nil || rec.Basis != multimodal.PinnedResidentBasisUnavailable || rec.ONNXOverlapBytes != 0 || rec.ONNXUnclaimedBytes != onnxEmbedBytes {
 		t.Fatalf("read_error reconciliation mismatch: %+v", rec)
+	}
+}
+
+func TestLocalMediaOCRStatusSkipsUnrelatedTelemetry(t *testing.T) {
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		EngineTelemetryScraper: func(context.Context) (localmodels.EngineTelemetrySnapshot, error) {
+			t.Error("OCR status must not trigger engine telemetry")
+			return localmodels.EngineTelemetrySnapshot{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close(context.Background())
+	rec := httptest.NewRecorder()
+	svc.handleModels(rec, httptest.NewRequest(http.MethodGet, "/v1/local-media/status?scope=ocr", nil))
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || len(payload) != 1 || payload["ocr"] == nil {
+		t.Fatalf("expected only OCR status, got %d fields, err=%v", len(payload), err)
+	}
+}
+
+func TestLocalMediaOCRStatusUsesActiveModelsMembership(t *testing.T) {
+	// 1. Unit check: shared ONNX worker running after embedding alone MUST NOT
+	// mark OCR as loaded or running; only OCR membership in ActiveModels does.
+	oxRunning := multimodal.ONNXStatus{
+		Installed:      true,
+		OCRInstalled:   true,
+		Running:        true,
+		ActiveProvider: "CoreMLExecutionProvider",
+		OCRModel:       multimodal.ONNXModelOCRID,
+	}
+	embOnly := localMediaOCRStatus(oxRunning, multimodal.ONNXResidentMemoryBreakdown{
+		TotalBytes:      750_000_000,
+		ActiveModels:    []string{multimodal.ONNXModelEmbeddingID},
+		RetrievalBytes:  750_000_000,
+		RetrievalModels: []string{multimodal.ONNXModelEmbeddingID},
+	})
+	if loaded, _ := embOnly["loaded"].(bool); loaded {
+		t.Fatalf("embedding-only ONNX worker must not mark OCR loaded: %+v", embOnly)
+	}
+	if running, _ := embOnly["running"].(bool); running {
+		t.Fatalf("embedding-only ONNX worker must not mark OCR running: %+v", embOnly)
+	}
+
+	ocrActive := localMediaOCRStatus(oxRunning, multimodal.ONNXResidentMemoryBreakdown{
+		TotalBytes:         750_000_000 + (512 << 20),
+		ActiveModels:       []string{multimodal.ONNXModelEmbeddingID, multimodal.ONNXModelOCRID},
+		RetrievalBytes:     750_000_000,
+		RetrievalModels:    []string{multimodal.ONNXModelEmbeddingID},
+		NonRetrievalBytes:  512 << 20,
+		NonRetrievalModels: []string{multimodal.ONNXModelOCRID},
+	})
+	if loaded, _ := ocrActive["loaded"].(bool); !loaded {
+		t.Fatalf("active OCR model in breakdown must mark OCR loaded: %+v", ocrActive)
+	}
+	if running, _ := ocrActive["running"].(bool); !running {
+		t.Fatalf("active OCR model in breakdown must mark OCR running: %+v", ocrActive)
+	}
+
+	// 2. End-to-end check with a stub shared ONNX worker: embedding warms the
+	// shared worker without inflating OCR loaded status; OCR inference then flips it.
+	pythonPath, lookErr := exec.LookPath("python3")
+	if lookErr != nil {
+		t.Skip("python3 unavailable for end-to-end ONNX worker test")
+	}
+
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	baseDir := filepath.Join(root, "models")
+	toolsDir := filepath.Join(root, "tools")
+	modDir := filepath.Join(root, "mod")
+
+	pkgDir := filepath.Join(modDir, "localmodels_multimodal", "workers")
+	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+		t.Fatalf("mkdir workers: %v", err)
+	}
+	for _, initFile := range []string{
+		filepath.Join(modDir, "localmodels_multimodal", "__init__.py"),
+		filepath.Join(pkgDir, "__init__.py"),
+	} {
+		if err := os.WriteFile(initFile, nil, 0o600); err != nil {
+			t.Fatalf("write init %s: %v", initFile, err)
+		}
+	}
+	stubServer := `
+import argparse, hmac, json, os, signal, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, default=0)
+parser.add_argument("--models-root", required=True)
+parser.add_argument("--state-dir", default="")
+parser.add_argument("--hardware-accel-mode", default="auto")
+args = parser.parse_args()
+TOKEN = os.environ.get("LINGER_ONNX_AUTH_TOKEN", "")
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        return
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def _auth(self):
+        got = self.headers.get("Authorization", "")
+        if not got.startswith("Bearer ") or not hmac.compare_digest(got[7:], TOKEN):
+            self._send(401, {"error": {"code": "UNAUTHENTICATED", "message": "bad token"}})
+            return False
+        return True
+    def do_POST(self):
+        if not self._auth():
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        if self.path == "/v1/embeddings":
+            self._send(200, {
+                "object": "list",
+                "model": "qwen3-embedding-0.6b-onnx",
+                "provider": "CPUExecutionProvider",
+                "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+            })
+            return
+        if self.path == "/v1/ocr":
+            self._send(200, {
+                "text": "OK",
+                "lines": [{"text": "OK", "confidence": 0.99, "box": [[0,0],[1,0],[1,1],[0,1]]}],
+                "latency_ms": 5,
+                "provider": "CPUExecutionProvider",
+                "model": "pp-ocrv6-medium",
+            })
+            return
+        self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+srv = ThreadingHTTPServer((args.host, args.port), Handler)
+srv.daemon_threads = True
+def stop(*_a):
+    threading.Thread(target=srv.shutdown, daemon=True).start()
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+sys.stdout.write(json.dumps({"event": "ready", "host": args.host, "port": srv.server_address[1], "provider": "CPUExecutionProvider"}) + "\n")
+sys.stdout.flush()
+try:
+    srv.serve_forever(poll_interval=0.05)
+finally:
+    srv.server_close()
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "onnx_server.py"), []byte(stubServer), 0o600); err != nil {
+		t.Fatalf("write stub onnx_server.py: %v", err)
+	}
+
+	onnxRoot := filepath.Join(baseDir, "multimodal", multimodal.ONNXEngineID)
+	embDir := filepath.Join(onnxRoot, "Qwen3-Embedding-0.6B-ONNX", "onnx")
+	if err := os.MkdirAll(embDir, 0o700); err != nil {
+		t.Fatalf("mkdir embDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(embDir, "model_int8.onnx"), []byte("emb"), 0o600); err != nil {
+		t.Fatalf("write emb model: %v", err)
+	}
+	ocrDir := filepath.Join(onnxRoot, "PP-OCRv6-medium-ONNX")
+	detDir := filepath.Join(ocrDir, "det")
+	recDir := filepath.Join(ocrDir, "rec")
+	if err := os.MkdirAll(detDir, 0o700); err != nil {
+		t.Fatalf("mkdir detDir: %v", err)
+	}
+	if err := os.MkdirAll(recDir, 0o700); err != nil {
+		t.Fatalf("mkdir recDir: %v", err)
+	}
+	files := map[string][]byte{
+		filepath.Join(detDir, "inference.onnx"): []byte("det-weights"),
+		filepath.Join(detDir, "inference.yml"):  []byte("Global:\n  model_name: PP-OCRv6_medium_det\n"),
+		filepath.Join(recDir, "inference.onnx"): []byte("rec-weights"),
+		filepath.Join(recDir, "inference.yml"):  []byte("PostProcess:\n  character_dict:\n  - A\n"),
+	}
+	sha := func(p string) (string, int) {
+		b := files[p]
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:]), len(b)
+	}
+	for p, content := range files {
+		if err := os.WriteFile(p, content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	detOnnxSHA, detOnnxSize := sha(filepath.Join(detDir, "inference.onnx"))
+	detYmlSHA, detYmlSize := sha(filepath.Join(detDir, "inference.yml"))
+	recOnnxSHA, recOnnxSize := sha(filepath.Join(recDir, "inference.onnx"))
+	recYmlSHA, recYmlSize := sha(filepath.Join(recDir, "inference.yml"))
+	detBytes := detOnnxSize + detYmlSize
+	recBytes := recOnnxSize + recYmlSize
+	manifestBytes, _ := json.Marshal(map[string]any{
+		"schema_version": 2,
+		"file_count":     4,
+		"bytes_total":    detBytes + recBytes,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":      "det",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": detBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
+				},
+			},
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":      "rec",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": recBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
+				},
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), manifestBytes, 0o600); err != nil {
+		t.Fatalf("write OCR manifest: %v", err)
+	}
+
+	adapter, err := multimodal.NewONNXAdapter(multimodal.ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      pythonPath,
+		ModuleDirectory: modDir,
+		IdleTTL:         30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		StateDirectory: stateDir,
+		ONNX:           adapter,
+	})
+	if err != nil {
+		_ = adapter.Close(context.Background())
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	queryOCRStatus := func() (installed, loaded, running bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		svc.handleModels(rec, httptest.NewRequest(http.MethodGet, "/v1/local-media/status?scope=ocr", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scope=ocr status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var doc struct {
+			OCR struct {
+				Installed bool `json:"installed"`
+				Loaded    bool `json:"loaded"`
+				Running   bool `json:"running"`
+			} `json:"ocr"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("decode scope=ocr: %v", err)
+		}
+		return doc.OCR.Installed, doc.OCR.Loaded, doc.OCR.Running
+	}
+
+	// Start embedding on the shared ONNX worker first.
+	proxyURL, proxyToken, err := adapter.StartRetrievalProxy()
+	if err != nil {
+		t.Fatalf("StartRetrievalProxy: %v", err)
+	}
+	embReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, proxyURL+"/v1/embeddings", bytes.NewReader([]byte(`{"input":["hello"]}`)))
+	embReq.Header.Set("Authorization", "Bearer "+proxyToken)
+	embReq.Header.Set("Content-Type", "application/json")
+	embResp, err := http.DefaultClient.Do(embReq)
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings: %v", err)
+	}
+	_, _ = io.ReadAll(embResp.Body)
+	_ = embResp.Body.Close()
+	if embResp.StatusCode != http.StatusOK {
+		t.Fatalf("embeddings status=%d, want 200", embResp.StatusCode)
+	}
+	if !adapter.Status().Running {
+		t.Fatal("expected shared ONNX worker running after embedding call")
+	}
+
+	// Embedding alone MUST NOT mark OCR as loaded or running.
+	installed, loaded, running := queryOCRStatus()
+	if !installed || loaded || running {
+		t.Fatalf("after embedding-only load: got installed=%v loaded=%v running=%v, want true/false/false", installed, loaded, running)
+	}
+
+	// Running OCR MUST flip OCR status to loaded=true and running=true.
+	ocrRec := httptest.NewRecorder()
+	ocrReq := httptest.NewRequest(http.MethodPost, "/v1/local-media/ocr", bytes.NewReader(testPNGBytes))
+	ocrReq.Header.Set("Content-Type", "image/png")
+	svc.handleOCR(ocrRec, ocrReq)
+	if ocrRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/local-media/ocr status=%d body=%s", ocrRec.Code, ocrRec.Body.String())
+	}
+	installed, loaded, running = queryOCRStatus()
+	if !installed || !loaded || !running {
+		t.Fatalf("after OCR inference: got installed=%v loaded=%v running=%v, want true/true/true", installed, loaded, running)
 	}
 }

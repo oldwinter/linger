@@ -166,6 +166,7 @@ function DeliveryRow({
           {hasPayloadSummary ? (
             <Button
               aria-expanded={expanded}
+              data-voice-readonly=""
               onClick={onTogglePayload}
               size="compact"
               tone="ghost"

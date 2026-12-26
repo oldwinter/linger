@@ -232,14 +232,18 @@ export function useEventUpgradeActions({
   };
 }
 
-export interface EventUpgradeAdvisorCardProps {
+interface EventUpgradeProps {
+  readonly actionTarget?: string;
   readonly className?: string;
   readonly client: TeamHubClient;
-  readonly compact?: boolean;
   readonly onMutated?: (saved: TeamHubRoutine) => void;
   readonly routine: TeamHubRoutine;
-  readonly showTargetName?: boolean;
   readonly tenantId: string;
+}
+
+export interface EventUpgradeAdvisorCardProps extends EventUpgradeProps {
+  readonly compact?: boolean;
+  readonly showTargetName?: boolean;
 }
 
 /**
@@ -248,6 +252,7 @@ export interface EventUpgradeAdvisorCardProps {
  * dismissal.
  */
 export function EventUpgradeAdvisorCard({
+  actionTarget,
   className,
   client,
   compact = false,
@@ -264,7 +269,8 @@ export function EventUpgradeAdvisorCard({
 
   const busy = actions.applying || actions.dismissing;
   const displayName = routineDisplayName(routine, t(m.untitledAutomation));
-  const target = routineTargetName(routine, quotaWaitTask(routine), t);
+  const target =
+    actionTarget ?? routineTargetName(routine, quotaWaitTask(routine), t);
   const applyLabel = t(
     actions.applying ? m.eventUpgradeApplying : m.eventUpgradeApplyAction,
   );
@@ -349,24 +355,20 @@ export function EventUpgradeAdvisorCard({
  * schedule so users can revert without losing their original cadence.
  */
 export function EventUpgradeRollbackStrip({
+  actionTarget,
   className,
   client,
   onMutated,
   routine,
   tenantId,
-}: {
-  readonly className?: string;
-  readonly client: TeamHubClient;
-  readonly onMutated?: (saved: TeamHubRoutine) => void;
-  readonly routine: TeamHubRoutine;
-  readonly tenantId: string;
-}) {
+}: EventUpgradeProps) {
   const t = useT();
   const actions = useEventUpgradeActions({ client, onMutated, tenantId });
 
   if (!routine.event_upgrade_rollback_available) return null;
 
-  const target = routineTargetName(routine, quotaWaitTask(routine), t);
+  const target =
+    actionTarget ?? routineTargetName(routine, quotaWaitTask(routine), t);
   const rollbackLabel = t(
     actions.rollingBack
       ? m.eventUpgradeRollingBack

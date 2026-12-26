@@ -366,6 +366,48 @@ describe("DecisionAnswerReceiptBubble timeline integration", () => {
     ).toHaveTextContent("No one answered");
   });
 
+  it("distinguishes a timeout with a blank title from answered and withdrawn questions past the deadline", async () => {
+    const time = "2025-01-01T00:00:00Z";
+    const answered = makeQuestionMessage("m-answer", time, "Where?", "Office");
+    const timeout = makeQuestionMessage(
+      "m-time",
+      time,
+      "When?",
+      "Noon",
+      "expired",
+    );
+    const withdrawn = makeQuestionMessage(
+      "m-stop",
+      time,
+      "Who?",
+      "Sam",
+      "expired",
+    );
+    const { container } = renderTimeline([
+      { ...answered, card: { ...answered.card!, expires_at: time } },
+      { ...timeout, card: { ...timeout.card!, title: "" } },
+      {
+        ...withdrawn,
+        card: { ...withdrawn.card!, outcome_code: "withdrawn_by_agent" },
+      },
+    ]);
+
+    const notice = await screen.findByText("No one answered “When?” in time");
+    expect(notice.closest('[role="note"]')).toHaveAttribute(
+      "data-message-kind",
+      "card_notice",
+    );
+    expect(screen.queryByRole("button", { name: /Expired When\?/ })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Withdrawn Who\?/ }),
+    ).toBeVisible();
+    const receipts = container.querySelectorAll(
+      '[data-message-kind="decision_answer_receipt"]',
+    );
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toHaveTextContent("Office");
+  });
+
   it("upgrades legacy plain-text answered room_notice rows and falls back safely for unrelated notices", () => {
     const answeredNotice: TeamHubMessage = {
       attachments: [],

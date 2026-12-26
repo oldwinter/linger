@@ -11,7 +11,7 @@ import type { Message } from "@/i18n/messages";
 
 import { cardNoticeLines } from "../../cards/card-notice";
 import { knownRoomMessageCard } from "../../cards/room-message-card";
-import { settledCardNotice } from "../../cards/settled-card-notice";
+import { timelineCardNotice } from "../../cards/settled-card-notice";
 import type { TenantRunningTask } from "../../use-room-activity";
 import { chatMessages } from "../chat.messages";
 import { extractMessageAnswerReceipt } from "../decision-answer-receipt";
@@ -358,7 +358,7 @@ export function classifyTimelineActivityMessage(
 
   const card = knownRoomMessageCard(message.card);
   if (card) {
-    const settled = settledCardNotice(card, context.currentActorId);
+    const settled = timelineCardNotice(card, context.currentActorId);
     if (!settled) return null;
     return {
       card,

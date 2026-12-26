@@ -184,6 +184,7 @@ export function SnoozePresetBar({
             : t(m.snooze)
         }
         className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
+        data-voice-readonly=""
         disabled={disabled}
         onClick={() => setOpen(true)}
         ref={triggerRef}

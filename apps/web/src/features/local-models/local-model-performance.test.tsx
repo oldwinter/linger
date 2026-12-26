@@ -116,6 +116,49 @@ const SAMPLE_METRICS: LocalModelStaticMetrics = {
   ],
 };
 
+describe("matchStaticMetricsForModel", () => {
+  const legacy = {
+    ...SAMPLE_METRICS,
+    id: "legacy-deployment",
+    catalog_id: "",
+    pi_model: null,
+    display_name: "  QWEN3.5 9B  ",
+  };
+
+  function match(...models: LocalModelStaticMetrics[]) {
+    return matchStaticMetricsForModel(SAMPLE_MODEL, {
+      computer_id: "computer_1",
+      viewer_is_owner: true,
+      online: true,
+      available: true,
+      captured_at: "2026-12-22T09:00:00Z",
+      models,
+    });
+  }
+
+  it.each([
+    { catalog_id: "other-catalog", pi_model: null },
+    { catalog_id: "", pi_model: "localmodels-library/other" },
+    { catalog_id: "other-catalog", pi_model: "localmodels-library/other" },
+  ])("rejects a same-name row with conflicting identities %o", (identity) => {
+    const other = { ...legacy, ...identity };
+    expect(match(other)).toBeUndefined();
+    expect(match(other, legacy)).toBe(legacy);
+  });
+
+  it("prefers IDs and normalized Pi selectors over a legacy name match", () => {
+    const byPi = {
+      ...legacy,
+      pi_model: `localmodels-library/${SAMPLE_MODEL.pi_model}`,
+    };
+    const byCatalog = { ...legacy, catalog_id: SAMPLE_MODEL.id };
+    expect(match(legacy)).toBe(legacy);
+    expect(match(legacy, byPi)).toBe(byPi);
+    expect(match(legacy, byPi, byCatalog)).toBe(byCatalog);
+    expect(match(legacy, byPi, SAMPLE_METRICS)).toBe(SAMPLE_METRICS);
+  });
+});
+
 describe("LocalModelPerformanceSection", () => {
   it("keeps collapsed ModelRow untouched and mounts 2x2 performance only inside expanded details", () => {
     const noop = () => undefined;
@@ -332,7 +375,7 @@ describe("LocalModelPerformanceSection", () => {
     expect(container.querySelector("[data-performance-grid='2x2']")).toBeNull();
   });
 
-  it("supports zh-CN translations and matches models by pi_model or id", async () => {
+  it("supports zh-CN translations", async () => {
     await setLanguage("zh-CN");
     render(<LocalModelPerformanceSection metrics={SAMPLE_METRICS} />);
     expect(
@@ -348,15 +391,5 @@ describe("LocalModelPerformanceSection", () => {
       screen.getByText("\u4e0a\u4e0b\u6587\u8bfb\u53d6"),
     ).toBeInTheDocument();
     expect(screen.getByText("\u663e\u5b58\u5360\u7528")).toBeInTheDocument();
-
-    const matched = matchStaticMetricsForModel(SAMPLE_MODEL, {
-      computer_id: "computer_1",
-      viewer_is_owner: true,
-      online: true,
-      available: true,
-      captured_at: "2026-12-22T09:00:00Z",
-      models: [SAMPLE_METRICS],
-    });
-    expect(matched?.id).toBe("qwen35-9b");
   });
 });

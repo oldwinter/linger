@@ -3,10 +3,9 @@ import { useCallback, useSyncExternalStore } from "react";
 import {
   ACCOUNT_PREFERENCE_KEY_PREFIXES,
   notifyPreferenceChange,
-  removePreferenceKeys,
-  storedPreferenceKeys,
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
+import { createPreferenceStorage } from "@/lib/preference-storage";
 
 import type { SearchResult } from "../global-search-model";
 
@@ -17,7 +16,7 @@ export const MAX_PINNED_COMMAND_PALETTE_ITEMS = 8;
 const COMMAND_PALETTE_PINS_CHANGED = "lingerx:command-palette-pins-changed";
 const EMPTY_PINS: readonly string[] = Object.freeze([]);
 
-const fallbackStore = new Map<string, readonly string[]>();
+const storage = createPreferenceStorage(() => window.localStorage);
 const snapshotCache = new Map<
   string,
   { readonly raw: string | null; readonly value: readonly string[] }
@@ -56,7 +55,7 @@ export function readCommandPalettePins(tenantId: string): readonly string[] {
   if (!tenantId) return EMPTY_PINS;
   const key = storageKey(tenantId);
   try {
-    const raw = window.localStorage.getItem(key);
+    const raw = storage.read(key);
     const cached = snapshotCache.get(tenantId);
     if (cached && cached.raw === raw) {
       return cached.value;
@@ -65,7 +64,7 @@ export function readCommandPalettePins(tenantId: string): readonly string[] {
     snapshotCache.set(tenantId, { raw, value: parsed });
     return parsed;
   } catch {
-    return fallbackStore.get(tenantId) ?? EMPTY_PINS;
+    return EMPTY_PINS;
   }
 }
 
@@ -76,23 +75,9 @@ export function writeCommandPalettePins(
   if (!tenantId) return EMPTY_PINS;
   const sanitized = sanitizePinnedIds(ids);
   const key = storageKey(tenantId);
-  if (sanitized.length === 0) {
-    fallbackStore.delete(tenantId);
-  } else {
-    fallbackStore.set(tenantId, sanitized);
-  }
-  try {
-    if (sanitized.length === 0) {
-      window.localStorage.removeItem(key);
-      snapshotCache.set(tenantId, { raw: null, value: EMPTY_PINS });
-    } else {
-      const serialized = JSON.stringify(sanitized);
-      window.localStorage.setItem(key, serialized);
-      snapshotCache.set(tenantId, { raw: serialized, value: sanitized });
-    }
-  } catch {
-    snapshotCache.delete(tenantId);
-  }
+  const raw = sanitized.length ? JSON.stringify(sanitized) : null;
+  storage.write(key, raw);
+  snapshotCache.set(tenantId, { raw, value: sanitized });
   notifyPreferenceChange(COMMAND_PALETTE_PINS_CHANGED);
   return sanitized;
 }
@@ -119,16 +104,12 @@ export function toggleCommandPalettePin(
 }
 
 export function hasCommandPalettePins(): boolean {
-  if (storedPreferenceKeys([COMMAND_PALETTE_PINS_PREFIX]).length > 0) {
-    return true;
-  }
-  return fallbackStore.size > 0;
+  return storage.hasAny(COMMAND_PALETTE_PINS_PREFIX);
 }
 
 export function clearCommandPalettePins(): void {
-  fallbackStore.clear();
   snapshotCache.clear();
-  removePreferenceKeys([COMMAND_PALETTE_PINS_PREFIX]);
+  storage.clear(COMMAND_PALETTE_PINS_PREFIX);
   notifyPreferenceChange(COMMAND_PALETTE_PINS_CHANGED);
 }
 
