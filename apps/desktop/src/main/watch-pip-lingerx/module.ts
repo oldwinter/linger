@@ -137,6 +137,7 @@ export interface WatchPipOpenKitchenLike {
   setWatching(
     sessionId: string,
     watching: boolean,
+    viewer: "pip",
   ): Promise<OpenKitchenActionResult>;
   startTakeover(sessionId: string): Promise<OpenKitchenActionResult>;
   stopSession(sessionId: string): Promise<OpenKitchenActionResult>;
@@ -1395,7 +1396,7 @@ export class WatchPipModule implements Module {
 
     if (previous) {
       void this.#options.openKitchen
-        ?.setWatching(previous, false)
+        ?.setWatching(previous, false, "pip")
         .catch(() => undefined);
     }
 
@@ -1403,12 +1404,12 @@ export class WatchPipModule implements Module {
 
     if (targetSessionId) {
       void this.#options.openKitchen
-        ?.setWatching(targetSessionId, true)
+        ?.setWatching(targetSessionId, true, "pip")
         .catch(() => undefined);
       this.#watchKeepaliveTimer = setInterval(() => {
         if (this.#stopping || !this.#watchedSessionId) return;
         void this.#options.openKitchen
-          ?.setWatching(this.#watchedSessionId, true)
+          ?.setWatching(this.#watchedSessionId, true, "pip")
           .catch(() => undefined);
       }, WATCH_PIP_WATCH_KEEPALIVE_MS);
       this.#watchKeepaliveTimer.unref?.();
@@ -1431,7 +1432,7 @@ export class WatchPipModule implements Module {
     let release: Promise<void>;
     try {
       release = Promise.resolve(
-        this.#options.openKitchen.setWatching(previous, false),
+        this.#options.openKitchen.setWatching(previous, false, "pip"),
       ).then(
         () => undefined,
         () => undefined,

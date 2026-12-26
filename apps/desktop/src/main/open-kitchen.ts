@@ -478,6 +478,8 @@ export class OpenKitchenBridge {
   #lastSnapshot: OpenKitchenSnapshot | undefined;
   #connectionEpoch = 0;
   #appliedVersion = 0;
+  readonly #watchers = { renderer: new Set<string>(), pip: new Set<string>() };
+  readonly #watchRequests = new Map<string, Promise<OpenKitchenActionResult>>();
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
@@ -707,8 +709,33 @@ export class OpenKitchenBridge {
   setWatching(
     sessionId: string,
     watching: boolean,
+    viewer: "renderer" | "pip" = "renderer",
   ): Promise<OpenKitchenActionResult> {
-    return this.#postSessionAction(sessionId, "watch", { watching });
+    // The daemon has one expiring watch per session. Renewals are idempotent
+    // per viewer, and only the last viewer may turn the watch off.
+    if (watching) {
+      this.#watchers[viewer].add(sessionId);
+    } else {
+      this.#watchers[viewer].delete(sessionId);
+      if (
+        this.#watchers.renderer.has(sessionId) ||
+        this.#watchers.pip.has(sessionId)
+      ) {
+        return Promise.resolve({ ok: true });
+      }
+    }
+
+    // A delayed release must not overtake a rapid reopen of the same session.
+    const send = () =>
+      this.#postSessionAction(sessionId, "watch", { watching });
+    const previous = this.#watchRequests.get(sessionId);
+    const request = previous ? previous.then(send, send) : send();
+    this.#watchRequests.set(sessionId, request);
+    return request.finally(() => {
+      if (this.#watchRequests.get(sessionId) === request) {
+        this.#watchRequests.delete(sessionId);
+      }
+    });
   }
 
   startTakeover(sessionId: string): Promise<OpenKitchenActionResult> {
@@ -923,6 +950,9 @@ export class OpenKitchenBridge {
 
   stopEventStream(): void {
     this.#sseDeliver = undefined;
+    for (const id of this.#watchers.renderer) {
+      void this.setWatching(id, false);
+    }
     this.#teardownEventStreamIfIdle();
   }
 
