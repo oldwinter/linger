@@ -378,7 +378,7 @@ function VerificationCheckItemRow({
 
         {disabledReason ? (
           <p
-            className="min-w-0 flex-1 break-words text-[11px] text-app-muted"
+            className="min-w-0 grow basis-52 break-words text-[11px] text-app-muted"
             data-testid={`verification-rollup-disabled-reason-${item.id}`}
             id={reasonId}
           >
