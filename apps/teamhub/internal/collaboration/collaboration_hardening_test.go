@@ -540,7 +540,7 @@ func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
 
 func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T) {
 	makeRow := func(id, kind, body string) []any {
-		row := make([]any, 23)
+		row := make([]any, 25)
 		row[0] = id
 		row[1] = "tenant_1"
 		row[2] = "room_1"
@@ -553,9 +553,10 @@ func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T
 		row[13] = pgtype.Timestamptz{Time: time.Date(2026, 8, 17, 10, 0, 0, 0, time.UTC), Valid: true}
 		row[15] = false
 		row[16] = false
-		row[17] = false
-		row[18] = "human"
-		row[19] = "Alice"
+		row[18] = false
+		row[19] = false
+		row[20] = "human"
+		row[21] = "Alice"
 		return row
 	}
 	page1 := make([][]any, 0, 200)

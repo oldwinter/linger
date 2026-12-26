@@ -94,7 +94,7 @@ const CHAT_LOADING_ROWS: ReadonlyArray<{
 export function ChatLoading() {
   return (
     <div
-      className="room-chat-column flex min-h-0 flex-1 flex-col"
+      className="room-chat-column flex min-h-0 w-full min-w-0 flex-1 flex-col"
       aria-hidden="true"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3">

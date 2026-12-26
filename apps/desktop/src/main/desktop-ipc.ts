@@ -69,7 +69,10 @@ import {
   registerCompanionVaultIpc,
   type CompanionAirGapAdapter,
   type CompanionVaultKeysHost,
+  type ManualVirtualNetHostsSyncRequest,
+  type ManualVirtualNetHostsSyncResult,
 } from "./companion-vault-keys.js";
+import { validateManualVirtualNetHosts } from "./companion/network.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
@@ -178,11 +181,13 @@ export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
   runCommand(rawCommand: unknown): Promise<MobileCompanionState>;
   show(): void;
+  refreshManualVirtualNetHosts?(): Promise<void> | void;
 }
 
 export interface DesktopTailscaleMeshHost {
   state(): TailscaleMeshState;
   runCommand(rawCommand: unknown): Promise<TailscaleMeshState>;
+  refreshManualVirtualNetHosts?(): Promise<TailscaleMeshState | void> | void;
 }
 
 export interface DesktopAboutHost {
@@ -541,6 +546,15 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
+  readonly #syncManualVirtualNetHosts:
+    | ((
+        hosts: readonly string[],
+        request?: ManualVirtualNetHostsSyncRequest,
+      ) =>
+        | Promise<ManualVirtualNetHostsSyncResult | void>
+        | ManualVirtualNetHostsSyncResult
+        | void)
+    | undefined;
   readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #developerModeHost: DesktopDeveloperModeHost | undefined;
   readonly #setupTelemetry: SetupTelemetryHost | undefined;
@@ -568,6 +582,13 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
+    syncManualVirtualNetHosts?: (
+      hosts: readonly string[],
+      request?: ManualVirtualNetHostsSyncRequest,
+    ) =>
+      | Promise<ManualVirtualNetHostsSyncResult | void>
+      | ManualVirtualNetHostsSyncResult
+      | void;
     localVaultsHost?: DesktopLocalVaultsIpcHost;
     developerModeHost?: DesktopDeveloperModeHost;
     setupTelemetry?: SetupTelemetryHost;
@@ -605,6 +626,7 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
+    this.#syncManualVirtualNetHosts = options.syncManualVirtualNetHosts;
     this.#localVaultsHost = options.localVaultsHost;
     this.#developerModeHost = options.developerModeHost;
     this.#setupTelemetry = options.setupTelemetry;
@@ -1504,6 +1526,22 @@ export class DesktopIpcModule implements Module {
       );
     }
 
+    const refreshVirtualNetModules = async (): Promise<void> => {
+      const companion =
+        this.#mobileCompanion ??
+        optionalModule<DesktopMobileCompanionHost & Module>("MobileCompanion");
+      const mesh =
+        this.#tailscaleMesh ??
+        optionalModule<DesktopTailscaleMeshHost & Module>("TailscaleMesh");
+      await Promise.allSettled([
+        Promise.resolve(companion?.refreshManualVirtualNetHosts?.()),
+        Promise.resolve(mesh?.refreshManualVirtualNetHosts?.()),
+      ]);
+    };
+
+    let manualVirtualNetHostsEpoch = 0;
+    let startupSyncRunId = 0;
+
     registerCompanionVaultIpc({
       handle: handleMainFrame,
       ctx,
@@ -1517,7 +1555,95 @@ export class DesktopIpcModule implements Module {
           log: ctx.log,
         }),
       ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
+      ...(this.#syncManualVirtualNetHosts
+        ? { syncManualVirtualNetHosts: this.#syncManualVirtualNetHosts }
+        : {}),
+      onManualVirtualNetHostsWritten: () => {
+        manualVirtualNetHostsEpoch += 1;
+      },
+      onManualVirtualNetHostsChanged: () => refreshVirtualNetModules(),
     });
+
+    if (this.#syncManualVirtualNetHosts) {
+      const sameHosts = (a: readonly string[], b: readonly string[]): boolean =>
+        a.length === b.length && a.every((item, idx) => item === b[idx]);
+      const syncSavedManualHosts = (): void => {
+        const companionCfg = ctx.config.get().companion;
+        const saved = companionCfg?.manualVirtualNetHosts;
+        const hadSaved = saved !== undefined;
+        const hasPendingSync =
+          companionCfg?.manualVirtualNetHostsPendingSync === true;
+        const hostsToSync = saved ?? [];
+        const startEpoch = manualVirtualNetHostsEpoch;
+        const runId = ++startupSyncRunId;
+        void Promise.resolve(
+          this.#syncManualVirtualNetHosts?.(hostsToSync, {
+            mode: "startup",
+            hasPendingSync,
+          }),
+        )
+          .then(async (result) => {
+            if (!result || !result.ok) return;
+            // Discard stale startup responses if a newer startup pass started
+            // or the user saved manual hosts locally while GET/PATCH was in flight.
+            if (
+              runId !== startupSyncRunId ||
+              manualVirtualNetHostsEpoch !== startEpoch
+            ) {
+              return;
+            }
+            const latestCompanion = ctx.config.get().companion;
+            const latestSaved = latestCompanion?.manualVirtualNetHosts;
+            const latestPending =
+              latestCompanion?.manualVirtualNetHostsPendingSync === true;
+            if (hasPendingSync) {
+              if (latestPending && sameHosts(latestSaved ?? [], hostsToSync)) {
+                ctx.config.update({
+                  companion: {
+                    ...latestCompanion,
+                    manualVirtualNetHosts: [...hostsToSync],
+                    manualVirtualNetHostsPendingSync: undefined,
+                  },
+                });
+              }
+              return;
+            }
+            if (
+              !latestPending &&
+              result.skippedPush &&
+              Array.isArray(result.remoteHosts) &&
+              (hadSaved
+                ? sameHosts(latestSaved ?? [], hostsToSync)
+                : latestSaved === undefined)
+            ) {
+              const validated = validateManualVirtualNetHosts(
+                result.remoteHosts,
+              );
+              if (
+                validated.ok &&
+                (latestSaved === undefined
+                  ? validated.hosts.length > 0
+                  : !sameHosts(latestSaved, validated.hosts))
+              ) {
+                ctx.config.update({
+                  companion: {
+                    ...latestCompanion,
+                    manualVirtualNetHosts: [...validated.hosts],
+                    manualVirtualNetHostsPendingSync: undefined,
+                  },
+                });
+                await refreshVirtualNetModules();
+              }
+            }
+          })
+          .catch(() => undefined);
+      };
+      this.#unsubscribe.push(
+        ctx.bus.on("local-server.changed", syncSavedManualHosts),
+        ctx.bus.on("server.changed", syncSavedManualHosts),
+      );
+      syncSavedManualHosts();
+    }
 
     registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
 

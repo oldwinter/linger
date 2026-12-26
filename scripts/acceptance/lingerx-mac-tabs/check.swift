@@ -797,10 +797,11 @@ func runSelfTests() throws {
     func expectFailed(_ label: String, _ block: () throws -> Void) throws {
         do {
             try block()
-            throw Stop.failed("\(label) did not classify as failed")
         } catch Stop.failed {
             passed += 1
+            return
         }
+        throw Stop.failed("\(label) did not classify as failed")
     }
 
     func expectRetryableUnverified(_ label: String, _ block: () throws -> Void) throws {
@@ -812,6 +813,15 @@ func runSelfTests() throws {
         }
     }
 
+    // A classifier returning normally must not pass a negative assertion.
+    var rejectedSuccess = false
+    do {
+        try expectFailed("negative control") {}
+    } catch Stop.failed {
+        rejectedSuccess = true
+    }
+    guard rejectedSuccess else { throw Stop.failed("negative control unexpectedly passed") }
+    passed += 1
     try expectUnverified("no console") { try preflight(console: false, trusted: true) }
     try expectUnverified("no trust") { try preflight(console: true, trusted: false) }
     try expectUnverified("pid mismatch") {

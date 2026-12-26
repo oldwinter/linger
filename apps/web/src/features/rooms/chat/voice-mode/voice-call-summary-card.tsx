@@ -6,7 +6,7 @@ import {
   Doc02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import { cn } from "@/lib/cn";
 
 import { RecapActionRow, RecapCardShell } from "../recap-card-shell";
 import { uploadRecapLivePageDocument } from "../recap-live-page";
+import { uxCoreChatW8bMessages as ux } from "../ux-core-chat-w8b.messages";
 import { voiceCallMessages as m } from "./voice-call-experience.messages";
 import {
   buildVoiceCallLivePageHtml,
@@ -50,9 +51,23 @@ export function VoiceCallSummaryCard({
   const [expanded, setExpanded] = useState(true);
   const [showTranscript, setShowTranscript] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [savingPage, setSavingPage] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const savingPageRef = useRef(false);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const actionItems = Array.isArray(summary.actionItems)
     ? summary.actionItems.filter(
@@ -68,13 +83,30 @@ export function VoiceCallSummaryCard({
     : [];
   const duration = formatVoiceCallDuration(summary.durationMs);
 
-  async function handleCopyTranscript() {
+  function handleCopyTranscript() {
     const text = transcript
       .map((entry) => `${entry.speakerName}: ${entry.text}`)
       .join("\n\n");
-    await writeClipboardText(text);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2_000);
+    setCopyError(null);
+    void writeClipboardText(text)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          if (mountedRef.current) {
+            setCopied(false);
+          }
+        }, 2_000);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setCopied(false);
+        setCopyError(t(ux.copyTranscriptFailed));
+      });
   }
 
   async function handleSaveLivePage() {
@@ -103,10 +135,14 @@ export function VoiceCallSummaryCard({
       );
       attachVoiceCallLivePage(summary.callId, doc.id);
     } catch (cause) {
-      setSaveError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setSaveError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
       savingPageRef.current = false;
-      setSavingPage(false);
+      if (mountedRef.current) {
+        setSavingPage(false);
+      }
     }
   }
 
@@ -208,7 +244,8 @@ export function VoiceCallSummaryCard({
           </button>
           <button
             className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            onClick={() => void handleCopyTranscript()}
+            data-testid="voice-call-copy-transcript"
+            onClick={handleCopyTranscript}
             type="button"
           >
             <Icon icon={copied ? Tick02Icon : Copy01Icon} size={12} />
@@ -234,9 +271,9 @@ export function VoiceCallSummaryCard({
         ) : null}
       </div>
 
-      {saveError ? (
+      {copyError || saveError ? (
         <p className="text-xs text-app-danger" role="alert">
-          {saveError}
+          {copyError ?? saveError}
         </p>
       ) : null}
 

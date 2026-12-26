@@ -145,6 +145,149 @@ func TestResolveThreeTierEndpointFailoverAndPinning(t *testing.T) {
 	}
 }
 
+func TestResolveThreeTierEndpointNewPreferences(t *testing.T) {
+	lan := &EndpointTarget{URL: "https://192.168.1.20:48210", Via: "primary"}
+	ts := &EndpointTarget{URL: "https://100.88.1.2:48210", Via: "fallback"}
+	vpn := []*EndpointTarget{{URL: "https://10.126.126.2:48210", Via: RouteVPN}}
+	relay := &EndpointTarget{URL: "wss://relay.heylinger.com", Via: "relay"}
+
+	t.Run("skip_virtual_lan_excludes_tailscale_and_vpn", func(t *testing.T) {
+		var visited []string
+		res, err := ResolveFourTierEndpoint(
+			context.Background(),
+			lan, ts, vpn, relay, RouteSkipVirtualLAN,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				if target.Via != "relay" {
+					return errors.New("lan down")
+				}
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err != nil || res.Target.Via != "relay" {
+			t.Fatalf("skip_virtual_lan failed: res=%+v err=%v", res, err)
+		}
+		if strings.Join(visited, ",") != lan.URL+","+relay.URL {
+			t.Fatalf("skip_virtual_lan visited = %v, want only [lan relay]", visited)
+		}
+
+		// When primary itself is a Tailscale URL, skip_virtual_lan excludes it too.
+		visited = nil
+		tsAsPrimary := &EndpointTarget{URL: "https://100.88.1.9:48210", Via: "primary"}
+		res, err = ResolveThreeTierEndpoint(
+			context.Background(),
+			tsAsPrimary, ts, relay, RouteSkipVirtualLAN,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err != nil || res.Target.Via != "relay" || len(visited) != 1 || visited[0] != relay.URL {
+			t.Fatalf("skip_virtual_lan with tailscale primary visited=%v err=%v", visited, err)
+		}
+	})
+
+	t.Run("virtual_lan_only_excludes_lan_and_relay", func(t *testing.T) {
+		var visited []string
+		res, err := ResolveFourTierEndpoint(
+			context.Background(),
+			lan, ts, vpn, relay, RouteVirtualLANOnly,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				if target.URL == ts.URL {
+					return errors.New("ts down")
+				}
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err != nil || res.Target.URL != vpn[0].URL {
+			t.Fatalf("virtual_lan_only failed: res=%+v err=%v", res, err)
+		}
+		if strings.Join(visited, ",") != ts.URL+","+vpn[0].URL {
+			t.Fatalf("virtual_lan_only visited = %v, want [ts vpn]", visited)
+		}
+
+		// When both ts and vpn fail, must NOT fall back to lan or relay.
+		visited = nil
+		_, err = ResolveThreeTierEndpoint(
+			context.Background(),
+			lan, ts, relay, RouteVirtualLANOnly,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				return errors.New("down")
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err == nil || strings.Join(visited, ",") != ts.URL {
+			t.Fatalf("virtual_lan_only fallback check: visited=%v err=%v", visited, err)
+		}
+	})
+
+	t.Run("vpn_strictly_allows_only_vpn_candidates", func(t *testing.T) {
+		var visited []string
+		res, err := ResolveFourTierEndpoint(
+			context.Background(),
+			lan, ts, vpn, relay, RouteVPN,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err != nil || res.Target.URL != vpn[0].URL || len(visited) != 1 || visited[0] != vpn[0].URL {
+			t.Fatalf("vpn preference failed: res=%+v visited=%v err=%v", res, visited, err)
+		}
+
+		// Without any VPN target, ResolveThreeTierEndpoint(RouteVPN) must not try lan, tailscale, or relay.
+		visited = nil
+		_, err = ResolveThreeTierEndpoint(
+			context.Background(),
+			lan, ts, relay, RouteVPN,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err == nil || len(visited) != 0 {
+			t.Fatalf("vpn without vpn targets should fail with 0 probes: visited=%v err=%v", visited, err)
+		}
+	})
+
+	t.Run("auto_tries_lan_tailscale_vpn_relay_in_order", func(t *testing.T) {
+		var visited []string
+		res, err := ResolveFourTierEndpoint(
+			context.Background(),
+			lan, ts, vpn, relay, RouteAuto,
+			func(_ context.Context, target EndpointTarget) error {
+				visited = append(visited, target.URL)
+				if target.Via != "relay" {
+					return errors.New("unreachable")
+				}
+				return nil
+			},
+			100*time.Millisecond,
+			100*time.Millisecond,
+		)
+		if err != nil || res.Target.Via != "relay" {
+			t.Fatalf("auto 4-tier failed: res=%+v err=%v", res, err)
+		}
+		want := strings.Join([]string{lan.URL, ts.URL, vpn[0].URL, relay.URL}, ",")
+		if strings.Join(visited, ",") != want {
+			t.Fatalf("auto visited = %v, want %s", visited, want)
+		}
+	})
+}
+
 func TestParseRelayPairingURIUTF8SafeNameTruncation(t *testing.T) {
 	kp, err := relaytransport.GenerateKeyPair()
 	if err != nil {

@@ -214,6 +214,10 @@ func (a *App) createMessage(c *gin.Context) {
 	}
 	content, err := collaboration.NormalizeMessageCreateRequest(request)
 	if err != nil {
+		if errors.Is(err, collaboration.ErrInvalidRuntimeDirectives) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "runtime_directives is invalid")
+			return
+		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "message content is invalid")
 		return
 	}

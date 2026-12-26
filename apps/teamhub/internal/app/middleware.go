@@ -346,6 +346,23 @@ func (a *App) requireLocalControlOrSession() gin.HandlerFunc {
 	}
 }
 
+// requireSessionOrLocalControl accepts Desktop's derived TeamHubInternalToken
+// bearer credential on loopback local-display calls, and otherwise requires a
+// standard human session.
+func (a *App) requireSessionOrLocalControl() gin.HandlerFunc {
+	sessionCheck := a.requireSession()
+	return func(c *gin.Context) {
+		if a.cfg.TeamHubInternalToken != "" && localDisplay(c.Request) {
+			if token, ok := strictAgentBearer(c); ok &&
+				subtle.ConstantTimeCompare([]byte(token), []byte(a.cfg.TeamHubInternalToken)) == 1 {
+				c.Next()
+				return
+			}
+		}
+		sessionCheck(c)
+	}
+}
+
 func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
 	sess, err := a.activeStreamSession(ctx, digest)
 	if err != nil {

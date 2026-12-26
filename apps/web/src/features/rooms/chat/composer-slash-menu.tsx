@@ -151,7 +151,7 @@ export function ComposerSlashMenu({
   if (templateButton && items.length === 0 && sourceFilter === "all") {
     return (
       <div
-        className="absolute bottom-[calc(100%+8px)] left-0 z-30 rounded-lg border border-border/80 bg-popover p-1.5 shadow-md"
+        className="absolute bottom-[calc(100%+8px)] left-0 z-30 max-w-[min(100%,calc(100vw-2rem))] rounded-lg border border-border/80 bg-popover p-1.5 shadow-md"
         data-composer-slash-menu="true"
         id={listId}
       >
@@ -173,7 +173,7 @@ export function ComposerSlashMenu({
         : undefined;
     return (
       <div
-        className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+        className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,100%,calc(100vw-2rem))] max-w-full flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
         data-composer-slash-menu="true"
       >
         <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
@@ -253,7 +253,7 @@ export function ComposerSlashMenu({
 
   return (
     <div
-      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(44rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(44rem,100%,calc(100vw-2rem))] max-w-full flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
       data-composer-slash-menu="true"
     >
       <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">

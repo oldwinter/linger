@@ -298,7 +298,7 @@ describe("Room delete/pin mobile overflow (#1244) and lifecycle concurrency lock
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Pinned messages" }));
-    const unpinBtn = await screen.findByRole("button", { name: "Unpin" });
+    const unpinBtn = await screen.findByRole("button", { name: /^Unpin/i });
     fireEvent.click(unpinBtn);
     fireEvent.click(unpinBtn);
     await waitFor(() => expect(unpinSpy).toHaveBeenCalledTimes(1));

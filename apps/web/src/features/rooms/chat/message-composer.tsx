@@ -2861,7 +2861,7 @@ function MentionMenu({
   return (
     <div
       aria-label={t(composerMessages.mentionPicker)}
-      className="app-floating-enter message-mention-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      className="app-floating-enter message-mention-menu absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(24rem,100%,calc(100vw-2rem))] max-w-full flex-col overflow-hidden bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
       ref={menuRef}
     >
       <div
