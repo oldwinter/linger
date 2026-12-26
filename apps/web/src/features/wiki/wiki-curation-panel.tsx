@@ -439,6 +439,7 @@ function WikiCurationPanelContent({
                     <button
                       aria-label={t(m.curationEditItem)}
                       className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                      data-voice-readonly=""
                       disabled={annotations.mutating}
                       onClick={() => openEdit(item)}
                       type="button"
