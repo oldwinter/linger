@@ -374,6 +374,12 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
       updateConfig: vi.fn(),
       rotateKey: vi.fn(),
       listModels: vi.fn(),
+      loadModel: vi.fn(),
+      unloadModel: vi.fn(),
+      getCatalog: vi.fn(),
+      downloadModel: vi.fn(),
+      cancelModelDownload: vi.fn(),
+      removeModel: vi.fn(),
       getMetrics: vi.fn(),
     } as unknown as UnifiedGatewayBridge;
 
@@ -386,6 +392,145 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     for (const channel of Object.values(UNIFIED_GATEWAY_IPC)) {
       expect(channels.has(channel)).toBe(true);
     }
+  });
+
+  it("maps images_generations endpoint and proxies catalog download/cancel/remove through control.sock", async () => {
+    const seen: Array<{
+      readonly method: string;
+      readonly path: string;
+      readonly body: unknown;
+    }> = [];
+    const requestDaemon: DaemonControlRequester = async (
+      method,
+      reqPath,
+      body,
+    ) => {
+      seen.push({ method, path: reqPath, body });
+      if (reqPath === "/v1/unified-gateway/status") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              running: true,
+              enabled: true,
+              port: 23333,
+              base_url: "http://127.0.0.1:23333/v1",
+              endpoints: {
+                base: "http://127.0.0.1:23333/v1",
+                openai_chat: "http://127.0.0.1:23333/v1/chat/completions",
+                openai_responses: "http://127.0.0.1:23333/v1/responses",
+                anthropic_messages: "http://127.0.0.1:23333/v1/messages",
+                openai_embeddings: "http://127.0.0.1:23333/v1/embeddings",
+                audio_transcriptions:
+                  "http://127.0.0.1:23333/v1/audio/transcriptions",
+                audio_speech: "http://127.0.0.1:23333/v1/audio/speech",
+                images_generations:
+                  "http://127.0.0.1:23333/v1/images/generations",
+                models: "http://127.0.0.1:23333/v1/models",
+              },
+            },
+          },
+        };
+      }
+      if (reqPath.startsWith("/v1/unified-gateway/catalog")) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              airgap_blocked: false,
+              models: [
+                {
+                  id: "qwen3.5-9b:4bit",
+                  name: "Qwen 3.5 9B",
+                  fits: true,
+                  recommended: true,
+                  installed: false,
+                  state: "available",
+                  download_bytes: 5_800_000_000,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/download") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              airgap_blocked: false,
+              models: [
+                {
+                  id: "qwen3.5-9b:4bit",
+                  name: "Qwen 3.5 9B",
+                  fits: true,
+                  recommended: true,
+                  installed: false,
+                  state: "downloading",
+                  download_percent: 35,
+                  speed_bps: 42_000_000,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/cancel-download") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: { available: true, airgap_blocked: false, models: [] },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/remove") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              catalog: { available: true, airgap_blocked: false, models: [] },
+              models: [],
+              status: { running: true, port: 23333 },
+            },
+          },
+        };
+      }
+      return { status: 404, body: { ok: false } };
+    };
+    const bridge = new UnifiedGatewayBridge({ requestDaemon });
+    const status = await bridge.getStatus();
+    expect(status.endpoints.imagesGenerations).toBe(
+      "http://127.0.0.1:23333/v1/images/generations",
+    );
+    const catalog = await bridge.getCatalog(true);
+    expect(catalog.available).toBe(true);
+    expect(catalog.models).toHaveLength(1);
+    expect(catalog.models[0]!.id).toBe("qwen3.5-9b:4bit");
+
+    const dl = await bridge.downloadModel("qwen3.5-9b:4bit");
+    expect(dl.ok).toBe(true);
+    if (dl.ok) {
+      expect(dl.data.models[0]!.state).toBe("downloading");
+      expect(dl.data.models[0]!.downloadPercent).toBe(35);
+    }
+    const cancel = await bridge.cancelModelDownload("qwen3.5-9b:4bit");
+    expect(cancel.ok).toBe(true);
+    const rm = await bridge.removeModel("qwen3.5-9b:4bit");
+    expect(rm.ok).toBe(true);
+    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([
+      "GET /v1/unified-gateway/status",
+      "GET /v1/unified-gateway/catalog?refresh=1",
+      "POST /v1/unified-gateway/models/download",
+      "POST /v1/unified-gateway/models/cancel-download",
+      "POST /v1/unified-gateway/models/remove",
+    ]);
   });
 
   it("excludes unified-gateway-secret.json and redacts sk-lx keys in diagnostics", () => {

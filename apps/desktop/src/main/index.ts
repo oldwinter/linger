@@ -55,6 +55,7 @@ import {
 } from "./computer-daemon.js";
 import {
   configuredUpdateFeedUrl,
+  isStandaloneGatewayInstall,
   openConfig,
   type UnreadableConfig,
 } from "./config.js";
@@ -466,7 +467,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Start resolving the active local home in parallel with module construction
   // so cold-start daemon lookup avoids an extra serial disk wait.
   const activeLocalHomePromise = localServer.activeHome();
-  const needsSetup = !config.get().computerId;
+  const needsSetup =
+    !config.get().computerId && !isStandaloneGatewayInstall(config.get());
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({
@@ -569,7 +571,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     preload: path.join(here, "../preload/setup.cjs"),
     version: VERSION,
     defaultDisplayName,
-    show: () => !background && !config.get().computerId,
+    show: () =>
+      !background &&
+      !config.get().computerId &&
+      !isStandaloneGatewayInstall(config.get()),
     loginItem: {
       get: () => app.getLoginItemSettings().openAtLogin,
       set: (on) =>

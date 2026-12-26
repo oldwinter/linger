@@ -643,11 +643,15 @@ export class EnrollmentModule implements Module {
       ownerActorId: enrolled.ownerActorId,
     });
     this.#activeServerUrl = serverUrl;
+    const wasStandaloneGateway = config.standaloneGatewaySetup === true;
     ctx.config.update({
       computerId: enrolled.computerId,
       tenantId: enrolled.tenantId,
       ownerActorId: enrolled.ownerActorId,
       daemonId: enrolled.daemonId,
+      ...(wasStandaloneGateway
+        ? { standaloneGatewaySetup: false, appMode: "full" as const }
+        : {}),
       ...(nextSaved ? { savedEnrollments: nextSaved } : {}),
     });
     // Populate the default workspace grant before emitting computer.changed

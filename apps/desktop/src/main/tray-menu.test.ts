@@ -2119,6 +2119,23 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
         },
       },
     },
+    {
+      name: "standalone zero-DB gateway mode with upgrade to full action",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: false,
+        appMode: "gateway",
+        gatewayInstallKind: "standalone",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 0,
+        },
+        airgapEnabled: false,
+      },
+    },
   ];
 
   it("assigns a valid icon to every action and submenu across all state combinations, enforces <= 8 top-level items, eliminates duplicate Pair Phone, and leaves zero dead SF Symbols", () => {
@@ -2629,5 +2646,117 @@ describe("trayMenu consolidated Keep Awake & Memory submenus (Plan A, Full & Gat
       label: "Low Battery · Awake Paused · Keep Online is still active",
       sublabel: "Keep Online is still active",
     });
+  });
+
+  it("renders honest Zero-DB standalone gateway tray menu with valid SF Symbols and upgrade entry", () => {
+    const standaloneEn = trayMenu(
+      {
+        platform: "darwin",
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: false,
+        appMode: "gateway",
+        gatewayInstallKind: "standalone",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 0,
+        },
+      },
+      en,
+    );
+    expect(topLevelNonSeparators(standaloneEn).length).toBeLessThanOrEqual(8);
+    expect(standaloneEn[0]).toMatchObject({
+      kind: "label",
+      label: "Standalone Gateway · Running :23333",
+      sublabel: "Zero local database · Local models only",
+    });
+    const allItems = flattenItems(standaloneEn);
+    expect(allItems).toContainEqual({
+      kind: "action",
+      action: "upgrade-standalone-to-full",
+      icon: "upgrade-full-mode",
+      label: "Set up full LingerX…",
+    });
+    expect(allItems).toContainEqual({
+      kind: "action",
+      action: "open-gateway-console",
+      icon: "gateway-mode",
+      label: "Standalone Gateway Mode",
+      radio: true,
+      checked: true,
+    });
+    // Must not offer Simple/Expert interface switching or Return to Full before full install.
+    expect(
+      allItems.some(
+        (i) =>
+          i.kind === "action" &&
+          (i.action === "set-interface-mode" ||
+            i.action === "exit-gateway-mode"),
+      ),
+    ).toBe(false);
+    // Every interactive row must carry a registered SF Symbol icon.
+    for (const item of allItems) {
+      if (item.kind === "action" || item.kind === "submenu") {
+        expect(item.icon).toBeTruthy();
+        if (item.icon !== "computer-use") {
+          expect(TRAY_MENU_SF_SYMBOLS[item.icon]).toBeTruthy();
+        }
+      }
+    }
+
+    const standaloneZh = trayMenu(
+      {
+        platform: "darwin",
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: false,
+        appMode: "gateway",
+        gatewayInstallKind: "standalone",
+        gatewayStatus: {
+          running: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          loadedModelCount: 1,
+        },
+      },
+      zh,
+    );
+    expect(standaloneZh[0]).toMatchObject({
+      kind: "label",
+      label: zhCN.tray.standaloneGatewayModeStatusRunning.replace(
+        "{port}",
+        "23333",
+      ),
+      sublabel: zhCN.tray.standaloneGatewayModeSublabelLoaded.other.replace(
+        "{count}",
+        "1",
+      ),
+    });
+    expect(flattenItems(standaloneZh)).toContainEqual({
+      kind: "action",
+      action: "upgrade-standalone-to-full",
+      icon: "upgrade-full-mode",
+      label: zhCN.tray.upgradeToFullLinger,
+    });
+    expect(
+      trayToolTip(
+        {
+          status: { tone: "online", label: "Online", running: 0 },
+          appMode: "gateway",
+          gatewayInstallKind: "standalone",
+          gatewayStatus: {
+            running: true,
+            port: 23333,
+            baseUrl: "http://127.0.0.1:23333/v1",
+            loadedModelCount: 0,
+          },
+        },
+        zh,
+      ),
+    ).toBe(
+      zhCN.tray.standaloneGatewayModeTooltipRunning.replace("{port}", "23333"),
+    );
   });
 });

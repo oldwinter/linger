@@ -69,6 +69,18 @@ export function registerUnifiedGatewayIpcHandlers(
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayUnloadModel, (modelId) =>
     bridge.unloadModel(safeModelIdSchema.parse(modelId)),
   );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayCatalog, (refresh) =>
+    bridge.getCatalog(z.boolean().optional().parse(refresh) ?? false),
+  );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayDownloadModel, (modelId) =>
+    bridge.downloadModel(safeModelIdSchema.parse(modelId)),
+  );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayCancelDownload, (modelId) =>
+    bridge.cancelModelDownload(safeModelIdSchema.parse(modelId)),
+  );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayRemoveModel, (modelId) =>
+    bridge.removeModel(safeModelIdSchema.parse(modelId)),
+  );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayMetrics, () =>
     bridge.getMetrics(),
   );

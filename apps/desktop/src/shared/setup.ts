@@ -505,6 +505,9 @@ export interface SetupState {
   readonly openAtLogin: boolean;
   readonly folders: readonly SetupFolder[];
   readonly localServer: SetupLocalServer;
+  // True when Setup was opened from a zero-DB Standalone Gateway install to
+  // upgrade in-place into full LingerX (preserving models, port, and key).
+  readonly standaloneUpgrade?: boolean;
   // Whether the setup window has been shown; the welcome intro waits for this
   // so slow startup does not consume the intro before the user sees it.
   readonly windowShown?: boolean;
@@ -643,6 +646,7 @@ export type SetupCommand =
       readonly id: Exclude<SetupPermission, "full-disk">;
     }
   | { readonly op: "permission.settings"; readonly id: SetupPermission }
+  | { readonly op: "gateway.start-standalone" }
   | { readonly op: "finish" }
   // Opens the log folder, or saves a redacted diagnostics zip and shows it.
   | { readonly op: "logs.open" }

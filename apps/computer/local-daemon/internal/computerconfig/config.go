@@ -66,6 +66,9 @@ type Config struct {
 	// for the Local Credential Vault ONLY in explicitly configured headless
 	// deployments (ignored whenever Desktop owns this Daemon).
 	AllowHeadlessVaultPrivateFSFallback bool
+	// StandaloneGatewayOnly runs this Daemon purely as a local model manager
+	// and Unified Gateway without any TeamHub Runner Gateway URL or credential.
+	StandaloneGatewayOnly bool
 	// LocalModelsUpdateChannel holds the effective release channel policy
 	// ("stable" or "next") resolved from LINGER_LOCALMODELS_UPDATE_CHANNEL,
 	// LINGER_UPDATE_CHANNEL, optional local_models.update_channel, or default
@@ -197,6 +200,7 @@ type encodedConfig struct {
 	Codex                                *encodedCodex                         `json:"codex,omitempty"`
 	Desktop                              *encodedDesktop                       `json:"desktop,omitempty"`
 	LocalModels                          *encodedLocalModels                   `json:"local_models,omitempty"`
+	StandaloneGatewayOnly                bool                                  `json:"standalone_gateway_only,omitempty"`
 	AllowHeadlessVaultPrivateFSFallback  bool                                  `json:"allow_headless_vault_privatefs_fallback,omitempty"`
 }
 
@@ -248,12 +252,20 @@ func Load(path string, environment map[string]string) (Config, error) {
 	if value.RunnerID == "" || value.DisplayName == "" || !filepath.IsAbs(value.StateDirectory) {
 		return Config{}, errors.New("Computer config identity or state directory is invalid")
 	}
-	parsedURL, err := url.Parse(value.Gateway.URL)
-	if err != nil || (parsedURL.Scheme != "wss" && parsedURL.Scheme != "ws") || parsedURL.Host == "" {
-		return Config{}, errors.New("Computer Gateway URL is invalid")
-	}
-	if (value.Gateway.TokenFile == "") == (value.Gateway.TokenEnv == "") {
-		return Config{}, errors.New("Computer Gateway credential source is invalid")
+	if value.StandaloneGatewayOnly {
+		if strings.TrimSpace(value.Gateway.URL) != "" ||
+			strings.TrimSpace(value.Gateway.TokenFile) != "" ||
+			strings.TrimSpace(value.Gateway.TokenEnv) != "" {
+			return Config{}, errors.New("standalone_gateway_only cannot be combined with gateway connection settings")
+		}
+	} else {
+		parsedURL, err := url.Parse(value.Gateway.URL)
+		if err != nil || (parsedURL.Scheme != "wss" && parsedURL.Scheme != "ws") || parsedURL.Host == "" {
+			return Config{}, errors.New("Computer Gateway URL is invalid")
+		}
+		if (value.Gateway.TokenFile == "") == (value.Gateway.TokenEnv == "") {
+			return Config{}, errors.New("Computer Gateway credential source is invalid")
+		}
 	}
 	if value.Codex != nil && !filepath.IsAbs(value.Codex.AuthFile) {
 		return Config{}, errors.New("Computer Codex auth path is invalid")
@@ -303,24 +315,27 @@ func Load(path string, environment map[string]string) (Config, error) {
 	}
 	localModelsUpdateChannel := localmodels.ResolveConfiguredKitChannel(configuredChannel, environment)
 	var token string
-	if value.Gateway.TokenFile != "" {
-		if !filepath.IsAbs(value.Gateway.TokenFile) {
-			return Config{}, errors.New("Computer Gateway credential path is invalid")
+	var owners []Owner
+	if !value.StandaloneGatewayOnly {
+		if value.Gateway.TokenFile != "" {
+			if !filepath.IsAbs(value.Gateway.TokenFile) {
+				return Config{}, errors.New("Computer Gateway credential path is invalid")
+			}
+			credential, err := readOwnerFile(value.Gateway.TokenFile, 4096)
+			if err != nil {
+				return Config{}, fmt.Errorf("read Computer Gateway credential: %w", err)
+			}
+			token = strings.TrimSpace(string(credential))
+		} else {
+			token = environment[value.Gateway.TokenEnv]
 		}
-		credential, err := readOwnerFile(value.Gateway.TokenFile, 4096)
+		if token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return Config{}, errors.New("Computer Gateway credential is invalid")
+		}
+		owners, err = tokenOwners(token, value.RunnerID)
 		if err != nil {
-			return Config{}, fmt.Errorf("read Computer Gateway credential: %w", err)
+			return Config{}, err
 		}
-		token = strings.TrimSpace(string(credential))
-	} else {
-		token = environment[value.Gateway.TokenEnv]
-	}
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
-		return Config{}, errors.New("Computer Gateway credential is invalid")
-	}
-	owners, err := tokenOwners(token, value.RunnerID)
-	if err != nil {
-		return Config{}, err
 	}
 	for runtimeType, runtimePath := range value.RuntimePaths {
 		if !slices.Contains(allRuntimeTypes, runtimeType) || !filepath.IsAbs(runtimePath) {
@@ -418,6 +433,7 @@ func Load(path string, environment map[string]string) (Config, error) {
 		AssistantWorkspacesMirrorPlaceholder: value.AssistantWorkspacesMirrorPlaceholder,
 		Owners:                               owners, Desktop: desktop, LocalModels: localModels,
 		AllowHeadlessVaultPrivateFSFallback: desktop == nil && value.AllowHeadlessVaultPrivateFSFallback,
+		StandaloneGatewayOnly:               value.StandaloneGatewayOnly,
 		LocalModelsUpdateChannel:            localModelsUpdateChannel,
 		UIFeatures:                          UIFeaturesFromEnv(environment),
 	}, nil

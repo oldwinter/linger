@@ -23,6 +23,7 @@ type responsesRequest struct {
 	Temperature        *float64         `json:"temperature,omitempty"`
 	TopP               *float64         `json:"top_p,omitempty"`
 	PreviousResponseID string           `json:"previous_response_id,omitempty"`
+	Store              *bool            `json:"store,omitempty"`
 	Reasoning          *struct {
 		Effort string `json:"effort,omitempty"`
 	} `json:"reasoning,omitempty"`
@@ -50,20 +51,22 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
 		return
 	}
-	if strings.TrimSpace(req.PreviousResponseID) != "" {
-		writeProtocolError(
-			w,
-			protoOpenAIResponses,
-			http.StatusBadRequest,
-			"invalid_request_error",
-			"unsupported_parameter",
-			"Stateful previous_response_id is not supported by the local unified gateway; pass full conversation history in input with store: false.",
-		)
-		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "failed")
-		return
-	}
 
-	messages, hasImages, convErr := convertResponsesInputToMessages(req.Instructions, req.Input)
+	prevID := strings.TrimSpace(req.PreviousResponseID)
+	shouldStore := req.Store == nil || *req.Store
+	requestKeyVersion := s.currentKeyVersion()
+
+	// Validate input structure before waking any cold model.
+	var (
+		messages  []map[string]any
+		hasImages bool
+		convErr   error
+	)
+	if prevID != "" {
+		messages, hasImages, convErr = convertResponsesInputToMessages("", req.Input)
+	} else {
+		messages, hasImages, convErr = convertResponsesInputToMessages(req.Instructions, req.Input)
+	}
 	if convErr != nil {
 		writeProtocolError(w, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "invalid_input", convErr.Error())
 		s.recordRequestMetric(started, "responses", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), 0, "blocked")
@@ -98,6 +101,41 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	}
 	defer prepared.Release()
 	model := prepared.Model
+
+	chainDepth := 1
+	if prevID != "" {
+		prevSnap, lookupErr := s.responsesStore.Lookup(prevID, requestKeyVersion, boundary, model.ID, s.now())
+		if lookupErr != nil {
+			code := "invalid_previous_response_id"
+			msg := "Invalid or expired previous_response_id."
+			if errors.Is(lookupErr, errResponsesChainTooDeep) {
+				code = "chain_depth_exceeded"
+				msg = "Conversation continuation chain exceeded maximum depth."
+			}
+			if !sseHeadersSent {
+				writeProtocolError(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", code, msg)
+			} else {
+				writeSSEErrorEvent(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", code, msg)
+			}
+			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		messages = stitchContinuedResponsesMessages(prevSnap.Messages, req.Instructions, messages)
+		if len(messages) > s.responsesStore.maxMessages {
+			msg := "Conversation history exceeded maximum turn count."
+			if !sseHeadersSent {
+				writeProtocolError(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "context_too_long", msg)
+			} else {
+				writeSSEErrorEvent(cw, protoOpenAIResponses, http.StatusBadRequest, "invalid_request_error", "context_too_long", msg)
+			}
+			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadRequest, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
+		if prevSnap.HasImages {
+			hasImages = true
+		}
+		chainDepth = prevSnap.Depth + 1
+	}
 
 	if hasImages && !model.Vision {
 		msg := fmt.Sprintf("Local model %q does not support image inputs.", model.ID)
@@ -243,6 +281,9 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		if prevID != "" {
+			outObj["previous_response_id"] = prevID
+		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
 		encErr := json.NewEncoder(cw).Encode(outObj)
@@ -256,6 +297,21 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 				status = http.StatusInternalServerError
 				state = "failed"
 			}
+		} else if shouldStore && outObj["status"] == "completed" {
+			if respID, _ := outObj["id"].(string); respID != "" {
+				if outputItems, _ := outObj["output"].([]map[string]any); len(outputItems) > 0 {
+					s.cacheCompletedResponse(
+						respID,
+						requestKeyVersion,
+						boundary,
+						model.ID,
+						messages,
+						outputItems,
+						hasImages,
+						chainDepth,
+					)
+				}
+			}
 		}
 		s.recordRequestMetric(started, "responses", model.ID, boundary, status, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, state)
 		return
@@ -268,7 +324,116 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 	}
-	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)))
+	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
+		shouldStore:        shouldStore,
+		keyVersion:         requestKeyVersion,
+		previousResponseID: prevID,
+		baseMessages:       messages,
+		hasImages:          hasImages,
+		chainDepth:         chainDepth,
+	})
+}
+
+type responsesStreamCacheCtx struct {
+	shouldStore        bool
+	keyVersion         uint64
+	previousResponseID string
+	baseMessages       []map[string]any
+	hasImages          bool
+	chainDepth         int
+}
+
+func stitchContinuedResponsesMessages(prevMessages []map[string]any, instructions string, newMessages []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(prevMessages)+len(newMessages)+1)
+	trimmedInst := strings.TrimSpace(instructions)
+	startIdx := 0
+	if trimmedInst != "" {
+		out = append(out, map[string]any{
+			"role":    "system",
+			"content": trimmedInst,
+		})
+		if len(prevMessages) > 0 && prevMessages[0]["role"] == "system" {
+			startIdx = 1
+		}
+	}
+	out = append(out, prevMessages[startIdx:]...)
+	out = append(out, newMessages...)
+	return out
+}
+
+func appendResponsesOutputMessages(base []map[string]any, output []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(base), len(base)+1)
+	copy(out, base)
+	var textParts []string
+	var toolCalls []map[string]any
+	for _, item := range output {
+		itemType, _ := item["type"].(string)
+		switch itemType {
+		case "message":
+			if contentParts, ok := item["content"].([]map[string]any); ok {
+				for _, part := range contentParts {
+					if pt, _ := part["type"].(string); pt == "output_text" || pt == "text" {
+						if txt, ok := part["text"].(string); ok && txt != "" {
+							textParts = append(textParts, txt)
+						}
+					}
+				}
+			}
+		case "function_call":
+			callID, _ := item["call_id"].(string)
+			name, _ := item["name"].(string)
+			args, _ := item["arguments"].(string)
+			if callID != "" && name != "" {
+				toolCalls = append(toolCalls, map[string]any{
+					"id":   callID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      name,
+						"arguments": args,
+					},
+				})
+			}
+		}
+	}
+	if len(textParts) == 0 && len(toolCalls) == 0 {
+		return out
+	}
+	assistantMsg := map[string]any{"role": "assistant"}
+	if len(textParts) > 0 {
+		assistantMsg["content"] = strings.Join(textParts, "")
+	} else {
+		assistantMsg["content"] = nil
+	}
+	if len(toolCalls) > 0 {
+		assistantMsg["tool_calls"] = toolCalls
+	}
+	return append(out, assistantMsg)
+}
+
+func (s *Service) cacheCompletedResponse(
+	respID string,
+	requestKeyVersion uint64,
+	boundary string,
+	canonicalModelID string,
+	baseMessages []map[string]any,
+	outputItems []map[string]any,
+	hasImages bool,
+	chainDepth int,
+) {
+	// Re-verify key version, airgap LAN policy, and model exposure immediately
+	// before inserting so concurrent key rotations, Airgap activations, or model
+	// hiding never repopulate stale state into a freshly cleared cache.
+	if s.currentKeyVersion() != requestKeyVersion {
+		return
+	}
+	if boundary == listenerBoundaryLAN && s.isAirgapActive() {
+		return
+	}
+	if !s.Config().IsModelExposed(canonicalModelID) {
+		return
+	}
+	fullHistory := appendResponsesOutputMessages(baseMessages, outputItems)
+	s.responsesStore.Put(respID, requestKeyVersion, boundary, canonicalModelID, fullHistory, hasImages, chainDepth, s.now())
 }
 
 func convertResponsesInputToMessages(instructions string, rawInput json.RawMessage) ([]map[string]any, bool, error) {
@@ -717,6 +882,7 @@ func (s *Service) streamResponsesFromChatSSE(
 	started time.Time,
 	boundary string,
 	reqBytes int64,
+	cacheCtx responsesStreamCacheCtx,
 ) {
 	respID := randomID("resp_")
 	createdAt := s.now().Unix()
@@ -758,6 +924,9 @@ func (s *Service) streamResponsesFromChatSSE(
 		}
 		if incompleteDetails != nil {
 			r["incomplete_details"] = incompleteDetails
+		}
+		if cacheCtx.previousResponseID != "" {
+			r["previous_response_id"] = cacheCtx.previousResponseID
 		}
 		return r
 	}
@@ -1270,6 +1439,17 @@ func (s *Service) streamResponsesFromChatSSE(
 			status = http.StatusInternalServerError
 			state = "failed"
 		}
+	} else if cacheCtx.shouldStore && !isLengthTrunc {
+		s.cacheCompletedResponse(
+			respID,
+			cacheCtx.keyVersion,
+			boundary,
+			modelID,
+			cacheCtx.baseMessages,
+			finalOutput,
+			cacheCtx.hasImages,
+			cacheCtx.chainDepth,
+		)
 	}
 	var ttftMs int64
 	if !firstTokenAt.IsZero() {

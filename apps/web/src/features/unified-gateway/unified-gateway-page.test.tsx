@@ -686,6 +686,7 @@ describe("UnifiedGatewayPage", () => {
           openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
           audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
           audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+          imagesGenerations: "http://127.0.0.1:23333/v1/images/generations",
           models: "http://127.0.0.1:23333/v1/models",
         },
       }),
@@ -727,6 +728,20 @@ describe("UnifiedGatewayPage", () => {
           engine: "kokoro-onnx",
           kind: "tts",
           capabilities: ["audio_speech"],
+          vision: false,
+          reasoning: false,
+          maxConcurrency: 1,
+          exposed: true,
+          activeRequests: 0,
+        },
+        {
+          id: "z-image-turbo",
+          name: "Z-Image Turbo",
+          piModel: "z-image-turbo",
+          state: "idle",
+          engine: "mflux",
+          kind: "image_generation",
+          capabilities: ["image_generation"],
           vision: false,
           reasoning: false,
           maxConcurrency: 1,
@@ -776,9 +791,22 @@ describe("UnifiedGatewayPage", () => {
     expect(screen.getByTestId("gateway-endpoint-speech")).toHaveTextContent(
       "http://127.0.0.1:23333/v1/audio/speech",
     );
+    expect(screen.getByTestId("gateway-endpoint-images")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1/images/generations",
+    );
     expect(screen.getByText("Embedding")).toBeVisible();
     expect(screen.getByText("Speech ASR")).toBeVisible();
     expect(screen.getByText("Speech TTS")).toBeVisible();
+    expect(screen.getByText("Image Generation")).toBeVisible();
+
+    // Open API Docs drawer and verify previous_response_id + /v1/images/generations snippets.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    await screen.findByTestId("unified-gateway-docs-dialog");
+    fireEvent.click(screen.getByTestId("gateway-docs-tab-curl"));
+    const curlCode = screen.getByTestId("gateway-docs-code").textContent ?? "";
+    expect(curlCode).toContain("previous_response_id");
+    expect(curlCode).toContain("/v1/images/generations");
+    fireEvent.keyDown(document, { key: "Escape" });
 
     fireEvent.click(screen.getByTestId("unified-gateway-enter-mode-btn"));
     await screen.findByText("Switch to Gateway Mode while tasks are active?");

@@ -45,8 +45,10 @@ type Options struct {
 	Catalog                ModelCatalog
 	Speech                 SpeechProvider
 	TTS                    TTSProvider
+	Images                 ImageProvider
 	OCR                    OCRProvider
 	Lifecycle              ModelLifecycleController
+	LibraryManager         ModelLibraryManager
 	OnIdleUnloadTTLChanged func(ttlSec int)
 	NetworkActivitySnap    func() []networkactivity.Event
 	NetworkActivityClear   func()
@@ -61,6 +63,12 @@ type Options struct {
 	ClientReadTimeout      time.Duration
 	ClientWriteTimeout     time.Duration
 	LANRefreshInterval     time.Duration
+	ResponsesMaxEntries    int
+	ResponsesMaxEntryBytes int
+	ResponsesMaxTotalBytes int
+	ResponsesTTL           time.Duration
+	ResponsesMaxChainDepth int
+	ImageGenerationTimeout time.Duration
 	Now                    func() time.Time
 }
 
@@ -73,6 +81,7 @@ type EndpointURLs struct {
 	OpenAIEmbeddings    string `json:"openai_embeddings"`
 	AudioTranscriptions string `json:"audio_transcriptions"`
 	AudioSpeech         string `json:"audio_speech"`
+	ImagesGenerations   string `json:"images_generations"`
 	OCR                 string `json:"ocr,omitempty"`
 	Models              string `json:"models"`
 }
@@ -183,8 +192,12 @@ type Service struct {
 	catalog                ModelCatalog
 	speech                 SpeechProvider
 	tts                    TTSProvider
+	images                 ImageProvider
 	ocr                    OCRProvider
 	lifecycle              ModelLifecycleController
+	libraryManager         ModelLibraryManager
+	responsesStore         *responsesStore
+	imageGenerationTimeout time.Duration
 	onIdleUnloadTTLChanged func(ttlSec int)
 	networkActivitySnap    func() []networkactivity.Event
 	networkActivityClear   func()
@@ -316,14 +329,31 @@ func NewService(opts Options) (*Service, error) {
 			lifecycleCtrl = lc
 		}
 	}
+	libraryMgr := opts.LibraryManager
+	if libraryMgr == nil && opts.Catalog != nil {
+		if lm, ok := opts.Catalog.(ModelLibraryManager); ok {
+			libraryMgr = lm
+		}
+	}
+	respStore := newResponsesStore(responsesStoreOptions{
+		maxEntries:    opts.ResponsesMaxEntries,
+		maxEntryBytes: opts.ResponsesMaxEntryBytes,
+		maxTotalBytes: opts.ResponsesMaxTotalBytes,
+		ttl:           opts.ResponsesTTL,
+		maxChainDepth: opts.ResponsesMaxChainDepth,
+	})
 
 	s := &Service{
 		stateDir:               strings.TrimSpace(opts.StateDirectory),
 		catalog:                opts.Catalog,
 		speech:                 opts.Speech,
 		tts:                    opts.TTS,
+		images:                 opts.Images,
 		ocr:                    opts.OCR,
 		lifecycle:              lifecycleCtrl,
+		libraryManager:         libraryMgr,
+		responsesStore:         respStore,
+		imageGenerationTimeout: opts.ImageGenerationTimeout,
 		onIdleUnloadTTLChanged: opts.OnIdleUnloadTTLChanged,
 		networkActivitySnap:    netSnapFn,
 		networkActivityClear:   netClearFn,
@@ -404,6 +434,12 @@ func (s *Service) SecretAPIKeyWithVersion() (string, string, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.secret.APIKey, s.secret.RotatedAt, s.keyVersion
+}
+
+func (s *Service) currentKeyVersion() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keyVersion
 }
 
 func (s *Service) isAirgapActive() bool {
@@ -513,6 +549,7 @@ func (s *Service) revokeLANOnSecretFailure(err error) {
 	s.airgapMu.Unlock()
 
 	closeBoundServersImmediately(toKill)
+	s.responsesStore.Clear()
 	if err != nil {
 		s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
 	}
@@ -709,6 +746,7 @@ func (s *Service) Stop(ctx context.Context) (StatusSnapshot, error) {
 	// If Close() already arrived, cancel immediately instead of gracefully draining!
 	shutdownBoundServers(drainCtx, append(detachedLoop, detachedLAN...), wasClosedBeforeDrain)
 	s.removeDrainingLAN(detachedLAN)
+	s.responsesStore.Clear()
 
 	s.mu.Lock()
 	s.activeDrainCancel = nil
@@ -788,6 +826,7 @@ func (s *Service) Close(ctx context.Context) {
 	allDetached = append(allDetached, detachedLAN...)
 	allDetached = append(allDetached, remainingDraining...)
 	shutdownBoundServers(ctx, allDetached, true)
+	s.responsesStore.Clear()
 	s.lifecycleMu.Unlock()
 
 	s.refreshWG.Wait()
@@ -856,6 +895,7 @@ func (s *Service) GracefulClose(ctx context.Context) {
 		allDetached = append(allDetached, lanAll...)
 		shutdownBoundServers(ctx, allDetached, false)
 	}
+	s.responsesStore.Clear()
 	s.lifecycleMu.Unlock()
 
 	s.refreshWG.Wait()
@@ -1270,6 +1310,7 @@ func (s *Service) RotateAPIKeyWithVersion() (string, string, uint64, error) {
 	s.keyVersion++
 	ver := s.keyVersion
 	s.mu.Unlock()
+	s.responsesStore.Clear()
 	return sec.APIKey, sec.RotatedAt, ver, nil
 }
 
@@ -1308,6 +1349,7 @@ func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version 
 
 		// Immediately cancel BaseContext and close all running + draining LAN sockets.
 		closeBoundServersImmediately(toKill)
+		s.responsesStore.Clear()
 		return
 	}
 
@@ -1941,6 +1983,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 			OpenAIEmbeddings:    baseURL + "/embeddings",
 			AudioTranscriptions: baseURL + "/audio/transcriptions",
 			AudioSpeech:         baseURL + "/audio/speech",
+			ImagesGenerations:   baseURL + "/images/generations",
 			OCR:                 baseURL + "/ocr",
 			Models:              baseURL + "/models",
 		},

@@ -26,6 +26,7 @@ import {
 } from "../shared/resource-manager-api.js";
 import {
   UNIFIED_GATEWAY_IPC,
+  type DesktopUnifiedGatewayCatalogSnapshot,
   type DesktopUnifiedGatewayConfigPatch,
   type DesktopUnifiedGatewayMetrics,
   type DesktopUnifiedGatewayModelEntry,
@@ -40,6 +41,7 @@ export interface LingerGatewayConsoleApi {
     exit(
       options?: DesktopGatewayModeExitOptions,
     ): Promise<DesktopGatewayModeResult>;
+    upgradeStandaloneToFull(): Promise<DesktopGatewayModeResult>;
     onState(callback: (state: DesktopGatewayModeState) => void): () => void;
   };
   readonly unifiedGateway: {
@@ -64,6 +66,26 @@ export interface LingerGatewayConsoleApi {
     >;
     unloadModel(modelId: string): Promise<
       DesktopUnifiedGatewayResult<{
+        readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+        readonly status: DesktopUnifiedGatewayStatus;
+      }>
+    >;
+    getCatalog(
+      refresh?: boolean,
+    ): Promise<DesktopUnifiedGatewayCatalogSnapshot>;
+    downloadModel(
+      modelId: string,
+    ): Promise<
+      DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+    >;
+    cancelModelDownload(
+      modelId: string,
+    ): Promise<
+      DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+    >;
+    removeModel(modelId: string): Promise<
+      DesktopUnifiedGatewayResult<{
+        readonly catalog: DesktopUnifiedGatewayCatalogSnapshot;
         readonly models: readonly DesktopUnifiedGatewayModelEntry[];
         readonly status: DesktopUnifiedGatewayStatus;
       }>
@@ -114,6 +136,10 @@ const api: LingerGatewayConsoleApi = {
       ipcRenderer.invoke(
         GATEWAY_MODE_IPC.exit,
         options,
+      ) as Promise<DesktopGatewayModeResult>,
+    upgradeStandaloneToFull: () =>
+      ipcRenderer.invoke(
+        GATEWAY_MODE_IPC.upgradeStandaloneToFull,
       ) as Promise<DesktopGatewayModeResult>,
     onState: (callback) => {
       const listener = (_event: unknown, state: DesktopGatewayModeState) =>
@@ -168,6 +194,36 @@ const api: LingerGatewayConsoleApi = {
         modelId,
       ) as Promise<
         DesktopUnifiedGatewayResult<{
+          readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+          readonly status: DesktopUnifiedGatewayStatus;
+        }>
+      >,
+    getCatalog: (refresh) =>
+      ipcRenderer.invoke(
+        UNIFIED_GATEWAY_IPC.unifiedGatewayCatalog,
+        refresh,
+      ) as Promise<DesktopUnifiedGatewayCatalogSnapshot>,
+    downloadModel: (modelId) =>
+      ipcRenderer.invoke(
+        UNIFIED_GATEWAY_IPC.unifiedGatewayDownloadModel,
+        modelId,
+      ) as Promise<
+        DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+      >,
+    cancelModelDownload: (modelId) =>
+      ipcRenderer.invoke(
+        UNIFIED_GATEWAY_IPC.unifiedGatewayCancelDownload,
+        modelId,
+      ) as Promise<
+        DesktopUnifiedGatewayResult<DesktopUnifiedGatewayCatalogSnapshot>
+      >,
+    removeModel: (modelId) =>
+      ipcRenderer.invoke(
+        UNIFIED_GATEWAY_IPC.unifiedGatewayRemoveModel,
+        modelId,
+      ) as Promise<
+        DesktopUnifiedGatewayResult<{
+          readonly catalog: DesktopUnifiedGatewayCatalogSnapshot;
           readonly models: readonly DesktopUnifiedGatewayModelEntry[];
           readonly status: DesktopUnifiedGatewayStatus;
         }>

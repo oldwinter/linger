@@ -29,10 +29,11 @@ const GatewayStateGatewayOnly = "gateway-only"
 // DaemonModeStatus summarizes the Daemon's current operating mode and active
 // workload counts used by Desktop before switching into Gateway Mode.
 type DaemonModeStatus struct {
-	Mode         string `json:"mode"`
-	GatewayState string `json:"gateway_state"`
-	Running      int    `json:"running"`
-	ModelInvokes int    `json:"model_invokes"`
+	Mode                  string `json:"mode"`
+	GatewayState          string `json:"gateway_state"`
+	StandaloneGatewayOnly bool   `json:"standalone_gateway_only,omitempty"`
+	Running               int    `json:"running"`
+	ModelInvokes          int    `json:"model_invokes"`
 }
 
 // NormalizeDaemonMode validates and canonicalizes a daemon runtime mode name.
@@ -60,16 +61,26 @@ func (d *Daemon) DaemonMode() string {
 	return d.mode
 }
 
+// StandaloneGatewayOnly reports whether this Daemon is locked to zero-TeamHub
+// standalone gateway mode.
+func (d *Daemon) StandaloneGatewayOnly() bool {
+	if d == nil {
+		return false
+	}
+	return d.standaloneGatewayOnly
+}
+
 // ModeStatus returns the current mode and live operation/model-invoke counts.
 func (d *Daemon) ModeStatus() DaemonModeStatus {
 	if d == nil {
 		return DaemonModeStatus{Mode: DaemonModeFull}
 	}
 	return DaemonModeStatus{
-		Mode:         d.DaemonMode(),
-		GatewayState: d.GatewayState(),
-		Running:      d.ActiveOperationCount(),
-		ModelInvokes: d.ActiveModelInvokeCount(),
+		Mode:                  d.DaemonMode(),
+		GatewayState:          d.GatewayState(),
+		StandaloneGatewayOnly: d.standaloneGatewayOnly,
+		Running:               d.ActiveOperationCount(),
+		ModelInvokes:          d.ActiveModelInvokeCount(),
 	}
 }
 
@@ -89,6 +100,9 @@ func (d *Daemon) SetMode(ctx context.Context, rawMode string) (DaemonModeStatus,
 	}
 	if strings.TrimSpace(rawMode) == "" {
 		return d.ModeStatus(), errors.New("mode is required")
+	}
+	if d.standaloneGatewayOnly && target == DaemonModeFull {
+		return d.ModeStatus(), errors.New("daemon is running in standalone_gateway_only mode; configure a TeamHub connection before switching to full mode")
 	}
 
 	d.modeTransitionMu.Lock()

@@ -11,11 +11,12 @@ func TestRecordUnifiedGatewayEvent(t *testing.T) {
 	ledger.RecordUnifiedGatewayEvent("embeddings", "qwen3-embedding-0.6b", "local", "complete", 256, 4096)
 	ledger.RecordUnifiedGatewayEvent("audio_transcription", "sensevoice-small", "local", "complete", 128, 32768)
 	ledger.RecordUnifiedGatewayEvent("audio_speech", "kokoro-v1.0-int8", "lan", "complete", 65536, 96)
+	ledger.RecordUnifiedGatewayEvent("image_generation", "flux2-klein-4b", "local", "complete", 131072, 256)
 	ledger.RecordUnifiedGatewayEvent("ocr", "pp-ocrv6-medium", "local", "complete", 102400, 512)
 
 	events := ledger.Snapshot("")
-	if len(events) != 8 {
-		t.Fatalf("expected 8 events, got %d", len(events))
+	if len(events) != 9 {
+		t.Fatalf("expected 9 events, got %d", len(events))
 	}
 	if events[0].Source != SourceUnifiedGateway || events[0].Kind != "prompt" || events[0].Boundary != "local" || events[0].Target != "inkling-2-mini" || events[0].Sent != 512 || events[0].Received != 2048 || events[0].State != "complete" {
 		t.Fatalf("unexpected first event: %+v", events[0])
@@ -38,7 +39,10 @@ func TestRecordUnifiedGatewayEvent(t *testing.T) {
 	if events[6].Kind != "audio_speech" || events[6].Target != "kokoro-v1.0-int8" || events[6].Boundary != "lan" {
 		t.Fatalf("unexpected audio_speech event: %+v", events[6])
 	}
-	if events[7].Kind != "ocr" || events[7].Target != "pp-ocrv6-medium" || events[7].Boundary != "local" {
-		t.Fatalf("unexpected ocr event: %+v", events[7])
+	if events[7].Kind != "image_generation" || events[7].Target != "flux2-klein-4b" || events[7].Boundary != "local" || events[7].Sent != 131072 || events[7].Received != 256 {
+		t.Fatalf("unexpected image_generation event: %+v", events[7])
+	}
+	if events[8].Kind != "ocr" || events[8].Target != "pp-ocrv6-medium" || events[8].Boundary != "local" {
+		t.Fatalf("unexpected ocr event: %+v", events[8])
 	}
 }

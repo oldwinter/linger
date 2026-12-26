@@ -29,7 +29,10 @@ import type {
   ComputerDaemonModule,
   ComputerUseApp,
 } from "./computer-daemon.js";
-import { configuredUpdateFeedUrl } from "./config.js";
+import {
+  configuredUpdateFeedUrl,
+  isStandaloneGatewayInstall,
+} from "./config.js";
 import type { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
@@ -517,6 +520,18 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#frame = 0;
   }
 
+  #gatewayInstallKind(): "managed" | "standalone" {
+    const controller = this.#optional<GatewayModeController>(
+      "GatewayModeController",
+    );
+    const kind = controller?.getState().installKind;
+    if (kind === "standalone" || kind === "managed") return kind;
+    const config = this.#ctx?.config.get();
+    return config && isStandaloneGatewayInstall(config)
+      ? "standalone"
+      : "managed";
+  }
+
   #appMode(): DesktopAppMode {
     const controller = this.#optional<GatewayModeController>(
       "GatewayModeController",
@@ -569,6 +584,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         computerUseApps: this.#computerUseApps(),
         unreadCount: this.#unreadCount,
         appMode: this.#appMode(),
+        gatewayInstallKind: this.#gatewayInstallKind(),
         ...(this.#cachedGatewayStatus
           ? { gatewayStatus: this.#cachedGatewayStatus }
           : {}),
@@ -855,6 +871,7 @@ export class TrayModule implements Module, DesktopTrayHost {
           ? { resourceHealth: this.#resourceManager.getCachedHealth() }
           : {}),
         appMode: this.#appMode(),
+        gatewayInstallKind: this.#gatewayInstallKind(),
         ...(this.#cachedGatewayStatus
           ? { gatewayStatus: this.#cachedGatewayStatus }
           : {}),
@@ -1031,6 +1048,30 @@ export class TrayModule implements Module, DesktopTrayHost {
     contents.send(IPC.interfaceModeSetEvent, mode);
     this.#interfaceMode = mode;
     this.#refresh();
+  }
+
+  async #upgradeStandaloneToFullFromTray(): Promise<void> {
+    const controller = this.#optional<GatewayModeController>(
+      "GatewayModeController",
+    );
+    if (!controller) return;
+    const win = this.#optional<WindowManagerModule>("WindowManager")?.window();
+    const confirmOptions = {
+      type: "info" as const,
+      buttons: [
+        this.#t(trayMessages.upgradeToFullConfirmOk),
+        this.#t(trayMessages.upgradeToFullConfirmCancel),
+      ],
+      defaultId: 0,
+      cancelId: 1,
+      message: this.#t(trayMessages.upgradeToFullConfirmTitle),
+      detail: this.#t(trayMessages.upgradeToFullConfirmDetail),
+    };
+    const { response } = await (win && !win.isDestroyed() && win.isVisible()
+      ? dialog.showMessageBox(win, confirmOptions)
+      : dialog.showMessageBox(confirmOptions));
+    if (response !== 0) return;
+    await controller.upgradeStandaloneToFull();
   }
 
   async #enterGatewayModeFromTray(): Promise<void> {
@@ -1327,6 +1368,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         if (controller) void controller.exit();
         break;
       }
+      case "upgrade-standalone-to-full":
+        void this.#upgradeStandaloneToFullFromTray();
+        break;
       case "open-gateway-console":
         this.#optional<WindowManagerModule>(
           "WindowManager",
