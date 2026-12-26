@@ -779,7 +779,52 @@ describe("PowerAwakeLingerxModule", () => {
     await h.host.stop("quit");
   });
 
-  it("keeps manual pause active when a herdr settle placeholder overlaps another source", async () => {
+  it("resets manual pause after herdr settles, then immediately blocks new runs", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = await createHarness({
+      herdrCoreWorkingIds: ["local/finished"],
+      herdrCoreWatchOnline: true,
+    });
+    h.guard.setTemporaryPause(true);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      activeRunCount: 1,
+      blocking: false,
+    });
+
+    h.setHerdrCore([], true);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "idle",
+      temporarilyPaused: false,
+      activeRunCount: 0,
+      blocking: false,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+
+    h.setHerdrCore(["local/new"], true);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "blocking",
+      temporarilyPaused: false,
+      activeRunCount: 1,
+      blocking: true,
+    });
+    expect(h.blocker.active.size).toBe(1);
+
+    h.setDaemonCounts(1, 0);
+    await h.guard.reconcileNow();
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "blocking",
+      temporarilyPaused: false,
+      activeRunCount: 2,
+      blocking: true,
+    });
+    expect(h.guard.activeRunIds()).toEqual(["herdr:local/new", "daemon:op:1"]);
+    expect(h.blocker.active.size).toBe(1);
+    await h.host.stop("quit");
+  });
+
+  it("keeps manual pause active when a herdr task ends beside daemon operations", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const h = await createHarness({
       herdrCoreWorkingIds: ["local/settling"],
@@ -787,10 +832,15 @@ describe("PowerAwakeLingerxModule", () => {
     });
     h.setDaemonCounts(1, 0);
     await h.guard.reconcileNow();
-    h.setHerdrCore([], true);
-    expect(vi.getTimerCount()).toBe(1);
-
     h.guard.setTemporaryPause(true);
+    expect(h.guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      activeRunCount: 2,
+      blocking: false,
+    });
+
+    h.setHerdrCore([], true);
     expect(vi.getTimerCount()).toBe(0);
     expect(h.guard.snapshot()).toMatchObject({
       effectiveState: "paused_manual",

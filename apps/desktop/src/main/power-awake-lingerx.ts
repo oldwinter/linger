@@ -1339,15 +1339,7 @@ export class PowerAwakeLingerxModule implements Module {
     if (herdrIDs !== undefined || herdrOnline !== undefined) {
       this.#daemonReportsHerdrCore = true;
       this.#setSourceRuns("pocket:local", []);
-      if (
-        !this.#optional<GatewayModeController>(
-          "GatewayModeController",
-        )?.isGatewayMode()
-      ) {
-        this.#syncDaemonHerdrCoreSource(herdrIDs ?? [], herdrOnline);
-      } else {
-        this.#clearHerdrCoreSource();
-      }
+      this.#syncDaemonHerdrCoreSource(herdrIDs ?? [], herdrOnline);
     }
   }
 
@@ -1827,6 +1819,19 @@ export class PowerAwakeLingerxModule implements Module {
     }
     this.#drainPendingReleases("reconcile");
     this.#pruneExpiredRuns();
+    const mode = this.#configuredMode();
+    const pausedByLowBattery =
+      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
+
+    // A settling Herdr frame is a stale placeholder while an immediate pause
+    // fence is active. Clear it before counting runs so a paused task that
+    // finished cannot keep the manual-pause flag latched at zero runs.
+    if (
+      (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) &&
+      this.#herdrCoreSettleTimer
+    ) {
+      this.#clearHerdrCoreSource();
+    }
     const activeRunCount = this.#countUniqueActiveRuns();
 
     // Auto-reset single-run temporary pause ONLY when the merged total active
@@ -1835,18 +1840,9 @@ export class PowerAwakeLingerxModule implements Module {
       this.#temporarilyPaused = false;
     }
 
-    const mode = this.#configuredMode();
-    const pausedByLowBattery =
-      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
-
     // Immediate release conditions (zero debounce): off, low-battery pause, or manual pause.
     if (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) {
       this.#clearReleaseTimer();
-      // Preserve a live Herdr source while paused. Only a source accompanied
-      // by the settle timer is a stale 45s placeholder that may be discarded.
-      if (this.#herdrCoreSettleTimer) {
-        this.#clearHerdrCoreSource();
-      }
       this.#releaseBlockerNow(
         mode === "off"
           ? "mode_off"
