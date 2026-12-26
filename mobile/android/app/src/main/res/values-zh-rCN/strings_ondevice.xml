@@ -13,8 +13,9 @@
     <string name="ondevice_rooms_settings_a11y">本机端侧模型设置</string>
     <string name="ondevice_more_entry_title">本机端侧模型</string>
     <string name="ondevice_more_entry_subtitle">手机离线对话、本地大模型与手机 Pi 助手</string>
-    <string name="ondevice_edge_card_title">手机原生端侧大模型与离线对话</string>
-    <string name="ondevice_edge_card_sub">直接在手机运行 Qwen3 / Gemma 4，或接入手机本机 Pi 助手，与已配对电脑完全共存。</string>
+    <string name="ondevice_edge_card_title">手机独立端侧模型与离线对话</string>
+    <string name="ondevice_edge_card_sub">手机独立离线模型与下载管理均集中在「本机端侧模型」。下方开关仅用于已配对工作区的轻量边缘辅助，两处互不冲突。</string>
+    <string name="ondevice_edge_boundary_badge">手机独立模型入口</string>
     <string name="ondevice_edge_open_chat_btn">打开离线对话</string>
     <string name="ondevice_edge_manage_models_btn">管理端侧模型</string>
 
@@ -92,10 +93,11 @@
     <string name="ondevice_catalog_title">精选端侧模型目录</string>
     <string name="ondevice_catalog_sub">安装包不含权重 · 当前已占用存储：%1$s</string>
     <string name="ondevice_mirror_label">模型下载源</string>
-    <string name="ondevice_mirror_hf">Hugging Face 官方</string>
-    <string name="ondevice_mirror_cn">国内镜像（hf-mirror）</string>
-    <string name="ondevice_mirror_modelscope">魔搭（ModelScope）</string>
-    <string name="ondevice_import_btn">导入本地 .litertlm</string>
+    <string name="ondevice_mirror_hf">HF 官方</string>
+    <string name="ondevice_mirror_cn">国内镜像</string>
+    <string name="ondevice_mirror_modelscope">魔搭</string>
+    <string name="ondevice_import_btn">导入本地模型文件</string>
+    <string name="ondevice_import_folder_btn">导入模型文件夹</string>
     <string name="ondevice_importing_btn">正在导入…</string>
     <string name="ondevice_tier_flagship_rec">推荐主力 · 12GB</string>
     <string name="ondevice_tier_fast_test">轻快 · 快速首测</string>
@@ -177,4 +179,168 @@
     <string name="ondevice_download_notif_title">正在下载端侧模型</string>
     <string name="ondevice_download_notif_preparing">正在准备下载…</string>
     <string name="ondevice_download_notif_verifying">正在校验 SHA-256…</string>
+
+    <!-- Phase 1 Track A: Hardware Health Card (Simple & Expert) -->
+    <string name="ondevice_hw_tier_flagship">旗舰性能就绪</string>
+    <string name="ondevice_hw_tier_high_mem">大内存就绪</string>
+    <string name="ondevice_hw_tier_standard">均衡机型</string>
+    <string name="ondevice_hw_tier_constrained">轻量机型</string>
+    <string name="ondevice_hw_simple_line1_flagship">旗舰级手机算力已就绪，可流畅运行高保真离线对话与本机推理。</string>
+    <string name="ondevice_hw_simple_line1_high_mem">本机内存充裕，可流畅运行日常离线对话与本机看图识字。</string>
+    <string name="ondevice_hw_simple_line1_standard">适合运行轻快紧凑的端侧模型，全程在本机私密完成回复。</string>
+    <string name="ondevice_hw_simple_line1_constrained">建议优先选用极速轻量离线模型，保持手机清凉流畅。</string>
+    <string name="ondevice_hw_simple_line2_storage">全程离线可用 · 当前剩余存储空间 %1$s。</string>
+    <string name="ondevice_hw_simple_line2_thermal">机身略热 · 已自动平稳调速，保障持久对话体验。</string>
+    <string name="ondevice_hw_simple_pack_cta">启用手机加速引擎</string>
+    <string name="ondevice_hw_simple_pack_ready">手机加速引擎已启用</string>
+    <string name="ondevice_hw_simple_pack_busy">正在准备加速引擎…</string>
+    <string name="ondevice_hw_simple_pack_install_ready">轻点完成加速引擎启用</string>
+    <string name="ondevice_hw_simple_pack_permission">请允许安装权限以完成启用</string>
+    <string name="ondevice_hw_simple_pack_retry">重试启用加速引擎</string>
+
+    <string name="ondevice_hw_expert_expand">硬件遥测详情</string>
+    <string name="ondevice_hw_tile_soc">SoC 与加速能力</string>
+    <string name="ondevice_hw_tile_soc_cpu_only">标准 CPU</string>
+    <string name="ondevice_hw_tile_ram">运行内存</string>
+    <string name="ondevice_hw_tile_ram_val">可用 %1$s / %2$s</string>
+    <string name="ondevice_hw_tile_storage">存储与 UFS</string>
+    <string name="ondevice_hw_tile_storage_free">剩余 %1$s</string>
+    <string name="ondevice_hw_ufs_untested">未测速</string>
+    <string name="ondevice_hw_ufs_speed_fmt">%1$d MB/s</string>
+    <string name="ondevice_hw_ufs_retest">重测</string>
+    <string name="ondevice_hw_ufs_testing">测速中…</string>
+    <string name="ondevice_hw_tile_pack">加速引擎包</string>
+    <string name="ondevice_hw_pack_ready_ver">已就绪 · v%1$s</string>
+    <string name="ondevice_hw_pack_not_installed">未安装 · %1$s</string>
+    <string name="ondevice_hw_pack_resolving">解析镜像中…</string>
+    <string name="ondevice_hw_pack_downloading">下载中 %1$d%%</string>
+    <string name="ondevice_hw_pack_verifying">校验签名中…</string>
+    <string name="ondevice_hw_pack_installing">安装分包中…</string>
+    <string name="ondevice_hw_pack_removing">移除中…</string>
+    <string name="ondevice_hw_pack_install_btn">安装</string>
+    <string name="ondevice_hw_pack_finish_btn">完成安装</string>
+    <string name="ondevice_hw_pack_allow_btn">授权安装</string>
+    <string name="ondevice_hw_pack_cancel_btn">取消</string>
+    <string name="ondevice_hw_pack_remove_btn">移除</string>
+    <string name="ondevice_hw_pack_retry_btn">重试</string>
+    <string name="ondevice_hw_vulkan_fallback_notice">当前机型已启用 Vulkan 安全回退，推理将走 CPU 加速以确保稳定。</string>
+    <string name="ondevice_hw_api_below_notice">加速原生引擎包需要 Android 10+（API 29），当前机型仍可使用 LiteRT-LM 通道。</string>
+    <string name="ondevice_hw_thermal_nominal">凉爽</string>
+    <string name="ondevice_hw_thermal_warm">微热</string>
+    <string name="ondevice_hw_thermal_throttled">过热</string>
+
+    <!-- Phase 1 Track A: Model Center Filters, Scenarios, Fluency & Fidelity -->
+    <string name="ondevice_filter_fits">适合本机</string>
+    <string name="ondevice_filter_all">全部</string>
+    <string name="ondevice_scenario_fast_light">极速轻量</string>
+    <string name="ondevice_scenario_vision_ocr">多模态看图</string>
+    <string name="ondevice_scenario_flagship">高智商旗舰</string>
+    <string name="ondevice_scenario_ultra_35b">35B 超大推理</string>
+
+    <string name="ondevice_fluency_silky">极速</string>
+    <string name="ondevice_fluency_smooth">流畅</string>
+    <string name="ondevice_fluency_usable">可用</string>
+    <string name="ondevice_fluency_slow">偏慢</string>
+    <string name="ondevice_fluency_too_large">装不下</string>
+
+    <string name="ondevice_fidelity_high_pick">高保真推荐</string>
+    <string name="ondevice_fidelity_multimodal_pick">看图识字推荐</string>
+    <string name="ondevice_fidelity_ultra_preview">高保真预览</string>
+    <string name="ondevice_fidelity_imported">本地导入</string>
+    <string name="ondevice_more_versions_show">更多版本（%1$d）</string>
+    <string name="ondevice_more_versions_hide">收起更多版本</string>
+
+    <string name="ondevice_model_simple_meta_fmt">%1$s · 支持离线</string>
+    <string name="ondevice_model_simple_vision_meta_fmt">%1$s · 支持看图识字</string>
+    <string name="ondevice_model_expert_meta_fmt">%1$s · %2$s · %3$s · %4$s</string>
+    <string name="ondevice_model_manifest_files_fmt">包含 %1$d 个模型文件</string>
+    <string name="ondevice_model_35b_12gb_simple_note">完整包约 33–36 GB（建议预留 40 GB 以上空间）。在 12 GB 手机上会以省内存流式方式运行以守住回答质量，速度偏慢；日常主力推荐 MiniCPM5-15B。</string>
+    <string name="ondevice_model_35b_12gb_expert_note">Q4 完整包约 33–36 GB（需 >=40 GB 空余空间）。12 GB 机型采用低内存弹性流式窗，绝不静默降质至 Q2；日常更推荐 MiniCPM5-15B Q4。</string>
+    <string name="ondevice_model_35b_8gb_simple_note">需要 12 GB 以上手机内存与 40 GB 以上空间，建议在本机优先选用 Spark-X2.6-4B。</string>
+    <string name="ondevice_model_35b_8gb_expert_note">需 12 GB+ 内存与 >=40 GB 存储（坚持 Q4 不静默降 Q2），本机建议选用 Spark-X2.6-4B Q4_K_M。</string>
+    <string name="ondevice_model_phase2_simple_note">二期即将开放 · 高保真离线版（约 %1$s）。</string>
+    <string name="ondevice_model_phase2_expert_note">二期 Flash-MoE Q4 槽位（约 %1$s，建议 >=%2$d GB 空余空间，严守 Q4 质量线）。</string>
+    <string name="ondevice_model_phase2_badge">二期预览</string>
+
+    <!-- Download Lifecycle & 3-Part Preflight Sheet -->
+    <string name="ondevice_dl_stage_weights">下载权重 (%1$d/%2$d)</string>
+    <string name="ondevice_dl_stage_verifying">校验文件完整性…</string>
+    <string name="ondevice_dl_stage_ready">准备就绪</string>
+    <string name="ondevice_dl_simple_progress_fmt">%1$s / %2$s · %3$d%%</string>
+    <string name="ondevice_dl_simple_eta_fmt">预计还需 %1$s</string>
+    <string name="ondevice_dl_expert_progress_fmt">%1$s / %2$s · %3$s · 预计 %4$s</string>
+    <string name="ondevice_dl_checksum_failed_simple">部分文件未通过完整性检查，已自动清理。请重试或切换下载源。</string>
+    <string name="ondevice_dl_checksum_failed_expert">单文件 SHA-256 校验失败，已清理损坏文件。请一键切换镜像源后重试。</string>
+    <string name="ondevice_dl_switch_mirror_label">切换下载源重试：</string>
+    <string name="ondevice_dl_cancel_btn">取消</string>
+
+    <string name="ondevice_preflight_title">下载前检查 · %1$s</string>
+    <string name="ondevice_preflight_subtitle">下载大体积模型前，请确认手机空间、读写速度与网络状态。</string>
+    <string name="ondevice_preflight_storage_title">存储空间余量</string>
+    <string name="ondevice_preflight_storage_ok_fmt">剩余 %1$s（需预留 %2$s）</string>
+    <string name="ondevice_preflight_storage_low_fmt">仅剩 %1$s（需预留 %2$s）</string>
+    <string name="ondevice_preflight_speed_title_simple">存储读取速度</string>
+    <string name="ondevice_preflight_speed_title_expert">UFS 顺序读速</string>
+    <string name="ondevice_preflight_speed_fast_simple">高速存储已就绪</string>
+    <string name="ondevice_preflight_speed_moderate_simple">标准存储速度</string>
+    <string name="ondevice_preflight_speed_untested_simple">尚未测速</string>
+    <string name="ondevice_preflight_speed_expert_fmt">%1$d MB/s 顺序读取</string>
+    <string name="ondevice_preflight_network_title">当前网络</string>
+    <string name="ondevice_preflight_network_wifi">已连接不计费 Wi-Fi</string>
+    <string name="ondevice_preflight_network_metered">当前为移动流量 / 计费网络</string>
+    <string name="ondevice_preflight_network_blocked">已开启仅 Wi-Fi 下载保护；请连接 Wi-Fi 或在下方放行。</string>
+    <string name="ondevice_preflight_start_btn">确认开始下载</string>
+    <string name="ondevice_preflight_start_metered_btn">使用流量下载</string>
+    <string name="ondevice_preflight_cancel_btn">取消</string>
+
+    <!-- Inference Preferences, Guardrails & Boundary Note -->
+    <string name="ondevice_engine_pref_label">推理引擎路由</string>
+    <string name="ondevice_engine_auto">自动</string>
+    <string name="ondevice_engine_fast">LingerFast</string>
+    <string name="ondevice_engine_litert">LiteRT-LM</string>
+    <string name="ondevice_kv_quant_label">KV Cache 量化</string>
+    <string name="ondevice_thinking_effort_label">默认思考深度</string>
+    <string name="ondevice_thinking_off">关闭</string>
+    <string name="ondevice_thinking_light">轻度</string>
+    <string name="ondevice_thinking_standard">标准</string>
+    <string name="ondevice_thinking_deep">深度</string>
+    <string name="ondevice_guardrails_eyebrow">下载保护规则</string>
+    <string name="ondevice_guard_wifi_label">仅在 Wi-Fi 下下载</string>
+    <string name="ondevice_guard_wifi_sub">避免使用移动流量拉取数 GB 模型文件。</string>
+    <string name="ondevice_guard_battery_label">低电量自动暂停</string>
+    <string name="ondevice_guard_battery_sub">未充电且电量低于 15% 时自动暂停大包下载。</string>
+    <string name="ondevice_guard_thermal_label">机身过热自动暂停</string>
+    <string name="ondevice_guard_thermal_sub">下载大模型时自动保护手机散热与续航。</string>
+    <string name="ondevice_boundary_note">此处管理的手机独立端侧模型，与已配对电脑工作区的「边缘 AI 辅助」开关完全独立，互不干扰。</string>
+
+    <!-- Phase 1 Track A: Live Performance HUD & Staged Load -->
+    <string name="ondevice_hud_simple_offline">纯本地 · 离线可用</string>
+    <string name="ondevice_hud_simple_thermal">机身微热 · 已智能稳速</string>
+    <string name="ondevice_hud_simple_loading">正在准备本机模型…</string>
+    <string name="ondevice_hud_simple_generating">正在离线回复…</string>
+    <string name="ondevice_hud_simple_no_model">下载模型即可离线对话</string>
+    <string name="ondevice_hud_expert_line_fmt">TTFT %1$s · P %2$s / D %3$s tok/s</string>
+    <string name="ondevice_hud_expert_idle_fmt">就绪 · %1$s · 上下文 %2$d</string>
+    <string name="ondevice_hud_expert_mem_fmt">RAM %1$d MB · KV %2$d MB</string>
+    <string name="ondevice_hud_expert_ctx_fmt">上下文 %1$d / %2$d</string>
+    <string name="ondevice_hud_expert_moe_hit_fmt">MoE 缓存命中 %1$d%%</string>
+    <string name="ondevice_hud_expert_moe_reserved">MoE 缓存 —</string>
+    <string name="ondevice_hud_expand_a11y">展开或收起性能详情</string>
+    <string name="ondevice_load_stage_reading">读取权重</string>
+    <string name="ondevice_load_stage_accel">初始化加速引擎</string>
+    <string name="ondevice_load_stage_memory">准备对话记忆</string>
+    <string name="ondevice_chat_metrics_simple_done">本机离线回复</string>
+    <string name="ondevice_chat_empty_simple_ready_tip">纯本机私密对话 · 离线可用</string>
+    <string name="ondevice_chat_empty_simple_import_btn">导入本地模型文件</string>
+
+    <!-- Phase 1 Track A: Composer Thinking Depth & VLM Vision Controls -->
+    <string name="ondevice_thinking_capsule_prefix">思考</string>
+    <string name="ondevice_thinking_capsule_a11y">思考深度</string>
+    <string name="ondevice_vlm_pick_image_a11y">添加图片用于视觉模型</string>
+    <string name="ondevice_vlm_remove_image_a11y">移除图片</string>
+    <string name="ondevice_vlm_res_256">标准 (256)</string>
+    <string name="ondevice_vlm_res_512">均衡 (512)</string>
+    <string name="ondevice_vlm_res_1024">高清 OCR (1024)</string>
+    <string name="ondevice_vlm_res_label">图像清晰度</string>
+    <string name="ondevice_vlm_image_copy_error">无法读取所选图片。</string>
 </resources>

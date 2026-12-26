@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,41 +27,43 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
-import dev.oldwinter.lingerx.core.formatByteSize
+import dev.oldwinter.lingerx.core.ApkInstaller
+import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
-import dev.oldwinter.lingerx.ondevice.DownloadMirrorSource
-import dev.oldwinter.lingerx.ondevice.DownloadPhase
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
+import dev.oldwinter.lingerx.ondevice.KvCacheQuantization
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
 import dev.oldwinter.lingerx.ondevice.LoopbackUrlGuard
-import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
-import dev.oldwinter.lingerx.ondevice.ModelTierBadge
 import dev.oldwinter.lingerx.ondevice.OnDeviceController
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.TermuxCommandTemplates
+import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import dev.oldwinter.lingerx.ui.components.DownloadPreflightSheet
+import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.OnDeviceHardwareHealthCard
+import dev.oldwinter.lingerx.ui.components.OnDeviceModelCenterCard
+import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
-import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
 /**
- * On-Device Models & Settings screen:
- * - Default primary sections stay beginner-friendly (device readiness, curated 5-model
- *   download catalog with HF / hf-mirror toggle + SAF `.litertlm` import, accelerator & tools).
- * - Technical loopback server & Termux Phone Pi controls stay collapsed by default under
- *   "Advanced: Phone Pi Assistant & Local Service" (honoring PR #581).
+ * On-Device Models & Settings screen (Item 717 Phase 1 Track A):
+ * 1. Automatic Device Hardware Health Card (Simple plain-language vs Expert 4-tile telemetry grid)
+ * 2. Android On-Device Model Center (Fits-this-phone default filter, scenario grouping, 5-tier fluency,
+ *    3-part preflight sheet, staged multi-artifact downloads, single-file + bundle-folder SAF import)
+ * 3. Inference Preferences & Download Guardrails (bounded context tiers, engine/KV quant, thinking effort)
+ * 4. Collapsed-by-default Advanced section for Phone Pi Agent & Loopback OpenAI server
  */
 @Composable
 fun OnDeviceSettingsScreen(
@@ -71,12 +72,17 @@ fun OnDeviceSettingsScreen(
     onOpenLocalChat: () -> Unit,
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    interfaceModeOverride: InterfaceMode? = null,
 ) {
     val state by controller.state.collectAsState()
     val colors = TownTheme.colors
     val context = LocalContext.current
+    val modeControls = LocalModes.current
+    val interfaceMode = interfaceModeOverride
+        ?: if (modeControls?.session?.simple == false) InterfaceMode.EXPERT else InterfaceMode.SIMPLE
 
     var deleteTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
+    var preflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     var extUrlDraft by rememberSaveable { mutableStateOf(state.config.localServerUrl) }
@@ -93,10 +99,16 @@ fun OnDeviceSettingsScreen(
     val copiedCmdToast = stringResource(R.string.ondevice_toast_copied_cmd)
     val copiedJsonToast = stringResource(R.string.ondevice_toast_copied_json)
 
-    val importLauncher = rememberLauncherForActivityResult(
+    val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) controller.importLocalModel(uri)
+    }
+
+    val importFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) controller.importLocalModelBundle(treeUri)
     }
 
     LaunchedEffect(Unit) {
@@ -119,169 +131,143 @@ fun OnDeviceSettingsScreen(
         if (!state.engineError.isNullOrBlank()) {
             TownNoticeBanner(message = state.engineError!!, isError = true)
         }
-
-        // 1. Hardware Readiness & Active Model Status
-        val hw = state.hardware
-        val hwBadgeLabel = when {
-            hw.isDimensityFlagship -> stringResource(R.string.ondevice_hw_badge_dimensity)
-            hw.isMediaTek -> stringResource(R.string.ondevice_hw_badge_mediatek)
-            hw.isHighMemoryTier -> stringResource(R.string.ondevice_hw_badge_high_ram)
-            else -> stringResource(R.string.ondevice_hw_badge_standard_ram)
+        if (!state.statusNotice.isNullOrBlank()) {
+            TownNoticeBanner(message = state.statusNotice!!, isError = false)
         }
-        SettingsDepthCard(
-            title = stringResource(R.string.ondevice_hw_card_title),
-            trailingHeader = {
-                TownBadge(
-                    label = hwBadgeLabel,
-                    dotColor = if (hw.isHighMemoryTier || hw.isDimensityFlagship) colors.successDot else colors.infoDot,
-                )
+
+        // 1. Automatic Device Hardware Health Card
+        OnDeviceHardwareHealthCard(
+            state = state,
+            interfaceMode = interfaceMode,
+            onInstallInferPack = { controller.installInferPackBase() },
+            onInstallStagedInferPack = { controller.installStagedInferPackBase() },
+            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onRemoveInferPack = { controller.removeInferPackBase() },
+            onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+            onRunUfsBenchmark = { controller.runUfsReadBenchmark(forceRefresh = true) },
+            onOpenLocalChat = onOpenLocalChat,
+            onUnloadModel = { controller.unloadModel() },
+        )
+
+        // 2. Android On-Device Model Center
+        OnDeviceModelCenterCard(
+            state = state,
+            interfaceMode = interfaceMode,
+            onSelectMirror = { mirror -> controller.setDownloadMirror(mirror) },
+            onRequestDownload = { spec -> preflightTarget = spec },
+            onRetryWithMirror = { spec, mirror ->
+                controller.setDownloadMirror(mirror)
+                controller.startDownload(spec.id)
             },
-        ) {
-            val chipLabel = hw.socModel.ifBlank { hw.deviceModel }.ifBlank { "Android" }
-            Text(
-                text = stringResource(
-                    R.string.ondevice_hw_summary,
-                    chipLabel,
-                    formatByteSize(hw.totalRamBytes),
-                    formatByteSize(hw.availableRamBytes),
-                    hw.recommendedMaxContext,
-                ),
-                style = TownTheme.typography.meta.tabular(),
-                color = colors.inkSecondary,
-            )
+            onPauseDownload = { modelId -> controller.cancelDownload(modelId) },
+            onCancelDownload = { modelId -> controller.cancelDownload(modelId) },
+            onLoadModel = { modelId ->
+                controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                controller.loadModel(modelId)
+            },
+            onDeleteModel = { spec -> deleteTarget = spec },
+            onImportSingleFile = { importFileLauncher.launch(arrayOf("*/*")) },
+            onImportBundleFolder = { importFolderLauncher.launch(null) },
+        )
 
-            val loadedModel = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
-            val runtimeLine = when {
-                state.enginePhase == EngineRuntimePhase.LOADING ->
-                    stringResource(R.string.ondevice_hw_loading_status)
-                loadedModel != null ->
-                    stringResource(
-                        R.string.ondevice_hw_loaded_status,
-                        loadedModel.displayName,
-                        state.activeBackendLabel.ifBlank { "CPU" },
-                    )
-                else ->
-                    stringResource(R.string.ondevice_hw_unloaded_status)
-            }
-            Text(
-                text = runtimeLine,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                color = if (loadedModel != null) colors.successText else colors.inkMuted,
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TownPrimaryButton(
-                    label = stringResource(R.string.ondevice_hw_open_chat_btn),
-                    onClick = onOpenLocalChat,
-                    modifier = Modifier.weight(1f),
-                )
-                if (loadedModel != null) {
-                    TownSecondaryButton(
-                        label = stringResource(R.string.ondevice_hw_unload_btn),
-                        onClick = { controller.unloadModel() },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-
-        // 2. Curated Model Catalog + Download Mirror + Local .litertlm Import
-        SettingsDepthCard(
-            title = stringResource(R.string.ondevice_catalog_title),
-            subtitle = stringResource(R.string.ondevice_catalog_sub, formatByteSize(state.totalModelsDiskBytes)),
-            spacing = 10.dp,
-        ) {
-            SettingsDepthEyebrow(stringResource(R.string.ondevice_mirror_label))
-            TownSegmentedPill(
-                options = listOf(
-                    DownloadMirrorSource.HUGGINGFACE.name to stringResource(R.string.ondevice_mirror_hf),
-                    DownloadMirrorSource.HF_MIRROR.name to stringResource(R.string.ondevice_mirror_cn),
-                    DownloadMirrorSource.MODELSCOPE.name to stringResource(R.string.ondevice_mirror_modelscope),
-                ),
-                selectedKey = state.config.downloadMirror.name,
-                onSelect = { key ->
-                    DownloadMirrorSource.entries.firstOrNull { it.name == key }?.let {
-                        controller.setDownloadMirror(it)
-                    }
-                },
-                width = null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            TownSecondaryButton(
-                label = stringResource(
-                    if (state.importingModel) R.string.ondevice_importing_btn else R.string.ondevice_import_btn,
-                ),
-                loading = state.importingModel,
-                enabled = !state.importingModel,
-                leadingIconRes = R.drawable.ic_town_folder,
-                onClick = { importLauncher.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Column(modifier = Modifier.fillMaxWidth()) {
-                state.allModels.forEachIndexed { index, spec ->
-                    if (index > 0) TownHairline()
-                    val progress = state.downloads[spec.id] ?: ModelDownloadProgress(
-                        modelId = spec.id,
-                        phase = if (spec.isImported) DownloadPhase.DOWNLOADED else DownloadPhase.NOT_DOWNLOADED,
-                        totalBytes = spec.expectedSizeBytes,
-                    )
-                    ModelCatalogRow(
-                        spec = spec,
-                        progress = progress,
-                        isLoaded = state.loadedModelId == spec.id,
-                        isLoading = state.enginePhase == EngineRuntimePhase.LOADING && state.config.selectedModelId == spec.id,
-                        onDownload = { controller.startDownload(spec.id) },
-                        onPause = { controller.cancelDownload(spec.id) },
-                        onLoad = {
-                            controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
-                            controller.loadModel(spec.id)
-                        },
-                        onDelete = { deleteTarget = spec },
-                    )
-                }
-            }
-        }
-
-        // 3. Inference & Accelerator Preferences
+        // 3. Inference Preferences & Download Guardrails
         SettingsDepthCard(
             title = stringResource(R.string.ondevice_runtime_card_title),
         ) {
-            SettingsDepthEyebrow(stringResource(R.string.ondevice_accel_label))
+            if (interfaceMode == InterfaceMode.EXPERT) {
+                SettingsDepthEyebrow(stringResource(R.string.ondevice_engine_pref_label))
+                TownSegmentedPill(
+                    options = listOf(
+                        OnDeviceEngineFamily.AUTO.name to stringResource(R.string.ondevice_engine_auto),
+                        OnDeviceEngineFamily.LINGER_FAST_GGML.name to stringResource(R.string.ondevice_engine_fast),
+                        OnDeviceEngineFamily.LITERT_LM.name to stringResource(R.string.ondevice_engine_litert),
+                    ),
+                    selectedKey = state.config.preferredEngine.name,
+                    onSelect = { key ->
+                        OnDeviceEngineFamily.entries.firstOrNull { it.name == key }?.let {
+                            controller.setPreferredEngine(it)
+                        }
+                    },
+                    width = null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                TownHairline()
+                SettingsDepthEyebrow(stringResource(R.string.ondevice_accel_label))
+                TownSegmentedPill(
+                    options = listOf(
+                        AcceleratorPreference.AUTO.name to stringResource(R.string.ondevice_accel_auto),
+                        AcceleratorPreference.GPU.name to stringResource(R.string.ondevice_accel_gpu),
+                        AcceleratorPreference.CPU.name to stringResource(R.string.ondevice_accel_cpu),
+                        AcceleratorPreference.NPU.name to stringResource(R.string.ondevice_accel_npu),
+                    ),
+                    selectedKey = state.config.accelerator.name,
+                    onSelect = { key ->
+                        AcceleratorPreference.entries.firstOrNull { it.name == key }?.let {
+                            controller.setAccelerator(it)
+                        }
+                    },
+                    width = null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = stringResource(R.string.ondevice_accel_hint),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+
+                TownHairline()
+                SettingsDepthEyebrow(stringResource(R.string.ondevice_kv_quant_label))
+                TownSegmentedPill(
+                    options = listOf(
+                        KvCacheQuantization.F16.name to "F16",
+                        KvCacheQuantization.Q8_0.name to "Q8_0",
+                        KvCacheQuantization.Q4_0.name to "Q4_0",
+                    ),
+                    selectedKey = state.config.kvCacheQuant.name,
+                    onSelect = { key ->
+                        KvCacheQuantization.entries.firstOrNull { it.name == key }?.let {
+                            controller.setKvCacheQuantization(it)
+                        }
+                    },
+                    width = null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                TownHairline()
+                SettingsDepthEyebrow(stringResource(R.string.ondevice_context_label))
+                val contextTiers = OnDeviceUiProjections.availableContextTiers(state.hardware)
+                val selectedTier = contextTiers.minByOrNull { kotlin.math.abs(it - state.config.maxContextTokens) }
+                    ?: contextTiers.first()
+                TownSegmentedPill(
+                    options = contextTiers.map { tokens ->
+                        tokens.toString() to if (tokens >= 1024) "${tokens / 1024}K" else tokens.toString()
+                    },
+                    selectedKey = selectedTier.toString(),
+                    onSelect = { key ->
+                        key.toIntOrNull()?.let { controller.setMaxContextTokens(it) }
+                    },
+                    width = null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TownHairline()
+            }
+
+            // Default Thinking Depth (Simple & Expert)
+            SettingsDepthEyebrow(stringResource(R.string.ondevice_thinking_effort_label))
+            val currentEffort = state.config.effectiveThinkingEffort()
             TownSegmentedPill(
                 options = listOf(
-                    AcceleratorPreference.AUTO.name to stringResource(R.string.ondevice_accel_auto),
-                    AcceleratorPreference.GPU.name to stringResource(R.string.ondevice_accel_gpu),
-                    AcceleratorPreference.CPU.name to stringResource(R.string.ondevice_accel_cpu),
-                    AcceleratorPreference.NPU.name to stringResource(R.string.ondevice_accel_npu),
+                    ThinkingEffort.NONE.name to stringResource(R.string.ondevice_thinking_off),
+                    ThinkingEffort.LOW.name to stringResource(R.string.ondevice_thinking_light),
+                    ThinkingEffort.MEDIUM.name to stringResource(R.string.ondevice_thinking_standard),
+                    ThinkingEffort.HIGH.name to stringResource(R.string.ondevice_thinking_deep),
                 ),
-                selectedKey = state.config.accelerator.name,
+                selectedKey = currentEffort.name,
                 onSelect = { key ->
-                    AcceleratorPreference.entries.firstOrNull { it.name == key }?.let {
-                        controller.setAccelerator(it)
+                    ThinkingEffort.entries.firstOrNull { it.name == key }?.let {
+                        controller.setThinkingEffort(it)
                     }
-                },
-                width = null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                text = stringResource(R.string.ondevice_accel_hint),
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-            )
-
-            TownHairline()
-            SettingsDepthEyebrow(stringResource(R.string.ondevice_context_label))
-            val activeCtx = if (state.config.maxContextTokens >= 4096) "4096" else "2048"
-            TownSegmentedPill(
-                options = listOf("2048" to "2048", "4096" to "4096"),
-                selectedKey = activeCtx,
-                onSelect = { key ->
-                    key.toIntOrNull()?.let { controller.setMaxContextTokens(it) }
                 },
                 width = null,
                 modifier = Modifier.fillMaxWidth(),
@@ -294,12 +280,53 @@ fun OnDeviceSettingsScreen(
                 checked = state.config.enableLocalTools,
                 onCheckedChange = { controller.setLocalToolsEnabled(it) },
             )
+
+            TownHairline()
+            SettingsDepthEyebrow(stringResource(R.string.ondevice_guardrails_eyebrow))
+            SettingsDepthToggleRow(
+                label = stringResource(R.string.ondevice_guard_wifi_label),
+                subtitle = stringResource(R.string.ondevice_guard_wifi_sub),
+                checked = state.config.wifiOnlyDownloads,
+                onCheckedChange = { wifiOnly ->
+                    controller.setDownloadGuards(
+                        wifiOnly = wifiOnly,
+                        pauseOnLowBattery = state.config.pauseOnLowBattery,
+                        pauseOnThermal = state.config.pauseOnThermalThrottling,
+                    )
+                },
+            )
             TownHairline()
             SettingsDepthToggleRow(
-                label = stringResource(R.string.ondevice_thinking_toggle_label),
-                subtitle = stringResource(R.string.ondevice_thinking_toggle_sub),
-                checked = state.config.enableThinking,
-                onCheckedChange = { controller.setThinkingEnabled(it) },
+                label = stringResource(R.string.ondevice_guard_battery_label),
+                subtitle = stringResource(R.string.ondevice_guard_battery_sub),
+                checked = state.config.pauseOnLowBattery,
+                onCheckedChange = { lowBat ->
+                    controller.setDownloadGuards(
+                        wifiOnly = state.config.wifiOnlyDownloads,
+                        pauseOnLowBattery = lowBat,
+                        pauseOnThermal = state.config.pauseOnThermalThrottling,
+                    )
+                },
+            )
+            TownHairline()
+            SettingsDepthToggleRow(
+                label = stringResource(R.string.ondevice_guard_thermal_label),
+                subtitle = stringResource(R.string.ondevice_guard_thermal_sub),
+                checked = state.config.pauseOnThermalThrottling,
+                onCheckedChange = { thermal ->
+                    controller.setDownloadGuards(
+                        wifiOnly = state.config.wifiOnlyDownloads,
+                        pauseOnLowBattery = state.config.pauseOnLowBattery,
+                        pauseOnThermal = thermal,
+                    )
+                },
+            )
+
+            TownHairline()
+            Text(
+                text = stringResource(R.string.ondevice_boundary_note),
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
             )
         }
 
@@ -643,9 +670,52 @@ fun OnDeviceSettingsScreen(
         }
     }
 
+    // 3-part Pre-Download Preflight Sheet
+    preflightTarget?.let { target ->
+        val eval = remember(target.id, state.hardware, state.config) {
+            controller.evaluateDownloadPreflight(target.id)
+        }
+        if (eval != null) {
+            val (result, isMetered) = eval
+            val projection = OnDeviceUiProjections.projectPreflight(
+                result = result,
+                hardware = state.hardware,
+                isMeteredNetwork = isMetered,
+                wifiOnlyEnabled = state.config.wifiOnlyDownloads,
+            )
+            DownloadPreflightSheet(
+                spec = target,
+                preflight = projection,
+                hardwareUfsReadMbPerSec = state.hardware.ufsSequentialReadMbPerSec,
+                interfaceMode = interfaceMode,
+                onConfirmDownload = {
+                    preflightTarget = null
+                    controller.startDownload(target.id)
+                },
+                onDisableWifiGuardAndDownload = {
+                    controller.setDownloadGuards(
+                        wifiOnly = false,
+                        pauseOnLowBattery = state.config.pauseOnLowBattery,
+                        pauseOnThermal = state.config.pauseOnThermalThrottling,
+                    )
+                    preflightTarget = null
+                    controller.startDownload(target.id)
+                },
+                onDismiss = { preflightTarget = null },
+            )
+        } else {
+            preflightTarget = null
+        }
+    }
+
     deleteTarget?.let { target ->
+        val displayTitle = if (interfaceMode == InterfaceMode.SIMPLE) {
+            OnDeviceUiProjections.sanitizeSimpleModelName(target.displayName)
+        } else {
+            target.displayName
+        }
         TownConfirmSheet(
-            title = stringResource(R.string.ondevice_model_delete_title, target.displayName),
+            title = stringResource(R.string.ondevice_model_delete_title, displayTitle),
             body = stringResource(R.string.ondevice_model_delete_body),
             confirmLabel = stringResource(R.string.ondevice_model_delete_confirm),
             destructive = true,
@@ -655,179 +725,6 @@ fun OnDeviceSettingsScreen(
                 deleteTarget = null
             },
         )
-    }
-}
-
-@Composable
-private fun ModelCatalogRow(
-    spec: OnDeviceModelSpec,
-    progress: ModelDownloadProgress,
-    isLoaded: Boolean,
-    isLoading: Boolean,
-    onDownload: () -> Unit,
-    onPause: () -> Unit,
-    onLoad: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    val tierLabelRes = when (spec.tier) {
-        ModelTierBadge.FLAGSHIP_RECOMMENDED -> R.string.ondevice_tier_flagship_rec
-        ModelTierBadge.FAST_FIRST_TEST -> R.string.ondevice_tier_fast_test
-        ModelTierBadge.LIGHTWEIGHT -> R.string.ondevice_tier_lightweight
-        ModelTierBadge.FLAGSHIP_GOOGLE -> R.string.ondevice_tier_flagship_google
-        ModelTierBadge.ULTRA_FAST -> R.string.ondevice_tier_ultra_fast
-        ModelTierBadge.VISION_MULTIMODAL -> R.string.ondevice_tier_vision_multimodal
-        ModelTierBadge.COMING_SOON -> R.string.ondevice_tier_coming_soon
-        ModelTierBadge.IMPORTED -> R.string.ondevice_tier_imported
-    }
-    val tierDot = when (spec.tier) {
-        ModelTierBadge.FLAGSHIP_RECOMMENDED, ModelTierBadge.FLAGSHIP_GOOGLE -> colors.successDot
-        ModelTierBadge.FAST_FIRST_TEST, ModelTierBadge.ULTRA_FAST -> colors.infoDot
-        else -> colors.inkSubtle
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = spec.displayName,
-                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.ondevice_model_meta_fmt,
-                        spec.quantization,
-                        formatByteSize(spec.expectedSizeBytes),
-                        spec.estimatedRamMb,
-                    ),
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                TownBadge(label = stringResource(tierLabelRes), dotColor = tierDot)
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                when (progress.phase) {
-                    DownloadPhase.DOWNLOADED -> {
-                        if (isLoaded) {
-                            TownBadge(
-                                label = stringResource(R.string.ondevice_model_loaded_badge),
-                                dotColor = colors.successDot,
-                            )
-                        } else {
-                            TownCompactButton(
-                                label = stringResource(R.string.ondevice_model_load_btn),
-                                primary = true,
-                                loading = isLoading,
-                                enabled = !isLoading,
-                                fillWidth = false,
-                                onClick = onLoad,
-                            )
-                        }
-                        TownCompactIconButton(
-                            iconRes = R.drawable.ic_town_trash,
-                            contentDescription = stringResource(R.string.ondevice_model_delete_a11y),
-                            tint = colors.inkMuted,
-                            iconSize = 16.dp,
-                            onClick = onDelete,
-                        )
-                    }
-                    DownloadPhase.DOWNLOADING -> {
-                        TownCompactButton(
-                            label = stringResource(R.string.ondevice_model_pause_btn),
-                            fillWidth = false,
-                            onClick = onPause,
-                        )
-                    }
-                    DownloadPhase.PAUSED -> {
-                        TownCompactButton(
-                            label = stringResource(R.string.ondevice_model_resume_btn),
-                            primary = true,
-                            fillWidth = false,
-                            onClick = onDownload,
-                        )
-                        TownCompactIconButton(
-                            iconRes = R.drawable.ic_town_trash,
-                            contentDescription = stringResource(R.string.ondevice_model_delete_a11y),
-                            tint = colors.inkMuted,
-                            iconSize = 16.dp,
-                            onClick = onDelete,
-                        )
-                    }
-                    DownloadPhase.NOT_DOWNLOADED, DownloadPhase.FAILED -> {
-                        TownCompactButton(
-                            label = stringResource(R.string.ondevice_model_download_btn),
-                            fillWidth = false,
-                            onClick = onDownload,
-                        )
-                    }
-                }
-            }
-        }
-
-        if (progress.phase == DownloadPhase.DOWNLOADING) {
-            val frac = progress.fraction
-            if (frac != null) {
-                LinearProgressIndicator(
-                    progress = { frac },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = colors.ink,
-                    trackColor = colors.muted,
-                )
-            } else {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = colors.ink,
-                    trackColor = colors.muted,
-                )
-            }
-            Text(
-                text = stringResource(
-                    R.string.ondevice_download_progress_fmt,
-                    formatByteSize(progress.downloadedBytes),
-                    formatByteSize(progress.totalBytes),
-                    formatByteSize(progress.bytesPerSecond),
-                ),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                color = colors.inkMuted,
-            )
-        } else if (progress.phase == DownloadPhase.PAUSED) {
-            Text(
-                text = stringResource(
-                    R.string.ondevice_download_paused_fmt,
-                    formatByteSize(progress.downloadedBytes),
-                    formatByteSize(progress.totalBytes),
-                ),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                color = colors.warnText,
-            )
-        } else if (progress.phase == DownloadPhase.FAILED && !progress.errorMessage.isNullOrBlank()) {
-            Text(
-                text = progress.errorMessage,
-                style = TownTheme.typography.badge,
-                color = colors.danger,
-            )
-        }
     }
 }
 

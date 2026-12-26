@@ -38,12 +38,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -52,15 +54,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.LocalChatMessage
 import dev.oldwinter.lingerx.ondevice.LocalChatSession
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
+import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
 import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
 import dev.oldwinter.lingerx.ondevice.LocalToolCallEvent
 import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
+import dev.oldwinter.lingerx.ui.components.LocalImageAttachmentBubbleRow
+import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.OnDeviceLiveHudCapsule
+import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
+import dev.oldwinter.lingerx.ui.components.ThinkingDepthCapsuleBar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -73,17 +82,19 @@ import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.VlmAttachmentPreviewStrip
+import dev.oldwinter.lingerx.ui.components.copyPickedImageToLocalCache
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Native on-device streaming chat surface supporting:
- * 1. Built-in LiteRT-LM on-device models (offline, zero network)
- * 2. Local loopback OpenAI-compatible servers (e.g. Termux llama-server)
- * 3. Phone-local Pi Agent (via Termux android-pi-bridge.mjs)
- *
- * Strictly isolated from paired desktop Rooms so both coexist without interference.
+ * Native on-device streaming chat surface (Item 717 Phase 1 Track A):
+ * - Top integrated collapsible Live Performance HUD & 3-stage model load feedback
+ * - Orca-style Thinking Depth Capsule (`Off / Light / Standard / Deep`)
+ * - VLM Image Attachment picker + zero-reload `256 / 512 / 1024` HD OCR resolution switcher
+ * - Mixed image + text message bubbles & strict Simple-mode zero-jargon enforcement
  */
 @Composable
 fun LocalChatScreen(
@@ -92,21 +103,51 @@ fun LocalChatScreen(
     onOpenSettings: () -> Unit,
     returnKeySends: Boolean = false,
     modifier: Modifier = Modifier,
+    interfaceModeOverride: InterfaceMode? = null,
 ) {
     val state by controller.state.collectAsState()
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val modeControls = LocalModes.current
+    val interfaceMode = interfaceModeOverride
+        ?: if (modeControls?.session?.simple == false) InterfaceMode.EXPERT else InterfaceMode.SIMPLE
 
     var draft by rememberSaveable(state.activeSessionId) { mutableStateOf("") }
+    var pendingImages by remember(state.activeSessionId) { mutableStateOf<List<LocalImageAttachment>>(emptyList()) }
+    var imagePickError by remember { mutableStateOf<String?>(null) }
     var showModeSwitcher by remember { mutableStateOf(false) }
     var showSessionsSheet by remember { mutableStateOf(false) }
+
+    val imageCopyErrorText = stringResource(R.string.ondevice_vlm_image_copy_error)
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
             controller.importLocalModel(uri)
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val attachment = copyPickedImageToLocalCache(
+                    context = context,
+                    uri = uri,
+                    maxEdge = state.config.visionResolution,
+                )
+                if (attachment != null) {
+                    imagePickError = null
+                    pendingImages = (pendingImages + attachment).takeLast(4)
+                } else {
+                    imagePickError = imageCopyErrorText
+                }
+            }
         }
     }
 
@@ -124,7 +165,7 @@ fun LocalChatScreen(
         }
     }
 
-    val headerPillLabel = resolveActiveModePillLabel(state)
+    val headerPillLabel = resolveActiveModePillLabel(state, interfaceMode)
     val headerDotColor = when {
         state.config.activeSource == LocalExecutionSource.ON_DEVICE_LITERT && state.loadedModelId != null -> colors.successDot
         state.config.activeSource == LocalExecutionSource.ON_DEVICE_LITERT && state.downloadedModels.isNotEmpty() -> colors.infoDot
@@ -133,13 +174,23 @@ fun LocalChatScreen(
         else -> colors.warn
     }
 
-    val canSend = draft.trim().isNotEmpty() && !state.isGenerating
+    val supportsVision = OnDeviceUiProjections.activeModelSupportsVision(state)
+    val supportsThinking = OnDeviceUiProjections.activeModelSupportsThinking(state)
+    val effectiveThinkingEffort = OnDeviceUiProjections.resolveEffectiveThinkingEffort(state)
+    val canSend = (draft.trim().isNotEmpty() || pendingImages.isNotEmpty()) && !state.isGenerating
 
     fun submitDraft() {
         val trimmed = draft.trim()
-        if (trimmed.isEmpty() || state.isGenerating) return
+        val imagesToSend = pendingImages.map { it.copy(maxEdge = state.config.visionResolution) }
+        if ((trimmed.isEmpty() && imagesToSend.isEmpty()) || state.isGenerating) return
         draft = ""
-        controller.sendMessage(trimmed)
+        pendingImages = emptyList()
+        imagePickError = null
+        controller.sendMessage(
+            rawText = trimmed,
+            images = imagesToSend,
+            thinkingEffortOverride = effectiveThinkingEffort,
+        )
     }
 
     Column(
@@ -243,33 +294,20 @@ fun LocalChatScreen(
 
         TownHairline(color = colors.borderHairline)
 
-        // Loading / error strip
-        if (state.enginePhase == EngineRuntimePhase.LOADING) {
-            val loadingName = state.selectedModel?.displayName.orEmpty()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.muted)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
-                    strokeWidth = 1.8.dp,
-                    color = colors.ink,
-                )
-                Text(
-                    text = stringResource(R.string.ondevice_chat_loading_model_banner, loadingName),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        } else if (!state.engineError.isNullOrBlank()) {
+        // Module 3: Lightweight collapsible Live Performance HUD + staged model load feedback
+        OnDeviceLiveHudCapsule(
+            state = state,
+            interfaceMode = interfaceMode,
+        )
+
+        if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                 TownNoticeBanner(message = state.engineError!!, isError = true)
+            }
+        }
+        if (!imagePickError.isNullOrBlank()) {
+            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                TownNoticeBanner(message = imagePickError!!, isError = true)
             }
         }
 
@@ -283,6 +321,7 @@ fun LocalChatScreen(
                 if (messages.isEmpty()) {
                     LocalChatEmptyState(
                         state = state,
+                        interfaceMode = interfaceMode,
                         onOpenSettings = onOpenSettings,
                         onImportModel = { importLauncher.launch(arrayOf("*/*")) },
                         modifier = Modifier
@@ -300,7 +339,10 @@ fun LocalChatScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(items = messages, key = { it.id }) { msg ->
-                            LocalChatMessageBubble(message = msg)
+                            LocalChatMessageBubble(
+                                message = msg,
+                                interfaceMode = interfaceMode,
+                            )
                         }
                     }
                 }
@@ -309,105 +351,151 @@ fun LocalChatScreen(
 
         TownHairline(color = colors.borderHairline)
 
-        // Floating minimal composer matching Desktop Town style, with Stop button while generating
+        // Module 4: Composer with VLM attachment strip, HD OCR resolution tiers, and Thinking Depth Capsule
         TownReadableContainer {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = adaptive.pageHorizontalPadding, vertical = 10.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = adaptive.pageHorizontalPadding, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = TownTheme.spacing.touchTarget)
-                        .clip(TownTheme.shapes.composer)
-                        .background(colors.muted)
-                        .border(0.5.dp, colors.borderHairline, TownTheme.shapes.composer)
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draft.isEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (state.config.activeSource == LocalExecutionSource.PHONE_PI_AGENT) {
-                                    R.string.ondevice_chat_composer_placeholder_pi
-                                } else {
-                                    R.string.ondevice_chat_composer_placeholder
-                                },
-                            ),
-                            style = TownTheme.typography.body,
-                            color = colors.inkSubtle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        textStyle = TownTheme.typography.body.copy(color = colors.ink),
-                        cursorBrush = SolidColor(colors.focus),
-                        maxLines = 5,
-                        keyboardOptions = KeyboardOptions(
-                            imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
-                                if (canSend) {
-                                    haptics?.tick()
-                                    submitDraft()
-                                }
-                            },
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 11.dp),
+                if (pendingImages.isNotEmpty()) {
+                    VlmAttachmentPreviewStrip(
+                        attachments = pendingImages,
+                        visionResolutionEdge = state.config.visionResolution,
+                        onSelectVisionResolution = { edge ->
+                            controller.setVisionResolution(edge)
+                            pendingImages = pendingImages.map { it.copy(maxEdge = edge) }
+                        },
+                        onRemoveAttachment = { target ->
+                            pendingImages = pendingImages.filterNot { it.path == target.path }
+                        },
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(TownTheme.spacing.touchTarget)
-                        .clip(CircleShape)
-                        .clickable(
-                            enabled = state.isGenerating || canSend,
-                            role = Role.Button,
-                        ) {
-                            haptics?.tick()
-                            if (state.isGenerating) {
-                                controller.stopGeneration()
-                            } else {
-                                submitDraft()
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    state.isGenerating -> colors.danger
-                                    canSend -> colors.ink
-                                    else -> colors.muted
-                                },
-                            ),
-                        contentAlignment = Alignment.Center,
+                if (supportsThinking) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        TownIcon(
-                            resId = if (state.isGenerating) R.drawable.ic_town_close else R.drawable.ic_town_send_up,
-                            contentDescription = stringResource(
-                                if (state.isGenerating) R.string.ondevice_chat_stop_a11y else R.string.chat_send_a11y,
-                            ),
-                            size = 17.dp,
-                            tint = when {
-                                state.isGenerating -> colors.onFill
-                                canSend -> colors.onPrimary
-                                else -> colors.inkSubtle
+                        ThinkingDepthCapsuleBar(
+                            effort = effectiveThinkingEffort,
+                            onSelectEffort = { effort -> controller.setThinkingEffort(effort) },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (supportsVision) {
+                        TownCompactIconButton(
+                            iconRes = R.drawable.ic_town_image,
+                            contentDescription = stringResource(R.string.ondevice_vlm_pick_image_a11y),
+                            tint = if (pendingImages.isNotEmpty()) colors.ink else colors.inkSecondary,
+                            containerColor = colors.muted,
+                            iconSize = 18.dp,
+                            onClick = {
+                                haptics?.tick()
+                                imagePickerLauncher.launch("image/*")
                             },
                         )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clip(TownTheme.shapes.composer)
+                            .background(colors.muted)
+                            .border(0.5.dp, colors.borderHairline, TownTheme.shapes.composer)
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                text = stringResource(
+                                    if (state.config.activeSource == LocalExecutionSource.PHONE_PI_AGENT) {
+                                        R.string.ondevice_chat_composer_placeholder_pi
+                                    } else {
+                                        R.string.ondevice_chat_composer_placeholder
+                                    },
+                                ),
+                                style = TownTheme.typography.body,
+                                color = colors.inkSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = TownTheme.typography.body.copy(color = colors.ink),
+                            cursorBrush = SolidColor(colors.focus),
+                            maxLines = 5,
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (canSend) {
+                                        haptics?.tick()
+                                        submitDraft()
+                                    }
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 11.dp),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = state.isGenerating || canSend,
+                                role = Role.Button,
+                            ) {
+                                haptics?.tick()
+                                if (state.isGenerating) {
+                                    controller.stopGeneration()
+                                } else {
+                                    submitDraft()
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        state.isGenerating -> colors.danger
+                                        canSend -> colors.ink
+                                        else -> colors.muted
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownIcon(
+                                resId = if (state.isGenerating) R.drawable.ic_town_close else R.drawable.ic_town_send_up,
+                                contentDescription = stringResource(
+                                    if (state.isGenerating) R.string.ondevice_chat_stop_a11y else R.string.chat_send_a11y,
+                                ),
+                                size = 17.dp,
+                                tint = when {
+                                    state.isGenerating -> colors.onFill
+                                    canSend -> colors.onPrimary
+                                    else -> colors.inkSubtle
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -417,6 +505,7 @@ fun LocalChatScreen(
     if (showModeSwitcher) {
         ExecutionSourceSwitcherSheet(
             state = state,
+            interfaceMode = interfaceMode,
             onDismiss = { showModeSwitcher = false },
             onSelectSource = { source ->
                 controller.selectExecutionSource(source)
@@ -460,10 +549,18 @@ fun LocalChatScreen(
 }
 
 @Composable
-private fun resolveActiveModePillLabel(state: OnDeviceUiState): String = when (state.config.activeSource) {
+private fun resolveActiveModePillLabel(
+    state: OnDeviceUiState,
+    interfaceMode: InterfaceMode,
+): String = when (state.config.activeSource) {
     LocalExecutionSource.ON_DEVICE_LITERT -> {
         val loaded = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
         when {
+            loaded != null && interfaceMode == InterfaceMode.SIMPLE ->
+                stringResource(
+                    R.string.ondevice_chat_pill_litert_unloaded,
+                    OnDeviceUiProjections.sanitizeSimpleModelName(loaded.displayName),
+                )
             loaded != null -> stringResource(
                 R.string.ondevice_chat_pill_litert_loaded,
                 loaded.displayName,
@@ -471,7 +568,12 @@ private fun resolveActiveModePillLabel(state: OnDeviceUiState): String = when (s
             )
             state.downloadedModels.isNotEmpty() -> {
                 val selected = state.selectedModel ?: state.downloadedModels.first()
-                stringResource(R.string.ondevice_chat_pill_litert_unloaded, selected.displayName)
+                val label = if (interfaceMode == InterfaceMode.SIMPLE) {
+                    OnDeviceUiProjections.sanitizeSimpleModelName(selected.displayName)
+                } else {
+                    selected.displayName
+                }
+                stringResource(R.string.ondevice_chat_pill_litert_unloaded, label)
             }
             else -> stringResource(R.string.ondevice_chat_pill_litert_empty)
         }
@@ -483,6 +585,7 @@ private fun resolveActiveModePillLabel(state: OnDeviceUiState): String = when (s
 @Composable
 private fun LocalChatEmptyState(
     state: OnDeviceUiState,
+    interfaceMode: InterfaceMode,
     onOpenSettings: () -> Unit,
     onImportModel: () -> Unit,
     modifier: Modifier = Modifier,
@@ -553,7 +656,12 @@ private fun LocalChatEmptyState(
                 color = colors.inkSecondary,
             )
 
-            if (state.hardware.totalRamBytes > 0L) {
+            if (interfaceMode == InterfaceMode.SIMPLE) {
+                TownBadge(
+                    label = stringResource(R.string.ondevice_chat_empty_simple_ready_tip),
+                    dotColor = colors.successDot,
+                )
+            } else if (state.hardware.totalRamBytes > 0L) {
                 val chipLabel = state.hardware.socModel.ifBlank { state.hardware.deviceModel }.ifBlank { "Android" }
                 TownBadge(
                     label = stringResource(
@@ -574,7 +682,10 @@ private fun LocalChatEmptyState(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     TownSecondaryButton(
-                        label = stringResource(R.string.ondevice_chat_empty_import_btn),
+                        label = stringResource(
+                            if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_chat_empty_simple_import_btn
+                            else R.string.ondevice_import_btn,
+                        ),
                         loading = state.importingModel,
                         onClick = onImportModel,
                         modifier = Modifier.fillMaxWidth(),
@@ -595,6 +706,7 @@ private fun LocalChatEmptyState(
 @Composable
 private fun LocalChatMessageBubble(
     message: LocalChatMessage,
+    interfaceMode: InterfaceMode,
 ) {
     val colors = TownTheme.colors
     val isUser = message.role == "user"
@@ -668,10 +780,17 @@ private fun LocalChatMessageBubble(
         ) {
             when {
                 isUser -> {
-                    TownMarkdown(
-                        markdown = message.content,
-                        style = TownMarkdownDefaults.own(),
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        if (message.imageAttachments.isNotEmpty()) {
+                            LocalImageAttachmentBubbleRow(attachments = message.imageAttachments)
+                        }
+                        if (message.content.isNotBlank()) {
+                            TownMarkdown(
+                                markdown = message.content,
+                                style = TownMarkdownDefaults.own(),
+                            )
+                        }
+                    }
                 }
                 !message.error.isNullOrBlank() && message.content.isBlank() -> {
                     Text(
@@ -716,8 +835,17 @@ private fun LocalChatMessageBubble(
         }
 
         if (!isUser && message.metrics != null) {
+            val metricsLabel = if (interfaceMode == InterfaceMode.SIMPLE) {
+                if (message.metrics.aborted) {
+                    stringResource(R.string.ondevice_chat_metrics_aborted)
+                } else {
+                    stringResource(R.string.ondevice_chat_metrics_simple_done)
+                }
+            } else {
+                formatMetricsLabel(message.metrics)
+            }
             Text(
-                text = formatMetricsLabel(message.metrics),
+                text = metricsLabel,
                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                 color = colors.inkSubtle,
                 modifier = Modifier.padding(horizontal = 4.dp),
@@ -812,6 +940,7 @@ private fun formatMetricsLabel(metrics: LocalInferenceMetrics): String {
 @Composable
 private fun ExecutionSourceSwitcherSheet(
     state: OnDeviceUiState,
+    interfaceMode: InterfaceMode,
     onDismiss: () -> Unit,
     onSelectSource: (LocalExecutionSource) -> Unit,
     onSelectAndLoadModel: (String) -> Unit,
@@ -894,6 +1023,16 @@ private fun ExecutionSourceSwitcherSheet(
             } else {
                 state.downloadedModels.forEach { model ->
                     val isLoaded = state.loadedModelId == model.id
+                    val displayName = if (interfaceMode == InterfaceMode.SIMPLE) {
+                        OnDeviceUiProjections.sanitizeSimpleModelName(model.displayName)
+                    } else {
+                        model.displayName
+                    }
+                    val subtitle = if (interfaceMode == InterfaceMode.SIMPLE) {
+                        formatByteSize(model.expectedSizeBytes)
+                    } else {
+                        "${model.quantization} · ${formatByteSize(model.expectedSizeBytes)}"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -906,14 +1045,14 @@ private fun ExecutionSourceSwitcherSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = model.displayName,
+                                text = displayName,
                                 style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.Medium),
                                 color = colors.ink,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${model.quantization} · ${formatByteSize(model.expectedSizeBytes)}",
+                                text = subtitle,
                                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                                 color = colors.inkMuted,
                             )

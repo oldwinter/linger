@@ -443,6 +443,23 @@ class OnDeviceController internal constructor(
 
     // --- Model Download, Import, Delete, Load, Unload ---
 
+    /**
+     * Evaluates B2 download pre-flight guardrails (storage headroom, UFS advisory, Wi-Fi/battery/thermal)
+     * without mutating download state so the pre-download UI sheet shares the exact same rules.
+     */
+    fun evaluateDownloadPreflight(modelId: String): Pair<DownloadPreflightResult, Boolean>? {
+        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return null
+        val cfg = _state.value.config
+        val hw = _state.value.hardware
+        val policy = DownloadPreflightPolicy(
+            wifiOnly = cfg.wifiOnlyDownloads,
+            pauseOnLowBattery = cfg.pauseOnLowBattery,
+            pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
+        )
+        val isMetered = isMeteredNetworkProvider()
+        return storage.evaluatePreflight(spec, hw, policy, isMetered) to isMetered
+    }
+
     fun startDownload(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
         if (spec.comingSoon) {
