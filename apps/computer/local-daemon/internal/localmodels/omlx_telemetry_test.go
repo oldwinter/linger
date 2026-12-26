@@ -3,9 +3,11 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,6 +263,9 @@ func TestOMLXTelemetryNestedV085ActivityAndAPIStatusEnrichment(t *testing.T) {
 	if act.OldestActiveSeconds != 0.8 {
 		t.Fatalf("OldestActiveSeconds = %v, want 0.8 (from last_activity_age_seconds, not elapsed_seconds 120)", act.OldestActiveSeconds)
 	}
+	if act.LastActivityAgeSeconds == nil || *act.LastActivityAgeSeconds != 0.8 {
+		t.Fatalf("LastActivityAgeSeconds = %v, want 0.8", act.LastActivityAgeSeconds)
+	}
 	if act.ModelMemoryUsed != 7100000000 || act.MemorySoftBytes != 14495514624 || act.MemoryHardBytes != 15569256448 || act.ModelMemoryMax != 15569256448 || act.MemoryPressureLevel != "normal" {
 		t.Fatalf("unexpected memory pressure fields: %+v", act)
 	}
@@ -356,4 +361,557 @@ func TestOMLXTelemetryNestedV085ActivityAndAPIStatusEnrichment(t *testing.T) {
 	if fallback.LoadedModelCount != 2 || fallback.CustomKernelsAvailable != 5 || fallback.Version != "0.8.5" {
 		t.Fatalf("unexpected fallback /api/status stats: %+v", fallback)
 	}
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func TestDecodeOMLXActivityDistinguishesWallClockAndIdleAge(t *testing.T) {
+	now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+
+	t.Run("nested_wall_clock_only_leaves_idle_age_nil", func(t *testing.T) {
+		payload := `{
+			"active_models": {
+				"models": [{
+					"id": "Qwen3.5-9B-MLX-4bit",
+					"active_requests": 2,
+					"prefilling": [{"elapsed_seconds": 90.0}],
+					"generating": [{"duration_s": 95.5, "generated_tokens": 320}]
+				}],
+				"total_active_requests": 2
+			}
+		}`
+		act, err := decodeOMLXActivity([]byte(payload), now)
+		if err != nil {
+			t.Fatalf("decodeOMLXActivity: %v", err)
+		}
+		if act.OldestActiveSeconds != 95.5 {
+			t.Fatalf("OldestActiveSeconds = %v, want 95.5", act.OldestActiveSeconds)
+		}
+		if act.LastActivityAgeSeconds != nil {
+			t.Fatalf("LastActivityAgeSeconds = %v, want nil when only elapsed_seconds/duration_s present", *act.LastActivityAgeSeconds)
+		}
+		if act.TotalGeneratedTokens != 320 {
+			t.Fatalf("TotalGeneratedTokens = %d, want 320", act.TotalGeneratedTokens)
+		}
+	})
+
+	t.Run("flat_requests_and_top_level_oldest_active_leave_idle_age_nil", func(t *testing.T) {
+		flatPayload := `{
+			"oldest_active_seconds": 80.0,
+			"requests": [{"state": "generating", "elapsed_seconds": 120.0, "generated_tokens": 50}]
+		}`
+		act, err := decodeOMLXActivity([]byte(flatPayload), now)
+		if err != nil {
+			t.Fatalf("decodeOMLXActivity flat: %v", err)
+		}
+		if act.OldestActiveSeconds != 120.0 {
+			t.Fatalf("OldestActiveSeconds = %v, want 120.0", act.OldestActiveSeconds)
+		}
+		if act.LastActivityAgeSeconds != nil {
+			t.Fatalf("LastActivityAgeSeconds = %v, want nil", *act.LastActivityAgeSeconds)
+		}
+	})
+
+	t.Run("top_level_explicit_zero_idle_age_preserved_in_struct_and_json", func(t *testing.T) {
+		payload := `{"active_requests": 1, "generating": 1, "oldest_active_seconds": 120.0, "last_activity_age_seconds": 0.0}`
+		act, err := decodeOMLXActivity([]byte(payload), now)
+		if err != nil {
+			t.Fatalf("decodeOMLXActivity: %v", err)
+		}
+		if act.OldestActiveSeconds != 120.0 {
+			t.Fatalf("OldestActiveSeconds = %v, want 120.0", act.OldestActiveSeconds)
+		}
+		if act.LastActivityAgeSeconds == nil || *act.LastActivityAgeSeconds != 0.0 {
+			t.Fatalf("LastActivityAgeSeconds = %v, want pointer to 0.0", act.LastActivityAgeSeconds)
+		}
+		encoded, err := json.Marshal(act)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"last_activity_age_seconds":0`) {
+			t.Fatalf("marshaled snapshot missing explicit zero last_activity_age_seconds: %s", encoded)
+		}
+	})
+
+	t.Run("negative_idle_age_ignored", func(t *testing.T) {
+		payload := `{
+			"active_models": {
+				"models": [{
+					"id": "Qwen3.5-9B-MLX-4bit",
+					"generating": [{"elapsed_seconds": 90.0, "last_activity_age_seconds": -5.0, "generated_tokens": 100}]
+				}]
+			}
+		}`
+		act, err := decodeOMLXActivity([]byte(payload), now)
+		if err != nil {
+			t.Fatalf("decodeOMLXActivity: %v", err)
+		}
+		if act.LastActivityAgeSeconds != nil {
+			t.Fatalf("LastActivityAgeSeconds = %v, want nil for negative idle age", *act.LastActivityAgeSeconds)
+		}
+	})
+}
+
+func TestOMLXStallDetectorHealthyLongGenerationWallClockOnly(t *testing.T) {
+	now := time.Date(2026, 12, 27, 6, 10, 0, 0, time.UTC)
+	detector := NewOMLXStallDetector(60 * time.Second)
+
+	// Poll 1: request already running for 90s wall-clock without last_activity_age_seconds.
+	// First poll must establish a watermark and never false-kill.
+	stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  90.0,
+		TotalGeneratedTokens: 400,
+	}, now)
+	if stalled || dur != 0 {
+		t.Fatalf("poll 1 = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	// Poll 2 (+5s): temporary 1-poll pause with wall-clock ElapsedSeconds=95.
+	// Elapsed stall duration must stay at 5s and never snap to 95s.
+	now = now.Add(5 * time.Second)
+	stalled, dur = detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  95.0,
+		TotalGeneratedTokens: 400,
+	}, now)
+	if stalled || dur != 5*time.Second {
+		t.Fatalf("poll 2 (1-poll pause) = (%v, %v), want (false, 5s)", stalled, dur)
+	}
+
+	// Poll 3 (+5s): tokens advance -> watermark resets cleanly.
+	now = now.Add(5 * time.Second)
+	stalled, dur = detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  100.0,
+		TotalGeneratedTokens: 440,
+	}, now)
+	if stalled || dur != 0 {
+		t.Fatalf("poll 3 (token progress) = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	// Continue streaming past 180s wall-clock with periodic 1-poll pauses.
+	tokens := uint64(440)
+	wallClock := 100.0
+	for i := range 8 {
+		now = now.Add(10 * time.Second)
+		wallClock += 10.0
+		if i%2 == 1 {
+			tokens += 35
+		}
+		stalled, dur = detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:       1,
+			GeneratingRequests:   1,
+			OldestActiveSeconds:  wallClock,
+			TotalGeneratedTokens: tokens,
+		}, now)
+		if stalled {
+			t.Fatalf("step %d (wallClock=%.0fs, tokens=%d) false-stalled with dur=%v", i, wallClock, tokens, dur)
+		}
+	}
+
+	// End-to-end verification through OMLXTelemetryClient.AssessHealth with
+	// nested oMLX v0.8.5 payload carrying only elapsed_seconds.
+	var srvElapsed atomic.Int64
+	var srvTokens atomic.Uint64
+	srvElapsed.Store(90)
+	srvTokens.Store(500)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/activity":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"active_models": map[string]any{
+					"models": []map[string]any{{
+						"id":              "Qwen3.5-9B-MLX-4bit",
+						"active_requests": 1,
+						"generating": []map[string]any{{
+							"elapsed_seconds":  float64(srvElapsed.Load()),
+							"generated_tokens": srvTokens.Load(),
+						}},
+					}},
+					"total_active_requests": 1,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	clientNow := time.Date(2026, 12, 27, 6, 20, 0, 0, time.UTC)
+	client, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
+		BaseURL:      srv.URL,
+		StallTimeout: 60 * time.Second,
+		Now:          func() time.Time { return clientNow },
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXTelemetryClient: %v", err)
+	}
+	if a := client.AssessHealth(context.Background()); !a.Healthy || a.Stalled {
+		t.Fatalf("AssessHealth poll 1 false-stalled healthy >60s generation: %+v", a)
+	}
+	clientNow = clientNow.Add(5 * time.Second)
+	srvElapsed.Store(95)
+	if a := client.AssessHealth(context.Background()); !a.Healthy || a.Stalled {
+		t.Fatalf("AssessHealth poll 2 (1-poll pause, elapsed=95s) false-stalled: %+v", a)
+	}
+	clientNow = clientNow.Add(5 * time.Second)
+	srvElapsed.Store(100)
+	srvTokens.Store(540)
+	if a := client.AssessHealth(context.Background()); !a.Healthy || a.Stalled {
+		t.Fatalf("AssessHealth poll 3 (tokens advanced) false-stalled: %+v", a)
+	}
+}
+
+func TestOMLXStallDetectorBackToBackTurnRolloverNoIdlePoll(t *testing.T) {
+	now := time.Date(2026, 12, 27, 6, 30, 0, 0, time.UTC)
+	detector := NewOMLXStallDetector(60 * time.Second)
+
+	// Turn 1 generating at 500 tokens.
+	stalled, _ := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  40.0,
+		TotalGeneratedTokens: 500,
+	}, now)
+	if stalled {
+		t.Fatal("turn 1 initial poll must not stall")
+	}
+
+	// Turn 1 completes and Turn 2 starts without an intervening idle poll:
+	// TotalGeneratedTokens drops 500 -> 12 while wall-clock elapsed is 70s.
+	now = now.Add(50 * time.Second)
+	stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  70.0,
+		TotalGeneratedTokens: 12,
+	}, now)
+	if stalled || dur != 0 {
+		t.Fatalf("turn 2 rollover (500 -> 12) = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	// +30s after rollover (80s after turn 1 start): still under 60s since rollover.
+	now = now.Add(30 * time.Second)
+	stalled, dur = detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  100.0,
+		TotalGeneratedTokens: 12,
+	}, now)
+	if stalled || dur != 30*time.Second {
+		t.Fatalf("30s after rollover = (%v, %v), want (false, 30s)", stalled, dur)
+	}
+
+	// Turn 2 advances 12 -> 48 tokens (still below turn 1's old 500 watermark).
+	now = now.Add(10 * time.Second)
+	stalled, dur = detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  110.0,
+		TotalGeneratedTokens: 48,
+	}, now)
+	if stalled || dur != 0 {
+		t.Fatalf("turn 2 token progress (12 -> 48) = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	// Turn 2 now genuinely wedges at 48 tokens for 65s -> must detect stall.
+	now = now.Add(65 * time.Second)
+	stalled, dur = detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  175.0,
+		TotalGeneratedTokens: 48,
+	}, now)
+	if !stalled || dur != 65*time.Second {
+		t.Fatalf("wedged turn 2 = (%v, %v), want (true, 65s)", stalled, dur)
+	}
+}
+
+func TestOMLXStallDetectorPhaseProgressionAndQueueBuildup(t *testing.T) {
+	now := time.Date(2026, 12, 27, 6, 40, 0, 0, time.UTC)
+	detector := NewOMLXStallDetector(30 * time.Second)
+
+	// waiting -> prefilling -> generating advances watermark across long phases.
+	if stalled, _ := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:  1,
+		WaitingRequests: 1,
+	}, now); stalled {
+		t.Fatal("initial waiting poll must not stall")
+	}
+
+	now = now.Add(25 * time.Second)
+	if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:     1,
+		PrefillingRequests: 1,
+	}, now); stalled || dur != 0 {
+		t.Fatalf("waiting -> prefilling = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	now = now.Add(25 * time.Second)
+	if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:     1,
+		GeneratingRequests: 1,
+	}, now); stalled || dur != 0 {
+		t.Fatalf("prefilling -> generating = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	// Now the generating request wedges while additional callers pile into WaitingRequests
+	// and later cancel; queue churn alone must NOT mask the stalled loop.
+	now = now.Add(15 * time.Second)
+	if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:     2,
+		WaitingRequests:    1,
+		GeneratingRequests: 1,
+	}, now); stalled || dur != 15*time.Second {
+		t.Fatalf("queue buildup at +15s = (%v, %v), want (false, 15s)", stalled, dur)
+	}
+
+	now = now.Add(10 * time.Second)
+	if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:     1,
+		WaitingRequests:    0,
+		GeneratingRequests: 1,
+	}, now); stalled || dur != 25*time.Second {
+		t.Fatalf("queue cancel at +25s = (%v, %v), want (false, 25s)", stalled, dur)
+	}
+
+	now = now.Add(10 * time.Second)
+	if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+		ActiveRequests:     3,
+		WaitingRequests:    2,
+		GeneratingRequests: 1,
+	}, now); !stalled || dur != 35*time.Second {
+		t.Fatalf("wedged generating at +35s despite queue churn = (%v, %v), want (true, 35s)", stalled, dur)
+	}
+}
+
+func TestOMLXStallDetectorWedgedWithoutIdleAge(t *testing.T) {
+	now := time.Date(2026, 12, 27, 6, 50, 0, 0, time.UTC)
+	detector := NewOMLXStallDetector(60 * time.Second)
+
+	snap := OMLXActivitySnapshot{
+		ActiveRequests:       1,
+		GeneratingRequests:   1,
+		OldestActiveSeconds:  95.0,
+		CompletedRequests:    7,
+		TotalGeneratedTokens: 256,
+	}
+
+	if stalled, dur := detector.Observe(snap, now); stalled || dur != 0 {
+		t.Fatalf("poll 1 = (%v, %v), want (false, 0)", stalled, dur)
+	}
+
+	now = now.Add(59 * time.Second)
+	snap.OldestActiveSeconds = 154.0
+	if stalled, dur := detector.Observe(snap, now); stalled || dur != 59*time.Second {
+		t.Fatalf("poll 2 (+59s) = (%v, %v), want (false, 59s)", stalled, dur)
+	}
+
+	now = now.Add(1 * time.Second)
+	snap.OldestActiveSeconds = 155.0
+	if stalled, dur := detector.Observe(snap, now); !stalled || dur != 60*time.Second {
+		t.Fatalf("poll 3 (+60s) = (%v, %v), want (true, 60s)", stalled, dur)
+	}
+}
+
+func TestOMLXStallDetectorExplicitIdleAgeAndSanitization(t *testing.T) {
+	now := time.Date(2026, 12, 27, 7, 0, 0, 0, time.UTC)
+
+	t.Run("explicit_idle_age_detects_stall_promptly_on_first_poll", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         1,
+			GeneratingRequests:     1,
+			OldestActiveSeconds:    45.0,
+			LastActivityAgeSeconds: floatPtr(45.0),
+		}, now)
+		if !stalled || dur != 45*time.Second {
+			t.Fatalf("explicit idle age 45s = (%v, %v), want (true, 45s)", stalled, dur)
+		}
+	})
+
+	t.Run("explicit_idle_age_catches_wedged_peer_even_when_other_request_advances", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		if stalled, _ := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         2,
+			GeneratingRequests:     2,
+			TotalGeneratedTokens:   100,
+			LastActivityAgeSeconds: floatPtr(0.5),
+		}, now); stalled {
+			t.Fatal("initial healthy poll must not stall")
+		}
+		stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         2,
+			GeneratingRequests:     2,
+			TotalGeneratedTokens:   150,
+			LastActivityAgeSeconds: floatPtr(35.0),
+		}, now.Add(time.Second))
+		if !stalled || dur != 35*time.Second {
+			t.Fatalf("wedged peer with idle age 35s = (%v, %v), want (true, 35s)", stalled, dur)
+		}
+	})
+
+	t.Run("explicit_low_idle_age_keeps_long_prefill_healthy", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		t0 := now
+		for i := range 4 {
+			stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:         1,
+				PrefillingRequests:     1,
+				OldestActiveSeconds:    float64(i * 25),
+				LastActivityAgeSeconds: floatPtr(0.3),
+			}, t0.Add(time.Duration(i*25)*time.Second))
+			if stalled {
+				t.Fatalf("poll %d with explicit idle age 0.3s false-stalled (dur=%v)", i, dur)
+			}
+		}
+	})
+
+	t.Run("invalid_idle_ages_safely_ignored_and_fall_back_to_monotonic", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			val  float64
+		}{
+			{name: "nan", val: math.NaN()},
+			{name: "pos_inf", val: math.Inf(1)},
+			{name: "neg_inf", val: math.Inf(-1)},
+			{name: "negative", val: -10.0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				detector := NewOMLXStallDetector(30 * time.Second)
+				t0 := now
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:         1,
+					GeneratingRequests:     1,
+					OldestActiveSeconds:    120.0,
+					LastActivityAgeSeconds: floatPtr(tc.val),
+				}, t0)
+				if stalled || dur != 0 {
+					t.Fatalf("invalid idle age %v on poll 1 = (%v, %v), want (false, 0)", tc.val, stalled, dur)
+				}
+				// Monotonic tracking still catches a genuine wedge after stallTimeout.
+				stalled, dur = detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:         1,
+					GeneratingRequests:     1,
+					OldestActiveSeconds:    155.0,
+					LastActivityAgeSeconds: floatPtr(tc.val),
+				}, t0.Add(35*time.Second))
+				if !stalled || dur != 35*time.Second {
+					t.Fatalf("invalid idle age %v after 35s wedge = (%v, %v), want (true, 35s)", tc.val, stalled, dur)
+				}
+			})
+		}
+	})
+
+	t.Run("huge_finite_idle_age_clamps_without_overflow", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         1,
+			GeneratingRequests:     1,
+			LastActivityAgeSeconds: floatPtr(1e30),
+		}, now)
+		if !stalled || dur <= 0 {
+			t.Fatalf("huge finite idle age = (%v, %v), want (true, >0)", stalled, dur)
+		}
+	})
+
+	t.Run("backward_clock_step_clamps_cleanly", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		if stalled, _ := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:     1,
+			GeneratingRequests: 1,
+		}, now); stalled {
+			t.Fatal("poll 1 must not stall")
+		}
+		earlier := now.Add(-10 * time.Minute)
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:     1,
+			GeneratingRequests: 1,
+		}, earlier); stalled || dur != 0 {
+			t.Fatalf("backward clock step = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:     1,
+			GeneratingRequests: 1,
+		}, earlier.Add(31*time.Second)); !stalled || dur != 31*time.Second {
+			t.Fatalf("stall after backward clock re-anchor = (%v, %v), want (true, 31s)", stalled, dur)
+		}
+	})
+	t.Run("zero_value_detector_uses_default_timeout", func(t *testing.T) {
+		var detector OMLXStallDetector
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:      1,
+			GeneratingRequests:  1,
+			OldestActiveSeconds: 120.0,
+		}, now); stalled || dur != 0 {
+			t.Fatalf("zero-value detector poll 1 = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:      1,
+			GeneratingRequests:  1,
+			OldestActiveSeconds: 150.0,
+		}, now.Add(30*time.Second)); stalled || dur != 30*time.Second {
+			t.Fatalf("zero-value detector poll 2 (+30s) = (%v, %v), want (false, 30s)", stalled, dur)
+		}
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:      1,
+			GeneratingRequests:  1,
+			OldestActiveSeconds: 181.0,
+		}, now.Add(61*time.Second)); !stalled || dur != 61*time.Second {
+			t.Fatalf("zero-value detector poll 3 (+61s) = (%v, %v), want (true, 61s)", stalled, dur)
+		}
+	})
+}
+
+func TestOMLXStallDetectorConcurrentRace(t *testing.T) {
+	detector := NewOMLXStallDetector(30 * time.Second)
+	base := time.Date(2026, 12, 27, 7, 30, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 200 {
+				ts := base.Add(time.Duration(i*5) * time.Second)
+				switch (worker + i) % 5 {
+				case 0:
+					detector.Observe(OMLXActivitySnapshot{
+						ActiveRequests:       1,
+						GeneratingRequests:   1,
+						OldestActiveSeconds:  95.0,
+						TotalGeneratedTokens: uint64(i * 10),
+					}, ts)
+				case 1:
+					detector.Observe(OMLXActivitySnapshot{
+						ActiveRequests:         1,
+						GeneratingRequests:     1,
+						OldestActiveSeconds:    95.0,
+						LastActivityAgeSeconds: floatPtr(float64(i % 40)),
+					}, ts)
+				case 2:
+					detector.Observe(OMLXActivitySnapshot{
+						ActiveRequests:         1,
+						PrefillingRequests:     1,
+						LastActivityAgeSeconds: floatPtr(math.NaN()),
+					}, ts)
+				case 3:
+					detector.Observe(OMLXActivitySnapshot{ActiveRequests: 0}, ts)
+				case 4:
+					detector.Reset()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
