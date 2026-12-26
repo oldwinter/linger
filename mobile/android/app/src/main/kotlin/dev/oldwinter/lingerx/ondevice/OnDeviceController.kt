@@ -582,16 +582,21 @@ class OnDeviceController internal constructor(
      * incomplete bundle files on disk, resetting download progress cleanly to idle.
      */
     fun discardDownload(modelId: String) {
-        downloadDispatcher.cancelDownload(modelId)
-        ModelDownloadServiceBus.clear(modelId)
-        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) return
+        val handledByService = runCatching { downloadDispatcher.discardDownload(cleanId) }.getOrDefault(false)
+        if (handledByService) {
+            return
+        }
+        ModelDownloadServiceBus.clear(cleanId)
+        val spec = OnDeviceModelCatalog.findById(cleanId, _state.value.importedModels) ?: return
         scope.launch(ioDispatcher) {
             storage.discardPartialDownload(spec)
             val resetState = storage.currentDownloadState(spec)
             val diskBytes = storage.totalDiskUsageBytes()
             _state.update { st ->
                 st.copy(
-                    downloads = st.downloads + (modelId to resetState),
+                    downloads = st.downloads + (cleanId to resetState),
                     totalModelsDiskBytes = diskBytes,
                 )
             }
