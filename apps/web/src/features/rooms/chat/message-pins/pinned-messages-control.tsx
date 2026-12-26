@@ -34,24 +34,29 @@ import { useMessagePinToggle } from "./use-message-pin-toggle";
 
 type MessagePin = TeamHubMessagePinList["items"][number];
 
-/** The Room header's Pinned button and the newest-first list it opens. */
-export function PinnedMessagesControl({
-  onJump,
-  roomId,
-  roomName,
-  tenantId,
-}: {
+interface PinnedMessagesControlProps {
   onJump: (messageId: string) => void;
   roomId: string;
   roomName: string;
   tenantId: string;
-}) {
+}
+
+/** The panel, filter and scroll position belong to one visit to a Room. */
+export function PinnedMessagesControl(props: PinnedMessagesControlProps) {
+  return <RoomPins key={`${props.tenantId}/${props.roomId}`} {...props} />;
+}
+
+function RoomPins({
+  onJump,
+  roomId,
+  roomName,
+  tenantId,
+}: PinnedMessagesControlProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [openedRoom, setOpenedRoom] = useState<string>();
-  const [openRoomId, setOpenRoomId] = useState<string | null>(null);
-  const open = openRoomId === roomId;
+  const [opened, setOpened] = useState(false);
+  const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { data, isError, isPending, refetch } = useQuery(
@@ -78,13 +83,7 @@ export function PinnedMessagesControl({
   const pins = Array.isArray(data?.items)
     ? data.items.filter((pin): pin is MessagePin => Boolean(pin?.message?.id))
     : [];
-  // The filter is view state for this opening in this Room; closing the panel
-  // or opening another Room starts it over without cascading effect state.
-  const [scopedQuery, setScopedQuery] = useState<{
-    roomId: string;
-    value: string;
-  }>({ roomId, value: "" });
-  const query = open && scopedQuery.roomId === roomId ? scopedQuery.value : "";
+  const [query, setQuery] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef(0);
   const restoreScroll = useRef(false);
@@ -159,8 +158,8 @@ export function PinnedMessagesControl({
         !rootRef.current.contains(event.target) &&
         !panelRef.current?.contains(event.target)
       ) {
-        setOpenRoomId(null);
-        setScopedQuery({ roomId, value: "" });
+        setOpen(false);
+        setQuery("");
         scrollRef.current = 0;
         restoreScroll.current = false;
       }
@@ -174,7 +173,7 @@ export function PinnedMessagesControl({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, roomId]);
+  }, [open]);
   useLayoutEffect(() => {
     if (!restoreScroll.current) return;
     restoreScroll.current = false;
@@ -183,8 +182,8 @@ export function PinnedMessagesControl({
   const filtering = query.trim().length > 0;
   const search = searchPinnedMessages(pins, query);
   function closePanel() {
-    setOpenRoomId(null);
-    setScopedQuery({ roomId, value: "" });
+    setOpen(false);
+    setQuery("");
     scrollRef.current = 0;
     restoreScroll.current = false;
     rootRef.current
@@ -194,14 +193,13 @@ export function PinnedMessagesControl({
   function changeQuery(next: string) {
     // Clearing returns the list the person had scrolled through before.
     if (!next.trim() && filtering) restoreScroll.current = true;
-    setScopedQuery({ roomId, value: next });
+    setQuery(next);
   }
   function rememberScroll(event: UIEvent<HTMLDivElement>) {
     if (!filtering) scrollRef.current = event.currentTarget.scrollTop;
   }
   const pinnedCount = pins.length;
-  if (!open && openedRoom !== roomId && !isPending && !isError && !pins.length)
-    return null;
+  if (!open && !opened && !isPending && !isError && !pins.length) return null;
   return (
     <div className="relative" ref={rootRef}>
       <Button
@@ -210,11 +208,11 @@ export function PinnedMessagesControl({
         aria-label={t(m.pinnedMessages)}
         className="!rounded-lg border-0 text-app-muted"
         onClick={() => {
-          setOpenedRoom(roomId);
-          setScopedQuery({ roomId, value: "" });
+          setOpened(true);
+          setQuery("");
           scrollRef.current = 0;
           restoreScroll.current = false;
-          setOpenRoomId((current) => (current === roomId ? null : roomId));
+          setOpen((current) => !current);
         }}
         size="compactIcon"
         title={
@@ -386,8 +384,8 @@ export function PinnedMessagesControl({
                                 className="justify-start"
                                 onClick={() => {
                                   onJump(pin.message.id);
-                                  setOpenRoomId(null);
-                                  setScopedQuery({ roomId, value: "" });
+                                  setOpen(false);
+                                  setQuery("");
                                 }}
                                 size="compact"
                                 tone="ghost"
