@@ -397,6 +397,7 @@ export function TemplatePicker({
                   aria-label={t(m.removeTemplateAria, { title: item.title })}
                   className="grid size-8 shrink-0 place-items-center rounded-md text-app-muted hover:bg-app-hover hover:text-[var(--app-status-danger-text)] focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid={`custom-template-remove-${item.id}`}
+                  data-voice-risk="never"
                   onClick={() => removeCustomFillInTemplate(item.id)}
                   onMouseDown={(event) => event.preventDefault()}
                   type="button"

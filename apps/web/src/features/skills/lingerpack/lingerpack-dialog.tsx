@@ -365,6 +365,7 @@ export default function LingerPackDialog({
                       <Button
                         aria-expanded={showSampleChecks}
                         data-testid="lingerpack-sample-preview-btn"
+                        data-voice-close={showSampleChecks ? "" : undefined}
                         onClick={() => setShowSampleChecks((prev) => !prev)}
                         size="compact"
                         tone="secondary"
@@ -452,6 +453,7 @@ export default function LingerPackDialog({
 
             <div className="flex items-center justify-end gap-2">
               <Button
+                data-voice-close=""
                 onClick={onClose}
                 size="compact"
                 tone="ghost"
@@ -609,6 +611,7 @@ export default function LingerPackDialog({
 
                 <div className="flex items-center justify-end gap-2">
                   <Button
+                    data-voice-close=""
                     onClick={onClose}
                     size="compact"
                     tone="ghost"
