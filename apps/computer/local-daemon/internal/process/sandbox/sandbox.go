@@ -292,8 +292,10 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		".kube",
 		".docker",
 		".netrc",
+		".git-credentials",
 		".codex",
 		filepath.Join(".config", "magpie"),
+		filepath.Join(".config", "gh", "hosts.yml"),
 		filepath.Join("Library", "Keychains"),
 	}
 	out := make([]string, 0, len(relPaths)+1)

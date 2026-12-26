@@ -62,6 +62,9 @@ func antigravityShapeEnv(env []string) []string {
 		if process.IsLineageEnvKey(name) {
 			continue
 		}
+		if isResidentDynamicGatewayEnv(name) {
+			continue
+		}
 		out = append(out, entry)
 	}
 	return out

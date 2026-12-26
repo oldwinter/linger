@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,8 +128,11 @@ func TestGitGatewayOperationLifecycle(t *testing.T) {
 			}
 			proxy := d.gitGateway.proxy
 			if tc.enabled {
-				if !strings.HasPrefix(profile.Env["GH_TOKEN"], "lx_gitcap_") || profile.Env["GITHUB_API_URL"] != proxy.BaseURL()+"/api" {
+				if profile.Env["GITHUB_API_URL"] != proxy.BaseURL()+"/api" {
 					t.Fatal("provider did not receive the operation capability")
+				}
+				if profile.Env["GH_TOKEN"] != "" {
+					t.Fatal("provider received an unsafe GH_TOKEN")
 				}
 				if tc.terminal != protocol.EventOperationFailed && proxy.ActiveLeaseCount() != 1 {
 					t.Fatal("expected one active lease while provider is running")
@@ -196,7 +200,17 @@ func checkSweepGitDiscovery(t *testing.T, env map[string]string, base string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Authorization", "Bearer "+env["GH_TOKEN"])
+		token := ""
+		for i := 0; i < 16; i++ {
+			if strings.HasPrefix(env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)], "Authorization: Bearer ") {
+				token = strings.TrimPrefix(env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)], "Authorization: Bearer ")
+				break
+			}
+		}
+		if token == "" {
+			t.Fatal("provider did not receive a capability token in git config")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)

@@ -45,6 +45,26 @@ func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
 	}
 }
 
+func TestResidentShapeEnvDropsRotatingGitGatewayCredentials(t *testing.T) {
+	input := []string{
+		"PATH=/usr/bin",
+		"GITHUB_API_URL=http://127.0.0.1:1234/api",
+		"GIT_CONFIG_COUNT=5",
+		"GIT_CONFIG_KEY_0=http.http://127.0.0.1:1234/git/.extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Bearer lx_gitcap_rotating",
+		"GH_TOKEN=lx_gitcap_rotating",
+	}
+	for _, fn := range []func([]string) []string{claudeShapeEnv, antigravityShapeEnv, piShapeEnv} {
+		got := fn(input)
+		if len(got) != 1 || got[0] != "PATH=/usr/bin" {
+			t.Fatalf("resident shape retained rotating gateway env: %v", got)
+		}
+	}
+	if isResidentDynamicGatewayEnv("user.name") {
+		t.Fatal("ordinary git config key treated as rotating gateway env")
+	}
+}
+
 func TestP0ClaudeResidentIgnoresTransientClaudeCodeTmpDir(t *testing.T) {
 	tempBase := t.TempDir()
 	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"a")

@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +25,8 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 		"GIT_ASKPASS":             "/usr/local/bin/askpass",
 		"SSH_ASKPASS":             "/usr/local/bin/ssh-askpass",
 		"GIT_SSH_COMMAND":         "ssh -i ~/.ssh/id_rsa",
+		"NO_PROXY":                "existing.example",
+		"no_proxy":                "lower.example",
 	}
 	applyGitGatewayEnvironment(env, &GitGatewayBinding{
 		GitBaseURL:      "http://127.0.0.1:43210/git/",
@@ -59,8 +63,24 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 			t.Fatalf("sensitive git env key %q was not stripped", stripped)
 		}
 	}
-	if env["GITHUB_API_URL"] != "http://127.0.0.1:43210/api" || env["GH_TOKEN"] != "lx_gitcap_ephemeral123" {
+	if env["GITHUB_API_URL"] != "http://127.0.0.1:43210/api" {
 		t.Fatalf("unexpected API env: %+v", env)
+	}
+	if _, ok := env["GH_TOKEN"]; ok {
+		t.Fatalf("GH_TOKEN must not be injected without a secure gh loopback wrapper")
+	}
+	if env["GIT_CONFIG_GLOBAL"] != "" || env["GIT_CONFIG_NOSYSTEM"] != "1" {
+		t.Fatalf("git config isolation missing: %+v", env)
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(env[key], map[string]string{"NO_PROXY": "existing.example", "no_proxy": "lower.example"}[key]) {
+			t.Fatalf("%s lost existing entries: %q", key, env[key])
+		}
+		for _, loopback := range []string{"127.0.0.1", "localhost", "::1"} {
+			if !strings.Contains(env[key], loopback) {
+				t.Fatalf("%s missing %s: %q", key, loopback, env[key])
+			}
+		}
 	}
 	for k, v := range env {
 		if strings.Contains(v, "HOST_SECRET") {
@@ -148,7 +168,39 @@ func TestExecutorReleasesGitGatewayLeaseOnStartupFailure(t *testing.T) {
 	if released.Load() != 1 {
 		t.Fatalf("GitGateway.Release called %d times, want 1", released.Load())
 	}
-	if captured.Env["GH_TOKEN"] != "lx_gitcap_testlease" {
-		t.Fatalf("expected GH_TOKEN injected in child env, got %q", captured.Env["GH_TOKEN"])
+	if _, ok := captured.Env["GH_TOKEN"]; ok {
+		t.Fatalf("GH_TOKEN must never be injected in child env")
+	}
+}
+
+func TestGitGatewayEnvironmentCannotAuthenticateGhWithCapabilityToken(t *testing.T) {
+	env := map[string]string{
+		"GH_TOKEN":       "host-token",
+		"GITHUB_TOKEN":   "host-token",
+		"GITHUB_API_URL": "https://api.github.com",
+		"PATH":           os.Getenv("PATH"),
+		"NO_PROXY":       "example.test",
+		"no_proxy":       "example.test",
+	}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{
+		GitBaseURL:      "http://127.0.0.1:43210/git",
+		APIBaseURL:      "http://127.0.0.1:43210/api",
+		CapabilityToken: "lx_gitcap_real-gh-check",
+	})
+	if _, ok := env["GH_TOKEN"]; ok {
+		t.Fatal("gateway injected GH_TOKEN, which gh would send to api.github.com")
+	}
+	if _, ok := env["GITHUB_TOKEN"]; ok {
+		t.Fatal("gateway retained GITHUB_TOKEN")
+	}
+	if gh, err := exec.LookPath("gh"); err == nil {
+		// Exercise the installed gh binary with the exact sanitized environment.
+		// --version is local-only and proves no credential is required or
+		// implicitly supplied by this gateway setup.
+		cmd := exec.Command(gh, "--version")
+		cmd.Env = []string{"PATH=" + env["PATH"], "GITHUB_API_URL=" + env["GITHUB_API_URL"], "NO_PROXY=" + env["NO_PROXY"], "no_proxy=" + env["no_proxy"]}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sanitized gh --version failed: %v (%s)", err, output)
+		}
 	}
 }

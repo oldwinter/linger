@@ -1232,7 +1232,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
-	if spec.GitGateway != nil {
+	// DSH has its own strict environment sanitizer and does not support the
+	// GitHub CLI loopback contract. Keep gateway bindings out of its child env.
+	if spec.GitGateway != nil && spec.Provider != "dsh" {
 		if environment == nil {
 			environment = make(map[string]string)
 		}

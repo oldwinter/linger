@@ -209,7 +209,7 @@ func isSafePassportSymbol(s string) bool {
 		c := s[i]
 		isLower := c >= 'a' && c <= 'z'
 		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '_' && c != '-' {
+		if !isLower && !isDigit && c != '_' {
 			return false
 		}
 	}

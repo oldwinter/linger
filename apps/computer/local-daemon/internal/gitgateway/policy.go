@@ -10,7 +10,7 @@ package gitgateway
 import (
 	"fmt"
 	"net/http"
-	"path"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -183,12 +183,10 @@ func (p Policy) CheckAPIRoute(method, rawPath string, readOnlySweep bool) (strin
 	if !p.Enabled {
 		return "", "", &PolicyError{Code: "gateway_disabled", Message: "scoped git gateway is disabled"}
 	}
-	if strings.ContainsAny(rawPath, "\x00\r\n\\") || hasEncodedTraversal(rawPath) {
+	parts, err := decodeSafePathSegments(rawPath)
+	if err != nil {
 		return "", "", &PolicyError{Code: "invalid_api_path", Message: "malformed API path"}
 	}
-	cleaned := path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
-	trimmed := strings.TrimPrefix(cleaned, "/")
-	parts := strings.Split(trimmed, "/")
 	if len(parts) < 3 || parts[0] != "repos" {
 		return "", "", &PolicyError{Code: "api_route_denied", Message: "only /repos/{owner}/{repo}/... routes are permitted"}
 	}
@@ -197,6 +195,10 @@ func (p Policy) CheckAPIRoute(method, rawPath string, readOnlySweep bool) (strin
 		return "", "", err
 	}
 	sub := parts[3:]
+	cleaned := "/repos/" + url.PathEscape(strings.Split(repo, "/")[0]) + "/" + url.PathEscape(strings.Split(repo, "/")[1])
+	for _, segment := range sub {
+		cleaned += "/" + url.PathEscape(segment)
+	}
 	if isHardDeniedAPISubpath(sub) {
 		return "", "", &PolicyError{Code: "api_route_denied", Message: "sensitive repository administrative endpoint is forbidden"}
 	}
@@ -411,12 +413,32 @@ func matchRefPattern(pattern, ref string) bool {
 }
 
 func hasEncodedTraversal(raw string) bool {
-	lower := strings.ToLower(raw)
-	return strings.Contains(lower, "%2f") ||
-		strings.Contains(lower, "%5c") ||
-		strings.Contains(lower, "%2e") ||
-		strings.Contains(lower, "%00") ||
-		strings.Contains(raw, "..")
+	_, err := decodeSafePathSegments(raw)
+	return err != nil
+}
+
+// decodeSafePathSegments decodes each URL path segment independently. An
+// encoded slash remains part of that segment, which is required for GitHub's
+// compare/{base}...{head} route and branch names containing '/'. Traversal is
+// rejected only for actual dot path segments rather than by substring.
+func decodeSafePathSegments(raw string) ([]string, error) {
+	trimmed := strings.TrimPrefix(raw, "/")
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty path")
+	}
+	encoded := strings.Split(trimmed, "/")
+	parts := make([]string, 0, len(encoded))
+	for _, segment := range encoded {
+		if segment == "" {
+			continue
+		}
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "\x00\r\n\\") {
+			return nil, fmt.Errorf("unsafe path segment")
+		}
+		parts = append(parts, decoded)
+	}
+	return parts, nil
 }
 
 func isDigits(s string) bool {

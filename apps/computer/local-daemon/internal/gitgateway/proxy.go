@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
@@ -27,7 +28,6 @@ const (
 	capabilityTokenRandBytes = 32
 	maxActiveLeases          = 2048
 	maxAPIWriteBodyBytes     = 1 << 20 // 1 MiB
-	defaultUpstreamTimeout   = 60 * time.Second
 )
 
 var (
@@ -135,7 +135,7 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	transport := opts.Transport
 	if transport == nil {
 		transport = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil,
 			DialContext:           netaddr.DialContext(netaddr.PolicyPublicOnly, 15*time.Second),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          16,
@@ -143,6 +143,9 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 		}
+	}
+	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		airgap.RegisterTransport(closer)
 	}
 
 	logger := opts.Logger
@@ -167,7 +170,6 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	}
 	p.client = &http.Client{
 		Transport: transport,
-		Timeout:   defaultUpstreamTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -364,6 +366,10 @@ func extractPresentedCapabilityToken(r *http.Request) string {
 }
 
 func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if airgap.Enabled() {
+		writeJSONError(w, http.StatusForbidden, "airgap_blocked", "air-gapped mode blocks the git gateway")
+		return
+	}
 	lease, policy, ok := p.authenticateRequest(r)
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or revoked git gateway capability token")
@@ -496,15 +502,26 @@ func (p *Proxy) handleGitHubAPI(w http.ResponseWriter, r *http.Request, lease ac
 }
 
 func validateCreatePRBody(body []byte, repo string, policy Policy) error {
-	var payload struct {
-		Head string `json:"head"`
-		Base string `json:"base"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := rejectCaseInsensitiveDuplicateJSONKeys(body); err != nil {
 		return &PolicyError{Code: "invalid_pr_payload", Message: "malformed pull request JSON payload"}
 	}
-	head := strings.TrimSpace(payload.Head)
-	base := strings.TrimSpace(payload.Base)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return &PolicyError{Code: "invalid_pr_payload", Message: "malformed pull request JSON payload"}
+	}
+	var head, base string
+	if raw, ok := fields["head"]; ok {
+		if err := json.Unmarshal(raw, &head); err != nil {
+			return &PolicyError{Code: "invalid_pr_payload", Message: "pull request head and base must be strings"}
+		}
+	}
+	if raw, ok := fields["base"]; ok {
+		if err := json.Unmarshal(raw, &base); err != nil {
+			return &PolicyError{Code: "invalid_pr_payload", Message: "pull request head and base must be strings"}
+		}
+	}
+	head = strings.TrimSpace(head)
+	base = strings.TrimSpace(base)
 	if head == "" || base == "" {
 		return &PolicyError{Code: "invalid_pr_payload", Message: "pull request head and base are required"}
 	}
@@ -544,6 +561,69 @@ func validateCreatePRBody(body []byte, repo string, policy Policy) error {
 	return nil
 }
 
+// rejectCaseInsensitiveDuplicateJSONKeys prevents encoding/json's
+// case-insensitive struct field matching from letting a duplicate key choose
+// an unexpected policy value.
+func rejectCaseInsensitiveDuplicateJSONKeys(body []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var scan func() error
+	scan = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := make(map[string]struct{})
+			for dec.More() {
+				key, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := key.(string)
+				if !ok {
+					return errors.New("object key is not a string")
+				}
+				lower := strings.ToLower(name)
+				if _, exists := seen[lower]; exists {
+					return fmt.Errorf("duplicate JSON key %q", name)
+				}
+				seen[lower] = struct{}{}
+				if err := scan(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case '[':
+			for dec.More() {
+				if err := scan(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		default:
+			return nil
+		}
+	}
+	if err := scan(); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
+
 func (p *Proxy) forwardUpstream(
 	w http.ResponseWriter,
 	orig *http.Request,
@@ -569,7 +649,19 @@ func (p *Proxy) forwardUpstream(
 
 	target := *upstreamBase
 	target.Path = strings.TrimSuffix(upstreamBase.Path, "/") + upstreamPath
+	// upstreamPath was validated from EscapedPath. Preserve its escapes when
+	// constructing the request URL so %20 and UTF-8 are not encoded twice.
+	target.RawPath = target.Path
+	if decoded, err := url.PathUnescape(target.Path); err == nil {
+		target.Path = decoded
+	} else {
+		target.RawPath = ""
+	}
 	target.RawQuery = rawQuery
+	if airgap.Enabled() {
+		writeJSONError(w, http.StatusForbidden, "airgap_blocked", "air-gapped mode blocks the git gateway")
+		return
+	}
 
 	var bodyReader io.Reader
 	if len(bodyBytes) > 0 {
@@ -609,16 +701,25 @@ func (p *Proxy) forwardUpstream(
 	defer resp.Body.Close()
 
 	copySafeResponseHeaders(w.Header(), resp.Header, realToken)
+	if resp.StatusCode >= 400 && realToken != "" {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	if realToken == "" {
-		_, _ = io.Copy(w, resp.Body)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			p.logger.Warn("gitgateway.response_copy_error", "error", ScrubToken(err.Error(), realToken))
+		}
 	} else if resp.StatusCode >= 400 {
 		// Scrub accidental upstream error echoes before writing back to child.
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		_, _ = io.WriteString(w, ScrubToken(string(errBody), realToken))
+		if _, err := io.WriteString(w, ScrubToken(string(errBody), realToken)); err != nil {
+			p.logger.Warn("gitgateway.response_copy_error", "error", ScrubToken(err.Error(), realToken))
+		}
 	} else {
-		_, _ = io.Copy(w, resp.Body)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			p.logger.Warn("gitgateway.response_copy_error", "error", ScrubToken(err.Error(), realToken))
+		}
 	}
 
 	p.logger.Info("gitgateway.request_proxied",

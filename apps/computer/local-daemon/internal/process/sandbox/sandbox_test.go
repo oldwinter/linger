@@ -150,7 +150,7 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	for _, p := range sensitive {
 		found[p] = true
 	}
-	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".codex", filepath.Join(".config", "magpie"), filepath.Join("Library", "Keychains")} {
+	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".git-credentials", ".codex", filepath.Join(".config", "magpie"), filepath.Join(".config", "gh", "hosts.yml"), filepath.Join("Library", "Keychains")} {
 		if !found[filepath.Join(home, required)] {
 			t.Fatalf("DefaultSensitivePaths missing %s: %v", required, sensitive)
 		}
@@ -176,7 +176,7 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	// Unsafe XDG_CONFIG_HOME values must be ignored.
 	for _, bad := range []string{"relative/path", xdgDir + "/../escape", "/tmp/bad\nxdg", "/"} {
 		got := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": bad})
-		if len(got) != 9 {
+		if len(got) != 11 {
 			t.Fatalf("expected invalid XDG_CONFIG_HOME %q to be ignored, got %v", bad, got)
 		}
 	}

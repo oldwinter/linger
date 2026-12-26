@@ -235,7 +235,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			gwFailureCode, err = d.bindExternalGatewayForOperation(&spec)
 			if err != nil {
 				failureCode = gwFailureCode
-			} else if spec.OperationKind == "run.start" {
+			} else if spec.OperationKind == "run.start" && spec.Provider != "dsh" {
 				spec.GitGateway, err = d.gitGateway.BindOperation(command.OperationID, command.AgentID, readOnlySweep)
 				if err != nil {
 					publicDetail = "Could not prepare the scoped Git gateway."

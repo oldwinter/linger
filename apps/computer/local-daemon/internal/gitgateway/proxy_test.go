@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const testRealPAT = "github_pat_SUPER_SECRET_HOST_CREDENTIAL_999999"
@@ -340,7 +342,10 @@ func TestGitGatewayPolicyAndProxyEnforcement(t *testing.T) {
 	t.Run("real_pat_never_echoed_in_response_headers_body_or_logs", func(t *testing.T) {
 		resp := doReq(http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/pulls/999", lease.CapabilityToken, nil, "")
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatalf("reading scrubbed upstream error body: %v", readErr)
+		}
 		if resp.Header.Get("Set-Cookie") != "" || resp.Header.Get("WWW-Authenticate") != "" {
 			t.Fatalf("sensitive response headers not stripped: %+v", resp.Header)
 		}
@@ -376,6 +381,137 @@ func TestDefaultPolicyIsFailClosed(t *testing.T) {
 	defer proxy.Close()
 	if _, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-disabled"}); !errors.Is(err, ErrPolicyDisabled) {
 		t.Fatalf("MintLease on disabled policy = %v, want ErrPolicyDisabled", err)
+	}
+}
+
+func TestValidateCreatePRBodyRejectsCaseVariantDuplicateKeys(t *testing.T) {
+	policy := Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}, AllowPRCreate: true}.Normalized()
+	for _, body := range []string{
+		`{"head":"attacker-org:feat/evil","Head":"oldwinter:feat/clean","base":"main"}`,
+		`{"head":"main","Head":"oldwinter:feat/clean","base":"main"}`,
+	} {
+		if err := validateCreatePRBody([]byte(body), "oldwinter/linger", policy); err == nil {
+			t.Fatalf("case-variant duplicate was accepted: %s", body)
+		}
+	}
+}
+
+func TestCheckAPIRouteNormalizesGitSuffixAndEncodedSegments(t *testing.T) {
+	policy := Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}, AllowPRCreate: true}.Normalized()
+	repo, clean, err := policy.CheckAPIRoute(http.MethodPost, "/repos/oldwinter/linger.git/pulls", false)
+	if err != nil || repo != "oldwinter/linger" || clean != "/repos/oldwinter/linger/pulls" {
+		t.Fatalf(".git route normalization = %q %q %v", repo, clean, err)
+	}
+	_, clean, err = policy.CheckAPIRoute(http.MethodGet, "/repos/oldwinter/linger/compare/main...feat%2Fpassport", false)
+	if err != nil || clean != "/repos/oldwinter/linger/compare/main...feat%2Fpassport" {
+		t.Fatalf("encoded compare branch normalization = %q %v", clean, err)
+	}
+}
+
+func TestNewProxyDefaultsToDirectPublicOnlyTransport(t *testing.T) {
+	proxy, err := NewProxy(ProxyOptions{Policy: Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	transport, ok := proxy.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", proxy.client.Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("default GitHub transport inherited an environment proxy")
+	}
+}
+
+func TestProxyPreservesEscapedSpaceAndUTF8Path(t *testing.T) {
+	var escapedPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		escapedPath = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource("fixture-token"),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL + "/api",
+		GitUpstreamBaseURL: upstream.URL + "/git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "path-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if escapedPath != "/api/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD" {
+		t.Fatalf("upstream escaped path = %q", escapedPath)
+	}
+}
+
+func TestProxyRejectsExistingLeaseWhenAirgapEnabled(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource("fixture-token"),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL,
+		GitUpstreamBaseURL: upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "airgap-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	_, _ = airgap.SetEnabled(false, "gitgateway-test", false)
+	defer airgap.SetEnabled(false, "gitgateway-test-cleanup", false)
+	req, _ := http.NewRequest(http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/pulls", nil)
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial request status = %d", resp.StatusCode)
+	}
+	if _, err := airgap.SetEnabled(true, "gitgateway-test", false); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("airgap request status = %d, want 403", resp.StatusCode)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("airgap request reached upstream, hits = %d", hits.Load())
 	}
 }
 
@@ -430,6 +566,17 @@ func TestSecurityAuditHardeningPRPathNormalizationEncodingAndPackBomb(t *testing
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
 		t.Fatalf("H-01 double-slash /pulls// bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
+	}
+	// H-01a2: A .git repository suffix must normalize before PR interception.
+	req, _ = http.NewRequest(http.MethodPost, lease.APIBaseURL+"/repos/oldwinter/linger.git/pulls", bytes.NewReader([]byte(`{"title":"bypass","head":"main","base":"main"}`)))
+	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || upstreamHits.Load() != 0 {
+		t.Fatalf("H-01 .git PR route bypassed policy! status=%d hits=%d", resp.StatusCode, upstreamHits.Load())
 	}
 
 	// H-01b: Cross-owner fork PR head rejected with 0 upstream hits.

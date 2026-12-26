@@ -62,6 +62,10 @@ var dshBlockedSecretEnvKeys = map[string]struct{}{
 	"GIT_SSH_COMMAND":       {},
 	"GIT_CONFIG_PARAMETERS": {},
 	"GIT_CONFIG_COUNT":      {},
+	"GIT_CONFIG_GLOBAL":     {},
+	"GIT_CONFIG_SYSTEM":     {},
+	"GIT_CONFIG_NOSYSTEM":   {},
+	"GITHUB_API_URL":        {},
 }
 
 func isDSHBlockedSecretEnvKey(key, val string) bool {

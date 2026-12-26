@@ -121,3 +121,16 @@ func TestSanitizePassportBlocksHostPathsAndInvalidRepos(t *testing.T) {
 		t.Fatalf("unexpected git_gateway_repos: %v", got.GitGatewayRepos)
 	}
 }
+
+func TestSanitizePassportSymbolsMatchSchema(t *testing.T) {
+	got := SanitizePassport(Passport{
+		WritableScopeLabels: []string{"valid_label", "has-dash", "9bad", "UPPER", "also.valid"},
+		DeniedCategories:    []string{"safe_category", "bad-value"},
+	})
+	if len(got.WritableScopeLabels) != 1 || got.WritableScopeLabels[0] != "valid_label" {
+		t.Fatalf("sanitized writable symbols = %v, want only schema-safe symbol", got.WritableScopeLabels)
+	}
+	if len(got.DeniedCategories) != 1 || got.DeniedCategories[0] != "safe_category" {
+		t.Fatalf("sanitized denied symbols = %v, want only schema-safe symbol", got.DeniedCategories)
+	}
+}

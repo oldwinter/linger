@@ -31,6 +31,14 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 	if env == nil || binding == nil {
 		return
 	}
+	preservedConfig := preservedGitConfigEntries(env)
+	// Clear ambient credential and config injection before validating the
+	// binding. This also covers malformed/expired bindings on early return.
+	deleteCaseInsensitiveKeys(env,
+		"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_API_URL", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+	deleteIndexedGitConfigEnvironment(env)
 	gitBase := strings.TrimRight(strings.TrimSpace(binding.GitBaseURL), "/")
 	apiBase := strings.TrimRight(strings.TrimSpace(binding.APIBaseURL), "/")
 	capToken := strings.TrimSpace(binding.CapabilityToken)
@@ -40,8 +48,6 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 
 	// Preserve harmless caller config entries, but never carry ambient Git
 	// config that can expose host credentials or read another config file.
-	preservedConfig := preservedGitConfigEntries(env)
-
 	// Never let host real tokens or interactive/SSH credential hooks remain in
 	// child_env when routing through the scoped loopback gateway.
 	deleteCaseInsensitiveKeys(
@@ -60,6 +66,9 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		"SSH_AUTH_SOCK",
 		"GIT_CONFIG_COUNT",
 		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_NOSYSTEM",
 	)
 	deleteIndexedGitConfigEnvironment(env)
 	env["GIT_TERMINAL_PROMPT"] = "0"
@@ -82,11 +91,38 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)] = item.value
 	}
 	env["GIT_CONFIG_COUNT"] = strconv.Itoa(len(preservedConfig) + len(entries))
+	env["GIT_CONFIG_GLOBAL"] = ""
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
 
 	if apiBase != "" {
 		env["GITHUB_API_URL"] = apiBase
-		env["GH_TOKEN"] = capToken
 	}
+	appendLoopbackNoProxy(env, "NO_PROXY")
+	appendLoopbackNoProxy(env, "no_proxy")
+}
+
+func appendLoopbackNoProxy(env map[string]string, key string) {
+	current := strings.TrimSpace(env[key])
+	if _, present := env[key]; !present {
+		current = strings.TrimSpace(lookupEnvCaseInsensitive(env, key))
+	}
+	parts := make([]string, 0, 4)
+	if current != "" {
+		parts = append(parts, current)
+	}
+	for _, loopback := range []string{"127.0.0.1", "localhost", "::1"} {
+		found := false
+		for _, existing := range strings.Split(current, ",") {
+			if strings.EqualFold(strings.TrimSpace(existing), loopback) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			parts = append(parts, loopback)
+		}
+	}
+	env[key] = strings.Join(parts, ",")
 }
 
 const maxPreservedGitConfigEntries = 1024
@@ -113,11 +149,11 @@ func preservedGitConfigEntries(env map[string]string) []struct{ key, value strin
 
 func sensitiveGitConfigKey(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
-	if strings.HasPrefix(normalized, "http.") || strings.HasPrefix(normalized, "credential.") || strings.HasPrefix(normalized, "include.") {
+	if strings.HasPrefix(normalized, "http.") || strings.HasPrefix(normalized, "credential.") || strings.HasPrefix(normalized, "include.") || strings.HasPrefix(normalized, "includeif.") {
 		return true
 	}
 	if strings.HasPrefix(normalized, "remote.") &&
-		(strings.HasSuffix(normalized, ".url") || strings.HasSuffix(normalized, ".pushurl")) {
+		(strings.HasSuffix(normalized, ".url") || strings.HasSuffix(normalized, ".pushurl") || strings.HasSuffix(normalized, ".proxy")) {
 		return true
 	}
 	if strings.HasPrefix(normalized, "url.") &&
