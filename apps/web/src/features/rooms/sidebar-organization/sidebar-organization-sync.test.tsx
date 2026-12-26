@@ -685,4 +685,85 @@ describe("sidebar-organization-sync", () => {
     ).toBeVisible();
     expect(getCount).toBeGreaterThanOrEqual(2);
   });
+
+  it("drops null and malformed custom_sections entries in fromWireSidebarOrganization", () => {
+    const raw = {
+      collapsed_sections: null,
+      custom_sections: [
+        null,
+        undefined,
+        "broken",
+        42,
+        [],
+        { id: "missing-name" },
+        { name: "missing-id" },
+        { id: "s1", name: "Group A", room_ids: ["room-all", null, 123] },
+        { id: "s2", name: "Group B", room_ids: null },
+      ],
+      manual_order: null,
+      pinned_order: null,
+      sort_mode: "future_sort_v9",
+    } as unknown as Parameters<typeof fromWireSidebarOrganization>[0];
+
+    expect(fromWireSidebarOrganization(raw)).toEqual({
+      collapsedSections: {},
+      customSections: [
+        { id: "s1", name: "Group A", roomIds: ["room-all"] },
+        { id: "s2", name: "Group B", roomIds: [] },
+      ],
+      manualOrder: [],
+      pinnedOrder: [],
+      sortMode: "default",
+    });
+  });
+
+  it("hydrates valid custom sections without throwing when cloud payload contains null section entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/sidebar-organization",
+      () => ({
+        organization: {
+          collapsed_sections: null,
+          custom_sections: [
+            null,
+            {
+              id: "s1",
+              name: "Group A",
+              room_ids: ["room-all"],
+            },
+          ],
+          manual_order: null,
+          pinned_order: null,
+          sort_mode: "future_sort_v9",
+        },
+        updated_at: "2026-12-26T00:00:00Z",
+      }),
+    );
+
+    render(
+      <SyncHarness
+        accountId="acc-null-section"
+        client={runtime.client}
+        tenantId="tenant-a"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(readDisplayedOrg().customSections).toEqual([
+        { id: "s1", name: "Group A", roomIds: ["room-all"] },
+      ]);
+    });
+
+    expect(readDisplayedOrg()).toEqual({
+      collapsedSections: {},
+      customSections: [{ id: "s1", name: "Group A", roomIds: ["room-all"] }],
+      manualOrder: [],
+      pinnedOrder: [],
+      sortMode: "default",
+    });
+    expect(readRoomSidebarOrganization("acc-null-section")).toEqual(
+      readDisplayedOrg(),
+    );
+  });
 });

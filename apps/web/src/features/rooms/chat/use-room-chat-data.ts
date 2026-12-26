@@ -76,7 +76,9 @@ export function useRoomChatData() {
             const page = await queryClient
               .fetchQuery(roomDocumentsQueryOptions(client, tenantId, roomId))
               .catch(() => undefined);
-            const document = page?.items.find((item) => item.id === documentId);
+            const document = Array.isArray(page?.items)
+              ? page.items.find((item) => item?.id === documentId)
+              : undefined;
             if (!document) return false;
             openDocument({
               documentId,
@@ -102,8 +104,10 @@ export function useRoomChatData() {
   const { data: room } = useSuspenseQuery(
     roomQueryOptions(client, tenantId, roomId),
   );
-  const linkedInTimeline = messages.data.pages.some((page) =>
-    page.items.some((message) => message.id === linkedMessageId),
+  const linkedInTimeline = messages.data.pages.some(
+    (page) =>
+      Array.isArray(page?.items) &&
+      page.items.some((message) => message?.id === linkedMessageId),
   );
   const linkedMessage = useQuery({
     ...roomMessageQueryOptions(client, tenantId, roomId, linkedMessageId ?? ""),
@@ -140,7 +144,9 @@ export function useRoomChatData() {
     roomId,
     client,
     draftDocumentIds,
-    roomDocuments: roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
+    roomDocuments: Array.isArray(roomDocuments.data?.items)
+      ? roomDocuments.data.items
+      : EMPTY_ROOM_DOCUMENTS,
     tenantId,
   });
   const skillManifests = useQuery({
@@ -158,7 +164,9 @@ export function useRoomChatData() {
   const { data: tenantActors } = useQuery(
     tenantActorsQueryOptions(client, tenantId),
   );
-  const actorItems = tenantActors?.items ?? EMPTY_TENANT_ACTORS;
+  const actorItems = Array.isArray(tenantActors?.items)
+    ? tenantActors.items
+    : EMPTY_TENANT_ACTORS;
   return {
     actorItems,
     client,
