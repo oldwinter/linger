@@ -150,10 +150,11 @@ import {
 import { applySearchTermHighlight } from "./search-term-highlight";
 import {
   isDecisionCardSettled,
+  supportsApprovalRerequest,
   useEffectiveDecisionCard,
 } from "../cards/card-lifecycle";
 import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
-import { settledCardNotice } from "../cards/settled-card-notice";
+import { timelineCardNotice } from "../cards/settled-card-notice";
 import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import { SettledCardReceipt } from "../cards/card-receipt";
 import type { PendingMessageFailure } from "./pending-message-failure";
@@ -332,7 +333,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   if (card) {
     return (
       <CardSettlementTransition
-        notice={settledCardNotice(card, props.currentActorId)}
+        notice={timelineCardNotice(card, props.currentActorId)}
         props={props}
       />
     );
@@ -353,7 +354,7 @@ function CardSettlementTransition({
   notice,
   props,
 }: {
-  notice: ReturnType<typeof settledCardNotice>;
+  notice: ReturnType<typeof timelineCardNotice>;
   props: MessageRowProps;
 }) {
   const reduceMotion = usePrefersReducedMotion();
@@ -581,13 +582,7 @@ function ConversationMessageRow({
     displayCard?.status === "expired" &&
     Boolean(currentActorId) &&
     currentActorId === displayCard.decision_owner?.id &&
-    [
-      "connector_write",
-      "runtime_permission",
-      "cli_action_confirmation",
-      "room_creation",
-      "agent_change",
-    ].includes(displayCard.kind);
+    supportsApprovalRerequest(displayCard);
   const settled =
     displayCard && isDecisionCardSettled(displayCard) && !canRequestAgain;
   const [initiallySettled] = useState(Boolean(settled));

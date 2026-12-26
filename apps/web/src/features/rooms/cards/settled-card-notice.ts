@@ -26,3 +26,12 @@ export function settledCardNotice(
   if (runningStatuses.has(card.status) && !finishedApproval) return null;
   return { card, viewerId };
 }
+
+/** Keep the same expandable receipt or approval view when TeamHub confirms
+ * local expiry. The compact activity popover still uses the plain notice. */
+export function timelineCardNotice(
+  card: TeamHubMessageCard,
+  viewerId: string | undefined,
+): CardNotice | null {
+  return card.status === "expired" ? null : settledCardNotice(card, viewerId);
+}
