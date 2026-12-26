@@ -1297,3 +1297,74 @@ describe("soul-growth-lingerx exports sanity", () => {
     expect(renderTraitsMarkdown(parseTraitsMarkdown(""))).toBe("");
   });
 });
+
+describe("reflection lifecycle", () => {
+  it("persists the first habit after a note without a trailing newline", async () => {
+    const storageDir = await makeTempDir();
+    const store = new SoulGrowthStore(storageDir);
+    const dir = store.tenantDir(DEFAULT_TENANT_ID);
+    await mkdir(dir, { recursive: true });
+    const file = path.join(dir, "writer.md");
+    await writeFile(file, "# Personal notes");
+    await store.applyReflectionTrait(DEFAULT_TENANT_ID, "writer", {
+      date: "2026-12-25",
+      trait: "Uses short summaries",
+    });
+    expect(
+      (await store.readTraitsDocument(DEFAULT_TENANT_ID, "writer")).traits.map(
+        (t) => t.text,
+      ),
+    ).toEqual(["Uses short summaries"]);
+    expect(await readFile(file, "utf8")).toMatch(
+      /^# Personal notes\n\n## Evolved Traits/u,
+    );
+  });
+
+  it("reserves a scheduled scan immediately and lets a failed call retry its unread messages only once", async () => {
+    const storageDir = await makeTempDir();
+    const now = Date.now();
+    const { modelCall, calls } = makeMockModelCall(async () => {
+      if (calls.length === 1) throw new Error("temporarily offline");
+      return {
+        model: "mock",
+        output: { trait: "Leads with the main takeaway", replaces: null },
+      };
+    });
+    const service = new SoulGrowthService({
+      storageDir,
+      modelCall,
+      logger: silentLogger,
+      now: () => now,
+    });
+    await seedDirectMessages(
+      service,
+      DEFAULT_TENANT_ID,
+      "writer",
+      12,
+      now - 7200000,
+    );
+    const [first, second] = await Promise.all([
+      service.runScheduledTick(),
+      service.runScheduledTick(),
+    ]);
+    expect(first.status).toBe("failed");
+    expect(second.status).toBe("busy");
+    expect(
+      (await service.getStatus(DEFAULT_TENANT_ID, "writer"))
+        .pendingDirectMessages,
+    ).toBe(12);
+    const results = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        service.runNow(DEFAULT_TENANT_ID, "writer"),
+      ),
+    );
+    expect(results.map((r) => r.outcome)).toEqual([
+      "added",
+      "insufficient_messages",
+      "insufficient_messages",
+    ]);
+    expect(calls).toHaveLength(2);
+    expect(results[2]?.status.state.error).toBeUndefined();
+    expect(results[2]?.status.pendingDirectMessages).toBe(0);
+  });
+});

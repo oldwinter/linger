@@ -347,3 +347,65 @@ describe("SoulGrowthCard", () => {
     expect(await screen.findByText(zhEntries.reflectNowAction)).toBeVisible();
   });
 });
+
+it("keeps late reflection replies and retry feedback on the initiating assistant", async () => {
+  const cache = new QueryClient();
+  const first = makeStatus({
+    agentId: "alpha",
+    traits: [
+      { id: "one", locked: false, text: "Alpha habit", date: "2026-12-25" },
+    ],
+  });
+  type Reply = Awaited<ReturnType<DesktopSoulGrowthBridge["runNow"]>>;
+  let resolveLate!: (result: Reply) => void;
+  const late = new Promise<Reply>((resolve) => {
+    resolveLate = resolve;
+  });
+  const runNow = vi
+    .fn<DesktopSoulGrowthBridge["runNow"]>()
+    .mockReturnValueOnce(late)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({
+      outcome: "unchanged",
+      status: makeStatus({ agentId: "beta" }),
+    });
+  setDesktopBridge({
+    getStatus: async ({ agentId }) => makeStatus({ agentId }),
+    runNow,
+    updateConfig: vi.fn(),
+    deleteTrait: vi.fn(),
+    toggleLockTrait: vi.fn(),
+    restoreReplacedTrait: vi.fn(),
+  });
+  const card = (agentId: string) => (
+    <QueryClientProvider client={cache}>
+      <SoulGrowthCard tenantId={DEFAULT_TENANT_ID} agentId={agentId} />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(card("alpha"));
+  fireEvent.click(await screen.findByTestId("soul-growth-reflect-now"));
+  await waitFor(() => expect(runNow).toHaveBeenCalledTimes(1));
+  rerender(card("beta"));
+  await screen.findByTestId("soul-growth-empty");
+  resolveLate({ outcome: "added", status: first });
+  await waitFor(() =>
+    expect(screen.getByTestId("soul-growth-reflect-now")).toBeEnabled(),
+  );
+  await waitFor(() =>
+    expect(
+      cache.getQueryData(["soul-growth-lingerx", DEFAULT_TENANT_ID, "alpha"]),
+    ).toEqual(first),
+  );
+  expect(screen.queryByText("Alpha habit")).toBeNull();
+  expect(screen.queryByTestId("soul-growth-feedback")).toBeNull();
+  fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not complete reflection",
+  );
+  fireEvent.click(screen.getByTestId("soul-growth-reflect-now"));
+  await waitFor(() =>
+    expect(screen.getByTestId("soul-growth-feedback")).toHaveTextContent(
+      "Everything feels steady",
+    ),
+  );
+});
