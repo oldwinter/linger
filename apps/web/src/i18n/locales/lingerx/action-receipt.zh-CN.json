@@ -20,6 +20,7 @@
     "reasonNestedSandbox": "嵌套沙箱",
     "reasonUnavailable": "暂不可用",
     "reasonUnsupportedKernel": "内核不支持",
-    "reasonUnsupportedOs": "系统不支持"
+    "reasonUnsupportedOs": "系统不支持",
+    "unverified": "当前运行时沙箱：生效状态未验证"
   }
 }

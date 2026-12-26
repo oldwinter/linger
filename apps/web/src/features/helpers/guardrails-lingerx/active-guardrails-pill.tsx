@@ -27,7 +27,10 @@ import {
   summarizeActiveGuardrails,
   type GuardrailKnowledgeSourceLike,
 } from "./guardrails-model";
-import { extractSandboxPassportFromComputers } from "./sandbox-passport-model";
+import {
+  currentSandboxPlacement,
+  extractSandboxPassportFromComputers,
+} from "./sandbox-passport-model";
 
 const LazyGuardrailsHygienePopover = lazy(
   () => import("./guardrails-hygiene-popover"),
@@ -89,13 +92,14 @@ export function ActiveGuardrailsPill({
     queryKey: localComputersQueryKey(tenantId),
   });
 
+  const placement = currentSandboxPlacement(tenantId, agent);
   const sandboxPassport = useMemo(
     () =>
       extractSandboxPassportFromComputers(
         cachedComputers.data?.items,
-        agent.runtime?.placement,
+        placement,
       ),
-    [agent.runtime?.placement, cachedComputers.data?.items],
+    [placement, cachedComputers.data?.items],
   );
 
   const resolvedKnowledgeSources = useMemo(() => {

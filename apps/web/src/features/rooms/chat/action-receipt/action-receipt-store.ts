@@ -1,8 +1,6 @@
 import { replaceEqualDeep } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
-import type { SandboxPassportSummary } from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
-
 const MAX_ACTION_RECEIPTS = 128;
 export const MAX_OUTBOUND_TARGETS = 4;
 
@@ -73,8 +71,8 @@ export interface MessageActionReceipt {
   readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
   readonly proxy?: { readonly sent: number; readonly estimated: boolean };
-  /** Current assigned runtime capability, independent of historical activity. */
-  readonly sandboxPassport?: SandboxPassportSummary;
+  /** Stable identity only. Runtime capabilities belong to the current assignment. */
+  readonly runtimeActor?: { readonly id: string; readonly tenantId: string };
 }
 
 const receiptsByMessageId = new Map<string, MessageActionReceipt>();

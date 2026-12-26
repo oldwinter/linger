@@ -56,6 +56,7 @@ import {
   type ActivePermanentRuleItem,
 } from "./guardrails-model";
 import {
+  currentSandboxPlacement,
   extractSandboxPassportFromComputers,
   formatSandboxBackendName,
   formatSandboxDegradedReason,
@@ -194,13 +195,14 @@ export default function GuardrailsHygienePopover({
     staleTime: 30_000,
   });
 
+  const placement = currentSandboxPlacement(tenantId, agent);
   const sandboxPassport = useMemo(
     () =>
       extractSandboxPassportFromComputers(
         localComputersQuery.data?.items,
-        agent.runtime?.placement,
+        placement,
       ),
-    [agent.runtime?.placement, localComputersQuery.data?.items],
+    [placement, localComputersQuery.data?.items],
   );
   const sandboxUnconfirmed = !sandboxPassport?.enforced;
 
@@ -870,7 +872,10 @@ export default function GuardrailsHygienePopover({
                           t,
                         ),
                       })
-                    : t(m.sandboxDegradedStatus)}
+                    : sandboxPassport.degradedReason ===
+                        "enforcement_unverified"
+                      ? t(m.sandboxUnverifiedStatus)
+                      : t(m.sandboxDegradedStatus)}
                 </span>
               </span>
             </div>

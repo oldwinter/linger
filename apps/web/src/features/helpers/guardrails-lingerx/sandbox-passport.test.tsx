@@ -1,10 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
+import { tenantAgentsQueryKey } from "@/features/rooms/bootstrap-queries";
 import { ActionReceiptBar } from "@/features/rooms/chat/action-receipt/action-receipt-bar";
 import {
   purgeMessageActionReceipts,
@@ -192,6 +199,27 @@ function createWrapper({
 
   return { Wrapper, queryClient, runtime };
 }
+
+const unverified = {
+  backend: "seatbelt",
+  enforced: false,
+  degraded_reason: "enforcement_unverified",
+  network_mode: "loopback_only",
+  read_only_sweep: false,
+  writable_scope_labels: ["workspace"],
+  denied_categories: ["ssh_keys"],
+  git_gateway_repos: [],
+};
+
+it("retains the daemon's unverified reason without claiming enforcement", () => {
+  for (const enforced of [false, true]) {
+    expect(parseSandboxPassport({ ...unverified, enforced })).toMatchObject({
+      backend: "seatbelt",
+      enforced: false,
+      degradedReason: "enforcement_unverified",
+    });
+  }
+});
 
 describe("SandboxPassport sanitizer and extractor", () => {
   it("strips absolute host path canaries and invalid repo entries while locking backend=none to enforced=false", () => {
@@ -523,56 +551,108 @@ describe("GuardrailsHygienePopover OS Kernel Sandbox Passport", () => {
   });
 });
 
+it.each(["en", "zh-CN"] as const)(
+  "distinguishes unverified enforcement from unavailable in both surfaces (%s)",
+  async (language) => {
+    await setLanguage(language);
+    const { Wrapper, queryClient, runtime } = createWrapper({});
+    const inventory = { items: [makeComputerWithPassport(unverified)] };
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), inventory);
+    queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [makeAgent()],
+    });
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/me/proactive-rules", () => ({
+        clues: [],
+        divergences: [],
+        mandates: [],
+        rules: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => inventory);
+    upsertMessageActionReceipts([makeReceipt("msg-unverified")]);
+    render(
+      <Wrapper>
+        <ActionReceiptBar messageId="msg-unverified" tenantId={TENANT_ID} />
+        <ActiveGuardrailsPill
+          agent={makeAgent()}
+          canEdit
+          embeddedInWorkspaceBar
+          knowledgeSources={[]}
+          tenantId={TENANT_ID}
+        />
+      </Wrapper>,
+    );
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const seal = screen.getByTestId("action-receipt-sandbox-seal");
+    expect(seal).toHaveTextContent(
+      language === "en"
+        ? "Current runtime sandbox: Enforcement unverified"
+        : receiptZh.receiptSandbox.unverified,
+    );
+    expect(seal).toHaveAttribute("data-passport-enforced", "false");
+    expect(seal.innerHTML).not.toContain("text-app-success");
+    fireEvent.click(screen.getByTestId("active-guardrails-pill"));
+    const badge = await screen.findByTestId(
+      "guardrails-sandbox-passport-status",
+    );
+    expect(badge).toHaveTextContent(
+      language === "en"
+        ? "Enforcement unverified"
+        : guardrailsZh.guardrailsLingerx.sandboxUnverifiedStatus,
+    );
+    expect(badge).toHaveAttribute("data-passport-enforced", "false");
+    expect(badge.innerHTML).not.toContain("status-success");
+    expect(
+      screen.getByTestId("guardrails-sandbox-degraded-reason"),
+    ).toHaveTextContent(
+      language === "en"
+        ? "The current runtime has not verified sandbox enforcement."
+        : guardrailsZh.guardrailsLingerx.sandboxDegradedUnverified,
+    );
+  },
+);
+
+function makeReceipt(messageId: string): MessageActionReceipt {
+  return {
+    externalAppActions: [],
+    inboundBytes: 2048,
+    messageId,
+    outboundBytes: 512,
+    outboundEstimated: false,
+    outboundTargets: ["docs.example"],
+    readItems: [{ count: 2, kind: "files", samples: ["notes.md"] }],
+    roomId: "room-1",
+    runId: `run-${messageId}`,
+    runtimeActor: { tenantId: TENANT_ID, id: makeAgent().actor.id },
+    sentTargets: ["docs.example"],
+    totalSteps: 2,
+    untouched: ["local_files", "external_messages"],
+    writeItems: [],
+  };
+}
+
 describe("ActionReceipt OS Kernel Sandbox Seal", () => {
-  function makeReceipt(
-    messageId: string,
-    sandboxPassport?: MessageActionReceipt["sandboxPassport"],
-  ): MessageActionReceipt {
-    return {
-      externalAppActions: [],
-      inboundBytes: 0,
-      messageId,
-      outboundBytes: 0,
-      outboundEstimated: false,
-      outboundTargets: [],
-      readItems: [{ count: 2, kind: "files", samples: ["notes.md"] }],
-      roomId: "room-1",
-      runId: `run-${messageId}`,
-      ...(sandboxPassport ? { sandboxPassport } : {}),
-      sentTargets: [],
-      totalSteps: 2,
-      untouched: ["local_files", "external_messages", "off_device"],
-      writeItems: [],
-    };
-  }
-
+  const verified = {
+    backend: "seatbelt",
+    enforced: true,
+    network_mode: "outbound_allowed",
+  };
   it("displays enforced kernel seal in EN and zh-CN and honest degraded seal with zero green", async () => {
+    const { Wrapper, queryClient } = createWrapper({});
+    queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [makeAgent()],
+    });
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
+      items: [makeComputerWithPassport(verified)],
+    });
     upsertMessageActionReceipts([
-      makeReceipt("msg-enforced", {
-        backend: "seatbelt",
-        deniedCategories: ["ssh_keys", "keychain"],
-        enforced: true,
-        gitGatewayRepos: ["oldwinter/linger"],
-        networkMode: "outbound_allowed",
-        readOnlySweep: false,
-        writableScopeLabels: ["workspace"],
-      }),
-      makeReceipt("msg-degraded", {
-        backend: "none",
-        degradedReason: "unsupported_os",
-        deniedCategories: [],
-        enforced: false,
-        gitGatewayRepos: [],
-        networkMode: "outbound_allowed",
-        readOnlySweep: false,
-        writableScopeLabels: [],
-      }),
+      makeReceipt("msg-enforced"),
+      makeReceipt("msg-degraded"),
     ]);
-
     const { unmount } = render(
-      <MemoryRouter>
+      <Wrapper>
         <ActionReceiptBar messageId="msg-enforced" tenantId={TENANT_ID} />
-      </MemoryRouter>,
+      </Wrapper>,
     );
     fireEvent.click(screen.getByTestId("action-receipt-toggle"));
     const enforcedSeal = screen.getByTestId("action-receipt-sandbox-seal");
@@ -585,9 +665,9 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
 
     await setLanguage("zh-CN");
     const zhRender = render(
-      <MemoryRouter>
+      <Wrapper>
         <ActionReceiptBar messageId="msg-enforced" tenantId={TENANT_ID} />
-      </MemoryRouter>,
+      </Wrapper>,
     );
     fireEvent.click(screen.getByTestId("action-receipt-toggle"));
     expect(screen.getByTestId("action-receipt-sandbox-seal")).toHaveTextContent(
@@ -599,10 +679,19 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     zhRender.unmount();
 
     await setLanguage("en");
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
+      items: [
+        makeComputerWithPassport({
+          ...unverified,
+          backend: "none",
+          degraded_reason: "unsupported_os",
+        }),
+      ],
+    });
     render(
-      <MemoryRouter>
+      <Wrapper>
         <ActionReceiptBar messageId="msg-degraded" tenantId={TENANT_ID} />
-      </MemoryRouter>,
+      </Wrapper>,
     );
     fireEvent.click(screen.getByTestId("action-receipt-toggle"));
     const degradedSeal = screen.getByTestId("action-receipt-sandbox-seal");
@@ -614,7 +703,93 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     expect(degradedSeal.innerHTML).not.toContain("status-success");
   });
 
-  it("RoomActionReceiptCollector passively attaches cached SandboxPassport with zero extra computer requests", async () => {
+  it("updates an expanded historical receipt without a collector or any fetch", () => {
+    const { queryClient, Wrapper } = createWrapper({});
+    const fetch = vi.fn();
+    queryClient.setDefaultOptions({ queries: { queryFn: fetch } });
+    const agent = makeAgent();
+    const agents = tenantAgentsQueryKey(TENANT_ID);
+    const computers = localComputersQueryKey(TENANT_ID);
+    const inventory = {
+      items: [
+        makeComputerWithPassport(verified),
+        makeComputerWithPassport(
+          { ...verified, backend: "landlock" },
+          { computer_id: "other" },
+        ),
+      ],
+    };
+    queryClient.setQueryData(computers, inventory);
+    queryClient.setQueryData(agents, { items: [agent] });
+    upsertMessageActionReceipts([makeReceipt("history")]);
+    const view = (tenantId: string) => (
+      <Wrapper>
+        <ActionReceiptBar messageId="history" tenantId={tenantId} />
+      </Wrapper>
+    );
+    const ui = render(view(TENANT_ID));
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const seal = () => screen.queryByTestId("action-receipt-sandbox-seal");
+    expect(seal()).toHaveTextContent("Seatbelt");
+    ui.rerender(view("other-tenant"));
+    expect(seal()).toBeNull();
+    ui.rerender(view(TENANT_ID));
+    for (const current of [
+      { ...agent, status: "archived" },
+      { ...agent, actor: { ...agent.actor, tenant_id: "other-tenant" } },
+      { ...agent, actor: { ...agent.actor, id: "other-actor" } },
+      { ...agent, runtime: { placement: { type: "cloud" } } },
+      {
+        ...agent,
+        runtime: {
+          placement: {
+            type: "local",
+            computer_id: "comp-mac-1",
+            runtime_type: "other",
+          },
+        },
+      },
+    ]) {
+      act(() => {
+        queryClient.setQueryData(agents, { items: [current] });
+      });
+      expect(seal()).toBeNull();
+    }
+    act(() => {
+      queryClient.setQueryData(agents, {
+        items: [
+          {
+            ...agent,
+            runtime: {
+              placement: {
+                type: "local",
+                computer_id: "other",
+                runtime_type: "codex",
+              },
+            },
+          },
+        ],
+      });
+    });
+    expect(seal()).toHaveTextContent("Landlock");
+    act(() => {
+      queryClient.removeQueries({ queryKey: computers });
+    });
+    expect(seal()).toBeNull();
+    act(() => {
+      queryClient.setQueryData(computers, inventory);
+    });
+    expect(seal()).toHaveTextContent("Landlock");
+    act(() => {
+      queryClient.setQueryData(agents, { items: [] });
+    });
+    expect(seal()).toBeNull();
+    const details = screen.getByTestId("action-receipt-details");
+    for (const text of ["2 steps", "512 B sent", "2.0 KB received", "notes.md"])
+      expect(details).toHaveTextContent(text);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("resolves the collected actor on return without events or extra computer requests", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -711,11 +886,13 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
       ],
     };
 
-    render(
+    queryClient.setQueryData(tenantAgentsQueryKey(TENANT_ID), {
+      items: [makeAgent()],
+    });
+    const first = render(
       <MemoryRouter>
         <QueryClientProvider client={queryClient}>
           <RoomActionReceiptCollector
-            agents={[makeAgent()]}
             client={runtime.client}
             messages={messages}
             roomId="room-collect"
@@ -735,7 +912,33 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     expect(seal).toHaveTextContent(
       "Current runtime sandbox: Seatbelt available",
     );
+    const inventory = queryClient.getQueryData(
+      localComputersQueryKey(TENANT_ID),
+    );
+    act(() => {
+      queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
+        items: [],
+      });
+    });
+    expect(screen.queryByTestId("action-receipt-sandbox-seal")).toBeNull();
+    act(() => {
+      queryClient.setQueryData(localComputersQueryKey(TENANT_ID), inventory);
+    });
+    expect(screen.getByTestId("action-receipt-sandbox-seal")).toHaveTextContent(
+      "Seatbelt",
+    );
+    first.unmount();
     queryClient.setQueryData(localComputersQueryKey(TENANT_ID), { items: [] });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ActionReceiptBar messageId="msg-collected" tenantId={TENANT_ID} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    expect(screen.getByTestId("action-receipt-details")).toHaveTextContent(
+      "2 steps",
+    );
+
     await waitFor(() =>
       expect(screen.queryByTestId("action-receipt-sandbox-seal")).toBeNull(),
     );

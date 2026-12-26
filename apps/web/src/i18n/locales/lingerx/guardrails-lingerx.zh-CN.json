@@ -37,6 +37,8 @@
     "sandboxDegradedUnavailable": "本机系统沙箱当前不可用。",
     "sandboxDegradedUnsupportedKernel": "当前系统内核版本不支持此沙箱隔离。",
     "sandboxDegradedUnsupportedOs": "当前操作系统不支持内核级沙箱隔离。",
+    "sandboxDegradedUnverified": "当前运行时尚未确认沙箱是否生效。",
+    "sandboxUnverifiedStatus": "沙箱生效状态未验证",
     "sandboxDeniedBrowserProfiles": "浏览器配置",
     "sandboxDeniedCloudCredentials": "云服务凭证",
     "sandboxDeniedContainerCredentials": "容器凭证",

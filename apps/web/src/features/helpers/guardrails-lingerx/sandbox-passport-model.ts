@@ -1,3 +1,4 @@
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 
 import { guardrailsLingerxMessages as m } from "./guardrails-lingerx.messages";
@@ -15,6 +16,7 @@ export type SandboxPassportNetworkMode =
   | "outbound_allowed";
 
 export type SandboxPassportDegradedReason =
+  | "enforcement_unverified"
   | "helper_missing"
   | "nested_sandbox"
   | "sandbox_unavailable"
@@ -56,6 +58,7 @@ const VALID_NETWORK_MODES = new Set<string>([
 ]);
 
 const VALID_DEGRADED_REASONS = new Set<string>([
+  "enforcement_unverified",
   "helper_missing",
   "nested_sandbox",
   "sandbox_unavailable",
@@ -144,7 +147,12 @@ export function parseSandboxPassport(
   if (!VALID_NETWORK_MODES.has(networkModeRaw)) return null;
   const networkMode = networkModeRaw as SandboxPassportNetworkMode;
 
-  const enforced = raw.enforced === true && backend !== "none";
+  const reason =
+    typeof raw.degraded_reason === "string" ? raw.degraded_reason.trim() : "";
+  const enforced =
+    raw.enforced === true &&
+    backend !== "none" &&
+    reason !== "enforcement_unverified";
   const readOnlySweep = raw.read_only_sweep === true;
   const writableScopeLabels = filterUniqueStrings(
     raw.writable_scope_labels,
@@ -163,11 +171,8 @@ export function parseSandboxPassport(
   );
 
   let degradedReason: SandboxPassportDegradedReason | undefined;
-  if (!enforced && typeof raw.degraded_reason === "string") {
-    const trimmedReason = raw.degraded_reason.trim();
-    if (VALID_DEGRADED_REASONS.has(trimmedReason)) {
-      degradedReason = trimmedReason as SandboxPassportDegradedReason;
-    }
+  if (!enforced && VALID_DEGRADED_REASONS.has(reason)) {
+    degradedReason = reason as SandboxPassportDegradedReason;
   }
 
   return {
@@ -180,6 +185,19 @@ export function parseSandboxPassport(
     readOnlySweep,
     writableScopeLabels,
   };
+}
+
+export function currentSandboxPlacement(
+  tenantId: string | undefined,
+  agent: TeamHubTenantAgent | undefined,
+) {
+  const placement = agent?.runtime?.placement;
+  return tenantId &&
+    agent?.actor.tenant_id === tenantId &&
+    agent.status === "active" &&
+    placement?.type === "local"
+    ? placement
+    : undefined;
 }
 
 /** Inventory describes the assigned runtime, never a specific completed run. */
@@ -249,6 +267,8 @@ export function formatSandboxDegradedReason(
   t: Translate,
 ): string {
   switch (reason) {
+    case "enforcement_unverified":
+      return t(m.sandboxDegradedUnverified);
     case "helper_missing":
       return t(m.sandboxDegradedHelperMissing);
     case "nested_sandbox":

@@ -52,6 +52,9 @@ export const guardrailsLingerxMessages = defineMessages("guardrailsLingerx", {
   loadingDetails: "Loading guardrails\u2026",
   sectionSandboxTitle: "Current runtime sandbox",
   sandboxEnforcedStatus: "{backend} available",
+  sandboxUnverifiedStatus: "Enforcement unverified",
+  sandboxDegradedUnverified:
+    "The current runtime has not verified sandbox enforcement.",
   sandboxDegradedStatus: "Not enforced (degraded)",
   sandboxBackendNone: "None",
   sandboxNetworkAirgap: "Air-Gap blocked",

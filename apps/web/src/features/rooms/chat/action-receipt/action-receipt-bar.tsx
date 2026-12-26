@@ -49,6 +49,7 @@ import {
   type ActionReceiptWriteItem,
   type MessageActionReceipt,
 } from "./action-receipt-store";
+import { useReceiptSandboxPassport } from "./use-receipt-sandbox-passport";
 
 const RECOVERY_TOAST_DURATION_MS = 6_000;
 
@@ -158,7 +159,7 @@ function formatUntouchedItem(
 }
 
 function formatShortDegradedReason(
-  reason: SandboxPassportDegradedReason,
+  reason: Exclude<SandboxPassportDegradedReason, "enforcement_unverified">,
   t: Translate,
 ): string {
   switch (reason) {
@@ -179,6 +180,8 @@ function formatSandboxSealLine(
   passport: SandboxPassportSummary,
   t: Translate,
 ): string {
+  if (passport.degradedReason === "enforcement_unverified")
+    return t(sandboxCopy.unverified);
   if (!passport.enforced) {
     return passport.degradedReason
       ? t(sandboxCopy.degradedWithReason, {
@@ -191,6 +194,7 @@ function formatSandboxSealLine(
 }
 
 interface ActionReceiptDetailsCardProps {
+  readonly tenantId?: string;
   readonly detailsId: string;
   readonly uncertain: boolean;
   readonly inRouter: boolean;
@@ -211,6 +215,7 @@ interface ActionReceiptDetailsCardProps {
 }
 
 function ActionReceiptDetailsCard({
+  tenantId,
   detailsId,
   uncertain,
   inRouter,
@@ -228,6 +233,7 @@ function ActionReceiptDetailsCard({
   wroteSamples,
 }: ActionReceiptDetailsCardProps) {
   const t = useT();
+  const passport = useReceiptSandboxPassport(tenantId, receipt.runtimeActor);
   const hasHosts = receipt.outboundTargets.length > 0;
   const useHostsLabel =
     receipt.sentTargets.length < receipt.outboundTargets.length;
@@ -343,34 +349,28 @@ function ActionReceiptDetailsCard({
         </dd>
       </dl>
 
-      {receipt.sandboxPassport ? (
+      {passport ? (
         <div
           className="mt-2.5 flex items-center gap-1.5 border-t border-app-border/60 pt-2 text-[11px]"
-          data-passport-backend={receipt.sandboxPassport.backend}
-          data-passport-enforced={String(receipt.sandboxPassport.enforced)}
+          data-passport-backend={passport.backend}
+          data-passport-enforced={String(passport.enforced)}
           data-testid="action-receipt-sandbox-seal"
         >
           <Icon
             className={cn(
               "shrink-0",
-              receipt.sandboxPassport.enforced
-                ? "text-app-success"
-                : "text-app-muted",
+              passport.enforced ? "text-app-success" : "text-app-muted",
             )}
-            icon={
-              receipt.sandboxPassport.enforced ? ShieldCheckIcon : Shield01Icon
-            }
+            icon={passport.enforced ? ShieldCheckIcon : Shield01Icon}
             size={12}
           />
           <span
             className={cn(
               "min-w-0 [overflow-wrap:anywhere]",
-              receipt.sandboxPassport.enforced
-                ? "font-medium text-app-ink"
-                : "text-app-muted",
+              passport.enforced ? "font-medium text-app-ink" : "text-app-muted",
             )}
           >
-            {formatSandboxSealLine(receipt.sandboxPassport, t)}
+            {formatSandboxSealLine(passport, t)}
           </span>
         </div>
       ) : null}
@@ -650,6 +650,7 @@ export function ActionReceiptBarView({
 
       {expanded ? (
         <ActionReceiptDetailsCard
+          tenantId={tenantId}
           uncertain={uncertain}
           detailsId={detailsId}
           inRouter={inRouter}

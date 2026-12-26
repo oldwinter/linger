@@ -20,6 +20,7 @@ export const receiptSandboxMessages = defineMessages("receiptSandbox", {
   available: "Current runtime sandbox: {backend} available",
   degraded: "Current runtime sandbox: Unavailable",
   degradedWithReason: "Current runtime sandbox: Unavailable ({reason})",
+  unverified: "Current runtime sandbox: Enforcement unverified",
   reasonHelperMissing: "helper missing",
   reasonNestedSandbox: "nested sandbox",
   reasonUnavailable: "unavailable",

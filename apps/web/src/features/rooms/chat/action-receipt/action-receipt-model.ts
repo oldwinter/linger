@@ -1,6 +1,5 @@
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
 import type { Translate } from "@/i18n/language";
-import type { SandboxPassportSummary } from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
 import {
   distinctSamples,
   hasEstimatedBytes,
@@ -95,11 +94,6 @@ export interface DeriveRoomActionReceiptsInput {
   readonly networkEvents: readonly ActivityEvent[];
   /** Whether local Network Activity observation is active for this session. */
   readonly networkObserved: boolean;
-  /** Current sandbox capabilities keyed by the assigned Agent actor. */
-  readonly sandboxPassportByActorId?: ReadonlyMap<
-    string,
-    SandboxPassportSummary
-  >;
 }
 
 interface ActivityRecord {
@@ -536,9 +530,6 @@ export function deriveRoomActionReceipts(
     }
 
     const outboundTargets = [...sentByHost.keys()];
-    const sandboxPassport = input.sandboxPassportByActorId?.get(
-      runStatus.agent.id,
-    );
     receipts.push({
       externalAppActions,
       inboundBytes,
@@ -552,7 +543,15 @@ export function deriveRoomActionReceipts(
       readItems,
       roomId,
       runId: runStatus.run_id,
-      ...(sandboxPassport ? { sandboxPassport } : {}),
+      ...(targetMessage.author.id === runStatus.agent.id &&
+      targetMessage.author.tenant_id === targetMessage.tenant_id
+        ? {
+            runtimeActor: {
+              id: runStatus.agent.id,
+              tenantId: targetMessage.tenant_id,
+            },
+          }
+        : {}),
       totalSteps,
       untouched,
       writeItems,
