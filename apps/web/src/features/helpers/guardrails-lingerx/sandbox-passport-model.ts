@@ -69,23 +69,6 @@ const MAX_WRITABLE_SCOPE_LABELS = 16;
 const MAX_DENIED_CATEGORIES = 32;
 const MAX_GIT_GATEWAY_REPOS = 32;
 
-const CREDENTIAL_DENIED_CATEGORIES = new Set<string>([
-  "cloud_credentials",
-  "container_credentials",
-  "credentials",
-  "env_secrets",
-  "gateway_secrets",
-  "git_credentials",
-  "gpg_keys",
-  "host_keychain",
-  "keychain",
-  "keychains",
-  "netrc",
-  "secrets",
-  "ssh",
-  "ssh_keys",
-]);
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -199,91 +182,34 @@ export function parseSandboxPassport(
   };
 }
 
-function readPassportFromRuntime(
-  runtime: unknown,
-): SandboxPassportSummary | null {
-  if (!isRecord(runtime)) return null;
-  const health = runtime.health;
-  if (!isRecord(health)) return null;
-  return parseSandboxPassport(health.sandbox_passport);
-}
-
-function extractPassportFromComputer(
-  computer: Record<string, unknown>,
-  preferredRuntimeType?: string,
-): SandboxPassportSummary | null {
-  const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
-  if (preferredRuntimeType) {
-    for (const rt of runtimes) {
-      if (isRecord(rt) && rt.type === preferredRuntimeType) {
-        const matched = readPassportFromRuntime(rt);
-        if (matched) return matched;
-      }
-    }
-  }
-  for (const rt of runtimes) {
-    if (isRecord(rt) && rt.status === "ready") {
-      const readyPassport = readPassportFromRuntime(rt);
-      if (readyPassport) return readyPassport;
-    }
-  }
-  for (const rt of runtimes) {
-    const fallbackPassport = readPassportFromRuntime(rt);
-    if (fallbackPassport) return fallbackPassport;
-  }
-  return null;
-}
-
-/**
- * Extracts the active read-only OS Kernel Sandbox Passport from online
- * Local Computers in the tenant inventory. When an Agent placement hint is
- * provided, matches that computer and runtime first before falling back to
- * the first online computer reporting a valid passport.
- */
+/** Inventory describes the assigned runtime, never a specific completed run. */
 export function extractSandboxPassportFromComputers(
   computers: readonly unknown[] | null | undefined,
   placement?: AgentPlacementHint | null,
 ): SandboxPassportSummary | null {
-  if (!Array.isArray(computers) || computers.length === 0) return null;
-
-  const targetComputerId = placement?.computer_id?.trim() || "";
-  const targetRuntimeType = placement?.runtime_type?.trim() || "";
-
-  const onlineComputers: Record<string, unknown>[] = [];
-  for (const item of computers) {
-    if (isRecord(item) && item.status === "online") {
-      onlineComputers.push(item);
+  const computerId = placement?.computer_id?.trim();
+  const runtimeType = placement?.runtime_type?.trim();
+  if (!computerId || !runtimeType || !Array.isArray(computers)) return null;
+  for (const computer of computers) {
+    if (
+      !isRecord(computer) ||
+      computer.computer_id !== computerId ||
+      computer.status !== "online" ||
+      !Array.isArray(computer.runtimes)
+    )
+      continue;
+    for (const runtime of computer.runtimes) {
+      if (
+        isRecord(runtime) &&
+        runtime.type === runtimeType &&
+        runtime.status === "ready" &&
+        isRecord(runtime.health)
+      ) {
+        return parseSandboxPassport(runtime.health.sandbox_passport);
+      }
     }
   }
-  if (onlineComputers.length === 0) return null;
-
-  if (targetComputerId) {
-    const placedComputer = onlineComputers.find(
-      (item) => item.computer_id === targetComputerId,
-    );
-    // Strict multi-computer isolation: never borrow another computer's passport
-    // when the Agent's placed computer is offline or omits a passport.
-    if (!placedComputer) return null;
-    return extractPassportFromComputer(
-      placedComputer,
-      targetRuntimeType || undefined,
-    );
-  }
-
-  for (const computer of onlineComputers) {
-    const passport = extractPassportFromComputer(
-      computer,
-      targetRuntimeType || undefined,
-    );
-    if (passport) return passport;
-  }
   return null;
-}
-
-export function hasCredentialDenial(passport: SandboxPassportSummary): boolean {
-  return passport.deniedCategories.some((category) =>
-    CREDENTIAL_DENIED_CATEGORIES.has(category),
-  );
 }
 
 export function formatSandboxBackendName(

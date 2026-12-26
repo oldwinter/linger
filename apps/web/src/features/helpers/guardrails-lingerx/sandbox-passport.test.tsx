@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -296,6 +296,27 @@ describe("SandboxPassport sanitizer and extractor", () => {
       computer_id: "comp-linux-1",
       runtime_type: "codex",
     });
+    expect(extractSandboxPassportFromComputers([online])).toBeNull();
+    expect(
+      extractSandboxPassportFromComputers([online], {
+        computer_id: "comp-linux-1",
+        runtime_type: "claude",
+      }),
+    ).toBeNull();
+    expect(
+      extractSandboxPassportFromComputers(
+        [
+          {
+            ...online,
+            runtimes: online.runtimes.map((rt) => ({
+              ...rt,
+              status: "unavailable",
+            })),
+          },
+        ],
+        { computer_id: "comp-linux-1", runtime_type: "codex" },
+      ),
+    ).toBeNull();
     expect(extracted?.backend).toBe("landlock");
     expect(extracted?.enforced).toBe(true);
   });
@@ -354,7 +375,7 @@ describe("GuardrailsHygienePopover OS Kernel Sandbox Passport", () => {
     );
     expect(
       screen.getByTestId("guardrails-sandbox-passport-status"),
-    ).toHaveTextContent("Seatbelt enforced");
+    ).toHaveTextContent("Seatbelt available");
     expect(passportSection).toHaveTextContent("Air-Gap blocked");
     expect(passportSection).toHaveTextContent("Read-only sweep");
     expect(passportSection).toHaveTextContent("Workspace");
@@ -377,12 +398,12 @@ describe("GuardrailsHygienePopover OS Kernel Sandbox Passport", () => {
         makeComputerWithPassport({
           backend: "none",
           degraded_reason: "unsupported_os",
-          denied_categories: [],
+          denied_categories: ["cloud_credentials"],
           enforced: false,
           git_gateway_repos: [],
           network_mode: "outbound_allowed",
           read_only_sweep: false,
-          writable_scope_labels: [],
+          writable_scope_labels: ["workspace"],
         }),
       ],
     };
@@ -435,6 +456,9 @@ describe("GuardrailsHygienePopover OS Kernel Sandbox Passport", () => {
       screen.getByTestId("guardrails-sandbox-degraded-reason"),
     ).toHaveTextContent(/does not support kernel sandboxing/i);
 
+    expect(popover).not.toHaveTextContent("Configured restrictions");
+    expect(popover).not.toHaveTextContent("Writable scopes");
+    expect(popover).not.toHaveTextContent("Outbound allowed");
     // Zero green/success classes inside popover when degraded and style unmounted.
     expect(popover.innerHTML).not.toContain("status-success");
     expect(popover.innerHTML).not.toContain("text-app-success");
@@ -554,8 +578,9 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     const enforcedSeal = screen.getByTestId("action-receipt-sandbox-seal");
     expect(enforcedSeal).toHaveAttribute("data-passport-enforced", "true");
     expect(enforcedSeal).toHaveTextContent(
-      "OS sandbox: Seatbelt enforced · 0 credential access",
+      "Current runtime sandbox: Seatbelt available",
     );
+    expect(enforcedSeal).not.toHaveTextContent("0 credential access");
     unmount();
 
     await setLanguage("zh-CN");
@@ -566,11 +591,11 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     );
     fireEvent.click(screen.getByTestId("action-receipt-toggle"));
     expect(screen.getByTestId("action-receipt-sandbox-seal")).toHaveTextContent(
-      receiptZh.receiptSandbox.enforcedWithZeroCreds.replace(
-        "{backend}",
-        "Seatbelt",
-      ),
+      receiptZh.receiptSandbox.available.replace("{backend}", "Seatbelt"),
     );
+    expect(
+      screen.getByTestId("action-receipt-sandbox-seal"),
+    ).not.toHaveTextContent(" 0 ");
     zhRender.unmount();
 
     await setLanguage("en");
@@ -583,7 +608,7 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     const degradedSeal = screen.getByTestId("action-receipt-sandbox-seal");
     expect(degradedSeal).toHaveAttribute("data-passport-enforced", "false");
     expect(degradedSeal).toHaveTextContent(
-      "OS sandbox: Not enforced (unsupported OS)",
+      "Current runtime sandbox: Unavailable (unsupported OS)",
     );
     expect(degradedSeal.innerHTML).not.toContain("text-app-success");
     expect(degradedSeal.innerHTML).not.toContain("status-success");
@@ -599,6 +624,14 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
 
     queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
       items: [
+        makeComputerWithPassport(
+          {
+            backend: "landlock",
+            enforced: true,
+            network_mode: "outbound_allowed",
+          },
+          { computer_id: "comp-unrelated" },
+        ),
         makeComputerWithPassport({
           backend: "seatbelt",
           denied_categories: ["keychain"],
@@ -613,7 +646,7 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
 
     const agentActor = {
       display_name: "Nova",
-      id: "actor-nova",
+      id: makeAgent().actor.id,
       kind: "agent" as const,
       tenant_id: TENANT_ID,
     };
@@ -682,6 +715,7 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
       <MemoryRouter>
         <QueryClientProvider client={queryClient}>
           <RoomActionReceiptCollector
+            agents={[makeAgent()]}
             client={runtime.client}
             messages={messages}
             roomId="room-collect"
@@ -699,7 +733,11 @@ describe("ActionReceipt OS Kernel Sandbox Seal", () => {
     const seal = await screen.findByTestId("action-receipt-sandbox-seal");
     expect(seal).toHaveAttribute("data-passport-enforced", "true");
     expect(seal).toHaveTextContent(
-      "OS sandbox: Seatbelt enforced · 0 credential access",
+      "Current runtime sandbox: Seatbelt available",
+    );
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), { items: [] });
+    await waitFor(() =>
+      expect(screen.queryByTestId("action-receipt-sandbox-seal")).toBeNull(),
     );
     expect(listSpy).not.toHaveBeenCalled();
   });

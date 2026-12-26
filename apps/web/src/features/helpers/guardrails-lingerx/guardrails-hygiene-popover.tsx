@@ -202,7 +202,7 @@ export default function GuardrailsHygienePopover({
       ),
     [agent.runtime?.placement, localComputersQuery.data?.items],
   );
-  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
+  const sandboxUnconfirmed = !sandboxPassport?.enforced;
 
   const resolvedKnowledgeSources =
     knowledgeSources !== undefined
@@ -513,13 +513,13 @@ export default function GuardrailsHygienePopover({
               "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md",
               summary.neverRedlines.length > 0
                 ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
-                : sandboxDegraded
+                : sandboxUnconfirmed
                   ? "bg-muted text-app-muted"
                   : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
             )}
           >
             <Icon
-              icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
+              icon={sandboxUnconfirmed ? Shield01Icon : ShieldCheckIcon}
               size={13}
             />
           </span>
@@ -884,69 +884,73 @@ export default function GuardrailsHygienePopover({
               </p>
             ) : null}
 
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
-                {formatSandboxNetworkMode(sandboxPassport.networkMode, t)}
-              </span>
-              {sandboxPassport.readOnlySweep ? (
-                <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
-                  {t(m.sandboxReadOnlySweepBadge)}
-                </span>
-              ) : null}
-            </div>
-
-            {sandboxPassport.writableScopeLabels.length > 0 ? (
-              <div className="space-y-1">
-                <p className="text-[10px] font-medium text-app-muted">
-                  {t(m.sandboxWritableLabel)}
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {sandboxPassport.writableScopeLabels.map((scope) => (
-                    <span
-                      className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-foreground [overflow-wrap:anywhere]"
-                      key={scope}
-                    >
-                      {formatSandboxScopeLabel(scope, t)}
+            {sandboxPassport.enforced ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                    {formatSandboxNetworkMode(sandboxPassport.networkMode, t)}
+                  </span>
+                  {sandboxPassport.readOnlySweep ? (
+                    <span className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxReadOnlySweepBadge)}
                     </span>
-                  ))}
+                  ) : null}
                 </div>
-              </div>
-            ) : null}
 
-            {sandboxPassport.deniedCategories.length > 0 ? (
-              <div className="space-y-1">
-                <p className="text-[10px] font-medium text-app-muted">
-                  {t(m.sandboxDeniedLabel)}
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {sandboxPassport.deniedCategories.map((category) => (
-                    <span
-                      className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-app-muted [overflow-wrap:anywhere]"
-                      key={category}
-                    >
-                      {formatSandboxDeniedCategory(category, t)}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ) : null}
+                {sandboxPassport.writableScopeLabels.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxWritableLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.writableScopeLabels.map((scope) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-foreground [overflow-wrap:anywhere]"
+                          key={scope}
+                        >
+                          {formatSandboxScopeLabel(scope, t)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
 
-            {sandboxPassport.gitGatewayRepos.length > 0 ? (
-              <div className="space-y-1">
-                <p className="text-[10px] font-medium text-app-muted">
-                  {t(m.sandboxGitReposLabel)}
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {sandboxPassport.gitGatewayRepos.map((repo) => (
-                    <span
-                      className="inline-flex items-center rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground [overflow-wrap:anywhere]"
-                      key={repo}
-                    >
-                      {repo}
-                    </span>
-                  ))}
-                </div>
-              </div>
+                {sandboxPassport.deniedCategories.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxDeniedLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.deniedCategories.map((category) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 text-[10px] text-app-muted [overflow-wrap:anywhere]"
+                          key={category}
+                        >
+                          {formatSandboxDeniedCategory(category, t)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {sandboxPassport.gitGatewayRepos.length > 0 ? (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-medium text-app-muted">
+                      {t(m.sandboxGitReposLabel)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {sandboxPassport.gitGatewayRepos.map((repo) => (
+                        <span
+                          className="inline-flex items-center rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground [overflow-wrap:anywhere]"
+                          key={repo}
+                        >
+                          {repo}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </>
             ) : null}
           </section>
         ) : null}

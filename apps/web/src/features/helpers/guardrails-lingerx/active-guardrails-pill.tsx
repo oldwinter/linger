@@ -164,17 +164,14 @@ export function ActiveGuardrailsPill({
         : expertParts.join(" \u00b7 ");
 
   const hasNever = summary.neverRedlines.length > 0;
-  const sandboxDegraded = sandboxPassport !== null && !sandboxPassport.enforced;
-  // Never render a green shield when OS kernel sandboxing is degraded.
+  const sandboxUnconfirmed = !sandboxPassport?.enforced;
   const iconToneClass =
     summary.totalCount === 0
       ? "text-app-muted"
-      : sandboxDegraded
-        ? hasNever
-          ? "text-(--app-status-warning-text)"
-          : "text-app-muted"
-        : hasNever
-          ? "text-(--app-status-warning-text)"
+      : hasNever
+        ? "text-(--app-status-warning-text)"
+        : sandboxUnconfirmed
+          ? "text-app-muted"
           : "text-(--app-status-success-text)";
 
   const triggerButton = (
@@ -203,7 +200,7 @@ export function ActiveGuardrailsPill({
       >
         <Icon
           className={cn("shrink-0", iconToneClass)}
-          icon={sandboxDegraded ? Shield01Icon : ShieldCheckIcon}
+          icon={sandboxUnconfirmed ? Shield01Icon : ShieldCheckIcon}
           size={12}
         />
         <span className="min-w-0 truncate">{label}</span>

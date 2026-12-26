@@ -13,11 +13,9 @@
     "unknown": "无法确认最终去向。"
   },
   "receiptSandbox": {
-    "degraded": "OS 沙箱：未生效（已降级）",
-    "degradedWithReason": "OS 沙箱：未生效（{reason}）",
-    "enforcedBasic": "OS 沙箱：{backend} 已生效",
-    "enforcedWithZeroCreds": "OS 沙箱：{backend} 已生效 · 凭证 0 触达",
-    "readOnlySuffix": " · 只读模式",
+    "available": "当前运行时沙箱：{backend} 可用",
+    "degraded": "当前运行时沙箱：不可用",
+    "degradedWithReason": "当前运行时沙箱：不可用（{reason}）",
     "reasonHelperMissing": "缺少组件",
     "reasonNestedSandbox": "嵌套沙箱",
     "reasonUnavailable": "暂不可用",

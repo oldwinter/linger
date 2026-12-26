@@ -17,12 +17,9 @@ export const receiptNetworkMessages = defineMessages("receiptNetwork", {
 });
 
 export const receiptSandboxMessages = defineMessages("receiptSandbox", {
-  enforcedWithZeroCreds:
-    "OS sandbox: {backend} enforced \u00b7 0 credential access",
-  enforcedBasic: "OS sandbox: {backend} enforced",
-  readOnlySuffix: " \u00b7 Read-only",
-  degraded: "OS sandbox: Not enforced (degraded)",
-  degradedWithReason: "OS sandbox: Not enforced ({reason})",
+  available: "Current runtime sandbox: {backend} available",
+  degraded: "Current runtime sandbox: Unavailable",
+  degradedWithReason: "Current runtime sandbox: Unavailable ({reason})",
   reasonHelperMissing: "helper missing",
   reasonNestedSandbox: "nested sandbox",
   reasonUnavailable: "unavailable",

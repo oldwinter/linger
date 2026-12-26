@@ -821,6 +821,7 @@ export function RoomChatTimelineSection({
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>
           <RoomActionReceiptCollector
+            agents={agentDirectory.data?.items}
             client={client}
             messages={presentedMessages}
             roomId={room.id}

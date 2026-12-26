@@ -50,8 +50,8 @@ export const guardrailsLingerxMessages = defineMessages("guardrailsLingerx", {
   manageAllRulesLink: "Manage all rules",
   openRecoveryLink: "Time Machine",
   loadingDetails: "Loading guardrails\u2026",
-  sectionSandboxTitle: "OS kernel sandbox",
-  sandboxEnforcedStatus: "{backend} enforced",
+  sectionSandboxTitle: "Current runtime sandbox",
+  sandboxEnforcedStatus: "{backend} available",
   sandboxDegradedStatus: "Not enforced (degraded)",
   sandboxBackendNone: "None",
   sandboxNetworkAirgap: "Air-Gap blocked",
@@ -59,12 +59,12 @@ export const guardrailsLingerxMessages = defineMessages("guardrailsLingerx", {
   sandboxNetworkOutbound: "Outbound allowed",
   sandboxReadOnlySweepBadge: "Read-only sweep",
   sandboxWritableLabel: "Writable scopes",
-  sandboxDeniedLabel: "Blocked by kernel",
+  sandboxDeniedLabel: "Configured restrictions",
   sandboxGitReposLabel: "Controlled Git repos",
   sandboxDegradedHelperMissing:
-    "Sandbox helper is missing on this computer; commands run without OS-level isolation.",
+    "The sandbox helper is missing on this computer.",
   sandboxDegradedNested:
-    "Already inside a nested sandbox; inner OS sandbox could not attach.",
+    "The OS sandbox could not attach inside an existing sandbox.",
   sandboxDegradedUnavailable:
     "OS sandbox is currently unavailable on this computer.",
   sandboxDegradedUnsupportedKernel:

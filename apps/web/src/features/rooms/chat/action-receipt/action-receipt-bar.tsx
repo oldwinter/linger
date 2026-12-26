@@ -16,7 +16,6 @@ import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
 import {
   formatSandboxBackendName,
-  hasCredentialDenial,
   type SandboxPassportDegradedReason,
   type SandboxPassportSummary,
 } from "@/features/helpers/guardrails-lingerx/sandbox-passport-model";
@@ -188,12 +187,7 @@ function formatSandboxSealLine(
       : t(sandboxCopy.degraded);
   }
   const backend = formatSandboxBackendName(passport.backend, t);
-  const base = hasCredentialDenial(passport)
-    ? t(sandboxCopy.enforcedWithZeroCreds, { backend })
-    : t(sandboxCopy.enforcedBasic, { backend });
-  return passport.readOnlySweep
-    ? `${base}${t(sandboxCopy.readOnlySuffix)}`
-    : base;
+  return t(sandboxCopy.available, { backend });
 }
 
 interface ActionReceiptDetailsCardProps {

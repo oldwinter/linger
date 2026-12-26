@@ -73,7 +73,7 @@ export interface MessageActionReceipt {
   readonly unknownDestination?: boolean;
   /** First-hop bytes only. Never add these to confirmed off-device totals. */
   readonly proxy?: { readonly sent: number; readonly estimated: boolean };
-  /** Read-only OS kernel Sandbox Passport observed on the active Local Computer. */
+  /** Current assigned runtime capability, independent of historical activity. */
   readonly sandboxPassport?: SandboxPassportSummary;
 }
 
@@ -112,18 +112,6 @@ function mergeReceipt(
     existing.runId !== incoming.runId ||
     !hasNetworkEvidence(existing)
   ) {
-    if (
-      existing &&
-      existing.roomId === incoming.roomId &&
-      existing.runId === incoming.runId &&
-      !incoming.sandboxPassport &&
-      existing.sandboxPassport
-    ) {
-      return {
-        ...incoming,
-        sandboxPassport: existing.sandboxPassport,
-      };
-    }
     return incoming;
   }
 
@@ -180,11 +168,6 @@ function mergeReceipt(
             estimated: previousProxy.estimated || nextProxy.estimated,
           }
         : (previousProxy ?? nextProxy),
-    ...((incoming.sandboxPassport ?? existing.sandboxPassport)
-      ? {
-          sandboxPassport: incoming.sandboxPassport ?? existing.sandboxPassport,
-        }
-      : {}),
     untouched,
   };
 }

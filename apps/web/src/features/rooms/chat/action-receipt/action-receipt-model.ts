@@ -95,8 +95,11 @@ export interface DeriveRoomActionReceiptsInput {
   readonly networkEvents: readonly ActivityEvent[];
   /** Whether local Network Activity observation is active for this session. */
   readonly networkObserved: boolean;
-  /** Optional sanitized OS kernel Sandbox Passport for the active Computer. */
-  readonly sandboxPassport?: SandboxPassportSummary | null;
+  /** Current sandbox capabilities keyed by the assigned Agent actor. */
+  readonly sandboxPassportByActorId?: ReadonlyMap<
+    string,
+    SandboxPassportSummary
+  >;
 }
 
 interface ActivityRecord {
@@ -533,6 +536,9 @@ export function deriveRoomActionReceipts(
     }
 
     const outboundTargets = [...sentByHost.keys()];
+    const sandboxPassport = input.sandboxPassportByActorId?.get(
+      runStatus.agent.id,
+    );
     receipts.push({
       externalAppActions,
       inboundBytes,
@@ -546,9 +552,7 @@ export function deriveRoomActionReceipts(
       readItems,
       roomId,
       runId: runStatus.run_id,
-      ...(input.sandboxPassport
-        ? { sandboxPassport: input.sandboxPassport }
-        : {}),
+      ...(sandboxPassport ? { sandboxPassport } : {}),
       totalSteps,
       untouched,
       writeItems,
