@@ -1,3 +1,6 @@
+// Package winupdate atomically swaps a pre-staged Windows Desktop installation,
+// inspects blocking file handles via Windows Restart Manager, and relaunches
+// LingerX after the previous process exits.
 package winupdate
 
 import (

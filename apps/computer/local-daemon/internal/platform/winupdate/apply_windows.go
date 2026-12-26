@@ -1,7 +1,5 @@
 //go:build windows
 
-// Package winupdate atomically swaps a pre-staged Windows Desktop installation
-// and relaunches Linger after the previous process exits.
 package winupdate
 
 import (
