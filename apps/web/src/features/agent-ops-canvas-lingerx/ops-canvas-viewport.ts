@@ -1,0 +1,312 @@
+import type {
+  OpsCanvasGroupGeometry,
+  OpsCanvasNodeGeometry,
+  OpsCanvasStageSize,
+  OpsCanvasViewport,
+  OpsCanvasWorldRect,
+} from "./ops-canvas-types";
+
+export const OPS_CANVAS_COORD_MIN = -1_000_000;
+export const OPS_CANVAS_COORD_MAX = 1_000_000;
+export const OPS_CANVAS_NODE_MIN_SIZE = 40;
+export const OPS_CANVAS_NODE_MAX_SIZE = 10_000;
+export const OPS_CANVAS_GROUP_MIN_SIZE = 80;
+export const OPS_CANVAS_GROUP_MAX_SIZE = 20_000;
+export const OPS_CANVAS_API_ZOOM_MIN = 0.05;
+export const OPS_CANVAS_API_ZOOM_MAX = 8;
+export const OPS_CANVAS_UI_ZOOM_MIN = 0.25;
+export const OPS_CANVAS_UI_ZOOM_MAX = 2.0;
+export const OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD = 0.65;
+
+export const OPS_CANVAS_COMPACT_WIDTH = 220;
+export const OPS_CANVAS_COMPACT_HEIGHT = 56;
+export const OPS_CANVAS_DETAIL_WIDTH = 300;
+export const OPS_CANVAS_DETAIL_HEIGHT = 144;
+
+export const OPS_CANVAS_DEFAULT_VIEWPORT: OpsCanvasViewport = {
+  x: 72,
+  y: 96,
+  zoom: 1,
+};
+
+export const OPS_CANVAS_DEFAULT_STAGE_SIZE: OpsCanvasStageSize = {
+  width: 1200,
+  height: 760,
+};
+
+export function clampFinite(
+  value: number,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (!Number.isFinite(value)) return fallback;
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+export function roundCoord(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function clampCoordinate(value: number, fallback = 0): number {
+  return roundCoord(
+    clampFinite(value, OPS_CANVAS_COORD_MIN, OPS_CANVAS_COORD_MAX, fallback),
+  );
+}
+
+export function clampNodeGeometry(
+  geom: Partial<OpsCanvasNodeGeometry> | null | undefined,
+  fallback: OpsCanvasNodeGeometry = {
+    x: 0,
+    y: 0,
+    width: OPS_CANVAS_DETAIL_WIDTH,
+    height: OPS_CANVAS_DETAIL_HEIGHT,
+  },
+): OpsCanvasNodeGeometry {
+  return {
+    x: clampCoordinate(geom?.x ?? fallback.x, fallback.x),
+    y: clampCoordinate(geom?.y ?? fallback.y, fallback.y),
+    width: roundCoord(
+      clampFinite(
+        geom?.width ?? fallback.width,
+        OPS_CANVAS_NODE_MIN_SIZE,
+        OPS_CANVAS_NODE_MAX_SIZE,
+        fallback.width,
+      ),
+    ),
+    height: roundCoord(
+      clampFinite(
+        geom?.height ?? fallback.height,
+        OPS_CANVAS_NODE_MIN_SIZE,
+        OPS_CANVAS_NODE_MAX_SIZE,
+        fallback.height,
+      ),
+    ),
+  };
+}
+
+export function clampGroupGeometry(
+  group: OpsCanvasGroupGeometry,
+): OpsCanvasGroupGeometry {
+  return {
+    ...group,
+    x: clampCoordinate(group.x, 0),
+    y: clampCoordinate(group.y, 0),
+    width: roundCoord(
+      clampFinite(
+        group.width,
+        OPS_CANVAS_GROUP_MIN_SIZE,
+        OPS_CANVAS_GROUP_MAX_SIZE,
+        420,
+      ),
+    ),
+    height: roundCoord(
+      clampFinite(
+        group.height,
+        OPS_CANVAS_GROUP_MIN_SIZE,
+        OPS_CANVAS_GROUP_MAX_SIZE,
+        280,
+      ),
+    ),
+  };
+}
+
+export function clampViewportForUi(
+  viewport: Partial<OpsCanvasViewport> | null | undefined,
+): OpsCanvasViewport {
+  return {
+    x: clampCoordinate(viewport?.x ?? OPS_CANVAS_DEFAULT_VIEWPORT.x, 0),
+    y: clampCoordinate(viewport?.y ?? OPS_CANVAS_DEFAULT_VIEWPORT.y, 0),
+    zoom: roundCoord(
+      clampFinite(
+        viewport?.zoom ?? OPS_CANVAS_DEFAULT_VIEWPORT.zoom,
+        OPS_CANVAS_UI_ZOOM_MIN,
+        OPS_CANVAS_UI_ZOOM_MAX,
+        1,
+      ),
+    ),
+  };
+}
+
+export function clampViewportForApi(
+  viewport: OpsCanvasViewport,
+): OpsCanvasViewport {
+  return {
+    x: clampCoordinate(viewport.x, 0),
+    y: clampCoordinate(viewport.y, 0),
+    zoom: roundCoord(
+      clampFinite(
+        viewport.zoom,
+        OPS_CANVAS_API_ZOOM_MIN,
+        OPS_CANVAS_API_ZOOM_MAX,
+        1,
+      ),
+    ),
+  };
+}
+
+export function isCompactZoom(zoom: number): boolean {
+  return zoom < OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD;
+}
+
+export function screenToWorld(
+  screenX: number,
+  screenY: number,
+  viewport: OpsCanvasViewport,
+): { readonly x: number; readonly y: number } {
+  const safeZoom = clampFinite(
+    viewport.zoom,
+    OPS_CANVAS_API_ZOOM_MIN,
+    OPS_CANVAS_API_ZOOM_MAX,
+    1,
+  );
+  return {
+    x: (screenX - viewport.x) / safeZoom,
+    y: (screenY - viewport.y) / safeZoom,
+  };
+}
+
+/** Zooms around a stage-local pointer anchor so the point under cursor stays pinned. */
+export function zoomViewportAroundPoint(
+  viewport: OpsCanvasViewport,
+  nextZoomRaw: number,
+  anchorX: number,
+  anchorY: number,
+): OpsCanvasViewport {
+  const currentZoom = clampFinite(
+    viewport.zoom,
+    OPS_CANVAS_UI_ZOOM_MIN,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    1,
+  );
+  const nextZoom = roundCoord(
+    clampFinite(
+      nextZoomRaw,
+      OPS_CANVAS_UI_ZOOM_MIN,
+      OPS_CANVAS_UI_ZOOM_MAX,
+      currentZoom,
+    ),
+  );
+  if (nextZoom === currentZoom) {
+    return viewport;
+  }
+  const worldX = (anchorX - viewport.x) / currentZoom;
+  const worldY = (anchorY - viewport.y) / currentZoom;
+  return clampViewportForUi({
+    x: anchorX - worldX * nextZoom,
+    y: anchorY - worldY * nextZoom,
+    zoom: nextZoom,
+  });
+}
+
+export function computeFlightViewport(
+  target: OpsCanvasNodeGeometry,
+  stageSize: OpsCanvasStageSize,
+  targetZoom = 1,
+): OpsCanvasViewport {
+  const zoom = clampFinite(
+    targetZoom,
+    OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    1,
+  );
+  const centerX = target.x + target.width / 2;
+  const centerY = target.y + target.height / 2;
+  return clampViewportForUi({
+    x: stageSize.width / 2 - centerX * zoom,
+    y: stageSize.height / 2 - centerY * zoom,
+    zoom,
+  });
+}
+
+export function computeFitViewport(
+  geometries: readonly OpsCanvasNodeGeometry[],
+  stageSize: OpsCanvasStageSize,
+  padding = 96,
+): OpsCanvasViewport {
+  if (geometries.length === 0) {
+    return OPS_CANVAS_DEFAULT_VIEWPORT;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const geom of geometries) {
+    if (geom.x < minX) minX = geom.x;
+    if (geom.y < minY) minY = geom.y;
+    if (geom.x + geom.width > maxX) maxX = geom.x + geom.width;
+    if (geom.y + geom.height > maxY) maxY = geom.y + geom.height;
+  }
+  const worldW = Math.max(1, maxX - minX);
+  const worldH = Math.max(1, maxY - minY);
+  const availW = Math.max(160, stageSize.width - padding * 2);
+  const availH = Math.max(160, stageSize.height - padding * 2);
+  const zoom = clampFinite(
+    Math.min(availW / worldW, availH / worldH, 1.1),
+    OPS_CANVAS_UI_ZOOM_MIN,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    1,
+  );
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
+  return clampViewportForUi({
+    x: stageSize.width / 2 - centerX * zoom,
+    y: stageSize.height / 2 - centerY * zoom,
+    zoom,
+  });
+}
+
+export function computeVisibleWorldBounds(
+  viewport: OpsCanvasViewport,
+  stageSize: OpsCanvasStageSize,
+  overscanScreenPx = 120,
+): OpsCanvasWorldRect {
+  const safeZoom = clampFinite(
+    viewport.zoom,
+    OPS_CANVAS_UI_ZOOM_MIN,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    1,
+  );
+  const topLeft = screenToWorld(-overscanScreenPx, -overscanScreenPx, {
+    ...viewport,
+    zoom: safeZoom,
+  });
+  const bottomRight = screenToWorld(
+    stageSize.width + overscanScreenPx,
+    stageSize.height + overscanScreenPx,
+    { ...viewport, zoom: safeZoom },
+  );
+  return {
+    minX: topLeft.x,
+    minY: topLeft.y,
+    maxX: bottomRight.x,
+    maxY: bottomRight.y,
+  };
+}
+
+export function geometryIntersectsWorldRect(
+  geom: OpsCanvasNodeGeometry,
+  rect: OpsCanvasWorldRect,
+): boolean {
+  return (
+    geom.x <= rect.maxX &&
+    geom.x + geom.width >= rect.minX &&
+    geom.y <= rect.maxY &&
+    geom.y + geom.height >= rect.minY
+  );
+}
+
+export function isPointInsideGroup(
+  x: number,
+  y: number,
+  group: OpsCanvasGroupGeometry,
+): boolean {
+  return (
+    x >= group.x &&
+    x <= group.x + group.width &&
+    y >= group.y &&
+    y <= group.y + group.height
+  );
+}

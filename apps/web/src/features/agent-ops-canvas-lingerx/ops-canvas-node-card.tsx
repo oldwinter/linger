@@ -1,0 +1,464 @@
+import {
+  Alert02Icon,
+  ArrowRight01Icon,
+  BotIcon,
+  BubbleChatIcon,
+  Cancel01Icon,
+  Clock01Icon,
+  MessageMultiple01Icon,
+  Route01Icon,
+  Task01Icon,
+} from "@hugeicons/core-free-icons";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { Link } from "react-router";
+
+import { Icon } from "@/components/ui/icon";
+import { StatusPill } from "@/components/ui/status-pill";
+import { roomMessagesInfiniteQueryOptions } from "@/features/rooms/bootstrap-queries";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { statusToCalmTone, truncateCodePoints } from "./ops-canvas-model";
+import { opsCanvasMessages as m } from "./ops-canvas.messages";
+import type {
+  OpsCanvasNodeGeometry,
+  OpsCanvasNodeKind,
+  OpsCanvasNodeStatus,
+  OpsCanvasProjectedNode,
+} from "./ops-canvas-types";
+import {
+  OPS_CANVAS_COMPACT_HEIGHT,
+  OPS_CANVAS_COMPACT_WIDTH,
+  OPS_CANVAS_DETAIL_HEIGHT,
+  OPS_CANVAS_DETAIL_WIDTH,
+} from "./ops-canvas-viewport";
+
+function kindIcon(kind: OpsCanvasNodeKind) {
+  switch (kind) {
+    case "room":
+      return MessageMultiple01Icon;
+    case "side_chat":
+      return BubbleChatIcon;
+    case "agent":
+      return BotIcon;
+    case "task":
+      return Task01Icon;
+    case "automation":
+      return Clock01Icon;
+    case "approval":
+      return Alert02Icon;
+  }
+}
+
+function statusPillTone(
+  status: OpsCanvasNodeStatus,
+): "danger" | "info" | "neutral" | "success" | "warning" {
+  switch (status) {
+    case "working":
+      return "success";
+    case "needs_you":
+      return "warning";
+    case "error":
+      return "danger";
+    case "waiting":
+      return "info";
+    case "done":
+      return "neutral";
+  }
+}
+
+function kindLabelMessage(kind: OpsCanvasNodeKind, simple: boolean) {
+  switch (kind) {
+    case "room":
+      return m.kindRoom;
+    case "side_chat":
+      return m.kindSideChat;
+    case "agent":
+      return simple ? m.kindAgentEveryday : m.kindAgentEngineering;
+    case "task":
+      return m.kindTask;
+    case "automation":
+      return m.kindAutomation;
+    case "approval":
+      return m.kindApproval;
+  }
+}
+
+function statusLabelMessage(status: OpsCanvasNodeStatus) {
+  switch (status) {
+    case "working":
+      return m.statusWorking;
+    case "needs_you":
+      return m.statusNeedsYou;
+    case "waiting":
+      return m.statusWaiting;
+    case "done":
+      return m.statusDone;
+    case "error":
+      return m.statusError;
+  }
+}
+
+function OpsCanvasRoomMessagesPreview({
+  roomId,
+  tenantId,
+}: {
+  readonly roomId: string;
+  readonly tenantId: string;
+}) {
+  const runtime = useOptionalTeamHubRuntime();
+  if (!runtime) return null;
+  return (
+    <OpsCanvasRoomMessagesPreviewBody
+      client={runtime.client}
+      roomId={roomId}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function OpsCanvasRoomMessagesPreviewBody({
+  client,
+  roomId,
+  tenantId,
+}: {
+  readonly client: TeamHubClient;
+  readonly roomId: string;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+
+  const messagesQuery = useInfiniteQuery({
+    ...roomMessagesInfiniteQueryOptions(client, tenantId, roomId),
+    enabled: Boolean(tenantId && roomId),
+  });
+
+  const recentMessages = (messagesQuery.data?.pages ?? [])
+    .flatMap((page) => (Array.isArray(page.items) ? page.items : []))
+    .slice(-5);
+
+  return (
+    <div
+      className="mt-2.5 border-t border-border pt-2"
+      data-testid={`ops-canvas-room-preview-${roomId}`}
+    >
+      {messagesQuery.isLoading ? (
+        <p className="text-2xs text-app-muted">{t(m.loadingMessages)}</p>
+      ) : recentMessages.length === 0 ? (
+        <p className="text-2xs text-app-muted">{t(m.noRecentMessages)}</p>
+      ) : (
+        <ul className="space-y-1">
+          {recentMessages.map((msg) => {
+            const author =
+              msg.author?.display_name ?? msg.author?.id ?? t(m.kindRoom);
+            const snippet = truncateCodePoints(msg.raw_message ?? "", 72);
+            return (
+              <li
+                className="flex items-baseline gap-1.5 text-2xs leading-4"
+                key={msg.id}
+              >
+                <span className="shrink-0 font-semibold text-app-ink">
+                  {truncateCodePoints(author, 18)}:
+                </span>
+                <span className="min-w-0 flex-1 truncate text-app-muted">
+                  {snippet || "…"}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export interface OpsCanvasNodeCardProps {
+  readonly projected: OpsCanvasProjectedNode;
+  readonly geometry: OpsCanvasNodeGeometry;
+  readonly compact: boolean;
+  readonly selected: boolean;
+  readonly isWireHoverTarget: boolean;
+  readonly isExpandedRoom: boolean;
+  readonly readOnly: boolean;
+  readonly simple: boolean;
+  readonly tenantId: string;
+  readonly cancellingRuleId: string | null;
+  readonly onSelect: (nodeId: string) => void;
+  readonly onDragPointerDown: (
+    nodeId: string,
+    event: ReactPointerEvent<HTMLElement>,
+  ) => void;
+  readonly onPortPointerDown: (
+    nodeId: string,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) => void;
+  readonly onOpenApproval: (nodeId: string) => void;
+  readonly onToggleRoomPreview: (nodeId: string) => void;
+  readonly onCancelQueueRule: (ruleId: string) => void;
+}
+
+/**
+ * 3-tier semantic zoom card:
+ * - Tier 1 (`compact === true`, zoom < 0.65): 220x56 traffic-light pill
+ * - Tier 2 (`compact === false`, zoom >= 0.65): 300x144 detail card + wire port
+ * - Tier 3 (single clicked expanded Room): on-demand recent-5-messages preview
+ */
+export function OpsCanvasNodeCard({
+  cancellingRuleId,
+  compact,
+  geometry,
+  isExpandedRoom,
+  isWireHoverTarget,
+  onCancelQueueRule,
+  onDragPointerDown,
+  onOpenApproval,
+  onPortPointerDown,
+  onSelect,
+  onToggleRoomPreview,
+  projected,
+  readOnly,
+  selected,
+  simple,
+  tenantId,
+}: OpsCanvasNodeCardProps) {
+  const t = useT();
+  const { node } = projected;
+  const isNeedsYou = node.status === "needs_you" || node.kind === "approval";
+  const isRoomKind = node.kind === "room" || node.kind === "side_chat";
+  const roomHref = node.roomId
+    ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(node.roomId)}/chat`
+    : null;
+
+  const borderClass = isWireHoverTarget
+    ? "border-app-info ring-2 ring-ring"
+    : projected.hasConflict || node.status === "error"
+      ? "border-(--app-status-danger-border)"
+      : isNeedsYou
+        ? "border-(--app-status-warning-border)"
+        : selected
+          ? "border-app-border-interactive ring-2 ring-ring"
+          : "border-border";
+
+  if (compact) {
+    return (
+      <button
+        className={cn(
+          "absolute flex cursor-grab select-none items-center gap-2.5 rounded-2xl border bg-app-surface px-3.5 py-2.5 text-left text-app-ink shadow-sm transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing",
+          borderClass,
+        )}
+        data-ops-node-id={node.id}
+        data-ops-node-kind={node.kind}
+        data-ops-node-status={node.status}
+        data-ops-node-tier="compact"
+        data-testid={`ops-canvas-node-${node.id}`}
+        data-voice-readonly=""
+        onClick={(event) => {
+          event.stopPropagation();
+          onSelect(node.id);
+          if (isNeedsYou) {
+            onOpenApproval(node.id);
+          }
+        }}
+        onPointerDown={(event) => {
+          if (readOnly) return;
+          onDragPointerDown(node.id, event);
+        }}
+        style={{
+          height: `${OPS_CANVAS_COMPACT_HEIGHT}px`,
+          transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
+          width: `${OPS_CANVAS_COMPACT_WIDTH}px`,
+        }}
+        type="button"
+      >
+        <CalmStatusDot size="sm" tone={statusToCalmTone(node.status)} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs font-semibold text-app-ink">
+            {projected.title}
+          </span>
+          <span className="block truncate text-2xs text-app-muted">
+            {t(kindLabelMessage(node.kind, simple))} ·{" "}
+            {t(statusLabelMessage(node.status))}
+          </span>
+        </span>
+      </button>
+    );
+  }
+
+  return (
+    <article
+      className={cn(
+        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-shadow hover:shadow-md active:cursor-grabbing",
+        borderClass,
+      )}
+      data-ops-node-id={node.id}
+      data-ops-node-kind={node.kind}
+      data-ops-node-status={node.status}
+      data-ops-node-tier="detail"
+      data-testid={`ops-canvas-node-${node.id}`}
+      onPointerDown={(event) => {
+        if ((event.target as HTMLElement | null)?.closest("button, a, input")) {
+          return;
+        }
+        onSelect(node.id);
+        if (readOnly) return;
+        onDragPointerDown(node.id, event);
+      }}
+      style={{
+        minHeight: `${OPS_CANVAS_DETAIL_HEIGHT}px`,
+        transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
+        width: `${OPS_CANVAS_DETAIL_WIDTH}px`,
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-app-ink">
+            <Icon icon={kindIcon(node.kind)} size={14} />
+          </span>
+          <div className="min-w-0">
+            <h3 className="truncate text-sm font-semibold leading-5 text-app-ink">
+              {projected.title}
+            </h3>
+            <p className="text-2xs text-app-muted">
+              {t(kindLabelMessage(node.kind, simple))}
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <CalmStatusDot size="xs" tone={statusToCalmTone(node.status)} />
+          <StatusPill tone={statusPillTone(node.status)}>
+            {t(statusLabelMessage(node.status))}
+          </StatusPill>
+        </div>
+      </div>
+
+      <p className="mt-2 line-clamp-2 text-xs leading-4 text-app-muted">
+        {projected.summary}
+      </p>
+
+      {!simple && (projected.runBadgeId || projected.blockedByCount > 0) ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
+          {projected.runBadgeId ? (
+            <span className="rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono">
+              {t(m.runBadge, { id: projected.runBadgeId })}
+            </span>
+          ) : null}
+          {projected.blockedByCount > 0 ? (
+            <span className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text) tabular-nums">
+              {t(m.blockedCount, { count: projected.blockedByCount })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {projected.activeQueueRule ? (
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2 py-1 text-2xs">
+          <span className="flex min-w-0 items-center gap-1 text-app-info">
+            <Icon className="shrink-0" icon={Route01Icon} size={11} />
+            <span className="truncate">
+              {t(m.queuedBehind, {
+                target: projected.queuedBehindTitle ?? "",
+              })}
+            </span>
+          </span>
+          {!readOnly ? (
+            <button
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid={`ops-canvas-cancel-queue-${projected.activeQueueRule.ruleId}`}
+              data-voice-risk="confirm"
+              disabled={cancellingRuleId === projected.activeQueueRule.ruleId}
+              onClick={(event) => {
+                event.stopPropagation();
+                onCancelQueueRule(projected.activeQueueRule!.ruleId);
+              }}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={10} />
+              <span>
+                {cancellingRuleId === projected.activeQueueRule.ruleId
+                  ? t(m.cancellingQueue)
+                  : t(m.cancelQueue)}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isNeedsYou ? (
+            <button
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid={`ops-canvas-handle-${node.id}`}
+              data-voice-risk="confirm"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenApproval(node.id);
+              }}
+              type="button"
+            >
+              <span>{t(m.handleNow)}</span>
+            </button>
+          ) : null}
+
+          {isRoomKind && node.roomId ? (
+            <button
+              aria-expanded={isExpandedRoom}
+              className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2.5 text-2xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid={`ops-canvas-preview-toggle-${node.id}`}
+              data-voice-readonly=""
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleRoomPreview(node.id);
+              }}
+              type="button"
+            >
+              <span>
+                {isExpandedRoom ? t(m.collapsePreview) : t(m.recentMessages)}
+              </span>
+            </button>
+          ) : null}
+
+          {roomHref ? (
+            <Link
+              className="inline-flex h-7 items-center gap-0.5 rounded-full border border-border bg-app-surface px-2.5 text-2xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
+              onClick={(event) => event.stopPropagation()}
+              to={roomHref}
+            >
+              <span>{t(m.openRoom)}</span>
+              <Icon icon={ArrowRight01Icon} size={11} />
+            </Link>
+          ) : null}
+        </div>
+
+        {projected.completable && !readOnly ? (
+          <button
+            aria-label={t(m.dragWirePortAria, { title: projected.title })}
+            className="inline-flex size-6 shrink-0 cursor-crosshair items-center justify-center rounded-full border border-app-border-strong bg-app-surface-soft text-app-muted transition-colors hover:border-border-hover hover:bg-app-hover hover:text-app-info focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-ops-port-out={node.id}
+            data-testid={`ops-canvas-port-${node.id}`}
+            data-voice-risk="confirm"
+            onPointerDown={(event) => {
+              event.stopPropagation();
+              onPortPointerDown(node.id, event);
+            }}
+            title={t(m.dragWireHint)}
+            type="button"
+          >
+            <Icon icon={Route01Icon} size={12} />
+          </button>
+        ) : null}
+      </div>
+
+      {isExpandedRoom && isRoomKind && node.roomId ? (
+        <OpsCanvasRoomMessagesPreview
+          roomId={node.roomId}
+          tenantId={tenantId}
+        />
+      ) : null}
+    </article>
+  );
+}
