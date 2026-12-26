@@ -2,10 +2,17 @@ package relaytransport
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
 )
+
+type noopTestWire struct{}
+
+func (noopTestWire) Read(context.Context) ([]byte, error)  { return nil, ErrSessionClosed }
+func (noopTestWire) Write(context.Context, []byte) error   { return ErrSessionClosed }
+func (noopTestWire) Close(int, string)                     {}
 
 func TestTransportVPNRouteOrderingPoliciesAndAirplaneMode(t *testing.T) {
 	t.Parallel()
@@ -107,5 +114,102 @@ func TestTransportVPNRouteOrderingPoliciesAndAirplaneMode(t *testing.T) {
 	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("EnsureConnected took too long with zero endpoints: %v", time.Since(start))
+	}
+}
+
+func TestIsTailscaleEndpointURLExactMatching(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		url  string
+		want bool
+	}{
+		{"ws://100.64.0.1:39081", true},
+		{"ws://100.127.255.254:39081", true},
+		{"ws://mac-mini.tail1234.ts.net:39081", true},
+		{"ws://[fd7a:115c:a1e0::1]:39081", true},
+		{"ws://100.1.1.1:39081", false},
+		{"ws://100.63.255.255:39081", false},
+		{"ws://100.128.0.1:39081", false},
+		{"ws://100.64.foo.bar:39081", false},
+		{"ws://192.168.1.10:39081/path/.ts.net", false},
+		{"ws://10.126.126.2:39081?next=mac.tail123.ts.net", false},
+		{"ws://evil.ts.net:39081", false},
+	} {
+		if got := IsTailscaleEndpointURL(tc.url); got != tc.want {
+			t.Errorf("IsTailscaleEndpointURL(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestTransportWelcomeClearsVPNOnExplicitEmptySliceAndPreservesOnOmitted(t *testing.T) {
+	t.Parallel()
+
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:  hostKey.Public,
+		PhoneKey:       phoneKey,
+		LANEndpoints:   []string{"ws://192.168.1.42:39081"},
+		VPNEndpoints:   []string{"ws://10.126.126.2:39081"},
+		RelayEndpoints: []string{"wss://relay.example.test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	closedCh := make(chan struct{})
+	close(closedCh)
+
+	// Legacy server omits "vpn" -> JSON unmarshals VPN as nil -> existing VPNEndpoints preserved.
+	var legacyWelcome WelcomePayload
+	if err := json.Unmarshal([]byte(`{"type":"welcome","lan":["ws://192.168.1.42:39081"],"relays":[{"id":"r1","url":"wss://relay.example.test","label":"Relay"}]}`), &legacyWelcome); err != nil {
+		t.Fatal(err)
+	}
+	if legacyWelcome.VPN != nil {
+		t.Fatalf("legacy welcome without vpn key unmarshaled VPN = %#v, want nil", legacyWelcome.VPN)
+	}
+	legacySess := &Session{
+		wire:    noopTestWire{},
+		closing: true,
+		closed:  closedCh,
+		cancel:  func(error) {},
+		welcome: legacyWelcome,
+	}
+	if !tr.installSessionWithReason(legacySess, RouteLAN, "ws://192.168.1.42:39081", "resume", false) {
+		t.Fatal("installSession legacy failed")
+	}
+	tr.SetPreferredRoute(RouteVPN)
+	if cands := tr.Candidates(); len(cands) != 1 || cands[0].URL != "ws://10.126.126.2:39081" {
+		t.Fatalf("legacy welcome should preserve vpn endpoints, got %+v", cands)
+	}
+
+	// New server sends explicit empty "vpn": [] -> clears stale VPNEndpoints.
+	var clearedWelcome WelcomePayload
+	if err := json.Unmarshal([]byte(`{"type":"welcome","lan":["ws://192.168.1.42:39081"],"vpn":[],"relays":[{"id":"r1","url":"wss://relay.example.test","label":"Relay"}]}`), &clearedWelcome); err != nil {
+		t.Fatal(err)
+	}
+	if clearedWelcome.VPN == nil || len(clearedWelcome.VPN) != 0 {
+		t.Fatalf("cleared welcome unmarshaled VPN = %#v, want non-nil empty slice", clearedWelcome.VPN)
+	}
+	clearedSess := &Session{
+		wire:    noopTestWire{},
+		closing: true,
+		closed:  closedCh,
+		cancel:  func(error) {},
+		welcome: clearedWelcome,
+	}
+	if !tr.installSessionWithReason(clearedSess, RouteLAN, "ws://192.168.1.42:39081", "resume", false) {
+		t.Fatal("installSession cleared failed")
+	}
+	if cands := tr.Candidates(); len(cands) != 0 {
+		t.Fatalf("explicit empty welcome.VPN should clear stale vpn endpoints, got %+v", cands)
 	}
 }

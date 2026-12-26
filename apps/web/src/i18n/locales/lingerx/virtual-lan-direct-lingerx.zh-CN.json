@@ -6,6 +6,7 @@
     "previewVpn": {
       "other": "{count} 个虚拟局域网直连地址"
     },
+    "remoteSectionDescription": "透明四层路由优先级：优先局域网直连，其次 Tailscale 与虚拟局域网直连，仅在启用时回落到端到端加密中继。",
     "routePrefAuto": "自动",
     "routePrefAutoHint": "自动按局域网、Tailscale、虚拟局域网（EasyTier / ZeroTier / WireGuard）、中继顺序连接。",
     "routePrefLanOnly": "仅局域网",

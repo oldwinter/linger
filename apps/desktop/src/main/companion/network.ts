@@ -24,11 +24,13 @@ export interface DiscoveredAddresses {
   readonly lan: readonly string[];
   readonly tailscale: readonly string[];
   readonly vpn?: readonly string[];
+  readonly vpnCidrs?: readonly string[];
   readonly allIps: readonly string[];
 }
 
 export interface DiscoveredAddressesResult extends DiscoveredAddresses {
   readonly vpn: readonly string[];
+  readonly vpnCidrs: readonly string[];
 }
 
 export interface DiscoverAddressesOptions {
@@ -278,6 +280,38 @@ export function classifyInterfaceEntries(
   return { lan, tailscale, vpn, excluded };
 }
 
+function ipv4ToUint32(ip: string): number | null {
+  if (!net.isIPv4(ip)) return null;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return (
+    ((octets[0]! << 24) |
+      (octets[1]! << 16) |
+      (octets[2]! << 8) |
+      octets[3]!) >>>
+    0
+  );
+}
+
+export function isIpv4InCidr(ip: string, cidr: string): boolean {
+  const slashIdx = cidr.lastIndexOf("/");
+  if (slashIdx <= 0) return false;
+  const baseIp = cidr.slice(0, slashIdx).trim();
+  const rawBits = cidr.slice(slashIdx + 1).trim();
+  if (!/^\d{1,2}$/u.test(rawBits)) return false;
+  const prefixBits = Number(rawBits);
+  if (prefixBits < 1 || prefixBits > 32) return false;
+  const ipNum = ipv4ToUint32(ip);
+  const baseNum = ipv4ToUint32(baseIp);
+  if (ipNum === null || baseNum === null) return false;
+  const mask = prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
+  return (ipNum & mask) >>> 0 === (baseNum & mask) >>> 0;
+}
+
 function isReservedManualIpv4(ip: string): boolean {
   if (
     isIpv4Loopback(ip) ||
@@ -289,7 +323,7 @@ function isReservedManualIpv4(ip: string): boolean {
     return true;
   }
   const first = Number(ip.split(".")[0]);
-  return first === 0 || (first >= 224 && first <= 239);
+  return first === 0 || first >= 224;
 }
 
 export function validateManualVirtualNetHost(raw: string): string | null {
@@ -333,6 +367,9 @@ export function validateManualVirtualNetHosts(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of rawHosts) {
+    if (CONTROL_CHAR_PATTERN.test(item)) {
+      return { ok: false, code: "INVALID_HOST", invalidValue: item };
+    }
     const trimmed = item.trim();
     if (!trimmed) continue;
     const valid = validateManualVirtualNetHost(trimmed);
@@ -538,6 +575,17 @@ export function discoverAddresses(
   }
 
   const classified = classifyInterfaceEntries(ipv4Entries);
+  const acceptedVpnSet = new Set(classified.vpn);
+  const vpnCidrSet = new Set<string>();
+  for (const entry of ipv4Entries) {
+    const { bucket, canonicalIp } = classifyInterfaceEntry(entry);
+    if (bucket === "vpn" && acceptedVpnSet.has(canonicalIp)) {
+      const bits =
+        entry.prefixBits >= 1 && entry.prefixBits <= 32 ? entry.prefixBits : 32;
+      vpnCidrSet.add(`${canonicalIp}/${bits}`);
+    }
+  }
+  const vpnCidrs = [...vpnCidrSet].sort(compareAscii);
   const autoTailscale = [
     ...classified.tailscale,
     ...[...tailscaleV6Set].sort(compareAscii),
@@ -563,6 +611,7 @@ export function discoverAddresses(
     lan: merged.lan,
     tailscale: merged.tailscale,
     vpn: merged.vpn,
+    vpnCidrs,
     allIps,
   };
 }

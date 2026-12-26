@@ -229,3 +229,73 @@ func TestRequestPushGrantRoundTrip(t *testing.T) {
 		t.Fatalf("grant = %q, want sealed_grant_ok", got.Grant)
 	}
 }
+
+func TestSplitNoiseDirectURLsExactTailscaleMatching(t *testing.T) {
+	lan, ts := splitNoiseDirectURLs([]string{
+		"ws://192.168.1.10:39081",
+		"ws://100.1.1.1:39081",
+		"ws://100.64.foo.bar:39081",
+		"ws://192.168.1.10:39081/fake.ts.net",
+		"ws://100.64.10.2:39081",
+		"ws://studio.tail123.ts.net:39081",
+	})
+	if len(lan) != 4 {
+		t.Fatalf("lan = %v, want 4 non-Tailscale URLs", lan)
+	}
+	if len(ts) != 2 || ts[0] != "ws://100.64.10.2:39081" || ts[1] != "ws://studio.tail123.ts.net:39081" {
+		t.Fatalf("ts = %v, want exact Tailscale URLs only", ts)
+	}
+}
+
+func TestClientProbeAndSelectEndpointHonorsVPNPreference(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vpnCalled := false
+	vpnMux := http.NewServeMux()
+	vpnMux.HandleFunc("GET /companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		vpnCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	vpnSrv := httptest.NewServer(vpnMux)
+	defer vpnSrv.Close()
+
+	lanCalled := false
+	lanMux := http.NewServeMux()
+	lanMux.HandleFunc("GET /companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		lanCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	lanSrv := httptest.NewServer(lanMux)
+	defer lanSrv.Close()
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:         lanSrv.URL,
+		VPNNoiseURLs:    []string{vpnSrv.URL},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteVPN,
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok",
+		AllowPlainHTTP:  true,
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(vpn): %v", err)
+	}
+	if !vpnCalled || lanCalled || res.Target.Via != "vpn" || client.ActiveRouteTier() != relaytransport.RouteVPN {
+		t.Fatalf("vpn preference mismatch: vpnCalled=%v lanCalled=%v target=%+v tier=%q", vpnCalled, lanCalled, res.Target, client.ActiveRouteTier())
+	}
+}

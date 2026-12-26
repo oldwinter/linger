@@ -1216,16 +1216,40 @@ function isLoopbackControlUrl(rawUrl: string): boolean {
   }
 }
 
+export type ManualVirtualNetHostsSyncMode = "explicit" | "startup";
+
+export interface ManualVirtualNetHostsSyncRequest {
+  readonly mode?: ManualVirtualNetHostsSyncMode;
+  readonly hasPendingSync?: boolean;
+}
+
+export interface ManualVirtualNetHostsSyncResult {
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly unsupported?: boolean;
+  readonly skippedPush?: boolean;
+  readonly remoteHosts?: readonly string[];
+}
+
+function stringArraysEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
 export async function syncManualVirtualNetHostsToTeamHub(options: {
   readonly serverUrl?: string;
   readonly hosts: readonly string[];
+  readonly mode?: ManualVirtualNetHostsSyncMode;
+  readonly hasPendingSync?: boolean;
   readonly resolveAuthToken?: () => string | undefined;
   readonly resolveSessionCookie?: (
     serverUrl: string,
   ) => Promise<string | undefined>;
   readonly fetchImpl?: typeof fetch;
   readonly log?: Logger;
-}): Promise<{ readonly ok: boolean; readonly status?: number }> {
+}): Promise<ManualVirtualNetHostsSyncResult> {
   const serverUrl = options.serverUrl?.trim();
   if (!serverUrl || !isLoopbackControlUrl(serverUrl)) {
     return { ok: false };
@@ -1249,6 +1273,74 @@ export async function syncManualVirtualNetHostsToTeamHub(options: {
   timer.unref?.();
   try {
     const target = new URL("/v0/mobile/relays", serverUrl).toString();
+    // Probe capability and current TeamHub state before mutating so mixed-version
+    // older TeamHub servers never receive guaranteed-400 PATCH requests and stale
+    // startup caches never clobber newer TeamHub state.
+    const probeResponse = await fetchFn(target, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!probeResponse.ok) {
+      options.log?.warn("companion.manual_virtual_net_hosts_probe_failed", {
+        status: probeResponse.status,
+      });
+      return { ok: false, status: probeResponse.status };
+    }
+    let probeBody: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = await probeResponse.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        probeBody = parsed as Record<string, unknown>;
+      }
+    } catch {
+      probeBody = null;
+    }
+    const supportsVirtualLan = Boolean(
+      probeBody &&
+      (Array.isArray(probeBody.manual_virtual_net_hosts) ||
+        Array.isArray(probeBody.vpn_addresses)),
+    );
+    if (!supportsVirtualLan) {
+      return { ok: false, status: probeResponse.status, unsupported: true };
+    }
+    const remoteHosts = Array.isArray(probeBody?.manual_virtual_net_hosts)
+      ? (probeBody.manual_virtual_net_hosts as unknown[]).filter(
+          (entry): entry is string => typeof entry === "string",
+        )
+      : undefined;
+
+    const mode = options.mode ?? "explicit";
+    if (mode === "startup") {
+      if (options.hasPendingSync) {
+        if (remoteHosts && stringArraysEqual(remoteHosts, options.hosts)) {
+          return {
+            ok: true,
+            status: probeResponse.status,
+            skippedPush: true,
+            remoteHosts,
+          };
+        }
+      } else {
+        if (remoteHosts && remoteHosts.length > 0) {
+          return {
+            ok: true,
+            status: probeResponse.status,
+            skippedPush: true,
+            remoteHosts,
+          };
+        }
+        if (options.hosts.length === 0) {
+          return {
+            ok: true,
+            status: probeResponse.status,
+            skippedPush: true,
+            remoteHosts: remoteHosts ?? [],
+          };
+        }
+      }
+    }
+
     const response = await fetchFn(target, {
       method: "PATCH",
       headers,
@@ -1261,8 +1353,13 @@ export async function syncManualVirtualNetHostsToTeamHub(options: {
       options.log?.warn("companion.manual_virtual_net_hosts_sync_rejected", {
         status: response.status,
       });
+      return { ok: false, status: response.status };
     }
-    return { ok: response.ok, status: response.status };
+    return {
+      ok: true,
+      status: response.status,
+      remoteHosts: [...options.hosts],
+    };
   } catch (error) {
     options.log?.warn("companion.manual_virtual_net_hosts_sync_failed", {
       error: sanitizeErrorForRenderer(error),
@@ -1297,6 +1394,13 @@ export function registerCompanionVaultIpc(options: {
   readonly store: CompanionVaultKeysHost;
   readonly airGap?: CompanionAirGapAdapter;
   readonly syncManualVirtualNetHosts?: (
+    hosts: readonly string[],
+    request?: ManualVirtualNetHostsSyncRequest,
+  ) =>
+    | Promise<ManualVirtualNetHostsSyncResult | void>
+    | ManualVirtualNetHostsSyncResult
+    | void;
+  readonly onManualVirtualNetHostsChanged?: (
     hosts: readonly string[],
   ) => Promise<void> | void;
 }): void {
@@ -1419,6 +1523,7 @@ export function registerCompanionVaultIpc(options: {
       nextPatch.companion = {
         ...ctx.config.get().companion,
         manualVirtualNetHosts: [...validatedManualVirtualNetHosts],
+        manualVirtualNetHostsPendingSync: true,
       };
     }
     if (Object.keys(nextPatch).length > 0) {
@@ -1426,10 +1531,40 @@ export function registerCompanionVaultIpc(options: {
     }
     if (
       validatedManualVirtualNetHosts !== undefined &&
+      options.onManualVirtualNetHostsChanged
+    ) {
+      try {
+        await options.onManualVirtualNetHostsChanged(
+          validatedManualVirtualNetHosts,
+        );
+      } catch (error) {
+        ctx.log.warn("companion.manual_virtual_net_hosts_refresh_failed", {
+          error: sanitizeErrorForRenderer(error),
+        });
+      }
+    }
+    if (
+      validatedManualVirtualNetHosts !== undefined &&
       options.syncManualVirtualNetHosts
     ) {
       try {
-        await options.syncManualVirtualNetHosts(validatedManualVirtualNetHosts);
+        const result = await options.syncManualVirtualNetHosts(
+          validatedManualVirtualNetHosts,
+          { mode: "explicit", hasPendingSync: true },
+        );
+        if (result === undefined || result.ok) {
+          const latestCompanion = ctx.config.get().companion;
+          const latestHosts = latestCompanion?.manualVirtualNetHosts ?? [];
+          if (stringArraysEqual(latestHosts, validatedManualVirtualNetHosts)) {
+            ctx.config.update({
+              companion: {
+                ...latestCompanion,
+                manualVirtualNetHosts: [...latestHosts],
+                manualVirtualNetHostsPendingSync: undefined,
+              },
+            });
+          }
+        }
       } catch (error) {
         ctx.log.warn("companion.manual_virtual_net_hosts_sync_failed", {
           error: sanitizeErrorForRenderer(error),

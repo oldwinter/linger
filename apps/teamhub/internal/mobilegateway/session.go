@@ -59,11 +59,11 @@ type helloPayload struct {
 }
 
 type welcomePayload struct {
-	Type    string   `json:"type"`
-	PhoneID string   `json:"phone_id,omitempty"`
-	Name    string   `json:"name,omitempty"`
-	LAN     []string `json:"lan"`
-	VPN     []string `json:"vpn,omitempty"`
+	Type    string    `json:"type"`
+	PhoneID string    `json:"phone_id,omitempty"`
+	Name    string    `json:"name,omitempty"`
+	LAN     []string  `json:"lan"`
+	VPN     *[]string `json:"vpn,omitempty"`
 	// Relay is the first node, for phones that know only one.
 	Relay  string  `json:"relay,omitempty"`
 	Relays []Relay `json:"relays"`
@@ -152,12 +152,16 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 		firstRelay = relays[0].URL
 	}
 	downlinkWindow := negotiateDownlinkWindow(hello.DownlinkWindow)
-	welcome := welcomePayload{Type: "welcome", PhoneID: phone.ID, Name: g.computerName, LAN: g.lanEndpoints(), VPN: g.vpnEndpoints(), Relay: firstRelay, Relays: relays, DownlinkWindow: downlinkWindow}
+	vpnEndpoints := g.vpnEndpoints()
+	if vpnEndpoints == nil {
+		vpnEndpoints = []string{}
+	}
+	welcome := welcomePayload{Type: "welcome", PhoneID: phone.ID, Name: g.computerName, LAN: g.lanEndpoints(), VPN: &vpnEndpoints, Relay: firstRelay, Relays: relays, DownlinkWindow: downlinkWindow}
 	switch {
 	case code != "":
 		welcome = welcomePayload{Type: "error", Code: code, LAN: []string{}}
 	case phone.Pending:
-		welcome = welcomePayload{Type: "pending", PhoneID: phone.ID, Name: g.computerName, Code: phone.ConfirmationCode, LAN: g.lanEndpoints(), VPN: g.vpnEndpoints(), Relay: firstRelay, Relays: relays, DownlinkWindow: downlinkWindow}
+		welcome = welcomePayload{Type: "pending", PhoneID: phone.ID, Name: g.computerName, Code: phone.ConfirmationCode, LAN: g.lanEndpoints(), VPN: &vpnEndpoints, Relay: firstRelay, Relays: relays, DownlinkWindow: downlinkWindow}
 	}
 	encoded, err := json.Marshal(welcome)
 	if err != nil {

@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import vm from "node:vm";
@@ -18,6 +19,7 @@ import type {
 } from "./companion/gateway.js";
 import { MdnsResponder } from "./companion/mdns.js";
 import { parseStandaloneArgs } from "./companion/standalone.js";
+import { certificateCoversSans } from "./companion/tls.js";
 
 const fake = vi.hoisted(() => {
   /* eslint-disable @typescript-eslint/no-require-imports */
@@ -1167,5 +1169,117 @@ describe("MobileCompanionModule", () => {
     expect(order).toEqual(["before-show", "window-show"]);
 
     await host.stop("quit");
+  });
+
+  it("wires getAddresses/getManualVirtualNetHosts into CompanionGateway and refreshes TLS SANs without changing SPKI fingerprint", async () => {
+    const userData = tempDirectory();
+    const capturedOptions: CompanionGatewayOptions[] = [];
+    const gatewayStarts: number[] = [];
+    const gatewayStops: number[] = [];
+    let running = false;
+
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Studio Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      discoverAddresses: () => ({
+        lan: ["192.168.1.42"],
+        tailscale: ["100.88.1.2"],
+        vpn: ["10.126.126.2"],
+        vpnCidrs: ["10.126.126.2/24"],
+        allIps: [
+          "127.0.0.1",
+          "::1",
+          "192.168.1.42",
+          "100.88.1.2",
+          "10.126.126.2",
+        ],
+      }),
+      gatewayFactory: (opts) => {
+        capturedOptions.push(opts);
+        return {
+          start: async () => {
+            running = true;
+            gatewayStarts.push(capturedOptions.length);
+            return opts.port;
+          },
+          stop: async () => {
+            running = false;
+            gatewayStops.push(capturedOptions.length);
+          },
+          running: () => running,
+          port: () => (running ? opts.port : undefined),
+          activeConnectionsForDevice: () => ({ total: 0, sse: 0, ws: 0 }),
+          revokeDeviceConnections: () => undefined,
+          invalidateAddressCache: () => undefined,
+        } as unknown as CompanionGateway;
+      },
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: true,
+          port: 48210,
+          advertiseMdns: false,
+          tls: true,
+        },
+      },
+    );
+    await host.start();
+    try {
+      await vi.waitFor(() => expect(capturedOptions.length).toBe(1));
+      const initialOpts = capturedOptions[0]!;
+      expect(initialOpts.getAddresses?.().vpn).toEqual(["10.126.126.2"]);
+      expect(initialOpts.getManualVirtualNetHosts?.()).toEqual([]);
+      const initialFingerprint = initialOpts.tlsMaterial!.fingerprint;
+      const initialCert = new X509Certificate(initialOpts.tlsMaterial!.certPem);
+      expect(
+        certificateCoversSans(
+          initialCert,
+          ["studio.easytier.local"],
+          ["10.126.126.9"],
+        ),
+      ).toBe(false);
+
+      // Update manual virtual LAN hosts at runtime and refresh.
+      host.ctx.config.update({
+        companion: {
+          manualVirtualNetHosts: ["10.126.126.9", "studio.easytier.local"],
+        },
+      });
+      await module.refreshManualVirtualNetHosts();
+
+      expect(capturedOptions.length).toBe(2);
+      const refreshedOpts = capturedOptions[1]!;
+      expect(refreshedOpts.getManualVirtualNetHosts?.()).toEqual([
+        "10.126.126.9",
+        "studio.easytier.local",
+      ]);
+      // SPKI fingerprint MUST remain identical while new SANs are covered.
+      expect(refreshedOpts.tlsMaterial!.fingerprint).toBe(initialFingerprint);
+      const refreshedCert = new X509Certificate(
+        refreshedOpts.tlsMaterial!.certPem,
+      );
+      expect(
+        certificateCoversSans(
+          refreshedCert,
+          ["studio.easytier.local"],
+          ["10.126.126.9"],
+        ),
+      ).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
   });
 });

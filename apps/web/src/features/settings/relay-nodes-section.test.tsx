@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
@@ -9,6 +13,10 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { relayNodesQueryKey } from "./phone-queries";
 import { AwayFromWifiSection } from "./relay-nodes-section";
+import {
+  parseManualVirtualNetHostsInput,
+  validateManualVirtualNetHost,
+} from "./virtual-lan-manual-hosts";
 
 function renderRelays(
   airGapped: boolean,
@@ -185,4 +193,45 @@ it("maps 403 RELAY_PRIVATE_FROM_PHONE cleanly when a remote phone attempts to ed
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Manual virtual LAN addresses can only be changed on this computer.",
   );
+});
+
+it("matches every shared manual virtual LAN host golden vector identically to TeamHub Go and Desktop TS", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const fixturePath = path.resolve(
+    testDir,
+    "../../../../../contracts/fixtures/direct-addrs-virtual-lan-vectors.json",
+  );
+  const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+    readonly manual_host_cases: readonly {
+      readonly name: string;
+      readonly raw_input?: string;
+      readonly expected_valid?: boolean;
+      readonly expected_parsed?: readonly string[];
+      readonly invalid_inputs?: readonly string[];
+      readonly invalid_single_hosts?: readonly string[];
+    }[];
+  };
+
+  expect(fixtures.manual_host_cases.length).toBeGreaterThan(0);
+  for (const tc of fixtures.manual_host_cases) {
+    if (tc.expected_valid) {
+      const parsed = parseManualVirtualNetHostsInput(tc.raw_input ?? "");
+      expect(parsed.ok, tc.name).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.hosts, tc.name).toEqual(tc.expected_parsed);
+      }
+    }
+    for (const bad of tc.invalid_inputs ?? []) {
+      expect(
+        parseManualVirtualNetHostsInput(bad).ok,
+        `${tc.name}: ${bad}`,
+      ).toBe(false);
+    }
+    for (const badSingle of tc.invalid_single_hosts ?? []) {
+      expect(
+        validateManualVirtualNetHost(badSingle),
+        `${tc.name} single: ${JSON.stringify(badSingle)}`,
+      ).toBeNull();
+    }
+  }
 });

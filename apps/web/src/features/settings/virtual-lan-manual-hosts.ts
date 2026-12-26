@@ -39,8 +39,8 @@ function isReservedManualIpv4(
   if (a === 169 && b === 254) return true;
   // RFC 2544 / proxy TUN Fake-IP 198.18.0.0/15
   if (a === 198 && (b === 18 || b === 19)) return true;
-  // Unspecified 0.0.0.0/8, multicast 224.0.0.0/4, broadcast 255.255.255.255
-  if (a === 0 || (a >= 224 && a <= 239)) return true;
+  // Unspecified 0.0.0.0/8, multicast 224.0.0.0/4, reserved/broadcast 240.0.0.0/4
+  if (a === 0 || a >= 224) return true;
   if (a === 255 && b === 255 && c === 255 && d === 255) return true;
   return false;
 }

@@ -11,6 +11,7 @@ import {
   extractHostName,
   isAllowedHostHeader,
   isBenchmarkOrProxyTunIpv4,
+  isIpv4InCidr,
   isIpv6LinkLocal,
   isIpv6Loopback,
   isIpv6Ula,
@@ -22,6 +23,8 @@ import {
   mergeManualVirtualNetHosts,
   normalizeCustomHost,
   parseManualVirtualNetHosts,
+  validateManualVirtualNetHost,
+  validateManualVirtualNetHosts,
   type InterfaceAddrEntry,
 } from "./network.js";
 
@@ -306,6 +309,7 @@ interface GoldenVectorFile {
     readonly expected_merged_tailscale?: readonly string[];
     readonly expected_merged_vpn?: readonly string[];
     readonly invalid_inputs?: readonly string[];
+    readonly invalid_single_hosts?: readonly string[];
   }[];
 }
 
@@ -358,10 +362,20 @@ describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
   it("matches every shared manual virtual LAN host parsing and merging golden vector", () => {
     expect(fixtures.manual_host_cases.length).toBeGreaterThan(0);
     for (const tc of fixtures.manual_host_cases) {
-      if (tc.invalid_inputs) {
-        for (const bad of tc.invalid_inputs) {
+      if (tc.invalid_inputs || tc.invalid_single_hosts) {
+        for (const bad of tc.invalid_inputs ?? []) {
           const res = parseManualVirtualNetHosts(bad);
           expect(res.ok, `${tc.name}: ${bad}`).toBe(false);
+        }
+        for (const badSingle of tc.invalid_single_hosts ?? []) {
+          expect(
+            validateManualVirtualNetHost(badSingle),
+            `${tc.name} single: ${JSON.stringify(badSingle)}`,
+          ).toBeNull();
+          expect(
+            validateManualVirtualNetHosts([badSingle]).ok,
+            `${tc.name} list: ${JSON.stringify(badSingle)}`,
+          ).toBe(false);
         }
         continue;
       }
@@ -408,5 +422,16 @@ describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
       "10.126.126.2",
       "10.200.0.2",
     ]);
+    expect(discovered.vpnCidrs).toEqual([
+      "10.126.126.1/24",
+      "10.126.126.2/24",
+      "10.147.20.8/24",
+      "10.200.0.2/24",
+      "172.24.0.9/16",
+    ]);
+    expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/24")).toBe(true);
+    expect(isIpv4InCidr("10.126.127.9", "10.126.126.2/24")).toBe(false);
+    expect(isIpv4InCidr("192.168.1.50", "10.126.126.2/24")).toBe(false);
+    expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/0")).toBe(false);
   });
 });

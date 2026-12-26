@@ -1,10 +1,15 @@
 package app
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +19,15 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+type failingSetAllEnabledRelayStore struct {
+	testMobileRelayStore
+	setAllErr error
+}
+
+func (s *failingSetAllEnabledRelayStore) SetAllEnabled(_ context.Context, _ bool) (bool, error) {
+	return s.enabled, s.setAllErr
+}
 
 func loopbackRelayGinContext(method, targetURL, body string) (*gin.Context, *httptest.ResponseRecorder) {
 	c, rec := companionGinContext(method, targetURL, body)
@@ -174,6 +188,111 @@ func TestUpdateMobileRelaysManualVirtualNetHostsSecurityAndValidation(t *testing
 		}
 		if !slices.Equal(appWithToken.mobileGateway.ManualVirtualNetHosts(), []string{"10.126.126.5"}) {
 			t.Fatalf("ManualVirtualNetHosts = %v", appWithToken.mobileGateway.ManualVirtualNetHosts())
+		}
+
+		r.GET("/v0/mobile/relays", appWithToken.requireSessionOrLocalControl(), appWithToken.listMobileRelayNodes)
+		getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v0/mobile/relays", nil)
+		getReq.RemoteAddr = "127.0.0.1:43211"
+		getReq.Header.Set("Authorization", "Bearer desktop-local-secret-token")
+		getW := httptest.NewRecorder()
+		r.ServeHTTP(getW, getReq)
+		if getW.Code != http.StatusOK {
+			t.Fatalf("loopback bearer GET = %d %s, want 200", getW.Code, getW.Body.String())
+		}
+		var getResp httpapi.MobileRelayNodeList
+		if err := json.Unmarshal(getW.Body.Bytes(), &getResp); err != nil {
+			t.Fatal(err)
+		}
+		if getResp.ManualVirtualNetHosts == nil || !slices.Equal(*getResp.ManualVirtualNetHosts, []string{"10.126.126.5"}) {
+			t.Fatalf("loopback bearer GET ManualVirtualNetHosts = %v", getResp.ManualVirtualNetHosts)
+		}
+	})
+
+	// 7. GET /v0/mobile/relays and Companion status omit manual_virtual_net_hosts for PhoneSession and remote callers.
+	t.Run("redacts_manual_virtual_net_hosts_on_phone_and_remote_reads", func(t *testing.T) {
+		// Local host GET still sees manual_virtual_net_hosts.
+		lc, lrec := loopbackRelayGinContext(http.MethodGet, "/v0/mobile/relays", "")
+		a.listMobileRelayNodes(lc)
+		if lrec.Code != http.StatusOK || !strings.Contains(lrec.Body.String(), `"manual_virtual_net_hosts"`) {
+			t.Fatalf("local GET = %d %s, want manual_virtual_net_hosts present", lrec.Code, lrec.Body.String())
+		}
+
+		// Paired Phone session GET must NOT leak manual_virtual_net_hosts.
+		pc, prec := loopbackRelayGinContext(http.MethodGet, "/v0/mobile/relays", "")
+		pc.Request = pc.Request.WithContext(mobilegateway.WithPhoneSession(pc.Request.Context(), []byte("phone_digest")))
+		a.listMobileRelayNodes(pc)
+		if prec.Code != http.StatusOK {
+			t.Fatalf("phone GET = %d %s", prec.Code, prec.Body.String())
+		}
+		if strings.Contains(prec.Body.String(), `"manual_virtual_net_hosts"`) {
+			t.Fatalf("phone GET unexpectedly leaked manual_virtual_net_hosts: %s", prec.Body.String())
+		}
+
+		// Companion status response for PhoneSession / remote request must NOT leak manual_virtual_net_hosts.
+		phoneRelayResp := a.toCompanionRelayStatusResponseForRequest(pc.Request, companionclient.RelayStatusView{Enabled: true})
+		if phoneRelayResp.ManualVirtualNetHosts != nil {
+			t.Fatalf("phone CompanionRelayStatusResponse leaked ManualVirtualNetHosts = %v", phoneRelayResp.ManualVirtualNetHosts)
+		}
+
+		// Non-loopback remote GET must NOT leak manual_virtual_net_hosts.
+		rc, rrec := companionGinContext(http.MethodGet, "/v0/mobile/relays", "")
+		rc.Request.RemoteAddr = "192.168.1.99:5555"
+		rc.Request.Host = "192.168.1.42:8080"
+		a.listMobileRelayNodes(rc)
+		if rrec.Code != http.StatusOK {
+			t.Fatalf("remote GET = %d %s", rrec.Code, rrec.Body.String())
+		}
+		if strings.Contains(rrec.Body.String(), `"manual_virtual_net_hosts"`) {
+			t.Fatalf("remote GET unexpectedly leaked manual_virtual_net_hosts: %s", rrec.Body.String())
+		}
+	})
+
+	// 8. Atomicity: when DB SetAllEnabled fails, manual_virtual_net_hosts is NOT written to memory or disk.
+	t.Run("does_not_persist_manual_hosts_when_set_all_enabled_fails", func(t *testing.T) {
+		persistPath := filepath.Join(t.TempDir(), "manual-virtual-net-hosts.json")
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		gwKey, err := mobilegateway.NewStaticKey(secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := mobilegateway.New(mobilegateway.Config{
+			Key:                       gwKey,
+			ComputerName:              "AtomicMac",
+			ManualVirtualNetHostsPath: persistPath,
+		}, http.NotFoundHandler(), nil, nil)
+		if _, err := gw.SetManualVirtualNetHosts([]string{"10.126.126.1"}); err != nil {
+			t.Fatal(err)
+		}
+		atomicApp := &App{
+			logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+			mobileGateway: gw,
+			mobileRelays: &failingSetAllEnabledRelayStore{
+				testMobileRelayStore: testMobileRelayStore{enabled: true},
+				setAllErr:            errors.New("db unavailable"),
+			},
+		}
+
+		fc, frec := loopbackRelayGinContext(
+			http.MethodPatch,
+			"/v0/mobile/relays",
+			`{"enabled":false,"manual_virtual_net_hosts":["10.126.126.9"]}`,
+		)
+		atomicApp.updateMobileRelays(fc)
+		if frec.Code != http.StatusInternalServerError {
+			t.Fatalf("PATCH with failing SetAllEnabled = %d %s, want 500", frec.Code, frec.Body.String())
+		}
+		if got := gw.ManualVirtualNetHosts(); !slices.Equal(got, []string{"10.126.126.1"}) {
+			t.Fatalf("ManualVirtualNetHosts mutated on DB error: got %v, want [10.126.126.1]", got)
+		}
+		// Reload from disk to confirm no half-written file persisted.
+		reloaded := mobilegateway.New(mobilegateway.Config{
+			Key:                       gwKey,
+			ComputerName:              "AtomicMac",
+			ManualVirtualNetHostsPath: persistPath,
+		}, http.NotFoundHandler(), nil, nil)
+		if got := reloaded.ManualVirtualNetHosts(); !slices.Equal(got, []string{"10.126.126.1"}) {
+			t.Fatalf("persisted file mutated on DB error: got %v, want [10.126.126.1]", got)
 		}
 	})
 }

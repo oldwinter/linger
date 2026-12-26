@@ -130,8 +130,7 @@ func splitNoiseDirectURLs(urls []string) (lan, ts []string) {
 		if trimmed == "" {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, ".ts.net") || strings.Contains(lower, "://100.") {
+		if relaytransport.IsTailscaleEndpointURL(trimmed) {
 			ts = append(ts, trimmed)
 		} else {
 			lan = append(lan, trimmed)
@@ -208,6 +207,8 @@ func (c *Client) ActiveRouteTier() string {
 	switch via {
 	case "fallback", "tailscale":
 		return relaytransport.RouteTailscale
+	case "vpn":
+		return relaytransport.RouteVPN
 	case "relay":
 		return relaytransport.RouteRelay
 	default:
@@ -284,6 +285,8 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 	switch via {
 	case "fallback", "tailscale":
 		tier = relaytransport.RouteTailscale
+	case "vpn":
+		tier = relaytransport.RouteVPN
 	case "relay":
 		tier = relaytransport.RouteRelay
 	}
@@ -471,6 +474,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	c.mu.RLock()
 	primary := c.primaryURL
 	fallback := c.fallbackURL
+	vpnURLs := append([]string(nil), c.vpnURLs...)
 	relayURL := c.relayURL
 	fp := c.tlsFingerprint
 	allowHTTP := c.allowPlainHTTP
@@ -480,8 +484,8 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	onRouteChanged := c.onRouteChanged
 	c.mu.RUnlock()
 
-	// Pure Noise_XK Relay host delegates 3-tier LAN Noise -> Tailscale Noise -> Relay
-	// directly to relayTransport.
+	// Pure Noise_XK Relay host delegates 4-tier LAN Noise -> Tailscale Noise ->
+	// Virtual LAN Noise -> Relay directly to relayTransport.
 	if mode == AuthModeRelay && primary == "" {
 		if relayTr == nil {
 			return discovery.ReachableResult{}, errors.New("api: relay transport is not configured")
@@ -526,6 +530,27 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			Via:            "fallback",
 		}
 	}
+	var vpnTargets []*discovery.EndpointTarget
+	for _, rawVPN := range vpnURLs {
+		lower := strings.ToLower(rawVPN)
+		if strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://") {
+			if relayTr != nil {
+				vpnTargets = append(vpnTargets, &discovery.EndpointTarget{
+					URL: rawVPN,
+					TLS: true,
+					Via: discovery.RouteVPN,
+				})
+			}
+			continue
+		}
+		vpnTargets = append(vpnTargets, &discovery.EndpointTarget{
+			URL:            rawVPN,
+			TLS:            strings.HasPrefix(lower, "https://"),
+			TLSFingerprint: fp,
+			AllowPlainHTTP: allowHTTP,
+			Via:            discovery.RouteVPN,
+		})
+	}
 	var relayTarget *discovery.EndpointTarget
 	if relayTr != nil {
 		targetURL := relayURL
@@ -545,16 +570,23 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
-	var probedRelayEP string
+	var (
+		probedRelayEP  string
+		probedViaNoise bool
+	)
 
-	res, err := discovery.ResolveThreeTierEndpoint(
+	res, err := discovery.ResolveFourTierEndpoint(
 		ctx,
 		lanTarget,
 		tsTarget,
+		vpnTargets,
 		relayTarget,
 		pref,
 		func(pCtx context.Context, target discovery.EndpointTarget) error {
-			if target.Via == "relay" {
+			lowerURL := strings.ToLower(target.URL)
+			isNoiseVPN := target.Via == discovery.RouteVPN &&
+				(strings.HasPrefix(lowerURL, "ws://") || strings.HasPrefix(lowerURL, "wss://"))
+			if target.Via == "relay" || isNoiseVPN {
 				if relayTr == nil {
 					return errors.New("relay transport unavailable")
 				}
@@ -562,6 +594,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 				if err != nil {
 					return err
 				}
+				probedViaNoise = true
 				if ep != "" {
 					probedRelayEP = ep
 				}
@@ -591,7 +624,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	c.mu.Lock()
-	if res.Target.Via == "relay" {
+	if res.Target.Via == "relay" || probedViaNoise {
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
 		}
@@ -603,11 +636,12 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			res.Target.URL = ep
 			c.activeEndpoint = ep
 		}
+		c.activeVia = "relay"
 	} else {
 		c.baseURL = res.Target.URL
 		c.activeEndpoint = res.Target.URL
+		c.activeVia = res.Target.Via
 	}
-	c.activeVia = res.Target.Via
 	c.lastRTT = res.RTT
 	c.mu.Unlock()
 

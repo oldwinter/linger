@@ -2130,4 +2130,238 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
       rewriteDocumentPreviewUrl(externalPreview, "100.69.249.28:48220", "http"),
     ).toBe(externalPreview);
   });
+
+  it("enforces allowLan=false strictly even when EasyTier VPN or manual virtual LAN hosts are present", async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const upstreamOrigin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstream.closeAllConnections?.();
+          upstream.close(() => resolve());
+        }),
+    );
+
+    const requestAsPeer = async (
+      port: number,
+      peerIp: string,
+      host: string,
+    ): Promise<{ status: number; body: Record<string, unknown> }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method: "GET",
+            path: "/__mesh/health",
+            headers: { host, "x-test-peer": peerIp },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    // Case 1: allowLanPeers=false + allowVpnPeers=true with EasyTier 10.126.126.2/24
+    // and manual virtual LAN host 10.200.0.9.
+    const gwVpnEnabled = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Studio Hub",
+      hostname: "studio-hub",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () => ({
+        lan: ["192.168.1.42"],
+        tailscale: ["100.64.10.1"],
+        vpn: ["10.126.126.2"],
+        vpnCidrs: ["10.126.126.2/24"],
+        allIps: ["127.0.0.1", "192.168.1.42", "100.64.10.1", "10.126.126.2"],
+      }),
+      getManualVirtualNetHosts: () => ["10.200.0.9"],
+      invites: new MeshInviteManager(),
+      mintSession: async () => "cookie",
+      allowLoopbackPeers: false,
+      allowLanPeers: false,
+      allowVpnPeers: true,
+      getPeerAddress: (req) => String(req.headers["x-test-peer"] ?? ""),
+    });
+    const port1 = await gwVpnEnabled.start();
+    cleanups.push(() => gwVpnEnabled.stop());
+
+    // Physical Wi-Fi LAN peer 192.168.1.50 MUST be rejected with 403!
+    const lanPeer = await requestAsPeer(
+      port1,
+      "192.168.1.50",
+      `10.126.126.2:${port1}`,
+    );
+    expect(lanPeer.status).toBe(403);
+    expect(lanPeer.body.error).toBe("MESH_PEER_FORBIDDEN");
+
+    // Unrelated RFC1918 peer outside EasyTier /24 MUST be rejected with 403!
+    const otherRfc1918 = await requestAsPeer(
+      port1,
+      "10.126.127.9",
+      `10.126.126.2:${port1}`,
+    );
+    expect(otherRfc1918.status).toBe(403);
+
+    // EasyTier subnet peer 10.126.126.9 is allowed.
+    const easytierPeer = await requestAsPeer(
+      port1,
+      "10.126.126.9",
+      `10.126.126.2:${port1}`,
+    );
+    expect(easytierPeer.status).toBe(200);
+
+    // Exact manual virtual LAN IP peer 10.200.0.9 is allowed, while sibling 10.200.0.10 is rejected.
+    const manualExact = await requestAsPeer(
+      port1,
+      "10.200.0.9",
+      `10.200.0.9:${port1}`,
+    );
+    expect(manualExact.status).toBe(200);
+    const manualSibling = await requestAsPeer(
+      port1,
+      "10.200.0.10",
+      `10.200.0.9:${port1}`,
+    );
+    expect(manualSibling.status).toBe(403);
+
+    // Tailscale peer 100.64.10.2 is allowed.
+    const tsPeer = await requestAsPeer(
+      port1,
+      "100.64.10.2",
+      `100.64.10.1:${port1}`,
+    );
+    expect(tsPeer.status).toBe(200);
+
+    // Case 2: allowLanPeers=false and allowVpnPeers omitted (must default false, NEVER auto-enable via hasVpn).
+    const gwVpnDefault = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Studio Hub",
+      hostname: "studio-hub",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () => ({
+        lan: ["192.168.1.42"],
+        tailscale: ["100.64.10.1"],
+        vpn: ["10.126.126.2"],
+        vpnCidrs: ["10.126.126.2/24"],
+        allIps: ["127.0.0.1", "192.168.1.42", "100.64.10.1", "10.126.126.2"],
+      }),
+      invites: new MeshInviteManager(),
+      mintSession: async () => "cookie",
+      allowLoopbackPeers: false,
+      allowLanPeers: false,
+      getPeerAddress: (req) => String(req.headers["x-test-peer"] ?? ""),
+    });
+    const port2 = await gwVpnDefault.start();
+    cleanups.push(() => gwVpnDefault.stop());
+
+    expect(
+      (await requestAsPeer(port2, "192.168.1.50", `100.64.10.1:${port2}`))
+        .status,
+    ).toBe(403);
+    expect(
+      (await requestAsPeer(port2, "10.126.126.9", `10.126.126.2:${port2}`))
+        .status,
+    ).toBe(403);
+    expect(
+      (await requestAsPeer(port2, "100.64.10.2", `100.64.10.1:${port2}`))
+        .status,
+    ).toBe(200);
+  });
+
+  it("TailscaleMeshModule explicitly passes allowVpnPeers and immediately refreshes hubEndpoints on manual virtual LAN updates", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "linger-mesh-vpn-"));
+    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+    const config = new ConfigStore(path.join(tmpDir, "config.json"));
+    config.update({
+      serverUrl: "http://127.0.0.1:3000",
+      localServer: true,
+      tailscaleMesh: { enabled: true, port: 48220, allowLan: false },
+    });
+
+    const capturedOptions: TailscaleMeshGatewayOptions[] = [];
+    const bus = new EventBus();
+    const emittedEvents: string[] = [];
+    bus.on("tailscale-mesh.changed", () => emittedEvents.push("changed"));
+
+    const module = new TailscaleMeshModule({
+      discoverAddresses: () => ({
+        lan: ["192.168.1.42"],
+        tailscale: ["100.64.10.1"],
+        vpn: [],
+        vpnCidrs: [],
+        allIps: ["127.0.0.1", "192.168.1.42", "100.64.10.1"],
+      }),
+      probeTailscale: async () => ({
+        cliAvailable: false,
+        running: true,
+        selfIp: "100.64.10.1",
+        addresses: ["100.64.10.1"],
+        peers: [],
+      }),
+      resolveLocalEndpoints: async () => ({
+        origin: "http://127.0.0.1:8080",
+        webOrigin: "http://127.0.0.1:3000",
+        root: tmpDir,
+      }),
+      gatewayFactory: (opts) => {
+        capturedOptions.push(opts);
+        return {
+          start: async () => opts.port,
+          stop: async () => undefined,
+          port: () => opts.port,
+          activeConnections: () => 0,
+          invalidateAddressCache: () => undefined,
+        } as unknown as TailscaleMeshGateway;
+      },
+    });
+
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("unused");
+      },
+    };
+    await module.start(ctx);
+    await module.runCommand({ op: "refresh" });
+    cleanups.push(() => module.stop());
+
+    expect(capturedOptions.at(-1)?.allowLanPeers).toBe(false);
+    expect(capturedOptions.at(-1)?.allowVpnPeers).toBe(false);
+    expect(module.state().vpnAddresses).toBeUndefined();
+
+    emittedEvents.length = 0;
+    config.update({
+      companion: { manualVirtualNetHosts: ["10.126.126.9"] },
+    });
+    const refreshed = await module.refreshManualVirtualNetHosts();
+    expect(refreshed.vpnAddresses).toEqual(["10.126.126.9"]);
+    expect(refreshed.hubEndpoints).toContainEqual({
+      url: "http://10.126.126.9:48220",
+      kind: "vpn",
+    });
+    expect(emittedEvents.length).toBeGreaterThan(0);
+    expect(capturedOptions.at(-1)?.allowLanPeers).toBe(false);
+    expect(capturedOptions.at(-1)?.allowVpnPeers).toBe(true);
+  });
 });

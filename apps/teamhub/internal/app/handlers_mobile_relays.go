@@ -40,17 +40,20 @@ func (a *App) writeMobileRelayNodeList(c *gin.Context, masterEnabled bool, nodes
 	lanAddresses := buckets.LAN
 	tailscaleAddresses := buckets.Tailscale
 	vpnAddresses := buckets.VPN
-	manualVirtualNetHosts := a.mobileGateway.ManualVirtualNetHosts()
+	resp := httpapi.MobileRelayNodeList{
+		Enabled:            &masterEnabled,
+		Items:              items,
+		LinksOff:           a.mobileRelayLinksOff,
+		LanAddresses:       &lanAddresses,
+		TailscaleAddresses: &tailscaleAddresses,
+		VpnAddresses:       &vpnAddresses,
+	}
+	if !isPhoneOrRemoteVirtualNetCaller(c.Request) {
+		manualVirtualNetHosts := a.mobileGateway.ManualVirtualNetHosts()
+		resp.ManualVirtualNetHosts = &manualVirtualNetHosts
+	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, httpapi.MobileRelayNodeList{
-		Enabled:               &masterEnabled,
-		Items:                 items,
-		LinksOff:              a.mobileRelayLinksOff,
-		LanAddresses:          &lanAddresses,
-		TailscaleAddresses:    &tailscaleAddresses,
-		VpnAddresses:          &vpnAddresses,
-		ManualVirtualNetHosts: &manualVirtualNetHosts,
-	})
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) listMobileRelayNodes(c *gin.Context) {
@@ -70,7 +73,10 @@ func (a *App) listMobileRelayNodes(c *gin.Context) {
 	a.writeMobileRelayNodeList(c, masterEnabled, nodes)
 }
 
-func isPhoneOrRemoteVirtualNetMutation(r *http.Request) bool {
+func isPhoneOrRemoteVirtualNetCaller(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if _, fromPhone := mobilegateway.PhoneSession(r.Context()); fromPhone {
 		return true
 	}
@@ -97,7 +103,7 @@ func (a *App) updateMobileRelays(c *gin.Context) {
 	}
 	var validatedManualHosts []string
 	if request.ManualVirtualNetHosts != nil {
-		if isPhoneOrRemoteVirtualNetMutation(c.Request) {
+		if isPhoneOrRemoteVirtualNetCaller(c.Request) {
 			a.writeError(c, http.StatusForbidden, "RELAY_PRIVATE_FROM_PHONE", "Manual virtual LAN addresses can be changed only on the computer")
 			return
 		}
@@ -116,29 +122,42 @@ func (a *App) updateMobileRelays(c *gin.Context) {
 			return
 		}
 	}
-	if request.ManualVirtualNetHosts != nil {
-		if _, err := a.mobileGateway.SetManualVirtualNetHosts(validatedManualHosts); err != nil {
-			a.internalError(c, "save manual virtual LAN hosts", err)
-			return
-		}
-	}
 	var (
 		masterEnabled bool
+		prevEnabled   bool
+		toggled       bool
 		err           error
 	)
 	if request.Enabled != nil {
+		prevEnabled, err = a.mobileRelays.Enabled(c.Request.Context())
+		if err != nil {
+			a.internalError(c, "read relay settings", err)
+			return
+		}
 		masterEnabled, err = a.mobileRelays.SetAllEnabled(c.Request.Context(), *request.Enabled)
 		if err != nil {
 			a.internalError(c, "update relays", err)
 			return
 		}
-		a.syncMobileRelays(c.Request.Context())
+		toggled = true
 	} else {
 		masterEnabled, err = a.mobileRelays.Enabled(c.Request.Context())
 		if err != nil {
 			a.internalError(c, "read relay settings", err)
 			return
 		}
+	}
+	if request.ManualVirtualNetHosts != nil {
+		if _, err := a.mobileGateway.SetManualVirtualNetHosts(validatedManualHosts); err != nil {
+			if toggled && prevEnabled != masterEnabled {
+				_, _ = a.mobileRelays.SetAllEnabled(c.Request.Context(), prevEnabled)
+			}
+			a.internalError(c, "save manual virtual LAN hosts", err)
+			return
+		}
+	}
+	if toggled {
+		a.syncMobileRelays(c.Request.Context())
 	}
 	nodes, err := a.mobileRelays.List(c.Request.Context())
 	if err != nil {

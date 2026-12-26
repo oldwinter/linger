@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import virtualLanDirectZhCN from "@/i18n/locales/lingerx/virtual-lan-direct-lingerx.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import {
@@ -248,7 +249,7 @@ afterEach(() => {
 });
 
 describe("CompanionSettingsPage", () => {
-  it("renders all 4 Companion sections, 3-tier routing topology, free core promise, and Expert panels", async () => {
+  it("renders all 4 Companion sections, 4-tier routing topology, free core promise, and Expert panels", async () => {
     const runtime = createTestTeamHubRuntime();
     mockCompanionServer(runtime, { status: baseStatus() });
 
@@ -267,6 +268,15 @@ describe("CompanionSettingsPage", () => {
         name: "Remote Access & Routing",
       }),
     ).toBeVisible();
+    expect(
+      screen.getByText(/Transparent 4-tier routing order:/i),
+    ).toBeVisible();
+    expect(screen.queryByText(/3-tier/i)).not.toBeInTheDocument();
+    // Legacy server response omitting vpn_addresses and manual_virtual_net_hosts
+    // hides the manual virtual LAN form gracefully.
+    expect(
+      screen.queryByTestId("companion-virtual-lan-container"),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("heading", { level: 2, name: "Hosted Public Gardens" }),
     ).toBeVisible();
@@ -1319,5 +1329,33 @@ describe("CompanionSettingsPage", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows 4-tier zh-CN remote routing subtitle without 3-tier copy and gates manual virtual LAN form on server capability", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({
+        relay: {
+          ...baseStatus().relay,
+          vpn_addresses: ["10.126.126.2"],
+          manual_virtual_net_hosts: ["10.126.126.9"],
+        },
+      }),
+    });
+
+    renderCompanionPage(runtime, { simple: false });
+
+    expect(
+      await screen.findByText(
+        virtualLanDirectZhCN.virtualLanDirectLingerx.remoteSectionDescription,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/\u4e09\u5c42/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/3-tier/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("companion-virtual-lan-container")).toBeVisible();
+    expect(screen.getByTestId("companion-virtual-lan-input")).toHaveValue(
+      "10.126.126.9",
+    );
   });
 });

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // MaxManualVirtualNetHosts caps host-configured virtual LAN addresses so QR
@@ -315,9 +316,21 @@ func collectOSInterfaceEntries() []InterfaceAddrEntry {
 	return entries
 }
 
+func hasASCIIControlChar(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateManualVirtualNetHost validates and normalizes one host-configured
 // virtual LAN IPv4 address or hostname.
 func ValidateManualVirtualNetHost(raw string) (string, error) {
+	if hasASCIIControlChar(raw) {
+		return "", fmt.Errorf("%w: %q contains control characters", ErrInvalidManualVirtualNetHost, raw)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > 253 {
 		return "", fmt.Errorf("%w: empty or too long", ErrInvalidManualVirtualNetHost)
@@ -337,7 +350,7 @@ func ValidateManualVirtualNetHost(raw string) (string, error) {
 		if ip == nil {
 			return "", fmt.Errorf("%w: %q is not a valid IPv4 address", ErrInvalidManualVirtualNetHost, trimmed)
 		}
-		if ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+		if ip[0] == 0 || ip[0] >= 224 ||
 			isLoopbackIPv4(ip) || isLinkLocalIPv4(ip) || isBenchmarkOrProxyTunIPv4(ip) {
 			return "", fmt.Errorf("%w: reserved address %q is not allowed", ErrInvalidManualVirtualNetHost, trimmed)
 		}
@@ -352,10 +365,10 @@ func ValidateManualVirtualNetHost(raw string) (string, error) {
 }
 
 // ParseManualVirtualNetHosts splits raw text on ASCII commas, Chinese commas
-// (U+FF0C), or whitespace and validates up to MaxManualVirtualNetHosts unique entries.
+// (U+FF0C), or Unicode whitespace and validates up to MaxManualVirtualNetHosts unique entries.
 func ParseManualVirtualNetHosts(raw string) ([]string, error) {
 	tokens := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '\uff0c' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+		return r == ',' || r == '\uff0c' || unicode.IsSpace(r)
 	})
 	return ValidateManualVirtualNetHosts(tokens)
 }
@@ -369,6 +382,9 @@ func ValidateManualVirtualNetHosts(rawHosts []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(rawHosts))
 	out := make([]string, 0, min(len(rawHosts), MaxManualVirtualNetHosts))
 	for _, item := range rawHosts {
+		if hasASCIIControlChar(item) {
+			return nil, fmt.Errorf("%w: %q contains control characters", ErrInvalidManualVirtualNetHost, item)
+		}
 		trimmed := strings.TrimSpace(item)
 		if trimmed == "" {
 			continue

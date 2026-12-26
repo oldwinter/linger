@@ -50,6 +50,7 @@ type directAddrGoldenVectors struct {
 		ExpectedMergedTailscale []string `json:"expected_merged_tailscale"`
 		ExpectedMergedVPN       []string `json:"expected_merged_vpn"`
 		InvalidInputs           []string `json:"invalid_inputs"`
+		InvalidSingleHosts      []string `json:"invalid_single_hosts"`
 	} `json:"manual_host_cases"`
 }
 
@@ -133,6 +134,14 @@ func TestManualVirtualNetHostsGoldenVectorsAndPersistence(t *testing.T) {
 			for _, bad := range tc.InvalidInputs {
 				if parsed, err := ParseManualVirtualNetHosts(bad); err == nil {
 					t.Errorf("ParseManualVirtualNetHosts(%q) succeeded with %v, want error", bad, parsed)
+				}
+			}
+			for _, badSingle := range tc.InvalidSingleHosts {
+				if host, err := ValidateManualVirtualNetHost(badSingle); err == nil {
+					t.Errorf("ValidateManualVirtualNetHost(%q) succeeded with %q, want error", badSingle, host)
+				}
+				if hosts, err := ValidateManualVirtualNetHosts([]string{badSingle}); err == nil {
+					t.Errorf("ValidateManualVirtualNetHosts([%q]) succeeded with %v, want error", badSingle, hosts)
 				}
 			}
 		})
@@ -348,7 +357,106 @@ func TestGatewayVPNRouteEnforcesNoiseXKAndAdvertisesVPNInEncryptedWelcome(t *tes
 	if welcome.Type != "welcome" {
 		t.Fatalf("welcome.Type = %q, want welcome", welcome.Type)
 	}
-	if len(welcome.VPN) != 2 || !strings.Contains(welcome.VPN[0], "10.126.126.5:") || !strings.Contains(welcome.VPN[1], "10.200.0.2:") {
+	if welcome.VPN == nil || len(*welcome.VPN) != 2 || !strings.Contains((*welcome.VPN)[0], "10.126.126.5:") || !strings.Contains((*welcome.VPN)[1], "10.200.0.2:") {
 		t.Fatalf("welcome.VPN = %v, want et_0 + wg0 endpoints", welcome.VPN)
+	}
+}
+
+func TestGatewayWelcomeExplicitlySerializesEmptyVPNArrayWhenCleared(t *testing.T) {
+	t.Parallel()
+
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{
+		Key:          key,
+		ComputerName: "EmptyVPNHost",
+		InterfaceAddrsFunc: func() []InterfaceAddrEntry {
+			return []InterfaceAddrEntry{
+				{Name: "en0", Address: "192.168.1.42", PrefixBits: 24},
+			}
+		},
+	}, http.NotFoundHandler(), stubApprovedPhones{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.setLANPort(listener.Addr().(*net.TCPAddr).Port)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		gw.ServeLAN(ctx, listener)
+	}()
+	defer func() {
+		cancel()
+		<-serveDone
+	}()
+
+	endpoint := "ws://" + listener.Addr().String() + "/v1/connect/" + gw.HostID()
+	conn, resp, err := websocket.DefaultDialer.Dial(endpoint, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	phonePriv := make([]byte, 32)
+	_, _ = rand.Read(phonePriv)
+	phonePub, err := curve25519.X25519(phonePriv, curve25519.Basepoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initState, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   cipherSuite,
+		Pattern:       noise.HandshakeXK,
+		Initiator:     true,
+		Prologue:      prologue(gw.PublicKey()),
+		StaticKeypair: noise.DHKey{Private: phonePriv, Public: phonePub},
+		PeerStatic:    gw.PublicKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg1, _, _, err := initState.WriteMessage(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.BinaryMessage, msg1); err != nil {
+		t.Fatal(err)
+	}
+	_, msg2, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := initState.ReadMessage(nil, msg2); err != nil {
+		t.Fatal(err)
+	}
+	helloBytes, _ := json.Marshal(helloPayload{Type: "resume"})
+	msg3, _, recvCipher, err := initState.WriteMessage(nil, helloBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.BinaryMessage, msg3); err != nil {
+		t.Fatal(err)
+	}
+	_, welcomeCiphertext, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	welcomePlain, err := recvCipher.Decrypt(nil, nil, welcomeCiphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(welcomePlain), `"vpn":[]`) {
+		t.Fatalf("expected explicit empty vpn array in welcome JSON, got %s", string(welcomePlain))
 	}
 }

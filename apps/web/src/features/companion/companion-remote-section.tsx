@@ -201,6 +201,9 @@ export function CompanionRemoteSection({
         (addr): addr is string => typeof addr === "string",
       )
     : [];
+  const hasVirtualLanField =
+    relay?.manual_virtual_net_hosts !== undefined ||
+    relay?.vpn_addresses !== undefined;
   const vpnAddresses = Array.isArray(relay?.vpn_addresses)
     ? relay.vpn_addresses.filter(
         (addr): addr is string => typeof addr === "string",
@@ -241,7 +244,7 @@ export function CompanionRemoteSection({
           <span>{t(m.remotePairQrAction)}</span>
         </Button>
       }
-      description={t(m.remoteSectionDescription)}
+      description={t(vl.remoteSectionDescription)}
       title={t(m.remoteSectionTitle)}
     >
       <CompanionCard>
@@ -318,19 +321,21 @@ export function CompanionRemoteSection({
           </ol>
         </div>
 
-        <div className="border-t border-border px-4 py-3">
-          <VirtualLanManualHostsField
-            detectedVpnAddresses={vpnAddresses}
-            disabled={status.air_gapped}
-            idPrefix="companion-remote"
-            onSaved={() =>
-              void invalidateCompanionQueries(queryClient, tenantId)
-            }
-            savedManualHosts={manualVirtualNetHosts}
-            showDetectedAddresses={vpnAddresses.length > 0}
-            testIdPrefix="companion-virtual-lan"
-          />
-        </div>
+        {hasVirtualLanField ? (
+          <div className="border-t border-border px-4 py-3">
+            <VirtualLanManualHostsField
+              detectedVpnAddresses={vpnAddresses}
+              disabled={status.air_gapped}
+              idPrefix="companion-remote"
+              onSaved={() =>
+                void invalidateCompanionQueries(queryClient, tenantId)
+              }
+              savedManualHosts={manualVirtualNetHosts}
+              showDetectedAddresses={vpnAddresses.length > 0}
+              testIdPrefix="companion-virtual-lan"
+            />
+          </div>
+        ) : null}
 
         <CompanionSwitchRow
           checked={relayEnabledEffective}

@@ -53,7 +53,7 @@ func (a *App) getCompanionStatus(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, a.toCompanionStatusResponse(status))
+	c.JSON(http.StatusOK, a.toCompanionStatusResponseForRequest(c.Request, status))
 }
 
 func (a *App) updateCompanionConfig(c *gin.Context) {
@@ -90,7 +90,7 @@ func (a *App) updateCompanionConfig(c *gin.Context) {
 	}
 	a.syncMobileRelays(ctx)
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, a.toCompanionStatusResponse(status))
+	c.JSON(http.StatusOK, a.toCompanionStatusResponseForRequest(c.Request, status))
 }
 
 func (a *App) authenticateCompanionCloud(c *gin.Context) {
@@ -113,7 +113,7 @@ func (a *App) authenticateCompanionCloud(c *gin.Context) {
 	}
 	a.syncMobileRelays(ctx)
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, a.toCompanionStatusResponse(status))
+	c.JSON(http.StatusOK, a.toCompanionStatusResponseForRequest(c.Request, status))
 }
 
 func (a *App) initializeCompanionRecoveryPhrase(c *gin.Context) {
@@ -399,7 +399,7 @@ func (a *App) getCompanionRelayStatus(c *gin.Context) {
 		a.syncMobileRelays(ctx)
 	}
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, a.toCompanionRelayStatusResponse(view))
+	c.JSON(http.StatusOK, a.toCompanionRelayStatusResponseForRequest(c.Request, view))
 }
 
 func (a *App) getCompanionEntitlement(c *gin.Context) {
@@ -565,7 +565,7 @@ func (a *App) writeCompanionError(c *gin.Context, action string, err error) bool
 	return true
 }
 
-func (a *App) toCompanionStatusResponse(s companionclient.StatusView) httpapi.CompanionStatusResponse {
+func (a *App) toCompanionStatusResponseForRequest(r *http.Request, s companionclient.StatusView) httpapi.CompanionStatusResponse {
 	gardens := make([]httpapi.CompanionGardenDeployment, 0, len(s.Gardens))
 	for _, g := range s.Gardens {
 		gardens = append(gardens, toCompanionGardenDeployment(g))
@@ -590,28 +590,39 @@ func (a *App) toCompanionStatusResponse(s companionclient.StatusView) httpapi.Co
 		LastSyncError:              s.LastSyncError,
 		OpenConflictCount:          s.OpenConflictCount,
 		Entitlement:                toCompanionEntitlementResponse(s.Entitlement),
-		Relay:                      a.toCompanionRelayStatusResponse(s.Relay),
+		Relay:                      a.toCompanionRelayStatusResponseForRequest(r, s.Relay),
 		Gardens:                    gardens,
 	}
 }
 
 func (a *App) toCompanionRelayStatusResponse(r companionclient.RelayStatusView) httpapi.CompanionRelayStatusResponse {
+	return a.toCompanionRelayStatusResponseForRequest(nil, r)
+}
+
+func (a *App) toCompanionRelayStatusResponseForRequest(req *http.Request, r companionclient.RelayStatusView) httpapi.CompanionRelayStatusResponse {
 	lanAddrs := []string{}
 	tailscaleAddrs := []string{}
 	vpnAddrs := []string{}
-	manualVirtualNetHosts := []string{}
+	var manualVirtualNetHosts *[]string
+	includeManualHosts := !isPhoneOrRemoteVirtualNetCaller(req)
 	connected := false
 	if a.mobileGateway != nil {
 		buckets := a.mobileGateway.DirectAddressBuckets()
 		lanAddrs = buckets.LAN
 		tailscaleAddrs = buckets.Tailscale
 		vpnAddrs = buckets.VPN
-		manualVirtualNetHosts = a.mobileGateway.ManualVirtualNetHosts()
+		if includeManualHosts {
+			hosts := a.mobileGateway.ManualVirtualNetHosts()
+			manualVirtualNetHosts = &hosts
+		}
 		if r.Enabled && !r.AirGapped && r.RelayURL != "" {
 			if origin, err := companionclient.ValidatePublicRelayURL(r.RelayURL); err == nil {
 				connected = a.mobileGateway.RelayConnected(origin)
 			}
 		}
+	} else if includeManualHosts {
+		empty := []string{}
+		manualVirtualNetHosts = &empty
 	}
 	pins := r.SPKIPins
 	if pins == nil {
@@ -627,7 +638,7 @@ func (a *App) toCompanionRelayStatusResponse(r companionclient.RelayStatusView) 
 		LanAddresses:          lanAddrs,
 		TailscaleAddresses:    tailscaleAddrs,
 		VpnAddresses:          &vpnAddrs,
-		ManualVirtualNetHosts: &manualVirtualNetHosts,
+		ManualVirtualNetHosts: manualVirtualNetHosts,
 	}
 }
 

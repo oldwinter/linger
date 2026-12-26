@@ -740,6 +740,55 @@ export class MobileCompanionModule implements Module {
     return this.#gateway !== undefined;
   }
 
+  async refreshManualVirtualNetHosts(): Promise<void> {
+    if (this.#stopping || !this.#started) return;
+    await this.#enqueueReconcile(async () => {
+      if (this.#stopping) return;
+      this.#gateway?.invalidateAddressCache();
+      const cfg = this.#config();
+      if (
+        cfg.tls &&
+        (this.#tlsMaterial !== undefined || this.#effectivelyEnabled())
+      ) {
+        const manualHosts = this.#manualVirtualNetHosts();
+        const extraIpAddresses = manualHosts.filter(
+          (host) => net.isIP(host) > 0,
+        );
+        const extraDnsNames = [
+          ...this.#tailscaleDnsNames,
+          ...manualHosts.filter((host) => net.isIP(host) === 0),
+        ];
+        const prevCertPem = this.#tlsMaterial?.certPem;
+        try {
+          const updated = ensureTlsMaterial(this.#companionDir, {
+            hostname: os.hostname(),
+            ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+            ...(extraDnsNames.length > 0 ? { extraDnsNames } : {}),
+            ...(extraIpAddresses.length > 0 ? { extraIpAddresses } : {}),
+          });
+          this.#tlsMaterial = updated;
+          if (
+            this.#effectivelyEnabled() &&
+            (updated.certPem !== prevCertPem || !this.#gateway?.running())
+          ) {
+            await this.#stopGateway();
+            if (!this.#stopping) {
+              await this.#startGateway();
+            }
+          }
+        } catch (error) {
+          this.#ctx?.log.warn("companion.tls_refresh_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (!this.#stopping) {
+        this.#updateMdnsAnnouncement();
+        this.#pushState();
+      }
+    });
+  }
+
   #reconcileGateway(): Promise<void> {
     return this.#enqueueReconcile(async () => {
       if (!this.#effectivelyEnabled()) {
@@ -777,8 +826,7 @@ export class MobileCompanionModule implements Module {
     }
 
     if (cfg.tls) {
-      const manualHosts =
-        this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+      const manualHosts = this.#manualVirtualNetHosts();
       const extraIpAddresses = manualHosts.filter((host) => net.isIP(host) > 0);
       const extraDnsNames = [
         ...this.#tailscaleDnsNames,
@@ -813,7 +861,9 @@ export class MobileCompanionModule implements Module {
       getHostName: () => this.#hostName(),
       desktopVersion: this.#options.version,
       ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+      getAddresses: () => this.#discoverAddresses(),
       getTailscaleDnsNames: () => this.#tailscaleDnsNames,
+      getManualVirtualNetHosts: () => this.#manualVirtualNetHosts(),
       getTeamHubBaseUrl: () => this.#teamHubBaseUrl(),
       getDocumentRuntimeUrl: () => this.#documentRuntimeUrl(),
       getStatusSnapshot: () => this.#runtimeStatusSnapshot(),
@@ -932,12 +982,15 @@ export class MobileCompanionModule implements Module {
     );
   }
 
+  #manualVirtualNetHosts(): readonly string[] {
+    return this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+  }
+
   #discoverAddresses(): DiscoveredAddresses {
     const base = this.#options.discoverAddresses
       ? this.#options.discoverAddresses()
       : discoverAddresses();
-    const manualHosts =
-      this.#ctx?.config.get().companion?.manualVirtualNetHosts ?? [];
+    const manualHosts = this.#manualVirtualNetHosts();
     if (manualHosts.length === 0) {
       return {
         ...base,
@@ -952,13 +1005,15 @@ export class MobileCompanionModule implements Module {
       },
       manualHosts,
     );
+    const mergedIps = [...merged.tailscale, ...merged.vpn].filter(
+      (host) => net.isIP(host) > 0,
+    );
     return {
       lan: merged.lan,
       tailscale: merged.tailscale,
       vpn: merged.vpn,
-      allIps: Array.from(
-        new Set([...base.allIps, ...merged.tailscale, ...merged.vpn]),
-      ),
+      ...(base.vpnCidrs ? { vpnCidrs: base.vpnCidrs } : {}),
+      allIps: Array.from(new Set([...base.allIps, ...mergedIps])),
     };
   }
 

@@ -68,6 +68,7 @@ export interface CompanionGatewayOptions {
   readonly hostname?: string;
   readonly getAddresses?: () => DiscoveredAddresses;
   readonly getTailscaleDnsNames?: () => readonly string[];
+  readonly getManualVirtualNetHosts?: () => readonly string[];
   readonly getLiveKitUpstreamUrl?: () => string | undefined;
   readonly getTeamHubBaseUrl: () => string | undefined;
   readonly getDocumentRuntimeUrl: () => string | undefined;
@@ -784,6 +785,10 @@ export class CompanionGateway {
     return this.#options.tlsMaterial?.fingerprint ?? "";
   }
 
+  invalidateAddressCache(): void {
+    this.#cachedAddresses = undefined;
+  }
+
   activeConnectionsCount(): number {
     return this.#connections.size;
   }
@@ -1151,11 +1156,12 @@ export class CompanionGateway {
       };
     }
 
-    // Validate Host header against local interfaces, Tailscale, and customHost
-    // (DNS rebinding defense).
+    // Validate Host header against local interfaces, Tailscale, customHost,
+    // and host-configured manual virtual LAN hosts (DNS rebinding defense).
     const addresses = this.#addresses();
     const localIps = new Set<string>(addresses.allIps);
     const tailscaleDnsNames = this.#options.getTailscaleDnsNames?.();
+    const manualVirtualNetHosts = this.#options.getManualVirtualNetHosts?.();
     if (
       !isAllowedHostHeader(req.headers.host, {
         peerAddress: req.socket.remoteAddress ?? "",
@@ -1166,6 +1172,9 @@ export class CompanionGateway {
           : {}),
         ...(tailscaleDnsNames && tailscaleDnsNames.length > 0
           ? { tailscaleDnsNames }
+          : {}),
+        ...(manualVirtualNetHosts && manualVirtualNetHosts.length > 0
+          ? { manualVirtualNetHosts }
           : {}),
       })
     ) {
@@ -1263,6 +1272,7 @@ export class CompanionGateway {
         addresses: {
           lan: addrs.lan,
           tailscale: addrs.tailscale,
+          ...(addrs.vpn && addrs.vpn.length > 0 ? { vpn: addrs.vpn } : {}),
         },
       });
       return;

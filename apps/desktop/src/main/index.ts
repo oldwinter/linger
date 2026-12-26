@@ -1498,16 +1498,19 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,
-      syncManualVirtualNetHosts: async (hosts) => {
-        await syncManualVirtualNetHostsToTeamHub({
+      syncManualVirtualNetHosts: (hosts, syncRequest) =>
+        syncManualVirtualNetHostsToTeamHub({
           serverUrl: config.get().serverUrl,
           hosts,
+          ...(syncRequest?.mode ? { mode: syncRequest.mode } : {}),
+          ...(syncRequest?.hasPendingSync !== undefined
+            ? { hasPendingSync: syncRequest.hasPendingSync }
+            : {}),
           resolveAuthToken: () =>
             resolveTeamHubLocalControlToken(home, process.env),
           resolveSessionCookie: webSessionCookie,
           log,
-        });
-      },
+        }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
       ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),

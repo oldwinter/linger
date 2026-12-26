@@ -111,6 +111,7 @@ export interface TailscaleMeshModuleOptions {
   >;
   readonly bindHost?: string;
   readonly allowLoopbackPeers?: boolean;
+  readonly allowVpnPeers?: boolean;
   /** Test-only escape hatch allowing loopback hub.join targets in integration tests. */
   readonly allowLoopbackJoin?: boolean;
   readonly inviteTtlMs?: number;
@@ -150,6 +151,7 @@ export class TailscaleMeshModule implements Module {
     | {
         readonly port: number;
         readonly allowLan: boolean;
+        readonly allowVpn: boolean;
         readonly customHost?: string;
       }
     | undefined;
@@ -650,6 +652,24 @@ export class TailscaleMeshModule implements Module {
     return this.#gateway !== undefined;
   }
 
+  async refreshManualVirtualNetHosts(): Promise<TailscaleMeshState> {
+    if (this.#stopping) return this.state();
+    await this.#enqueueReconcile(async () => {
+      await this.#refreshTailscale();
+      this.#gateway?.invalidateAddressCache();
+      await this.#reconcileGateway();
+      this.#notifyState();
+    });
+    return this.state();
+  }
+
+  #effectiveAllowVpnPeers(): boolean {
+    if (this.#options.allowVpnPeers !== undefined) {
+      return this.#options.allowVpnPeers;
+    }
+    return this.#vpnAddresses.length > 0;
+  }
+
   async #reconcileGateway(): Promise<void> {
     if (this.#stopping) return;
     const config = this.#config();
@@ -670,10 +690,12 @@ export class TailscaleMeshModule implements Module {
       return;
     }
 
+    const allowVpn = this.#effectiveAllowVpnPeers();
     if (
       this.#gateway &&
       this.#gateway.port() === config.port &&
       this.#gatewayConfig?.allowLan === config.allowLan &&
+      this.#gatewayConfig?.allowVpn === allowVpn &&
       this.#gatewayConfig?.customHost === config.customHost
     ) {
       return;
@@ -708,6 +730,7 @@ export class TailscaleMeshModule implements Module {
         ? { allowLoopbackPeers: this.#options.allowLoopbackPeers }
         : {}),
       allowLanPeers: config.allowLan,
+      allowVpnPeers: allowVpn,
       ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
     };
 
@@ -725,6 +748,7 @@ export class TailscaleMeshModule implements Module {
       this.#gatewayConfig = {
         port: config.port,
         allowLan: config.allowLan,
+        allowVpn,
         ...(config.customHost ? { customHost: config.customHost } : {}),
       };
       this.#hubError = undefined;

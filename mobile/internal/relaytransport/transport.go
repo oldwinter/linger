@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -896,14 +897,16 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 			t.tailscaleEndpoints = dedupeStrings(append(ts, t.tailscaleEndpoints...))
 		}
 	}
-	if len(welcome.VPN) > 0 {
+	if welcome.VPN != nil {
 		vpn, tsFromVPN := splitVPNEndpoints(welcome.VPN)
 		if len(tsFromVPN) > 0 {
 			t.tailscaleEndpoints = dedupeStrings(append(tsFromVPN, t.tailscaleEndpoints...))
 		}
-		if len(vpn) > 0 {
+		if len(vpn) == 0 {
+			t.vpnEndpoints = nil
+		} else {
 			t.vpnEndpoints = excludeEndpoints(
-				dedupeStrings(append(vpn, t.vpnEndpoints...)),
+				dedupeStrings(vpn),
 				t.lanEndpoints,
 				t.tailscaleEndpoints,
 			)
@@ -1132,34 +1135,47 @@ func excludeEndpoints(in []string, excludedLists ...[]string) []string {
 	return out
 }
 
-func isTailscaleEndpointURL(raw string) bool {
-	lower := strings.ToLower(raw)
-	if strings.Contains(lower, ".ts.net") {
-		return true
-	}
-	// Strip scheme and port to inspect IPv4 host in 100.64.0.0/10.
-	hostPort := raw
-	if idx := strings.Index(hostPort, "://"); idx >= 0 {
-		hostPort = hostPort[idx+3:]
-	}
-	if idx := strings.IndexAny(hostPort, "/?#"); idx >= 0 {
-		hostPort = hostPort[:idx]
-	}
-	if colon := strings.LastIndex(hostPort, ":"); colon >= 0 && !strings.Contains(hostPort, "]") {
-		hostPort = hostPort[:colon]
-	}
-	parts := strings.Split(hostPort, ".")
-	if len(parts) != 4 || parts[0] != "100" {
+// IsTailscaleEndpointURL reports whether raw is a URL whose hostname is a
+// Tailscale MagicDNS name (<host>.<tailnet>.ts.net), a Tailscale RFC 6598
+// CGNAT IPv4 address (100.64.0.0/10), or a Tailscale IPv6 ULA
+// (fd7a:115c:a1e0::/48).
+func IsTailscaleEndpointURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
 		return false
 	}
-	var second int
-	for _, ch := range parts[1] {
-		if ch < '0' || ch > '9' {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+		}
+		ip16 := ip.To16()
+		return ip16 != nil &&
+			ip16[0] == 0xfd && ip16[1] == 0x7a &&
+			ip16[2] == 0x11 && ip16[3] == 0x5c &&
+			ip16[4] == 0xa1 && ip16[5] == 0xe0
+	}
+	if !strings.HasSuffix(host, ".ts.net") {
+		return false
+	}
+	prefix := strings.TrimSuffix(host, ".ts.net")
+	labels := strings.Split(prefix, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" {
 			return false
 		}
-		second = second*10 + int(ch-'0')
 	}
-	return second >= 64 && second <= 127
+	return true
+}
+
+func isTailscaleEndpointURL(raw string) bool {
+	return IsTailscaleEndpointURL(raw)
 }
 
 // MergeRelayStaticPublicKeys parses and canonicalizes every valid non-empty

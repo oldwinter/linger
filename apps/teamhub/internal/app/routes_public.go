@@ -34,7 +34,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/me/phone/live-activity-grant", httpapi.DeletePhoneLiveActivityGrantParams{}, session, a.deletePhoneLiveActivityGrant),
 		route(http.MethodPost, "/v0/me/desktop/handoff-state", nil, session, a.reportDesktopHandoffState),
 		route(http.MethodPut, "/v0/me/phone/push-preferences", nil, session, a.putPhonePushPreferences),
-		route(http.MethodGet, "/v0/mobile/relays", nil, session, a.listMobileRelayNodes),
+		route(http.MethodGet, "/v0/mobile/relays", nil, a.requireSessionOrLocalControl(), a.listMobileRelayNodes),
 		route(http.MethodPost, "/v0/mobile/relays", nil, session, a.createMobileRelayNode),
 		route(http.MethodPatch, "/v0/mobile/relays", nil, a.requireSessionOrLocalControl(), a.updateMobileRelays),
 		route(http.MethodPatch, "/v0/mobile/relays/:relayId", nil, session, a.updateMobileRelayNode),

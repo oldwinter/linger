@@ -52,6 +52,8 @@ export const virtualLanDirectLingerxMessages = defineMessages(
     topologyTierVpnHint:
       "Direct encrypted link over EasyTier, ZeroTier, WireGuard, NetBird, or Nebula.",
     topologyTierRelayTitle: "4. E2EE Relay",
+    remoteSectionDescription:
+      "Transparent 4-tier routing order: LAN Direct first, then Tailscale and Virtual LAN Direct, falling back to E2EE Relay only when enabled.",
     noRelayVirtualLanReady:
       "Relay is off, so phones will connect over LAN or Virtual LAN direct links (EasyTier / ZeroTier / WireGuard).",
     meshEndpointVpn: "Virtual LAN",

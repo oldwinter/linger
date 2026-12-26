@@ -482,16 +482,7 @@ func validateAndNormalizeRelayEndpoint(r *RelayEndpoint) error {
 }
 
 func isTailscaleHostURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if strings.HasSuffix(host, ".ts.net") {
-		return true
-	}
-	ip := net.ParseIP(host).To4()
-	return ip != nil && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127
+	return relaytransport.IsTailscaleEndpointURL(raw)
 }
 
 // PrimaryURL builds the primary HTTP(S) base URL for this pairing payload.

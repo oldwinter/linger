@@ -878,17 +878,22 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 }
 
 // UpdateHostVPNNoiseURLs updates dynamically advertised virtual LAN direct
-// Noise URLs received from a Noise_XK welcome payload without disturbing older
-// servers that omit the optional vpn field.
+// Noise URLs received from a Noise_XK welcome payload. A nil slice indicates
+// an older server that omitted the optional vpn field and leaves stored URLs
+// unchanged; a non-nil empty slice clears stale virtual LAN endpoints.
 func (s *Store) UpdateHostVPNNoiseURLs(id string, vpnNoiseURLs []string) (bool, error) {
-	if len(vpnNoiseURLs) == 0 {
+	if vpnNoiseURLs == nil {
 		return false, nil
 	}
+	normalized := normalizeURLSlice(vpnNoiseURLs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].VPNNoiseURLs = normalizeURLSlice(vpnNoiseURLs)
+			if slices.Equal(s.hosts[i].VPNNoiseURLs, normalized) {
+				return false, nil
+			}
+			s.hosts[i].VPNNoiseURLs = normalized
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}
 	}

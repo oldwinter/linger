@@ -695,6 +695,7 @@ const companionConfigStrict = z.object({
     .array(z.string().trim().min(1).max(253))
     .max(8)
     .optional(),
+  manualVirtualNetHostsPendingSync: z.boolean().optional(),
 });
 const companionConfigTolerant = z
   .object({
@@ -703,6 +704,7 @@ const companionConfigTolerant = z
       .max(8)
       .optional()
       .catch(undefined),
+    manualVirtualNetHostsPendingSync: z.boolean().optional().catch(undefined),
   })
   .optional()
   .catch(undefined);

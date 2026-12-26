@@ -341,9 +341,16 @@ export function selectRouteCandidates(
   if (preference === "relay") {
     ordered = relayCandidates;
   } else if (preference === "lan") {
-    ordered = [...lanCandidates, ...tailscaleCandidates];
+    ordered = isHttpsPage
+      ? lanCandidates.filter((candidate) => isAllowedOnHttpsPage(candidate.url))
+      : lanCandidates;
   } else if (preference === "virtual_lan_only") {
-    ordered = [...tailscaleCandidates, ...vpnCandidates];
+    const virtualLanCandidates = [...tailscaleCandidates, ...vpnCandidates];
+    ordered = isHttpsPage
+      ? virtualLanCandidates.filter((candidate) =>
+          isAllowedOnHttpsPage(candidate.url),
+        )
+      : virtualLanCandidates;
   } else if (preference === "skip_virtual_lan") {
     const allowedLan = isHttpsPage
       ? lanCandidates.filter((candidate) => isAllowedOnHttpsPage(candidate.url))
@@ -742,7 +749,9 @@ export class RelayMuxClient {
       pageProtocol: options.pageProtocol,
     });
     if (candidates.length === 0) {
-      throw new Error("No reachable relay or LAN endpoints available");
+      throw new Error(
+        "No reachable relay, LAN, or virtual LAN endpoints available",
+      );
     }
 
     const ephemeralKeyPair = options.clientKeyPair ?? generateKeyPair();

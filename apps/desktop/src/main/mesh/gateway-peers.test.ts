@@ -49,41 +49,86 @@ it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
   ).toBe(false);
 
   // Virtual LAN mode (EasyTier / ZeroTier / WireGuard / NetBird / Nebula)
-  // permits private RFC 1918 / ULA overlay peers while strictly rejecting
-  // arbitrary public IPs, proxy Fake-IP (198.18.0.0/15), and link-local peers.
+  // NEVER widens allowLan=false into blanket RFC 1918 / ULA access: peers must
+  // match a discovered VPN interface CIDR subnet or an exact configured VPN IP.
+  expect(
+    isAllowedMeshPeerIp("192.168.1.50", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      allowedVpnCidrs: ["10.126.126.2/24"],
+      allowedVpnIps: ["10.200.0.9"],
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("10.126.126.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      allowedVpnCidrs: ["10.126.126.2/24"],
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("10.126.127.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      allowedVpnCidrs: ["10.126.126.2/24"],
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("10.126.126.9", {
+      allowLan: false,
+      allowVpn: false,
+      allowLoopback: false,
+      allowedVpnCidrs: ["10.126.126.2/24"],
+    }),
+  ).toBe(false);
   expect(
     isAllowedMeshPeerIp("10.126.126.2", {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
     }),
-  ).toBe(true);
+  ).toBe(false);
   expect(
-    isAllowedMeshPeerIp("172.24.0.9", {
+    isAllowedMeshPeerIp("10.200.0.9", {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnIps: ["10.200.0.9"],
     }),
   ).toBe(true);
   expect(
-    isAllowedMeshPeerIp("10.200.0.2", {
+    isAllowedMeshPeerIp("10.200.0.10", {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnIps: ["10.200.0.9"],
     }),
-  ).toBe(true);
+  ).toBe(false);
   expect(
     isAllowedMeshPeerIp("fd12:3456::9", {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnIps: ["fd12:3456::9"],
     }),
   ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("fd12:3456::10", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      allowedVpnIps: ["fd12:3456::9"],
+    }),
+  ).toBe(false);
   expect(
     isAllowedMeshPeerIp("1.1.1.1", {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnIps: ["1.1.1.1"],
     }),
   ).toBe(false);
   expect(
@@ -91,6 +136,7 @@ it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnCidrs: ["198.18.0.1/24"],
     }),
   ).toBe(false);
   expect(
@@ -98,6 +144,7 @@ it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
       allowLan: false,
       allowVpn: true,
       allowLoopback: false,
+      allowedVpnCidrs: ["169.254.10.2/24"],
     }),
   ).toBe(false);
 });

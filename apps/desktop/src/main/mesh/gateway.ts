@@ -8,11 +8,13 @@ import {
   discoverAddresses,
   extractHostName,
   isAllowedHostHeader,
+  isIpv4InCidr,
   isLoopbackHost,
   isPrivateLanIpv6,
   isRfc1918Ipv4,
   isTailscaleIpv4,
   isTailscaleIpv6,
+  validateManualVirtualNetHost,
   type DiscoveredAddresses,
 } from "../companion/network.js";
 import type { Logger } from "../log.js";
@@ -51,6 +53,7 @@ export interface TailscaleMeshGatewayOptions {
   readonly allowLoopbackPeers?: boolean;
   readonly allowLanPeers?: boolean;
   readonly allowVpnPeers?: boolean;
+  readonly getPeerAddress?: (req: IncomingMessage) => string | undefined;
   readonly redeemRateLimitMax?: number;
   readonly redeemRateLimitWindowMs?: number;
   readonly stopTimeoutMs?: number;
@@ -70,15 +73,18 @@ export interface MeshPeerIpPolicy {
   readonly allowLoopback?: boolean;
   readonly allowLan?: boolean;
   readonly allowVpn?: boolean;
+  readonly allowedVpnCidrs?: readonly string[];
+  readonly allowedVpnIps?: readonly string[];
 }
 
 /**
  * Permits Tailscale overlay peer addresses (`100.64.0.0/10` IPv4 or
- * `fd7a:115c:a1e0::/48` IPv6), optional private LAN or virtual LAN peer
- * addresses (RFC 1918 IPv4 or IPv6 ULA `fc00::/7`), and optional loopback
- * (`127.0.0.1` / `::1`) so `tailscale serve` can reverse-proxy locally over
- * HTTPS. Public internet IPs, link-local, and 198.18.0.0/15 Fake-IP ranges
- * are always rejected.
+ * `fd7a:115c:a1e0::/48` IPv6), optional private LAN peer addresses
+ * (RFC 1918 IPv4 or IPv6 ULA `fc00::/7`), optional virtual LAN overlay peers
+ * strictly scoped to discovered VPN interface CIDRs or exact host-configured
+ * virtual LAN IPs, and optional loopback (`127.0.0.1` / `::1`) so
+ * `tailscale serve` can reverse-proxy locally over HTTPS. Public internet IPs,
+ * link-local, and 198.18.0.0/15 Fake-IP ranges are always rejected.
  */
 export function isAllowedMeshPeerIp(
   rawIp: string | undefined,
@@ -90,13 +96,29 @@ export function isAllowedMeshPeerIp(
     typeof policy === "boolean" ? false : (policy.allowLan ?? false);
   const allowVpn =
     typeof policy === "boolean" ? false : (policy.allowVpn ?? false);
+  const allowedVpnCidrs =
+    typeof policy === "boolean" ? undefined : policy.allowedVpnCidrs;
+  const allowedVpnIps =
+    typeof policy === "boolean" ? undefined : policy.allowedVpnIps;
   const ip = normalizeRemoteIp(rawIp);
   if (!ip) return false;
   if (isTailscaleIpv4(ip) || isTailscaleIpv6(ip)) return true;
-  if ((allowLan || allowVpn) && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) {
+  if (allowLoopback && (ip === "127.0.0.1" || ip === "::1")) return true;
+  if (allowLan && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) {
     return true;
   }
-  if (allowLoopback && (ip === "127.0.0.1" || ip === "::1")) return true;
+  if (allowVpn && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) {
+    if (allowedVpnCidrs) {
+      for (const cidr of allowedVpnCidrs) {
+        if (isIpv4InCidr(ip, cidr)) return true;
+      }
+    }
+    if (allowedVpnIps) {
+      for (const rawAllowed of allowedVpnIps) {
+        if (normalizeRemoteIp(rawAllowed) === ip) return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -346,7 +368,7 @@ export class TailscaleMeshGateway {
   readonly #hostname: string;
   readonly #allowLoopbackPeers: boolean;
   readonly #allowLanPeers: boolean;
-  readonly #allowVpnPeers: boolean | undefined;
+  readonly #allowVpnPeers: boolean;
   readonly #redeemRateLimitMax: number;
   readonly #redeemRateLimitWindowMs: number;
   readonly #stopTimeoutMs: number;
@@ -354,11 +376,10 @@ export class TailscaleMeshGateway {
   readonly #redeemAttempts = new Map<string, number[]>();
   #server: http.Server | undefined;
   #listenPort: number | undefined;
-  #cachedIps:
+  #cachedDiscovered:
     | {
         readonly at: number;
-        readonly ips: ReadonlySet<string>;
-        readonly hasVpn: boolean;
+        readonly discovered: DiscoveredAddresses;
       }
     | undefined;
 
@@ -367,7 +388,7 @@ export class TailscaleMeshGateway {
     this.#hostname = options.hostname ?? os.hostname();
     this.#allowLoopbackPeers = options.allowLoopbackPeers ?? true;
     this.#allowLanPeers = options.allowLanPeers ?? false;
-    this.#allowVpnPeers = options.allowVpnPeers;
+    this.#allowVpnPeers = options.allowVpnPeers ?? false;
     this.#redeemRateLimitMax =
       options.redeemRateLimitMax ?? DEFAULT_REDEEM_RATE_LIMIT_MAX;
     this.#redeemRateLimitWindowMs =
@@ -381,6 +402,10 @@ export class TailscaleMeshGateway {
 
   activeConnections(): number {
     return this.#activeSockets.size;
+  }
+
+  invalidateAddressCache(): void {
+    this.#cachedDiscovered = undefined;
   }
 
   async start(): Promise<number> {
@@ -455,35 +480,55 @@ export class TailscaleMeshGateway {
     socket.once("error", cleanup);
   }
 
-  #localAddressSnapshot(): {
-    readonly ips: ReadonlySet<string>;
-    readonly hasVpn: boolean;
-  } {
+  #discoveredAddresses(): DiscoveredAddresses {
     const now = Date.now();
-    if (this.#cachedIps && now - this.#cachedIps.at < ADDRESS_CACHE_TTL_MS) {
-      return { ips: this.#cachedIps.ips, hasVpn: this.#cachedIps.hasVpn };
+    if (
+      this.#cachedDiscovered &&
+      now - this.#cachedDiscovered.at < ADDRESS_CACHE_TTL_MS
+    ) {
+      return this.#cachedDiscovered.discovered;
     }
     const discovered = (this.#options.getAddresses ?? discoverAddresses)();
-    const vpnIps = discovered.vpn ?? [];
+    this.#cachedDiscovered = { at: now, discovered };
+    return discovered;
+  }
+
+  #localAddressSnapshot(): {
+    readonly ips: ReadonlySet<string>;
+    readonly vpnCidrs: readonly string[];
+    readonly vpnIps: readonly string[];
+  } {
+    const discovered = this.#discoveredAddresses();
+    const lanSet = new Set(discovered.lan);
+    const vpnIpsList = (discovered.vpn ?? []).filter(
+      (ip) => this.#allowLanPeers || !lanSet.has(ip),
+    );
+    const vpnCidrs = (discovered.vpnCidrs ?? []).filter((cidr) => {
+      if (this.#allowLanPeers) return true;
+      const baseIp = cidr.split("/", 1)[0]?.trim() ?? "";
+      if (lanSet.has(baseIp)) return false;
+      return !discovered.lan.some((lanIp) => isIpv4InCidr(lanIp, cidr));
+    });
     const manualHosts = this.#options.getManualVirtualNetHosts?.() ?? [];
     const ips = new Set<string>([
       ...discovered.tailscale,
-      ...vpnIps,
+      ...vpnIpsList,
       ...(this.#allowLanPeers ? discovered.lan : []),
     ]);
+    const vpnIpSet = new Set<string>(vpnIpsList);
     for (const raw of manualHosts) {
-      const bare = raw.trim().toLowerCase();
-      if (
-        isRfc1918Ipv4(bare) ||
-        isTailscaleIpv4(bare) ||
-        isPrivateLanIpv6(bare)
-      ) {
-        ips.add(bare);
+      const validated = validateManualVirtualNetHost(raw);
+      if (!validated) continue;
+      if (isTailscaleIpv4(validated)) {
+        ips.add(validated);
+      } else if (isRfc1918Ipv4(validated) || isPrivateLanIpv6(validated)) {
+        if (this.#allowLanPeers || !lanSet.has(validated)) {
+          ips.add(validated);
+          vpnIpSet.add(validated);
+        }
       }
     }
-    const hasVpn = vpnIps.length > 0 || manualHosts.length > 0;
-    this.#cachedIps = { at: now, ips, hasVpn };
-    return { ips, hasVpn };
+    return { ips, vpnCidrs, vpnIps: [...vpnIpSet] };
   }
 
   #localIps(): ReadonlySet<string> {
@@ -514,13 +559,18 @@ export class TailscaleMeshGateway {
     readonly peerIp: string;
     readonly requestHost: string;
   } {
-    const peerIp = normalizeRemoteIp(req.socket.remoteAddress);
-    const allowVpn = this.#allowVpnPeers ?? this.#localAddressSnapshot().hasVpn;
+    const rawPeer = this.#options.getPeerAddress
+      ? this.#options.getPeerAddress(req)
+      : req.socket.remoteAddress;
+    const peerIp = normalizeRemoteIp(rawPeer);
+    const snapshot = this.#localAddressSnapshot();
     if (
       !isAllowedMeshPeerIp(peerIp, {
         allowLoopback: this.#allowLoopbackPeers,
         allowLan: this.#allowLanPeers,
-        allowVpn,
+        allowVpn: this.#allowVpnPeers,
+        allowedVpnCidrs: snapshot.vpnCidrs,
+        allowedVpnIps: snapshot.vpnIps,
       })
     ) {
       return {

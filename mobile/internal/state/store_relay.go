@@ -247,7 +247,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if len(welcome.LAN) > 0 {
 		profile.LANNoiseURLs = append([]string(nil), welcome.LAN...)
 	}
-	if len(welcome.VPN) > 0 {
+	if welcome.VPN != nil {
 		profile.VPNNoiseURLs = append([]string(nil), welcome.VPN...)
 	}
 	profile.SetAdvertisedRelays(welcome.RelayURLs())
@@ -731,7 +731,7 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 		return
 	}
 	updated, _ := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, w.RelayURLs(), w.PhoneID, "")
-	if len(w.VPN) > 0 {
+	if w.VPN != nil {
 		_, _ = s.cfg.UpdateHostVPNNoiseURLs(hostID, w.VPN)
 	}
 	if len(relayPins) > 0 {
