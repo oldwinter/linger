@@ -251,6 +251,14 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
             pre_encrypt=96,
             tail_bytes=b"\0" * 32,
         )
+        # Set nCodeSlots=1, hashSize=32, hashOffset=96 so preEncryptOffset=96 has valid bounds.
+        sig_start = 48
+        cd_off = sig_start + self.mac._be32(binary, sig_start + 16)
+        buf = bytearray(binary)
+        buf[cd_off + 16:cd_off + 20] = _be32(96)
+        buf[cd_off + 28:cd_off + 32] = _be32(1)
+        buf[cd_off + 36] = 32
+        binary = bytes(buf)
         stripped, changed = self.mac.strip_macho_runtime_flags(binary)
         self.assertTrue(changed)
         self.assertFalse(self.mac.has_runtime_or_lv_flags(stripped))
@@ -640,6 +648,108 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         alt_off = sig_start + self.mac._be32(dual_cd, sig_start + 24)
         bad_alt = patch(dual_cd, alt_off + 4, 16)
         self.assertFalse(self.mac.developer_id_signed(bad_alt))
+
+    def test_code_directory_variable_length_payload_bounds(self):
+        sig_start = 48
+
+        def build_v205(
+            tail_bytes,
+            hash_offset=0,
+            ident_offset=0,
+            n_special=0,
+            n_code=0,
+            hash_size=0,
+            scatter_offset=0,
+            team_offset=0,
+            pre_encrypt_offset=0,
+        ):
+            base = _signed_macho(
+                0x10000,
+                cms=b"cms-cert",
+                version=0x20500,
+                pre_encrypt=pre_encrypt_offset,
+                tail_bytes=tail_bytes,
+            )
+            cd_off = sig_start + self.mac._be32(base, sig_start + 16)
+            buf = bytearray(base)
+            buf[cd_off + 16:cd_off + 20] = _be32(hash_offset)
+            buf[cd_off + 20:cd_off + 24] = _be32(ident_offset)
+            buf[cd_off + 24:cd_off + 28] = _be32(n_special)
+            buf[cd_off + 28:cd_off + 32] = _be32(n_code)
+            buf[cd_off + 36] = hash_size
+            buf[cd_off + 44:cd_off + 48] = _be32(scatter_offset)
+            buf[cd_off + 48:cd_off + 52] = _be32(team_offset)
+            return bytes(buf)
+
+        # 1. preEncryptOffset overrun: cd_len=128, nCode=1, hashSize=32, hashOffset=96, preEncryptOffset=100 (needs 132).
+        pre_encrypt_overrun = build_v205(
+            b"\xaa" * 32,
+            hash_offset=96,
+            n_code=1,
+            hash_size=32,
+            pre_encrypt_offset=100,
+        )
+        self.assertFalse(self.mac.developer_id_signed(pre_encrypt_overrun))
+        self.assertEqual(list(self.mac._iter_code_directory_ranges(pre_encrypt_overrun)), [])
+
+        # preEncryptOffset set with hashSize == 0 must fail closed.
+        pre_encrypt_zero_hash = build_v205(b"\xaa" * 32, pre_encrypt_offset=96, hash_size=0)
+        self.assertFalse(self.mac.developer_id_signed(pre_encrypt_zero_hash))
+        self.assertEqual(list(self.mac._iter_code_directory_ranges(pre_encrypt_zero_hash)), [])
+
+        # Valid preEncryptOffset within cd_len=160 (128 + 32 == 160).
+        pre_encrypt_valid = build_v205(
+            b"\xaa" * 64,
+            hash_offset=96,
+            n_code=1,
+            hash_size=32,
+            pre_encrypt_offset=128,
+        )
+        self.assertTrue(self.mac.developer_id_signed(pre_encrypt_valid))
+
+        # 2. identOffset / teamOffset without NUL terminator must fail; NUL-terminated must pass.
+        no_nul_tail = b"A" * 32
+        self.assertFalse(self.mac.developer_id_signed(build_v205(no_nul_tail, ident_offset=96)))
+        self.assertFalse(self.mac.developer_id_signed(build_v205(no_nul_tail, ident_offset=127)))
+        self.assertFalse(self.mac.developer_id_signed(build_v205(no_nul_tail, team_offset=96)))
+        self.assertFalse(self.mac.developer_id_signed(build_v205(no_nul_tail, team_offset=127)))
+        nul_tail = b"initdb\x00TEAM123456\x00" + b"\x00" * 14
+        self.assertTrue(self.mac.developer_id_signed(build_v205(nul_tail, ident_offset=96, team_offset=103)))
+
+        # 3. scatterOffset: 24-byte SC_Scatter entries terminated by a complete 24-byte count==0 sentinel.
+        entry_nonzero = _be32(4) + _be32(0) + b"\x00" * 16
+        entry_sentinel = _be32(0) + b"\x00" * 20
+        for label, scatter_tail in (
+            ("truncated_first_entry", b"\x00" * 23),
+            ("missing_sentinel", entry_nonzero),
+            ("truncated_sentinel", entry_nonzero + b"\x00" * 16),
+        ):
+            with self.subTest(scatter_bad=label):
+                bad_scatter = build_v205(scatter_tail, scatter_offset=96)
+                self.assertFalse(self.mac.developer_id_signed(bad_scatter))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(bad_scatter)), [])
+
+        for label, scatter_tail in (
+            ("sentinel_only", entry_sentinel),
+            ("entry_and_sentinel", entry_nonzero + entry_sentinel),
+        ):
+            with self.subTest(scatter_ok=label):
+                good_scatter = build_v205(scatter_tail, scatter_offset=96)
+                self.assertTrue(self.mac.developer_id_signed(good_scatter))
+
+        # 4. hashOffset special/code slot bounds and hashSize > 0 requirement.
+        for label, kwargs in (
+            ("special_overlaps_header", dict(tail_bytes=b"\0" * 64, hash_offset=128, n_special=2, hash_size=32)),
+            ("code_overruns_cd", dict(tail_bytes=b"\0" * 32, hash_offset=96, n_code=2, hash_size=32)),
+            ("nonzero_slots_zero_hash_size", dict(tail_bytes=b"\0" * 32, hash_offset=96, n_code=1, hash_size=0)),
+        ):
+            with self.subTest(hash_bad=label):
+                bad_hash = build_v205(**kwargs)
+                self.assertFalse(self.mac.developer_id_signed(bad_hash))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(bad_hash)), [])
+
+        valid_hash = build_v205(b"\0" * 64, hash_offset=128, n_special=1, n_code=1, hash_size=32)
+        self.assertTrue(self.mac.developer_id_signed(valid_hash))
 
     def test_stream_slice_validation_matches_bytes_on_truncated_streams(self):
         # Thin streams shorter than header or with mismatched explicit total must return [].

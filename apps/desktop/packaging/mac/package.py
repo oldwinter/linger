@@ -409,6 +409,7 @@ CS_RUNTIME = 0x10000
 CS_NON_APPLE_STRIP_FLAGS = CS_RUNTIME | CS_REQUIRE_LV
 CD_VERSION_EXECSEG = 0x20400
 CD_VERSION_RUNTIME = 0x20500
+CS_SCATTER_SIZE = 24
 
 
 def _u32(data, at, endian):
@@ -586,7 +587,7 @@ def _code_directory_min_length(version):
 
 
 def _is_valid_code_directory(data, cd_off, cd_end):
-    """Validates a CS_CodeDirectory blob's version header length and internal offsets."""
+    """Validates a CS_CodeDirectory blob's version header length and internal payload bounds."""
     cd_len = cd_end - cd_off
     if cd_len < 16 or _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
         return False
@@ -599,9 +600,16 @@ def _is_valid_code_directory(data, cd_off, cd_end):
     n_special = _be32(data, cd_off + 24)
     n_code = _be32(data, cd_off + 28)
     hash_size = data[cd_off + 36]
-    if ident_offset and (ident_offset < min_len or ident_offset >= cd_len):
-        return False
+    if ident_offset:
+        if (
+            ident_offset < min_len
+            or ident_offset >= cd_len
+            or data.find(b"\x00", cd_off + ident_offset, cd_end) == -1
+        ):
+            return False
     if hash_offset:
+        if (n_special or n_code) and hash_size == 0:
+            return False
         special_bytes = n_special * hash_size
         code_bytes = n_code * hash_size
         if (
@@ -614,16 +622,35 @@ def _is_valid_code_directory(data, cd_off, cd_end):
         return False
     if version >= 0x20100:
         scatter_offset = _be32(data, cd_off + 44)
-        if scatter_offset and (scatter_offset < min_len or scatter_offset >= cd_len):
-            return False
+        if scatter_offset:
+            if scatter_offset < min_len or scatter_offset >= cd_len:
+                return False
+            pos = scatter_offset
+            while True:
+                if pos + CS_SCATTER_SIZE > cd_len:
+                    return False
+                if _be32(data, cd_off + pos) == 0:
+                    break
+                pos += CS_SCATTER_SIZE
     if version >= 0x20200:
         team_offset = _be32(data, cd_off + 48)
-        if team_offset and (team_offset < min_len or team_offset >= cd_len):
-            return False
+        if team_offset:
+            if (
+                team_offset < min_len
+                or team_offset >= cd_len
+                or data.find(b"\x00", cd_off + team_offset, cd_end) == -1
+            ):
+                return False
     if version >= 0x20500:
         pre_encrypt_offset = _be32(data, cd_off + 92)
-        if pre_encrypt_offset and (pre_encrypt_offset < min_len or pre_encrypt_offset >= cd_len):
-            return False
+        if pre_encrypt_offset:
+            if (
+                hash_size == 0
+                or pre_encrypt_offset < min_len
+                or pre_encrypt_offset >= cd_len
+                or pre_encrypt_offset + n_code * hash_size > cd_len
+            ):
+                return False
     if version >= 0x20600:
         linkage_offset = _be32(data, cd_off + 100)
         linkage_size = _be32(data, cd_off + 104)
