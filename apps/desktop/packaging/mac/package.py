@@ -436,19 +436,24 @@ def _validate_macho_slices(read_at, total):
 
     Validates thin header length and, for all four FAT variants (32/64-bit,
     big/little endian), verifies that arch entries stay within file bounds,
-    never overlap, and each starts with a valid thin Mach-O header. Non-Mach-O
-    files sharing 0xCAFEBABE (such as Java .class files) or malformed/truncated
-    headers fail closed and return [].
+    never overlap, and each has a readable thin Mach-O header and end byte.
+    Non-Mach-O files sharing 0xCAFEBABE (such as Java .class files) or
+    malformed/truncated headers/streams fail closed and return [].
     """
     if total < 28:
         return []
-    header = read_at(0, 8)
+    header = read_at(0, 32)
     if len(header) < 4:
         return []
     magic = header[:4]
     thin = THIN_MACHO_HEADERS.get(magic)
     if thin is not None:
-        return [(0, total)] if total >= thin[0] else []
+        header_size = thin[0]
+        if total < header_size or len(header) < header_size:
+            return []
+        if len(read_at(total - 1, 1)) < 1:
+            return []
+        return [(0, total)]
     fat = FAT_MACHO_HEADERS.get(magic)
     if fat is None or len(header) < 8:
         return []
@@ -471,16 +476,26 @@ def _validate_macho_slices(read_at, total):
             return None
         return start, end
 
+    def valid_thin_slice(start, end):
+        size = end - start
+        slice_header = read_at(start, min(32, size))
+        if len(slice_header) < 28:
+            return False
+        slice_info = THIN_MACHO_HEADERS.get(slice_header[:4])
+        if slice_info is None:
+            return False
+        header_size = slice_info[0]
+        if size < header_size or len(slice_header) < header_size:
+            return False
+        return len(read_at(end - 1, 1)) == 1
+
     # Probe the first entry before reading a large arch table so non-FAT files
     # fail in O(1) without allocating a large table buffer.
     first_raw = read_at(8, entry_size)
     if len(first_raw) < entry_size:
         return []
     first = parse_entry(first_raw, 0)
-    if first is None:
-        return []
-    first_info = THIN_MACHO_HEADERS.get(read_at(first[0], 4))
-    if first_info is None or (first[1] - first[0]) < first_info[0]:
+    if first is None or not valid_thin_slice(first[0], first[1]):
         return []
     slices = [first]
     if nfat > 1:
@@ -499,8 +514,7 @@ def _validate_macho_slices(read_at, total):
             return []
         prev_end = end
     for start, end in slices[1:]:
-        slice_info = THIN_MACHO_HEADERS.get(read_at(start, 4))
-        if slice_info is None or (end - start) < slice_info[0]:
+        if not valid_thin_slice(start, end):
             return []
     return slices
 
@@ -575,22 +589,20 @@ def _slice_signature_blobs(data, slice_start, slice_end):
         return None
     super_len = _be32(data, sig_start + 4)
     blob_count = _be32(data, sig_start + 8)
-    super_end = min(sig_start + super_len, sig_end) if super_len >= 12 else sig_end
     index_end = 12 + 8 * blob_count
-    if index_end > super_end - sig_start:
+    if super_len < 12 or super_len > sig_end - sig_start or index_end > super_len:
         return None
     blobs = []
     for index in range(blob_count):
         slot = _be32(data, sig_start + 12 + 8 * index)
         blob_rel = _be32(data, sig_start + 16 + 8 * index)
+        if blob_rel < index_end or blob_rel + 8 > super_len:
+            return None
         blob_off = sig_start + blob_rel
-        if blob_rel < index_end or blob_off + 8 > super_end:
-            continue
         blob_len = _be32(data, blob_off + 4)
-        blob_end = min(blob_off + blob_len, super_end)
-        if blob_len < 8 or blob_end < blob_off + 8:
-            continue
-        blobs.append((slot, blob_off, blob_end))
+        if blob_len < 8 or blob_rel + blob_len > super_len:
+            return None
+        blobs.append((slot, blob_off, blob_off + blob_len))
     return blobs
 
 

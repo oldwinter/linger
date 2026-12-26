@@ -3,6 +3,7 @@
     python3 -m unittest discover -s apps/desktop/packaging -p '*_test.py'
 """
 import importlib.util
+import io
 import os
 import shutil
 import stat
@@ -497,6 +498,75 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         ):
             with self.subTest(bad=label):
                 self.assertFalse(self.mac.developer_id_signed(bad))
+
+    def test_signature_superblob_out_of_bounds_lengths_fail_closed(self):
+        valid = _signed_macho(0x10000, cms=b"cms-cert")
+        self.assertTrue(self.mac.developer_id_signed(valid))
+        self.assertEqual(len(list(self.mac._iter_code_directory_ranges(valid))), 1)
+
+        # In _signed_macho (64-bit LE), LC_CODE_SIGNATURE dataoff is 48 (32 header + 16 cmd).
+        sig_start = 48
+        self.assertEqual(self.mac._be32(valid, sig_start), self.mac.CSMAGIC_EMBEDDED_SIGNATURE)
+        cd_rel = self.mac._be32(valid, sig_start + 16)
+        cms_rel = self.mac._be32(valid, sig_start + 24)
+        cd_off = sig_start + cd_rel
+        cms_off = sig_start + cms_rel
+
+        def patch_u32(offset, value):
+            mutated = bytearray(valid)
+            mutated[offset:offset + 4] = _be32(value)
+            return bytes(mutated)
+
+        tampered_cases = (
+            ("super_len_oversized", patch_u32(sig_start + 4, 0x100000)),
+            ("super_len_too_small", patch_u32(sig_start + 4, 8)),
+            ("cms_blob_len_oversized", patch_u32(cms_off + 4, 0x100000)),
+            ("cd_blob_len_oversized", patch_u32(cd_off + 4, 0x100000)),
+            ("cms_blob_rel_in_index", patch_u32(sig_start + 24, 12)),
+            ("cms_blob_rel_past_super", patch_u32(sig_start + 24, 0x100000)),
+        )
+        for label, mutated in tampered_cases:
+            with self.subTest(case=label):
+                self.assertFalse(self.mac.developer_id_signed(mutated))
+                self.assertEqual(list(self.mac._iter_code_directory_ranges(mutated)), [])
+
+    def test_stream_slice_validation_matches_bytes_on_truncated_streams(self):
+        # Thin streams shorter than header or shorter than stale st_size must return [].
+        self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_64), 32), [])
+        self.assertEqual(list(self.mac._macho_slices(self.mac.MH_MAGIC_64)), [])
+        self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(self.mac.MH_MAGIC_32), 28), [])
+        self.assertEqual(self.mac._macho_slices_from_stream(io.BytesIO(MACHO_UNSIGNED), 64), [])
+        self.assertEqual(
+            self.mac._macho_slices_from_stream(io.BytesIO(MACHO_UNSIGNED), len(MACHO_UNSIGNED)),
+            [(0, len(MACHO_UNSIGNED))],
+        )
+
+        # FAT streams shorter than stale total (either missing slice header bytes or trailing byte) must return [].
+        slice_a = _signed_macho(0x10000, magic=self.mac.MH_MAGIC_64)
+        slice_b = _signed_macho(0x10000, magic=self.mac.MH_MAGIC_32)
+        valid_fat = _fat_macho([slice_a, slice_b], magic=self.mac.FAT_MAGIC)
+        expected_slices = list(self.mac._macho_slices(valid_fat))
+        self.assertEqual(len(expected_slices), 2)
+        self.assertEqual(
+            self.mac._macho_slices_from_stream(io.BytesIO(valid_fat), len(valid_fat)),
+            expected_slices,
+        )
+
+        # Truncate right after slice 0's 4-byte magic, and truncate 1 byte before end of slice 1.
+        header_end = 8 + 20 * 2
+        for label, cut in (
+            ("after_slice0_magic", header_end + 4),
+            ("before_slice0_end", header_end + len(slice_a) - 1),
+            ("after_slice1_magic", header_end + len(slice_a) + 4),
+            ("before_slice1_end", len(valid_fat) - 1),
+        ):
+            with self.subTest(truncation=label):
+                short_bytes = valid_fat[:cut]
+                self.assertEqual(
+                    self.mac._macho_slices_from_stream(io.BytesIO(short_bytes), len(valid_fat)),
+                    [],
+                )
+                self.assertEqual(list(self.mac._macho_slices(short_bytes)), [])
 
 
 class MacSigningModesTest(unittest.TestCase):
