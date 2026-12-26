@@ -48,21 +48,15 @@ export function WorldRadioPostcardModal({
   const mountedRef = useRef(true);
   const renderSeqRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
-  const revokeTimersRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
-    const revokeTimers = revokeTimersRef.current;
     return () => {
       mountedRef.current = false;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
-      for (const id of revokeTimers) {
-        window.clearTimeout(id);
-      }
-      revokeTimers.clear();
     };
   }, []);
 
@@ -94,6 +88,10 @@ export function WorldRadioPostcardModal({
           const ctx = canvas.getContext("2d");
           if (ctx && targetCanvas.width > 0 && targetCanvas.height > 0) {
             ctx.drawImage(targetCanvas, 0, 0);
+            const description = targetCanvas.getAttribute("aria-description");
+            if (description)
+              canvas.setAttribute("aria-description", description);
+            else canvas.removeAttribute("aria-description");
           }
         }
       })
@@ -149,12 +147,9 @@ export function WorldRadioPostcardModal({
         const anchor = document.createElement("a");
         anchor.href = url;
         anchor.download = postcardFilename(station, format);
+        // The browser still needs the URL if the preview closes immediately.
+        window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
         anchor.click();
-        const timerId = window.setTimeout(() => {
-          revokeTimersRef.current.delete(timerId);
-          URL.revokeObjectURL(url);
-        }, 1_000);
-        revokeTimersRef.current.add(timerId);
         return;
       }
       if (

@@ -141,6 +141,18 @@ export function useEditTargetLossGuard({
       }
     }
 
+    // Moving to another editable row replaces the draft without an intervening
+    // unmount. Recover the old text without closing the newly selected row.
+    if (
+      previous &&
+      currentScopeKey === previous.scopeKey &&
+      isEditing &&
+      targetId &&
+      previous.targetId !== targetId
+    ) {
+      flushLoss(previous, "navigated", "none");
+    }
+
     const latest = activeSessionRef.current;
 
     // Scenario 3: Current room downgraded to read-only while editing.
@@ -205,8 +217,12 @@ export function useEditTargetLossGuard({
     activeSessionRef.current = {
       editedText,
       epoch: sameSession ? latest.epoch : getEditRecoveryEpoch(),
+      // A retry may copy the unsaved text into a replacement queue item.
+      // That is not a save. Compare any later loss with the pre-edit body.
       originalText:
-        sameSession && originalText === "" ? latest.originalText : originalText,
+        sameSession && (targetKind === "queued_message" || originalText === "")
+          ? latest.originalText
+          : originalText,
       scope: normalizedScope,
       scopeKey: currentScopeKey!,
       targetId,

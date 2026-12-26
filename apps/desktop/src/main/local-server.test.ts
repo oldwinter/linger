@@ -16,7 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { zstdCompressSync } from "node:zlib";
 
 import { requestUrlText } from "@linger/service-kit";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
 
@@ -52,6 +52,8 @@ import {
 import {
   isWindowsHost,
   fakeClock,
+  restoreActiveFakeClock,
+  restoreSpyIfCurrent,
   sourceArchive,
   DONE,
   installerApi,
@@ -66,6 +68,15 @@ import {
 } from "./local-server.test.helpers.js";
 
 vi.setConfig({ testTimeout: isWindowsHost ? 20_000 : 15_000 });
+
+afterEach(() => {
+  // A timeout can leave a test waiting on a deferred promise. Restore spies
+  // and fake timers before retries capture them as originals. Late finally
+  // blocks must only restore their own spies and clocks, never those of a
+  // new attempt.
+  vi.restoreAllMocks();
+  restoreActiveFakeClock();
+});
 
 describe("LocalServerModule", () => {
   it("is offered only where native source mode runs", () => {
@@ -231,7 +242,7 @@ describe("LocalServerModule", () => {
       expect(lookup).not.toHaveBeenCalled();
       await f.host.stop("quit");
     } finally {
-      lookup.mockRestore();
+      restoreSpyIfCurrent(InstallerApi.prototype, "runtime", lookup);
     }
   });
 
@@ -661,25 +672,29 @@ describe("LocalServerModule", () => {
       flakyApi,
     );
     const warn = vi.spyOn(f.host.ctx.log, "warn");
-    await f.host.start();
-    await f.module.begin();
-    expect(pollCount).toBeGreaterThanOrEqual(4);
-    expect(f.module.status().phase).toBe("ready");
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.runtime_login_poll_failed",
-      expect.objectContaining({
-        runtime: "codex",
-        status: 504,
-        code: "RUNTIME_LOGIN_TIMEOUT",
-      }),
-    );
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.runtime_login_poll_failed",
-      expect.objectContaining({
-        runtime: "codex",
-      }),
-    );
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await f.module.begin();
+      expect(pollCount).toBeGreaterThanOrEqual(4);
+      expect(f.module.status().phase).toBe("ready");
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.runtime_login_poll_failed",
+        expect.objectContaining({
+          runtime: "codex",
+          status: 504,
+          code: "RUNTIME_LOGIN_TIMEOUT",
+        }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.runtime_login_poll_failed",
+        expect.objectContaining({
+          runtime: "codex",
+        }),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(f.host.ctx.log, "warn", warn);
+    }
   });
 
   it("names the runtime Auto chose, and installs another one instead", async () => {
@@ -1954,154 +1969,166 @@ describe("LocalServerModule", () => {
       const nodeDir = (home: string) =>
         path.join(home, "desktop", "node", `v${NODE_RUNTIME_VERSION}`);
       const warn = vi.spyOn(silentLog, "warn");
-      const f = fixture({}, {}, (home) =>
-        rmSync(nodeDir(home), { recursive: true, force: true }),
-      );
-      const installer = path.join(f.root, "installer");
-      writeFileSync(
-        path.join(installer, "distribution.json"),
-        JSON.stringify({
+      try {
+        const f = fixture({}, {}, (home) =>
+          rmSync(nodeDir(home), { recursive: true, force: true }),
+        );
+        const installer = path.join(f.root, "installer");
+        writeFileSync(
+          path.join(installer, "distribution.json"),
+          JSON.stringify({
+            platform: "win32",
+            arch: "x64",
+            nativeSources: [{ target: "win32-x64" }],
+          }),
+        );
+        const sharedNode = path.join(f.root, "shared", "node.exe");
+        if (mode === "tampered") {
+          mkdirSync(path.dirname(sharedNode), { recursive: true });
+          writeFileSync(sharedNode, "corrupted-bytes");
+        }
+        const bundle = path.join(installer, "native", "runtime-win32-x64");
+        mkdirSync(bundle, { recursive: true });
+        writeFileSync(
+          path.join(bundle, "manifest.json"),
+          JSON.stringify({
+            target: "win32-x64",
+            sourceArchiveSha256: "a".repeat(64),
+            layout: "archive",
+            node: {
+              version: NODE_RUNTIME_VERSION,
+              shared: true,
+              binary: "runtime/bin/node.exe",
+              sha256: "f".repeat(64),
+              bytes: 123,
+            },
+          }),
+        );
+        const fetchedUrls: string[] = [];
+        const fetchMock = vi.fn(async (input: string | URL | Request) => {
+          fetchedUrls.push(requestUrlText(input));
+          return new Response("missing", { status: 404 });
+        }) as unknown as typeof fetch;
+
+        const archive = sourceArchive(f.root);
+        mkdirSync(path.join(installer, "source"));
+        writeFileSync(
+          path.join(installer, "source", "linger.tar.gz"),
+          archive.bytes,
+        );
+
+        const module = new LocalServerModule({
+          home: f.home,
+          version: APP_VERSION,
+          installerDirectory: installer,
+          bundledNodePath: sharedNode,
           platform: "win32",
           arch: "x64",
-          nativeSources: [{ target: "win32-x64" }],
-        }),
-      );
-      const sharedNode = path.join(f.root, "shared", "node.exe");
-      if (mode === "tampered") {
-        mkdirSync(path.dirname(sharedNode), { recursive: true });
-        writeFileSync(sharedNode, "corrupted-bytes");
-      }
-      const bundle = path.join(installer, "native", "runtime-win32-x64");
-      mkdirSync(bundle, { recursive: true });
-      writeFileSync(
-        path.join(bundle, "manifest.json"),
-        JSON.stringify({
-          target: "win32-x64",
-          sourceArchiveSha256: "a".repeat(64),
-          layout: "archive",
-          node: {
-            version: NODE_RUNTIME_VERSION,
-            shared: true,
-            binary: "runtime/bin/node.exe",
-            sha256: "f".repeat(64),
-            bytes: 123,
+          freeBytes: 1,
+          checkPrivateLocation: async () => {},
+          sourceArchive: {
+            file: "source/linger.tar.gz",
+            sha256: archive.sha256,
           },
-        }),
-      );
-      const fetchedUrls: string[] = [];
-      const fetchMock = vi.fn(async (input: string | URL | Request) => {
-        fetchedUrls.push(requestUrlText(input));
-        return new Response("missing", { status: 404 });
-      }) as unknown as typeof fetch;
+          signIn: f.signIn,
+          fetch: fetchMock,
+        });
+        const host = testHost([
+          stubModule("WindowManager"),
+          stubModule("Enrollment"),
+          module,
+        ]);
+        await host.start();
+        await expect(module.begin()).rejects.toThrow();
+        await host.stop("quit");
 
-      const archive = sourceArchive(f.root);
-      mkdirSync(path.join(installer, "source"));
-      writeFileSync(
-        path.join(installer, "source", "linger.tar.gz"),
-        archive.bytes,
-      );
-
-      const module = new LocalServerModule({
-        home: f.home,
-        version: APP_VERSION,
-        installerDirectory: installer,
-        bundledNodePath: sharedNode,
-        platform: "win32",
-        arch: "x64",
-        freeBytes: 1,
-        checkPrivateLocation: async () => {},
-        sourceArchive: { file: "source/linger.tar.gz", sha256: archive.sha256 },
-        signIn: f.signIn,
-        fetch: fetchMock,
-      });
-      const host = testHost([
-        stubModule("WindowManager"),
-        stubModule("Enrollment"),
-        module,
-      ]);
-      await host.start();
-      await expect(module.begin()).rejects.toThrow();
-      await host.stop("quit");
-
-      expect(fetchedUrls.some((url) => url.includes("node-v"))).toBe(true);
-      expect(existsSync(path.join(nodeDir(f.home), "node.exe"))).toBe(false);
-      expect(existsSync(`${nodeDir(f.home)}.partial`)).toBe(false);
-      expect(warn).toHaveBeenCalledWith(
-        mode === "missing"
-          ? "local_server.shared_node_missing"
-          : "local_server.shared_node_failed",
-        expect.any(Object),
-      );
-      warn.mockRestore();
+        expect(fetchedUrls.some((url) => url.includes("node-v"))).toBe(true);
+        expect(existsSync(path.join(nodeDir(f.home), "node.exe"))).toBe(false);
+        expect(existsSync(`${nodeDir(f.home)}.partial`)).toBe(false);
+        expect(warn).toHaveBeenCalledWith(
+          mode === "missing"
+            ? "local_server.shared_node_missing"
+            : "local_server.shared_node_failed",
+          expect.any(Object),
+        );
+      } finally {
+        restoreSpyIfCurrent(silentLog, "warn", warn);
+      }
     }
   });
 
   it("checks once whether this computer can serve a local model", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" });
-    // The app's own Node runs the check; the Node runtime is not needed.
-    rmSync(path.join(f.home, "desktop", "node"), {
-      recursive: true,
-      force: true,
-    });
-    await f.host.start();
-    expect(f.module.status().localModels).toEqual({ state: "unchecked" });
-    f.module.inspect();
-    expect(f.module.status().localModels).toEqual({ state: "checking" });
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toEqual({
-        state: "checked",
-        eligible: true,
-        memoryBytes: 64 * 1024 ** 3,
-        diskFreeBytes: 200 * 1024 ** 3,
-        gpu: "RTX 4090",
-        model: {
-          name: "qwen3-8b",
-          downloadBytes: 6 * 1024 ** 3,
-          diskBytes: 1024 ** 2,
-          memoryBytes: 12 * 1024 ** 3,
-        },
-        recommendation: "local-models",
-      }),
-    );
-    expect(inspectArgs(f.home)).toEqual([
-      "--home",
-      f.home,
-      "--inspect",
-      "--inspect-target",
-      f.home,
-    ]);
-    // How long the check took, as the installer reported it.
-    expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
-      line: "Checked this computer in 1.5s.",
-    });
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" });
+      // The app's own Node runs the check; the Node runtime is not needed.
+      rmSync(path.join(f.home, "desktop", "node"), {
+        recursive: true,
+        force: true,
+      });
+      await f.host.start();
+      expect(f.module.status().localModels).toEqual({ state: "unchecked" });
+      f.module.inspect();
+      expect(f.module.status().localModels).toEqual({ state: "checking" });
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toEqual({
+          state: "checked",
+          eligible: true,
+          memoryBytes: 64 * 1024 ** 3,
+          diskFreeBytes: 200 * 1024 ** 3,
+          gpu: "RTX 4090",
+          model: {
+            name: "qwen3-8b",
+            downloadBytes: 6 * 1024 ** 3,
+            diskBytes: 1024 ** 2,
+            memoryBytes: 12 * 1024 ** 3,
+          },
+          recommendation: "local-models",
+        }),
+      );
+      expect(inspectArgs(f.home)).toEqual([
+        "--home",
+        f.home,
+        "--inspect",
+        "--inspect-target",
+        f.home,
+      ]);
+      // How long the check took, as the installer reported it.
+      expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
+        line: "Checked this computer in 1.5s.",
+      });
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("reports a failed check with its cause instead of a crash", async () => {
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "check-fails"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toEqual({ state: "unavailable" }),
-    );
-    expect(warn).toHaveBeenCalledWith(
-      "local_server.inspect_failed",
-      expect.objectContaining({
-        error: "The installer could not check this computer",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
-      line: "The check failed: Unsupported or changed Codex provider configuration",
-    });
-    info.mockRestore();
-    warn.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "check-fails"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toEqual({ state: "unavailable" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "local_server.inspect_failed",
+        expect.objectContaining({
+          error: "The installer could not check this computer",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith("local_server.inspect_log", {
+        line: "The check failed: Unsupported or changed Codex provider configuration",
+      });
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("counts the localmodels tool download while checking", async () => {
@@ -2144,31 +2171,34 @@ describe("LocalServerModule", () => {
 
   it("reports a computer too small for a local model", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "small-computer"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        reasons: [{ code: "facts-unavailable" }],
-        recommendation: "codex",
-      }),
-    );
-    expect(f.module.status().localModels).not.toHaveProperty("model");
-    // The page gets the code only; the tool's words go to the log.
-    expect(JSON.stringify(f.module.status())).not.toContain("nvidia-smi");
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({
-        eligible: false,
-        reasons: ["facts-unavailable: nvidia-smi was not found"],
-      }),
-    );
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "small-computer"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          reasons: [{ code: "facts-unavailable" }],
+          recommendation: "codex",
+        }),
+      );
+      expect(f.module.status().localModels).not.toHaveProperty("model");
+      // The page gets the code only; the tool's words go to the log.
+      expect(JSON.stringify(f.module.status())).not.toContain("nvidia-smi");
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({
+          eligible: false,
+          reasons: ["facts-unavailable: nvidia-smi was not found"],
+        }),
+      );
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("passes the resolved login-shell environment only to setup inspection and keeps it out of BYOK, setup server, and resume", async () => {
@@ -2402,45 +2432,48 @@ describe("LocalServerModule", () => {
   });
   it("forwards validated CUDA driver versions without leaking tool prose", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "old-driver"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        reasons: [
-          {
-            code: "cuda-driver-update-required",
-            detectedCudaVersion: "12.1",
-            requiredCudaVersion: "12.4",
-            driverVersion: "535.98",
-          },
-          {
-            code: "cuda-driver-version-unknown",
-            requiredCudaVersion: "12.4",
-          },
-        ],
-        recommendation: "codex",
-      }),
-    );
-    const serialized = JSON.stringify(f.module.status());
-    expect(serialized).not.toContain("invalid prose");
-    expect(serialized).not.toContain("Driver 535.98 supports CUDA 12.1");
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({
-        eligible: false,
-        reasons: [
-          "cuda-driver-update-required: Driver 535.98 supports CUDA 12.1; requires CUDA >= 12.4.",
-          "cuda-driver-version-unknown: Could not read driver CUDA version.",
-        ],
-      }),
-    );
-    info.mockRestore();
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "old-driver"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          reasons: [
+            {
+              code: "cuda-driver-update-required",
+              detectedCudaVersion: "12.1",
+              requiredCudaVersion: "12.4",
+              driverVersion: "535.98",
+            },
+            {
+              code: "cuda-driver-version-unknown",
+              requiredCudaVersion: "12.4",
+            },
+          ],
+          recommendation: "codex",
+        }),
+      );
+      const serialized = JSON.stringify(f.module.status());
+      expect(serialized).not.toContain("invalid prose");
+      expect(serialized).not.toContain("Driver 535.98 supports CUDA 12.1");
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({
+          eligible: false,
+          reasons: [
+            "cuda-driver-update-required: Driver 535.98 supports CUDA 12.1; requires CUDA >= 12.4.",
+            "cuda-driver-version-unknown: Could not read driver CUDA version.",
+          ],
+        }),
+      );
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("forwards validated gpuVendor on gpu-unsupported without leaking tool prose", async () => {
@@ -2468,51 +2501,54 @@ describe("LocalServerModule", () => {
 
   it("holds a local model that needs free memory until a check finds it", async () => {
     const info = vi.spyOn(silentLog, "info");
-    const f = fixture({ checkout: "/src" }, {}, (home) => {
-      mkdirSync(home, { recursive: true });
-      writeFileSync(path.join(home, "low-memory"), "");
-    });
-    await f.host.start();
-    f.module.inspect();
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: false,
-        blockedNow: true,
-        freeMemory: {
-          ramAvailableBytes: 2899102924,
-          ramRequiredBytes: 13689304433,
-        },
-        model: { name: "qwen3-8b" },
-        reasons: [
-          {
-            code: "free-memory-required",
-            freeBytes: 2899102924,
-            requiredBytes: 13689304433,
+    try {
+      const f = fixture({ checkout: "/src" }, {}, (home) => {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(path.join(home, "low-memory"), "");
+      });
+      await f.host.start();
+      f.module.inspect();
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: false,
+          blockedNow: true,
+          freeMemory: {
+            ramAvailableBytes: 2899102924,
+            ramRequiredBytes: 13689304433,
           },
-        ],
-        recommendation: "codex",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith(
-      "local_server.inspected",
-      expect.objectContaining({ eligible: false, blocked_now: true }),
-    );
-    // The person closed other programs and checks again.
-    rmSync(path.join(f.home, "low-memory"));
-    f.module.recheck();
-    expect(f.module.status().localModels).toEqual({ state: "checking" });
-    await waitForInstaller(() =>
-      expect(f.module.status().localModels).toMatchObject({
-        state: "checked",
-        eligible: true,
-        model: { name: "qwen3-8b" },
-        recommendation: "local-models",
-      }),
-    );
-    expect(f.module.status().localModels).not.toHaveProperty("blockedNow");
-    expect(f.module.status().localModels).not.toHaveProperty("freeMemory");
-    info.mockRestore();
+          model: { name: "qwen3-8b" },
+          reasons: [
+            {
+              code: "free-memory-required",
+              freeBytes: 2899102924,
+              requiredBytes: 13689304433,
+            },
+          ],
+          recommendation: "codex",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.inspected",
+        expect.objectContaining({ eligible: false, blocked_now: true }),
+      );
+      // The person closed other programs and checks again.
+      rmSync(path.join(f.home, "low-memory"));
+      f.module.recheck();
+      expect(f.module.status().localModels).toEqual({ state: "checking" });
+      await waitForInstaller(() =>
+        expect(f.module.status().localModels).toMatchObject({
+          state: "checked",
+          eligible: true,
+          model: { name: "qwen3-8b" },
+          recommendation: "local-models",
+        }),
+      );
+      expect(f.module.status().localModels).not.toHaveProperty("blockedNow");
+      expect(f.module.status().localModels).not.toHaveProperty("freeMemory");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("forwards sanitized memory upgrade reasons when a smaller local model fits right now", async () => {
@@ -3391,33 +3427,36 @@ describe("LocalServerModule", () => {
     });
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    await f.host.start();
-    await f.module.begin({ runtime: "claude" });
-    await waitForInstaller(() =>
-      expect(warn).toHaveBeenCalledWith("local_server.installer_stderr", {
-        line: "Something else",
-      }),
-    );
-    expect(info).toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      {
-        instance: "desktop",
-        config_ms: 1,
-        runtime_ms: 2,
-        local_models_ms: 3,
-        tool_ms: 4,
-        total_ms: 10,
-      },
-    );
-    expect(warn).not.toHaveBeenCalledWith(
-      "local_server.installer_stderr",
-      expect.objectContaining({
-        line: expect.stringContaining("runtime_lookup_timings"),
-      }),
-    );
-    info.mockRestore();
-    warn.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await f.module.begin({ runtime: "claude" });
+      await waitForInstaller(() =>
+        expect(warn).toHaveBeenCalledWith("local_server.installer_stderr", {
+          line: "Something else",
+        }),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        {
+          instance: "desktop",
+          config_ms: 1,
+          runtime_ms: 2,
+          local_models_ms: 3,
+          tool_ms: 4,
+          total_ms: 10,
+        },
+      );
+      expect(warn).not.toHaveBeenCalledWith(
+        "local_server.installer_stderr",
+        expect.objectContaining({
+          line: expect.stringContaining("runtime_lookup_timings"),
+        }),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("enrolls this computer again, once, after the installer set the earlier Simplex data aside", async () => {
@@ -3810,37 +3849,43 @@ describe("LocalServerModule", () => {
     expect(f.module.status().keys).toEqual({ composio: false });
     const info = vi.spyOn(silentLog, "info");
     const warn = vi.spyOn(silentLog, "warn");
-    await f.module.begin({
-      runtime: "claude",
-      keys: { composio: "composio-1" },
-    });
-    // The keys go over stdin, never in the arguments.
-    const keysArgs = readFileSync(path.join(f.home, "keys-args.json"), "utf8");
-    expect(JSON.parse(keysArgs)).toEqual([
-      "--home",
-      f.home,
-      "--instance",
-      LOCAL_INSTANCE,
-      "--user-keys",
-    ]);
-    expect(
-      readFileSync(
-        path.join(f.home, "instances", LOCAL_INSTANCE, "user.env"),
+    try {
+      await f.module.begin({
+        runtime: "claude",
+        keys: { composio: "composio-1" },
+      });
+      // The keys go over stdin, never in the arguments.
+      const keysArgs = readFileSync(
+        path.join(f.home, "keys-args.json"),
         "utf8",
-      ),
-    ).toBe("COMPOSIO_API_KEY=composio-1\n");
-    expect(f.module.status().keys).toEqual({ composio: true });
-    // The finished installation does not carry them, so a new one runs.
-    expect(f.api.created).toHaveLength(1);
-    expect(f.module.status().phase).toBe("ready");
-    expect(info).toHaveBeenCalledWith("local_server.keys_saved", {
-      saved: ["COMPOSIO_API_KEY"],
-    });
-    const logged = JSON.stringify([info.mock.calls, warn.mock.calls]);
-    expect(logged).not.toContain("composio-1");
-    info.mockRestore();
-    warn.mockRestore();
-    await f.host.stop("quit");
+      );
+      expect(JSON.parse(keysArgs)).toEqual([
+        "--home",
+        f.home,
+        "--instance",
+        LOCAL_INSTANCE,
+        "--user-keys",
+      ]);
+      expect(
+        readFileSync(
+          path.join(f.home, "instances", LOCAL_INSTANCE, "user.env"),
+          "utf8",
+        ),
+      ).toBe("COMPOSIO_API_KEY=composio-1\n");
+      expect(f.module.status().keys).toEqual({ composio: true });
+      // The finished installation does not carry them, so a new one runs.
+      expect(f.api.created).toHaveLength(1);
+      expect(f.module.status().phase).toBe("ready");
+      expect(info).toHaveBeenCalledWith("local_server.keys_saved", {
+        saved: ["COMPOSIO_API_KEY"],
+      });
+      const logged = JSON.stringify([info.mock.calls, warn.mock.calls]);
+      expect(logged).not.toContain("composio-1");
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
 
     // Removing the Composio key keeps the voice keys a person put in
     // user.env by hand; without changes the finished
@@ -4251,7 +4296,7 @@ describe("LocalServerModule install location", () => {
       expect(f.module.status().phase).toBe("ready");
       expect(installerArgs(picked)).toContain(picked);
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       writeFileSync(path.join(f.home, "tool-ready"), "");
       await f.host.stop("quit");
     }

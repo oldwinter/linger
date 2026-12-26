@@ -2,6 +2,8 @@
   "editRecoveryLingerx": {
     "tier1NoticeRegionAria": "已退出编辑并保留到草稿",
     "tier2NoticeRegionAria": "已恢复未保存的编辑",
+    "tier1NoticeNavigated": "上一次编辑的内容已保留到草稿",
+    "tier2HeadingNavigated": "已保留上一次编辑的内容，未覆盖现有草稿",
     "tier1NoticeRemoved": "原消息已移除，已退出编辑并将新内容保留到草稿",
     "tier1NoticeOutbound": "外发草稿已不可编辑，已退出编辑并将新内容保留到草稿",
     "tier2HeadingExistingDraftRemoved": "原消息已移除，已保留未保存的修改且未覆盖现有草稿",

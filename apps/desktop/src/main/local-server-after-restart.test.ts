@@ -19,7 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { zstdCompressSync } from "node:zlib";
 
 import { requestBodyText, requestUrlText } from "@linger/service-kit";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
 import { rename } from "node:fs/promises";
@@ -71,6 +71,8 @@ import {
 import {
   isWindowsHost,
   fakeClock,
+  restoreActiveFakeClock,
+  restoreSpyIfCurrent,
   FAKE_INSTALLER,
   sourceArchive,
   unpackedSource,
@@ -87,6 +89,15 @@ import {
 } from "./local-server.test.helpers.js";
 
 vi.setConfig({ testTimeout: isWindowsHost ? 20_000 : 15_000 });
+
+afterEach(() => {
+  // A timeout can leave a test waiting on a deferred promise. Restore spies
+  // and fake timers before retries capture them as originals. Late finally
+  // blocks must only restore their own spies and clocks, never those of a
+  // new attempt.
+  vi.restoreAllMocks();
+  restoreActiveFakeClock();
+});
 
 describe("LocalServerModule after a restart", () => {
   // This computer connected to the installed server, so setup finished.
@@ -140,21 +151,26 @@ describe("LocalServerModule after a restart", () => {
       );
     });
     const info = vi.spyOn(silentLog, "info");
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    expect(info).toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      {
-        instance: LOCAL_INSTANCE,
-        config_ms: 1,
-        runtime_ms: 2,
-        local_models_ms: 3,
-        tool_ms: 4,
-        total_ms: 10,
-      },
-    );
-    info.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        {
+          instance: LOCAL_INSTANCE,
+          config_ms: 1,
+          runtime_ms: 2,
+          local_models_ms: 3,
+          tool_ms: 4,
+          total_ms: 10,
+        },
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("ignores malformed runtime lookup timings in a resume outcome", async () => {
@@ -172,14 +188,19 @@ describe("LocalServerModule after a restart", () => {
       );
     });
     const info = vi.spyOn(silentLog, "info");
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    expect(info).not.toHaveBeenCalledWith(
-      "local_server.installer_runtime_timings",
-      expect.anything(),
-    );
-    info.mockRestore();
-    await f.host.stop("quit");
+    try {
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      expect(info).not.toHaveBeenCalledWith(
+        "local_server.installer_runtime_timings",
+        expect.anything(),
+      );
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
+    }
   });
 
   it("follows the origin the installer moved the services to", async () => {
@@ -1438,7 +1459,7 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       service.kill("SIGKILL");
     }
   });
@@ -1696,51 +1717,59 @@ describe("LocalServerModule after a restart", () => {
 
   it("leaves services a newer app unpacked on their source package", async () => {
     const warn = vi.spyOn(silentLog, "warn");
-    const root = tempDirectory();
-    const archive = sourceArchive(root);
-    const f = fixture(
-      {
-        sourceArchive: {
-          url: "https://cdn.example/linger.tar.gz",
-          sha256: archive.sha256,
+    try {
+      const root = tempDirectory();
+      const archive = sourceArchive(root);
+      const f = fixture(
+        {
+          sourceArchive: {
+            url: "https://cdn.example/linger.tar.gz",
+            sha256: archive.sha256,
+          },
+          fetch: async () => new Response(archive.bytes),
         },
-        fetch: async () => new Response(archive.bytes),
-      },
-      enrolled,
-      (home) => {
-        const sources = path.join(home, "desktop", "source");
-        unpackedSource(path.join(sources, "newer"));
-        writeFileSync(
-          path.join(home, "desktop", "local-server.json"),
-          JSON.stringify({
-            home,
-            repo: path.join(sources, "newer"),
-            origin: "http://localhost:3000",
-            version: "0.18.0",
-          }),
-        );
-      },
-    );
-    await f.host.start();
-    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    const newer = path.join(f.home, "desktop", "source", "newer");
-    const args = installerArgs(f.home);
-    expect(args[args.indexOf("--source-repo") + 1]).toBe(newer);
-    expect(f.showUpdating).not.toHaveBeenCalled();
-    expect(readdirSync(path.join(f.home, "desktop", "source"))).toEqual([
-      "newer",
-    ]);
-    expect(
-      JSON.parse(
-        readFileSync(path.join(f.home, "desktop", "local-server.json"), "utf8"),
-      ),
-    ).toMatchObject({ repo: newer, version: "0.18.0" });
-    expect(warn).toHaveBeenCalledWith("local_server.source_newer_than_app", {
-      installed: "0.18.0",
-      app: APP_VERSION,
-    });
-    warn.mockRestore();
-    await f.host.stop("quit");
+        enrolled,
+        (home) => {
+          const sources = path.join(home, "desktop", "source");
+          unpackedSource(path.join(sources, "newer"));
+          writeFileSync(
+            path.join(home, "desktop", "local-server.json"),
+            JSON.stringify({
+              home,
+              repo: path.join(sources, "newer"),
+              origin: "http://localhost:3000",
+              version: "0.18.0",
+            }),
+          );
+        },
+      );
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      const newer = path.join(f.home, "desktop", "source", "newer");
+      const args = installerArgs(f.home);
+      expect(args[args.indexOf("--source-repo") + 1]).toBe(newer);
+      expect(f.showUpdating).not.toHaveBeenCalled();
+      expect(readdirSync(path.join(f.home, "desktop", "source"))).toEqual([
+        "newer",
+      ]);
+      expect(
+        JSON.parse(
+          readFileSync(
+            path.join(f.home, "desktop", "local-server.json"),
+            "utf8",
+          ),
+        ),
+      ).toMatchObject({ repo: newer, version: "0.18.0" });
+      expect(warn).toHaveBeenCalledWith("local_server.source_newer_than_app", {
+        installed: "0.18.0",
+        app: APP_VERSION,
+      });
+      await f.host.stop("quit");
+    } finally {
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+    }
   });
 
   it("reports a failed restart", async () => {
@@ -2317,7 +2346,7 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -2824,7 +2853,7 @@ describe("LocalServerModule after a restart", () => {
       expect(fetchCalls).toBe(1);
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -2963,7 +2992,7 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -3099,8 +3128,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -3268,7 +3297,7 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -3419,8 +3448,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      warn.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -3549,8 +3578,8 @@ describe("LocalServerModule after a restart", () => {
         await f.host.stop("quit");
       }
     } finally {
-      warn.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -3718,7 +3747,7 @@ describe("LocalServerModule after a restart", () => {
           await f.host.stop("quit");
         }
       } finally {
-        info.mockRestore();
+        restoreSpyIfCurrent(silentLog, "info", info);
       }
     }
   });
@@ -3784,7 +3813,7 @@ describe("LocalServerModule after a restart", () => {
       } else {
         process.env.LINGER_LOCALMODELS_DEV_MODULE_DIR = prevDevModuleDir;
       }
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -3855,7 +3884,7 @@ describe("LocalServerModule after a restart", () => {
       expect(f.module.status().phase).toBe("ready");
       await f.host.stop("quit");
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
     }
   });
 
@@ -4289,8 +4318,8 @@ describe("LocalServerModule after a restart", () => {
       );
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -4594,7 +4623,7 @@ describe("LocalServerModule after a restart", () => {
       expect(existsSync(v3Dir)).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -4675,7 +4704,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(true);
       await f.host.stop("quit");
     } finally {
-      foldersSpy.mockRestore();
+      restoreSpyIfCurrent(nativeProcess, "foldersInUse", foldersSpy);
     }
   });
 
@@ -4755,7 +4784,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe(false);
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", removeSpy);
     }
   });
 
@@ -4827,7 +4856,7 @@ describe("LocalServerModule after a restart", () => {
       ).toBe("offline");
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -4868,7 +4897,7 @@ describe("LocalServerModule after a restart", () => {
         f.module.prepareUpdateTool(staged, c1.signal),
       ).rejects.toThrow();
     } finally {
-      stampSpy.mockRestore();
+      restoreSpyIfCurrent(verifiedStamps, "writeSettledStamps", stampSpy);
     }
     expect(existsSync(binaryDir)).toBe(false);
     expect(existsSync(stampFile)).toBe(false);
@@ -4892,7 +4921,11 @@ describe("LocalServerModule after a restart", () => {
         f.module.prepareUpdateTool(staged, c2.signal),
       ).rejects.toThrow();
     } finally {
-      installSpy.mockRestore();
+      restoreSpyIfCurrent(
+        teamhubBinaries,
+        "installTeamhubBinaries",
+        installSpy,
+      );
     }
     expect(existsSync(binaryDir)).toBe(false);
     expect(existsSync(stampFile)).toBe(false);
@@ -5104,7 +5137,7 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -5235,8 +5268,8 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      removeSpy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", removeSpy);
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 
@@ -5461,7 +5494,7 @@ describe("LocalServerModule after a restart", () => {
 
       await f.host.stop("quit");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
     }
   });
 

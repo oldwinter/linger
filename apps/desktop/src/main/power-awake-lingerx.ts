@@ -28,6 +28,7 @@ import type { PowerGuardModule } from "./power-guard.js";
 import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export const DEFAULT_RELEASE_DEBOUNCE_MS = 4_000;
+export const HERDR_CORE_SETTLE_MS = 45_000;
 export const DEFAULT_RECONCILE_INTERVAL_MS = 5_000;
 export const DEFAULT_GATEWAY_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_GATEWAY_PROBE_LEASE_TTL_MS = 15_000;
@@ -444,6 +445,7 @@ export class PowerAwakeLingerxModule implements Module {
   // Every started blocker ID not yet confirmed stopped via `isStarted(id) === false`.
   readonly #pendingReleaseIds = new Map<number, PowerAwakeActiveBlockerMode>();
   #releaseTimer: NodeJS.Timeout | undefined;
+  #herdrCoreSettleTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
   #gatewayPollTimer: NodeJS.Timeout | undefined;
   #temporarilyPaused = false;
@@ -461,6 +463,7 @@ export class PowerAwakeLingerxModule implements Module {
   #daemonReportsExecuting = false;
   #daemonReportsGatewayActivity = false;
   #daemonReportsLocalModelBusy = false;
+  #daemonReportsHerdrCore = false;
 
   // Legacy PocketHandoff fallback observation tracking (never renews stale previews).
   #legacyPocketKey = "";
@@ -520,6 +523,8 @@ export class PowerAwakeLingerxModule implements Module {
     this.#daemonReportsExecuting = false;
     this.#daemonReportsGatewayActivity = false;
     this.#daemonReportsLocalModelBusy = false;
+    this.#daemonReportsHerdrCore = false;
+    this.#clearHerdrCoreSettleTimer();
     this.#probeEpoch += 1;
     this.#legacyPocketKey = "";
     this.#legacyPocketObservedAtMs = undefined;
@@ -585,6 +590,23 @@ export class PowerAwakeLingerxModule implements Module {
         } else if (this.#daemonReportsLocalModelBusy) {
           this.#setSourceRuns("gateway:models", []);
         }
+        if (
+          frame.herdrCoreWorkingIds !== undefined ||
+          frame.herdrCoreWatchOnline !== undefined
+        ) {
+          this.#daemonReportsHerdrCore = true;
+          this.#setSourceRuns("pocket:local", []);
+          this.#syncDaemonHerdrCoreSource(
+            frame.herdrCoreWorkingIds ?? [],
+            frame.herdrCoreWatchOnline,
+          );
+        } else if (this.#daemonReportsHerdrCore) {
+          // A reset frame may be the only exit signal when already offline.
+          this.#daemonReportsHerdrCore = false;
+          const immediateRelease = this.#clearHerdrCoreSource();
+          this.#evaluate({ immediateRelease });
+          return;
+        }
         this.#evaluate();
       }),
       ctx.bus.on("runtime.executing_activity", (executing) => {
@@ -632,6 +654,9 @@ export class PowerAwakeLingerxModule implements Module {
           this.#daemonReportsExecuting = false;
           this.#daemonReportsGatewayActivity = false;
           this.#daemonReportsLocalModelBusy = false;
+          this.#daemonReportsHerdrCore = false;
+          this.#clearHerdrCoreSettleTimer();
+          this.#setSourceRuns("daemon:herdr-core", []);
           this.#probeEpoch += 1;
           this.#syncDaemonSources(daemon);
           this.#evaluate();
@@ -672,8 +697,24 @@ export class PowerAwakeLingerxModule implements Module {
           this.#setSourceRuns("renderer:local-models", []);
           this.#setSourceRuns("pocket:remote", []);
           this.#setSourceRuns("pocket:local", []);
+          if (this.#clearHerdrCoreSource()) {
+            this.#evaluate({ immediateRelease: true });
+          }
         }
         void this.reconcileNow();
+      }),
+      ctx.bus.on("core-modules.changed", () => {
+        if (
+          this.#ctx?.config
+            .get()
+            .coreModules?.disabledIds?.includes("terminal-workspace")
+        ) {
+          this.#clearHerdrCoreSettleTimer();
+          this.#setSourceRuns("daemon:herdr-core", []);
+          this.#evaluate({ immediateRelease: true });
+        } else {
+          void this.reconcileNow();
+        }
       }),
     );
 
@@ -898,6 +939,17 @@ export class PowerAwakeLingerxModule implements Module {
 
   setTemporaryPause(paused: boolean): PowerAwakeStateSnapshot {
     if (this.#stopped || this.#quitting) return this.snapshot();
+    if (paused && this.#herdrCoreSettleTimer) {
+      // A settling Herdr frame is only a stale placeholder. Clear it before
+      // deciding whether manual pause should remain active for other sources.
+      this.#clearHerdrCoreSource();
+      if (this.#countUniqueActiveRuns() === 0) {
+        this.#temporarilyPaused = false;
+        this.#releaseBlockerNow("temporary_pause");
+        this.#emitIfChanged();
+        return this.snapshot();
+      }
+    }
     const activeRunCount = this.#countUniqueActiveRuns();
     if (paused && activeRunCount === 0 && this.#releaseTimer !== undefined) {
       // User clicked pause during the idle release debounce window: release immediately.
@@ -1288,6 +1340,72 @@ export class PowerAwakeLingerxModule implements Module {
         busyModels.map((id) => `gateway:model:${id}`),
       );
     }
+    const herdrIDs = daemon.herdrCoreWorkingIds?.();
+    const herdrOnline = daemon.herdrCoreWatchOnline?.();
+    if (herdrIDs !== undefined || herdrOnline !== undefined) {
+      this.#daemonReportsHerdrCore = true;
+      this.#setSourceRuns("pocket:local", []);
+      this.#syncDaemonHerdrCoreSource(herdrIDs ?? [], herdrOnline);
+    }
+  }
+
+  #syncDaemonHerdrCoreSource(
+    workingIDs: readonly string[],
+    watchOnline?: boolean,
+  ): void {
+    if (
+      this.#optional<GatewayModeController>(
+        "GatewayModeController",
+      )?.isGatewayMode()
+    ) {
+      this.#clearHerdrCoreSource();
+      return;
+    }
+    if (watchOnline === false) {
+      if (this.#clearHerdrCoreSource()) {
+        this.#evaluate({ immediateRelease: true });
+      }
+      return;
+    }
+    if (
+      this.#ctx?.config
+        .get()
+        .coreModules?.disabledIds?.includes("terminal-workspace")
+    ) {
+      this.#clearHerdrCoreSettleTimer();
+      this.#setSourceRuns("daemon:herdr-core", []);
+      return;
+    }
+    const ids = workingIDs.map((id) => `herdr:${id}`);
+    if (ids.length > 0) {
+      this.#clearHerdrCoreSettleTimer();
+      this.#setSourceRuns("daemon:herdr-core", ids);
+      return;
+    }
+    const current = this.#runsBySource.get("daemon:herdr-core");
+    if (!current || current.size === 0) return;
+    if (this.#herdrCoreSettleTimer) return;
+    this.#herdrCoreSettleTimer = setTimeout(() => {
+      this.#herdrCoreSettleTimer = undefined;
+      if (this.#stopped || this.#quitting) return;
+      this.#setSourceRuns("daemon:herdr-core", []);
+      this.#evaluate({ immediateRelease: true });
+    }, HERDR_CORE_SETTLE_MS);
+    this.#herdrCoreSettleTimer.unref?.();
+  }
+
+  #clearHerdrCoreSettleTimer(): void {
+    if (!this.#herdrCoreSettleTimer) return;
+    clearTimeout(this.#herdrCoreSettleTimer);
+    this.#herdrCoreSettleTimer = undefined;
+  }
+
+  #clearHerdrCoreSource(): boolean {
+    const hadSource =
+      (this.#runsBySource.get("daemon:herdr-core")?.size ?? 0) > 0;
+    this.#clearHerdrCoreSettleTimer();
+    this.#setSourceRuns("daemon:herdr-core", []);
+    return hadSource;
   }
 
   #markDaemonGatewayCapable(): void {
@@ -1387,7 +1505,8 @@ export class PowerAwakeLingerxModule implements Module {
           : null;
       this.#setSourceRuns(
         "pocket:local",
-        activity.localObservedAtMs !== undefined
+        !this.#daemonReportsHerdrCore &&
+          activity.localObservedAtMs !== undefined
           ? activity.localTerminalRunIds
           : [],
         { expiresAtMs: localExpiresAt },
@@ -1688,6 +1807,7 @@ export class PowerAwakeLingerxModule implements Module {
 
   #clearTimers(): void {
     this.#clearReleaseTimer();
+    this.#clearHerdrCoreSettleTimer();
     if (this.#reconcileTimer) {
       clearInterval(this.#reconcileTimer);
       this.#reconcileTimer = undefined;
@@ -1705,6 +1825,19 @@ export class PowerAwakeLingerxModule implements Module {
     }
     this.#drainPendingReleases("reconcile");
     this.#pruneExpiredRuns();
+    const mode = this.#configuredMode();
+    const pausedByLowBattery =
+      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
+
+    // A settling Herdr frame is a stale placeholder while an immediate pause
+    // fence is active. Clear it before counting runs so a paused task that
+    // finished cannot keep the manual-pause flag latched at zero runs.
+    if (
+      (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) &&
+      this.#herdrCoreSettleTimer
+    ) {
+      this.#clearHerdrCoreSource();
+    }
     const activeRunCount = this.#countUniqueActiveRuns();
 
     // Auto-reset single-run temporary pause ONLY when the merged total active
@@ -1712,10 +1845,6 @@ export class PowerAwakeLingerxModule implements Module {
     if (activeRunCount === 0 && this.#temporarilyPaused) {
       this.#temporarilyPaused = false;
     }
-
-    const mode = this.#configuredMode();
-    const pausedByLowBattery =
-      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
 
     // Immediate release conditions (zero debounce): off, low-battery pause, or manual pause.
     if (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) {

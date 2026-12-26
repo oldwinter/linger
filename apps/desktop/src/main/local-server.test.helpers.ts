@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { requestBodyText } from "@linger/service-kit";
-import { expect, vi } from "vitest";
+import { expect, vi, type MockInstance } from "vitest";
 
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
 
@@ -29,14 +29,37 @@ import {
 // take longer on Windows).
 export const isWindowsHost = process.platform === "win32";
 
+// Restore a spy only when it is still installed on the target property so a
+// late finally block from a timed-out attempt cannot strip a retry's spy.
+export const restoreSpyIfCurrent = <T extends object, K extends keyof T>(
+  owner: T,
+  key: K,
+  spy: MockInstance,
+): void => {
+  const current: unknown = owner[key];
+  if (current === spy) spy.mockRestore();
+};
+
+let activeFakeClock: symbol | undefined;
+
+export const restoreActiveFakeClock = (): void => {
+  const hadOwnedClock = activeFakeClock !== undefined;
+  activeFakeClock = undefined;
+  if (hadOwnedClock || vi.isFakeTimers()) vi.useRealTimers();
+};
+
 // Fake timers that still advance with real time, for the installer stub's
 // subprocess; AbortSignal.timeout runs on them too, since the native one
 // uses a timer outside Vitest's fake clock.
-export const fakeClock = () => {
-  vi.useFakeTimers({
+export const fakeClock = (
+  options: Parameters<typeof vi.useFakeTimers>[0] = {
     shouldAdvanceTime: true,
     toFake: ["setTimeout", "clearTimeout", "Date"],
-  });
+  },
+) => {
+  const token = Symbol("fakeClock");
+  activeFakeClock = token;
+  vi.useFakeTimers(options);
   const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
     const controller = new AbortController();
     setTimeout(
@@ -46,8 +69,11 @@ export const fakeClock = () => {
     return controller.signal;
   });
   return () => {
-    timeout.mockRestore();
-    vi.useRealTimers();
+    restoreSpyIfCurrent(AbortSignal, "timeout", timeout);
+    if (activeFakeClock === token) {
+      activeFakeClock = undefined;
+      if (vi.isFakeTimers()) vi.useRealTimers();
+    }
   };
 };
 

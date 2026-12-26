@@ -57,6 +57,7 @@ import {
   localIdentityProof,
   localSessionProof,
 } from "@linger/local-installation/account";
+import * as fsRetry from "@linger/local-installation/fs-retry";
 import * as teamhubBinaries from "@linger/local-installation/teamhub-binaries";
 import * as windowsPrivate from "@linger/local-installation/windows-private";
 import { EventBus } from "./modules.js";
@@ -73,6 +74,9 @@ import {
 // take longer on Windows).
 import {
   isWindowsHost,
+  fakeClock,
+  restoreActiveFakeClock,
+  restoreSpyIfCurrent,
   sourceArchive,
   DONE,
   installerApi,
@@ -86,6 +90,15 @@ import {
 } from "./local-server.test.helpers.js";
 
 vi.setConfig({ testTimeout: isWindowsHost ? 20_000 : 15_000 });
+
+afterEach(() => {
+  // A timeout can leave a test waiting on a deferred promise. Restore spies
+  // and fake timers before retries capture them as originals. Late finally
+  // blocks must only restore their own spies and clocks, never those of a
+  // new attempt.
+  vi.restoreAllMocks();
+  restoreActiveFakeClock();
+});
 
 describe("followHttps", () => {
   it("refuses a redirect away from HTTPS", async () => {
@@ -1137,7 +1150,12 @@ describe("LocalServerModule owner account", () => {
         .spyOn(windowsPrivate, "windowsPrivatePath")
         .mockResolvedValue(undefined);
   });
-  afterEach(() => acl?.mockRestore());
+  afterEach(() => {
+    if (acl) {
+      restoreSpyIfCurrent(windowsPrivate, "windowsPrivatePath", acl);
+      acl = undefined;
+    }
+  });
 
   const ORIGIN = "http://localhost:3000";
   const enrolled = { serverUrl: ORIGIN, computerId: "cmp_1" };
@@ -1269,7 +1287,7 @@ describe("LocalServerModule owner account", () => {
       expect(fallback.signIn).toHaveBeenCalledOnce();
       await fallback.host.stop("quit");
     } finally {
-      loginSpy.mockRestore();
+      restoreSpyIfCurrent(InstallerApi.prototype, "login", loginSpy);
     }
   });
 
@@ -1341,7 +1359,7 @@ describe("LocalServerModule owner account", () => {
       expect(await f.module.servesWindow()).toBe(true);
       await f.host.stop("quit");
     } finally {
-      clock.mockRestore();
+      restoreSpyIfCurrent(Date, "now", clock);
     }
   });
 
@@ -1473,8 +1491,8 @@ describe("LocalServerModule owner account", () => {
       expect(logged).not.toContain(OWNER.password);
       expect(logged).not.toContain("my new password 3");
     } finally {
-      info.mockRestore();
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -1550,7 +1568,7 @@ describe("LocalServerModule owner account", () => {
       ]);
       expect(info).toHaveBeenCalledWith("local_server.account_email_synced");
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -1609,7 +1627,7 @@ describe("LocalServerModule owner account", () => {
         updatedPassword,
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -1642,7 +1660,7 @@ describe("LocalServerModule owner account", () => {
       expect(logged).not.toContain(OWNER.password);
       expect(logged).not.toContain("my new password 3");
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -1719,15 +1737,7 @@ describe("legacyMigrationResult", () => {
 
 it("allows a slow installer runtime lookup and keeps the login deadline", async () => {
   // Native AbortSignal.timeout uses a timer outside Vitest's fake clock.
-  vi.useFakeTimers();
-  const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    const controller = new AbortController();
-    setTimeout(
-      () => controller.abort(new DOMException("timed out", "TimeoutError")),
-      ms,
-    );
-    return controller.signal;
-  });
+  const restoreClock = fakeClock({});
   try {
     const runtime = { setupChoice: "pi", environment: {} };
     const signals = new Map<string, AbortSignal>();
@@ -1812,8 +1822,7 @@ it("allows a slow installer runtime lookup and keeps the login deadline", async 
         "Checking the AI runtime on this computer did not finish in time.",
     });
   } finally {
-    timeout.mockRestore();
-    vi.useRealTimers();
+    restoreClock();
   }
 });
 
@@ -2216,7 +2225,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       ).length;
       expect(cpCountAfter).toBe(1);
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -2254,7 +2263,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.anything(),
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await remote.host.stop("quit");
       await dev.host.stop("quit");
     }
@@ -2336,10 +2345,9 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         existsSync(path.join(stagedRepo, ".simplexai-runtime/offline.partial")),
       ).toBe(false);
     } finally {
+      restoreSpyIfCurrent(silentLog, "info", info);
       await host.stop("quit");
     }
-
-    info.mockRestore();
   });
 
   it("never pre-fetches the model gateway on inspect(), checkByok() or listByokModels(); installs fetch it only when used", async () => {
@@ -2583,7 +2591,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.arrayContaining(["installer_runtime", "sign_in_as"]),
       );
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -2686,7 +2694,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       ).toBe(true);
       expect(existsSync(`${stagedRepo}.partial`)).toBe(false);
     } finally {
-      info.mockRestore();
+      restoreSpyIfCurrent(silentLog, "info", info);
       await host.stop("quit");
     }
   });
@@ -2734,7 +2742,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       expect(f.module.status().phase).toBe("idle");
       expect(f.module.status().refusal).toBeUndefined();
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -2805,7 +2813,7 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
       // completes unquarantine instead of seeing a stale manifest.json.
       expect(existsSync(prebuiltDir)).toBe(false);
 
-      spy.mockRestore();
+      restoreSpyIfCurrent(teamhubBinaries, "installTeamhubBinaries", spy);
       await f.module.begin();
       expect(f.module.status().phase).toBe("ready");
       expect(existsSync(path.join(prebuiltDir, "teamhub"))).toBe(true);
@@ -2814,8 +2822,8 @@ describe("LocalServerModule background pre-staging and early prewarm", () => {
         expect.objectContaining({ target: "linux-x64" }),
       );
     } finally {
-      spy.mockRestore();
-      info.mockRestore();
+      restoreSpyIfCurrent(teamhubBinaries, "installTeamhubBinaries", spy);
+      restoreSpyIfCurrent(silentLog, "info", info);
       await f.host.stop("quit");
     }
   });
@@ -3751,7 +3759,7 @@ describe("LocalServerModule setup sources", () => {
         error: "Command produced no output for 240 s",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -3787,7 +3795,7 @@ describe("LocalServerModule setup sources", () => {
         error: "enrollment refused",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -3840,7 +3848,7 @@ describe("LocalServerModule setup sources", () => {
         error: "Runtime login status failed",
       });
     } finally {
-      warn.mockRestore();
+      restoreSpyIfCurrent(silentLog, "warn", warn);
       await f.host.stop("quit");
     }
   });
@@ -3988,5 +3996,125 @@ describe("LocalServerModule setup sources", () => {
         serverUrl: "https://remote.heylinger.com",
       }),
     ).toBe(false);
+  });
+});
+
+describe("spy and fake clock cleanup isolation", () => {
+  it("does not clobber a newer attempt's plain, prototype, or module-export spy when an earlier finally block settles late", async () => {
+    const originalInfo = silentLog.info;
+    const originalRemove = fsRetry.removeRetrying;
+    const originalLogin = InstallerApi.prototype.login;
+
+    let releaseFirstAttempt!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    const firstInfo = vi.spyOn(silentLog, "info");
+    const firstRemove = vi
+      .spyOn(fsRetry, "removeRetrying")
+      .mockResolvedValue(undefined);
+    const firstLogin = vi
+      .spyOn(InstallerApi.prototype, "login")
+      .mockResolvedValue({ email: "first@example.com", password: "first" });
+    const firstAttempt = (async () => {
+      try {
+        await firstGate;
+      } finally {
+        restoreSpyIfCurrent(silentLog, "info", firstInfo);
+        restoreSpyIfCurrent(fsRetry, "removeRetrying", firstRemove);
+        restoreSpyIfCurrent(InstallerApi.prototype, "login", firstLogin);
+      }
+    })();
+
+    // Simulate afterEach cleaning up after the first attempt timed out.
+    vi.restoreAllMocks();
+    expect(silentLog.info).toBe(originalInfo);
+    expect(fsRetry.removeRetrying).toBe(originalRemove);
+    expect(InstallerApi.prototype.login).toBe(originalLogin);
+
+    // Retry attempt installs fresh spies on the same properties.
+    const secondInfo = vi.spyOn(silentLog, "info");
+    const secondRemove = vi
+      .spyOn(fsRetry, "removeRetrying")
+      .mockResolvedValue(undefined);
+    const secondLogin = vi
+      .spyOn(InstallerApi.prototype, "login")
+      .mockResolvedValue({ email: "second@example.com", password: "second" });
+    expect(secondInfo).not.toBe(firstInfo);
+    expect(secondRemove).not.toBe(firstRemove);
+    expect(secondLogin).not.toBe(firstLogin);
+
+    try {
+      // Late finally from the timed-out first attempt runs while retry is active.
+      releaseFirstAttempt();
+      await firstAttempt;
+
+      expect(silentLog.info).toBe(secondInfo);
+      expect(fsRetry.removeRetrying).toBe(secondRemove);
+      expect(InstallerApi.prototype.login).toBe(secondLogin);
+      silentLog.info("retry.event");
+      await fsRetry.removeRetrying("/nonexistent/retry-path");
+      expect(secondInfo).toHaveBeenCalledWith("retry.event");
+      expect(secondRemove).toHaveBeenCalledWith("/nonexistent/retry-path");
+      expect(firstInfo).not.toHaveBeenCalled();
+      expect(firstRemove).not.toHaveBeenCalled();
+      expect(firstLogin).not.toHaveBeenCalled();
+    } finally {
+      restoreSpyIfCurrent(silentLog, "info", secondInfo);
+      restoreSpyIfCurrent(fsRetry, "removeRetrying", secondRemove);
+      restoreSpyIfCurrent(InstallerApi.prototype, "login", secondLogin);
+    }
+
+    expect(silentLog.info).toBe(originalInfo);
+    expect(fsRetry.removeRetrying).toBe(originalRemove);
+    expect(InstallerApi.prototype.login).toBe(originalLogin);
+  });
+
+  it("does not restore real timers or strip AbortSignal.timeout when an earlier fakeClock finally block settles late", async () => {
+    const originalTimeout = AbortSignal.timeout;
+
+    let releaseFirstAttempt!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    const restoreFirstClock = fakeClock();
+    const firstTimeout = AbortSignal.timeout;
+    const firstAttempt = (async () => {
+      try {
+        await firstGate;
+      } finally {
+        restoreFirstClock();
+      }
+    })();
+
+    // Simulate afterEach cleaning up after the first attempt timed out.
+    vi.restoreAllMocks();
+    restoreActiveFakeClock();
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(AbortSignal.timeout).toBe(originalTimeout);
+
+    // Retry attempt installs a fresh fake clock.
+    const restoreSecondClock = fakeClock();
+    const secondTimeout = AbortSignal.timeout;
+    expect(vi.isFakeTimers()).toBe(true);
+    expect(secondTimeout).not.toBe(firstTimeout);
+
+    try {
+      // Late finally from the timed-out first attempt runs while retry is active.
+      releaseFirstAttempt();
+      await firstAttempt;
+
+      expect(vi.isFakeTimers()).toBe(true);
+      expect(AbortSignal.timeout).toBe(secondTimeout);
+      const signal = AbortSignal.timeout(5_000);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(signal.aborted).toBe(true);
+    } finally {
+      restoreSecondClock();
+    }
+
+    expect(vi.isFakeTimers()).toBe(false);
+    expect(AbortSignal.timeout).toBe(originalTimeout);
   });
 });

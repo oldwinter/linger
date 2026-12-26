@@ -1205,6 +1205,7 @@ func run(args []string) (resultErr error) {
 		monitorErrMu         sync.Mutex
 		lastMonitorErr       error
 	)
+	herdrAwake := newHerdrCoreAwakeTracker()
 	startFullSubsystemsLocked := func() {
 		if fullSubsystemsCancel != nil || ctx.Err() != nil {
 			return
@@ -1224,6 +1225,7 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
+			defer herdrAwake.Reset()
 			phoneAlertGate := proactive.NewPhoneAlertGate(proactive.PhoneAlertGateOptions{
 				IsMuted: localDaemon.IsHerdrCoreMuted,
 			})
@@ -1246,9 +1248,19 @@ func run(args []string) (resultErr error) {
 				herdrcore.WatchOptions{
 					EmitTerminalChanges: true,
 					ResolveClient:       resolveWatchClient,
-					OnSubscribeError:    localDaemon.InvalidateHerdrCoreWatchClient,
-					OnSnapshot:          phoneAlertGate.ResetSnapshot,
-					OnRemoved:           phoneAlertGate.Remove,
+					OnSubscribeError: func(failed *herdrcore.Client, err error) {
+						localDaemon.InvalidateHerdrCoreWatchClient(failed, err)
+						herdrAwake.MarkOffline()
+					},
+					OnSnapshot: func(terminals []herdrcore.Terminal) {
+						phoneAlertGate.ResetSnapshot(terminals)
+						herdrAwake.ResetSnapshot(terminals)
+					},
+					OnRemoved: func(address string) {
+						phoneAlertGate.Remove(address)
+						herdrAwake.Remove(address)
+					},
+					OnTerminalUpdated: herdrAwake.Upsert,
 				},
 				func(emitCtx context.Context, event herdrcore.Event) error {
 					allowed, reason := phoneAlertGate.Allow(event)
@@ -1321,6 +1333,7 @@ func run(args []string) (resultErr error) {
 			subCancel()
 		}
 		fullSubsystemsWG.Wait()
+		herdrAwake.Reset()
 		if err := stopWebAccessBridge(); err != nil {
 			slog.Warn("web_access.suspend_failed", "error", err)
 		}
@@ -1391,7 +1404,7 @@ func run(args []string) (resultErr error) {
 		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
 	}, controller.InterruptForUpdate)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
-	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts)
+	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts, herdrAwake)
 	if desktopBridgeServer != nil {
 		desktopBridgeServer.onPrepareShutdown = func(stopManagedServices bool) {
 			if stopManagedServices {

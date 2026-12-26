@@ -215,6 +215,7 @@ README demo materials
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/turn-changes-summary.tsx
       apps/web/src/features/herdr-core/alma-ux-lingerx/conversation-stability.ts
+      apps/computer/local-daemon/cmd/linger-computer-daemon/desktop_power_awake_herdr.go
       apps/desktop/src/shared/watch-pip-api.ts
       apps/desktop/src/main/watch-pip-lingerx/module.ts
       apps/desktop/src/main/watch-pip-lingerx/window-geometry.ts
@@ -246,6 +247,8 @@ README demo materials
       apps/desktop/src/main/desktop-ipc-rearview-lingerx.ts
       apps/web/src/features/rearview-lingerx/
       apps/web/src/features/rooms/chat/infographic-lingerx/
+    This feature also draws on the local working-agent settle pattern from
+    reference commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
     License text: third_party/licenses/alma-MIT.txt
 
 13. herdr-app (herdrdev/herdr-app)

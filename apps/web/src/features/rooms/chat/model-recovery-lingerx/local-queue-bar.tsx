@@ -1427,6 +1427,8 @@ export function LocalQueueBar({
     ? (items.find((item) => item.id === runtimeState.editingItemId) ?? null)
     : null;
   const editingItemId = editingItem ? editingItem.id : null;
+  const editingSessionId =
+    editingItemId && (runtimeState.editingSessionId ?? editingItemId);
   const editingOriginalBody = editingItem ? editingItem.body : "";
   const editingDraft = editingItemId ? runtimeState.editingDraft : "";
   const isEditing = editingItemId !== null;
@@ -1492,17 +1494,17 @@ export function LocalQueueBar({
     originalText: editingOriginalBody,
     scope: editRecoveryScope,
     targetAvailable: editingItem !== null,
-    targetId: editingItemId,
+    targetId: editingSessionId,
     targetKind: "queued_message",
   });
 
   useEffect(() => {
-    if (editingItemId && editTextareaRef.current) {
+    if (editingSessionId && editTextareaRef.current) {
       const el = editTextareaRef.current;
       el.focus({ preventScroll: true });
       el.setSelectionRange(el.value.length, el.value.length);
     }
-  }, [editingItemId]);
+  }, [editingSessionId]);
 
   const blockingRunState = useMemo(
     () =>
@@ -2756,6 +2758,7 @@ export function LocalQueueBar({
       ...current,
       editingDraft: item.body,
       editingItemId: item.id,
+      editingSessionId: item.id,
     }));
   }
 
@@ -3080,7 +3083,7 @@ export function LocalQueueBar({
                       className="rounded-lg bg-card/90 p-2"
                       data-local-queued-id={item.id}
                       data-testid={`local-queue-item-editing-${item.id}`}
-                      key={item.id}
+                      key={editingSessionId}
                     >
                       <textarea
                         aria-label={t(m.queueEditTextareaAria)}
