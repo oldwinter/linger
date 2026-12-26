@@ -31,6 +31,8 @@ import { isImeComposition } from "@/lib/ime";
 
 import { agentRuntimeMessages } from "./agent-runtime.messages";
 import { chatModelPinsMessages as m } from "./chat-model-pins.messages";
+import { ModelDetailHoverCard } from "./model-picker-ux-lingerx/model-detail-hover-card";
+import { isCoarseOrNoHoverDevice } from "./model-picker-ux-lingerx/model-detail-positioning";
 import {
   modelPinKey,
   modelPinScope,
@@ -69,6 +71,13 @@ export default function ChatModelPopup({
   const [announcement, setAnnouncement] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [drop, setDrop] = useState<{ key: string; edge: "before" | "after" }>();
+  const [dragging, setDragging] = useState(false);
+  const [activeDetail, setActiveDetail] = useState<{
+    anchorEl: HTMLElement | null;
+    key: string;
+    seq: number;
+  } | null>(null);
+  const detailSeq = useRef(0);
   const drag = useRef<string | null>(null);
   const trailingClick = useRef<number | undefined>(undefined);
   const rows = useRef(new Map<string, HTMLButtonElement>());
@@ -113,6 +122,7 @@ export default function ChatModelPopup({
   const cancelDrag = useCallback(() => {
     if (!drag.current) return;
     drag.current = null;
+    setDragging(false);
     setDrop(undefined);
     // A browser may dispatch a pointer click immediately after drop/dragend.
     // Expire it even when the browser sends no click or pointerdown at all.
@@ -121,8 +131,8 @@ export default function ChatModelPopup({
   }, [clearTrailingClick]);
   function focus(key: string) {
     const row = rows.current.get(key);
-    row?.focus({ preventScroll: true });
     row?.scrollIntoView?.({ block: "nearest" });
+    row?.focus({ preventScroll: true });
   }
   const { popupRef, portalRoot, position, style, supportsPopover } =
     useAnchoredSelectPopup({
@@ -185,6 +195,12 @@ export default function ChatModelPopup({
     const timer = window.setTimeout(() => setFailed(false), 3000);
     return () => window.clearTimeout(timer);
   }, [failed]);
+  useEffect(() => {
+    if (!activeDetail) return;
+    const hideOnScroll = () => setActiveDetail(null);
+    window.addEventListener("scroll", hideOnScroll, true);
+    return () => window.removeEventListener("scroll", hideOnScroll, true);
+  }, [activeDetail]);
 
   // A drop is the only drag event that commits. Keep the previous projection
   // until storage accepts the entire order, including currently missing pins.
@@ -221,6 +237,27 @@ export default function ChatModelPopup({
     if (isImeComposition(event)) return;
     clearTrailingClick();
     const input = event.target === search.current;
+    if (
+      event.key >= "1" &&
+      event.key <= "4" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !input &&
+      query.trim() === "" &&
+      !drag.current &&
+      !menu
+    ) {
+      const slotIndex = Number(event.key) - 1;
+      const pinnedKey = pins[slotIndex];
+      const targetRow = pinnedKey ? available.get(pinnedKey) : undefined;
+      if (targetRow && !targetRow.disabled) {
+        event.preventDefault();
+        onChoose(targetRow.value);
+        return;
+      }
+    }
     const step =
       event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
     const index = enabled.findIndex((row) =>
@@ -300,250 +337,331 @@ export default function ChatModelPopup({
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("application/x-linger-model-pin", "move");
     drag.current = key;
+    setDragging(true);
+    setActiveDetail(null);
     clearTrailingClick();
     setMenu(undefined);
     setDrop(undefined);
   }
+  const coarsePointer = isCoarseOrNoHoverDevice();
+  const activeDetailRow =
+    !dragging && !menu && activeDetail
+      ? visible.find((row) => row.key === activeDetail.key)
+      : undefined;
   const announced = announcement && available.get(announcement);
-  return createPortal(
-    <DropdownOptions
-      className="runtime-model-select-popup chat-model-popup z-[100] m-0 text-app-ink"
-      data-select-portal=""
-      data-side={position.side}
-      ref={popupRef}
-      style={style}
-      popover={supportsPopover ? "manual" : undefined}
-      onKeyDown={keyDown}
-      onPointerDownCapture={clearTrailingClick}
-      onClickCapture={(event) => {
-        // Keyboard and assistive activations have zero click count.
-        const trailing =
-          trailingClick.current !== undefined && event.detail > 0;
-        clearTrailingClick();
-        if (drag.current || trailing) {
-          event.stopPropagation();
-          event.preventDefault();
-        }
-      }}
-      listProps={{
-        role: "listbox",
-        id,
-        "aria-label": t(agentRuntimeMessages.modelLabel),
-      }}
-      header={
-        <>
-          <label className="flex items-center gap-2 border-b border-border px-2.5 py-2 text-muted-foreground">
-            <Icon icon={Search01Icon} size={15} />
-            <input
-              ref={search}
-              type="search"
-              autoComplete="off"
-              aria-label={t(m.filterModels)}
-              placeholder={t(m.filterModels)}
-              className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
-              onChange={(event) => setQuery(event.target.value)}
-              value={query}
-            />
-          </label>
-          {sortable ? (
-            <span className="sr-only" id={id + "-hint"}>
-              {t(m.moveHintKeys)}
-            </span>
-          ) : null}
-          {/* Keep the row buttons outside the listbox in the accessibility tree. */}
-          {storageKey ? (
-            <div
-              role="group"
-              aria-label={t(agentRuntimeMessages.modelLabel)}
-              aria-owns={
-                visible
-                  .flatMap((row, index) =>
-                    available.has(row.key) ? [id + "-actions-" + index] : [],
-                  )
-                  .concat(menu ? [id + "-moves"] : [])
-                  .join(" ") || undefined
-              }
-            />
-          ) : null}
-          <span className="sr-only" role="status" aria-atomic="true">
-            {announced
-              ? pinned.has(announced.key)
-                ? t(m.pinPosition, {
-                    name: announced.name,
-                    position: pins.indexOf(announced.key) + 1,
-                    count: pins.length,
-                  })
-                : t(m.unpinnedModel, { name: announced.name })
-              : null}
-          </span>
-          {failed ? (
-            <p role="alert" className="px-2.5 py-1 text-xs text-app-danger">
-              {t(m.pinFailure)}
-            </p>
-          ) : null}
-        </>
-      }
-    >
-      {!visible.length ? (
-        <div
-          className="px-2.5 py-3 text-sm text-muted-foreground"
-          role="presentation"
-        >
-          {t(m.noMatchingModels)}
-        </div>
-      ) : null}
-      {visible.map((row, index) => {
-        const isPin = pinned.has(row.key);
-        const at = pinned.get(row.key) ?? -1;
-        const canMove = isPin && sortable;
-        const group =
-          filter || !pins.length
-            ? row.group
-            : isPin
-              ? t(m.favorites)
-              : (row.group ?? t(m.otherModels));
-        const showGroup =
-          group &&
-          (index === 0 ||
-            (!filter && index === pins.length) ||
-            ((!isPin || filter) && row.group !== visible[index - 1]?.group));
-        const action = t(isPin ? m.unpinModel : m.pinModel, { name: row.name });
-        const moving = menu === row.key && canMove;
-        return (
-          <Fragment key={row.key}>
-            {showGroup ? (
-              <div
-                className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
-                data-select-group=""
-                role="presentation"
-              >
-                {group}
-              </div>
-            ) : null}
-            <div
-              className="chat-model-row"
-              role="presentation"
-              data-pinned={isPin || undefined}
-              data-drop={drop?.key === row.key ? drop.edge : undefined}
-              onDragLeave={(event) => {
-                if (drop?.key !== row.key) return;
-                const next = event.relatedTarget;
-                if (next instanceof Node && event.currentTarget.contains(next))
-                  return;
-                setDrop(undefined);
-              }}
-              onDragOver={(event) => {
-                if (!drag.current) return;
-                if (!canMove) {
-                  setDrop(undefined);
-                  return;
-                }
-                event.preventDefault();
-                event.dataTransfer.dropEffect = "move";
-                if (row.key === drag.current) setDrop(undefined);
-                else if (drop?.key !== row.key)
-                  setDrop({
-                    key: row.key,
-                    edge:
-                      (pinned.get(drag.current) ?? -1) > at
-                        ? "before"
-                        : "after",
-                  });
-              }}
-              onDrop={(event) => {
-                if (!drag.current) return;
-                event.preventDefault();
-                const source = drag.current;
-                cancelDrag();
-                if (canMove) move(source, row.key);
-              }}
-              onDragEnd={cancelDrag}
-            >
-              <DropdownOption
-                ref={(node) => {
-                  if (node) rows.current.set(row.key, node);
-                  else rows.current.delete(row.key);
-                }}
-                aria-selected={row.value === value}
-                aria-describedby={canMove ? id + "-hint" : undefined}
-                aria-keyshortcuts={
-                  canMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined
-                }
-                disabled={row.disabled}
-                draggable={canMove}
-                onDragStart={(event) => start(event, row.key)}
-                onClick={() => {
-                  if (!drag.current) onChoose(row.value);
-                }}
-                role="option"
-                tabIndex={-1}
-              >
-                {row.children}
-              </DropdownOption>
-              {storageKey && available.has(row.key) ? (
+  return (
+    <>
+      {createPortal(
+        <DropdownOptions
+          className="runtime-model-select-popup chat-model-popup z-[100] m-0 text-app-ink"
+          data-select-portal=""
+          data-side={position.side}
+          ref={popupRef}
+          style={style}
+          popover={supportsPopover ? "manual" : undefined}
+          onBlur={(event) => {
+            const next = event.relatedTarget;
+            if (
+              !(next instanceof Node) ||
+              !event.currentTarget.contains(next)
+            ) {
+              setActiveDetail(null);
+            }
+          }}
+          onMouseLeave={() => setActiveDetail(null)}
+          onKeyDown={keyDown}
+          onPointerDownCapture={clearTrailingClick}
+          onClickCapture={(event) => {
+            // Keyboard and assistive activations have zero click count.
+            const trailing =
+              trailingClick.current !== undefined && event.detail > 0;
+            clearTrailingClick();
+            if (drag.current || trailing) {
+              event.stopPropagation();
+              event.preventDefault();
+            }
+          }}
+          listProps={{
+            role: "listbox",
+            id,
+            "aria-label": t(agentRuntimeMessages.modelLabel),
+            onScroll: () => setActiveDetail(null),
+          }}
+          header={
+            <>
+              <label className="flex items-center gap-2 border-b border-border px-2.5 py-2 text-muted-foreground">
+                <Icon icon={Search01Icon} size={15} />
+                <input
+                  ref={search}
+                  type="search"
+                  autoComplete="off"
+                  aria-label={t(m.filterModels)}
+                  placeholder={t(m.filterModels)}
+                  className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
+                  onChange={(event) => setQuery(event.target.value)}
+                  value={query}
+                />
+              </label>
+              {sortable ? (
+                <span className="sr-only" id={id + "-hint"}>
+                  {t(m.moveHintKeys)}
+                </span>
+              ) : null}
+              {/* Keep the row buttons outside the listbox in the accessibility tree. */}
+              {storageKey ? (
                 <div
-                  className="chat-model-actions"
-                  id={id + "-actions-" + index}
-                >
-                  <button
-                    data-pin=""
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={action}
-                    title={action}
-                    onClick={() => toggle(row)}
+                  role="group"
+                  aria-label={t(agentRuntimeMessages.modelLabel)}
+                  aria-owns={
+                    visible
+                      .flatMap((row, index) =>
+                        available.has(row.key)
+                          ? [id + "-actions-" + index]
+                          : [],
+                      )
+                      .concat(menu ? [id + "-moves"] : [])
+                      .join(" ") || undefined
+                  }
+                />
+              ) : null}
+              <span className="sr-only" role="status" aria-atomic="true">
+                {announced
+                  ? pinned.has(announced.key)
+                    ? t(m.pinPosition, {
+                        name: announced.name,
+                        position: pins.indexOf(announced.key) + 1,
+                        count: pins.length,
+                      })
+                    : t(m.unpinnedModel, { name: announced.name })
+                  : null}
+              </span>
+              {failed ? (
+                <p role="alert" className="px-2.5 py-1 text-xs text-app-danger">
+                  {t(m.pinFailure)}
+                </p>
+              ) : null}
+            </>
+          }
+        >
+          {!visible.length ? (
+            <div
+              className="px-2.5 py-3 text-sm text-muted-foreground"
+              role="presentation"
+            >
+              {t(m.noMatchingModels)}
+            </div>
+          ) : null}
+          {visible.map((row, index) => {
+            const isPin = pinned.has(row.key);
+            const at = pinned.get(row.key) ?? -1;
+            const canMove = isPin && sortable;
+            const group =
+              filter || !pins.length
+                ? row.group
+                : isPin
+                  ? t(m.favorites)
+                  : (row.group ?? t(m.otherModels));
+            const showGroup =
+              group &&
+              (index === 0 ||
+                (!filter && index === pins.length) ||
+                ((!isPin || filter) &&
+                  row.group !== visible[index - 1]?.group));
+            const action = t(isPin ? m.unpinModel : m.pinModel, {
+              name: row.name,
+            });
+            const moving = menu === row.key && canMove;
+            return (
+              <Fragment key={row.key}>
+                {showGroup ? (
+                  <div
+                    className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
+                    data-select-group=""
+                    role="presentation"
                   >
-                    <Icon icon={isPin ? PinOffIcon : PinIcon} size={15} />
-                  </button>
-                  {canMove ? (
-                    <button
-                      type="button"
-                      aria-label={t(m.moveModel, { name: row.name })}
-                      title={t(m.moveHintKeys)}
-                      aria-expanded={moving}
-                      aria-controls={moving ? id + "-moves" : undefined}
-                      draggable
-                      onDragStart={(event) => start(event, row.key)}
-                      tabIndex={-1}
-                      onClick={() => setMenu(moving ? undefined : row.key)}
+                    {group}
+                  </div>
+                ) : null}
+                <div
+                  className="chat-model-row"
+                  role="presentation"
+                  data-pinned={isPin || undefined}
+                  data-drop={drop?.key === row.key ? drop.edge : undefined}
+                  onMouseEnter={(event) => {
+                    if (drag.current || menu || !row.detail) return;
+                    detailSeq.current += 1;
+                    setActiveDetail({
+                      anchorEl: event.currentTarget,
+                      key: row.key,
+                      seq: detailSeq.current,
+                    });
+                  }}
+                  onPointerEnter={(event) => {
+                    if (
+                      event.pointerType === "touch" ||
+                      drag.current ||
+                      menu ||
+                      !row.detail
+                    ) {
+                      return;
+                    }
+                    detailSeq.current += 1;
+                    setActiveDetail({
+                      anchorEl: event.currentTarget,
+                      key: row.key,
+                      seq: detailSeq.current,
+                    });
+                  }}
+                  onDragLeave={(event) => {
+                    if (drop?.key !== row.key) return;
+                    const next = event.relatedTarget;
+                    if (
+                      next instanceof Node &&
+                      event.currentTarget.contains(next)
+                    )
+                      return;
+                    setDrop(undefined);
+                  }}
+                  onDragOver={(event) => {
+                    if (!drag.current) return;
+                    if (!canMove) {
+                      setDrop(undefined);
+                      return;
+                    }
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    if (row.key === drag.current) setDrop(undefined);
+                    else if (drop?.key !== row.key)
+                      setDrop({
+                        key: row.key,
+                        edge:
+                          (pinned.get(drag.current) ?? -1) > at
+                            ? "before"
+                            : "after",
+                      });
+                  }}
+                  onDrop={(event) => {
+                    if (!drag.current) return;
+                    event.preventDefault();
+                    const source = drag.current;
+                    cancelDrag();
+                    if (canMove) move(source, row.key);
+                  }}
+                  onDragEnd={cancelDrag}
+                >
+                  <DropdownOption
+                    ref={(node) => {
+                      if (node) rows.current.set(row.key, node);
+                      else rows.current.delete(row.key);
+                    }}
+                    aria-selected={row.value === value}
+                    aria-describedby={canMove ? id + "-hint" : undefined}
+                    aria-keyshortcuts={
+                      canMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined
+                    }
+                    disabled={row.disabled}
+                    draggable={canMove}
+                    onDragStart={(event) => start(event, row.key)}
+                    onClick={() => {
+                      if (!drag.current) onChoose(row.value);
+                    }}
+                    onFocus={(event) => {
+                      if (drag.current || menu || !row.detail) return;
+                      detailSeq.current += 1;
+                      setActiveDetail({
+                        anchorEl: event.currentTarget.parentElement,
+                        key: row.key,
+                        seq: detailSeq.current,
+                      });
+                    }}
+                    role="option"
+                    tabIndex={-1}
+                  >
+                    {row.children}
+                  </DropdownOption>
+                  {isPin && at >= 0 && at < 4 && !filter && !coarsePointer ? (
+                    <kbd
+                      aria-hidden="true"
+                      className="pointer-events-none mr-1 inline-flex size-4 shrink-0 items-center justify-center rounded border border-border bg-muted/60 font-mono text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
+                      data-pin-shortcut={at + 1}
                     >
-                      <Icon icon={DragDropVerticalIcon} size={16} />
-                    </button>
+                      {at + 1}
+                    </kbd>
+                  ) : null}
+                  {storageKey && available.has(row.key) ? (
+                    <div
+                      className="chat-model-actions"
+                      id={id + "-actions-" + index}
+                    >
+                      <button
+                        data-pin=""
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={action}
+                        title={action}
+                        onClick={() => toggle(row)}
+                      >
+                        <Icon icon={isPin ? PinOffIcon : PinIcon} size={15} />
+                      </button>
+                      {canMove ? (
+                        <button
+                          type="button"
+                          aria-label={t(m.moveModel, { name: row.name })}
+                          title={t(m.moveHintKeys)}
+                          aria-expanded={moving}
+                          aria-controls={moving ? id + "-moves" : undefined}
+                          draggable
+                          onDragStart={(event) => start(event, row.key)}
+                          tabIndex={-1}
+                          onClick={() => setMenu(moving ? undefined : row.key)}
+                        >
+                          <Icon icon={DragDropVerticalIcon} size={16} />
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {moving ? (
+                    <div
+                      className="chat-model-moves"
+                      id={id + "-moves"}
+                      role="group"
+                      aria-label={t(m.moveModel, { name: row.name })}
+                    >
+                      <button
+                        data-up=""
+                        type="button"
+                        disabled={!at}
+                        onClick={() => move(row.key, pins[at - 1])}
+                      >
+                        <Icon icon={ArrowUp01Icon} size={14} />
+                        {t(m.moveUp)}
+                      </button>
+                      <button
+                        data-down=""
+                        type="button"
+                        disabled={at === pins.length - 1}
+                        onClick={() => move(row.key, pins[at + 1])}
+                      >
+                        <Icon icon={ArrowDown01Icon} size={14} />
+                        {t(m.moveDown)}
+                      </button>
+                    </div>
                   ) : null}
                 </div>
-              ) : null}
-              {moving ? (
-                <div
-                  className="chat-model-moves"
-                  id={id + "-moves"}
-                  role="group"
-                  aria-label={t(m.moveModel, { name: row.name })}
-                >
-                  <button
-                    data-up=""
-                    type="button"
-                    disabled={!at}
-                    onClick={() => move(row.key, pins[at - 1])}
-                  >
-                    <Icon icon={ArrowUp01Icon} size={14} />
-                    {t(m.moveUp)}
-                  </button>
-                  <button
-                    data-down=""
-                    type="button"
-                    disabled={at === pins.length - 1}
-                    onClick={() => move(row.key, pins[at + 1])}
-                  >
-                    <Icon icon={ArrowDown01Icon} size={14} />
-                    {t(m.moveDown)}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </Fragment>
-        );
-      })}
-    </DropdownOptions>,
-    portalRoot,
+              </Fragment>
+            );
+          })}
+        </DropdownOptions>,
+        portalRoot,
+      )}
+      <ModelDetailHoverCard
+        anchorEl={activeDetail?.anchorEl ?? null}
+        detail={activeDetailRow?.detail ?? null}
+        layoutKey={`${position.left}:${position.top}:${position.width}:${position.side}:${activeDetail?.seq ?? 0}`}
+        popupRef={popupRef}
+        portalRoot={portalRoot}
+        supportsPopover={supportsPopover}
+      />
+    </>
   );
 }

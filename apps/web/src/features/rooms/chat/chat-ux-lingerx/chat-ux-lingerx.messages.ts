@@ -10,6 +10,7 @@ export const chatUxMessages = defineMessages("chatUxLingerx", {
   thinkingQuickTriggerAria: "Thinking depth: {effort}. Change thinking depth",
   thinkingQuickTriggerTooltip: "Thinking depth: {effort}",
   thinkingPopoverHeading: "Thinking depth",
+  thinkingEffortSliderAria: "Thinking depth slider",
   thinkingDefaultBadge: "Default",
   thinkingSaving: "Updating thinking depth…",
   thinkingSaveFailed: "Could not update thinking depth.",

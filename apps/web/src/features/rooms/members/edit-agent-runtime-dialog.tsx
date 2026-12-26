@@ -67,6 +67,10 @@ import {
   runtimeLabels,
 } from "./agent-move-target";
 import { agentRuntimeMessages } from "./agent-runtime.messages";
+import {
+  indexLocalGatewayModels,
+  resolveModelDetailMetadata,
+} from "./model-picker-ux-lingerx/model-detail-metadata";
 import { ModelSettingSelect } from "./model-setting-select";
 import { formatRuntimeModel } from "./runtime-model-label";
 import {
@@ -195,18 +199,19 @@ export function EditAgentRuntimeDialog({
       localGateway.data?.supported !== false,
     ),
   });
+  const gatewayModelsById = useMemo(
+    () => indexLocalGatewayModels(localGatewayModels.data?.models),
+    [localGatewayModels.data?.models],
+  );
   const routeGroupModelIds = useMemo(() => {
     const ids = new Set<string>();
-    const gatewayModels = Array.isArray(localGatewayModels.data?.models)
-      ? localGatewayModels.data.models
-      : [];
-    for (const entry of gatewayModels) {
+    for (const [key, entry] of gatewayModelsById) {
       if (isMagpieRouteGroupModel(entry)) {
-        ids.add(entry.id.trim().toLowerCase());
+        ids.add(key);
       }
     }
     return ids;
-  }, [localGatewayModels.data?.models]);
+  }, [gatewayModelsById]);
   const groupedModelOptions = useMemo(() => {
     if (!hasMagpiePiModels) {
       return modelOptions.map((item) => ({
@@ -486,10 +491,28 @@ export function EditAgentRuntimeDialog({
               const localModel = localPiModels?.get(
                 normalizeLocalPiModel(item.id),
               );
+              const gatewayModel = isExternalGatewayPiModel(item.id)
+                ? gatewayModelsById.get(
+                    stripExternalGatewayPiPrefix(item.id).toLowerCase(),
+                  )
+                : undefined;
               const formatted = formatRuntimeModel(item, t);
+              const displayName = localModel?.display_name || formatted.name;
+              const detail = resolveModelDetailMetadata({
+                agentModel: item,
+                computerOffline: Boolean(
+                  computer && computer.status !== "online",
+                ),
+                fallbackName: displayName,
+                gatewayModel,
+                localModel,
+                localModelsView: localModels.data,
+                rawId: item.id,
+              });
               return {
+                detail,
                 group,
-                name: localModel?.display_name || formatted.name,
+                name: displayName,
                 label: item.label,
                 value: item.id,
                 triggerLabel: (

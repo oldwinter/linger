@@ -35,11 +35,14 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { triggerHistoryTick } from "@/lib/haptics-lingerx";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   agentRuntimeUpdate,
   type LocalComputer,
 } from "../../members/agent-move-target";
+import { isCoarseOrNoHoverDevice } from "../../members/model-picker-ux-lingerx/model-detail-positioning";
 import {
   reasoningEffortLabel,
   reasoningEffortShortLabel,
@@ -57,6 +60,11 @@ import {
   tryAcquireModelSwitchLock,
 } from "../model-recovery-lingerx/model-recovery-turn-store";
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
+import {
+  THINKING_EFFORT_SLIDER_MAX_STOPS,
+  THINKING_EFFORT_SLIDER_MIN_STOPS,
+  ThinkingEffortSlider,
+} from "./thinking-effort-slider";
 
 const POPOVER_MAX_WIDTH_PX = 240;
 const POPOVER_ESTIMATED_HEIGHT_PX = 232;
@@ -320,9 +328,16 @@ function ThinkingEffortMenu({
 }: ThinkingEffortMenuProps) {
   const t = useT();
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [focusedEffort, setFocusedEffort] =
+    useState<TeamHubAgentReasoningEffort | null>(null);
   const foundIndex = allowed.indexOf(activeEffort);
   const initialFocusIndex = foundIndex >= 0 ? foundIndex : 0;
   const initialFocusIndexRef = useRef(initialFocusIndex);
+  const optionsDisabled = busy || isPending || workspaceGrantInvalid;
+  const coarsePointer = isCoarseOrNoHoverDevice();
+  const showSlider =
+    allowed.length >= THINKING_EFFORT_SLIDER_MIN_STOPS &&
+    allowed.length <= THINKING_EFFORT_SLIDER_MAX_STOPS;
 
   // Move focus into the menu on mount only if focus still belongs to the
   // trigger/body/menu — never steal focus from another input or search field.
@@ -345,6 +360,60 @@ function ThinkingEffortMenu({
   }, [allowed.length, menuRef, triggerRef]);
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (isImeComposition(event)) return;
+
+    const noModifier =
+      !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+
+    if (
+      noModifier &&
+      !optionsDisabled &&
+      event.key >= "1" &&
+      event.key <= "4"
+    ) {
+      const slotIndex = Number(event.key) - 1;
+      if (slotIndex < Math.min(4, allowed.length)) {
+        const chosen = allowed[slotIndex];
+        if (chosen) {
+          event.preventDefault();
+          onChooseEffort(chosen);
+          return;
+        }
+      }
+    }
+
+    if (
+      noModifier &&
+      !optionsDisabled &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    ) {
+      const effortButtons = itemRefs.current.slice(0, allowed.length);
+      const focusedIndex = effortButtons.findIndex(
+        (node) => node === document.activeElement,
+      );
+      const currentEffortIndex =
+        focusedIndex >= 0
+          ? focusedIndex
+          : Math.max(0, allowed.indexOf(activeEffort));
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const nextEffortIndex = Math.max(
+        0,
+        Math.min(allowed.length - 1, currentEffortIndex + delta),
+      );
+      event.preventDefault();
+      if (nextEffortIndex !== currentEffortIndex) {
+        triggerHistoryTick(
+          nextEffortIndex === 0 || nextEffortIndex === allowed.length - 1,
+        );
+      }
+      const target = effortButtons[nextEffortIndex];
+      if (target && !target.disabled) {
+        setFocusedEffort(allowed[nextEffortIndex] ?? null);
+        target.focus({ preventScroll: true });
+      }
+      return;
+    }
+
     const focusable = itemRefs.current.filter(
       (node): node is HTMLButtonElement => node !== null && !node.disabled,
     );
@@ -370,8 +439,6 @@ function ThinkingEffortMenu({
     focusable[nextIndex]?.focus({ preventScroll: true });
   }
 
-  const optionsDisabled = busy || isPending || workspaceGrantInvalid;
-
   const content = (
     <div
       aria-label={t(m.thinkingPopoverHeading)}
@@ -389,6 +456,7 @@ function ThinkingEffortMenu({
           : { top: coords.top }),
         left: coords.left,
         maxHeight: coords.maxHeight,
+        ...(showSlider ? { width: "min(236px, calc(100vw - 2rem))" } : {}),
       }}
       tabIndex={-1}
     >
@@ -408,11 +476,24 @@ function ThinkingEffortMenu({
         ) : null}
       </div>
 
+      {showSlider ? (
+        <div className="px-1.5 pt-0.5 pb-1.5">
+          <ThinkingEffortSlider
+            activeEffort={activeEffort}
+            allowed={allowed}
+            disabled={optionsDisabled}
+            onChooseEffort={onChooseEffort}
+            previewEffort={focusedEffort}
+          />
+        </div>
+      ) : null}
+
       <div className="space-y-0.5">
         {allowed.map((effort, index) => {
           const selected = effort === activeEffort;
           const isDefault = effort === defaultEffort;
           const label = reasoningEffortShortLabel(effort, t);
+          const showShortcutBadge = index < 4 && !coarsePointer;
           return (
             <button
               aria-checked={selected}
@@ -428,6 +509,7 @@ function ThinkingEffortMenu({
               disabled={optionsDisabled}
               key={effort}
               onClick={() => onChooseEffort(effort)}
+              onFocus={() => setFocusedEffort(effort)}
               ref={(node) => {
                 itemRefs.current[index] = node;
               }}
@@ -443,15 +525,26 @@ function ThinkingEffortMenu({
                   </span>
                 ) : null}
               </span>
-              <span className="inline-flex size-4 shrink-0 items-center justify-center">
-                {selected ? (
-                  <Icon
+              <span className="inline-flex shrink-0 items-center gap-1.5">
+                {showShortcutBadge ? (
+                  <kbd
                     aria-hidden="true"
-                    className="text-foreground"
-                    icon={Tick02Icon}
-                    size={13}
-                  />
+                    className="pointer-events-none inline-flex size-4 shrink-0 items-center justify-center rounded border border-border bg-muted/60 font-mono text-[10px] font-medium leading-none text-muted-foreground tabular-nums"
+                    data-effort-shortcut={index + 1}
+                  >
+                    {index + 1}
+                  </kbd>
                 ) : null}
+                <span className="inline-flex size-4 shrink-0 items-center justify-center">
+                  {selected ? (
+                    <Icon
+                      aria-hidden="true"
+                      className="text-foreground"
+                      icon={Tick02Icon}
+                      size={13}
+                    />
+                  ) : null}
+                </span>
               </span>
             </button>
           );
@@ -491,6 +584,7 @@ function ThinkingEffortMenu({
         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground focus-visible:outline-none motion-reduce:transition-none"
         data-testid="thinking-effort-open-settings"
         onClick={onOpenFullSettings}
+        onFocus={() => setFocusedEffort(null)}
         ref={(node) => {
           itemRefs.current[allowed.length] = node;
         }}

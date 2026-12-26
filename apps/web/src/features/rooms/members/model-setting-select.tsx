@@ -6,11 +6,13 @@ import { SelectItem, type SelectItemProps } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import { agentRuntimeMessages as m } from "./agent-runtime.messages";
+import type { ModelDetailMetadata } from "./model-picker-ux-lingerx/model-detail-metadata";
 import { SettingSelect } from "./runtime-setting-rows";
 
 const ChatModelPopup = lazy(() => import("./chat-model-popup"));
 
 export interface ModelChoice extends SelectItemProps {
+  detail?: ModelDetailMetadata;
   name: string;
   label: string;
 }
