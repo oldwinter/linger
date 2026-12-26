@@ -88,37 +88,37 @@ func writeXDGTrashInfo(infoDir, dest, originalPath string, now time.Time) error 
 }
 
 func ensureSameUnixDevice(a, b string) error {
-	devA, err := unixDeviceOf(a)
+	statA, err := unixStatOf(a)
 	if err != nil {
 		return err
 	}
-	devB, err := unixDeviceOf(b)
+	statB, err := unixStatOf(b)
 	if err != nil {
 		return err
 	}
-	if devA != devB {
+	if statA.Dev != statB.Dev {
 		return errors.New("source and Trash reside on different volumes")
 	}
 	return nil
 }
 
-func unixDeviceOf(path string) (uint64, error) {
+func unixStatOf(path string) (*syscall.Stat_t, error) {
 	current := filepath.Clean(path)
 	for {
 		info, err := os.Lstat(current)
 		if err == nil {
 			stat, ok := info.Sys().(*syscall.Stat_t)
 			if !ok {
-				return 0, os.ErrInvalid
+				return nil, os.ErrInvalid
 			}
-			return uint64(stat.Dev), nil
+			return stat, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return nil, err
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return 0, err
+			return nil, err
 		}
 		current = parent
 	}
