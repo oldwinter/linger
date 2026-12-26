@@ -27,11 +27,18 @@ export function settledCardNotice(
   return { card, viewerId };
 }
 
-/** Keep the same expandable receipt or approval view when TeamHub confirms
- * local expiry. The compact activity popover still uses the plain notice. */
+/** An unanswered question becomes a system notice on confirmed timeout.
+ * Other expiries keep the receipt or approval view, including explicit
+ * withdrawals and stops that must not be presented as unanswered. */
 export function timelineCardNotice(
   card: TeamHubMessageCard,
   viewerId: string | undefined,
 ): CardNotice | null {
-  return card.status === "expired" ? null : settledCardNotice(card, viewerId);
+  if (
+    card.status === "expired" &&
+    (card.kind !== "question" || card.outcome_code)
+  ) {
+    return null;
+  }
+  return settledCardNotice(card, viewerId);
 }
