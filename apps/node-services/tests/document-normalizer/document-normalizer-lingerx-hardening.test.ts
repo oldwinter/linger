@@ -397,7 +397,107 @@ describe("SVG unclosed forbidden blocks and scanner hardening", () => {
     expect(
       extractSvgTextBlocks("<svg><?pi <text>LEAK_UNTERM_PI_TOP</text></svg>"),
     ).toEqual([]);
+
+    // Non-boundary DOCTYPE variants and comments/PIs/CDATA inside entity declarations.
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE= svg [<!ENTITY b "<text>HID</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE:svg [<!ENTITY b "<text>HID</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE/svg [<!ENTITY b "<text>HID</text>">]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x "a" <!-- > > > ]> --> <text>LEAK</text> ]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x "a" <?pi > ]> ?> <![CDATA[ > ]> ]]>>]><svg xmlns="http://www.w3.org/2000/svg"><text>OK</text></svg>',
+      ),
+    ).toEqual(["OK"]);
+    expect(() =>
+      extractSvgTextBlocks(
+        '<!DOCTYPE svg [<!ENTITY x "a" <!-- ]>><svg><text>LEAK</text></svg>',
+      ),
+    ).toThrow(DocumentNormalizationError);
   });
+
+  it.each([
+    [
+      "unterminated <tspan> quote smuggling <script>",
+      '<svg><text>SAFE<tspan x="<script><text>HIDDEN</text></script></text></svg>',
+      ["SAFE"],
+    ],
+    [
+      "<rect> quoted attribute smuggling <script>",
+      '<svg><text><rect a="<script><text>HIDDEN</text></script>"></text></svg>',
+      [],
+    ],
+    [
+      "surrounding text with <rect> quoted attribute smuggling <script>",
+      '<svg><text>A<rect a="<script><text>HIDDEN</text></script>">B</text></svg>',
+      ["AB"],
+    ],
+    [
+      "<g> quoted attribute smuggling <style>",
+      '<svg><text><g a="<style><text>HIDDEN</text></style>"></text></svg>',
+      [],
+    ],
+    [
+      "<g> quoted attribute smuggling <metadata>",
+      '<svg><text><g a="<metadata><text>HIDDEN</text></metadata>"></text></svg>',
+      [],
+    ],
+    [
+      "<title> containing <rect> quoted attribute smuggling <script>",
+      '<svg><title><rect a="<script><text>HIDDEN</text></script>"></title></svg>',
+      [],
+    ],
+    [
+      "<desc> containing <rect> quoted attribute smuggling <script>",
+      '<svg><desc><rect a="<script><text>HIDDEN</text></script>"></desc></svg>',
+      [],
+    ],
+    [
+      "malformed closing tag </x immediately followed by <script>",
+      "<svg><text></x<script><text>HIDDEN</text></script></text></svg>",
+      [],
+    ],
+    [
+      "text before malformed closing tag </x immediately followed by <script>",
+      "<svg><text>SAFE</x<script><text>HIDDEN</text></script></text></svg>",
+      ["SAFE"],
+    ],
+    [
+      "malformed opening tag <x immediately followed by <script>",
+      "<svg><text>SAFE<x<script><text>HIDDEN</text></script></text></svg>",
+      ["SAFE"],
+    ],
+    [
+      "<rect> attribute containing quoted > before secret text",
+      '<svg><text>A<rect title=">SECRET">B</rect>C</text></svg>',
+      ["ABC"],
+    ],
+    [
+      "<rect> attribute containing quoted </text> smuggling <text>",
+      '<svg><text>SAFE<rect a="</text><text>LEAK</text>"></text></svg>',
+      ["SAFE"],
+    ],
+  ])(
+    "parses inner SVG tags quote-aware and fails closed: %s",
+    (_label, svg, expected) => {
+      expect(extractSvgTextBlocks(svg)).toEqual(expected);
+    },
+  );
 
   it("completes 100 KB adversarial SVG ReDoS payloads in linear time", () => {
     const payloads: Array<{

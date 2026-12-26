@@ -97,27 +97,24 @@ function isSvgRootTagName(lowerTagName: string): boolean {
 }
 
 function isDoctypeStart(xml: string, lt: number, limit: number): boolean {
-  if (lt + 9 > limit || xml.charCodeAt(lt + 1) !== 0x21) {
-    return false;
-  }
-  if (xml.slice(lt + 2, lt + 9).toLowerCase() !== "doctype") {
-    return false;
-  }
-  if (lt + 9 === limit) return true;
-  const next = xml.charCodeAt(lt + 9);
-  return isAsciiWhitespace(next) || next === 0x5b || next === 0x3e;
+  return (
+    lt + 9 <= limit &&
+    xml.charCodeAt(lt + 1) === 0x21 &&
+    xml.slice(lt + 2, lt + 9).toLowerCase() === "doctype"
+  );
 }
 
 /**
  * Skips a `<!DOCTYPE ...>` declaration (including any `[...]` internal subset
- * with nested declarations, comments, PIs, and quoted literals) in O(n).
- * Unterminated DOCTYPE declarations fail closed to `limit`.
+ * with declarations, comments, PIs, CDATA sections, and quoted literals) in
+ * O(n). Unterminated DOCTYPE declarations and nested constructs fail closed to
+ * `limit`.
  */
 function skipDoctype(xml: string, start: number, limit: number): number {
   let i = start + 9;
   let quote = 0;
   let inInternalSubset = false;
-  let declDepth = 0;
+  let inDecl = false;
 
   while (i < limit) {
     const code = xml.charCodeAt(i);
@@ -127,37 +124,42 @@ function skipDoctype(xml: string, start: number, limit: number): number {
       continue;
     }
 
+    if (xml.startsWith("<!--", i)) {
+      const closeComment = xml.indexOf("-->", i + 4);
+      if (closeComment === -1 || closeComment + 3 > limit) return limit;
+      i = closeComment + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", i)) {
+      const closePi = xml.indexOf("?>", i + 2);
+      if (closePi === -1 || closePi + 2 > limit) return limit;
+      i = closePi + 2;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", i)) {
+      const closeCdata = xml.indexOf("]]>", i + 9);
+      if (closeCdata === -1 || closeCdata + 3 > limit) return limit;
+      i = closeCdata + 3;
+      continue;
+    }
+
     if (inInternalSubset) {
-      if (declDepth === 0) {
-        if (xml.startsWith("<!--", i)) {
-          const closeComment = xml.indexOf("-->", i + 4);
-          if (closeComment === -1 || closeComment + 3 > limit) return limit;
-          i = closeComment + 3;
-          continue;
-        }
-        if (xml.startsWith("<?", i)) {
-          const closePi = xml.indexOf("?>", i + 2);
-          if (closePi === -1 || closePi + 2 > limit) return limit;
-          i = closePi + 2;
-          continue;
-        }
+      if (!inDecl) {
         if (code === 0x5d) {
           inInternalSubset = false;
           i += 1;
           continue;
         }
         if (code === 0x3c) {
-          declDepth = 1;
+          inDecl = true;
           i += 1;
           continue;
         }
       } else {
         if (code === 0x22 || code === 0x27) {
           quote = code;
-        } else if (code === 0x3c) {
-          declDepth += 1;
         } else if (code === 0x3e) {
-          declDepth -= 1;
+          inDecl = false;
         }
       }
       i += 1;
@@ -198,6 +200,9 @@ function findOpeningTagEnd(
     if (code === 0x22 || code === 0x27) {
       quote = code;
       continue;
+    }
+    if (code === 0x3c) {
+      return -1;
     }
     if (code === 0x3e) {
       return i;
@@ -311,6 +316,7 @@ function findTextBlockClose(
 ): TextBlockClose | null {
   const len = xml.length;
   let i = bodyStart;
+  let skipInnerTagQuoteScan = false;
 
   while (i < len) {
     const lt = xml.indexOf("<", i);
@@ -381,6 +387,14 @@ function findTextBlockClose(
           ? tagEnd + 1
           : skipForbiddenElement(xml, tagEnd + 1, nestedLower, len);
         continue;
+      }
+      if (!skipInnerTagQuoteScan) {
+        const tagEnd = findOpeningTagEnd(xml, nameEnd, len);
+        if (tagEnd !== -1) {
+          i = tagEnd + 1;
+          continue;
+        }
+        skipInnerTagQuoteScan = true;
       }
       i = nameEnd;
       continue;
@@ -455,7 +469,6 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
   const parts: string[] = [];
   let textStart = start;
   let i = start;
-  let tspanQuoteScanDisabled = false;
 
   const flushText = (until: number): void => {
     if (until > textStart) {
@@ -509,12 +522,22 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
 
     const nextCode = xml.charCodeAt(nextIdx);
     if (nextCode === 0x2f) {
-      const rawGt = xml.indexOf(">", nextIdx + 1);
-      if (rawGt === -1 || rawGt >= end) {
+      flushText(lt);
+      const closeNameStart = nextIdx + 1;
+      const closeNameEnd = scanXmlTagNameEnd(xml, closeNameStart, end);
+      if (closeNameEnd === closeNameStart) {
+        textStart = end;
         break;
       }
-      flushText(lt);
-      i = rawGt + 1;
+      let p = closeNameEnd;
+      while (p < end && isAsciiWhitespace(xml.charCodeAt(p))) {
+        p += 1;
+      }
+      if (p >= end || xml.charCodeAt(p) !== 0x3e) {
+        textStart = end;
+        break;
+      }
+      i = p + 1;
       textStart = i;
       continue;
     }
@@ -546,25 +569,12 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
     }
 
     if (hasBoundary && lowerTagName === "tspan") {
-      let gt: number;
-      if (!tspanQuoteScanDisabled) {
-        gt = findOpeningTagEnd(xml, nameEnd, end);
-        if (gt === -1) {
-          tspanQuoteScanDisabled = true;
-          const rawGt = xml.indexOf(">", nameEnd);
-          if (rawGt === -1 || rawGt >= end) {
-            break;
-          }
-          gt = rawGt;
-        }
-      } else {
-        const rawGt = xml.indexOf(">", nameEnd);
-        if (rawGt === -1 || rawGt >= end) {
-          break;
-        }
-        gt = rawGt;
-      }
       flushText(lt);
+      const gt = findOpeningTagEnd(xml, nameEnd, end);
+      if (gt === -1) {
+        textStart = end;
+        break;
+      }
       if (isLineBreakingTspanAttrs(xml, nameEnd, gt)) {
         parts.push("\n");
       }
@@ -573,12 +583,13 @@ function extractInnerSvgText(xml: string, start: number, end: number): string {
       continue;
     }
 
-    const rawGt = xml.indexOf(">", nameEnd);
-    if (rawGt === -1 || rawGt >= end) {
+    flushText(lt);
+    const gt = findOpeningTagEnd(xml, nameEnd, end);
+    if (gt === -1) {
+      textStart = end;
       break;
     }
-    flushText(lt);
-    i = rawGt + 1;
+    i = gt + 1;
     textStart = i;
   }
 
