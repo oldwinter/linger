@@ -1,8 +1,10 @@
 {
   "storageLocalDetailsA11y": {
-    "openFolderFor": "打开「{title}」文件夹",
+    "openFolderFor": "打开文件夹：{title}",
     "manageModelsFor": "前往模型管理（{title}）",
-    "unknownContextSimple": "其他助手目录",
-    "unknownContextExpert": "其他助手目录"
+    "unknownContext": "其他助手目录",
+    "unknownEntry": "其他目录",
+    "desktopSource": "桌面端",
+    "daemonSource": "本机服务"
   }
 }

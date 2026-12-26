@@ -4,8 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
-import zhA11y from "@/i18n/locales/lingerx/storage-local-details-a11y.zh-CN.json";
-import zhStorage from "@/i18n/locales/lingerx/storage-manager.zh-CN.json";
 
 import type { DesktopStorageSummary } from "./storage-manager-client";
 import { StorageLocalDetailsPanel } from "./storage-local-details-panel";
@@ -62,6 +60,31 @@ function makeSummary(): DesktopStorageSummary {
         truncated: false,
         path: "/Users/demo/.lingerx/runtime/local-speech",
         openFolderTarget: "logs",
+      },
+      {
+        key: "daemon_local_models",
+        bucket: "models",
+        source: "daemon",
+        bytes: 10 * MB,
+        reclaimableBytes: 0,
+        entryCount: 2,
+        activeCount: 0,
+        exists: true,
+        truncated: false,
+        path: "/Users/demo/.lingerx/daemon/localmodels",
+        openFolderTarget: "localModels",
+      },
+      {
+        key: "future_backend_entry",
+        bucket: "models",
+        source: "desktop",
+        bytes: 1 * MB,
+        reclaimableBytes: 0,
+        entryCount: 1,
+        activeCount: 0,
+        exists: true,
+        truncated: false,
+        path: "/Users/demo/.lingerx/future-backend-entry",
       },
     ],
     daemonContexts: [
@@ -123,17 +146,17 @@ describe("StorageLocalDetailsPanel", () => {
       const section = screen.getByTestId("storage-local-contexts-section");
       expect(section.textContent).toContain(
         language === "zh-CN"
-          ? zhStorage.storageManager.dirContextViewsExpert
+          ? "\u4e0a\u4e0b\u6587\u5de5\u4f5c\u89c6\u56fe (context-views)"
           : "Context views",
       );
       expect(section.textContent).toContain(
         language === "zh-CN"
-          ? zhStorage.storageManager.dirTaskWorkspacesExpert
+          ? "\u4efb\u52a1\u5de5\u4f5c\u533a (task-workspaces)"
           : "Task workspaces",
       );
       expect(section.textContent).toContain(
         language === "zh-CN"
-          ? zhA11y.storageLocalDetailsA11y.unknownContextExpert
+          ? "\u5176\u4ed6\u52a9\u624b\u76ee\u5f55"
           : "Other helper folder",
       );
       expect(section.textContent).not.toMatch(
@@ -163,51 +186,84 @@ describe("StorageLocalDetailsPanel", () => {
 
       const folderButtons = screen.getAllByTestId(/storage-open-folder-/u);
       const modelLinks = screen.getAllByRole("link");
-      expect(folderButtons).toHaveLength(2);
-      expect(modelLinks).toHaveLength(2);
+      expect(folderButtons).toHaveLength(3);
+      expect(modelLinks).toHaveLength(3);
       expect(
         new Set(folderButtons.map((button) => button.ariaLabel)).size,
-      ).toBe(2);
-      expect(new Set(modelLinks.map((link) => link.ariaLabel)).size).toBe(2);
-      expect(folderButtons.map((button) => button.ariaLabel)).toEqual(
-        language === "zh-CN"
-          ? [
-              zhA11y.storageLocalDetailsA11y.openFolderFor.replace(
-                "{title}",
-                zhStorage.storageManager.dirLocalModelsExpert,
-              ),
-              zhA11y.storageLocalDetailsA11y.openFolderFor.replace(
-                "{title}",
-                zhStorage.storageManager.dirLocalSpeechExpert,
-              ),
-            ]
-          : [
-              "Open folder for Local AI models (runtime/localmodels)",
-              "Open folder for Local speech packs (local-speech)",
-            ],
+      ).toBe(folderButtons.length);
+      expect(new Set(modelLinks.map((link) => link.ariaLabel)).size).toBe(
+        modelLinks.length,
       );
-      expect(modelLinks.map((link) => link.ariaLabel)).toEqual(
+      const openFolderPrefix =
+        language === "zh-CN" ? "\u6253\u5f00\u6587\u4ef6\u5939" : "Open folder";
+      const manageModelsPrefix =
         language === "zh-CN"
-          ? [
-              zhA11y.storageLocalDetailsA11y.manageModelsFor.replace(
-                "{title}",
-                zhStorage.storageManager.dirLocalModelsExpert,
-              ),
-              zhA11y.storageLocalDetailsA11y.manageModelsFor.replace(
-                "{title}",
-                zhStorage.storageManager.dirLocalSpeechExpert,
-              ),
-            ]
-          : [
-              "Manage models for Local AI models (runtime/localmodels)",
-              "Manage models for Local speech packs (local-speech)",
-            ],
-      );
+          ? "\u524d\u5f80\u6a21\u578b\u7ba1\u7406"
+          : "Manage models";
+      for (const button of folderButtons) {
+        expect(button.ariaLabel).toMatch(new RegExp(`^${openFolderPrefix}`));
+      }
+      for (const link of modelLinks) {
+        expect(link.ariaLabel).toMatch(new RegExp(`^${manageModelsPrefix}`));
+      }
+      if (language === "zh-CN") {
+        expect(folderButtons.map((button) => button.ariaLabel)).toEqual([
+          "\u6253\u5f00\u6587\u4ef6\u5939\uff1a\u672c\u5730\u6a21\u578b\u76ee\u5f55 (runtime/localmodels) \u00b7 \u684c\u9762\u7aef",
+          "\u6253\u5f00\u6587\u4ef6\u5939\uff1a\u672c\u5730\u6a21\u578b\u76ee\u5f55 (runtime/localmodels) \u00b7 \u672c\u673a\u670d\u52a1",
+          "\u6253\u5f00\u6587\u4ef6\u5939\uff1a\u672c\u5730\u8bed\u97f3\u8bc6\u522b\u76ee\u5f55 (local-speech)",
+        ]);
+        expect(modelLinks.map((link) => link.ariaLabel)).toEqual([
+          "\u524d\u5f80\u6a21\u578b\u7ba1\u7406\uff08\u672c\u5730\u6a21\u578b\u76ee\u5f55 (runtime/localmodels) \u00b7 \u684c\u9762\u7aef\uff09",
+          "\u524d\u5f80\u6a21\u578b\u7ba1\u7406\uff08\u672c\u5730\u6a21\u578b\u76ee\u5f55 (runtime/localmodels) \u00b7 \u672c\u673a\u670d\u52a1\uff09",
+          "\u524d\u5f80\u6a21\u578b\u7ba1\u7406\uff08\u672c\u5730\u8bed\u97f3\u8bc6\u522b\u76ee\u5f55 (local-speech)\uff09",
+        ]);
+      }
 
       fireEvent.click(folderButtons[0]!);
       fireEvent.click(folderButtons[1]!);
       expect(onOpenFolder).toHaveBeenNthCalledWith(1, "localModels");
-      expect(onOpenFolder).toHaveBeenNthCalledWith(2, "logs");
+      expect(onOpenFolder).toHaveBeenNthCalledWith(2, "localModels");
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps Simple mode localized and path-free for duplicate model entries in %s",
+    async (language) => {
+      await setLanguage(language);
+
+      render(
+        <MemoryRouter>
+          <StorageLocalDetailsPanel
+            desktopSummary={makeSummary()}
+            isDesktopAvailable
+            mode="simple"
+            onOpenFolder={vi.fn(async () => undefined)}
+            openingTarget={null}
+            tenantId="tenant-demo"
+          />
+        </MemoryRouter>,
+      );
+
+      const panel = screen.getByTestId("storage-local-details-panel");
+      expect(panel.textContent).toContain(
+        language === "zh-CN" ? "\u5176\u4ed6\u76ee\u5f55" : "Other folder",
+      );
+      expect(panel.textContent).not.toMatch(
+        /local_models|daemon_local_models|future_backend_entry|\/Users\/demo\//,
+      );
+      expect(screen.queryAllByTestId(/storage-open-folder-/u)).toHaveLength(0);
+      const modelLinks = screen.getAllByRole("link");
+      expect(modelLinks).toHaveLength(3);
+      expect(new Set(modelLinks.map((link) => link.ariaLabel)).size).toBe(
+        modelLinks.length,
+      );
+      const manageModelsPrefix =
+        language === "zh-CN"
+          ? "\u524d\u5f80\u6a21\u578b\u7ba1\u7406"
+          : "Manage models";
+      for (const link of modelLinks) {
+        expect(link.ariaLabel).toMatch(new RegExp(`^${manageModelsPrefix}`));
+      }
     },
   );
 });

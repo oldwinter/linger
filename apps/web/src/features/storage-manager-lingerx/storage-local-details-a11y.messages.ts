@@ -5,7 +5,9 @@ export const storageLocalDetailsA11yMessages = defineMessages(
   {
     openFolderFor: "Open folder for {title}",
     manageModelsFor: "Manage models for {title}",
-    unknownContextSimple: "Other helper folder",
-    unknownContextExpert: "Other helper folder",
+    unknownContext: "Other helper folder",
+    unknownEntry: "Other folder",
+    desktopSource: "Desktop",
+    daemonSource: "Local daemon",
   },
 );
