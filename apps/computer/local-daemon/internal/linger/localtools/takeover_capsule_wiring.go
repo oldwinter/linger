@@ -34,8 +34,8 @@ var (
 	observedAXRowPattern = regexp.MustCompile(`^\s*(?:-\s+)?(?:\[\d+\]\s*)?([A-Za-z][A-Za-z0-9_.:-]{1,48})\s+"([^"]{1,160})"`)
 	// Matches optional bracketed state tags like `[selected]` / `[checked]` / `[expanded]`.
 	observedAXStatePattern = regexp.MustCompile(`\[(selected|checked|unchecked|expanded|collapsed|active|disabled|enabled|focused|secure)\]`)
-	// Matches leading window header like `Window "BI Report"` or `window="BI Report"`.
-	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:window(?:\s+title)?|(?:-\s+)?(?:\[\d+\]\s*)?AXWindow)\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
+	// Matches leading window header like `Window "BI Report"`, `- Window "Save As"`, or `window="BI Report"`.
+	observedWindowHeaderPattern = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:-\s+)?(?:\[\d+\]\s*)?(?:window(?:\s+title)?|AXWindow)\s*(?:=|:|\s)\s*"([^"\n]{1,160})"`)
 	// Detects secure/password AX roles even when the element has an empty or
 	// omitted title (e.g. `[4] AXSecureTextField ""` or `[4] AXSecureTextField [focused]`).
 	observedSecureLinePattern = regexp.MustCompile(`(?i)\b(axsecuretextfield|securetextfield|secure_text_field|axpasswordfield|passwordfield)\b|input\[type=["']?password["']?\]|\[secure\]`)
@@ -85,35 +85,134 @@ func (m *Manager) takeoverOperations() []*operation {
 	return slices.Collect(maps.Keys(m.operations))
 }
 
+func sanitizeHintRoomSegment(roomID string) string {
+	trimmed := strings.TrimSpace(roomID)
+	if trimmed == "" {
+		return ""
+	}
+	return "room-" + sanitizeHintAgentSegment(trimmed)
+}
+
+func (m *Manager) recordTakeoverRoomWorkspaceMemory(roomID, workspaceDir string) {
+	if m == nil {
+		return
+	}
+	rid := strings.TrimSpace(roomID)
+	if rid == "" || !isSafeWorkspaceDirPath(workspaceDir) {
+		return
+	}
+	cleanWS := filepath.Clean(strings.TrimSpace(workspaceDir))
+	m.takeoverBoundaryMu.Lock()
+	if m.takeoverRoomWorkspaces == nil {
+		m.takeoverRoomWorkspaces = map[string]string{}
+	}
+	if len(m.takeoverRoomWorkspaces) >= maxTrackedHintsWorkspaces {
+		clear(m.takeoverRoomWorkspaces)
+	}
+	m.takeoverRoomWorkspaces[rid] = cleanWS
+	m.takeoverBoundaryMu.Unlock()
+}
+
+func (m *Manager) lookupTakeoverRoomWorkspace(roomID string) string {
+	if m == nil {
+		return ""
+	}
+	rid := strings.TrimSpace(roomID)
+	if rid == "" {
+		return ""
+	}
+	m.takeoverBoundaryMu.Lock()
+	ws := m.takeoverRoomWorkspaces[rid]
+	m.takeoverBoundaryMu.Unlock()
+	if isSafeWorkspaceDirPath(ws) {
+		return filepath.Clean(ws)
+	}
+	baseDir := m.cuaHintsBaseDir()
+	if baseDir == "" {
+		return ""
+	}
+	cuaHintsWorkspaceIndexMu.Lock()
+	defer cuaHintsWorkspaceIndexMu.Unlock()
+	baseInfo, err := os.Lstat(baseDir)
+	if err != nil || baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+		return ""
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	_, roomMap := readWorkspaceIndexDataFromRoot(root)
+	if dir, ok := roomMap[rid]; ok && isSafeWorkspaceDirPath(dir) {
+		return filepath.Clean(dir)
+	}
+	return ""
+}
+
 func (m *Manager) resolveTakeoverHintsWorkspaceDir(op uiruntime.HumanTakeoverOperation) string {
+	roomID := strings.TrimSpace(op.RoomID)
+	agentID := strings.TrimSpace(op.AgentID)
 	if isSafeWorkspaceDirPath(op.WorkspaceDir) {
-		return filepath.Clean(strings.TrimSpace(op.WorkspaceDir))
+		clean := filepath.Clean(strings.TrimSpace(op.WorkspaceDir))
+		if roomID != "" {
+			m.recordTakeoverRoomWorkspaceMemory(roomID, clean)
+		}
+		return clean
 	}
 	if m == nil {
 		return ""
 	}
 	// Check active operations for a matching agent/room workspace if omitted.
-	if op.OperationID != "" || op.AgentID != "" || op.RoomID != "" {
+	if op.OperationID != "" || agentID != "" || roomID != "" {
 		for _, candidate := range m.takeoverOperations() {
 			if candidate == nil || candidate.ended() ||
 				(op.OperationID != "" && candidate.humanTakeoverOpID() != op.OperationID) ||
-				(op.AgentID != "" && strings.TrimSpace(candidate.spec.AgentID) != op.AgentID) ||
-				(op.RoomID != "" && strings.TrimSpace(candidate.spec.ScopeID) != op.RoomID) {
+				(agentID != "" && strings.TrimSpace(candidate.spec.AgentID) != agentID) ||
+				(roomID != "" && strings.TrimSpace(candidate.spec.ScopeID) != roomID) {
 				continue
 			}
 			if dir := strings.TrimSpace(candidate.spec.ContextWorkspaceDir()); isSafeWorkspaceDirPath(dir) {
-				return filepath.Clean(dir)
+				clean := filepath.Clean(dir)
+				if roomID != "" {
+					m.recordTakeoverRoomWorkspaceMemory(roomID, clean)
+				}
+				return clean
 			}
+		}
+	}
+	// When room_id is specified, check whether this room previously
+	// resolved/saved a dedicated workspace directory so post-operation
+	// list/delete/clear_all stays scoped to that room and never spills into
+	// shared default.
+	if roomID != "" {
+		if remembered := m.lookupTakeoverRoomWorkspace(roomID); remembered != "" {
+			return remembered
 		}
 	}
 	if strings.TrimSpace(m.options.StateDirectory) == "" {
 		return ""
 	}
+	if agentID != "" {
+		return filepath.Join(
+			m.options.StateDirectory,
+			"computer-tools",
+			"cua-hints",
+			sanitizeHintAgentSegment(agentID),
+		)
+	}
+	if roomID != "" {
+		return filepath.Join(
+			m.options.StateDirectory,
+			"computer-tools",
+			"cua-hints",
+			sanitizeHintRoomSegment(roomID),
+		)
+	}
 	return filepath.Join(
 		m.options.StateDirectory,
 		"computer-tools",
 		"cua-hints",
-		sanitizeHintAgentSegment(op.AgentID),
+		"default",
 	)
 }
 
@@ -124,7 +223,7 @@ func (m *Manager) cuaHintsBaseDir() string {
 	return filepath.Join(filepath.Clean(strings.TrimSpace(m.options.StateDirectory)), "computer-tools", "cua-hints")
 }
 
-func (m *Manager) recordRememberedTakeoverHintsWorkspace(workspaceDir string) {
+func (m *Manager) recordRememberedTakeoverHintsWorkspace(roomID, workspaceDir string) {
 	baseDir := m.cuaHintsBaseDir()
 	if baseDir == "" || !isSafeWorkspaceDirPath(workspaceDir) {
 		return
@@ -133,6 +232,10 @@ func (m *Manager) recordRememberedTakeoverHintsWorkspace(workspaceDir string) {
 	info, err := os.Lstat(cleanWS)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
+	}
+	rid := strings.TrimSpace(roomID)
+	if rid != "" {
+		m.recordTakeoverRoomWorkspaceMemory(rid, cleanWS)
 	}
 
 	cuaHintsWorkspaceIndexMu.Lock()
@@ -151,20 +254,36 @@ func (m *Manager) recordRememberedTakeoverHintsWorkspace(workspaceDir string) {
 	}
 	defer root.Close()
 
-	dirs := readWorkspaceIndexFromRoot(root)
-	if slices.Contains(dirs, cleanWS) {
+	dirs, roomMap := readWorkspaceIndexDataFromRoot(root)
+	changed := false
+	if !slices.Contains(dirs, cleanWS) {
+		dirs = append(dirs, cleanWS)
+		if len(dirs) > maxTrackedHintsWorkspaces {
+			dirs = dirs[len(dirs)-maxTrackedHintsWorkspaces:]
+		}
+		changed = true
+	}
+	if rid != "" && roomMap[rid] != cleanWS {
+		if roomMap == nil {
+			roomMap = map[string]string{}
+		}
+		if len(roomMap) >= maxTrackedHintsWorkspaces {
+			clear(roomMap)
+		}
+		roomMap[rid] = cleanWS
+		changed = true
+	}
+	if !changed {
 		return
 	}
-	dirs = append(dirs, cleanWS)
-	if len(dirs) > maxTrackedHintsWorkspaces {
-		dirs = dirs[len(dirs)-maxTrackedHintsWorkspaces:]
-	}
 	payload, err := json.MarshalIndent(struct {
-		Version    int      `json:"version"`
-		Workspaces []string `json:"workspaces"`
+		Version        int               `json:"version"`
+		Workspaces     []string          `json:"workspaces"`
+		RoomWorkspaces map[string]string `json:"room_workspaces,omitempty"`
 	}{
-		Version:    1,
-		Workspaces: dirs,
+		Version:        1,
+		Workspaces:     dirs,
+		RoomWorkspaces: roomMap,
 	}, "", "  ")
 	if err != nil {
 		return
@@ -201,27 +320,33 @@ func (m *Manager) recordRememberedTakeoverHintsWorkspace(workspaceDir string) {
 }
 
 func readWorkspaceIndexFromRoot(root *os.Root) []string {
+	dirs, _ := readWorkspaceIndexDataFromRoot(root)
+	return dirs
+}
+
+func readWorkspaceIndexDataFromRoot(root *os.Root) ([]string, map[string]string) {
 	if root == nil {
-		return nil
+		return nil, nil
 	}
 	fi, err := root.Lstat(cuaHintsWorkspaceIndexFileName)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > maxHintsWorkspaceIndexBytes {
-		return nil
+		return nil, nil
 	}
 	f, err := root.Open(cuaHintsWorkspaceIndexFileName)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxHintsWorkspaceIndexBytes+1))
 	if err != nil || len(raw) > maxHintsWorkspaceIndexBytes {
-		return nil
+		return nil, nil
 	}
 	var disk struct {
-		Workspaces []string `json:"workspaces"`
+		Workspaces     []string          `json:"workspaces"`
+		RoomWorkspaces map[string]string `json:"room_workspaces,omitempty"`
 	}
 	if json.Unmarshal(raw, &disk) != nil {
-		return nil
+		return nil, nil
 	}
 	out := make([]string, 0, len(disk.Workspaces))
 	seen := map[string]struct{}{}
@@ -239,7 +364,18 @@ func readWorkspaceIndexFromRoot(root *os.Root) []string {
 			break
 		}
 	}
-	return out
+	rooms := map[string]string{}
+	for rid, rawDir := range disk.RoomWorkspaces {
+		cleanRID := strings.TrimSpace(rid)
+		if cleanRID == "" || !isSafeWorkspaceDirPath(rawDir) {
+			continue
+		}
+		rooms[cleanRID] = filepath.Clean(strings.TrimSpace(rawDir))
+		if len(rooms) >= maxTrackedHintsWorkspaces {
+			break
+		}
+	}
+	return out, rooms
 }
 
 func (m *Manager) collectAllTakeoverHintsWorkspaceDirs() []string {
@@ -349,6 +485,13 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 	if m == nil {
 		return uiruntime.TakeoverBoundarySnapshot{}, nil
 	}
+	// Fail closed immediately when the desktop is locked/on a secure desktop
+	// or Flight Mode (air-gap) is active.
+	if isTakeoverDesktopLockedOrAirgap() {
+		return uiruntime.TakeoverBoundarySnapshot{
+			IsSecureFocused: true,
+		}, nil
+	}
 	if m.options.HumanTakeoverBoundarySnapshotter != nil {
 		return m.options.HumanTakeoverBoundarySnapshotter(ctx, op)
 	}
@@ -364,6 +507,9 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 	if hasLive {
 		live = uiruntime.SanitizeTakeoverBoundarySnapshot(live)
 		if !hasCached {
+			if strings.TrimSpace(live.WindowTitle) == "" {
+				live.IsSecureFocused = true
+			}
 			return live, nil
 		}
 		sameApp := strings.EqualFold(strings.TrimSpace(live.AppBundleID), strings.TrimSpace(cached.AppBundleID))
@@ -372,7 +518,21 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 			// password manager, banking app, or Privacy Shield excluded app).
 			// Return live boundary directly so the privacy fuse evaluates the
 			// actual active app instead of stale pre-takeover CUA context.
+			if strings.TrimSpace(live.WindowTitle) == "" {
+				live.IsSecureFocused = true
+			}
 			return live, nil
+		}
+		if strings.TrimSpace(live.WindowTitle) == "" {
+			// Fail closed: an unreadable/empty foreground window title on the
+			// same app cannot prove the user did not switch to an Incognito,
+			// InPrivate, vault, or banking tab/window. Drop stale cached title
+			// and elements and trip the privacy fuse.
+			return uiruntime.TakeoverBoundarySnapshot{
+				AppBundleID:     firstNonEmptyString(live.AppBundleID, cached.AppBundleID),
+				AppName:         firstNonEmptyString(live.AppName, cached.AppName),
+				IsSecureFocused: true,
+			}, nil
 		}
 		merged := cached
 		if live.AppBundleID != "" && merged.AppBundleID == "" {
@@ -390,14 +550,12 @@ func (m *Manager) captureTakeoverBoundarySnapshot(
 		if live.IsPrivateWindow {
 			merged.IsPrivateWindow = true
 		}
-		if live.WindowTitle != "" {
-			if !strings.EqualFold(strings.TrimSpace(live.WindowTitle), strings.TrimSpace(cached.WindowTitle)) {
-				// Window/tab changed (e.g. Incognito/Private window or navigated
-				// view): drop stale AX elements from the previous window.
-				merged.Elements = nil
-			}
-			merged.WindowTitle = live.WindowTitle
+		if !strings.EqualFold(strings.TrimSpace(live.WindowTitle), strings.TrimSpace(cached.WindowTitle)) {
+			// Window/tab changed (e.g. Incognito/Private window or navigated
+			// view): drop stale AX elements from the previous window.
+			merged.Elements = nil
 		}
+		merged.WindowTitle = live.WindowTitle
 		return merged, nil
 	}
 	if hasCached {
@@ -616,13 +774,15 @@ func (m *Manager) handleHumanTakeoverHintsRequest(w http.ResponseWriter, r *http
 		}
 		var req struct {
 			Exclusions []uiruntime.PrivacyExclusionRule `json:"exclusions"`
+			FailClosed bool                             `json:"fail_closed,omitempty"`
 		}
 		if !decodeOpenKitchenRequiredObjectBody(w, r, &req) {
 			return
 		}
-		m.humanTakeover.SetPrivacyExclusions(req.Exclusions)
+		m.humanTakeover.SetPrivacyExclusionsWithFailClosed(req.Exclusions, req.FailClosed)
 		writeOpenKitchenOK(w, map[string]any{
-			"count": len(m.humanTakeover.EffectivePrivacyExclusions()),
+			"count":       len(m.humanTakeover.EffectivePrivacyExclusions()),
+			"fail_closed": req.FailClosed,
 		})
 		return
 	}

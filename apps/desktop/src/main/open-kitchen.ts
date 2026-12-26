@@ -107,6 +107,7 @@ export interface OpenKitchenBridgeOptions {
   >;
   readonly isAirgapEnabled?: () => boolean;
   readonly getPrivacyExclusions?: () => readonly PointChatPrivacyExclusion[];
+  readonly isPrivacyExclusionsCorrupted?: () => boolean;
 }
 
 interface RawEnvelope {
@@ -673,8 +674,14 @@ export class OpenKitchenBridge {
    */
   async syncPrivacyExclusions(
     exclusions?: readonly PointChatPrivacyExclusion[],
+    options?: { readonly failClosed?: boolean },
   ): Promise<boolean> {
     const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
+    const failClosed =
+      options?.failClosed ??
+      (exclusions === undefined
+        ? Boolean(this.#options.isPrivacyExclusionsCorrupted?.())
+        : false);
     const wire = rawList
       .filter(
         (item) =>
@@ -685,7 +692,7 @@ export class OpenKitchenBridge {
         pattern: item.pattern.trim(),
         policy: item.policy,
       }));
-    const sig = JSON.stringify(wire);
+    const sig = JSON.stringify({ exclusions: wire, failClosed });
     if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
       return this.#privacySyncChain;
     }
@@ -706,10 +713,13 @@ export class OpenKitchenBridge {
           return true;
         }
         try {
+          const payload = failClosed
+            ? { exclusions: wire, fail_closed: true }
+            : { exclusions: wire };
           const res = await this.#options.requestDaemon(
             "PUT",
             "/open-kitchen/human-takeover/privacy-exclusions",
-            { exclusions: wire },
+            payload,
           );
           const env = asRecord(res.body) as RawEnvelope | null;
           if (res.status >= 200 && res.status < 300 && env?.ok) {
@@ -826,7 +836,10 @@ export class OpenKitchenBridge {
     }
     this.#appliedVersion += 1;
     this.#lastSnapshot = snapshot;
-    if (this.#options.getPrivacyExclusions) {
+    if (
+      this.#options.getPrivacyExclusions ||
+      this.#options.isPrivacyExclusionsCorrupted
+    ) {
       void this.syncPrivacyExclusions().catch(() => undefined);
     }
     return true;
@@ -1140,10 +1153,14 @@ export class OpenKitchenBridge {
   ): Promise<OpenKitchenActionResult> {
     if (input.type === "human_takeover_hint_action") {
       if (input.action === "list") {
-        const qs = input.agentId
-          ? `?agent_id=${encodeURIComponent(input.agentId)}`
-          : "";
-        return this.#requestHumanTakeoverHints("GET", `hints${qs}`);
+        const params = new URLSearchParams();
+        if (input.agentId) params.set("agent_id", input.agentId);
+        if (input.roomId) params.set("room_id", input.roomId);
+        const qs = params.toString();
+        return this.#requestHumanTakeoverHints(
+          "GET",
+          qs ? `hints?${qs}` : "hints",
+        );
       }
       if (input.action === "remember") {
         return this.#requestHumanTakeoverHints("POST", "hints/remember", {
@@ -1161,6 +1178,7 @@ export class OpenKitchenBridge {
         ...(input.hintId ? { hint_id: input.hintId } : {}),
         ...(input.action === "clear_all" ? { clear_all: true } : {}),
         ...(input.agentId ? { agent_id: input.agentId } : {}),
+        ...(input.roomId ? { room_id: input.roomId } : {}),
       });
     }
     if (input.type === "human_takeover_prefs") {
@@ -1399,7 +1417,10 @@ export class OpenKitchenBridge {
           return;
         }
         this.#sseAttempt = 0;
-        if (this.#options.getPrivacyExclusions) {
+        if (
+          this.#options.getPrivacyExclusions ||
+          this.#options.isPrivacyExclusionsCorrupted
+        ) {
           this.#syncedPrivacyExclusionsSig = undefined;
           void this.syncPrivacyExclusions().catch(() => undefined);
         }

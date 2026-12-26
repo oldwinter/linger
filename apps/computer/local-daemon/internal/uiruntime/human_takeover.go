@@ -229,29 +229,30 @@ type HumanTakeoverOptions struct {
 	PrivacyExclusions         []PrivacyExclusionRule
 	PrivacyExclusionsProvider func() []PrivacyExclusionRule
 	WorkspaceResolver         func(op HumanTakeoverOperation) string
-	OnHintRemembered          func(workspaceDir string)
+	OnHintRemembered          func(roomID, workspaceDir string)
 	CapsuleTTL                time.Duration
 }
 
 type activeOpLease struct {
-	leaseToken       uint64
-	opID             string
-	meta             HumanTakeoverOperation
-	epoch            uint64
-	revision         uint64
-	stopped          bool
-	stopCh           chan struct{}
-	status           HumanTakeoverStatus
-	pauseID          string
-	pauseCapture     *pauseCaptureSlot
-	capsulePauseID   string
-	lastInputKind    InputKind
-	pausedAtWall     time.Time
-	resumeAtMono     time.Duration
-	resumeCh         chan struct{}
-	pauseSigCh       chan struct{}
-	requiredFreshRev uint64
-	observedTargets  map[string]uint64
+	leaseToken             uint64
+	opID                   string
+	meta                   HumanTakeoverOperation
+	epoch                  uint64
+	revision               uint64
+	stopped                bool
+	stopCh                 chan struct{}
+	status                 HumanTakeoverStatus
+	pauseID                string
+	pauseCapture           *pauseCaptureSlot
+	capsulePauseID         string
+	capsuleFreshObsPending bool
+	lastInputKind          InputKind
+	pausedAtWall           time.Time
+	resumeAtMono           time.Duration
+	resumeCh               chan struct{}
+	pauseSigCh             chan struct{}
+	requiredFreshRev       uint64
+	observedTargets        map[string]uint64
 }
 
 func (l *activeOpLease) isPaused() bool {
@@ -278,7 +279,7 @@ type HumanTakeoverController struct {
 	capsuleSummarizer         func(ctx context.Context, req TakeoverSummaryRequest) (string, error)
 	privacyExclusionsProvider func() []PrivacyExclusionRule
 	workspaceResolver         func(op HumanTakeoverOperation) string
-	onHintRemembered          func(workspaceDir string)
+	onHintRemembered          func(roomID, workspaceDir string)
 	capsuleTTL                time.Duration
 	capsuleCtx                context.Context
 	capsuleCancel             context.CancelFunc
@@ -358,6 +359,7 @@ type HumanTakeoverController struct {
 
 	// Co-driving takeover demonstration capsule state (guarded by mu).
 	privacyExclusions     []PrivacyExclusionRule
+	privacyFailClosed     bool
 	awaitingFreshObs      map[string]*awaitingFreshObsSlot
 	pendingCapsule        *pendingCapsuleRecord
 	roomPendingCapsules   map[string]*pendingCapsuleRecord

@@ -907,3 +907,573 @@ func TestTakeoverReuseCountTracksRecallOnly(t *testing.T) {
 		t.Fatalf("expected exactly one reuse: %+v", hints)
 	}
 }
+
+func TestHumanTakeoverCapsule_P1_1_LateAndEarlySensitiveFreshObservationAndTitleOnlyNoDismissed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("title_only_after_probe_waits_for_fresh_obs_and_trips_on_late_sensitive_obs", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		var calls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if calls.Add(1) == 1 {
+					return TakeoverBoundarySnapshot{
+						AppBundleID: "com.acme.portal",
+						AppName:     "Acme Portal",
+						WindowTitle: "Analytics Dashboard",
+						Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Refresh"}},
+					}, nil
+				}
+				// Live probe saw a title change and dropped cached Elements.
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.portal",
+					AppName:     "Acme Portal",
+					WindowTitle: "Account Settings",
+					Elements:    nil,
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+			OperationID:  "op-p1-1-title",
+			RoomID:       "room-p1-1",
+			AgentID:      "agent-p1-1",
+			WorkspaceDir: wsDir,
+		})
+		defer release()
+
+		ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.ResumeNow()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Must NOT emit a premature bogus "dismissed Refresh" capsule.
+		if snap := ctrl.Snapshot(); snap.PendingCapsule != nil {
+			t.Fatalf("expected no premature capsule from title-only empty-elements probe, got %+v", snap.PendingCapsule)
+		}
+
+		// Late sensitive FreshObservation MUST trip sensitive_skipped.
+		ctrl.CompleteTakeoverCapsuleWithObservation("op-p1-1-title", TakeoverBoundarySnapshot{
+			AppBundleID:     "com.acme.portal",
+			AppName:         "Acme Portal",
+			WindowTitle:     "Account Settings",
+			IsSecureFocused: true,
+			Elements:        []TakeoverAXElementSummary{{Role: "AXSecureTextField", Title: "Password", IsSecure: true}},
+		})
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected nil PendingCapsule after late sensitive FreshObservation, got %+v", snap.PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ctrl.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+		}
+	})
+
+	t.Run("late_sensitive_fresh_obs_retracts_already_published_capsule", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		var calls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if calls.Add(1) == 1 {
+					return TakeoverBoundarySnapshot{
+						AppBundleID: "com.acme.portal",
+						AppName:     "Acme Portal",
+						WindowTitle: "Step 1",
+					}, nil
+				}
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.portal",
+					AppName:     "Acme Portal",
+					WindowTitle: "Step 2",
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+			OperationID:  "op-p1-1-retract",
+			RoomID:       "room-retract",
+			AgentID:      "agent-retract",
+			WorkspaceDir: wsDir,
+		})
+		defer release()
+
+		ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.ResumeNow()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		if snap := ctrl.Snapshot(); snap.PendingCapsule == nil {
+			t.Fatalf("expected initial title-only capsule to be published before late FreshObservation")
+		}
+
+		// Late sensitive FreshObservation arrives after awaitingFreshObs was cleared:
+		// must retract the published capsule and increment SensitiveSkippedCount.
+		ctrl.CompleteTakeoverCapsuleWithObservation("op-p1-1-retract", TakeoverBoundarySnapshot{
+			AppBundleID:     "com.acme.portal",
+			AppName:         "Acme Portal",
+			WindowTitle:     "Step 2",
+			IsSecureFocused: true,
+			Elements:        []TakeoverAXElementSummary{{Role: "AXSecureTextField", Title: "Password", IsSecure: true}},
+		})
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		snap := ctrl.Snapshot()
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected published capsule to be retracted, got %+v", snap.PendingCapsule)
+		}
+		if snap.RoomStates["room-retract"].PendingCapsule != nil {
+			t.Fatalf("expected room pending capsule to be retracted, got %+v", snap.RoomStates["room-retract"].PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true after retraction, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ctrl.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+		}
+	})
+
+	t.Run("early_sensitive_fresh_obs_blocks_before_after_synthesis", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		releaseAfter := make(chan struct{})
+		afterStarted := make(chan struct{})
+		var calls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if calls.Add(1) == 1 {
+					return TakeoverBoundarySnapshot{
+						AppBundleID: "com.acme.bi",
+						AppName:     "BI Studio",
+						WindowTitle: "Report",
+						Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+					}, nil
+				}
+				close(afterStarted)
+				<-releaseAfter
+				// Even though before/after have a valid benign AX diff, earlyFreshObs
+				// arrived with a sensitive password field and MUST win fail-closed.
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Last Month", State: "selected"}},
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+			OperationID:  "op-p1-1-early",
+			RoomID:       "room-early-sec",
+			AgentID:      "agent-early-sec",
+			WorkspaceDir: wsDir,
+		})
+		defer release()
+
+		ctrl.HandleSignal(InputSignal{Kind: InputKindPointer})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		ctrl.ResumeNow()
+		<-afterStarted
+		ctrl.CompleteTakeoverCapsuleWithObservation("op-p1-1-early", TakeoverBoundarySnapshot{
+			AppBundleID:     "com.acme.bi",
+			AppName:         "BI Studio",
+			WindowTitle:     "Report",
+			IsSecureFocused: true,
+			Elements:        []TakeoverAXElementSummary{{Role: "AXSecureTextField", Title: "Password", IsSecure: true}},
+		})
+		close(releaseAfter)
+
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		snap := ctrl.Snapshot()
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected early sensitive FreshObservation to suppress capsule, got %+v", snap.PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ctrl.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+		}
+	})
+}
+
+func TestHumanTakeoverCapsule_P2_3_BeforeCaptureSlowAndErrorFailClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("slow_500ms_before_probe_returning_1password_trips_privacy_fuse", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		var calls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(ctx context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case <-time.After(500 * time.Millisecond):
+					case <-ctx.Done():
+						return TakeoverBoundarySnapshot{}, ctx.Err()
+					}
+					return TakeoverBoundarySnapshot{
+						AppBundleID: "com.1password.1password",
+						AppName:     "1Password",
+						WindowTitle: "Vault",
+					}, nil
+				}
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export", State: "selected"}},
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		_, release := ctrl.AcquireOperationLease(HumanTakeoverOperation{
+			OperationID:  "op-p2-3-slow",
+			RoomID:       "room-slow",
+			AgentID:      "agent-slow",
+			WorkspaceDir: wsDir,
+		})
+		defer release()
+
+		ctrl.HandleSignal(InputSignal{Kind: InputKindKeyboard})
+		// Resume immediately without waiting for before-capture so resume must
+		// wait on the grace window rather than dropping the 500ms 1Password probe.
+		ctrl.ResumeNow()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := ctrl.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := ctrl.Snapshot()
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected nil PendingCapsule on slow 1Password before-probe, got %+v", snap.PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ctrl.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+		}
+	})
+
+	t.Run("before_probe_error_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		wsDir := t.TempDir()
+		var calls atomic.Int32
+		ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+			Monitor: &capsuleNoopInputMonitor{},
+			BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+				if calls.Add(1) == 1 {
+					return TakeoverBoundarySnapshot{}, errors.New("probe failed")
+				}
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export", State: "selected"}},
+				}, nil
+			},
+		})
+		defer ctrl.Close()
+
+		snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+			OperationID:  "op-p2-3-err",
+			RoomID:       "room-err",
+			AgentID:      "agent-err",
+			WorkspaceDir: wsDir,
+		})
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected nil PendingCapsule when before-probe errors, got %+v", snap.PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true on before-probe error, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ctrl.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+		}
+	})
+}
+
+func TestHumanTakeoverCapsule_P2_5_CorruptedPrivacyExclusionsFailClosed(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	var calls atomic.Int32
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor: &capsuleNoopInputMonitor{},
+		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+			if calls.Add(1)%2 == 1 {
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			}
+			return TakeoverBoundarySnapshot{
+				AppBundleID: "com.acme.bi",
+				AppName:     "BI Studio",
+				WindowTitle: "Report",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Last Month", State: "selected"}},
+			}, nil
+		},
+	})
+	defer ctrl.Close()
+
+	// Corrupted exclusions with empty rule list MUST fail closed.
+	ctrl.SetPrivacyExclusionsWithFailClosed(nil, true)
+	snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+		OperationID:  "op-p2-5",
+		RoomID:       "room-p2-5",
+		AgentID:      "agent-p2-5",
+		WorkspaceDir: wsDir,
+	})
+	if snap.PendingCapsule != nil {
+		t.Fatalf("expected nil PendingCapsule when exclusions are corrupted, got %+v", snap.PendingCapsule)
+	}
+	if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true when exclusions are corrupted, got %+v", snap.LastCapsuleOutcome)
+	}
+	if ctrl.SensitiveSkippedCount() != 1 {
+		t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+	}
+
+	// Clearing corruption restores normal non-sensitive synthesis.
+	ctrl.SetPrivacyExclusionsWithFailClosed(nil, false)
+	cleanSnap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+		OperationID:  "op-p2-5-clean",
+		RoomID:       "room-p2-5",
+		AgentID:      "agent-p2-5",
+		WorkspaceDir: wsDir,
+	})
+	if cleanSnap.PendingCapsule == nil {
+		t.Fatalf("expected PendingCapsule after corrupted state is cleared")
+	}
+}
+
+func TestHumanTakeoverCapsule_P3_1_PublishTimeRechecksDynamicPrivacyExclusionsProvider(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	var blockDynamic atomic.Bool
+	var calls atomic.Int32
+	ctrl := NewHumanTakeoverController(HumanTakeoverOptions{
+		Monitor: &capsuleNoopInputMonitor{},
+		PrivacyExclusionsProvider: func() []PrivacyExclusionRule {
+			if blockDynamic.Load() {
+				return []PrivacyExclusionRule{{ID: "dyn-1", Pattern: "com.acme.bi", Policy: PrivacyExclusionBlockAll}}
+			}
+			return nil
+		},
+		BoundarySnapshotter: func(_ context.Context, _ HumanTakeoverOperation) (TakeoverBoundarySnapshot, error) {
+			if calls.Add(1) == 1 {
+				return TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			}
+			return TakeoverBoundarySnapshot{
+				AppBundleID: "com.acme.bi",
+				AppName:     "BI Studio",
+				WindowTitle: "Report",
+				Elements:    []TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export", State: "selected"}},
+			}, nil
+		},
+		CapsuleSummarizer: func(_ context.Context, _ TakeoverSummaryRequest) (string, error) {
+			// Flip the dynamic provider right before publish-time re-check.
+			blockDynamic.Store(true)
+			return "In BI Studio: opened Export", nil
+		},
+	})
+	defer ctrl.Close()
+
+	snap := runTakeoverCycle(t, ctrl, HumanTakeoverOperation{
+		OperationID:  "op-p3-1",
+		RoomID:       "room-p3-1",
+		AgentID:      "agent-p3-1",
+		WorkspaceDir: wsDir,
+	})
+	if snap.PendingCapsule != nil {
+		t.Fatalf("expected publish-time dynamic PrivacyExclusionsProvider to block capsule, got %+v", snap.PendingCapsule)
+	}
+	if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true when publish-time dynamic provider blocks capsule, got %+v", snap.LastCapsuleOutcome)
+	}
+	if ctrl.SensitiveSkippedCount() != 1 {
+		t.Fatalf("expected SensitiveSkippedCount=1, got %d", ctrl.SensitiveSkippedCount())
+	}
+}
+
+func TestCUAHintsStore_P3_2_MatchForWindowNoDiskRewriteAndFullTamperedPrivacyRevalidation(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	store := NewCUAHintsStore(wsDir)
+
+	saved, err := store.Remember(CUAHintEntry{
+		AppBundleID:        "com.acme.bi",
+		WindowTitlePattern: "Quarterly*",
+		ConciseHint:        "Click Export CSV",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Remember failed: %v", err)
+	}
+
+	hintsPath := store.Path()
+	past := time.Now().Add(-30 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(hintsPath, past, past); err != nil {
+		t.Fatalf("Chtimes failed: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(hintsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeStat, err := os.Stat(hintsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	matched := store.MatchForWindow("com.acme.bi", "Quarterly Report", nil, 3, true)
+	if len(matched) != 1 || matched[0].ID != saved.ID || matched[0].UseCount != 1 {
+		t.Fatalf("expected 1 matched hint with in-memory UseCount=1, got %+v", matched)
+	}
+
+	afterBytes, err := os.ReadFile(hintsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterStat, err := os.Stat(hintsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("MatchForWindow must not rewrite hints file on disk")
+	}
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+		t.Fatalf("MatchForWindow changed hints file mtime from %v to %v", beforeStat.ModTime(), afterStat.ModTime())
+	}
+
+	// Tamper the on-disk file with sensitive summary strings that lack raw tokens/PANs.
+	tampered := `{
+  "version": 1,
+  "hints": [
+    {
+      "id": "hint-clean",
+      "app_bundle_id": "com.acme.bi",
+      "window_title_pattern": "Quarterly*",
+      "concise_hint": "Click Export CSV",
+      "created_at": "2026-12-26T00:00:00Z",
+      "last_used_at": "2026-12-26T00:00:00Z",
+      "use_count": 0
+    },
+    {
+      "id": "hint-card",
+      "app_bundle_id": "com.acme.bi",
+      "window_title_pattern": "Quarterly*",
+      "concise_hint": "Enter credit card details",
+      "created_at": "2026-12-26T00:00:01Z",
+      "last_used_at": "2026-12-26T00:00:01Z",
+      "use_count": 0
+    },
+    {
+      "id": "hint-otp",
+      "app_bundle_id": "com.acme.bi",
+      "window_title_pattern": "Quarterly*",
+      "concise_hint": "Paste verification code",
+      "created_at": "2026-12-26T00:00:02Z",
+      "last_used_at": "2026-12-26T00:00:02Z",
+      "use_count": 0
+    }
+  ]
+}`
+	if err := os.WriteFile(hintsPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recalled := store.MatchForWindow("com.acme.bi", "Quarterly Report", nil, 3, false)
+	if len(recalled) != 1 || recalled[0].ID != "hint-clean" {
+		t.Fatalf("expected tampered sensitive hints to be filtered out, got %+v", recalled)
+	}
+}
+
+func TestCUAHintsStore_P3_3_CanonicalSymlinkAliasLockAndRefcountEviction(t *testing.T) {
+	realParent := t.TempDir()
+	wsDir := filepath.Join(realParent, "workspace")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasParent := filepath.Join(t.TempDir(), "parent-link")
+	if err := os.Symlink(realParent, aliasParent); err != nil {
+		t.Fatal(err)
+	}
+	aliasWS := filepath.Join(aliasParent, "workspace")
+
+	keyReal := canonicalCUAHintsWorkspaceKey(wsDir)
+	keyAlias := canonicalCUAHintsWorkspaceKey(aliasWS)
+	if keyReal == "" || keyReal != keyAlias {
+		t.Fatalf("expected symlink-aliased workspace paths to canonicalize equally: %q vs %q", keyReal, keyAlias)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		worker := g
+		pathChoice := wsDir
+		if worker%2 == 1 {
+			pathChoice = aliasWS
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				_, _ = NewCUAHintsStore(pathChoice).Remember(CUAHintEntry{
+					AppBundleID:        "com.acme.bi",
+					WindowTitlePattern: "Report",
+					ConciseHint:        fmt.Sprintf("Alias step %d-%d", worker, i),
+				}, nil)
+				_ = NewCUAHintsStore(pathChoice).MatchForWindow("com.acme.bi", "Report", nil, 3, true)
+			}
+		}()
+	}
+	wg.Wait()
+
+	cuaHintsLocksMu.Lock()
+	leaked := cuaHintsLocks[keyReal]
+	cuaHintsLocksMu.Unlock()
+	if leaked != nil {
+		t.Fatalf("expected idle canonical lock entry to be evicted after release, got %+v", leaked)
+	}
+}

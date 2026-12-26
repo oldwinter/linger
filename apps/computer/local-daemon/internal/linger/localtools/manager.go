@@ -202,10 +202,11 @@ type Manager struct {
 	cuaPip *cuaPipController
 	// humanTakeover coordinates passive physical mouse/keyboard auto-pause and
 	// monotonic countdown auto-resume across desktop CUA and Open Kitchen.
-	humanTakeover      *uiruntime.HumanTakeoverController
-	humanTakeoverUnsub func()
-	takeoverBoundaryMu sync.Mutex
-	takeoverBoundaries map[string]uiruntime.TakeoverBoundarySnapshot
+	humanTakeover          *uiruntime.HumanTakeoverController
+	humanTakeoverUnsub     func()
+	takeoverBoundaryMu     sync.Mutex
+	takeoverBoundaries     map[string]uiruntime.TakeoverBoundarySnapshot
+	takeoverRoomWorkspaces map[string]string
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.

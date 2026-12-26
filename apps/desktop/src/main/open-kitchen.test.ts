@@ -1429,6 +1429,116 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     expect(putPayloads[3]).toEqual({ exclusions: [] });
   });
 
+  it("forwards roomId for list, delete, and clear_all takeover hint actions (P2-4)", async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return { status: 200, body: { ok: true, data: { hints: [] } } };
+      },
+    });
+
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "list",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "list",
+      agentId: "agent-1",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "delete",
+      hintId: "hint-42",
+      roomId: "room-A",
+    });
+    await bridge.sendTakeoverInput("cua:human-takeover", {
+      type: "human_takeover_hint_action",
+      action: "clear_all",
+      roomId: "room-A",
+    });
+
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        path: "/open-kitchen/human-takeover/hints?room_id=room-A",
+        body: undefined,
+      },
+      {
+        method: "GET",
+        path: "/open-kitchen/human-takeover/hints?agent_id=agent-1&room_id=room-A",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        path: "/open-kitchen/human-takeover/hints/delete",
+        body: { hint_id: "hint-42", room_id: "room-A" },
+      },
+      {
+        method: "POST",
+        path: "/open-kitchen/human-takeover/hints/delete",
+        body: { clear_all: true, room_id: "room-A" },
+      },
+    ]);
+  });
+
+  it("syncs explicit fail_closed=true when Point & Chat privacyExclusions config is corrupted (P2-5)", async () => {
+    let corrupted = true;
+    let rules: PointChatPrivacyExclusion[] = [];
+    const putPayloads: unknown[] = [];
+
+    const bridge = new OpenKitchenBridge({
+      getPrivacyExclusions: () => rules,
+      isPrivacyExclusionsCorrupted: () => corrupted,
+      requestDaemon: async (method, reqPath, body) => {
+        if (
+          method === "PUT" &&
+          reqPath === "/open-kitchen/human-takeover/privacy-exclusions"
+        ) {
+          putPayloads.push(body);
+          return {
+            status: 200,
+            body: { ok: true, data: { count: 0, fail_closed: corrupted } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              daemon_instance_id: "ht-corrupt-1",
+              state_seq: 1,
+              sessions: [],
+              updated_at: "2026-12-26T14:00:00Z",
+            },
+          },
+        };
+      },
+    });
+
+    await bridge.getState();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(putPayloads).toEqual([{ exclusions: [], fail_closed: true }]);
+
+    // Once user saves a clean exclusion list and corruption clears, bridge
+    // re-syncs normal exclusions without fail_closed.
+    corrupted = false;
+    rules = [{ id: "r1", pattern: "com.corp.payroll", policy: "block_all" }];
+    expect(await bridge.syncPrivacyExclusions()).toBe(true);
+    expect(putPayloads).toEqual([
+      { exclusions: [], fail_closed: true },
+      {
+        exclusions: [
+          { id: "r1", pattern: "com.corp.payroll", policy: "block_all" },
+        ],
+      },
+    ]);
+  });
+
   it("rejects stop_control without pauseId at IPC unless reason is listener_unavailable with faultStopToken (P1-09)", async () => {
     const sentPayloads: unknown[] = [];
     const bridge = new OpenKitchenBridge({

@@ -74,11 +74,15 @@ var (
 	takeoverSensitiveAppTokens = []string{
 		"com.1password",
 		"com.agilebits",
+		"onepassword",
 		"1password",
 		"com.bitwarden",
 		"bitwarden",
 		"org.keepassxc",
+		"org.keepassx",
 		"keepass",
+		"com.strongboxsafe",
+		"strongbox",
 		"com.dashlane",
 		"dashlane",
 		"com.lastpass",
@@ -89,20 +93,36 @@ var (
 		"com.apple.passwords",
 		"com.apple.securityagent",
 		"com.apple.coreauthui",
+		"com.apple.coreautha",
 		"com.apple.localauthentication",
 		"securityagent",
 		"coreauthui",
+		"coreautha",
+		"com.hicknhacksoftware.macpass",
+		"macpass",
+		"net.antelle.keeweb",
+		"keeweb",
 		"com.enpass",
 		"enpass",
 		"com.nordpass",
 		"nordpass",
+		"com.keepersecurity",
+		"keeper security",
+		"keeper password",
+		"keeper vault",
+		"com.protonpass",
+		"me.proton.pass",
 		"protonpass",
 		"proton pass",
 		"com.roboform",
 		"roboform",
 		"com.authy",
+		"com.twilio.authy",
 		"authy",
+		"com.yubico",
 		"yubico",
+		"seahorse",
+		"kwallet",
 		"ledger live",
 		"trezor",
 		"metamask",
@@ -111,16 +131,27 @@ var (
 	}
 
 	takeoverSensitiveAppExactNames = map[string]struct{}{
-		"passwords":     {},
-		"password":      {},
-		"keychain":      {},
-		"authenticator": {},
-		"wallet":        {},
+		"passwords":          {},
+		"password":           {},
+		"keychain":           {},
+		"authenticator":      {},
+		"wallet":             {},
+		"keeper":             {},
+		"\u5bc6\u7801":       {},
+		"\u94a5\u5319\u4e32": {},
+	}
+
+	// Matches password-manager, vault, and authenticator brand names inside
+	// browser window titles, URLs, element labels, or generated summaries.
+	takeoverSensitiveBrandPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(1password|onepassword|bitwarden|keepass(?:xc|x)?|strongbox|dashlane|lastpass|enpass|nordpass|proton\s*pass|roboform|macpass|keeweb|keeper\s+(?:security|password|vault)|keychain\s+access|authy|yubico|seahorse|kwallet(?:manager)?|ledger\s+live|trezor|metamask|phantom\s+wallet)\b`),
+		regexp.MustCompile("(\u94a5\u5319\u4e32\u8bbf\u95ee)"),
 	}
 
 	takeoverPrivateWindowPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(incognito|inprivate|private\s+browsing|private\s+window|tor\s+browser)\b`),
-		regexp.MustCompile("(\u65e0\u75d5|\u9690\u79c1\u6d4f\u89c8|\u9690\u79c1\u7a97\u53e3|\u65e0\u75d5\u6a21\u5f0f)"),
+		regexp.MustCompile(`(?i)(?:[\x{2014}\x{2013}-]\s*private(?:\s+window)?|\((?:private|private\s+window)\))\s*$`),
+		regexp.MustCompile("(\u65e0\u75d5|\u65e0\u75d5\u6d4f\u89c8|\u9690\u79c1\u6d4f\u89c8|\u9690\u79c1\u7a97\u53e3|\u65e0\u75d5\u6a21\u5f0f|\u79c1\u4eba\u6d4f\u89c8)"),
 	}
 
 	takeoverOTPPatterns = []*regexp.Regexp{
@@ -223,9 +254,17 @@ func EvaluateTakeoverSnapshotPrivacy(
 	if matchesPrivacyExclusionRules(snap.AppBundleID, snap.AppName, snap.WindowTitle, snap.BrowserURL, exclusions) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "privacy_shield_exclusion"}
 	}
+	if matchesAnyPattern(snap.WindowTitle, takeoverSensitiveBrandPatterns) ||
+		matchesAnyPattern(snap.BrowserURL, takeoverSensitiveBrandPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "sensitive_app"}
+	}
 	if matchesAnyPattern(snap.WindowTitle, takeoverPrivateWindowPatterns) ||
 		matchesAnyPattern(snap.BrowserURL, takeoverPrivateWindowPatterns) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "private_window"}
+	}
+	if matchesAnyPattern(snap.WindowTitle, takeoverSecureFieldLabelPatterns) ||
+		matchesAnyPattern(snap.BrowserURL, takeoverSecureFieldLabelPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "secure_field_label"}
 	}
 	if matchesAnyPattern(snap.WindowTitle, takeoverOTPPatterns) ||
 		matchesAnyPattern(snap.BrowserURL, takeoverOTPPatterns) {
@@ -245,6 +284,14 @@ func EvaluateTakeoverSnapshotPrivacy(
 		if el.IsSecure || isSecureAXRole(el.Role) {
 			return TakeoverPrivacyDecision{Sensitive: true, Reason: "secure_input_field"}
 		}
+		if matchesAnyPattern(el.Title, takeoverSensitiveBrandPatterns) ||
+			matchesAnyPattern(el.Label, takeoverSensitiveBrandPatterns) {
+			return TakeoverPrivacyDecision{Sensitive: true, Reason: "sensitive_app"}
+		}
+		if matchesAnyPattern(el.Title, takeoverPrivateWindowPatterns) ||
+			matchesAnyPattern(el.Label, takeoverPrivateWindowPatterns) {
+			return TakeoverPrivacyDecision{Sensitive: true, Reason: "private_window"}
+		}
 		if matchesAnyPattern(el.Title, takeoverSecureFieldLabelPatterns) ||
 			matchesAnyPattern(el.Label, takeoverSecureFieldLabelPatterns) {
 			return TakeoverPrivacyDecision{Sensitive: true, Reason: "secure_field_label"}
@@ -252,6 +299,10 @@ func EvaluateTakeoverSnapshotPrivacy(
 		if matchesAnyPattern(el.Title, takeoverOTPPatterns) ||
 			matchesAnyPattern(el.Label, takeoverOTPPatterns) {
 			return TakeoverPrivacyDecision{Sensitive: true, Reason: "otp_verification_element"}
+		}
+		if matchesAnyPattern(el.Title, takeoverPaymentBankingPatterns) ||
+			matchesAnyPattern(el.Label, takeoverPaymentBankingPatterns) {
+			return TakeoverPrivacyDecision{Sensitive: true, Reason: "payment_or_banking"}
 		}
 		if d := EvaluateTakeoverTextPrivacy(el.Title); d.Sensitive {
 			return d
@@ -298,6 +349,9 @@ func evaluateTakeoverSummaryTextPrivacy(text string) TakeoverPrivacyDecision {
 	if matchesAnyPattern(text, takeoverPaymentBankingPatterns) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "payment_or_banking"}
 	}
+	if matchesAnyPattern(text, takeoverSensitiveBrandPatterns) {
+		return TakeoverPrivacyDecision{Sensitive: true, Reason: "sensitive_app"}
+	}
 	if matchesAnyPattern(text, takeoverPrivateWindowPatterns) {
 		return TakeoverPrivacyDecision{Sensitive: true, Reason: "private_window"}
 	}
@@ -318,10 +372,10 @@ func isSecureAXRole(role string) bool {
 }
 
 func isSensitiveAppIdentity(bundleID, appName string) bool {
-	candidates := []string{
-		strings.ToLower(strings.TrimSpace(bundleID)),
-		strings.ToLower(strings.TrimSpace(appName)),
-	}
+	rawBundle := strings.ToLower(strings.TrimSpace(bundleID))
+	rawName := strings.ToLower(strings.TrimSpace(appName))
+	baseName := strings.TrimSuffix(strings.TrimSuffix(rawName, ".app"), ".exe")
+	candidates := []string{rawBundle, rawName, baseName}
 	for _, c := range candidates {
 		if c == "" {
 			continue
@@ -359,6 +413,11 @@ func matchesPrivacyExclusionRules(bundleID, appName, windowTitle, browserURL str
 		pat := strings.ToLower(strings.TrimSpace(rule.Pattern))
 		if pat == "" {
 			continue
+		}
+		// Wildcard fail-closed rules match unconditionally, even if all target
+		// fields are empty.
+		if pat == "*" {
+			return true
 		}
 		// Any policy (block_all, no_screenshot, or unspecified) fails closed.
 		for _, f := range fields {
@@ -428,7 +487,7 @@ func matchesAnyPattern(text string, patterns []*regexp.Regexp) bool {
 }
 
 func containsValidPaymentCardNumber(text string) bool {
-	matches := takeoverPANPattern.FindAllString(text, 8)
+	matches := takeoverPANPattern.FindAllString(text, -1)
 	for _, m := range matches {
 		digits := make([]int, 0, 19)
 		for i := 0; i < len(m); i++ {

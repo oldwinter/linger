@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -539,4 +540,488 @@ func TestTakeoverWorkspaceDoesNotBorrowAnotherRoom(t *testing.T) {
 	if got != filepath.Join(m.cuaHintsBaseDir(), "shared") {
 		t.Fatalf("unexpected workspace: %s", got)
 	}
+}
+
+func TestTakeoverCapsule_P1_1_DefaultWiringTitleChangeThenLateSensitiveFreshObs(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var currentLive atomic.Value
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.acme.portal",
+		AppName:     "Acme Portal",
+		WindowTitle: "Analytics Dashboard",
+	})
+	restoreProbe := setTakeoverLiveForegroundProbeForTest(func(_ context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
+		v, ok := currentLive.Load().(uiruntime.TakeoverBoundarySnapshot)
+		return v, ok
+	})
+	defer restoreProbe()
+
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatalf("Manager New failed: %v", err)
+	}
+	defer m.Close()
+
+	ht := m.HumanTakeover()
+	op := &operation{manager: m, htOpID: "op-p1-1-wire"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  op.humanTakeoverOpID(),
+		RoomID:       "room-p1-1-wire",
+		AgentID:      "agent-p1-1-wire",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	u := &uiExecution{
+		manager:                   m,
+		humanTakeover:             ht,
+		humanTakeoverOp:           op,
+		takeoverHintsWorkspaceDir: wsDir,
+		goos:                      "darwin",
+	}
+
+	preArgs := json.RawMessage(`{"bundle_id":"com.acme.portal","app_name":"Acme Portal","window_title":"Analytics Dashboard"}`)
+	preResult := json.RawMessage(`{"text":"Window \"Analytics Dashboard\"\n[1] AXButton \"Refresh\" [enabled]"}`)
+	u.observeAppHint(context.Background(), preArgs, preResult)
+
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindPointer})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Title changes during takeover -> live merge drops cached Elements.
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.acme.portal",
+		AppName:     "Acme Portal",
+		WindowTitle: "Account Settings",
+	})
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Must NOT publish a bogus "In Acme Portal: dismissed Refresh" capsule.
+	if snap := ht.Snapshot(); snap.PendingCapsule != nil {
+		t.Fatalf("expected no premature dismissed capsule on live title-only change, got %+v", snap.PendingCapsule)
+	}
+
+	// Subsequent FreshObservation reveals a password field -> must trip privacy fuse.
+	postArgs := json.RawMessage(`{"bundle_id":"com.acme.portal","app_name":"Acme Portal","window_title":"Account Settings"}`)
+	postResult := json.RawMessage(`{"text":"Window \"Account Settings\"\n[2] AXSecureTextField \"Password\" [focused]"}`)
+	u.observeAppHint(context.Background(), postArgs, postResult)
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	finalSnap := ht.Snapshot()
+	if finalSnap.PendingCapsule != nil {
+		t.Fatalf("expected nil PendingCapsule after sensitive FreshObservation, got %+v", finalSnap.PendingCapsule)
+	}
+	if finalSnap.LastCapsuleOutcome == nil || !finalSnap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true, got %+v", finalSnap.LastCapsuleOutcome)
+	}
+	if ht.SensitiveSkippedCount() != 1 {
+		t.Fatalf("expected SensitiveSkippedCount=1, got %d", ht.SensitiveSkippedCount())
+	}
+}
+
+func TestTakeoverCapsule_P1_2_EmptyWindowTitleSameAppProbeFailsClosed(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var currentLive atomic.Value
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+	})
+	restoreProbe := setTakeoverLiveForegroundProbeForTest(func(_ context.Context) (uiruntime.TakeoverBoundarySnapshot, bool) {
+		v, ok := currentLive.Load().(uiruntime.TakeoverBoundarySnapshot)
+		return v, ok
+	})
+	defer restoreProbe()
+
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatalf("Manager New failed: %v", err)
+	}
+	defer m.Close()
+
+	ht := m.HumanTakeover()
+	op := &operation{manager: m, htOpID: "op-p1-2"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  op.humanTakeoverOpID(),
+		RoomID:       "room-p1-2",
+		AgentID:      "agent-p1-2",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	m.recordObservedTakeoverBoundary(op.humanTakeoverOpID(), uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "Analytics Dashboard",
+		Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Refresh"}},
+	})
+
+	// Same-app live probe returns empty WindowTitle (e.g. TCC denied / timeout / unreadable title).
+	currentLive.Store(uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: "com.google.chrome",
+		AppName:     "Google Chrome",
+		WindowTitle: "",
+	})
+	snapBoundary, err := m.captureTakeoverBoundarySnapshot(context.Background(), uiruntime.HumanTakeoverOperation{
+		OperationID: op.humanTakeoverOpID(),
+		RoomID:      "room-p1-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapBoundary.IsSecureFocused || snapBoundary.WindowTitle != "" || len(snapBoundary.Elements) != 0 {
+		t.Fatalf("expected fail-closed empty-title boundary (IsSecureFocused=true, empty title/elements), got %+v", snapBoundary)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snapBoundary, nil); !d.Sensitive {
+		t.Fatalf("expected EvaluateTakeoverSnapshotPrivacy Sensitive=true, got %+v", d)
+	}
+
+	// Verify full takeover cycle records SensitiveSkipped and increments SensitiveSkippedCount.
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	snap := ht.Snapshot()
+	if snap.PendingCapsule != nil {
+		t.Fatalf("expected nil PendingCapsule on empty-title live probe, got %+v", snap.PendingCapsule)
+	}
+	if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+	}
+	if ht.SensitiveSkippedCount() == 0 {
+		t.Fatalf("expected SensitiveSkippedCount > 0, got 0")
+	}
+
+	// Verify Windows foreground live probe populates WindowTitle from Win32 helper.
+	origFG := windowsForegroundWindow
+	origInspect := windowsInspectWindow
+	windowsForegroundWindow = func(context.Context) (int, int64, error) { return 4242, 9911, nil }
+	windowsInspectWindow = func(pid, hwnd int64) windowsWindowIdentity {
+		return windowsWindowIdentity{Exists: true, Visible: true, PID: pid, ExeBase: "msedge.exe"}
+	}
+	restoreWinTitle := setTakeoverWindowsWindowTitleForTest(func(hwnd int64) string {
+		if hwnd == 9911 {
+			return "Billing - InPrivate"
+		}
+		return ""
+	})
+	defer func() {
+		restoreWinTitle()
+		windowsForegroundWindow = origFG
+		windowsInspectWindow = origInspect
+	}()
+	winSnap, ok := probeWindowsForegroundBoundary(context.Background())
+	if !ok || winSnap.WindowTitle != "Billing - InPrivate" || winSnap.AppName != "msedge.exe" {
+		t.Fatalf("expected Windows live probe to capture title, got ok=%v snap=%+v", ok, winSnap)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&winSnap, nil); !d.Sensitive {
+		t.Fatalf("expected Windows InPrivate live probe to trip privacy fuse, got %+v", d)
+	}
+}
+
+func TestTakeoverCapsule_P2_1_WindowsAXTreeWindowHeaderParsed(t *testing.T) {
+	t.Parallel()
+	fixture := json.RawMessage(`{"text":"window_id=111477510 pid=4242\n- Window \"Save As\"\n  - [53] ComboBox \"File name:\""}`)
+	title, _, _, _ := extractWindowTitleFromToolCall(nil, fixture)
+	if title != "Save As" {
+		t.Fatalf("expected Windows AX tree WindowTitle=%q, got %q", "Save As", title)
+	}
+	rows, secure := parseObservedAXElementsFromResult(fixture)
+	if secure {
+		t.Fatalf("expected non-secure Windows Save As dialog")
+	}
+	if len(rows) != 1 || rows[0].Role != "ComboBox" || rows[0].Title != "File name:" {
+		t.Fatalf("expected ComboBox File name: control row without duplicating Window header, got %+v", rows)
+	}
+}
+
+func TestTakeoverCapsule_P2_4_RoomScopedHintsDoNotClearOtherRoomsOrDefault(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	opA := &operation{manager: m, htOpID: "op-room-a", cancel: func() {}}
+	opA.spec.ScopeID = "room-A"
+	opA.spec.WorkingDirectory = wsA
+	opB := &operation{manager: m, htOpID: "op-room-b", cancel: func() {}}
+	opB.spec.ScopeID = "room-B"
+	opB.spec.WorkingDirectory = wsB
+
+	m.mu.Lock()
+	m.operations[opA] = true
+	m.operations[opB] = true
+	m.mu.Unlock()
+
+	defaultDir := filepath.Join(m.cuaHintsBaseDir(), "default")
+	hintA, err := uiruntime.NewCUAHintsStore(wsA).Remember(uiruntime.CUAHintEntry{
+		AppBundleID: "com.acme.a", WindowTitlePattern: "A", ConciseHint: "Hint in room A",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hintB, err := uiruntime.NewCUAHintsStore(wsB).Remember(uiruntime.CUAHintEntry{
+		AppBundleID: "com.acme.b", WindowTitlePattern: "B", ConciseHint: "Hint in room B",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hintDefault, err := uiruntime.NewCUAHintsStore(defaultDir).Remember(uiruntime.CUAHintEntry{
+		AppBundleID: "com.acme.def", WindowTitlePattern: "Default", ConciseHint: "Hint in default",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.recordRememberedTakeoverHintsWorkspace("room-A", wsA)
+	m.recordRememberedTakeoverHintsWorkspace("room-B", wsB)
+
+	handler := m.OpenKitchenHTTPHandler()
+
+	// clear_all scoped to room-A must ONLY clear room-A, leaving room-B and default untouched.
+	clearAReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", strings.NewReader(`{"clear_all":true,"room_id":"room-A"}`))
+	clearARec := httptest.NewRecorder()
+	handler.ServeHTTP(clearARec, clearAReq)
+	if clearARec.Code != http.StatusOK {
+		t.Fatalf("expected 200 clearing room-A, got %d: %s", clearARec.Code, clearARec.Body.String())
+	}
+
+	remA, _ := uiruntime.NewCUAHintsStore(wsA).List()
+	remB, _ := uiruntime.NewCUAHintsStore(wsB).List()
+	remDef, _ := uiruntime.NewCUAHintsStore(defaultDir).List()
+	if len(remA) != 0 {
+		t.Fatalf("expected room-A hints cleared (was %s), got %+v", hintA.ID, remA)
+	}
+	if len(remB) != 1 || remB[0].ID != hintB.ID {
+		t.Fatalf("expected room-B hints preserved, got %+v", remB)
+	}
+	if len(remDef) != 1 || remDef[0].ID != hintDefault.ID {
+		t.Fatalf("expected default hints preserved, got %+v", remDef)
+	}
+
+	// clear_all for an unknown room_id with no active op must NOT fall back to
+	// default or global clear.
+	clearUnknownReq := httptest.NewRequest(http.MethodPost, "/open-kitchen/human-takeover/hints/delete", strings.NewReader(`{"clear_all":true,"room_id":"room-unknown"}`))
+	clearUnknownRec := httptest.NewRecorder()
+	handler.ServeHTTP(clearUnknownRec, clearUnknownReq)
+	if clearUnknownRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 no-op clearing unknown room, got %d: %s", clearUnknownRec.Code, clearUnknownRec.Body.String())
+	}
+	remB2, _ := uiruntime.NewCUAHintsStore(wsB).List()
+	remDef2, _ := uiruntime.NewCUAHintsStore(defaultDir).List()
+	if len(remB2) != 1 || len(remDef2) != 1 {
+		t.Fatalf("unknown room clear_all must not touch room-B (%d) or default (%d)", len(remB2), len(remDef2))
+	}
+
+	// GET ?room_id=room-B returns ONLY room-B's hints (even after opB ends).
+	m.mu.Lock()
+	delete(m.operations, opB)
+	m.mu.Unlock()
+	listBReq := httptest.NewRequest(http.MethodGet, "/open-kitchen/human-takeover/hints?room_id=room-B", nil)
+	listBRec := httptest.NewRecorder()
+	handler.ServeHTTP(listBRec, listBReq)
+	if listBRec.Code != http.StatusOK || !strings.Contains(listBRec.Body.String(), hintB.ID) || strings.Contains(listBRec.Body.String(), hintDefault.ID) {
+		t.Fatalf("expected GET ?room_id=room-B to return only room-B hints, got %d: %s", listBRec.Code, listBRec.Body.String())
+	}
+}
+
+func TestTakeoverCapsule_P2_5_HTTPPrivacyExclusionsFailClosed(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	var calls atomic.Int32
+	m, err := New(Options{
+		StateDirectory:       stateDir,
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+		HumanTakeoverBoundarySnapshotter: func(_ context.Context, _ uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error) {
+			if calls.Add(1)%2 == 1 {
+				return uiruntime.TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+				}, nil
+			}
+			return uiruntime.TakeoverBoundarySnapshot{
+				AppBundleID: "com.acme.bi",
+				AppName:     "BI Studio",
+				WindowTitle: "Report",
+				Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Last Month", State: "selected"}},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	handler := m.OpenKitchenHTTPHandler()
+	putCorrupt := httptest.NewRequest(http.MethodPut, "/open-kitchen/human-takeover/privacy-exclusions", strings.NewReader(`{"exclusions":[],"fail_closed":true}`))
+	recCorrupt := httptest.NewRecorder()
+	handler.ServeHTTP(recCorrupt, putCorrupt)
+	if recCorrupt.Code != http.StatusOK {
+		t.Fatalf("expected 200 on fail_closed PUT, got %d: %s", recCorrupt.Code, recCorrupt.Body.String())
+	}
+
+	ht := m.HumanTakeover()
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID:  "op-http-p2-5",
+		RoomID:       "room-http-p2-5",
+		AgentID:      "agent-http-p2-5",
+		WorkspaceDir: wsDir,
+	})
+	defer release()
+
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	snap := ht.Snapshot()
+	if snap.PendingCapsule != nil || snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+		t.Fatalf("expected fail_closed=true to block takeover capsule publication, got snap=%+v", snap)
+	}
+
+	// Clearing fail_closed restores normal operation.
+	putClean := httptest.NewRequest(http.MethodPut, "/open-kitchen/human-takeover/privacy-exclusions", strings.NewReader(`{"exclusions":[]}`))
+	recClean := httptest.NewRecorder()
+	handler.ServeHTTP(recClean, putClean)
+	if recClean.Code != http.StatusOK {
+		t.Fatalf("expected 200 on clean PUT, got %d: %s", recClean.Code, recClean.Body.String())
+	}
+	ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindPointer})
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	ht.ResumeNow()
+	if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	if ht.Snapshot().PendingCapsule == nil {
+		t.Fatalf("expected PendingCapsule once fail_closed is cleared")
+	}
+}
+
+func TestTakeoverCapsule_P2_6_LockScreenAndAirgapFailClosed(t *testing.T) {
+	runCase := func(t *testing.T, setup func() func()) {
+		t.Helper()
+		restore := setup()
+		defer restore()
+
+		stateDir := t.TempDir()
+		wsDir := t.TempDir()
+		var calls atomic.Int32
+		m, err := New(Options{
+			StateDirectory:       stateDir,
+			HumanTakeoverMonitor: noopTakeoverMonitor{},
+			HumanTakeoverBoundarySnapshotter: func(_ context.Context, _ uiruntime.HumanTakeoverOperation) (uiruntime.TakeoverBoundarySnapshot, error) {
+				if calls.Add(1)%2 == 1 {
+					return uiruntime.TakeoverBoundarySnapshot{
+						AppBundleID: "com.acme.bi",
+						AppName:     "BI Studio",
+						WindowTitle: "Report",
+						Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXButton", Title: "Gear"}},
+					}, nil
+				}
+				return uiruntime.TakeoverBoundarySnapshot{
+					AppBundleID: "com.acme.bi",
+					AppName:     "BI Studio",
+					WindowTitle: "Report",
+					Elements:    []uiruntime.TakeoverAXElementSummary{{Role: "AXMenuItem", Title: "Export", State: "selected"}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+
+		ht := m.HumanTakeover()
+		_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+			OperationID:  "op-p2-6",
+			RoomID:       "room-p2-6",
+			AgentID:      "agent-p2-6",
+			WorkspaceDir: wsDir,
+		})
+		defer release()
+
+		ht.HandleSignal(uiruntime.InputSignal{Kind: uiruntime.InputKindKeyboard})
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		ht.ResumeNow()
+		if err := ht.WaitCapsuleIdle(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := ht.Snapshot()
+		if snap.PendingCapsule != nil {
+			t.Fatalf("expected nil PendingCapsule, got %+v", snap.PendingCapsule)
+		}
+		if snap.LastCapsuleOutcome == nil || !snap.LastCapsuleOutcome.SensitiveSkipped {
+			t.Fatalf("expected SensitiveSkipped=true, got %+v", snap.LastCapsuleOutcome)
+		}
+		if ht.SensitiveSkippedCount() != 1 {
+			t.Fatalf("expected SensitiveSkippedCount=1, got %d", ht.SensitiveSkippedCount())
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected snapshotter never to run while locked/airgap, calls=%d", calls.Load())
+		}
+	}
+
+	t.Run("lock_screen", func(t *testing.T) {
+		runCase(t, func() func() {
+			return setTakeoverDesktopReadyForTest(func() error {
+				return errors.New("desktop locked")
+			})
+		})
+	})
+
+	t.Run("airgap_flight_mode", func(t *testing.T) {
+		runCase(t, func() func() {
+			return setTakeoverAirgapEnabledForTest(func() bool {
+				return true
+			})
+		})
+	})
 }
