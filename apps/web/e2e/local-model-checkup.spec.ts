@@ -1147,6 +1147,46 @@ async function installStandaloneBaseTeamHubRoutes(
   });
 }
 
+const isLocalHost = (targetUrl: string, baseUrl: string) =>
+  /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
+    new URL(targetUrl, baseUrl).hostname,
+  );
+
+async function navigateAndAwaitEnterprise(
+  page: Page,
+  tenantId: string,
+  targetUrl: string,
+  {
+    includeStatus = false,
+    requirePolicy = false,
+    settleObservedRequests,
+  }: {
+    includeStatus?: boolean;
+    requirePolicy?: boolean;
+    settleObservedRequests: () => Promise<void>;
+  },
+  navigate: () => Promise<unknown>,
+) {
+  await settleObservedRequests();
+  const waitPath = (suffix: "status" | "security-policy") => {
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname ===
+          `/v0/tenants/${tenantId}/enterprise/${suffix}`,
+    );
+    responsePromise.catch(() => undefined);
+    return responsePromise;
+  };
+  const waits: Promise<unknown>[] = [];
+  if (includeStatus) waits.push(waitPath("status"));
+  if (requirePolicy || isLocalHost(targetUrl, page.url())) {
+    waits.push(waitPath("security-policy"));
+  }
+  await navigate();
+  await Promise.all(waits);
+}
+
 test.afterEach(async ({ request }) => {
   if (!STANDALONE_MODE) {
     await new RealStackHarnessClient(request).cleanup();
@@ -1163,7 +1203,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   await runWithModelErrorObservation(
     page,
     { drift: true },
-    async ({ addCleanup }) => {
+    async ({ addCleanup, settleObservedRequests }) => {
       let baseOrigin = "";
       let accountId = "acct_e2e_alice";
       let tenantId = "tenant_e2e_1";
@@ -1195,8 +1235,18 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         await page
           .getByLabel("Password", { exact: true })
           .fill("teamhub-dev-alice");
+        const initialPolicy = isLocalHost(page.url(), page.url())
+          ? page.waitForResponse(
+              (response) =>
+                response.request().method() === "GET" &&
+                new URL(response.url()).pathname ===
+                  `/v0/tenants/${tenantId}/enterprise/security-policy`,
+            )
+          : undefined;
+        initialPolicy?.catch(() => undefined);
         await page.getByRole("button", { name: "Log in", exact: true }).click();
         await expect(page).toHaveURL(/\/t\/[^/]+\//);
+        await initialPolicy;
 
         // An outstanding decision intentionally suppresses the ambient notice.
         const inbox = `/v0/tenants/${tenantId}/inbox/needs-you`;
@@ -1284,7 +1334,13 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           },
           { key: modeStorageKey, path: directRoomPath },
         );
-        await page.goto(url(directRoomPath));
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          url(directRoomPath),
+          { requirePolicy: true, settleObservedRequests },
+          () => page.goto(url(directRoomPath)),
+        );
 
         if (!STANDALONE_MODE) {
           await expect(
@@ -1325,7 +1381,13 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           { key: modeStorageKey },
         );
         const modelsPath = `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`;
-        await page.goto(url(modelsPath));
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          url(modelsPath),
+          { includeStatus: true, settleObservedRequests },
+          () => page.goto(url(modelsPath)),
+        );
 
         const strip = page.getByTestId("local-model-checkup-strip");
         await expect(strip).toBeVisible();
@@ -1349,11 +1411,25 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         ).toBeVisible();
 
         // Reload page and confirm snapshot + 48h collecting verification persist.
-        await page.reload();
-        await expect(
-          page.getByTestId("local-model-checkup-strip"),
-        ).toBeVisible();
-        await page.goto(url(`${modelsPath}&checkup=open`));
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          page.url(),
+          { includeStatus: true, settleObservedRequests },
+          async () => {
+            await page.reload();
+            await expect(
+              page.getByTestId("local-model-checkup-strip"),
+            ).toBeVisible();
+          },
+        );
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          url(`${modelsPath}&checkup=open`),
+          { includeStatus: true, settleObservedRequests },
+          () => page.goto(url(`${modelsPath}&checkup=open`)),
+        );
         await expect(
           page.getByTestId("checkup-verification-ledger"),
         ).toBeVisible();
@@ -1364,7 +1440,13 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
 
       await test.step("3. Simulated 48h regression -> one-click rollback hits 409 MANUAL_DRIFT_DETECTED -> resolve via skip_drifted_keys", async () => {
         state.phase = "regressed";
-        await page.reload();
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          page.url(),
+          { includeStatus: true, settleObservedRequests },
+          () => page.reload(),
+        );
 
         const strip = page.getByTestId("local-model-checkup-strip");
         await expect(strip).toBeVisible();
@@ -1399,10 +1481,15 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
       await test.step("4. External BYOK read-only engine (Ollama) shows copyable command and zero Apply CTA", async () => {
         state.phase = "external_readonly";
         state.engineKind = "ollama";
-        await page.goto(
-          url(
-            `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`,
-          ),
+        const ollamaModelsUrl = url(
+          `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}&tab=local`,
+        );
+        await navigateAndAwaitEnterprise(
+          page,
+          tenantId,
+          ollamaModelsUrl,
+          { includeStatus: true, settleObservedRequests },
+          () => page.goto(ollamaModelsUrl),
         );
 
         const strip = page.getByTestId("local-model-checkup-strip");
