@@ -689,7 +689,8 @@ export type TeamHubInvalidationResource =
   | "local-models"
   | "local-speech"
   | "local-tts"
-  | "sidebar-organization";
+  | "sidebar-organization"
+  | "ops-canvas";
 export interface TeamHubResourceInvalidation {
   id: string;
   resource: TeamHubInvalidationResource;

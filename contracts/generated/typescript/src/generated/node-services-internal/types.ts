@@ -75,6 +75,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/prompt-optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refine one unsent draft prompt on the owner's Computer without persistence or model call logging */
+    post: operations["invokePromptOptimize"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/model-calls": {
     parameters: {
       query?: never;
@@ -2425,6 +2442,29 @@ export interface components {
         local: boolean;
       }[];
     };
+    /** @enum {string} */
+    PromptOptimizeMode: "chat" | "herdr";
+    PromptOptimizeRouteCandidate: {
+      computer_id: string;
+      local_runtime_type: string;
+      runtime_model?: string;
+    };
+    PromptOptimizeInvocation: {
+      tenant_id: string;
+      owner_actor_id: string;
+      agent_id: string;
+      computer_id: string;
+      local_runtime_type?: string;
+      runtime_model?: string;
+      prompt: string;
+      mode?: components["schemas"]["PromptOptimizeMode"];
+      local_only: boolean;
+      preferred_routes?: components["schemas"]["PromptOptimizeRouteCandidate"][];
+    };
+    PromptOptimizeResponse: {
+      prompt: string;
+      model: string;
+    };
     LocalSkillScanCommandRequest: {
       request_id: components["schemas"]["Id"];
       scan_id: components["schemas"]["Id"];
@@ -4699,6 +4739,34 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["EphemeralChatCatalog"];
           "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  invokePromptOptimize: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PromptOptimizeInvocation"];
+      };
+    };
+    responses: {
+      /** @description Refined prompt text and resolved model identifier. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PromptOptimizeResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

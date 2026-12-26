@@ -94,6 +94,7 @@
     <string name="ondevice_mirror_label">模型下载源</string>
     <string name="ondevice_mirror_hf">Hugging Face 官方</string>
     <string name="ondevice_mirror_cn">国内镜像（hf-mirror）</string>
+    <string name="ondevice_mirror_modelscope">魔搭（ModelScope）</string>
     <string name="ondevice_import_btn">导入本地 .litertlm</string>
     <string name="ondevice_importing_btn">正在导入…</string>
     <string name="ondevice_tier_flagship_rec">推荐主力 · 12GB</string>
@@ -101,6 +102,8 @@
     <string name="ondevice_tier_lightweight">轻量均衡</string>
     <string name="ondevice_tier_flagship_google">旗舰主力 · 12GB</string>
     <string name="ondevice_tier_ultra_fast">极速联调</string>
+    <string name="ondevice_tier_vision_multimodal">视觉多模态</string>
+    <string name="ondevice_tier_coming_soon">二期 · 即将开放</string>
     <string name="ondevice_tier_imported">本地导入</string>
     <string name="ondevice_model_meta_fmt">%1$s · %2$s · 约需 %3$d MB 内存</string>
     <string name="ondevice_model_download_btn">下载</string>
@@ -170,4 +173,8 @@
     <string name="ondevice_toast_copied_cmd">Termux 命令已复制</string>
     <string name="ondevice_toast_copied_json">Pi models.json 已复制</string>
     <string name="ondevice_toast_settings_saved">本地服务配置已保存</string>
+    <string name="ondevice_download_notif_channel">端侧模型下载</string>
+    <string name="ondevice_download_notif_title">正在下载端侧模型</string>
+    <string name="ondevice_download_notif_preparing">正在准备下载…</string>
+    <string name="ondevice_download_notif_verifying">正在校验 SHA-256…</string>
 </resources>

@@ -7371,6 +7371,70 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     await capped.host.stop("quit");
   });
 
+  it.each([
+    { idleMs: 35, clockLeadMs: 0, error: /timed out/i },
+    { idleMs: 5_000, clockLeadMs: 1, error: /exceeded max duration/i },
+    { idleMs: 120, clockLeadMs: 0, error: /exceeded max duration/i },
+    { idleMs: 119, clockLeadMs: 1, error: /exceeded max duration/i },
+  ])(
+    "distinguishes shell idle timeout from the 120ms deadline (idle $idleMs ms, clock lead $clockLeadMs ms)",
+    async ({ idleMs, clockLeadMs, error }) => {
+      const payload = Buffer.alloc(4_096, 0x71);
+      const feed = signedPayloadRelease("0.17.0", payload);
+      let onStall!: () => void;
+      const stalled = new Promise<void>((resolve) => {
+        onStall = resolve;
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        const { updater, host, downloads } = await setup(feed, {
+          downloadIdleTimeoutMs: idleMs,
+          downloadMaxDurationMs: 120,
+          downloadRetryCount: 0,
+          fetch: async (url) => {
+            if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+            // A wall-clock tick can shorten a rearmed timer by 1 ms without
+            // advancing the already scheduled deadline. Exercise both orders.
+            vi.setSystemTime(Date.now() + clockLeadMs);
+            return new Response(
+              new ReadableStream<Uint8Array>(
+                {
+                  start(controller) {
+                    controller.enqueue(payload.subarray(0, 1));
+                  },
+                  // No prefetch: the next read follows the first .part write.
+                  pull: onStall,
+                },
+                { highWaterMark: 0 },
+              ),
+            );
+          },
+        });
+        try {
+          const check = updater.check();
+          await stalled;
+          await vi.advanceTimersByTimeAsync(120);
+          await check;
+          expect(updater.state()).toMatchObject({
+            kind: "failed",
+            phase: "download",
+            errorKind: "network",
+            error: expect.stringMatching(error),
+            resumedBytes: 1,
+            attempts: 1,
+          });
+          expect(readFileSync(path.join(downloads, feed.partName))).toEqual(
+            payload.subarray(0, 1),
+          );
+        } finally {
+          await host.stop("quit");
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("aborts slow-drip 1-byte continuous shell downloads within maxDurationMs and preserves .part (P1-A)", async () => {
     const payload = Buffer.alloc(4_096, 0x71);
     const feed = signedPayloadRelease("0.17.0", payload);

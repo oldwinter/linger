@@ -46,9 +46,10 @@ const (
 )
 
 type tokenItem struct {
-	kind tokKind
-	text string
-	line int
+	kind       tokKind
+	text       string
+	line       int
+	quotedBody string // Ordinary string before unescaping, for Kotlin template detection.
 }
 
 // lexCLike tokenizes Swift or Kotlin source while stripping // and nested /* */
@@ -145,6 +146,7 @@ func lexCLike(src string, supportRawSwift bool) []tokenItem {
 		if ch == '"' {
 			startLine := line
 			i++
+			start := i
 			var sb strings.Builder
 			for i < n && src[i] != '"' {
 				if src[i] == '\n' {
@@ -167,10 +169,11 @@ func lexCLike(src string, supportRawSwift bool) []tokenItem {
 				sb.WriteByte(src[i])
 				i++
 			}
+			body := src[start:i]
 			if i < n && src[i] == '"' {
 				i++
 			}
-			out = append(out, tokenItem{kind: tokString, text: sb.String(), line: startLine})
+			out = append(out, tokenItem{kind: tokString, text: sb.String(), line: startLine, quotedBody: body})
 			continue
 		}
 

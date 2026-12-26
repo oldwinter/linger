@@ -706,6 +706,7 @@ func (s *ExternalGatewayService) BindOperation(spec *provider.OperationSpec) (fa
 		Proxy:       proxy,
 		Operation: localmodels.ExternalGatewayOperationSpec{
 			Activity:              activity,
+			TaskID:                strings.TrimSpace(spec.TaskID),
 			ShortAgentID:          shortAgentID,
 			ConversationSessionID: convSessionID,
 		},

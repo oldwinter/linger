@@ -214,6 +214,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer startDaemonGCTune()()
 	environment := initDaemonAirgap(computerconfig.ProcessEnvironment())
 	executable, err := os.Executable()
 	if err != nil {
@@ -1113,6 +1114,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	defer registerDaemonIdleMemorySweeper(localDaemon)()
 	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {

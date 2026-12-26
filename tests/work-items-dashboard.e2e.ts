@@ -93,7 +93,7 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
 
     // Clicking the board card title opens modal WorkItemPeek and closes WorkItemDetailDrawer.
     await screen
-      .getByRole("link", "Harden web E2E coverage", { exact: false })
+      .getByRole("link", "Harden web E2E coverage", { exact: true })
       .tap();
     const peekDialog = screen.getByRole("dialog");
     await expect(peekDialog).toBeVisible();

@@ -146,6 +146,33 @@ paths:
           $ref: ../components/common.yaml#/components/responses/Forbidden
         "503":
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+  /internal/v1/prompt-optimize:
+    post:
+      summary: Refine one unsent draft prompt on the owner's Computer without persistence or model call logging
+      operationId: invokePromptOptimize
+      security:
+        - agentManagementBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/prompt-optimize.yaml#/components/schemas/PromptOptimizeInvocation"
+      responses:
+        "200":
+          description: Refined prompt text and resolved model identifier.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/prompt-optimize.yaml#/components/schemas/PromptOptimizeResponse"
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
   /v1/model-calls:
     post:
       summary: Answer one stateless prompt on the owner's Agent Runtime

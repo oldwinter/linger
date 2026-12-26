@@ -79,6 +79,10 @@ import {
   EPHEMERAL_CHAT_PATH,
   ephemeralChat,
 } from "../../../ephemeral-chat-lingerx.js";
+import {
+  PROMPT_OPTIMIZE_PATH,
+  promptOptimize,
+} from "../../../prompt-optimize-lingerx.js";
 import { answerModelCall, readModelCallRequest } from "./model-call-http.js";
 import {
   registerVoiceLiveLlmRoute,
@@ -297,6 +301,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         "/internal/v1/local-mcp-relay/revoke",
         ACTIVITY_GROUP_SUMMARY_PATH,
         EPHEMERAL_CHAT_PATH,
+        PROMPT_OPTIMIZE_PATH,
         VOICE_LIVE_LLM_STREAM_PATH,
       ],
       fetch: (request) => app.fetch(request),
@@ -483,6 +488,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/local-mcp-relay/revoke", admissionGuard);
   app.use(ACTIVITY_GROUP_SUMMARY_PATH, admissionGuard);
   app.use(EPHEMERAL_CHAT_PATH, admissionGuard);
+  app.use(PROMPT_OPTIMIZE_PATH, admissionGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, admissionGuard);
   const agentLifecycle = new AgentLifecycleCoordinator();
   if (contextViewContent) {
@@ -543,6 +549,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   });
   app.use(ACTIVITY_GROUP_SUMMARY_PATH, bearerGuard);
   app.use(EPHEMERAL_CHAT_PATH, bearerGuard);
+  app.use(PROMPT_OPTIMIZE_PATH, bearerGuard);
   app.use(VOICE_LIVE_LLM_STREAM_PATH, bearerGuard);
 
   const localComputerHandlers = createLocalComputerRouteHandlers({
@@ -975,6 +982,22 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
         writeProtocolError(context, status, code, "Temporary chat unavailable"),
     );
   });
+  app.post(PROMPT_OPTIMIZE_PATH, async (context) => {
+    const input = await readJsonBody(context, 256 * 1024);
+    return promptOptimize(
+      computerTools,
+      input,
+      context.req.raw.signal,
+      (status, code) =>
+        writeProtocolError(
+          context,
+          status,
+          code,
+          "Prompt optimization unavailable",
+        ),
+    );
+  });
+  app.all(PROMPT_OPTIMIZE_PATH, (context) => methodNotAllowed(context, "POST"));
   const memoryTidyPath = "/v1/agents/:agentId/memory:tidy";
   app.post(memoryTidyPath, async (context: Context) => {
     const agentId = pathId(context, "agentId");

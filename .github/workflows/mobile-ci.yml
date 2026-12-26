@@ -119,6 +119,7 @@ jobs:
         run: |
           bash -n mobile/scripts/build-android-core.sh
           bash -n mobile/scripts/build-android-voice-pack.sh
+          bash -n mobile/scripts/build-android-infer-pack.sh
           bash -n mobile/scripts/check-hybrid-v2.sh
           bash mobile/scripts/check-hybrid-v2.sh --all-go
       - name: Populate full mobile Go module cache and prune stale build entries
@@ -366,6 +367,10 @@ jobs:
             --variant release \
             --abi arm64-v8a \
             --libs-dir app/build/intermediates/voice-pack-libs/arm64-v8a
+          # Package and verify the signed infer_pack_base_arm64 Split APK (pinned v0.1.0 native runtime).
+          bash ../scripts/build-android-infer-pack.sh \
+            --variant release \
+            --abi arm64-v8a
       - name: Verify slim release APK & Voice Pack Split APK (native libs, 16 KB zipalign, signature)
         run: |
           set -euo pipefail
@@ -386,6 +391,17 @@ jobs:
           bash mobile/scripts/check-hybrid-v2.sh --verify-voice-pack "$vp_apk" arm64-v8a
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$vp_apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$vp_apk"
+
+          ip_apks=(mobile/android/app/build/outputs/infer-pack/release/lingerx-android-infer-pack-base-arm64-v8a-*.apk)
+          if [ "${#ip_apks[@]}" -ne 1 ] || [ ! -f "${ip_apks[0]}" ]; then
+            echo "ERROR: expected exactly one Infer Pack Split APK, found ${#ip_apks[@]}" >&2
+            exit 1
+          fi
+          ip_apk="${ip_apks[0]}"
+          ls -lh "$ip_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-infer-pack "$ip_apk" arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$ip_apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$ip_apk"
 
   # Reports the top-level Android build/test check name from the parallel debug
   # and release jobs. When mobile paths changed, both must succeed; otherwise

@@ -222,9 +222,32 @@ describe("Airlock room feedback & receipts", () => {
     expect(onSendOriginal).toHaveBeenCalledTimes(1);
   });
 
-  it("handles in-flight seamless resume vs timed-out auto-resume in RoomAirlockDecisionBanner", async () => {
-    const submitDecision = vi.fn().mockResolvedValue(undefined);
-    const onAutoResume = vi.fn().mockResolvedValue(undefined);
+  it("handles in-flight seamless resume vs verified timed-out auto-resume in RoomAirlockDecisionBanner", async () => {
+    const submitDecision = vi
+      .fn()
+      .mockResolvedValueOnce({
+        decision_id: "dec_live_1",
+        choice: "pseudonymize_and_send",
+        in_flight: true,
+        room_id: "room_1",
+        run_id: "run_live_1",
+        session_id: "sess_1",
+        origin_verified: true,
+        auto_resume_allowed: false,
+        auto_resume_reason: "in_flight_resumed_directly",
+      })
+      .mockResolvedValueOnce({
+        decision_id: "dec_late_2",
+        choice: "pseudonymize_and_send",
+        in_flight: false,
+        room_id: "room_1",
+        run_id: "run_late_2",
+        session_id: "sess_1",
+        origin_verified: true,
+        auto_resume_allowed: true,
+        auto_resume_reason: "verified_origin",
+      });
+    const onAutoResume = vi.fn().mockResolvedValue({ resumed: true });
     const client: PrivacyRouterClient = {
       getOverview: vi.fn(),
       updatePrivacyPolicy: vi.fn(),
@@ -237,6 +260,9 @@ describe("Airlock room feedback & receipts", () => {
     const inFlightDecision: PendingAirlockDecision = {
       decision_id: "dec_live_1",
       session_id: "sess_1",
+      room_id: "room_1",
+      run_id: "run_live_1",
+      origin_verified: true,
       endpoint: "/v1/messages",
       reason: "blocked_category:PRIVATE_KEY",
       entity_counts: { PRIVATE_KEY: 1 },
@@ -247,6 +273,9 @@ describe("Airlock room feedback & receipts", () => {
     const timedOutDecision: PendingAirlockDecision = {
       decision_id: "dec_late_2",
       session_id: "sess_1",
+      room_id: "room_1",
+      run_id: "run_late_2",
+      origin_verified: true,
       endpoint: "/v1/messages",
       reason: "blocked_category:PRIVATE_KEY",
       entity_counts: { PRIVATE_KEY: 1 },
@@ -260,6 +289,7 @@ describe("Airlock room feedback & receipts", () => {
         <RoomAirlockDecisionBanner
           client={client}
           computerId="comp_1"
+          currentRoomId="room_1"
           decisions={[inFlightDecision]}
           onAutoResume={onAutoResume}
           tenantId="tenant_1"
@@ -286,6 +316,7 @@ describe("Airlock room feedback & receipts", () => {
         <RoomAirlockDecisionBanner
           client={client}
           computerId="comp_1"
+          currentRoomId="room_1"
           decisions={[timedOutDecision]}
           onAutoResume={onAutoResume}
           tenantId="tenant_1"
@@ -306,7 +337,15 @@ describe("Airlock room feedback & receipts", () => {
       ),
     );
     await waitFor(() =>
-      expect(onAutoResume).toHaveBeenCalledWith(timedOutDecision),
+      expect(onAutoResume).toHaveBeenCalledWith(
+        timedOutDecision,
+        expect.objectContaining({
+          decision_id: "dec_late_2",
+          room_id: "room_1",
+          run_id: "run_late_2",
+          auto_resume_allowed: true,
+        }),
+      ),
     );
   });
 
@@ -348,14 +387,24 @@ describe("Airlock room feedback & receipts", () => {
 
   it("deduplicates same-tick double clicks and shows an error toast without unhandled rejection on 500 (#1455)", async () => {
     clearToasts();
-    let resolveFirst!: () => void;
+    let resolveFirst!: (value: {
+      readonly decision_id: string;
+      readonly choice: "pseudonymize_and_send";
+      readonly in_flight: boolean;
+      readonly room_id: string;
+      readonly run_id: string;
+      readonly session_id: string;
+      readonly origin_verified: boolean;
+      readonly auto_resume_allowed: boolean;
+      readonly auto_resume_reason: "verified_origin";
+    }) => void;
     const submitDecision = vi.fn().mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise((resolve) => {
           resolveFirst = resolve;
         }),
     );
-    const onAutoResume = vi.fn().mockResolvedValue(undefined);
+    const onAutoResume = vi.fn().mockResolvedValue({ resumed: true });
     const client: PrivacyRouterClient = {
       getOverview: vi.fn(),
       updatePrivacyPolicy: vi.fn(),
@@ -367,6 +416,9 @@ describe("Airlock room feedback & receipts", () => {
     const decision: PendingAirlockDecision = {
       decision_id: "dec_double_1",
       session_id: "sess_1",
+      room_id: "room_1",
+      run_id: "run_double_1",
+      origin_verified: true,
       endpoint: "/v1/messages",
       reason: "blocked_category:PRIVATE_KEY",
       entity_counts: { PRIVATE_KEY: 1 },
@@ -380,6 +432,7 @@ describe("Airlock room feedback & receipts", () => {
         <RoomAirlockDecisionBanner
           client={client}
           computerId="comp_1"
+          currentRoomId="room_1"
           decisions={[decision]}
           onAutoResume={onAutoResume}
           tenantId="tenant_1"
@@ -394,7 +447,17 @@ describe("Airlock room feedback & receipts", () => {
     fireEvent.click(approveBtn);
     await waitFor(() => expect(submitDecision).toHaveBeenCalledTimes(1));
 
-    resolveFirst();
+    resolveFirst({
+      decision_id: "dec_double_1",
+      choice: "pseudonymize_and_send",
+      in_flight: false,
+      room_id: "room_1",
+      run_id: "run_double_1",
+      session_id: "sess_1",
+      origin_verified: true,
+      auto_resume_allowed: true,
+      auto_resume_reason: "verified_origin",
+    });
     await waitFor(() => expect(onAutoResume).toHaveBeenCalledTimes(1));
 
     clearToasts();

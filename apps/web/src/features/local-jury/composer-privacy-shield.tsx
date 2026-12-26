@@ -81,6 +81,7 @@ import {
   resolvePrivacyChannelStatus,
   type PrivacyChannelStatus,
 } from "./privacy-channel";
+import { setRoomPrivacyChannelStatus } from "./room-privacy-channel-store";
 import {
   previewAirlockRedaction,
   type AirlockRedactionPreview,
@@ -718,6 +719,13 @@ export function ComposerPrivacyShield({
   useEffect(() => {
     onChannelSync?.(channel);
   }, [channel, onChannelSync]);
+
+  useEffect(() => {
+    setRoomPrivacyChannelStatus(roomId, channel);
+    return () => {
+      setRoomPrivacyChannelStatus(roomId, null);
+    };
+  }, [channel, roomId]);
 
   const recentSent = useRoomVolatileAirlockMessages(roomId);
 

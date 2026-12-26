@@ -72,6 +72,7 @@ const invalidationResources = {
   "local-speech": true,
   "local-tts": true,
   meetings: true,
+  "ops-canvas": true,
   room: true,
   "room-activity-summaries": true,
   "room-background-tasks": true,
