@@ -787,11 +787,17 @@ export function Act5SummaryStage({
         >
           <div className="lxw-metric-block">
             <div className="lxw-metric-eyebrow">{t(m.act5TopAgentShort)}</div>
-            <div className="lxw-metric-value lxw-sensitive">
+            <div
+              className="lxw-metric-value lxw-sensitive truncate"
+              title={privacy || !topAgent ? undefined : topAgentName}
+            >
               {topAgent ? (privacy ? t(m.redactedAgent) : topAgentName) : "—"}
             </div>
             {summary.crew.highlightRoom ? (
-              <div className="lxw-metric-label lxw-sensitive">
+              <div
+                className="lxw-metric-label lxw-sensitive truncate"
+                title={privacy ? undefined : highlightRoomTitle}
+              >
                 {t(m.act5TopRoomShort)}:{" "}
                 <strong>
                   {privacy ? t(m.redactedRoom) : highlightRoomTitle}
