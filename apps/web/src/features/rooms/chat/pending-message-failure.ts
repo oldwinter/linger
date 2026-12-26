@@ -1,6 +1,7 @@
 import type { Translate } from "@/i18n/language";
 
 import { composerMessages } from "./composer.messages";
+import type { PendingRoomMessage } from "./message-row";
 
 /**
  * Why this client could not finish a send. The Outbox stores the reason, never
@@ -23,6 +24,16 @@ export interface PendingMessageFailure {
   storageFull?: boolean;
   /** What the browser said about a storage failure; shown as it came. */
   detail?: string;
+}
+
+/** Draft restoration cannot reconstruct document or skill references. */
+export function canRestoreFailedDraft(message: PendingRoomMessage) {
+  return (
+    message.status === "failed" &&
+    !message.contextDocumentVersionIds?.length &&
+    !message.documentReferences?.length &&
+    !message.skillReferences?.length
+  );
 }
 
 /** The sentence for a failure; nothing for a reason this client does not know. */

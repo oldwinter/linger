@@ -113,6 +113,47 @@ describe("Room Message delivery identity", () => {
     expect(result.current.outgoing).toEqual([]);
   });
 
+  it("retries a reviewed interrupted row once with its original file and key", async () => {
+    const store = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const joined = "2026-12-24T10:00:00Z";
+    const initial = [{ actor_id: "me", joined_at: joined }];
+    const next = [...initial, { actor_id: "new", joined_at: joined }];
+    const original = {
+      ...persistedIntent(scope, "one", "Shared"),
+      attachmentInputs: [{ clientId: "file", file: new File(["a"], "a.txt") }],
+      expectedMembership: initial,
+      uploadAttempts: [2],
+    };
+    await store.put(original);
+    const send = vi.fn<RoomMessageSender["createMessage"]>().mockResolvedValue({
+      message: committedMessage(),
+      presentation: { attachments: [], mentions: [] },
+    });
+    const { result } = renderStoredDelivery(store, send);
+    await waitFor(() =>
+      expect(result.current.outgoing[0]?.status).toBe("unknown"),
+    );
+    const row = result.current.outgoing[0]!;
+    expect(row.error).toBeTruthy();
+    await act(async () => result.current.retryReviewed({ ...row }, next));
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => {
+      result.current.retryReviewed(row, next);
+      result.current.retryReviewed(row, next);
+    });
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        attachments: original.attachmentInputs,
+        expectedMembership: next,
+        idempotencyKey: original.idempotencyKey,
+        uploadAttempts: [2],
+      }),
+    );
+    await waitFor(() => expect(result.current.outgoing).toEqual([]));
+    expect(await store.list(scope)).toEqual([]);
+  });
+
   it("uses the saved upload attempt and honors another tab's pause before retry", async () => {
     const store = createMemoryRoomMessageOutbox();
     const original = {

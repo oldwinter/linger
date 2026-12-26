@@ -856,11 +856,21 @@ export function useRoomMessageDelivery({
     );
   }
 
-  function retryReviewed(current: OutgoingMessage, reviewedAudience: Audience) {
-    if (outgoingRef.current.includes(current)) {
-      void commitOutgoing(current, { reviewedAudience }).catch(() => undefined);
-    }
+  // The stored intents carry reasons; the sentences are made here, so they
+  // follow the language on screen.
+  const shownOutgoing = useMemo(
+    () => outgoing.map((intent) => withFailureText(intent, t)),
+    [outgoing, t],
+  );
+
+  function retryReviewed(row: OutgoingMessage, reviewedAudience: Audience) {
+    // Localized rows can be copies. Accept only the exact row shown for a
+    // still-current intent, never a replacement with the same client ID.
+    const intent = outgoing[shownOutgoing.indexOf(row)];
+    if (!intent || !outgoingRef.current.includes(intent)) return;
+    void commitOutgoing(intent, { reviewedAudience }).catch(() => undefined);
   }
+
   function retryMessage(clientId: string) {
     const current = outgoing.find((item) => item.clientId === clientId);
     if (!current) return;
@@ -1000,13 +1010,6 @@ export function useRoomMessageDelivery({
       });
     },
     [composition, roomId],
-  );
-
-  // The stored intents carry reasons; the sentences are made here, so they
-  // follow the language on screen.
-  const shownOutgoing = useMemo(
-    () => outgoing.map((intent) => withFailureText(intent, t)),
-    [outgoing, t],
   );
 
   return {

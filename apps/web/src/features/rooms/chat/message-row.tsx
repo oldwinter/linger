@@ -156,7 +156,10 @@ import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { settledCardNotice } from "../cards/settled-card-notice";
 import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import { SettledCardReceipt } from "../cards/card-receipt";
-import type { PendingMessageFailure } from "./pending-message-failure";
+import {
+  canRestoreFailedDraft,
+  type PendingMessageFailure,
+} from "./pending-message-failure";
 import { ReplyContext } from "./reply-context";
 import {
   canQuoteBlocks,
@@ -1956,11 +1959,8 @@ export function PendingMessageRow({
     ? message.mentions.filter(Boolean)
     : EMPTY_MESSAGE_MENTIONS;
   const canRestore =
-    message.status === "failed" &&
+    canRestoreFailedDraft(message) &&
     !attachments.length &&
-    !message.contextDocumentVersionIds?.length &&
-    !message.documentReferences?.length &&
-    !message.skillReferences?.length &&
     contextMessages.length <= 1;
   const uncertain = t(composerMessages.deliveryUnconfirmed);
   const actionHint =
