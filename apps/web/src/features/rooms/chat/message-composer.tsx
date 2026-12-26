@@ -617,6 +617,7 @@ function useMessageComposer(
     draft,
     enabled: focusSheetEnabled,
     getSelectionElement: getPromptOptimizeSelectionElement,
+    resolveReferences: draft.resolveReferences,
     roomId: promptOptimizeRoomId,
     runner: promptOptimizeRunner,
     tenantId: promptOptimizeTenantId,

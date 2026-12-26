@@ -20,7 +20,7 @@ import {
 } from "@/features/local-jury/room-privacy-channel-store";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhPromptShard from "@/i18n/locales/lingerx/prompt-optimize-lingerx.zh-CN.json";
 import type { RoomComposerDocumentReference } from "../../room-drafts";
 import {
@@ -28,10 +28,13 @@ import {
   type MessageComposerHandle,
   type MessageComposition,
 } from "../message-composer";
-import type {
-  MessageDocumentOption,
-  MessageSkillOption,
+import {
+  activeDocumentReferences,
+  activeSkillReferences,
+  type MessageDocumentOption,
+  type MessageSkillOption,
 } from "../message-composer-references";
+import { activeMessageMentions } from "../message-mentions";
 import {
   PROMPT_OPTIMIZE_MAX_CHARS,
   type PromptOptimizeRequest,
@@ -42,6 +45,7 @@ import { promptOptimizeMessages } from "./prompt-optimize-lingerx.messages";
 import {
   usePromptOptimize,
   type PromptOptimizeDraftTarget,
+  type PromptOptimizeResolvedReferences,
 } from "./use-prompt-optimize";
 
 function createDeferred<T>() {
@@ -287,6 +291,335 @@ describe("Alma A3 composer prompt optimization", () => {
     expect(screen.getByRole("textbox")).toHaveValue(body);
     expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("rejects actor identity downgrade in MessageComposer when prefix-colliding @Alex and @Alex Chen coexist", async () => {
+    const alexChen: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex Chen",
+      id: "agent-alex-chen",
+    };
+    const alexShort: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex",
+      id: "agent-alex",
+    };
+    const body = "@Alex Chen check @DesignSpec.md";
+    const documentReferences: RoomComposerDocumentReference[] = [
+      {
+        documentId: specDocument.documentId,
+        occurrence: 0,
+        token: "@DesignSpec.md",
+      },
+    ];
+    const onSend = vi.fn();
+
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={documentReferences}
+        initialMentions={[alexChen]}
+        initialValue={body}
+        mentionOptions={[alexChen, alexShort]}
+        onSend={onSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "@Alex Please review @DesignSpec.md",
+        })}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+
+    expect(screen.getByRole("textbox")).toHaveValue(body);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(getToastsSnapshot()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          message: translate(promptOptimizeMessages.failedToast),
+          tone: "neutral",
+        }),
+      ]),
+    );
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body,
+        documentReferences,
+        mentions: [alexChen],
+      }),
+    );
+  });
+
+  it("rejects disambiguated actor token, document occurrence/target, and skill target changes while allowing equivalent rewrites in MessageComposer", async () => {
+    const alexChen: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex Chen",
+      id: "agent-alex-chen",
+    };
+    const alexShort: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex",
+      id: "agent-alex",
+    };
+    const apiSpecDocument: MessageDocumentOption = {
+      documentId: "doc-api",
+      name: "ApiSpec.md",
+      tenantId: "tenant-1",
+      updatedAt: "2026-12-26T00:00:00Z",
+    };
+    const alexChenReviewSkill: MessageSkillOption = {
+      ...reviewSkill,
+      agent: alexChen,
+    };
+    const alexShortReviewSkill: MessageSkillOption = {
+      ...reviewSkill,
+      agent: alexShort,
+    };
+
+    // 1. Disambiguated colliding-name actor token downgraded to bare @Alex.
+    const alexMac: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex",
+      id: "agent-alex-mac",
+    };
+    const alexLinux: TeamHubActorRef = {
+      ...reviewerAgent,
+      display_name: "Alex",
+      id: "agent-alex-linux",
+    };
+    const disambiguatedBody = "@Alex (Mac) check @DesignSpec.md";
+    const disambiguatedSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={[
+          {
+            documentId: specDocument.documentId,
+            occurrence: 0,
+            token: "@DesignSpec.md",
+          },
+        ]}
+        initialMentions={[alexMac]}
+        initialMentionTokens={{ [alexMac.id]: "@Alex (Mac)" }}
+        initialValue={disambiguatedBody}
+        mentionOptions={[alexMac, alexLinux]}
+        onSend={disambiguatedSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "@Alex Please review @DesignSpec.md",
+        })}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+    expect(screen.getByRole("textbox")).toHaveValue(disambiguatedBody);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(disambiguatedSend).toHaveBeenCalledTimes(1));
+    expect(disambiguatedSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: disambiguatedBody,
+        mentions: [alexMac],
+        mentionTokens: { [alexMac.id]: "@Alex (Mac)" },
+      }),
+    );
+
+    // 2. Document occurrence shift (only second occurrence linked) is rejected.
+    cleanup();
+    clearToasts();
+    const docOccurrenceBody =
+      "Compare literal @DesignSpec.md with linked @DesignSpec.md";
+    const docOccurrenceRefs: RoomComposerDocumentReference[] = [
+      {
+        documentId: specDocument.documentId,
+        occurrence: 1,
+        token: "@DesignSpec.md",
+      },
+    ];
+    const docOccurrenceSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={docOccurrenceRefs}
+        initialValue={docOccurrenceBody}
+        onSend={docOccurrenceSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "Please review @DesignSpec.md.",
+        })}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+    expect(screen.getByRole("textbox")).toHaveValue(docOccurrenceBody);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(docOccurrenceSend).toHaveBeenCalledTimes(1));
+    expect(docOccurrenceSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: docOccurrenceBody,
+        documentReferences: docOccurrenceRefs,
+      }),
+    );
+
+    // 3. Swapping two distinct document targets is rejected.
+    cleanup();
+    clearToasts();
+    const twoDocBody = "@Alex Chen check @DesignSpec.md against @ApiSpec.md";
+    const twoDocRefs: RoomComposerDocumentReference[] = [
+      {
+        documentId: specDocument.documentId,
+        occurrence: 0,
+        token: "@DesignSpec.md",
+      },
+      {
+        documentId: apiSpecDocument.documentId,
+        occurrence: 0,
+        token: "@ApiSpec.md",
+      },
+    ];
+    const twoDocSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument, apiSpecDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={twoDocRefs}
+        initialMentions={[alexChen]}
+        initialValue={twoDocBody}
+        mentionOptions={[alexChen, alexShort]}
+        onSend={twoDocSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "@Alex Chen check @ApiSpec.md against @DesignSpec.md.",
+        })}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+    expect(screen.getByRole("textbox")).toHaveValue(twoDocBody);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(twoDocSend).toHaveBeenCalledTimes(1));
+    expect(twoDocSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: twoDocBody,
+        documentReferences: twoDocRefs,
+        mentions: [alexChen],
+      }),
+    );
+
+    // 4. Skill target shift (moving /review from @Alex Chen to @Alex) is rejected.
+    cleanup();
+    clearToasts();
+    const skillBody =
+      "@Alex Chen /review check @DesignSpec.md and notify @Alex";
+    const docRefs: RoomComposerDocumentReference[] = [
+      {
+        documentId: specDocument.documentId,
+        occurrence: 0,
+        token: "@DesignSpec.md",
+      },
+    ];
+    const skillRefs = [
+      {
+        manifestVersion: "1.0.0",
+        skillId: "skill-review",
+        target: alexChen.id,
+        token: "/review",
+      },
+    ];
+    const skillRejectSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={docRefs}
+        initialMentions={[alexChen, alexShort]}
+        initialSkillReferences={skillRefs}
+        initialValue={skillBody}
+        mentionOptions={[alexChen, alexShort]}
+        onSend={skillRejectSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: "@Alex Chen check @DesignSpec.md and notify @Alex /review.",
+        })}
+        skillOptions={[alexChenReviewSkill, alexShortReviewSkill]}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    });
+    expect(screen.getByRole("textbox")).toHaveValue(skillBody);
+    expect(screen.queryByTestId("composer-prompt-optimize-undo")).toBeNull();
+    expect(getToastsSnapshot()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          message: translate(promptOptimizeMessages.failedToast),
+          tone: "neutral",
+        }),
+      ]),
+    );
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(skillRejectSend).toHaveBeenCalledTimes(1));
+    expect(skillRejectSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: skillBody,
+        documentReferences: docRefs,
+        mentions: [alexChen, alexShort],
+        skillReferences: skillRefs,
+      }),
+    );
+
+    // 5. Valid rewrite preserving identical actor, document, and skill targets applies cleanly.
+    cleanup();
+    clearToasts();
+    const refinedSkillBody =
+      "@Alex Chen /review Please review @DesignSpec.md carefully and notify @Alex.";
+    const validSend = vi.fn();
+    renderComposer(
+      <MessageComposer
+        documentOptions={[specDocument]}
+        historyScope={defaultScope}
+        initialDocumentReferences={docRefs}
+        initialMentions={[alexChen, alexShort]}
+        initialSkillReferences={skillRefs}
+        initialValue={skillBody}
+        mentionOptions={[alexChen, alexShort]}
+        onSend={validSend}
+        promptOptimizeRunner={async () => ({
+          model: "mock",
+          prompt: refinedSkillBody,
+        })}
+        skillOptions={[alexChenReviewSkill, alexShortReviewSkill]}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("composer-prompt-optimize-button"));
+    await waitFor(() => {
+      expect(screen.getByRole("textbox")).toHaveValue(refinedSkillBody);
+    });
+    expect(screen.getByTestId("composer-prompt-optimize-undo")).toBeVisible();
+    fireEvent.click(screen.getByTestId("composer-send-button"));
+    await waitFor(() => expect(validSend).toHaveBeenCalledTimes(1));
+    expect(validSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: refinedSkillBody,
+        documentReferences: docRefs,
+        mentions: [alexChen, alexShort],
+        skillReferences: skillRefs,
+      }),
+    );
   });
 
   it("invalidates an outstanding refinement when an imperative clear is followed by identical text", async () => {
@@ -576,7 +909,7 @@ describe("Alma A3 composer prompt optimization", () => {
 
   it("clears undoSnapshot and prevents restoring Room A text/mentions/references when switching to Room B with matching draft text on the same composer instance", async () => {
     const sharedRefinedText =
-      "Shared refined wording present in both rooms after switch.";
+      "@Reviewer /review Shared refined wording present in both rooms @DesignSpec.md";
     const roomAOriginalDraft =
       "@Reviewer /review Room A secret draft @DesignSpec.md";
     const roomADocRefs: RoomComposerDocumentReference[] = [
@@ -606,6 +939,29 @@ describe("Alma A3 composer prompt optimization", () => {
       currentBody = next;
       bodyRef.current = next;
     });
+    const resolveReferences = vi.fn(
+      (nextBody: string): PromptOptimizeResolvedReferences => {
+        const selectedMentions = activeMessageMentions(
+          nextBody,
+          selectedMentionsRef.current,
+          selectedMentionTokensRef.current,
+        );
+        return {
+          documentReferences: activeDocumentReferences(
+            nextBody,
+            selectedDocumentsRef.current,
+          ),
+          selectedMentions,
+          skillReferences: activeSkillReferences(
+            nextBody,
+            selectedSkillsRef.current,
+            selectedMentions,
+            undefined,
+            selectedMentionTokensRef.current,
+          ),
+        };
+      },
+    );
 
     const makeDraft = (): PromptOptimizeDraftTarget => ({
       body: currentBody,
@@ -641,6 +997,7 @@ describe("Alma A3 composer prompt optimization", () => {
           disabled: false,
           draft: makeDraft(),
           enabled: true,
+          resolveReferences,
           roomId,
           runner,
           tenantId,
@@ -657,6 +1014,7 @@ describe("Alma A3 composer prompt optimization", () => {
       await Promise.resolve();
     });
     rerender({ roomId: "room-a", tenantId: "tenant-1" });
+    expect(resolveReferences).toHaveBeenCalledWith(sharedRefinedText);
     expect(currentBody).toBe(sharedRefinedText);
     expect(result.current.canUndo).toBe(true);
 
@@ -725,6 +1083,11 @@ describe("Alma A3 composer prompt optimization", () => {
             updateBody: inFlightUpdateBody,
           },
           enabled: true,
+          resolveReferences: () => ({
+            documentReferences: [],
+            selectedMentions: [],
+            skillReferences: [],
+          }),
           roomId,
           runner: slowRunner,
           tenantId: "tenant-1",

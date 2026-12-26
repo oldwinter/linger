@@ -37,9 +37,6 @@ export interface PromptOptimizeDraftTarget {
   readonly body: string;
   readonly bodyRef: RefObject<string>;
   readonly pendingCaretRef: MutableRefObject<number | null>;
-  readonly resolveReferences?: (
-    nextBody: string,
-  ) => PromptOptimizeResolvedReferences;
   readonly selectedDocumentsRef: MutableRefObject<
     RoomComposerDocumentReference[]
   >;
@@ -75,6 +72,9 @@ export interface UsePromptOptimizeInput {
   readonly enabled: boolean;
   readonly getSelectionElement?: () => HTMLTextAreaElement | null;
   readonly mode?: PromptOptimizeRequest["mode"];
+  readonly resolveReferences: (
+    nextBody: string,
+  ) => PromptOptimizeResolvedReferences;
   readonly roomId?: string;
   /** Optional runner override for isolated tests and visual stories. */
   readonly runner?: PromptOptimizeRunner;
@@ -111,6 +111,7 @@ export function usePromptOptimize({
   enabled,
   getSelectionElement,
   mode = "chat",
+  resolveReferences,
   roomId,
   runner,
   tenantId,
@@ -141,6 +142,7 @@ export function usePromptOptimize({
   const abortRef = useRef<AbortController | null>(null);
   const sentDraftRef = useRef<string | null>(null);
   const latestDraft = useRef(draft);
+  const latestResolveReferences = useRef(resolveReferences);
   const selection = useRef<{
     body: string;
     end: number;
@@ -149,6 +151,7 @@ export function usePromptOptimize({
   } | null>(null);
   useLayoutEffect(() => {
     latestDraft.current = draft;
+    latestResolveReferences.current = resolveReferences;
     const next = selection.current;
     if (!next || next.body !== draft.body) return;
     selection.current = null;
@@ -161,7 +164,7 @@ export function usePromptOptimize({
       editor.focus({ preventScroll: true });
     }
     editor.setSelectionRange(safeStart, safeEnd);
-  }, [draft, getSelectionElement]);
+  }, [draft, getSelectionElement, resolveReferences]);
 
   const canRun = Boolean(
     enabled && (runner || (runtime?.client.api && tenantId)),
@@ -357,42 +360,38 @@ export function usePromptOptimize({
         // Only the editor knows full actor names, disambiguated tokens,
         // document occurrences and which Agent each Skill belongs to.
         const current = latestDraft.current;
-        const resolved = current.resolveReferences?.(refined);
+        const resolved = latestResolveReferences.current(refined);
         const broadcasts = findEveryoneMentionMatches(sentDraft);
         const nextBroadcasts = findEveryoneMentionMatches(refined);
         const referencesMismatch =
-          resolved !== undefined &&
-          (resolved.selectedMentions.length !==
+          resolved.selectedMentions.length !==
             capturedSnapshot.mentions.length ||
-            resolved.selectedMentions.some(
-              (mention, index) =>
-                mention.id !== capturedSnapshot.mentions[index]?.id ||
-                mention.tenant_id !==
-                  capturedSnapshot.mentions[index]?.tenant_id,
-            ) ||
-            resolved.documentReferences.length !==
-              capturedSnapshot.documentReferences.length ||
-            resolved.documentReferences.some(
-              (ref, index) =>
-                ref.documentId !==
-                  capturedSnapshot.documentReferences[index]?.documentId ||
-                ref.token !==
-                  capturedSnapshot.documentReferences[index]?.token ||
-                (ref.occurrence ?? 0) !==
-                  (capturedSnapshot.documentReferences[index]?.occurrence ?? 0),
-            ) ||
-            resolved.skillReferences.length !==
-              capturedSnapshot.skillReferences.length ||
-            resolved.skillReferences.some(
-              (ref, index) =>
-                ref.target !==
-                  capturedSnapshot.skillReferences[index]?.target ||
-                ref.skillId !==
-                  capturedSnapshot.skillReferences[index]?.skillId ||
-                ref.manifestVersion !==
-                  capturedSnapshot.skillReferences[index]?.manifestVersion ||
-                ref.token !== capturedSnapshot.skillReferences[index]?.token,
-            ));
+          resolved.selectedMentions.some(
+            (mention, index) =>
+              mention.id !== capturedSnapshot.mentions[index]?.id ||
+              mention.tenant_id !== capturedSnapshot.mentions[index]?.tenant_id,
+          ) ||
+          resolved.documentReferences.length !==
+            capturedSnapshot.documentReferences.length ||
+          resolved.documentReferences.some(
+            (ref, index) =>
+              ref.documentId !==
+                capturedSnapshot.documentReferences[index]?.documentId ||
+              ref.token !== capturedSnapshot.documentReferences[index]?.token ||
+              (ref.occurrence ?? 0) !==
+                (capturedSnapshot.documentReferences[index]?.occurrence ?? 0),
+          ) ||
+          resolved.skillReferences.length !==
+            capturedSnapshot.skillReferences.length ||
+          resolved.skillReferences.some(
+            (ref, index) =>
+              ref.target !== capturedSnapshot.skillReferences[index]?.target ||
+              ref.skillId !==
+                capturedSnapshot.skillReferences[index]?.skillId ||
+              ref.manifestVersion !==
+                capturedSnapshot.skillReferences[index]?.manifestVersion ||
+              ref.token !== capturedSnapshot.skillReferences[index]?.token,
+          );
         if (
           referencesMismatch ||
           broadcasts.length !== nextBroadcasts.length ||
