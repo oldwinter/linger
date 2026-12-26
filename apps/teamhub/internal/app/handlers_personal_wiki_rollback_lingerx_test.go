@@ -63,7 +63,6 @@ func TestPersonalWikiDocumentVersionRollbackModel(t *testing.T) {
 }
 
 func TestWritePersonalWikiRollbackErrorResponses(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{}
 
 	cases := []struct {
@@ -156,7 +155,6 @@ func TestWritePersonalWikiRollbackErrorResponses(t *testing.T) {
 }
 
 func TestRollbackPersonalWikiDocumentVersionRejectsMissingExpectedVersion(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{}
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
