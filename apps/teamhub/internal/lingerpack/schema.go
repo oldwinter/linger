@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -236,6 +237,9 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 	if err := scanForbiddenJSONKeys(rootObj, "$"); err != nil {
 		return Pack{}, err
 	}
+	if err := validateJSONStructure(rootObj); err != nil {
+		return Pack{}, err
+	}
 
 	// Pass 2: strict typed decode rejecting any unknown field anywhere in tree.
 	var pack Pack
@@ -243,11 +247,6 @@ func ParseAndValidate(raw []byte) (Pack, error) {
 	strictDec.DisallowUnknownFields()
 	if err := strictDec.Decode(&pack); err != nil {
 		return Pack{}, fmt.Errorf("%w: %w", ErrInvalidPack, err)
-	}
-
-	// Ensure required root and nested fields match contracts/lingerpack/v1.schema.json.
-	if err := validateRequiredJSONStructure(rootObj); err != nil {
-		return Pack{}, err
 	}
 
 	if err := ValidatePack(pack); err != nil {
@@ -286,28 +285,42 @@ func sortedJSONKeys(object map[string]any) []string {
 	return keys
 }
 
-func validateRequiredJSONStructure(rootObj map[string]any) error {
-	for _, reqField := range []string{
+// Check names before struct decoding, which otherwise matches keys case-insensitively.
+func checkJSONFields(obj map[string]any, path string, kind error, required []string, optional ...string) error {
+	for _, key := range required {
+		if _, exists := obj[key]; !exists {
+			return fmt.Errorf("%w: %s missing required field %q", kind, path, key)
+		}
+	}
+	for _, key := range sortedJSONKeys(obj) {
+		if !slices.Contains(required, key) && !slices.Contains(optional, key) {
+			return fmt.Errorf("%w: %s unknown field %q", ErrInvalidPack, path, key)
+		}
+	}
+	return nil
+}
+
+func validateJSONStructure(rootObj map[string]any) error {
+	if err := checkJSONFields(rootObj, "$", ErrInvalidPack, []string{
 		"schema_version", "pack_id", "name", "description", "author_label",
 		"exported_at", "verification_seal", "persona", "fill_in_templates",
 		"skill_refs", "sample_checks",
-	} {
-		if _, exists := rootObj[reqField]; !exists {
-			return fmt.Errorf("%w: missing required field %q", ErrInvalidPack, reqField)
-		}
+	}, "rules_template"); err != nil {
+		return err
 	}
 	if seal, ok := rootObj["verification_seal"].(map[string]any); ok {
-		for _, k := range []string{"passed", "total", "redacted_fields_count", "zero_secrets_verified"} {
-			if _, exists := seal[k]; !exists {
-				return fmt.Errorf("%w: verification_seal missing required field %q", ErrInvalidPack, k)
-			}
+		if err := checkJSONFields(seal, "verification_seal", ErrInvalidPack,
+			[]string{"passed", "total", "redacted_fields_count", "zero_secrets_verified"}); err != nil {
+			return err
 		}
 	}
 	if persona, ok := rootObj["persona"].(map[string]any); ok {
-		for _, k := range []string{"display_name", "role_summary", "system_prompt"} {
-			if _, exists := persona[k]; !exists {
-				return fmt.Errorf("%w: persona missing required field %q", ErrInvalidPack, k)
-			}
+		if err := checkJSONFields(persona, "persona", ErrInvalidPack,
+			[]string{"display_name", "role_summary", "system_prompt"}, "avatar_key", "model_hint"); err != nil {
+			return err
+		}
+		if persona["avatar_key"] == "" {
+			return fmt.Errorf("%w: persona.avatar_key must be omitted or non-empty", ErrInvalidPack)
 		}
 	}
 	if tpls, ok := rootObj["fill_in_templates"].([]any); ok {
@@ -316,17 +329,12 @@ func validateRequiredJSONStructure(rootObj map[string]any) error {
 			if !ok {
 				return fmt.Errorf("%w: fill_in_templates[%d] must be an object", ErrInvalidFillInTemplate, i)
 			}
-			for _, k := range []string{"id", "title", "body"} {
-				if _, exists := m[k]; !exists {
-					return fmt.Errorf("%w: fill_in_templates[%d] missing required field %q", ErrInvalidFillInTemplate, i, k)
-				}
+			if err := checkJSONFields(m, fmt.Sprintf("fill_in_templates[%d]", i), ErrInvalidFillInTemplate,
+				[]string{"id", "title", "body"}, "icon"); err != nil {
+				return err
 			}
-			// Match v1.schema.json: icon may be omitted, but explicit empty string "" is rejected.
-			if rawIcon, present := m["icon"]; present {
-				iconStr, ok := rawIcon.(string)
-				if !ok || iconStr == "" {
-					return fmt.Errorf("%w: fill_in_templates[%d].icon must be omitted or a non-empty allowed icon", ErrInvalidFillInTemplate, i)
-				}
+			if m["icon"] == "" {
+				return fmt.Errorf("%w: fill_in_templates[%d].icon must be omitted or non-empty", ErrInvalidFillInTemplate, i)
 			}
 		}
 	}
@@ -336,25 +344,25 @@ func validateRequiredJSONStructure(rootObj map[string]any) error {
 			if !ok {
 				return fmt.Errorf("%w: skill_refs[%d] must be an object", ErrUnsafeSkillRef, i)
 			}
-			for _, k := range []string{"skill_slug", "required"} {
-				if _, exists := m[k]; !exists {
-					return fmt.Errorf("%w: skill_refs[%d] missing required field %q", ErrUnsafeSkillRef, i, k)
+			if err := checkJSONFields(m, fmt.Sprintf("skill_refs[%d]", i), ErrUnsafeSkillRef,
+				[]string{"skill_slug", "required"}, "semver_range", "sha256"); err != nil {
+				return err
+			}
+			for _, key := range []string{"semver_range", "sha256"} {
+				if m[key] == "" {
+					return fmt.Errorf("%w: skill_refs[%d].%s must be omitted or non-empty", ErrUnsafeSkillRef, i, key)
 				}
 			}
 		}
 	}
-	if rawRules, exists := rootObj["rules_template"]; exists && rawRules != nil {
-		m, ok := rawRules.(map[string]any)
-		if !ok {
-			return fmt.Errorf("%w: rules_template must be an object", ErrInvalidPack)
+	if m, ok := rootObj["rules_template"].(map[string]any); ok {
+		if err := checkJSONFields(m, "rules_template", ErrInvalidPack,
+			[]string{"enabled", "instructions"}, "debounce_sec", "move_to_processed", "airgap_only"); err != nil {
+			return err
 		}
-		for _, k := range []string{"enabled", "instructions"} {
-			if _, ok := m[k]; !ok {
-				return fmt.Errorf("%w: rules_template missing required field %q", ErrInvalidPack, k)
-			}
-		}
-		if rawDebounce, exists := m["debounce_sec"]; exists {
-			if n, ok := rawDebounce.(json.Number); ok && n == "0" {
+		if n, present := m["debounce_sec"].(json.Number); present {
+			seconds, err := n.Int64()
+			if err != nil || seconds < 1 || seconds > 300 {
 				return fmt.Errorf("%w: rules_template.debounce_sec must be 1..300", ErrInvalidPack)
 			}
 		}
@@ -365,10 +373,9 @@ func validateRequiredJSONStructure(rootObj map[string]any) error {
 			if !ok {
 				return fmt.Errorf("%w: sample_checks[%d] must be an object", ErrInvalidPack, i)
 			}
-			for _, k := range []string{"name", "input", "expected_contains"} {
-				if _, exists := m[k]; !exists {
-					return fmt.Errorf("%w: sample_checks[%d] missing required field %q", ErrInvalidPack, i, k)
-				}
+			if err := checkJSONFields(m, fmt.Sprintf("sample_checks[%d]", i), ErrInvalidPack,
+				[]string{"name", "input", "expected_contains"}, "forbidden_contains"); err != nil {
+				return err
 			}
 		}
 	}
@@ -423,7 +430,7 @@ func ValidatePack(pack Pack) error {
 	}
 
 	// VerificationSeal bounds.
-	if pack.VerificationSeal.Passed < 0 || pack.VerificationSeal.Total < 0 ||
+	if pack.VerificationSeal.Passed < 0 || pack.VerificationSeal.Total != len(pack.SampleChecks) ||
 		pack.VerificationSeal.Passed > pack.VerificationSeal.Total ||
 		pack.VerificationSeal.Total > MaxSampleChecks ||
 		pack.VerificationSeal.RedactedFieldsCount < 0 {
@@ -543,6 +550,9 @@ func ValidatePack(pack Pack) error {
 		seenCheckNames[chk.Name] = struct{}{}
 		if strings.TrimSpace(chk.Input) == "" || !utf8.ValidString(chk.Input) || len(chk.Input) > MaxSampleCheckInputBytes {
 			return fmt.Errorf("%w: sample_checks[%d].input out of bounds", ErrInvalidPack, i)
+		}
+		if chk.ExpectedContains == nil {
+			return fmt.Errorf("%w: sample_checks[%d].expected_contains must be a JSON array", ErrInvalidPack, i)
 		}
 		if len(chk.ExpectedContains) > MaxSampleCheckTerms {
 			return fmt.Errorf("%w: sample_checks[%d].expected_contains exceeds %d", ErrInvalidPack, i, MaxSampleCheckTerms)

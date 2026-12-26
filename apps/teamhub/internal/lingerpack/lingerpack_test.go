@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -593,42 +594,52 @@ func TestLingerPackDecodedScanBlocksJSONEscapesWindowsPathsAndConcurrentImport(t
 	})
 
 	t.Run("concurrent IdempotentImporter.Apply executes applyFn strictly once", func(t *testing.T) {
-		clean := baseValidJSON(`"Stay concise and accurate."`)
-		importer := NewIdempotentImporter()
-		var calls atomic.Int32
-		gate := make(chan struct{})
-		applyFn := func(_ context.Context, _ ImportPlan) (string, error) {
-			calls.Add(1)
-			<-gate
-			return "agent_concurrent_1", nil
-		}
-
-		const workers = 8
-		var wg sync.WaitGroup
-		outcomes := make([]ImportOutcome, workers)
-		errs := make([]error, workers)
-		for i := range workers {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				outcomes[idx], errs[idx] = importer.Apply(context.Background(), clean, ImportRequest{
-					OperationID: "op-concurrent-1",
-					Confirmed:   true,
-				}, applyFn)
-			}(i)
-		}
-		time.Sleep(25 * time.Millisecond)
-		close(gate)
-		wg.Wait()
-
-		if calls.Load() != 1 {
-			t.Fatalf("concurrent Apply ran applyFn %d times, want strictly 1", calls.Load())
-		}
-		for i := range workers {
-			if errs[i] != nil || outcomes[i].AssistantID != "agent_concurrent_1" {
-				t.Fatalf("worker %d failed: outcome=%+v err=%v", i, outcomes[i], errs[i])
+		synctest.Test(t, func(t *testing.T) {
+			clean := baseValidJSON(`"Stay concise and accurate."`)
+			importer := NewIdempotentImporter()
+			var calls, finished atomic.Int32
+			gate := make(chan struct{})
+			applyFn := func(_ context.Context, _ ImportPlan) (string, error) {
+				calls.Add(1)
+				<-gate
+				return "agent_concurrent_1", nil
 			}
-		}
+
+			const workers = 8
+			req := ImportRequest{OperationID: "op-concurrent-1", Confirmed: true}
+			outcomes := make([]ImportOutcome, workers)
+			errs := make([]error, workers)
+			for i := range workers {
+				go func() {
+					outcomes[i], errs[i] = importer.Apply(t.Context(), clean, req, applyFn)
+					finished.Add(1)
+				}()
+			}
+			// Wait until the leader and all seven retries are blocked.
+			synctest.Wait()
+			early := finished.Load()
+			close(gate)
+			synctest.Wait()
+			if early != 0 || finished.Load() != workers {
+				t.Fatalf("completed workers before and after installation: %d, %d", early, finished.Load())
+			}
+
+			if calls.Load() != 1 {
+				t.Fatalf("concurrent Apply ran applyFn %d times, want strictly 1", calls.Load())
+			}
+			replayed := 0
+			for i := range workers {
+				if outcomes[i].Replayed {
+					replayed++
+				}
+				if errs[i] != nil || outcomes[i].AssistantID != "agent_concurrent_1" {
+					t.Fatalf("worker %d failed: outcome=%+v err=%v", i, outcomes[i], errs[i])
+				}
+			}
+			if replayed != workers-1 {
+				t.Fatalf("got %d replays, want %d", replayed, workers-1)
+			}
+		})
 	})
 }
 
@@ -735,17 +746,26 @@ func TestLingerPackImporterHistoryUsesLRU(t *testing.T) {
 
 	importer := NewIdempotentImporter()
 	importer.maxHistory = 2
-	calls := 0
+	// Simulate a store that retains the operation binding independently of the LRU.
+	stored := make(map[string]ImportOutcome)
+	calls, writes := 0, 0
 	apply := func(_ context.Context, plan ImportPlan) (string, error) {
 		calls++
-		return plan.PackID + "-assistant", nil
+		if prev, ok := stored[plan.OperationID]; ok {
+			if prev.ContentSHA256 != plan.ContentSHA256 {
+				return "", ErrInvalidPack
+			}
+			return prev.AssistantID, nil
+		}
+		writes++
+		id := fmt.Sprintf("assistant-%d", writes)
+		stored[plan.OperationID] = ImportOutcome{ContentSHA256: plan.ContentSHA256, AssistantID: id}
+		return id, nil
 	}
 	applyOperation := func(operationID string) ImportOutcome {
 		t.Helper()
-		outcome, err := importer.Apply(context.Background(), result.JSONBytes, ImportRequest{
-			OperationID: operationID,
-			Confirmed:   true,
-		}, apply)
+		req := ImportRequest{OperationID: operationID, Confirmed: true}
+		outcome, err := importer.Apply(t.Context(), result.JSONBytes, req, apply)
 		if err != nil {
 			t.Fatalf("Apply(%s): %v", operationID, err)
 		}
@@ -753,18 +773,27 @@ func TestLingerPackImporterHistoryUsesLRU(t *testing.T) {
 	}
 
 	applyOperation("op-a")
-	applyOperation("op-b")
-	if !applyOperation("op-a").Replayed {
-		t.Fatal("expected op-a retry to replay")
+	firstB := applyOperation("op-b")
+	if !applyOperation("op-a").Replayed || calls != 2 {
+		t.Fatal("expected op-a retry to replay without calling the store")
 	}
 	applyOperation("op-c")
 	if !applyOperation("op-a").Replayed {
 		t.Fatal("expected recently used op-a to remain in LRU history")
 	}
-	if applyOperation("op-b").Replayed {
-		t.Fatal("expected least recently used op-b to be evicted")
+	if retry := applyOperation("op-b"); retry.Replayed || retry.AssistantID != firstB.AssistantID {
+		t.Fatalf("expected store lookup for evicted op-b, got %+v", retry)
 	}
-	if calls != 4 {
-		t.Fatalf("apply function calls=%d, want 4", calls)
+	if calls != 4 || writes != 3 {
+		t.Fatalf("got %d calls and %d writes, want 4 and 3", calls, writes)
+	}
+	importer = NewIdempotentImporter()
+	if retry := applyOperation("op-b"); retry.Replayed || retry.AssistantID != firstB.AssistantID || calls != 5 || writes != 3 {
+		t.Fatalf("fresh importer: %+v, %d calls and %d writes", retry, calls, writes)
+	}
+	changed := append(bytes.Clone(result.JSONBytes), '\n')
+	_, err = NewIdempotentImporter().Apply(t.Context(), changed, ImportRequest{OperationID: "op-b", Confirmed: true}, apply)
+	if !errors.Is(err, ErrInvalidPack) || calls != 6 || writes != 3 {
+		t.Fatalf("store digest mismatch: %v, %d calls and %d writes", err, calls, writes)
 	}
 }

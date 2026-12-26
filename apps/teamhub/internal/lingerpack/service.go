@@ -62,6 +62,9 @@ type ExportResult struct {
 // declarative LingerPack v1 blueprint. If runner is nil, sample checks are
 // counted as unrun (passed=0, total=len(sample_checks)) rather than faked green.
 func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (ExportResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ExportResult{}, err
+	}
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -109,6 +112,14 @@ func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (Exp
 	if err != nil {
 		return ExportResult{}, err
 	}
+	if err := ValidatePack(sanitized); err != nil {
+		return ExportResult{}, err
+	}
+	// Escaped strings and indentation count toward the serialized size limit.
+	encoded, err := encodeExport(sanitized)
+	if err != nil {
+		return ExportResult{}, err
+	}
 
 	// Run optional deterministic offline dry-run rehearsal (honest: never fakes
 	// passed > 0 when no runner is attached).
@@ -116,10 +127,13 @@ func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (Exp
 	passedCount := 0
 	if runner != nil {
 		for _, chk := range sanitized.SampleChecks {
-			if ctx.Err() != nil {
-				return ExportResult{}, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return ExportResult{}, err
 			}
 			outText, runErr := runner.RunSampleCheck(ctx, sanitized.Persona, chk)
+			if err := ctx.Err(); err != nil {
+				return ExportResult{}, err
+			}
 			outcome := evaluateSampleCheck(chk, outText, runErr)
 			if outcome.Passed {
 				passedCount++
@@ -127,14 +141,13 @@ func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (Exp
 			outcomes = append(outcomes, outcome)
 		}
 	}
-	sanitized.VerificationSeal.Passed = passedCount
-	sanitized.VerificationSeal.Total = len(sanitized.SampleChecks)
-
-	encoded, err := json.MarshalIndent(sanitized, "", "  ")
-	if err != nil {
-		return ExportResult{}, fmt.Errorf("marshal lingerpack: %w", err)
+	if passedCount > 0 {
+		sanitized.VerificationSeal.Passed = passedCount
+		encoded, err = encodeExport(sanitized)
+		if err != nil {
+			return ExportResult{}, err
+		}
 	}
-	encoded = append(encoded, '\n')
 
 	// Final fail-closed round-trip parse + schema validation.
 	validated, err := ParseAndValidate(encoded)
@@ -154,6 +167,18 @@ func Export(ctx context.Context, req ExportRequest, runner RehearsalRunner) (Exp
 		RedactionSummary: redactionSummary,
 		CheckOutcomes:    outcomes,
 	}, nil
+}
+
+func encodeExport(pack Pack) ([]byte, error) {
+	encoded, err := json.MarshalIndent(pack, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal lingerpack: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if len(encoded) > MaxPackBytes {
+		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrPackTooLarge, len(encoded), MaxPackBytes)
+	}
+	return encoded, nil
 }
 
 func evaluateSampleCheck(check SampleCheck, output string, err error) SampleCheckOutcome {
@@ -350,6 +375,9 @@ func renderDropRulesTemplateMarkdown(tpl RulesTemplate) string {
 }
 
 // ImportApplyFunc applies a verified ImportPlan into the caller's target store.
+// For durable replay, the store must bind the scoped OperationID to ContentSHA256
+// and commit the outcome atomically with all installation writes. A retry must
+// return that outcome for the same digest and reject a different digest.
 type ImportApplyFunc func(ctx context.Context, plan ImportPlan) (assistantID string, err error)
 
 // ImportOutcome describes the result of an idempotent pack import execution.
@@ -371,9 +399,8 @@ type inFlightImport struct {
 	err     error
 }
 
-// IdempotentImporter deduplicates confirmed imports by operation_id (including
-// concurrent in-flight retries) using a bounded LRU history so retries never
-// create duplicate assistants or leak unbounded memory.
+// IdempotentImporter coalesces in-flight retries and retains successful results
+// in a bounded, instance-local LRU. Use a separate instance per target scope.
 type IdempotentImporter struct {
 	mu           sync.Mutex
 	maxHistory   int
@@ -391,10 +418,9 @@ func NewIdempotentImporter() *IdempotentImporter {
 	}
 }
 
-// Apply prepares and applies a confirmed LingerPack import exactly once per
-// operation_id, synchronizing concurrent retries and returning the original
-// outcome with Replayed=true on retries for the same payload digest (failing
-// closed if the same operation_id is reused with a different pack payload).
+// Apply replays a matching in-flight or cached import and rejects a different
+// digest for the same retained operation ID. After eviction, failure, or restart,
+// applyFn can run again. Replayed describes reuse by this importer only.
 func (im *IdempotentImporter) Apply(ctx context.Context, raw []byte, req ImportRequest, applyFn ImportApplyFunc) (ImportOutcome, error) {
 	plan, err := PrepareImport(raw, req)
 	if err != nil {
