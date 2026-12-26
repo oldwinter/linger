@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +69,7 @@ type Lease struct {
 	AllowedRepos     []string
 	GlobalConfigPath string
 	AuthHeaderPath   string
+	LeaseDir         string
 	Release          func()
 }
 
@@ -77,6 +79,7 @@ type activeLease struct {
 	agentID       string
 	readOnlySweep bool
 	createdAt     time.Time
+	leaseDir      string
 	globalConfig  string
 	authHeader    string
 }
@@ -153,7 +156,6 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	var transportCloser interface{ CloseIdleConnections() }
 	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
 		transportCloser = closer
-		airgap.RegisterTransport(closer)
 	}
 
 	logger := opts.Logger
@@ -200,6 +202,9 @@ func NewProxy(opts ProxyOptions) (*Proxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen loopback git gateway: %w", err)
+	}
+	if transportCloser != nil {
+		airgap.RegisterTransport(transportCloser)
 	}
 	p.listener = ln
 	p.baseURL = "http://" + ln.Addr().String()
@@ -251,31 +256,23 @@ func (p *Proxy) MintLease(spec OperationLeaseSpec) (Lease, error) {
 		return Lease{}, fmt.Errorf("mint git gateway capability token: %w", err)
 	}
 	token := capabilityTokenPrefix + hex.EncodeToString(raw)
-	globalConfig, err := createLeaseFile("linger-git-config-", nil)
+	leaseDir, globalConfig, authHeader, err := createLeaseFiles(token)
 	if err != nil {
 		return Lease{}, fmt.Errorf("create git gateway config: %w", err)
-	}
-	authHeader, err := createLeaseFile("linger-git-auth-", []byte("Authorization: Bearer "+token+"\n"))
-	if err != nil {
-		_ = os.Remove(globalConfig)
-		return Lease{}, fmt.Errorf("create git gateway auth header: %w", err)
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		_ = os.Remove(globalConfig)
-		_ = os.Remove(authHeader)
+		_ = os.RemoveAll(leaseDir)
 		return Lease{}, ErrProxyClosed
 	}
 	if !p.policy.Enabled {
-		_ = os.Remove(globalConfig)
-		_ = os.Remove(authHeader)
+		_ = os.RemoveAll(leaseDir)
 		return Lease{}, ErrPolicyDisabled
 	}
 	if len(p.leases) >= maxActiveLeases {
-		_ = os.Remove(globalConfig)
-		_ = os.Remove(authHeader)
+		_ = os.RemoveAll(leaseDir)
 		return Lease{}, ErrLeaseLimitReached
 	}
 	p.leases[token] = activeLease{
@@ -284,6 +281,7 @@ func (p *Proxy) MintLease(spec OperationLeaseSpec) (Lease, error) {
 		agentID:       strings.TrimSpace(spec.AgentID),
 		readOnlySweep: spec.ReadOnlySweep,
 		createdAt:     time.Now().UTC(),
+		leaseDir:      leaseDir,
 		globalConfig:  globalConfig,
 		authHeader:    authHeader,
 	}
@@ -298,14 +296,14 @@ func (p *Proxy) MintLease(spec OperationLeaseSpec) (Lease, error) {
 		AllowedRepos:     allowedCopy,
 		GlobalConfigPath: globalConfig,
 		AuthHeaderPath:   authHeader,
+		LeaseDir:         leaseDir,
 		Release: func() {
 			once.Do(func() {
 				p.mu.Lock()
 				lease := p.leases[token]
 				delete(p.leases, token)
 				p.mu.Unlock()
-				_ = os.Remove(lease.globalConfig)
-				_ = os.Remove(lease.authHeader)
+				_ = os.RemoveAll(lease.leaseDir)
 			})
 		},
 	}, nil
@@ -340,8 +338,7 @@ func (p *Proxy) Close() error {
 	srv := p.server
 	p.mu.Unlock()
 	for _, lease := range leases {
-		_ = os.Remove(lease.globalConfig)
-		_ = os.Remove(lease.authHeader)
+		_ = os.RemoveAll(lease.leaseDir)
 	}
 	if p.client != nil {
 		p.client.CloseIdleConnections()
@@ -354,28 +351,37 @@ func (p *Proxy) Close() error {
 	return srv.Shutdown(ctx)
 }
 
-func createLeaseFile(prefix string, contents []byte) (string, error) {
-	f, err := os.CreateTemp("", prefix)
+func createLeaseFiles(token string) (leaseDir, globalConfig, authHeader string, err error) {
+	leaseDir, err = os.MkdirTemp("", "linger-gitgw-*")
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
-	name := f.Name()
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return "", err
+	cleanup := func(e error) (string, string, string, error) {
+		_ = os.RemoveAll(leaseDir)
+		return "", "", "", e
 	}
-	if _, err := f.Write(contents); err != nil {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return "", err
+	if err := os.Chmod(leaseDir, 0o700); err != nil {
+		return cleanup(err)
 	}
-	closeErr := f.Close()
-	if closeErr != nil {
-		_ = os.Remove(name)
-		return "", closeErr
+	gitConfigDir := filepath.Join(leaseDir, "gitconfig")
+	if err := os.Mkdir(gitConfigDir, 0o700); err != nil {
+		return cleanup(err)
 	}
-	return name, nil
+	globalConfig = filepath.Join(gitConfigDir, "config")
+	if err := os.WriteFile(globalConfig, nil, 0o600); err != nil {
+		return cleanup(err)
+	}
+	if err := os.Chmod(globalConfig, 0o600); err != nil {
+		return cleanup(err)
+	}
+	authHeader = filepath.Join(leaseDir, "auth-header")
+	if err := os.WriteFile(authHeader, []byte("Authorization: Bearer "+token+"\n"), 0o600); err != nil {
+		return cleanup(err)
+	}
+	if err := os.Chmod(authHeader, 0o600); err != nil {
+		return cleanup(err)
+	}
+	return leaseDir, globalConfig, authHeader, nil
 }
 
 func (p *Proxy) authenticateRequest(r *http.Request) (activeLease, Policy, bool) {
@@ -717,19 +723,21 @@ func (p *Proxy) forwardUpstream(
 	}
 
 	target := *upstreamBase
-	target.Path = strings.TrimSuffix(upstreamBase.Path, "/") + upstreamPath
-	// upstreamPath was validated from EscapedPath. Preserve its escapes when
-	// constructing the request URL so %20 and UTF-8 are not encoded twice.
-	target.RawPath = target.Path
-	if decoded, err := url.PathUnescape(target.Path); err == nil {
-		target.Path = decoded
-	} else {
-		target.RawPath = ""
-	}
-	if _, err := decodeSafePathSegments(target.Path); err != nil {
+	rawPath := strings.TrimSuffix(upstreamBase.Path, "/") + upstreamPath
+	// upstreamPath was validated from EscapedPath. Validate that escaped path
+	// once, then preserve its escapes while constructing the request URL so
+	// literal percent signs, spaces, and UTF-8 are not encoded twice.
+	if _, err := decodeSafePathSegments(rawPath); err != nil {
 		writeJSONError(w, http.StatusBadGateway, "upstream_request_error", "unsafe upstream request path")
 		return
 	}
+	decodedPath, err := url.PathUnescape(rawPath)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "upstream_request_error", "unsafe upstream request path")
+		return
+	}
+	target.Path = decodedPath
+	target.RawPath = rawPath
 	target.RawQuery = rawQuery
 	if airgap.Enabled() {
 		writeJSONError(w, http.StatusForbidden, "airgap_blocked", "air-gapped mode blocks the git gateway")

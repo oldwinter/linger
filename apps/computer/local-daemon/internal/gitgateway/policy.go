@@ -433,17 +433,43 @@ func decodeSafePathSegments(raw string) ([]string, error) {
 			continue
 		}
 		decoded, err := url.PathUnescape(segment)
-		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "\x00\r\n\\") {
+		if err != nil {
 			return nil, fmt.Errorf("unsafe path segment")
 		}
-		for _, sub := range strings.Split(decoded, "/") {
-			if sub == "" || sub == "." || sub == ".." {
+		if unsafeDecodedPath(decoded) {
+			return nil, fmt.Errorf("unsafe decoded path segment")
+		}
+		cur := decoded
+		for depth := 0; depth < 4 && strings.Contains(cur, "%"); depth++ {
+			next, unescapeErr := url.PathUnescape(cur)
+			if unescapeErr != nil || next == cur {
+				break
+			}
+			cur = next
+			if unsafeDecodedPath(cur) {
 				return nil, fmt.Errorf("unsafe decoded path segment")
 			}
 		}
-		parts = append(parts, decoded)
+		if strings.Contains(cur, "%") {
+			if next, unescapeErr := url.PathUnescape(cur); unescapeErr == nil && next != cur {
+				return nil, fmt.Errorf("overly encoded path segment")
+			}
+		}
+		parts = append(parts, cur)
 	}
 	return parts, nil
+}
+
+func unsafeDecodedPath(decoded string) bool {
+	if decoded == "" || strings.ContainsAny(decoded, "\x00\r\n\\") {
+		return true
+	}
+	for _, sub := range strings.Split(decoded, "/") {
+		if sub == "" || sub == "." || sub == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func isDigits(s string) bool {

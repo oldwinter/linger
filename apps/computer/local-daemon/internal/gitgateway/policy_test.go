@@ -13,6 +13,11 @@ func TestCheckAPIRouteRejectsEncodedDotDotTraversal(t *testing.T) {
 		"/repos/oldwinter/linger/branches/..%2F..%2Fpulls",
 		"/repos/oldwinter/linger/contents/%2e%2e%2fsecrets",
 		"/repos/oldwinter/linger/contents/%2F..%2Fpulls",
+		"/repos/oldwinter/linger/contents/..%252F..%252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252f..%252f..%252fother-repo%252fpulls",
+		"/repos/oldwinter/linger/contents/%252e%252e%252fsecrets",
+		"/repos/oldwinter/linger/contents/..%25252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252525252Fsecrets",
 	} {
 		if _, _, err := policy.CheckAPIRoute(http.MethodGet, raw, false); err == nil {
 			t.Fatalf("encoded traversal accepted: %s", raw)

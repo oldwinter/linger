@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/gitgateway"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
@@ -300,5 +303,63 @@ func TestMalformedGitGatewayBindingLeavesNeutralGitConfig(t *testing.T) {
 		if _, ok := env[key]; ok {
 			t.Fatalf("malformed binding retained %s", key)
 		}
+	}
+}
+
+func TestGitGatewayUsageGuidanceDocumentsLoopbackAuthFile(t *testing.T) {
+	got := appendGitGatewayUsageGuidance("inspect repository")
+	for _, want := range []string{
+		"$GITHUB_API_URL",
+		"curl -fsS -H \"@$LINGER_GIT_GATEWAY_AUTH_HEADER_FILE\"",
+		"GH_TOKEN and GITHUB_TOKEN are intentionally unavailable",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("gateway guidance missing %q: %q", want, got)
+		}
+	}
+}
+
+func TestGitGatewayEnvironmentAuthenticatesCurlWithHeaderFile(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skip("curl is unavailable")
+	}
+	const realPAT = "github_pat_curl_upstream_only"
+	var seenAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	proxy, err := gitgateway.NewProxy(gitgateway.ProxyOptions{
+		Policy:             gitgateway.Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             gitgateway.NewStaticPATSource(realPAT),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL,
+		GitUpstreamBaseURL: upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(gitgateway.OperationLeaseSpec{OperationID: "curl-auth-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	env := map[string]string{"PATH": os.Getenv("PATH")}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{
+		GitBaseURL: lease.GitBaseURL, APIBaseURL: lease.APIBaseURL,
+		CapabilityToken: lease.CapabilityToken, GlobalConfigPath: lease.GlobalConfigPath,
+		AuthHeaderPath: lease.AuthHeaderPath,
+	})
+	cmd := exec.Command(curl, "-fsS", "-H", "@"+env["LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"], env["GITHUB_API_URL"]+"/repos/oldwinter/linger/pulls")
+	cmd.Env = []string{"PATH=" + env["PATH"], "GITHUB_API_URL=" + env["GITHUB_API_URL"], "LINGER_GIT_GATEWAY_AUTH_HEADER_FILE=" + env["LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"], "NO_PROXY=" + env["NO_PROXY"], "no_proxy=" + env["no_proxy"]}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("curl gateway request failed: %v (%s)", err, output)
+	}
+	if seenAuth != "Bearer "+realPAT || strings.Contains(seenAuth, lease.CapabilityToken) {
+		t.Fatalf("upstream auth = %q", seenAuth)
 	}
 }

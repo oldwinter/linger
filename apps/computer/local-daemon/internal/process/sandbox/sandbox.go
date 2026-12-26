@@ -293,10 +293,8 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		".docker",
 		".netrc",
 		".git-credentials",
-		".gitconfig",
 		".codex",
 		filepath.Join(".config", "magpie"),
-		filepath.Join(".config", "git", "config"),
 		filepath.Join(".config", "git", "credentials"),
 		filepath.Join(".config", "gh", "hosts.yml"),
 		filepath.Join("Library", "Keychains"),
@@ -327,7 +325,6 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 	if xdgDir, ok := sanitizeSensitiveBaseDir(rawXDG); ok {
 		for _, rel := range []string{
 			filepath.Join("magpie"),
-			filepath.Join("git", "config"),
 			filepath.Join("git", "credentials"),
 			filepath.Join("gh", "hosts.yml"),
 		} {

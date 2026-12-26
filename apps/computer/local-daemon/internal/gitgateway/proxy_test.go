@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -447,21 +448,30 @@ func TestProxyPreservesEscapedSpaceAndUTF8Path(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Release()
-	req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+"/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	if escapedPath != "/api/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD" {
-		t.Fatalf("upstream escaped path = %q", escapedPath)
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{lease.APIBaseURL + "/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD", "/api/repos/oldwinter/linger/contents/dir%20name/%E4%B8%AD"},
+		{lease.APIBaseURL + "/repos/oldwinter/linger/contents/100%25.txt", "/api/repos/oldwinter/linger/contents/100%25.txt"},
+		{lease.APIBaseURL + "/repos/oldwinter/linger/compare/main...feat%2Fpassport", "/api/repos/oldwinter/linger/compare/main...feat%2Fpassport"},
+		{lease.APIBaseURL + "/repos/oldwinter/linger/branches/feat%2Fpassport", "/api/repos/oldwinter/linger/branches/feat%2Fpassport"},
+	} {
+		req, err := http.NewRequest(http.MethodGet, tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d", tc.path, resp.StatusCode)
+		}
+		if escapedPath != tc.want {
+			t.Fatalf("upstream escaped path = %q, want %q", escapedPath, tc.want)
+		}
 	}
 }
 
@@ -545,6 +555,11 @@ func TestProxyRejectsEncodedDotDotTraversalEndToEnd(t *testing.T) {
 		"/repos/oldwinter/linger/branches/..%2F..%2Fpulls",
 		"/repos/oldwinter/linger/contents/%2e%2e%2fsecrets",
 		"/repos/oldwinter/linger/contents/%2F..%2Fpulls",
+		"/repos/oldwinter/linger/contents/..%252F..%252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252f..%252f..%252fother-repo%252fpulls",
+		"/repos/oldwinter/linger/contents/%252e%252e%252fsecrets",
+		"/repos/oldwinter/linger/contents/..%25252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252525252Fsecrets",
 	} {
 		req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+suffix, nil)
 		if err != nil {
@@ -616,8 +631,21 @@ func TestGatewayAuthHeaderFileAuthenticatesLoopbackOnly(t *testing.T) {
 		t.Fatal("capability token leaked upstream")
 	}
 	configPath, authPath := lease.GlobalConfigPath, lease.AuthHeaderPath
+	leaseDir := lease.LeaseDir
+	if info, err := os.Stat(leaseDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("lease dir mode = %v, err=%v, want 0700", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(filepath.Dir(configPath)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("gitconfig dir mode = %v, err=%v, want 0700", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(configPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("global config mode = %v, err=%v, want 0600", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(authPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("auth header mode = %v, err=%v, want 0600", info.Mode().Perm(), err)
+	}
 	lease.Release()
-	for _, path := range []string{configPath, authPath} {
+	for _, path := range []string{leaseDir, configPath, authPath} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("lease file %q was not removed on release, err=%v", path, err)
 		}
@@ -654,6 +682,31 @@ func TestProxyCloseUnregistersAirgapTransport(t *testing.T) {
 	defer airgap.SetEnabled(false, "transport-test-cleanup", false)
 	if transport.closes.Load() != closed {
 		t.Fatalf("airgap toggling after Proxy.Close used deregistered transport: before=%d after=%d", closed, transport.closes.Load())
+	}
+}
+
+func TestProxyCloseRemovesActiveLeaseDirectory(t *testing.T) {
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource("fixture-token"),
+		Transport:          &trackingTransport{},
+		APIUpstreamBaseURL: "http://api.test",
+		GitUpstreamBaseURL: "http://git.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "close-cleanup-test"})
+	if err != nil {
+		_ = proxy.Close()
+		t.Fatal(err)
+	}
+	leaseDir := lease.LeaseDir
+	if err := proxy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(leaseDir); !os.IsNotExist(err) {
+		t.Fatalf("active lease directory survived Proxy.Close: %q, err=%v", leaseDir, err)
 	}
 }
 

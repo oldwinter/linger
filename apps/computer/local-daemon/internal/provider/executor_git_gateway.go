@@ -24,6 +24,7 @@ type GitGatewayBinding struct {
 	AllowedRepos     []string
 	GlobalConfigPath string
 	AuthHeaderPath   string
+	LeaseDir         string
 	Release          func()
 }
 
@@ -262,10 +263,28 @@ func buildOperationSandboxPolicy(
 	if sandboxHelper != "" {
 		helperArgs = []string{"sandbox-exec"}
 	}
+	deniedPaths := sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment)
+	if spec.GitGateway != nil {
+		// Gateway operations must not read host git config files. Credentials
+		// remain denied by DefaultSensitivePathsWithEnv for every operation,
+		// while these config files are denied only when the isolated gateway
+		// config is active so ordinary sandboxed Git remains usable.
+		for _, path := range gatewayHostGitConfigPaths(hostHome, spec.Environment) {
+			deniedPaths = appendUniqueSandboxPath(deniedPaths, path)
+		}
+		configPath := strings.TrimSpace(spec.GitGateway.GlobalConfigPath)
+		if configPath != "" && filepath.IsAbs(configPath) {
+			writablePaths = appendUniqueSandboxPath(writablePaths, filepath.Dir(configPath))
+		}
+		authPath := strings.TrimSpace(spec.GitGateway.AuthHeaderPath)
+		if authPath != "" && filepath.IsAbs(authPath) {
+			readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, authPath)
+		}
+	}
 	basePolicy := sandbox.Policy{
 		ReadOnlySweep: readOnlySweep, ReadOnlyPaths: readOnlyPaths,
 		ReadablePaths: appendContextReadablePaths(spec), WritablePaths: writablePaths,
-		DeniedPaths: sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment), AllowNetworkOutbound: true,
+		DeniedPaths: deniedPaths, AllowNetworkOutbound: true,
 	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
 	policy := &basePolicy
 	opts := sandbox.ApplyOptions{
@@ -276,4 +295,28 @@ func buildOperationSandboxPolicy(
 		Logger:             logger,
 	}
 	return policy, opts
+}
+
+func gatewayHostGitConfigPaths(hostHome string, env map[string]string) []string {
+	if strings.TrimSpace(hostHome) == "" || !filepath.IsAbs(hostHome) {
+		return nil
+	}
+	paths := []string{
+		filepath.Join(hostHome, ".gitconfig"),
+		filepath.Join(hostHome, ".config", "git", "config"),
+	}
+	if raw := strings.TrimSpace(lookupEnvCaseInsensitive(env, "XDG_CONFIG_HOME")); raw != "" && filepath.IsAbs(raw) {
+		cleaned := filepath.Clean(raw)
+		valid := cleaned != filepath.Dir(cleaned) && !strings.ContainsAny(cleaned, "\x00\r\n")
+		for _, segment := range strings.Split(filepath.ToSlash(cleaned), "/") {
+			if segment == ".." {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			paths = append(paths, filepath.Join(cleaned, "git", "config"))
+		}
+	}
+	return paths
 }

@@ -137,6 +137,7 @@ func (s *GitGatewayService) BindOperation(operationID, agentID string, readOnlyS
 		AllowedRepos:     lease.AllowedRepos,
 		GlobalConfigPath: lease.GlobalConfigPath,
 		AuthHeaderPath:   lease.AuthHeaderPath,
+		LeaseDir:         lease.LeaseDir,
 		Release:          lease.Release,
 	}, nil
 }

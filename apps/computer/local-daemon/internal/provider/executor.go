@@ -1440,6 +1440,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		prompt := spec.Prompt
+		if spec.GitGateway != nil && spec.Provider != "dsh" {
+			prompt = appendGitGatewayUsageGuidance(prompt)
+		}
 		if spec.PreviousSession != nil && spec.ResumeSessionID == "" && spec.OperationKind == "run.start" {
 			exportCtx, cancelExport := context.WithTimeout(executionCtx, previousContextExportTimeout)
 			relPath, exported := exportPreviousContext(exportCtx, e.RuntimeHomeRoot, spec)
@@ -1794,6 +1797,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		finish(result)
 	}()
 	return execution, nil
+}
+
+func appendGitGatewayUsageGuidance(prompt string) string {
+	const guidance = "\n\nThe scoped GitHub API gateway is available at $GITHUB_API_URL. For API requests, use: curl -fsS -H \"@$LINGER_GIT_GATEWAY_AUTH_HEADER_FILE\" \"$GITHUB_API_URL/repos/<owner>/<repo>\". GH_TOKEN and GITHUB_TOKEN are intentionally unavailable."
+	return strings.TrimRight(prompt, "\n") + guidance
 }
 
 func thinkingTitle(title string) string {
