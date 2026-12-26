@@ -29,29 +29,49 @@ func TestDocumentErrorOnlySuppressesCanceledRequest(t *testing.T) {
 
 func testCanceledRequestErrorBoundary(t *testing.T, handle func(*App, *gin.Context, error)) {
 	t.Helper()
+	streamResetCause := errors.New("stream reset by phone")
+	customDeadlineCause := errors.New("request deadline cause")
 	for _, tc := range []struct {
 		name               string
 		canceled, deadline bool
+		cause              error
 		err                error
 		quiet              bool
 	}{
-		{"canceled", true, false, context.Canceled, true},
-		{"wrapped", true, false, fmt.Errorf("query: %w", context.Canceled), true},
-		{"joined cancellations", true, false, errors.Join(context.Canceled, context.Canceled), true},
-		{"dependency canceled while request live", false, false, context.Canceled, false},
-		{"deadline", false, true, context.DeadlineExceeded, false},
-		{"mixed failure", true, false, errors.Join(context.Canceled, errors.New("database unavailable")), false},
+		{"canceled", true, false, nil, context.Canceled, true},
+		{"wrapped", true, false, nil, fmt.Errorf("query: %w", context.Canceled), true},
+		{"joined cancellations", true, false, nil, errors.Join(context.Canceled, context.Canceled), true},
+		{"WithCancelCause sentinel", true, false, streamResetCause, fmt.Errorf("probe: %w", streamResetCause), true},
+		{"WithCancelCause mixed failure", true, false, streamResetCause, errors.Join(streamResetCause, errors.New("database unavailable")), false},
+		{"dependency canceled while request live", false, false, nil, context.Canceled, false},
+		{"custom sentinel while request live", false, false, nil, streamResetCause, false},
+		{"deadline", false, true, nil, context.DeadlineExceeded, false},
+		{"WithTimeoutCause custom sentinel", false, true, customDeadlineCause, fmt.Errorf("probe: %w", customDeadlineCause), false},
+		{"mixed failure", true, false, nil, errors.Join(context.Canceled, errors.New("database unavailable")), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			ctx := t.Context()
 			if tc.canceled {
-				cancel()
+				if tc.cause != nil {
+					var cancel context.CancelCauseFunc
+					ctx, cancel = context.WithCancelCause(ctx)
+					cancel(tc.cause)
+				} else {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
 			}
 			if tc.deadline {
-				var stop context.CancelFunc
-				ctx, stop = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-				defer stop()
+				if tc.cause != nil {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeoutCause(t.Context(), -time.Second, tc.cause)
+					defer stop()
+				} else {
+					var stop context.CancelFunc
+					ctx, stop = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+					defer stop()
+				}
 			}
 			var logs bytes.Buffer
 			a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}

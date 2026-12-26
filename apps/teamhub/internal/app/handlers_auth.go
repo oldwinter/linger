@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -261,7 +260,7 @@ func (a *App) internalError(c *gin.Context, action string, err error) {
 	requestID, _ := c.Get("request_id")
 	// A client disconnect is expected only if the request itself was canceled
 	// and every error cause is cancellation. Keep mixed failures visible.
-	if c.Request.Context().Err() == context.Canceled && onlyRuntimeCancellation(err) {
+	if c.Request != nil && isRequestCanceledError(c.Request.Context(), err) {
 		a.logger.Info(action, "request_id", requestID, "outcome", "request_canceled")
 		c.Set("request_canceled", true)
 		c.Abort()

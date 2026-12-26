@@ -229,10 +229,15 @@ func (a *App) sampleSystemTelemetryView(ctx context.Context, computer agentrunti
 }
 
 func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err error) {
+	var reqCtx context.Context
+	if c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
 	// A client disconnect is expected only if the HTTP request itself was
-	// canceled and every error cause is cancellation. Keep upstream/internal
-	// cancellations on live requests and mixed failures visible.
-	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) && onlyRuntimeCancellation(err) {
+	// canceled and every error cause is cancellation (including WithCancelCause
+	// causes such as mobilegateway stream resets). Keep upstream/internal
+	// cancellations on live requests, deadlines, and mixed failures visible.
+	if isRequestCanceledError(reqCtx, err) {
 		a.log().Info("system_telemetry.canceled",
 			"request_id", c.GetString("request_id"),
 			"computer_id", computerID,
@@ -243,7 +248,7 @@ func (a *App) writeSystemTelemetryFailure(c *gin.Context, computerID string, err
 	}
 	var refusal *roomagent.SystemTelemetryError
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) || isRequestDeadlineError(reqCtx, err):
 		a.log().Warn("system_telemetry.timeout", "computer_id", computerID)
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeTimeout)
 	case errors.As(err, &refusal):

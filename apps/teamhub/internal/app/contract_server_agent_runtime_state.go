@@ -806,7 +806,7 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 	}
 	// A canceled dependency on a live request (or a joined real failure) is
 	// still a fault. Only a request cancellation with no other cause is expected.
-	if c.Request.Context().Err() == context.Canceled && onlyRuntimeCancellation(err) {
+	if c.Request != nil && isRequestCanceledError(c.Request.Context(), err) {
 		if a.logger != nil {
 			a.logger.Info(operation, "request_id", c.GetString("request_id"),
 				"outcome", "request_canceled", "request_context", "canceled")
@@ -863,24 +863,84 @@ func (a *App) writeAgentRuntimeStateError(c *gin.Context, operation string, err 
 	return true
 }
 
-// Walk joined errors as well as wrappers so cancellation cannot hide a fault.
-func onlyRuntimeCancellation(err error) bool {
+// isRequestCanceledError reports whether err is solely caused by cancellation
+// of the HTTP request context, including context.WithCancelCause causes such as
+// mobilegateway stream resets propagated by net/http Transport.RoundTrip.
+// Deadlines, live requests, and mixed failures always return false.
+func isRequestCanceledError(reqCtx context.Context, err error) bool {
+	if reqCtx == nil || err == nil || !errors.Is(reqCtx.Err(), context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	cause := context.Cause(reqCtx)
+	if errors.Is(cause, context.DeadlineExceeded) {
+		cause = nil
+	}
+	return onlyMatchingError(err, context.Canceled, cause)
+}
+
+// isRequestDeadlineError reports whether err is solely caused by the HTTP
+// request context's deadline expiring, including custom causes from
+// context.WithTimeoutCause or context.WithDeadlineCause propagated by net/http.
+func isRequestDeadlineError(reqCtx context.Context, err error) bool {
+	if reqCtx == nil || err == nil || !errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	return onlyMatchingError(err, context.DeadlineExceeded, context.Cause(reqCtx))
+}
+
+// onlyMatchingError walks joined errors and wrappers so cancellation or timeout
+// cannot hide an independent failure. Every branch must match primary or cause.
+func onlyMatchingError(err, primary, cause error) bool {
+	if err == nil {
+		return false
+	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		children := joined.Unwrap()
 		if len(children) == 0 {
 			return false
 		}
 		for _, child := range children {
-			if !onlyRuntimeCancellation(child) {
+			if !onlyMatchingError(child, primary, cause) {
 				return false
 			}
 		}
 		return true
 	}
 	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return onlyRuntimeCancellation(wrapped.Unwrap())
+		if onlyMatchingError(wrapped.Unwrap(), primary, cause) {
+			return true
+		}
+		if !containsMultiError(err) {
+			if primary != nil && errors.Is(err, primary) {
+				return true
+			}
+			if cause != nil && errors.Is(err, cause) {
+				return true
+			}
+		}
+		return false
 	}
-	return errors.Is(err, context.Canceled)
+	if primary != nil && errors.Is(err, primary) {
+		return true
+	}
+	return cause != nil && errors.Is(err, cause)
+}
+
+func containsMultiError(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		wrapped, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		err = wrapped.Unwrap()
+	}
+	return false
 }
 
 func (a *App) writeAgentRuntimeStateProjectionError(c *gin.Context, operation string, err error) bool {
