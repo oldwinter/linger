@@ -50,6 +50,8 @@ interface FakeElement {
   };
   setAttribute: (name: string, value: string) => void;
   getAttribute: (name: string) => string | null;
+  removeAttribute: (name: string) => void;
+  focus: () => void;
   appendChild: (child: FakeElement) => FakeElement;
   append: (...nodes: Array<FakeElement | string>) => void;
   replaceChildren: (...nodes: FakeElement[]) => void;
@@ -57,7 +59,11 @@ interface FakeElement {
   dispatch: (event: string, payload?: unknown) => Promise<void>;
 }
 
-function createFakeElement(tagName: string, id = ""): FakeElement {
+function createFakeElement(
+  tagName: string,
+  id = "",
+  onFocus?: (el: FakeElement) => void,
+): FakeElement {
   const classes = new Set<string>();
   const attrs = new Map<string, string>();
   const listeners = new Map<string, Array<(e?: unknown) => unknown>>();
@@ -103,6 +109,14 @@ function createFakeElement(tagName: string, id = ""): FakeElement {
     getAttribute(name) {
       return attrs.get(name) ?? null;
     },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+    focus() {
+      if (!this.disabled) {
+        onFocus?.(this);
+      }
+    },
     appendChild(child) {
       this.children.push(child);
       return child;
@@ -143,10 +157,25 @@ function collectText(el: FakeElement): string {
 async function mountGatewayConsoleScript(options: {
   language?: "en" | "zh-CN";
   gatewayModeState?: Record<string, unknown>;
+  gatewayModeGetState?: () => Promise<unknown>;
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
   powerAwakeState?: Record<string, unknown>;
+  powerAwakeSetTemporaryPause?: (paused: boolean) => Promise<unknown>;
+  unifiedGatewayOverrides?: Partial<{
+    getStatus: () => Promise<unknown>;
+    listModels: () => Promise<unknown>;
+    getMetrics: () => Promise<unknown>;
+    start: () => Promise<unknown>;
+    stop: () => Promise<unknown>;
+    updateConfig: (patch: unknown) => Promise<unknown>;
+    getSecret: () => Promise<unknown>;
+    rotateKey: () => Promise<unknown>;
+  }>;
+  airgapGetState?: () => Promise<unknown>;
+  airgapSetEnabled?: (enabled: boolean, source?: string) => Promise<unknown>;
+  settingsGet?: () => Promise<unknown>;
 }) {
   const lang = options.language ?? "en";
   const localizedHtml = localizePage(
@@ -159,16 +188,23 @@ async function mountGatewayConsoleScript(options: {
     ...localizedHtml.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g),
   ];
   const byId = new Map<string, FakeElement>();
+  let activeElement: FakeElement | null = null;
+  const setActiveElement = (el: FakeElement) => {
+    activeElement = el;
+  };
   const getOrCreate = (id: string): FakeElement => {
     let el = byId.get(id);
     if (!el) {
-      el = createFakeElement("div", id);
+      el = createFakeElement("div", id, setActiveElement);
       byId.set(id, el);
     }
     return el;
   };
   for (const m of localizedHtml.matchAll(/\bid="([^"]+)"/g)) {
     if (m[1]) getOrCreate(m[1]);
+  }
+  for (const modalId of ["docs-modal", "reset-key-modal"]) {
+    getOrCreate(modalId).classList.add("hidden");
   }
   const executableScripts: string[] = [];
   for (const match of scriptMatches) {
@@ -190,7 +226,7 @@ async function mountGatewayConsoleScript(options: {
     "resources",
     "settings",
   ].map((tab) => {
-    const btn = createFakeElement("button", `nav-${tab}`);
+    const btn = createFakeElement("button", `nav-${tab}`, setActiveElement);
     btn.classList.add("nav-item");
     btn.setAttribute("data-tab", tab);
     return btn;
@@ -211,15 +247,34 @@ async function mountGatewayConsoleScript(options: {
     "prevent-display-sleep",
     "off",
   ].map((mode) => {
-    const btn = createFakeElement("button", `power-awake-mode-${mode}`);
+    const btn = createFakeElement(
+      "button",
+      `power-awake-mode-${mode}`,
+      setActiveElement,
+    );
     btn.classList.add("seg-btn");
     btn.setAttribute("role", "radio");
     btn.setAttribute("data-power-awake-mode", mode);
     return btn;
   });
-  const documentElement = createFakeElement("html");
+  const documentElement = createFakeElement("html", "", setActiveElement);
+  const bodyElement = createFakeElement("body", "", setActiveElement);
+  const documentListeners = new Map<string, Array<(e?: unknown) => unknown>>();
   const document = {
     documentElement,
+    body: bodyElement,
+    visibilityState: "visible",
+    get activeElement() {
+      return activeElement;
+    },
+    set activeElement(el: FakeElement | null) {
+      activeElement = el;
+    },
+    addEventListener: (event: string, fn: (e?: unknown) => unknown) => {
+      const list = documentListeners.get(event) ?? [];
+      list.push(fn);
+      documentListeners.set(event, list);
+    },
     getElementById: (id: string) => getOrCreate(id),
     querySelector: (selector: string) => {
       if (selector === '[data-power-awake-mode][aria-checked="true"]') {
@@ -240,7 +295,8 @@ async function mountGatewayConsoleScript(options: {
       if (selector === "[data-power-awake-mode]") return powerAwakeModeButtons;
       return [];
     },
-    createElement: (tag: string) => createFakeElement(tag),
+    createElement: (tag: string) =>
+      createFakeElement(tag, "", setActiveElement),
   };
 
   let onGatewayModeStateListener:
@@ -248,22 +304,25 @@ async function mountGatewayConsoleScript(options: {
     | undefined;
   const api = {
     gatewayMode: {
-      getState: vi.fn(async () => ({
-        appMode: "gateway",
-        phase: "gateway",
-        stoppedServicesCount: 6,
-        stoppedServices: [
-          "postgres",
-          "teamhub",
-          "node-services",
-          "web",
-          "livekit",
-          "rustxng",
-        ],
-        estimatedSavedBytes: 720 * 1024 * 1024,
-        updatedAt: "2026-12-21T00:00:00Z",
-        ...options.gatewayModeState,
-      })),
+      getState: vi.fn(
+        options.gatewayModeGetState ??
+          (async () => ({
+            appMode: "gateway",
+            phase: "gateway",
+            stoppedServicesCount: 6,
+            stoppedServices: [
+              "postgres",
+              "teamhub",
+              "node-services",
+              "web",
+              "livekit",
+              "rustxng",
+            ],
+            estimatedSavedBytes: 720 * 1024 * 1024,
+            updatedAt: "2026-12-21T00:00:00Z",
+            ...options.gatewayModeState,
+          })),
+      ),
       exit: vi.fn(
         options.exitGateway ??
           (async () => ({
@@ -277,56 +336,65 @@ async function mountGatewayConsoleScript(options: {
       }),
     },
     unifiedGateway: {
-      getStatus: vi.fn(async () => ({
-        daemonReachable: true,
-        running: true,
-        enabled: true,
-        port: 23333,
-        boundPort: 23333,
-        baseUrl: "http://127.0.0.1:23333/v1",
-        endpoints: {
-          base: "http://127.0.0.1:23333/v1",
-          openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
-          openaiResponses: "http://127.0.0.1:23333/v1/responses",
-          anthropicMessages: "http://127.0.0.1:23333/v1/messages",
-          openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
-          audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
-          audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
-          models: "http://127.0.0.1:23333/v1/models",
-        },
-        lanEnabled: false,
-        lanEffective: false,
-        lanAddresses: [],
-        lanBaseUrls: [],
-        airgapEnabled: false,
-        airgapLanSuspended: false,
-        allowUnauthenticatedLocalhost: false,
-        authRequiredEffective: true,
-        autoLoadIdle: true,
-        idleUnloadTtlSec: 0,
-        activeRequests: 0,
-        hasApiKey: true,
-        maskedApiKey: "sk-lx-****1234",
-        modelCount: 0,
-        exposedModelCount: 0,
-        loadedModelCount: 0,
-        modelExposure: {},
-      })),
-      listModels: vi.fn(async () => []),
-      getMetrics: vi.fn(async () => ({
-        totalRequests: 0,
-        errorRequests: 0,
-        blockedRequests: 0,
-        activeRequests: 0,
-        totalPromptTokens: 0,
-        totalCompletionTokens: 0,
-        recent: [],
-      })),
-      start: vi.fn(),
-      stop: vi.fn(),
-      updateConfig: vi.fn(),
-      getSecret: vi.fn(),
-      rotateKey: vi.fn(),
+      getStatus: vi.fn(
+        options.unifiedGatewayOverrides?.getStatus ??
+          (async () => ({
+            daemonReachable: true,
+            running: true,
+            enabled: true,
+            port: 23333,
+            boundPort: 23333,
+            baseUrl: "http://127.0.0.1:23333/v1",
+            endpoints: {
+              base: "http://127.0.0.1:23333/v1",
+              openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+              openaiResponses: "http://127.0.0.1:23333/v1/responses",
+              anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+              openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+              audioTranscriptions:
+                "http://127.0.0.1:23333/v1/audio/transcriptions",
+              audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+              models: "http://127.0.0.1:23333/v1/models",
+            },
+            lanEnabled: false,
+            lanEffective: false,
+            lanAddresses: [],
+            lanBaseUrls: [],
+            airgapEnabled: false,
+            airgapLanSuspended: false,
+            allowUnauthenticatedLocalhost: false,
+            authRequiredEffective: true,
+            autoLoadIdle: true,
+            idleUnloadTtlSec: 0,
+            activeRequests: 0,
+            hasApiKey: true,
+            maskedApiKey: "sk-lx-****1234",
+            modelCount: 0,
+            exposedModelCount: 0,
+            loadedModelCount: 0,
+            modelExposure: {},
+          })),
+      ),
+      listModels: vi.fn(
+        options.unifiedGatewayOverrides?.listModels ?? (async () => []),
+      ),
+      getMetrics: vi.fn(
+        options.unifiedGatewayOverrides?.getMetrics ??
+          (async () => ({
+            totalRequests: 0,
+            errorRequests: 0,
+            blockedRequests: 0,
+            activeRequests: 0,
+            totalPromptTokens: 0,
+            totalCompletionTokens: 0,
+            recent: [],
+          })),
+      ),
+      start: vi.fn(options.unifiedGatewayOverrides?.start),
+      stop: vi.fn(options.unifiedGatewayOverrides?.stop),
+      updateConfig: vi.fn(options.unifiedGatewayOverrides?.updateConfig),
+      getSecret: vi.fn(options.unifiedGatewayOverrides?.getSecret),
+      rotateKey: vi.fn(options.unifiedGatewayOverrides?.rotateKey),
       loadModel: vi.fn(),
       unloadModel: vi.fn(),
     },
@@ -363,24 +431,33 @@ async function mountGatewayConsoleScript(options: {
       exportDiagnostics: vi.fn(async () => ({ ok: true })),
     },
     airgap: {
-      getState: vi.fn(async () => ({ enabled: false, blockedCount: 0 })),
-      setEnabled: vi.fn(async (enabled: boolean) => ({
-        enabled,
-        blockedCount: 0,
-      })),
+      getState: vi.fn(
+        options.airgapGetState ??
+          (async () => ({ enabled: false, blockedCount: 0 })),
+      ),
+      setEnabled: vi.fn(
+        options.airgapSetEnabled ??
+          (async (enabled: boolean) => ({
+            enabled,
+            blockedCount: 0,
+          })),
+      ),
       onState: vi.fn(() => () => {}),
     },
     settings: {
-      get: vi.fn(async () => ({
-        theme: "system",
-        language: lang,
-        autoStartGateway: true,
-        idleUnloadTtlSec: 0,
-        airgapEnabled: false,
-        airgapBlockedCount: 0,
-        appVersion: "1.0.0",
-        platform: "darwin",
-      })),
+      get: vi.fn(
+        options.settingsGet ??
+          (async () => ({
+            theme: "system",
+            language: lang,
+            autoStartGateway: true,
+            idleUnloadTtlSec: 0,
+            airgapEnabled: false,
+            airgapBlockedCount: 0,
+            appVersion: "1.0.0",
+            platform: "darwin",
+          })),
+      ),
       update: vi.fn(),
       saveDiagnostics: vi.fn(),
     },
@@ -401,15 +478,18 @@ async function mountGatewayConsoleScript(options: {
                 current = { ...current, ...patch };
                 return current;
               }),
-              setTemporaryPause: vi.fn(async (paused: boolean) => {
-                current = {
-                  ...current,
-                  temporarilyPaused: paused,
-                  effectiveState: paused ? "paused_manual" : "blocking",
-                  blocking: !paused,
-                };
-                return current;
-              }),
+              setTemporaryPause: vi.fn(
+                options.powerAwakeSetTemporaryPause ??
+                  (async (paused: boolean) => {
+                    current = {
+                      ...current,
+                      temporarilyPaused: paused,
+                      effectiveState: paused ? "paused_manual" : "blocking",
+                      blocking: !paused,
+                    };
+                    return current;
+                  }),
+              ),
               onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
                 stateListener = cb;
                 return () => {
@@ -443,13 +523,17 @@ async function mountGatewayConsoleScript(options: {
   const sandboxWindow: Record<string, unknown> = {
     lingerGatewayConsole: api,
   };
+  const intervalCallbacks: Array<() => unknown> = [];
   const context = vm.createContext({
     window: sandboxWindow,
     document,
     console,
     setTimeout,
     clearTimeout,
-    setInterval: () => 0,
+    setInterval: (fn: () => unknown) => {
+      intervalCallbacks.push(fn);
+      return intervalCallbacks.length;
+    },
     clearInterval: () => undefined,
     Map,
     Set,
@@ -468,9 +552,21 @@ async function mountGatewayConsoleScript(options: {
   await new Promise((r) => setTimeout(r, 20));
   return {
     byId,
+    document,
     navItems: new Map(navItems.map((el) => [el.getAttribute("data-tab")!, el])),
     powerAwakeModeButtons,
     api,
+    dispatchDocumentEvent: async (event: string, payload?: unknown) => {
+      for (const fn of documentListeners.get(event) ?? []) {
+        await fn(payload);
+      }
+    },
+    triggerPollTick: async () => {
+      for (const cb of intervalCallbacks) {
+        cb();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    },
     emitGatewayModeState: (next: Record<string, unknown>) =>
       onGatewayModeStateListener?.(next),
   };
@@ -2109,5 +2205,305 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       mounted.byId.get("panel-settings")!.classList.contains("active"),
     ).toBe(true);
+  });
+
+  it("renders gracefully without throwing when resources snapshot fields and model list are null or bootstrap/poll IPCs reject", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const mounted = await mountGatewayConsoleScript({
+        resourcesSnapshot: async () => ({
+          host: null,
+          summary: null,
+          processes: null,
+          coreServices: null,
+        }),
+        unifiedGatewayOverrides: {
+          listModels: async () => null,
+          getMetrics: async () => {
+            throw new Error("metrics unavailable");
+          },
+        },
+        airgapGetState: async () => null,
+      });
+
+      await mounted.navItems.get("resources")!.dispatch("click");
+      await mounted.triggerPollTick();
+
+      expect(mounted.byId.get("res-host-ram")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-host-cpu")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-app-rss")!.textContent).toBe("—");
+      expect(mounted.byId.get("res-proc-count")!.textContent).toBe(
+        "0 processes",
+      );
+      expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
+        "Service status unavailable",
+      );
+      expect(mounted.byId.get("stopped-services-grid")!.children).toHaveLength(
+        6,
+      );
+      expect(collectText(mounted.byId.get("stopped-services-grid")!)).toContain(
+        "Status unknown",
+      );
+      expect(mounted.byId.get("gw-models-heading")!.textContent).toBe(
+        "Exposed Models (0)",
+      );
+      expect(mounted.byId.get("local-models-summary")!.textContent).toBe(
+        "0 loaded · 0 installed",
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("serializes concurrent double-clicks on rotateKey, LAN switch, gateway toggle, airgap, and powerAwake pause to exactly one IPC call", async () => {
+    let releaseRotate!: (value: unknown) => void;
+    let releaseLan!: (value: unknown) => void;
+    let releasePause!: (value: unknown) => void;
+    let releaseStop!: (value: unknown) => void;
+    let releaseAirgap!: (value: unknown) => void;
+
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        rotateKey: () =>
+          new Promise((resolve) => {
+            releaseRotate = resolve;
+          }),
+        updateConfig: () =>
+          new Promise((resolve) => {
+            releaseLan = resolve;
+          }),
+        stop: () =>
+          new Promise((resolve) => {
+            releaseStop = resolve;
+          }),
+      },
+      airgapSetEnabled: () =>
+        new Promise((resolve) => {
+          releaseAirgap = resolve;
+        }),
+      powerAwakeState: {
+        mode: "prevent-app-suspension",
+        pauseOnLowBattery: true,
+        lowBatteryThresholdPercent: 20,
+        effectiveState: "blocking",
+        blocking: true,
+        blockingMode: "prevent-app-suspension",
+        activeRunCount: 1,
+        temporarilyPaused: false,
+        battery: {
+          supported: true,
+          onBattery: false,
+          percent: 80,
+          isLow: false,
+        },
+        debouncingRelease: false,
+        keepOnlineActive: false,
+      },
+      powerAwakeSetTemporaryPause: () =>
+        new Promise((resolve) => {
+          releasePause = resolve;
+        }),
+    });
+
+    // 1. Concurrent double-click on rotateKey confirm button
+    await mounted.byId.get("btn-reset-key")!.dispatch("click");
+    const confirmBtn = mounted.byId.get("btn-confirm-reset-key")!;
+    const rotateClicks = Promise.all([
+      confirmBtn.dispatch("click"),
+      confirmBtn.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.rotateKey).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(true);
+    releaseRotate({ ok: true, data: { apiKey: "sk-lx-rotated-once" } });
+    await rotateClicks;
+    expect(mounted.api.unifiedGateway.rotateKey).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(false);
+    expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(false);
+    expect(mounted.byId.get("api-key-display")!.textContent).toBe(
+      "sk-lx-rotated-once",
+    );
+
+    // 2. Concurrent double-click on LAN switch
+    const lanSwitch = mounted.byId.get("switch-lan")!;
+    const lanClicks = Promise.all([
+      lanSwitch.dispatch("click"),
+      lanSwitch.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.updateConfig).toHaveBeenCalledTimes(1);
+    expect(lanSwitch.disabled).toBe(true);
+    releaseLan({ ok: true, data: { lanEnabled: true, running: true } });
+    await lanClicks;
+    expect(mounted.api.unifiedGateway.updateConfig).toHaveBeenCalledTimes(1);
+    expect(lanSwitch.disabled).toBe(false);
+
+    // 3. Concurrent double-click on topbar powerAwake pause pill
+    const awakeTopBtn = mounted.byId.get("btn-power-awake-top")!;
+    const pauseClicks = Promise.all([
+      awakeTopBtn.dispatch("click"),
+      awakeTopBtn.dispatch("click"),
+    ]);
+    expect(mounted.api.powerAwake!.setTemporaryPause).toHaveBeenCalledTimes(1);
+    releasePause({
+      mode: "prevent-app-suspension",
+      pauseOnLowBattery: true,
+      effectiveState: "paused_manual",
+      blocking: false,
+      temporarilyPaused: true,
+    });
+    await pauseClicks;
+    expect(mounted.api.powerAwake!.setTemporaryPause).toHaveBeenCalledTimes(1);
+
+    // 4. Concurrent double-click on gateway start/stop button
+    const gwToggle = mounted.byId.get("btn-gw-toggle")!;
+    const toggleClicks = Promise.all([
+      gwToggle.dispatch("click"),
+      gwToggle.dispatch("click"),
+    ]);
+    expect(mounted.api.unifiedGateway.stop).toHaveBeenCalledTimes(1);
+    expect(gwToggle.disabled).toBe(true);
+    releaseStop({ ok: true, data: { running: false, daemonReachable: true } });
+    await toggleClicks;
+    expect(mounted.api.unifiedGateway.stop).toHaveBeenCalledTimes(1);
+    expect(gwToggle.disabled).toBe(false);
+
+    // 5. Concurrent click on topbar airgap pill + settings airgap switch
+    const airgapClicks = Promise.all([
+      mounted.byId.get("btn-airgap-top")!.dispatch("click"),
+      mounted.byId.get("switch-settings-airgap")!.dispatch("click"),
+    ]);
+    expect(mounted.api.airgap.setEnabled).toHaveBeenCalledTimes(1);
+    releaseAirgap({ enabled: true, blockedCount: 0 });
+    await airgapClicks;
+    expect(mounted.api.airgap.setEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  it("catches rejected IPC calls on gateway toggle, rotateKey, LAN switch, and powerAwake pause, surfaces error toast, and releases locks", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const mounted = await mountGatewayConsoleScript({
+        unifiedGatewayOverrides: {
+          stop: async () => {
+            throw new Error("IPC stop timeout");
+          },
+          rotateKey: async () => {
+            throw new Error("Keystore write failed");
+          },
+          updateConfig: async () => {
+            throw new Error("LAN bind rejected");
+          },
+        },
+        powerAwakeState: {
+          mode: "prevent-app-suspension",
+          pauseOnLowBattery: true,
+          lowBatteryThresholdPercent: 20,
+          effectiveState: "blocking",
+          blocking: true,
+          blockingMode: "prevent-app-suspension",
+          activeRunCount: 1,
+          temporarilyPaused: false,
+          battery: {
+            supported: true,
+            onBattery: false,
+            percent: 80,
+            isLow: false,
+          },
+          debouncingRelease: false,
+          keepOnlineActive: false,
+        },
+        powerAwakeSetTemporaryPause: async () => {
+          throw new Error("Power guard IPC timeout");
+        },
+      });
+      const toast = mounted.byId.get("toast")!;
+
+      const gwToggle = mounted.byId.get("btn-gw-toggle")!;
+      await gwToggle.dispatch("click");
+      expect(toast.textContent).toBe("IPC stop timeout");
+      expect(toast.classList.contains("danger")).toBe(true);
+      expect(gwToggle.disabled).toBe(false);
+
+      await mounted.byId.get("btn-reset-key")!.dispatch("click");
+      await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+      expect(toast.textContent).toBe("Keystore write failed");
+      expect(toast.classList.contains("danger")).toBe(true);
+      expect(mounted.byId.get("btn-reset-key")!.disabled).toBe(false);
+
+      await mounted.byId.get("switch-lan")!.dispatch("click");
+      expect(toast.textContent).toBe("LAN bind rejected");
+      expect(mounted.byId.get("switch-lan")!.disabled).toBe(false);
+
+      await mounted.byId.get("btn-power-awake-top")!.dispatch("click");
+      expect(toast.textContent).toBe("Power guard IPC timeout");
+      expect(mounted.byId.get("btn-power-awake-top")!.disabled).toBe(false);
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("closes #docs-modal and #reset-key-modal on Escape and backdrop click while restoring focus to the opener", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        getSecret: async () => ({
+          ok: true,
+          data: { apiKey: "sk-lx-live-secret" },
+        }),
+      },
+    });
+
+    const openDocsBtn = mounted.byId.get("btn-open-docs")!;
+    const closeDocsBtn = mounted.byId.get("btn-close-docs")!;
+    const docsModal = mounted.byId.get("docs-modal")!;
+    openDocsBtn.focus();
+    await openDocsBtn.dispatch("click");
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(closeDocsBtn);
+
+    await mounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
+    expect(mounted.byId.get("docs-code")!.textContent).toContain(
+      "sk-lx-live-secret",
+    );
+
+    const preventDefault = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+
+    // Reopening docs modal must not retain previously revealed secret
+    await openDocsBtn.dispatch("click");
+    expect(mounted.byId.get("docs-code")!.textContent).not.toContain(
+      "sk-lx-live-secret",
+    );
+    await docsModal.dispatch("click", { target: docsModal });
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+
+    // Reset key modal Escape closes dialog without calling rotateKey and restores focus
+    const openResetBtn = mounted.byId.get("btn-reset-key")!;
+    const cancelResetBtn = mounted.byId.get("btn-cancel-reset-key")!;
+    const resetModal = mounted.byId.get("reset-key-modal")!;
+    openResetBtn.focus();
+    await openResetBtn.dispatch("click");
+    expect(resetModal.classList.contains("hidden")).toBe(false);
+    expect(mounted.document.activeElement).toBe(cancelResetBtn);
+
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(resetModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(openResetBtn);
+    expect(mounted.api.unifiedGateway.rotateKey).not.toHaveBeenCalled();
   });
 });

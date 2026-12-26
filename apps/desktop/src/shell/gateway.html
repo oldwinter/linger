@@ -1843,11 +1843,16 @@
       id="docs-modal"
       role="dialog"
       aria-modal="true"
+      aria-labelledby="docs-modal-title"
     >
       <div class="modal-panel">
         <div class="card-header">
           <div>
-            <h2 class="card-title" data-t="docsModalTitle">
+            <h2
+              class="card-title"
+              id="docs-modal-title"
+              data-t="docsModalTitle"
+            >
               Unified Gateway API Docs &amp; Presets
             </h2>
             <div class="subtext" id="docs-modal-desc"></div>
@@ -1916,10 +1921,15 @@
       id="reset-key-modal"
       role="dialog"
       aria-modal="true"
+      aria-labelledby="reset-key-modal-title"
     >
       <div class="modal-panel" style="max-width: 440px">
         <div class="card-header">
-          <h2 class="card-title" data-t="resetKeyTitle">
+          <h2
+            class="card-title"
+            id="reset-key-modal-title"
+            data-t="resetKeyTitle"
+          >
             Rotate Unified Gateway API Key?
           </h2>
         </div>
@@ -1979,7 +1989,10 @@
           revealedKey: null,
           docsRevealedKey: null,
           docsPreset: "claude-code",
+          docsModalTrigger: null,
+          resetKeyModalTrigger: null,
           busyModelIds: new Set(),
+          inFlightActions: new Set(),
           togglingGateway: false,
           exiting: false,
           search: "",
@@ -1987,6 +2000,36 @@
         };
 
         const $ = (id) => document.getElementById(id);
+
+        function formatErrorMessage(err) {
+          if (err instanceof Error && err.message) return err.message;
+          const text = String(err ?? "").trim();
+          return text || "Request failed";
+        }
+
+        async function runLockedAction(lockKey, task, options = {}) {
+          if (state.inFlightActions.has(lockKey)) return false;
+          state.inFlightActions.add(lockKey);
+          const controls = (options.controls || []).filter(Boolean);
+          for (const el of controls) {
+            el.disabled = true;
+            el.setAttribute?.("aria-busy", "true");
+          }
+          try {
+            await task();
+            return true;
+          } catch (err) {
+            showToast(formatErrorMessage(err), true);
+            return false;
+          } finally {
+            state.inFlightActions.delete(lockKey);
+            for (const el of controls) {
+              el.disabled = false;
+              el.removeAttribute?.("aria-busy");
+            }
+            options.onSettled?.();
+          }
+        }
 
         function showToast(message, isDanger = false) {
           const el = $("toast");
@@ -2327,7 +2370,9 @@
           const coreMap = new Map();
           if (snap && Array.isArray(snap.coreServices)) {
             for (const svc of snap.coreServices) {
-              coreMap.set(svc.id, svc);
+              if (svc && typeof svc.id === "string") {
+                coreMap.set(svc.id, svc);
+              }
             }
           }
           // When controller cold-boot reconciliation failed or managed service
@@ -2442,11 +2487,9 @@
             });
           }
           const airgapBtn = $("btn-airgap-top");
-          airgapBtn.classList.toggle(
-            "btn-pill-active",
-            Boolean(state.airgap.enabled),
-          );
-          airgapBtn.textContent = state.airgap.enabled
+          const airgapEnabled = Boolean(state.airgap?.enabled);
+          airgapBtn.classList.toggle("btn-pill-active", airgapEnabled);
+          airgapBtn.textContent = airgapEnabled
             ? t("airgapActive")
             : t("airgapToggle");
 
@@ -2545,15 +2588,18 @@
           $("kpi-loaded").textContent = String(s?.loadedModelCount ?? 0);
 
           const base = s?.baseUrl ?? "http://127.0.0.1:23333/v1";
-          const ep = s?.endpoints ?? {
-            base,
-            openaiChat: `${base}/chat/completions`,
-            openaiResponses: `${base}/responses`,
-            anthropicMessages: `${base}/messages`,
-            openaiEmbeddings: `${base}/embeddings`,
-            audioTranscriptions: `${base}/audio/transcriptions`,
-            audioSpeech: `${base}/audio/speech`,
-            models: `${base}/models`,
+          const rawEp =
+            s?.endpoints && typeof s.endpoints === "object" ? s.endpoints : {};
+          const ep = {
+            base: rawEp.base ?? base,
+            openaiChat: rawEp.openaiChat ?? `${base}/chat/completions`,
+            openaiResponses: rawEp.openaiResponses ?? `${base}/responses`,
+            anthropicMessages: rawEp.anthropicMessages ?? `${base}/messages`,
+            openaiEmbeddings: rawEp.openaiEmbeddings ?? `${base}/embeddings`,
+            audioTranscriptions:
+              rawEp.audioTranscriptions ?? `${base}/audio/transcriptions`,
+            audioSpeech: rawEp.audioSpeech ?? `${base}/audio/speech`,
+            models: rawEp.models ?? `${base}/models`,
           };
           const rows = [
             { method: "BASE", name: t("endpointBase"), url: ep.base },
@@ -2619,7 +2665,7 @@
           if (s?.lanEnabled && !s?.airgapLanSuspended) {
             lanUrlsBox.classList.remove("hidden");
             lanUrlsBox.replaceChildren();
-            const urls = s.lanBaseUrls ?? [];
+            const urls = Array.isArray(s.lanBaseUrls) ? s.lanBaseUrls : [];
             if (urls.length === 0) {
               const p = document.createElement("div");
               p.className = "subtext";
@@ -2681,7 +2727,7 @@
         }
 
         function renderGatewayModels() {
-          const all = state.models;
+          const all = Array.isArray(state.models) ? state.models : [];
           const q = state.search.trim().toLowerCase();
           const filtered = q
             ? all.filter((item) => {
@@ -2689,7 +2735,9 @@
                   item.id,
                   item.name,
                   item.engine ?? "",
-                  ...(item.capabilities ?? []),
+                  ...(Array.isArray(item.capabilities)
+                    ? item.capabilities
+                    : []),
                 ]
                   .join(" ")
                   .toLowerCase();
@@ -2741,7 +2789,10 @@
             top.append(idEl, stateChip);
             const caps = document.createElement("div");
             caps.className = "chips";
-            for (const cap of model.capabilities ?? ["chat"]) {
+            const modelCaps = Array.isArray(model.capabilities)
+              ? model.capabilities
+              : ["chat"];
+            for (const cap of modelCaps) {
               const c = document.createElement("span");
               c.className = "chip";
               c.textContent = capabilityLabel(cap);
@@ -2776,17 +2827,30 @@
               "aria-label",
               `${t("modelExposeLabel")} ${model.id}`,
             );
+            const exposeLockKey = `expose:${model.id}`;
+            expSwitch.disabled = state.inFlightActions.has(exposeLockKey);
             expSwitch.addEventListener("click", async () => {
-              const next = !model.exposed;
-              const res = await api.unifiedGateway.updateConfig({
-                modelExposure: { [model.id]: next },
-              });
-              if (res.ok) {
-                state.gwStatus = res.data;
-                await refreshGatewayData();
-              } else {
-                showToast(res.message, true);
-              }
+              await runLockedAction(
+                exposeLockKey,
+                async () => {
+                  const next = !model.exposed;
+                  const res = await api.unifiedGateway.updateConfig({
+                    modelExposure: { [model.id]: next },
+                  });
+                  if (res?.ok) {
+                    if (res.data && typeof res.data === "object") {
+                      state.gwStatus = res.data;
+                    }
+                    await refreshGatewayData();
+                  } else {
+                    showToast(res?.message || formatErrorMessage(res), true);
+                  }
+                },
+                {
+                  controls: [expSwitch],
+                  onSettled: () => renderGatewaySection(),
+                },
+              );
             });
             controls.append(copyBtn, expSwitch);
             row.append(meta, controls);
@@ -2795,7 +2859,7 @@
         }
 
         function renderLocalModelsSection() {
-          const models = state.models;
+          const models = Array.isArray(state.models) ? state.models : [];
           const loadedCount = models.filter((m) => m.state === "loaded").length;
           $("local-models-summary").textContent = t("localModelsCount", {
             loaded: loadedCount,
@@ -2839,7 +2903,10 @@
 
             const details = document.createElement("div");
             details.className = "chips";
-            for (const cap of model.capabilities ?? ["chat"]) {
+            const modelCaps = Array.isArray(model.capabilities)
+              ? model.capabilities
+              : ["chat"];
+            for (const cap of modelCaps) {
               const c = document.createElement("span");
               c.className = "chip";
               c.textContent = capabilityLabel(cap);
@@ -2890,6 +2957,7 @@
         }
 
         async function runModelLifecycle(modelId, action) {
+          if (state.busyModelIds.has(modelId)) return;
           state.busyModelIds.add(modelId);
           renderLocalModelsSection();
           try {
@@ -2897,14 +2965,23 @@
               action === "load"
                 ? await api.unifiedGateway.loadModel(modelId)
                 : await api.unifiedGateway.unloadModel(modelId);
-            if (res.ok) {
-              state.models = [...res.data.models];
-              state.gwStatus = res.data.status;
+            if (res?.ok) {
+              if (Array.isArray(res.data?.models)) {
+                state.models = res.data.models.filter(
+                  (item) =>
+                    item &&
+                    typeof item === "object" &&
+                    typeof item.id === "string",
+                );
+              }
+              if (res.data?.status && typeof res.data.status === "object") {
+                state.gwStatus = res.data.status;
+              }
             } else {
-              showToast(res.message, true);
+              showToast(res?.message || formatErrorMessage(res), true);
             }
           } catch (err) {
-            showToast(String(err), true);
+            showToast(formatErrorMessage(err), true);
           } finally {
             state.busyModelIds.delete(modelId);
             renderGatewaySection();
@@ -3039,23 +3116,50 @@
           const snap = state.resources;
           const gm = state.gatewayMode;
           const svcStatus = computeServiceStopStatus(snap, gm);
-          if (snap) {
-            $("res-host-ram").textContent = `${formatBytes(
-              snap.host.ramUsedBytes,
-            )} / ${formatBytes(snap.host.ramTotalBytes)}`;
-            const load1m = Array.isArray(snap.host.loadAvg)
-              ? Number(snap.host.loadAvg[0] || 0).toFixed(2)
-              : "0.00";
+          const host =
+            snap?.host && typeof snap.host === "object" ? snap.host : null;
+          if (host) {
+            const hasRam =
+              typeof host.ramUsedBytes === "number" &&
+              Number.isFinite(host.ramUsedBytes) &&
+              typeof host.ramTotalBytes === "number" &&
+              Number.isFinite(host.ramTotalBytes);
+            $("res-host-ram").textContent = hasRam
+              ? `${formatBytes(host.ramUsedBytes)} / ${formatBytes(host.ramTotalBytes)}`
+              : "—";
+            const load1m =
+              Array.isArray(host.loadAvg) &&
+              Number.isFinite(Number(host.loadAvg[0]))
+                ? Number(host.loadAvg[0]).toFixed(2)
+                : "0.00";
             $("res-host-cpu").textContent = t("resourcesHostCpu", {
               load: load1m,
-              cores: snap.host.cpuCores || 0,
-              pressure: formatMemoryPressure(snap.host.memoryPressure),
+              cores: Number.isFinite(host.cpuCores) ? host.cpuCores : 0,
+              pressure: formatMemoryPressure(host.memoryPressure),
             });
-            $("res-app-rss").textContent = formatBytes(
-              snap.summary.totalLingerXMemoryBytes,
-            );
+          } else {
+            $("res-host-ram").textContent = "—";
+            $("res-host-cpu").textContent = "—";
+          }
+          const summary =
+            snap?.summary && typeof snap.summary === "object"
+              ? snap.summary
+              : null;
+          if (summary) {
+            $("res-app-rss").textContent = Number.isFinite(
+              summary.totalLingerXMemoryBytes,
+            )
+              ? formatBytes(summary.totalLingerXMemoryBytes)
+              : "—";
             $("res-proc-count").textContent = t("resourcesProcessCount", {
-              count: snap.summary.totalProcessCount,
+              count: Number.isFinite(summary.totalProcessCount)
+                ? summary.totalProcessCount
+                : 0,
+            });
+          } else {
+            $("res-app-rss").textContent = "—";
+            $("res-proc-count").textContent = t("resourcesProcessCount", {
+              count: 0,
             });
           }
           $("res-saved-mem").textContent = formatBytes(
@@ -3122,7 +3226,9 @@
           tbody.replaceChildren();
           const procs = [];
           const walk = (nodes) => {
-            for (const n of nodes || []) {
+            if (!Array.isArray(nodes)) return;
+            for (const n of nodes) {
+              if (!n || typeof n !== "object") continue;
               procs.push(n);
               if (Array.isArray(n.children)) walk(n.children);
             }
@@ -3131,12 +3237,16 @@
           procs.sort((a, b) => (b.memoryBytes || 0) - (a.memoryBytes || 0));
           for (const proc of procs.slice(0, 40)) {
             const tr = document.createElement("tr");
+            const cpuPct =
+              typeof proc.cpuPct === "number" && Number.isFinite(proc.cpuPct)
+                ? proc.cpuPct
+                : 0;
             const vals = [
-              proc.name,
+              proc.name || "—",
               formatProcessRole(proc.role),
-              String(proc.pid),
+              proc.pid != null ? String(proc.pid) : "—",
               formatBytes(proc.memoryBytes || 0),
-              `${(proc.cpuPct || 0).toFixed(1)}%`,
+              `${cpuPct.toFixed(1)}%`,
             ];
             for (const v of vals) {
               const td = document.createElement("td");
@@ -3159,7 +3269,7 @@
           }
           $("switch-settings-airgap").setAttribute(
             "aria-checked",
-            String(Boolean(state.airgap.enabled)),
+            String(Boolean(state.airgap?.enabled)),
           );
           $("switch-auto-start").setAttribute(
             "aria-checked",
@@ -3240,22 +3350,24 @@
             state.gwStatus?.boundPort ?? state.gwStatus?.port ?? 23333;
           const base = `http://127.0.0.1:${port}/v1`;
           const key = state.docsRevealedKey ?? PLACEHOLDER_KEY;
+          const models = Array.isArray(state.models) ? state.models : [];
+          const hasCap = (m, cap, fallback = []) =>
+            (Array.isArray(m?.capabilities)
+              ? m.capabilities
+              : fallback
+            ).includes(cap);
           const chatModel =
-            state.models.find((m) =>
-              (m.capabilities ?? ["chat"]).includes("chat"),
-            )?.id ?? "local-model-id";
+            models.find((m) => hasCap(m, "chat", ["chat"]))?.id ??
+            "local-model-id";
           const embedModel =
-            state.models.find((m) =>
-              (m.capabilities ?? []).includes("embedding"),
-            )?.id ?? "qwen3-embedding-0.6b";
+            models.find((m) => hasCap(m, "embedding"))?.id ??
+            "qwen3-embedding-0.6b";
           const asrModel =
-            state.models.find((m) =>
-              (m.capabilities ?? []).includes("audio_transcription"),
-            )?.id ?? "sensevoice-small";
+            models.find((m) => hasCap(m, "audio_transcription"))?.id ??
+            "sensevoice-small";
           const ttsModel =
-            state.models.find((m) =>
-              (m.capabilities ?? []).includes("audio_speech"),
-            )?.id ?? "kokoro-v1.0-int8";
+            models.find((m) => hasCap(m, "audio_speech"))?.id ??
+            "kokoro-v1.0-int8";
 
           switch (state.docsPreset) {
             case "claude-code":
@@ -3303,14 +3415,33 @@
         }
 
         async function refreshGatewayData() {
-          const [gwStatus, models, metrics] = await Promise.all([
+          const [statusRes, modelsRes, metricsRes] = await Promise.allSettled([
             api.unifiedGateway.getStatus(),
             api.unifiedGateway.listModels(),
             api.unifiedGateway.getMetrics(),
           ]);
-          state.gwStatus = gwStatus;
-          state.models = [...models];
-          state.metrics = metrics;
+          if (statusRes.status === "fulfilled") {
+            state.gwStatus =
+              statusRes.value && typeof statusRes.value === "object"
+                ? statusRes.value
+                : null;
+          }
+          if (modelsRes.status === "fulfilled") {
+            state.models = Array.isArray(modelsRes.value)
+              ? modelsRes.value.filter(
+                  (item) =>
+                    item &&
+                    typeof item === "object" &&
+                    typeof item.id === "string",
+                )
+              : [];
+          }
+          if (metricsRes.status === "fulfilled") {
+            state.metrics =
+              metricsRes.value && typeof metricsRes.value === "object"
+                ? metricsRes.value
+                : null;
+          }
           renderTopBar();
           renderGatewaySection();
           renderLocalModelsSection();
@@ -3319,7 +3450,9 @@
         async function refreshNetwork() {
           try {
             const events = await api.networkActivity.getSnapshot();
-            state.networkEvents = Array.isArray(events) ? [...events] : [];
+            state.networkEvents = Array.isArray(events)
+              ? events.filter((ev) => ev && typeof ev === "object")
+              : [];
             state.networkError = null;
             state.networkLoaded = true;
           } catch (err) {
@@ -3383,7 +3516,8 @@
               latestAppliedResourceSeq = localSeq;
             }
             staleEmptyBackfillTriggered = false;
-            state.resources = snapshot;
+            state.resources =
+              snapshot && typeof snapshot === "object" ? snapshot : null;
             state.resourcesAttempted = true;
           } catch {
             if (localSeq <= latestAppliedResourceSeq) return;
@@ -3395,25 +3529,103 @@
         }
 
         async function bootstrap() {
-          const [gm, settings, airgap, powerAwake] = await Promise.all([
-            api.gatewayMode.getState(),
-            api.settings.get(),
-            api.airgap.getState(),
-            api.powerAwake?.getState?.().catch(() => null) ??
-              Promise.resolve(null),
-          ]);
-          state.gatewayMode = gm;
-          syncControllerSnapshotSeq(gm);
-          state.settings = settings;
-          state.airgap = airgap;
-          state.powerAwake = powerAwake;
-          renderSettingsSection();
-          renderTopBar();
-          await Promise.all([
-            refreshGatewayData(),
-            refreshResources(),
-            refreshNetwork(),
-          ]);
+          try {
+            const [gmRes, settingsRes, airgapRes, powerAwakeRes] =
+              await Promise.allSettled([
+                api.gatewayMode.getState(),
+                api.settings.get(),
+                api.airgap.getState(),
+                api.powerAwake?.getState?.() ?? Promise.resolve(null),
+              ]);
+            if (
+              gmRes.status === "fulfilled" &&
+              gmRes.value &&
+              typeof gmRes.value === "object"
+            ) {
+              state.gatewayMode = gmRes.value;
+              syncControllerSnapshotSeq(gmRes.value);
+            }
+            if (
+              settingsRes.status === "fulfilled" &&
+              settingsRes.value &&
+              typeof settingsRes.value === "object"
+            ) {
+              state.settings = settingsRes.value;
+            }
+            if (
+              airgapRes.status === "fulfilled" &&
+              airgapRes.value &&
+              typeof airgapRes.value === "object"
+            ) {
+              state.airgap = airgapRes.value;
+            }
+            if (
+              powerAwakeRes.status === "fulfilled" &&
+              powerAwakeRes.value &&
+              typeof powerAwakeRes.value === "object"
+            ) {
+              state.powerAwake = powerAwakeRes.value;
+            }
+            renderSettingsSection();
+            renderTopBar();
+            await Promise.allSettled([
+              refreshGatewayData(),
+              refreshResources(),
+              refreshNetwork(),
+            ]);
+          } catch (err) {
+            showToast(formatErrorMessage(err), true);
+          }
+        }
+
+        function getFocusableTrigger(fallbackEl) {
+          const active = document.activeElement;
+          if (
+            active &&
+            typeof active.focus === "function" &&
+            active !== document.body &&
+            active !== document.documentElement
+          ) {
+            return active;
+          }
+          return fallbackEl;
+        }
+
+        function openDocsModal() {
+          state.docsModalTrigger = getFocusableTrigger($("btn-open-docs"));
+          state.docsRevealedKey = null;
+          renderDocsModal();
+          $("docs-modal").classList.remove("hidden");
+          $("btn-close-docs")?.focus?.();
+        }
+
+        function closeDocsModal(options = {}) {
+          const modal = $("docs-modal");
+          if (modal.classList.contains("hidden")) return;
+          state.docsRevealedKey = null;
+          modal.classList.add("hidden");
+          const trigger = state.docsModalTrigger || $("btn-open-docs");
+          state.docsModalTrigger = null;
+          if (options.restoreFocus !== false) {
+            trigger?.focus?.();
+          }
+        }
+
+        function openResetKeyModal() {
+          state.resetKeyModalTrigger = getFocusableTrigger($("btn-reset-key"));
+          $("reset-key-modal").classList.remove("hidden");
+          $("btn-cancel-reset-key")?.focus?.();
+        }
+
+        function closeResetKeyModal(options = {}) {
+          const modal = $("reset-key-modal");
+          if (modal.classList.contains("hidden")) return;
+          modal.classList.add("hidden");
+          const trigger = state.resetKeyModalTrigger || $("btn-reset-key");
+          state.resetKeyModalTrigger = null;
+          if (options.restoreFocus !== false) {
+            trigger?.focus?.();
+          }
         }
 
         // Event wiring
@@ -3425,18 +3637,25 @@
         }
 
         $("btn-gw-toggle").addEventListener("click", async () => {
+          if (state.togglingGateway) return;
           state.togglingGateway = true;
           renderGatewaySection();
           try {
             const res = state.gwStatus?.running
               ? await api.unifiedGateway.stop()
               : await api.unifiedGateway.start();
-            if (res.ok) {
-              state.gwStatus = res.data;
+            if (res?.ok) {
+              if (res.data && typeof res.data === "object") {
+                state.gwStatus = res.data;
+              }
             } else {
-              if (res.data) state.gwStatus = res.data;
-              showToast(res.message, true);
+              if (res?.data && typeof res.data === "object") {
+                state.gwStatus = res.data;
+              }
+              showToast(res?.message || formatErrorMessage(res), true);
             }
+          } catch (err) {
+            showToast(formatErrorMessage(err), true);
           } finally {
             state.togglingGateway = false;
             await refreshGatewayData();
@@ -3449,16 +3668,26 @@
         });
 
         $("switch-lan").addEventListener("click", async () => {
-          const next = !state.gwStatus?.lanEnabled;
-          const res = await api.unifiedGateway.updateConfig({
-            lanEnabled: next,
-          });
-          if (res.ok) {
-            state.gwStatus = res.data;
-            renderGatewaySection();
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "switch-lan",
+            async () => {
+              const next = !state.gwStatus?.lanEnabled;
+              const res = await api.unifiedGateway.updateConfig({
+                lanEnabled: next,
+              });
+              if (res?.ok) {
+                if (res.data && typeof res.data === "object") {
+                  state.gwStatus = res.data;
+                }
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("switch-lan")],
+              onSettled: () => renderGatewaySection(),
+            },
+          );
         });
 
         $("btn-toggle-advanced").addEventListener("click", () => {
@@ -3474,14 +3703,24 @@
             showToast(t("portValidationError"), true);
             return;
           }
-          const res = await api.unifiedGateway.updateConfig({ port: raw });
-          if (res.ok) {
-            state.gwStatus = res.data;
-            renderGatewaySection();
-            showToast(t("actionSave"));
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "save-port",
+            async () => {
+              const res = await api.unifiedGateway.updateConfig({ port: raw });
+              if (res?.ok) {
+                if (res.data && typeof res.data === "object") {
+                  state.gwStatus = res.data;
+                }
+                showToast(t("actionSave"));
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("btn-save-port")],
+              onSettled: () => renderGatewaySection(),
+            },
+          );
         });
 
         $("btn-reveal-key").addEventListener("click", async () => {
@@ -3490,13 +3729,21 @@
             renderGatewaySection();
             return;
           }
-          const res = await api.unifiedGateway.getSecret();
-          if (res.ok) {
-            state.revealedKey = res.data.apiKey;
-            renderGatewaySection();
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "reveal-key",
+            async () => {
+              const res = await api.unifiedGateway.getSecret();
+              if (res?.ok && res.data?.apiKey) {
+                state.revealedKey = res.data.apiKey;
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("btn-reveal-key")],
+              onSettled: () => renderGatewaySection(),
+            },
+          );
         });
 
         $("btn-copy-key").addEventListener("click", async () => {
@@ -3504,69 +3751,131 @@
             await copyText(state.revealedKey);
             return;
           }
-          const res = await api.unifiedGateway.getSecret();
-          if (res.ok) {
-            await copyText(res.data.apiKey);
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "copy-key",
+            async () => {
+              const res = await api.unifiedGateway.getSecret();
+              if (res?.ok && res.data?.apiKey) {
+                await copyText(res.data.apiKey);
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("btn-copy-key")],
+            },
+          );
         });
 
         $("btn-reset-key").addEventListener("click", () => {
-          $("reset-key-modal").classList.remove("hidden");
+          if (state.inFlightActions.has("rotate-key")) return;
+          openResetKeyModal();
         });
         $("btn-cancel-reset-key").addEventListener("click", () => {
-          $("reset-key-modal").classList.add("hidden");
+          closeResetKeyModal();
+        });
+        $("reset-key-modal").addEventListener("click", (event) => {
+          if (event?.target === $("reset-key-modal")) {
+            closeResetKeyModal();
+          }
         });
         $("btn-confirm-reset-key").addEventListener("click", async () => {
-          $("reset-key-modal").classList.add("hidden");
-          const res = await api.unifiedGateway.rotateKey();
-          if (res.ok) {
-            state.revealedKey = res.data.apiKey;
-            state.docsRevealedKey = null;
-            await refreshGatewayData();
-            showToast(t("toastCopied"));
-          } else {
-            showToast(res.message, true);
-          }
+          const trigger = state.resetKeyModalTrigger || $("btn-reset-key");
+          await runLockedAction(
+            "rotate-key",
+            async () => {
+              closeResetKeyModal({ restoreFocus: false });
+              const res = await api.unifiedGateway.rotateKey();
+              if (res?.ok && res.data?.apiKey) {
+                state.revealedKey = res.data.apiKey;
+                state.docsRevealedKey = null;
+                await refreshGatewayData();
+                showToast(t("toastCopied"));
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("btn-confirm-reset-key"), $("btn-reset-key")],
+              onSettled: () => {
+                if ($("reset-key-modal").classList.contains("hidden")) {
+                  trigger?.focus?.();
+                }
+              },
+            },
+          );
         });
 
         $("switch-loopback-unauth").addEventListener("click", async () => {
           if (state.gwStatus?.lanEnabled) return;
-          const next = !state.gwStatus?.allowUnauthenticatedLocalhost;
-          const res = await api.unifiedGateway.updateConfig({
-            allowUnauthenticatedLocalhost: next,
-          });
-          if (res.ok) {
-            state.gwStatus = res.data;
-            renderGatewaySection();
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "switch-loopback-unauth",
+            async () => {
+              const next = !state.gwStatus?.allowUnauthenticatedLocalhost;
+              const res = await api.unifiedGateway.updateConfig({
+                allowUnauthenticatedLocalhost: next,
+              });
+              if (res?.ok) {
+                if (res.data && typeof res.data === "object") {
+                  state.gwStatus = res.data;
+                }
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("switch-loopback-unauth")],
+              onSettled: () => renderGatewaySection(),
+            },
+          );
         });
 
         $("switch-autoload").addEventListener("click", async () => {
-          const next = state.gwStatus?.autoLoadIdle === false;
-          const res = await api.unifiedGateway.updateConfig({
-            autoLoadIdle: next,
-          });
-          if (res.ok) {
-            state.gwStatus = res.data;
-            renderGatewaySection();
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "switch-autoload",
+            async () => {
+              const next = state.gwStatus?.autoLoadIdle === false;
+              const res = await api.unifiedGateway.updateConfig({
+                autoLoadIdle: next,
+              });
+              if (res?.ok) {
+                if (res.data && typeof res.data === "object") {
+                  state.gwStatus = res.data;
+                }
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("switch-autoload")],
+              onSettled: () => renderGatewaySection(),
+            },
+          );
         });
 
         // Docs modal
         $("btn-open-docs").addEventListener("click", () => {
-          state.docsRevealedKey = null;
-          renderDocsModal();
-          $("docs-modal").classList.remove("hidden");
+          openDocsModal();
         });
         $("btn-close-docs").addEventListener("click", () => {
-          state.docsRevealedKey = null;
-          $("docs-modal").classList.add("hidden");
+          closeDocsModal();
+        });
+        $("docs-modal").addEventListener("click", (event) => {
+          if (event?.target === $("docs-modal")) {
+            closeDocsModal();
+          }
+        });
+        document.addEventListener?.("keydown", (event) => {
+          if (event?.key !== "Escape") return;
+          if (!$("reset-key-modal").classList.contains("hidden")) {
+            event.preventDefault?.();
+            closeResetKeyModal();
+            return;
+          }
+          if (!$("docs-modal").classList.contains("hidden")) {
+            event.preventDefault?.();
+            closeDocsModal();
+          }
         });
         for (const btn of document.querySelectorAll("[data-preset]")) {
           btn.addEventListener("click", () => {
@@ -3580,13 +3889,21 @@
             renderDocsModal();
             return;
           }
-          const res = await api.unifiedGateway.getSecret();
-          if (res.ok) {
-            state.docsRevealedKey = res.data.apiKey;
-            renderDocsModal();
-          } else {
-            showToast(res.message, true);
-          }
+          await runLockedAction(
+            "docs-reveal-key",
+            async () => {
+              const res = await api.unifiedGateway.getSecret();
+              if (res?.ok && res.data?.apiKey) {
+                state.docsRevealedKey = res.data.apiKey;
+              } else {
+                showToast(res?.message || formatErrorMessage(res), true);
+              }
+            },
+            {
+              controls: [$("btn-docs-reveal-key")],
+              onSettled: () => renderDocsModal(),
+            },
+          );
         });
         $("btn-docs-copy").addEventListener("click", () => {
           void copyText(buildDocsSnippet());
@@ -3594,20 +3911,31 @@
 
         // Airgap toggles
         const toggleAirgap = async () => {
-          const next = !state.airgap.enabled;
-          state.airgap = await api.airgap.setEnabled(next, "ui");
-          renderTopBar();
-          renderSettingsSection();
-          await refreshGatewayData();
+          await runLockedAction(
+            "airgap",
+            async () => {
+              const next = !state.airgap?.enabled;
+              const updated = await api.airgap.setEnabled(next, "ui");
+              if (updated && typeof updated === "object") {
+                state.airgap = updated;
+              }
+              await refreshGatewayData();
+            },
+            {
+              controls: [$("btn-airgap-top"), $("switch-settings-airgap")],
+              onSettled: () => {
+                renderTopBar();
+                renderSettingsSection();
+              },
+            },
+          );
         };
-        $("btn-airgap-top").addEventListener(
-          "click",
-          () => void toggleAirgap(),
-        );
-        $("switch-settings-airgap").addEventListener(
-          "click",
-          () => void toggleAirgap(),
-        );
+        $("btn-airgap-top").addEventListener("click", async () => {
+          await toggleAirgap();
+        });
+        $("switch-settings-airgap").addEventListener("click", async () => {
+          await toggleAirgap();
+        });
 
         // Return to Full LingerX
         $("btn-return-full").addEventListener("click", async () => {
@@ -3645,58 +3973,139 @@
           () => void refreshNetwork(),
         );
         $("btn-clear-network").addEventListener("click", async () => {
-          await api.networkActivity.clear();
-          await refreshNetwork();
+          await runLockedAction(
+            "clear-network",
+            async () => {
+              await api.networkActivity.clear();
+              await refreshNetwork();
+            },
+            {
+              controls: [$("btn-clear-network")],
+            },
+          );
         });
         $("btn-refresh-resources").addEventListener(
           "click",
           () => void refreshResources(),
         );
         $("btn-export-resources").addEventListener("click", async () => {
-          const res = await api.resources.exportDiagnostics();
-          if (res.ok) showToast(t("settingsDiagnosticsSaved"));
-          else if (res.code !== "CANCELLED")
-            showToast(res.message || t("resourcesExportFailed"), true);
+          await runLockedAction(
+            "export-resources",
+            async () => {
+              const res = await api.resources.exportDiagnostics();
+              if (res?.ok) showToast(t("settingsDiagnosticsSaved"));
+              else if (res?.code !== "CANCELLED")
+                showToast(res?.message || t("resourcesExportFailed"), true);
+            },
+            {
+              controls: [$("btn-export-resources")],
+            },
+          );
         });
 
         // Quick Settings handlers
-        for (const btn of document.querySelectorAll("[data-theme-val]")) {
+        const themeButtons = Array.from(
+          document.querySelectorAll("[data-theme-val]"),
+        );
+        for (const btn of themeButtons) {
           btn.addEventListener("click", async () => {
             const theme = btn.getAttribute("data-theme-val");
             if (!theme) return;
-            state.settings = await api.settings.update({ theme });
-            renderSettingsSection();
+            await runLockedAction(
+              "settings-theme",
+              async () => {
+                const next = await api.settings.update({ theme });
+                if (next && typeof next === "object") {
+                  state.settings = next;
+                }
+              },
+              {
+                controls: themeButtons,
+                onSettled: () => renderSettingsSection(),
+              },
+            );
           });
         }
-        for (const btn of document.querySelectorAll("[data-lang-val]")) {
+        const langButtons = Array.from(
+          document.querySelectorAll("[data-lang-val]"),
+        );
+        for (const btn of langButtons) {
           btn.addEventListener("click", async () => {
             const language = btn.getAttribute("data-lang-val");
             if (!language) return;
-            state.settings = await api.settings.update({ language });
-            window.location.reload();
+            await runLockedAction(
+              "settings-lang",
+              async () => {
+                const next = await api.settings.update({ language });
+                if (next && typeof next === "object") {
+                  state.settings = next;
+                }
+                window.location?.reload?.();
+              },
+              {
+                controls: langButtons,
+                onSettled: () => renderSettingsSection(),
+              },
+            );
           });
         }
         $("select-idle-ttl").addEventListener("change", async (e) => {
           const ttl = Number(e.target.value);
           if (!Number.isFinite(ttl) || ttl < 0) return;
-          state.settings = await api.settings.update({ idleUnloadTtlSec: ttl });
-          await refreshGatewayData();
+          await runLockedAction(
+            "settings-idle-ttl",
+            async () => {
+              const next = await api.settings.update({ idleUnloadTtlSec: ttl });
+              if (next && typeof next === "object") {
+                state.settings = next;
+              }
+              await refreshGatewayData();
+            },
+            {
+              controls: [$("select-idle-ttl")],
+              onSettled: () => renderSettingsSection(),
+            },
+          );
         });
         $("switch-auto-start").addEventListener("click", async () => {
-          const next = state.settings?.autoStartGateway === false;
-          state.settings = await api.settings.update({
-            autoStartGateway: next,
-          });
-          renderSettingsSection();
+          await runLockedAction(
+            "settings-auto-start",
+            async () => {
+              const nextVal = state.settings?.autoStartGateway === false;
+              const next = await api.settings.update({
+                autoStartGateway: nextVal,
+              });
+              if (next && typeof next === "object") {
+                state.settings = next;
+              }
+            },
+            {
+              controls: [$("switch-auto-start")],
+              onSettled: () => renderSettingsSection(),
+            },
+          );
         });
         const powerAwakeModeButtons = Array.from(
           document.querySelectorAll("[data-power-awake-mode]"),
         );
         const selectPowerAwakeMode = async (mode) => {
           if (!api.powerAwake || !mode) return;
-          state.powerAwake = await api.powerAwake.update({ mode });
-          renderTopBar();
-          renderSettingsSection();
+          await runLockedAction(
+            "power-awake-mode",
+            async () => {
+              const next = await api.powerAwake.update({ mode });
+              if (next && typeof next === "object") {
+                state.powerAwake = next;
+              }
+            },
+            {
+              controls: powerAwakeModeButtons,
+              onSettled: () => {
+                renderTopBar();
+                renderSettingsSection();
+              },
+            },
+          );
         };
         for (let idx = 0; idx < powerAwakeModeButtons.length; idx += 1) {
           const btn = powerAwakeModeButtons[idx];
@@ -3730,56 +4139,108 @@
           "click",
           async () => {
             if (!api.powerAwake || state.powerAwake?.mode === "off") return;
-            const next = state.powerAwake?.pauseOnLowBattery === false;
-            state.powerAwake = await api.powerAwake.update({
-              pauseOnLowBattery: next,
-            });
-            renderTopBar();
-            renderSettingsSection();
+            await runLockedAction(
+              "power-awake-low-battery",
+              async () => {
+                const nextVal = state.powerAwake?.pauseOnLowBattery === false;
+                const next = await api.powerAwake.update({
+                  pauseOnLowBattery: nextVal,
+                });
+                if (next && typeof next === "object") {
+                  state.powerAwake = next;
+                }
+              },
+              {
+                controls: [$("switch-power-awake-low-battery")],
+                onSettled: () => {
+                  renderTopBar();
+                  renderSettingsSection();
+                },
+              },
+            );
           },
         );
         $("btn-power-awake-top")?.addEventListener("click", async () => {
           if (!api.powerAwake || !state.powerAwake) return;
           if (state.powerAwake.effectiveState !== "blocking") return;
-          state.powerAwake = await api.powerAwake.setTemporaryPause(true);
-          renderTopBar();
-          renderSettingsSection();
+          await runLockedAction(
+            "power-awake-pause",
+            async () => {
+              const next = await api.powerAwake.setTemporaryPause(true);
+              if (next && typeof next === "object") {
+                state.powerAwake = next;
+              }
+            },
+            {
+              controls: [
+                $("btn-power-awake-top"),
+                $("btn-power-awake-settings-pause"),
+              ],
+              onSettled: () => {
+                renderTopBar();
+                renderSettingsSection();
+              },
+            },
+          );
         });
         $("btn-power-awake-settings-pause")?.addEventListener(
           "click",
           async () => {
             if (!api.powerAwake || !state.powerAwake) return;
             const nextPaused = state.powerAwake.effectiveState === "blocking";
-            state.powerAwake =
-              await api.powerAwake.setTemporaryPause(nextPaused);
-            renderTopBar();
-            renderSettingsSection();
+            await runLockedAction(
+              "power-awake-pause",
+              async () => {
+                const next = await api.powerAwake.setTemporaryPause(nextPaused);
+                if (next && typeof next === "object") {
+                  state.powerAwake = next;
+                }
+              },
+              {
+                controls: [
+                  $("btn-power-awake-top"),
+                  $("btn-power-awake-settings-pause"),
+                ],
+                onSettled: () => {
+                  renderTopBar();
+                  renderSettingsSection();
+                },
+              },
+            );
           },
         );
         $("btn-save-diag").addEventListener("click", async () => {
-          try {
-            await api.settings.saveDiagnostics();
-            showToast(t("settingsDiagnosticsSaved"));
-          } catch (err) {
-            showToast(String(err), true);
-          }
+          await runLockedAction(
+            "save-diag",
+            async () => {
+              await api.settings.saveDiagnostics();
+              showToast(t("settingsDiagnosticsSaved"));
+            },
+            {
+              controls: [$("btn-save-diag")],
+            },
+          );
         });
 
         // Live push subscriptions
         api.gatewayMode.onState((next) => {
+          if (!next || typeof next !== "object") return;
           state.gatewayMode = next;
           syncControllerSnapshotSeq(next);
           renderTopBar();
           renderResourcesSection();
         });
         api.airgap.onState((next) => {
-          state.airgap = next;
+          state.airgap =
+            next && typeof next === "object"
+              ? next
+              : { enabled: false, blockedCount: 0 };
           renderTopBar();
           renderSettingsSection();
-          void refreshGatewayData();
+          void refreshGatewayData().catch(() => undefined);
         });
         api.powerAwake?.onState?.((next) => {
-          state.powerAwake = next;
+          state.powerAwake = next && typeof next === "object" ? next : null;
           renderTopBar();
           renderSettingsSection();
         });
@@ -3800,9 +4261,13 @@
         // Periodic lightweight poll (5s)
         setInterval(() => {
           if (document.visibilityState === "hidden") return;
-          void refreshGatewayData();
-          if (state.tab === "resources") void refreshResources();
-          if (state.tab === "network") void refreshNetwork();
+          void refreshGatewayData().catch(() => undefined);
+          if (state.tab === "resources") {
+            void refreshResources().catch(() => undefined);
+          }
+          if (state.tab === "network") {
+            void refreshNetwork().catch(() => undefined);
+          }
         }, 5000);
 
         void bootstrap();
