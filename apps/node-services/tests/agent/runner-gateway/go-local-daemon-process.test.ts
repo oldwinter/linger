@@ -1,4 +1,5 @@
 import { createRuntimeModelCall } from "../../../src/runtime-model-call.js";
+import { modelCallPolicies } from "../../../src/model-tasks.js";
 import { runtimeModelGateway } from "../../../src/agent/runner-gateway/runtime-model-gateway.js";
 import { createLocalContextRuntimeBackend } from "../../../src/agent/executor/local-backend.js";
 import {
@@ -630,6 +631,463 @@ processTest(
           const timer = setTimeout(() => child?.kill("SIGKILL"), 3_000);
           try {
             await within(exited, "Pi daemon cleanup", 5_000);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      } finally {
+        await handle.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  },
+  60_000,
+);
+
+processTest(
+  "rejects standby local models without engine requests and health-checks loaded local models during Memory and Wiki inference",
+  async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "go-daemon-pi-standby-"));
+    const computerId = "computer-pi-standby";
+    const owner = {
+      tenantId: "tenant-pi-standby",
+      ownerActorId: "human-pi-standby",
+    };
+    const anotherMe = {
+      tenantId: owner.tenantId,
+      agentActorId: "actor-pi-standby",
+    };
+    const fixtureModel = "localmodels-lib-fixture/model";
+    const standbyModel = "localmodels-lib-standby/model";
+    const token = runnerToken(computerId, owner.tenantId, owner.ownerActorId);
+    const gateway = createTestRunnerGateway({
+      computerDaemonIdentityVerifier: createComputerDaemonIdentityVerifier(),
+    });
+    testRegistryOf(gateway).enroll({ computerId, ...owner });
+    const model = createRuntimeModelCall({
+      gateway: runtimeModelGateway(gateway),
+      placements: async () => [
+        {
+          ...owner,
+          computerId,
+          runtimeType: "pi",
+          agentId: "agent-pi-standby",
+          agentActorId: anotherMe.agentActorId,
+        },
+      ],
+    });
+    const inputs: string[] = [];
+    const sessionErrors: string[] = [];
+    const kitToken = "a".repeat(43);
+    const mgmtToken = "b".repeat(43);
+    const baseRuntime = JSON.parse(
+      await readFile(
+        "../computer/local-daemon/internal/localmodels/testdata/model-runtime-v1.json",
+        "utf8",
+      ),
+    ) as {
+      model_id: string;
+      instance_id: string;
+      revision?: string;
+      resources: { effective_context_window: number };
+    };
+    const fixtureRuntime = {
+      ...baseRuntime,
+      model_id: "fixture",
+      resources: {
+        ...baseRuntime.resources,
+        effective_context_window: 128_000,
+      },
+    };
+    let libraryJson = "";
+    let healthChecks = 0;
+    const server = createServer((request, response) => {
+      if (
+        (request.method === "GET" && request.url === "/health") ||
+        (request.method === "GET" &&
+          request.url === "/v1/runtimes/fixture" &&
+          request.headers.authorization === `Bearer ${kitToken}`)
+      ) {
+        healthChecks++;
+        if (request.url === "/health") {
+          response.writeHead(200).end("ok");
+          return;
+        }
+        response.writeHead(200, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            schema: "localmodels.runtimes/v1",
+            models: [fixtureRuntime],
+          }),
+        );
+        return;
+      }
+      if (
+        request.method === "GET" &&
+        request.url === "/v1/library/status" &&
+        request.headers.authorization === `Bearer ${mgmtToken}`
+      ) {
+        response
+          .writeHead(200, { "content-type": "application/json" })
+          .end(libraryJson);
+        return;
+      }
+      if (
+        request.method === "POST" &&
+        request.url === "/v1/library/lifecycle" &&
+        request.headers.authorization === `Bearer ${mgmtToken}`
+      ) {
+        const jobId = String(request.headers["x-localmodels-request"] ?? "");
+        response
+          .writeHead(202, { "content-type": "application/json" })
+          .end(JSON.stringify({ job_id: jobId }));
+        return;
+      }
+      if (
+        request.method === "GET" &&
+        request.url?.startsWith("/v1/jobs/") &&
+        request.url.endsWith("/events") &&
+        request.headers.authorization === `Bearer ${mgmtToken}`
+      ) {
+        response
+          .writeHead(200, { "content-type": "application/x-ndjson" })
+          .end(
+            '{"data":{"schema":"localmodels.lifecycle/v1","result":{"already_healthy":["fixture"]}}}\n{"exit_code":0}\n',
+          );
+        return;
+      }
+      if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
+        response.writeHead(404).end();
+        return;
+      }
+      let input = "";
+      request.setEncoding("utf8").on("data", (chunk: string) => {
+        input += chunk;
+      });
+      request.once("end", () => {
+        inputs.push(input);
+        const content = input.includes("Memory fixture evidence")
+          ? '{"answer":"memory"}'
+          : "Wiki fixture reply.";
+        const chunk = (delta: object, finish_reason: string | null) =>
+          JSON.stringify({
+            id: "fixture",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "model",
+            choices: [{ index: 0, delta, finish_reason }],
+          });
+        response
+          .writeHead(200, { "content-type": "text/event-stream" })
+          .end(
+            `data: ${chunk({ role: "assistant", content }, null)}\n\ndata: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`,
+          );
+      });
+    });
+    const handle = attachRunnerGatewayWebSocket({
+      server,
+      gateway,
+      onSessionError: (error) => sessionErrors.push(String(error)),
+      credentialAuthenticators: [
+        createTestRunnerCredentialAuthority([
+          {
+            runnerId: computerId,
+            token,
+            credentialGeneration: 0,
+            tenantOwners: [owner],
+          },
+        ]),
+      ],
+    });
+    let child: ChildProcess | undefined;
+    try {
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const port = (server.address() as AddressInfo).port;
+      const pi = path.resolve(
+        process.cwd(),
+        "../computer/node_modules/.bin/pi",
+      );
+      const binary = path.join(root, "bin", "linger-computer-daemon");
+      const config = path.join(root, "computer.json");
+      const source = path.join(root, "daemon-state", "model-source");
+      const profile = path.join(source, "pi-home", ".pi", "agent");
+      const baseUrl = `http://127.0.0.1:${port}/v1`;
+      const kitModuleDir = path.join(root, "kit-modules");
+      const kitPkgDir = path.join(kitModuleDir, "localmodels");
+      const tool = path.join(root, "localmodels-fixture");
+      const keyFile = path.join(source, "fixture-key");
+      const offlinePolicy = await readFile(
+        "../computer/local-daemon/internal/kitpolicy/offline.json",
+        "utf8",
+      );
+      const row = {
+        name: "Fixture",
+        quant: "f16",
+        fit: "system",
+        pool: "system",
+        context_tokens: 128_000,
+        availability: { downloadable: true },
+      };
+      const library = {
+        schema: "localmodels.library-status/v1",
+        host: {
+          platform: process.platform,
+          arch: os.arch() === "x64" ? "x86_64" : os.arch(),
+        },
+        models: [
+          {
+            ...row,
+            id: "fixture",
+            pi_model: fixtureModel,
+            state: "loaded",
+            instance_id: fixtureRuntime.instance_id,
+            model_runtime: fixtureRuntime,
+            runtime: {
+              schema: "localmodels.serving/v1",
+              engine_family: "llama.cpp",
+              thinking_control: "none",
+              json_schema: true,
+              streaming_json_schema: true,
+            },
+            endpoint: { base_url: baseUrl },
+            pi_spec: {
+              provider: "localmodels-lib-fixture",
+              model: "model",
+              pi_model: fixtureModel,
+              api: "openai-completions",
+              base_url: baseUrl,
+              api_key_file: keyFile,
+              context_tokens: row.context_tokens,
+              efforts: ["low", "medium", "high"],
+            },
+          },
+          { ...row, id: "standby", pi_model: standbyModel, state: "idle" },
+        ],
+      };
+      libraryJson = JSON.stringify(library);
+      const handshake = JSON.stringify({
+        schema: "localmodels.model-server/v1",
+        port,
+        token: kitToken,
+        management_token: mgmtToken,
+        private_status: true,
+        chat: true,
+        audio: false,
+        capacity: false,
+      });
+      const credential = path.join(root, "runner-token");
+      await mkdir(profile, { recursive: true });
+      await mkdir(kitPkgDir, { recursive: true });
+      await Promise.all([
+        installDaemonBinary(binary),
+        writeFile(keyFile, "fixture", { mode: 0o600 }),
+        writeFile(
+          path.join(kitModuleDir, "tool.json"),
+          JSON.stringify({ schemaVersion: 1, version: "0.2.10rc2" }),
+        ),
+        writeFile(path.join(kitPkgDir, "__init__.py"), ""),
+        writeFile(path.join(kitPkgDir, "inference.py"), ""),
+        writeFile(path.join(kitPkgDir, "model_management.py"), ""),
+        writeFile(path.join(kitPkgDir, "model_server.py"), ""),
+        writeFile(path.join(kitPkgDir, "model_audio.py"), ""),
+        writeFile(path.join(kitPkgDir, "model_lifecycle.py"), ""),
+        writeFile(
+          path.join(kitPkgDir, "engine-update-policy.json"),
+          JSON.stringify({
+            schema: "localmodels.engine-update-policy/v1",
+            default_runtime: "llama.cpp",
+            repositories: { "ggml-org/llama.cpp": "llama.cpp" },
+            version_prefixes: ["b"],
+          }),
+        ),
+        writeFile(
+          `${tool}.policy.json`,
+          JSON.stringify({
+            schema: "localmodels.inference/v1",
+            result: JSON.parse(offlinePolicy),
+          }),
+        ),
+        writeFile(`${tool}.handshake.json`, `${handshake}\n`),
+        writeFile(
+          tool,
+          [
+            "#!/bin/sh",
+            'if [ "$1" = "-I" ]; then',
+            '  exec /bin/cat "$0.policy.json"',
+            "fi",
+            'if [ "$5" = "localmodels.model_server" ]; then',
+            '  /bin/cat "$0.handshake.json"',
+            "  exec /bin/cat >/dev/null",
+            "fi",
+            "exit 1",
+            "",
+          ].join("\n"),
+          { mode: 0o700 },
+        ),
+        writeFile(credential, token, { mode: 0o600 }),
+        writeFile(
+          path.join(profile, "models.json"),
+          JSON.stringify({
+            providers: {
+              "localmodels-lib-fixture": {
+                baseUrl,
+                api: "openai-completions",
+                apiKey: "fixture",
+                models: [{ id: "model" }],
+              },
+            },
+          }),
+        ),
+        writeFile(
+          path.join(profile, "settings.json"),
+          JSON.stringify({
+            defaultProvider: "localmodels-lib-fixture",
+            defaultModel: "model",
+          }),
+        ),
+        writeFile(
+          config,
+          JSON.stringify({
+            runner_id: computerId,
+            display_name: "Pi standby fixture",
+            gateway: {
+              url: `ws://127.0.0.1:${port}/v1/runner-gateway`,
+              token_file: credential,
+            },
+            state_directory: path.join(root, "daemon-state"),
+            local_models: {
+              python: tool,
+              module_directory: kitModuleDir,
+              state_directory: source,
+              base_directory: source,
+            },
+            enabled_runtimes: ["pi"],
+            runtime_paths: { pi },
+            workspace_grants: [
+              {
+                grant_id: "grant-pi-standby",
+                tenant_id: owner.tenantId,
+                mode: "workspace-write",
+                scope: "owner",
+                root_path: root,
+              },
+            ],
+          }),
+          { mode: 0o600 },
+        ),
+      ]);
+      let stderr = "";
+      child = startDaemon(
+        binary,
+        config,
+        root,
+        (value) => {
+          stderr += value;
+        },
+        [path.dirname(process.execPath), "/usr/bin", "/bin"],
+      );
+      await vi.waitFor(
+        () => {
+          if (sessionErrors.length)
+            throw new Error(
+              `Pi daemon Gateway error: ${sessionErrors[0]}; ${stderr}`,
+            );
+          expect(gateway.supportsModelInvoke(computerId, "pi"), stderr).toBe(
+            true,
+          );
+          expect(
+            gateway.localModelsSnapshot(computerId)?.models,
+            stderr,
+          ).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                pi_model: fixtureModel,
+                state: "loaded",
+              }),
+              expect.objectContaining({
+                pi_model: standbyModel,
+                state: "idle",
+              }),
+            ]),
+          );
+        },
+        { timeout: 15_000 },
+      );
+      const signal = AbortSignal.timeout(20_000);
+      // Address the idle row directly so fallback routing cannot substitute
+      // the loaded default. No inference may reach the engine.
+      await expect(
+        gateway.invokeModel(computerId, {
+          ...owner,
+          agentId: "agent-pi-standby",
+          runtimeType: "pi",
+          model: standbyModel,
+          mode: "text",
+          reasoningEffort: "none",
+          input: "Standby fixture",
+          queue: {
+            kind: "wiki",
+            key: "fixture-standby",
+            priority: modelCallPolicies.wiki.priority,
+          },
+          timeoutMs: 20_000,
+          signal,
+        }),
+      ).resolves.toMatchObject({
+        outcome: "unavailable",
+        failure_code: "local_model_standby",
+      });
+      expect(inputs).toHaveLength(0);
+      expect(healthChecks).toBe(0);
+      const beforeInference = healthChecks;
+      await expect(
+        model.chain(
+          { kind: "memory", key: "fixture-facts", owner, signal },
+          (chain) =>
+            chain.call({
+              step: "extract",
+              input: "Memory fixture evidence",
+              schemaName: "fact",
+              outputSchema: {
+                type: "object",
+                required: ["answer"],
+                properties: { answer: { type: "string" } },
+              },
+            }),
+        ),
+      ).resolves.toEqual({
+        output: { answer: "memory" },
+        model: fixtureModel,
+        contextWindow: row.context_tokens,
+      });
+      await expect(
+        model.chain(
+          { kind: "wiki", key: "fixture-wiki", anotherMe, signal },
+          (chain) =>
+            chain.text({ step: "write", input: "Wiki fixture evidence" }),
+        ),
+      ).resolves.toEqual({
+        output: "Wiki fixture reply.",
+        model: fixtureModel,
+        contextWindow: row.context_tokens,
+      });
+      expect(inputs).toHaveLength(2);
+      expect(healthChecks - beforeInference).toBeGreaterThanOrEqual(2);
+      expect(inputs[1]).toContain("Wiki fixture evidence");
+    } finally {
+      model.close();
+      try {
+        if (child && child.exitCode === null && child.signalCode === null) {
+          const exited = new Promise<void>((resolve) =>
+            child!.once("exit", () => resolve()),
+          );
+          child.kill("SIGTERM");
+          const timer = setTimeout(() => child?.kill("SIGKILL"), 3_000);
+          try {
+            await within(exited, "Pi standby daemon cleanup", 5_000);
           } finally {
             clearTimeout(timer);
           }
