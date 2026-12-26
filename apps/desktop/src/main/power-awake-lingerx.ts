@@ -600,6 +600,12 @@ export class PowerAwakeLingerxModule implements Module {
             frame.herdrCoreWorkingIds ?? [],
             frame.herdrCoreWatchOnline,
           );
+        } else if (this.#daemonReportsHerdrCore) {
+          // A reset frame may be the only exit signal when already offline.
+          this.#daemonReportsHerdrCore = false;
+          const immediateRelease = this.#clearHerdrCoreSource();
+          this.#evaluate({ immediateRelease });
+          return;
         }
         this.#evaluate();
       }),

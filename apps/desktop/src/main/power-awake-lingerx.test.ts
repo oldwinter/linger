@@ -607,6 +607,71 @@ describe("PowerAwakeLingerxModule", () => {
     await h.host.stop("quit");
   });
 
+  it.each([false, true])(
+    "drops herdr work on a reset frame with a subsequent disconnect event = %s",
+    async (disconnect) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const h = await createHarness({
+        herdrCoreWorkingIds: ["local/worker"],
+        herdrCoreWatchOnline: true,
+      });
+      if (!disconnect) {
+        // A repeated disconnected state emits no second connection event.
+        h.host.ctx.bus.emit("computer.connection", "disconnected");
+      }
+      expect(h.blocker.active.size).toBe(1);
+      h.setHerdrCore(undefined);
+      if (disconnect)
+        h.host.ctx.bus.emit("computer.connection", "disconnected");
+      expect(h.blocker.active.size).toBe(0);
+      h.advanceNow(120_000);
+      vi.advanceTimersByTime(120_000);
+      await h.guard.reconcileNow();
+      expect(h.guard.activeRunIds()).toEqual([]);
+      expect(h.blocker.active.size).toBe(0);
+      await h.host.stop("quit");
+    },
+  );
+
+  it("clears a settling herdr source without dropping other work and restores legacy Pocket fallback", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = await createHarness({
+      herdrCoreWorkingIds: ["local/worker"],
+      herdrCoreWatchOnline: true,
+      pocketActivity: () => ({
+        authenticated: true,
+        online: true,
+        localTerminalRunIds: ["pocket:local:worker"],
+        localObservedAtMs: 1_700_000_000_000,
+        remoteActiveRunIds: [],
+      }),
+    });
+    h.guard.addActiveRun("other", "test");
+    h.setHerdrCore([], true);
+    h.setHerdrCore(undefined);
+    expect(h.guard.activeRunIds()).toEqual(["other"]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.blocker.active.size).toBe(1);
+    await h.guard.reconcileNow();
+    expect(h.guard.activeRunIds()).toContain("pocket:local:worker");
+    expect(h.blocker.startedHistory).toHaveLength(1);
+    await h.host.stop("quit");
+  });
+
+  it("does not carry a paused task across a daemon reset into the next task", async () => {
+    const h = await createHarness({
+      herdrCoreWorkingIds: ["local/old"],
+      herdrCoreWatchOnline: true,
+    });
+    h.guard.setTemporaryPause(true);
+    h.setHerdrCore(undefined);
+    h.setHerdrCore(["local/next"], true);
+    expect(h.guard.activeRunIds()).toEqual(["herdr:local/next"]);
+    expect(h.guard.snapshot().temporarilyPaused).toBe(false);
+    expect(h.blocker.active.size).toBe(1);
+    await h.host.stop("quit");
+  });
+
   it("uses authoritative herdr-core activity, ignores pocket local fallback, and settles for 45 seconds", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const pocket = [
