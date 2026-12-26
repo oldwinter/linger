@@ -235,6 +235,12 @@ type Service struct {
 	lanBoundIPs         []string
 	lanEffective        bool
 
+	// ocrModelMu is a leaf lock protecting recently discovered OCR model IDs
+	// so lifecycle requests distinguish known OCR models from unknown IDs when
+	// LocalMediaService is unavailable.
+	ocrModelMu     sync.RWMutex
+	knownOCRModels map[string]struct{}
+
 	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
 	activityHook   atomic.Pointer[func()]
