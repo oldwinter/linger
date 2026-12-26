@@ -35,7 +35,7 @@
 | **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.gz`                                                      | 解压即用（需 glibc 2.35+）                                                                            |
 
 - **3+1 统一增量、断点续传与本地模型双轨热更新（Schema 3）**：桌面端内置自动更新器支持将 `web`、`backend` 与 `localmodels` / `localmodels-python` 引擎包纳入统一签名清单（Schema 3 manifest）增量升级——当版本仅更新本地模型引擎或 Python 运行时时，桌面端会在后台静默完成热切换（零遮罩、零服务重启），并与 Web/Backend 隔离失败域（失败仅写入本地 `localmodels-denylist.json` 回退而不连带回滚主应用）。更新下载现已加固为 `.part` 断点续传与自动重试，网络或代理中断时保留已缓存进度，在 **Settings › About** 或账户菜单点击检查更新也会就地展示检查时间与下载进度（详见 [06 · 更新排障](./06-cli-and-troubleshooting.md#5-更新卡住等待空闲31-热更新或需要回退)）；**Settings › Models** 详情页不再保留独立的本地模型运行时手动更新界面。
-- **冷启动独立恢复界面与磁盘空间保护**：若桌面端首次启动或重启后本地服务初始化超时、异常中止或触发本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`），桌面端会以独立的 **Local Service Recovery** 恢复界面替代空白屏——保留你的历史对话与本地文件。仅在发生可自动恢复的故障时，页面才会显示重试倒计时。你可以展开脱敏诊断摘要、导出日志，或点击 **Restart Local Service**（也可按 `Enter`）。磁盘写满时不会自动重试，请先腾出空间再重启本地服务，无需重置或删除 LingerX 数据（详见 [06 · 冷启动与 PostgreSQL 磁盘耗尽排查](./06-cli-and-troubleshooting.md#11-冷启动异常postgresql-磁盘耗尽与浏览器网站数据受限)）。
+- **冷启动独立恢复界面与磁盘空间保护**：若桌面端首次启动或重启后本地服务初始化超时、异常中止或触发本机 PostgreSQL 磁盘写满（`SQLSTATE 53100`），桌面端会以独立的 **Local Service Recovery** 恢复界面替代空白屏——保留你的历史对话与本地文件。仅在发生可自动恢复的故障时，页面才会显示重试倒计时。若提示需要手动恢复或重新规划安装，请按页面指引处理。你可以展开脱敏诊断摘要、导出日志，或点击 **Restart Local Service**（也可按 `Enter`）。磁盘写满时不会自动重试，请先腾出空间再重启本地服务，无需重置或删除 LingerX 数据（详见 [06 · 冷启动与 PostgreSQL 磁盘耗尽排查](./06-cli-and-troubleshooting.md#11-冷启动异常postgresql-磁盘耗尽与浏览器网站数据受限)）。
 
 ### 方式二：Android 伴侣与端侧离线 App 安装
 
@@ -106,7 +106,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
   - 若 Windows NVIDIA 驱动 CUDA 版本过旧，引导会直接提示所需最低驱动版本并提供驱动升级指引或自动更新入口。
   - 若其他程序占用了显存/内存或本地模型网关端口，引导会给出明确原因与 **Check again** 复检按钮。
 - **Model API key（BYOK）**：使用自己的云端 API Key 或已有本地模型服务（如 Ollama / LM Studio / oMLX）。支持常见服务商预设（含 Zhipu GLM、Volcano Engine Ark 及自定义 OpenAI/Anthropic 兼容端点），内置 **List models** 拉取模型列表与 **Test** 连通性检测，API Key 仅保存在本机。
-- **Subscription（订阅制 CLI）**：检测并授权本机已登录的编码 CLI 订阅（如 Codex、Claude Code、Antigravity、DeepSeek Harness 等共 9 种原生运行时，支持浏览器 OAuth 回调或设备码授权）。
+- **Subscription（订阅制 CLI）**：首次引导可选择 **Codex、Claude Code 或 Antigravity**。按提示登录后即可使用订阅。要检查本机支持的全部 9 种运行时，请参阅 [06 · 本机 CLI 工具参考](./06-cli-and-troubleshooting.md#本机cli工具参考) 中的 `linger-computer runtime check`。
 
 > [!TIP]
 > 在下载体积较大的本地模型期间，引导页面提供 **Use Subscription or a model API key meanwhile** 选项，你可以先用订阅或 API Key 立即开始聊天，本地模型会在后台继续下载。

@@ -12,7 +12,7 @@
 | 02   | [界面导览、极简模式与专家模式](./02-interface-and-modes.md)           | 日常/工程双模式对称热切换、实时中心原地交互浮层、状态分组侧栏、临时对话、回复遥测与单条朗读、区块引用/表格复制/Glance 缩放、思考强度胶囊、9 款运行时图标与防休眠守卫        |
 | 03   | [AnotherMe、多助手管理与日常协作](./03-anotherme-and-assistants.md)   | AnotherMe、共享 MCP/Skills 与通用命令行工具/DeepSeek 扩展、直聊背景资料卡与技能版本恢复、安全清理、群聊暂扣与分享审查、多 Agent 验证汇总与常见 GitHub/Git 审批分级          |
 | 04   | [本地模型、隐私保护与网络流量透明](./04-local-models-and-privacy.md)  | 全模态本地模型（含 PP-OCRv6 与语音引擎）、自定义仓库/目录模型、低内存网关模式与 7 协议统一网关、后台模型控温、上下文环形表压缩、助手工作文件夹、隐私气闸暂停态与 TUN 代理   |
-| 05   | [集成终端、跨设备协同与进阶能力](./05-terminal-and-power-features.md) | Herdr Core（7 引擎转录、Prompt 卡、Turn Diff、Aqua 修复与多文件引用托盘）、Chrome 标签分组与 CUA 3 秒防打扰、Bot 中心移动端、信任网络本地态、Evolution Atlas v0.14.0 影院   |
+| 05   | [集成终端、跨设备协同与进阶能力](./05-terminal-and-power-features.md) | Herdr Core（7 引擎转录、Prompt 卡、Turn Diff、Aqua 修复与多文件引用托盘）、Chrome 标签分组与 CUA 接管暂停、Bot 中心移动端、信任网络本地态、Evolution Atlas v0.14.0 影院     |
 | 06   | [CLI 工具、日志诊断与常见问题排查](./06-cli-and-troubleshooting.md)   | `linger-computer`（含 9 运行时 `dsh`）/ `teamhub`（含 `ocr` 与 `models custom`）/ `linger` CLI、冷启动与 PostgreSQL 磁盘耗尽排查、TUN Fake-IP 联网搜索与 8 秒停止重试排障   |
 | 07   | [外部个人 IM 通道](./07-messaging-channels.md)                        | Telegram、Discord、飞书/Lark、Slack、钉钉、Matrix、Mattermost 的纯出站配置、六位配对码、决策卡、`/status` 与 `/stop` 快捷控单、飞行模式与 Another Me 旁聊树集成             |
 | 维护 | [文档持续自动维护规范](./MAINTENANCE.md)                              | 事实核验铁律、上游低冲突规则、基于 `.sync-state.json` 的增量更新流程与自检命令                                                                                              |
