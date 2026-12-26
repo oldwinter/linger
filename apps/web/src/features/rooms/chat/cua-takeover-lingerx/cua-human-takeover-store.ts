@@ -43,12 +43,14 @@ export function useCuaHumanTakeoverPrefs(): {
   readonly hasDesktopBridge: boolean;
   readonly connectedToDaemon: boolean;
   readonly hasDaemonPrefs: boolean;
+  readonly hintsConnectionKey: string;
   readonly listenerHealth: CuaHumanTakeoverListenerHealth | undefined;
   readonly listenerDegraded: boolean;
   readonly listenerDegradedReason: string | undefined;
 } {
   const { supported, snapshot } = useOpenKitchenSnapshot();
-  const hasDesktopBridge = Boolean(supported && getOpenKitchenBridge());
+  const bridge = getOpenKitchenBridge();
+  const hasDesktopBridge = Boolean(supported && bridge);
   const connectedToDaemon = Boolean(hasDesktopBridge && snapshot?.available);
   const daemonPrefs = connectedToDaemon
     ? snapshot?.humanTakeoverPrefs
@@ -66,6 +68,10 @@ export function useCuaHumanTakeoverPrefs(): {
     hasDesktopBridge,
     connectedToDaemon,
     hasDaemonPrefs: Boolean(daemonPrefs),
+    hintsConnectionKey:
+      !bridge || snapshot?.available === false
+        ? "offline"
+        : (snapshot?.daemonInstanceId ?? "local"),
     listenerHealth,
     listenerDegraded,
     listenerDegradedReason: ht?.listenerDegradedReason,
@@ -160,6 +166,127 @@ export function stopCuaHumanControl(
   options?: CuaHumanTakeoverControlOptions,
 ): Promise<OpenKitchenActionResult> {
   return sendControlAction("stop_control", options);
+}
+
+export interface CuaTakeoverHintCapsuleActionOptions {
+  readonly capsuleId: string;
+  readonly roomId?: string;
+  readonly agentId?: string;
+}
+
+export function rememberCuaTakeoverHint(
+  options: CuaTakeoverHintCapsuleActionOptions,
+): Promise<OpenKitchenActionResult> {
+  const capsuleId = options.capsuleId.trim();
+  if (!capsuleId) {
+    return Promise.resolve({
+      ok: false,
+      code: "INVALID_CAPSULE_ID",
+      error: "A valid takeover capsule id is required",
+    });
+  }
+  if (!getOpenKitchenBridge()) {
+    return Promise.resolve({
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    });
+  }
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+    type: "human_takeover_hint_action",
+    action: "remember",
+    capsuleId,
+    ...(options.roomId ? { roomId: options.roomId } : {}),
+    ...(options.agentId ? { agentId: options.agentId } : {}),
+  });
+}
+
+export function dismissCuaTakeoverHint(
+  options: CuaTakeoverHintCapsuleActionOptions,
+): Promise<OpenKitchenActionResult> {
+  const capsuleId = options.capsuleId.trim();
+  if (!capsuleId) {
+    return Promise.resolve({
+      ok: false,
+      code: "INVALID_CAPSULE_ID",
+      error: "A valid takeover capsule id is required",
+    });
+  }
+  if (!getOpenKitchenBridge()) {
+    return Promise.resolve({
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    });
+  }
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+    type: "human_takeover_hint_action",
+    action: "dismiss",
+    capsuleId,
+    ...(options.roomId ? { roomId: options.roomId } : {}),
+    ...(options.agentId ? { agentId: options.agentId } : {}),
+  });
+}
+
+export function listCuaTakeoverHints(
+  agentId?: string,
+): Promise<OpenKitchenActionResult> {
+  if (!getOpenKitchenBridge()) {
+    return Promise.resolve({
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    });
+  }
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+    type: "human_takeover_hint_action",
+    action: "list",
+    ...(agentId ? { agentId } : {}),
+  });
+}
+
+export function deleteCuaTakeoverHint(
+  hintId: string,
+  agentId?: string,
+): Promise<OpenKitchenActionResult> {
+  const trimmed = hintId.trim();
+  if (!trimmed) {
+    return Promise.resolve({
+      ok: false,
+      code: "INVALID_HINT_ID",
+      error: "A valid hint id is required",
+    });
+  }
+  if (!getOpenKitchenBridge()) {
+    return Promise.resolve({
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    });
+  }
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+    type: "human_takeover_hint_action",
+    action: "delete",
+    hintId: trimmed,
+    ...(agentId ? { agentId } : {}),
+  });
+}
+
+export function clearAllCuaTakeoverHints(
+  agentId?: string,
+): Promise<OpenKitchenActionResult> {
+  if (!getOpenKitchenBridge()) {
+    return Promise.resolve({
+      ok: false,
+      code: "UNSUPPORTED",
+      error: "Local desktop app bridge is unavailable",
+    });
+  }
+  return sendOpenKitchenTakeoverInput(CUA_HUMAN_TAKEOVER_SESSION_ID, {
+    type: "human_takeover_hint_action",
+    action: "clear_all",
+    ...(agentId ? { agentId } : {}),
+  });
 }
 
 /** Retained as a no-op test helper now that prefs live strictly in the daemon snapshot. */

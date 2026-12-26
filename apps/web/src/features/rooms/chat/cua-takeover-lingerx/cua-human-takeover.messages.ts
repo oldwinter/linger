@@ -48,4 +48,23 @@ export const cuaHumanTakeoverMessages = defineMessages("cuaHumanTakeover", {
   bannerListenerSlowRunningCopy:
     "Mouse and keyboard detection may respond slightly slower right now. Check Accessibility permissions or stop manually anytime.",
   controlError: "Could not update control state right now. Try again.",
+  capsuleAriaLabel: "Suggested takeover workaround",
+  capsuleRememberAction: "Remember this workaround",
+  capsuleDismissAction: "Don't remember",
+  capsulePrivacyHint:
+    "Saved locally only if you confirm \u00b7 0 keystrokes recorded",
+  capsuleRememberedToast: "Workaround saved locally for this window.",
+  capsuleActionError: "Could not update this workaround right now. Try again.",
+  hintsManageToggleShow: "Manage remembered workarounds",
+  hintsManageToggleHide: "Hide remembered workarounds",
+  hintsManageDescription:
+    "Window-level workarounds you explicitly saved after stepping in (up to 50 per workspace, local only).",
+  hintsLoading: "Loading remembered workarounds\u2026",
+  hintsEmpty:
+    "No remembered workarounds yet. Nothing is saved unless you choose Remember after taking over.",
+  hintsClearAllAction: "Clear all",
+  hintsDeleteAria: "Remove workaround: {hint}",
+  hintsUsedCount: "Reused {count}\u00d7",
+  hintsLoadError: "Could not load remembered workarounds right now.",
+  hintsDeleteError: "Could not remove that workaround right now. Try again.",
 });

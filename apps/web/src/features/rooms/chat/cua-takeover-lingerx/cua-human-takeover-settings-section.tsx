@@ -23,6 +23,7 @@ import {
   updateCuaHumanTakeoverPrefs,
   useCuaHumanTakeoverPrefs,
 } from "./cua-human-takeover-store";
+import { CuaTakeoverHintsSettingsCard } from "./cua-takeover-hints-settings-card";
 
 export type CuaHumanTakeoverHostAvailability =
   | "local"
@@ -69,6 +70,7 @@ export function CuaHumanTakeoverSettingsSection({
     connectedToDaemon,
     hasDaemonPrefs,
     hasDesktopBridge,
+    hintsConnectionKey,
     listenerDegraded,
     listenerHealth,
     prefs,
@@ -253,6 +255,15 @@ export function CuaHumanTakeoverSettingsSection({
             />
             <span>{t(m.privacyNote)}</span>
           </div>
+
+          <CuaTakeoverHintsSettingsCard
+            key={
+              hostAvailability === "local"
+                ? hintsConnectionKey
+                : hostAvailability
+            }
+            interactive={interactive}
+          />
 
           {saveError ? (
             <p
