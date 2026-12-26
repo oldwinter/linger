@@ -47,6 +47,7 @@ import {
   type TeachTaskSessionSnapshot,
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
+import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -686,6 +687,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
     resetDefaults: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
+    getModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxGetModelPreset, request),
+    saveModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxSaveModelPreset, request),
+    deleteModelPreset: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxDeleteModelPreset, request),
     getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
     preflightRelocate: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),
@@ -793,6 +800,7 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);

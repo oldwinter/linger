@@ -367,3 +367,139 @@ func TestAntigravityInspectorCancelDuringNativeProbeSkipsIdentityRead(t *testing
 		t.Fatalf("Inspect error = %v", err)
 	}
 }
+
+func TestAntigravityInspectorRefreshesStaleOrcaQuotaViaCLIUsage(t *testing.T) {
+	now := time.Date(2026, 12, 25, 21, 30, 0, 0, time.UTC)
+	staleAt := now.Add(-2 * time.Hour)
+	home := t.TempDir()
+	env := map[string]string{"HOME": home, "GEMINI_API_KEY": "secret-must-not-leak"}
+	appDir := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "antigravity-oauth-token"), []byte(`{"sub":"sub-a","email":"a@example.test","access_token":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgy := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(fakeAgy, []byte{0x7f, 'E', 'L', 'F'}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	staleOrca := `{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [{"id":"acct-a","email":"a@example.test","subject":"sub-a"}],
+				"activeAccountId": "acct-a",
+				"selectedAccountId": "acct-a",
+				"currentAccount": {"email":"a@example.test","subject":"sub-a","identityKnown":true}
+			},
+			"rateLimits": {
+				"antigravityAccounts": [{
+					"accountId": "acct-a",
+					"active": true,
+					"rateLimits": {
+						"provider": "antigravity",
+						"status": "ok",
+						"updatedAt": ` + timeToMillisString(staleAt) + `,
+						"buckets": [
+							{"id":"gemini-5h","windowMinutes":300,"usedPercent":100,"resetsAt":` + timeToMillisString(now.Add(2*time.Hour)) + `},
+							{"id":"gemini-weekly","windowMinutes":10080,"usedPercent":51}
+						]
+					}
+				}]
+			}
+		}
+	}`
+	liveCLI := `{
+		"status": "SUCCESS",
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini Models",
+						"buckets": [
+							{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.47,"reset_time":"2026-12-27T09:34:11Z"},
+							{"id":"gemini-5h","window":"5h","remaining_fraction":0.74,"reset_time":"2026-12-25T22:00:07Z"}
+						]
+					},
+					{
+						"name": "Claude and GPT models",
+						"buckets": [
+							{"id":"3p-weekly","window":"weekly","remaining_fraction":0.31,"reset_time":"2026-12-29T09:44:51Z"},
+							{"id":"3p-5h","window":"5h","remaining_fraction":1}
+						]
+					}
+				]
+			}
+		}
+	}`
+
+	cliCalls := 0
+	var gotEnv map[string]string
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "linux" },
+		Now:         func() time.Time { return now },
+		ResolveOrca: func(string, map[string]string) string { return "/usr/local/bin/orca-ide" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return []byte(staleOrca), nil },
+		ResolveCLI:  func(context.Context, map[string]string) string { return fakeAgy },
+		RunCLIUsage: func(_ context.Context, exe string, callEnv map[string]string) ([]byte, error) {
+			cliCalls++
+			if exe != fakeAgy {
+				t.Fatalf("exe = %q, want %q", exe, fakeAgy)
+			}
+			gotEnv = callEnv
+			return []byte(liveCLI), nil
+		},
+	})
+
+	snap, err := inspector.Inspect(context.Background(), env)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if cliCalls != 1 {
+		t.Fatalf("cliCalls = %d, want 1", cliCalls)
+	}
+	if gotEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] != "1" {
+		t.Fatalf("expected file store pinning, got %q", gotEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"])
+	}
+	if gotEnv["GEMINI_API_KEY"] != "" {
+		t.Fatalf("API key leaked into CLI usage env")
+	}
+	if len(snap.Accounts) != 1 || len(snap.Accounts[0].QuotaBuckets) != 4 {
+		t.Fatalf("expected 4 refreshed buckets, got %+v", snap.Accounts)
+	}
+	if snap.Accounts[0].QuotaBuckets[1].UsedPercent != 26 {
+		t.Fatalf("gemini-5h used_percent = %d, want 26 (refreshed from 100)", snap.Accounts[0].QuotaBuckets[1].UsedPercent)
+	}
+	if r := snap.quotaBySubject["sub-a"]; r == nil || r.UpdatedAt != now.UnixMilli() {
+		t.Fatalf("expected refreshed quotaBySubject at %d, got %+v", now.UnixMilli(), r)
+	}
+}
+
+func timeToMillisString(ts time.Time) string {
+	return strings.TrimSpace(ts.UTC().Format("2006"))[:0] + int64String(ts.UTC().UnixMilli())
+}
+
+func int64String(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

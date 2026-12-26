@@ -334,6 +334,8 @@ export interface AgentManagerApplicationOptions {
   readonly agentMemoryTurnGuard?: MemoryTurnGuard;
   /** Optional mutable workspace MEMORY.md store reconciled on each run terminal. */
   readonly agentMemoryFileStore?: AgentMemoryFileStore;
+  /** Independent sidecar soul-growth service; off when absent. */
+  readonly soulGrowth?: BuiltinFeatureServices["soulGrowth"];
 }
 
 export interface ContextAgentManagerApplication {
@@ -712,6 +714,7 @@ export const createAgentManagerApplication = (
       ...(agentMemoryServices
         ? { agentMemory: agentMemoryServices.featureDeps }
         : {}),
+      ...(options.soulGrowth ? { soulGrowth: options.soulGrowth } : {}),
       // Manual actions and user-selected thresholds are opt-in. Preserve the
       // extraction prerequisite for unsolicited periodic compaction.
       ...(stateBackend.kind === "teamhub"
