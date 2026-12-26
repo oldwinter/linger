@@ -847,6 +847,9 @@ export class RunTimeline {
 
   /** Never trigger maintenance from a cumulative or unverified tool-loop total. */
   lastContextTokens(): number | undefined {
+    // Usage reporting can fall back to a child's first response. Its window
+    // says nothing about the parent session we would compact.
+    if (this.#mainRequestCount === 0) return undefined;
     const usage = this.#lastUsage;
     if (!usage || !this.#hasTrustedSingleStepLastUsage()) return undefined;
     return usage.input + usage.cacheRead + usage.cacheWrite + usage.output;

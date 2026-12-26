@@ -1442,9 +1442,7 @@ a[href][aria-disabled="true"],
    next column. Below 64rem an open panel replaces that column entirely. */
 @media (min-width: 48rem) {
   :root[data-desktop-chrome="overlay"]
-    .app-shell:not([data-interface="simple"]):has(
-      .app-navigation:not([data-secondary-navigation])
-    ) {
+    .app-shell:has(.app-navigation:not([data-secondary-navigation])) {
     --history-space: 138px;
   }
 }
@@ -1474,24 +1472,13 @@ a[href][aria-disabled="true"],
 @media (min-width: 48rem) {
   /* On macOS inset, when a shell banner precedes a Room it owns the top drag
      strip; reserve leading clearance for floating top-bar controls when the
-     chat list is collapsed, or for native traffic lights in Simple mode. */
+     chat list is collapsed in both Everyday and Engineering modes. */
   :root[data-desktop-shell][data-desktop-chrome="inset"]
-    .app-shell:not([data-interface="simple"]):has(
-      .app-navigation:not([data-secondary-navigation])
-    )
+    .app-shell:has(.app-navigation:not([data-secondary-navigation]))
     .app-page-card:has(.app-room-layout, .room-chat-loading)
     > :is([role="status"], [role="alert"], [role="region"]):first-child {
     min-height: var(--app-header-height);
     padding-left: 156px;
-    -webkit-app-region: drag;
-    app-region: drag;
-  }
-  :root[data-desktop-shell][data-desktop-chrome="inset"]
-    .app-shell[data-interface="simple"]
-    .app-page-card:has(.app-room-layout, .room-chat-loading)
-    > :is([role="status"], [role="alert"], [role="region"]):first-child {
-    min-height: var(--app-header-height);
-    padding-left: 86px;
     -webkit-app-region: drag;
     app-region: drag;
   }
@@ -1695,9 +1682,6 @@ a[href][aria-disabled="true"],
      colliding with native controls. */
   .action-center-backdrop {
     padding: 10px 12px 12px calc(var(--app-rail-width) + 10px);
-  }
-  body:has(.app-shell[data-interface="simple"]) .action-center-backdrop {
-    padding-left: 12px;
   }
   :root[data-desktop-shell] .action-center-backdrop {
     padding-top: var(--app-header-height, 44px);
@@ -3248,55 +3232,5 @@ input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
     background-position: bottom center;
     background-repeat: no-repeat;
     background-size: calc(100% - 2rem) 1px;
-  }
-}
-
-/* The chat stays mounted as the workspace folds around it. */
-.app-shell[data-interface="simple"] .app-navigation,
-.app-shell[data-interface="simple"] .app-web-topbar,
-.app-shell[data-interface="simple"] .app-shell-top-controls,
-.app-shell[data-interface="simple"] .room-header-list-toggle-slot {
-  display: none;
-}
-
-:root:not([data-desktop-shell])
-  .app-shell[data-interface="simple"]
-  .app-shell-body:has(> .app-web-topbar) {
-  --app-web-topbar-height: 0px;
-}
-
-:root[data-desktop-shell][data-desktop-chrome="inset"]
-  .app-shell[data-interface="simple"]
-  .room-chat-header {
-  padding-left: 86px;
-}
-
-:root[data-desktop-shell][data-desktop-chrome="inset"]
-  .app-shell[data-interface="simple"]
-  .olx-settings-return-bar {
-  min-height: var(--app-header-height);
-  padding-left: 86px;
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-:root[data-desktop-shell][data-desktop-chrome="overlay"]
-  .app-shell[data-interface="simple"]
-  .olx-settings-return-bar {
-  min-height: var(--app-header-height);
-  padding-right: var(--caption-space);
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .app-shell[data-interface="preview"] .app-navigation {
-    animation: reveal-workspace 220ms ease-out;
-  }
-  @keyframes reveal-workspace {
-    from {
-      opacity: 0;
-      transform: translateX(-16px);
-    }
   }
 }

@@ -175,6 +175,8 @@ interface TaskSidebarProps {
   accountId: string;
   activeTabId: string | null;
   actors: TeamHubActor[];
+  /** Hidden engineering tabs (e.g. live Herdr terminal) kept alive across hot-switches. */
+  backgroundTabs?: PanelTab[];
   directPeer?: TeamHubActorRef;
   isDirectRoom?: boolean;
   documents: TeamHubDocument[];
@@ -185,6 +187,7 @@ interface TaskSidebarProps {
   onAgentInfoActivityChange?: AgentActivityChange;
   onAgentActivityChange?: AgentActivityChange;
   onCloseTab: (tabId: string) => void;
+  onUpdateTabTitle?: (tabId: string, title: string) => void;
   onReorderTab?: (tabId: string, targetId: string) => void;
   onCollapse: () => void;
   onCreate: (choice: PanelCreateChoice) => void;
@@ -214,6 +217,7 @@ export function TaskSidebar({
   accountId,
   activeTabId,
   actors,
+  backgroundTabs = [],
   directPeer,
   isDirectRoom = Boolean(directPeer),
   documents,
@@ -224,6 +228,7 @@ export function TaskSidebar({
   onAgentInfoActivityChange = () => undefined,
   onAgentActivityChange = () => undefined,
   onCloseTab,
+  onUpdateTabTitle,
   onReorderTab,
   onCollapse,
   onCreate,
@@ -269,10 +274,18 @@ export function TaskSidebar({
   if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
     setParkedTerminal(activeTab);
   }
-  const renderedTabs =
-    parkedTerminal && !tabsById[parkedTerminal.id]
-      ? [...tabs, parkedTerminal]
-      : tabs;
+  const hiddenBackgroundTerminals = backgroundTabs.filter(
+    (tab) => tab.kind === "terminals" && !tabsById[tab.id],
+  );
+  const renderedTabs = [
+    ...tabs,
+    ...hiddenBackgroundTerminals,
+    ...(parkedTerminal &&
+    !tabsById[parkedTerminal.id] &&
+    !hiddenBackgroundTerminals.some((tab) => tab.id === parkedTerminal.id)
+      ? [parkedTerminal]
+      : []),
+  ];
   const dirtyTabIds = useDirtySidebarTabIds();
   const hasDirtySidebarTab = openTabIds.some((id) => dirtyTabIds.has(id));
   // Collapse around a mounted terminal or dirty editor without losing state.
@@ -562,7 +575,7 @@ export function TaskSidebar({
               >
                 {(
                   tab.kind === "terminals"
-                    ? parkedTerminal
+                    ? Boolean(parkedTerminal)
                     : mountedIdSet.has(tabId)
                 ) ? (
                   <PanelTabGuardProvider value={tabId}>
@@ -599,6 +612,7 @@ export function TaskSidebar({
                       }}
                       onRetryResolution={onRetryResolution}
                       onSelectMessage={onSelectMessage}
+                      onUpdateTabTitle={onUpdateTabTitle}
                       roomArchived={roomArchived}
                       roomId={roomId}
                       roomName={roomName}
@@ -690,6 +704,8 @@ interface MountedPanelTabProps {
   accountId: string;
   activeTabId: string | null;
   actors: TeamHubActor[];
+  /** Hidden engineering tabs (e.g. live Herdr terminal) kept alive across hot-switches. */
+  backgroundTabs?: PanelTab[];
   directPeer?: TeamHubActorRef;
   documents: TeamHubDocument[];
   currentActorId?: string;
@@ -703,6 +719,7 @@ interface MountedPanelTabProps {
   onOpenRoutines?: () => void;
   onRetryResolution?: () => void;
   onSelectMessage?: TaskSidebarProps["onSelectMessage"];
+  onUpdateTabTitle?: (tabId: string, title: string) => void;
   roomArchived?: boolean;
   roomId: string;
   roomMembers: TeamHubActorRef[];
@@ -735,6 +752,7 @@ function MountedPanelTab({
   onOpenRoutines,
   onRetryResolution,
   onSelectMessage,
+  onUpdateTabTitle,
   roomArchived = false,
   roomId,
   roomMembers,
@@ -945,7 +963,26 @@ function MountedPanelTab({
       );
     }
     if (tab.kind === "url") {
-      return <UrlPreviewPanel hidden={hidden} url={tab.previewUrl} />;
+      return (
+        <UrlPreviewPanel
+          hidden={hidden}
+          onNavigateUrl={
+            onUpdateTabTitle
+              ? (nextUrl) => {
+                  try {
+                    const host = new URL(nextUrl).hostname;
+                    if (host && host !== tab.title) {
+                      onUpdateTabTitle(tab.id, host);
+                    }
+                  } catch {
+                    // Ignore unparseable URLs.
+                  }
+                }
+              : undefined
+          }
+          url={tab.previewUrl}
+        />
+      );
     }
     if (tab.kind === "file") {
       return (

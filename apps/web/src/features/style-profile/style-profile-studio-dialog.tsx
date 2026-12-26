@@ -23,6 +23,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { cn } from "@/lib/cn";
 
 import {
@@ -150,6 +151,8 @@ export function StyleProfileStudioDialog({
       ? styleQuery.data.markdown
       : "");
   const saveInFlightRef = useRef(false);
+  const analyzeInFlightRef = useRef(false);
+  const analyzeSeqRef = useRef(0);
 
   async function readLocalFiles(
     fileList: FileList | null,
@@ -158,17 +161,22 @@ export function StyleProfileStudioDialog({
     if (!fileList || fileList.length === 0) return;
     const loaded: LocalPickedFile[] = [];
     const maxFiles = 15;
+    let hadReadError = false;
     for (let i = 0; i < Math.min(fileList.length, maxFiles); i += 1) {
       const file = fileList[i];
       if (!file) continue;
-      // Read strictly in-browser via File.text() — 0 bytes sent externally.
-      const text = await file.text();
-      if (text.trim()) {
-        loaded.push({
-          id: `${file.name}-${file.size}-${i}`,
-          name: file.name,
-          text: text.slice(0, 20_000),
-        });
+      try {
+        // Read strictly in-browser via File.text() — 0 bytes sent externally.
+        const text = await file.text();
+        if (text.trim()) {
+          loaded.push({
+            id: `${file.name}-${file.size}-${i}`,
+            name: file.name,
+            text: text.slice(0, 20_000),
+          });
+        }
+      } catch {
+        hadReadError = true;
       }
     }
     if (target === "notes") {
@@ -176,10 +184,13 @@ export function StyleProfileStudioDialog({
     } else {
       setPickedSentFiles(loaded);
     }
-    setAnalyzeError(null);
+    setAnalyzeError(hadReadError ? t(uxr.styleProfileReadFileFailed) : null);
   }
 
   async function handleAnalyzeLocally() {
+    if (analyzeInFlightRef.current || analyzing) return;
+    analyzeInFlightRef.current = true;
+    const seq = ++analyzeSeqRef.current;
     setAnalyzing(true);
     setAnalyzeError(null);
     setAnalyzeStatus(null);
@@ -205,6 +216,8 @@ export function StyleProfileStudioDialog({
         });
         samples.push(...vaultSamples);
       }
+
+      if (analyzeSeqRef.current !== seq) return;
 
       // 2. Local Markdown / text files read directly in-browser
       for (const file of pickedNoteFiles) {
@@ -242,8 +255,14 @@ export function StyleProfileStudioDialog({
       const generated = renderStyleProfileMarkdown(analysis);
       setDraftMarkdown(generated);
       setAnalyzeStatus(t(m.analyzedSummary, { count: analysis.sampleCount }));
+    } catch {
+      if (analyzeSeqRef.current !== seq) return;
+      setAnalyzeError(t(uxr.styleProfileAnalyzeFailed));
     } finally {
-      setAnalyzing(false);
+      analyzeInFlightRef.current = false;
+      if (analyzeSeqRef.current === seq) {
+        setAnalyzing(false);
+      }
     }
   }
 
@@ -684,6 +703,11 @@ function HelperStyleMountRow({
         <p className="text-2xs text-app-muted">
           {mountedSource ? t(m.helperMountedBadge) : t(m.helperNotMountedBadge)}
         </p>
+        {toggleMutation.isError ? (
+          <p className="mt-0.5 text-2xs text-app-danger" role="alert">
+            {t(m.helperActionFailed)}
+          </p>
+        ) : null}
       </div>
       <Button
         aria-label={t(

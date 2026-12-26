@@ -385,6 +385,15 @@ export function areTerminalPaneFieldsEqual(
     shallowStringArrayEqual(a.foreground?.argv, b.foreground?.argv) &&
     a.foreground?.cwd === b.foreground?.cwd &&
     a.foreground?.command === b.foreground?.command &&
+    a.health?.kind === b.health?.kind &&
+    a.health?.reset_at === b.health?.reset_at &&
+    a.health?.window_kind === b.health?.window_kind &&
+    a.health?.resume_cmd === b.health?.resume_cmd &&
+    a.health?.message === b.health?.message &&
+    Boolean(a.muted) === Boolean(b.muted) &&
+    Boolean(a.pinned) === Boolean(b.pinned) &&
+    Boolean(a.sleeping) === Boolean(b.sleeping) &&
+    a.permission_mode === b.permission_mode &&
     shallowRecordEqual(a.labels, b.labels)
   );
 }

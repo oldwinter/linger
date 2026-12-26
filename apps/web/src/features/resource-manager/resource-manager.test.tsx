@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -26,6 +27,7 @@ import {
   type WebDesktopResourcesApi,
 } from "./resource-manager-client";
 import { formatActionFeedback } from "./resource-manager-format";
+import { useResourceHealth } from "./use-resource-manager";
 import { ResourceHealthCapsule } from "./resource-health-capsule";
 import { ResourceManagerTab } from "./resource-manager-tab";
 import { ResourcesSettingsPage } from "./resources-settings-route";
@@ -1102,9 +1104,42 @@ describe("Direct Resource Manager routing independence (P1-11)", () => {
 });
 
 describe("Shared single in-flight health polling (P2-19)", () => {
+  it("does not rearm snooze when a pending sample arrives after the last unmount", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      const client = makeMockClient();
+      let resolve!: (sample: ResourceHealth) => void;
+      vi.mocked(client.getHealth).mockReturnValueOnce(
+        new Promise<ResourceHealth>((done) => {
+          resolve = done;
+        }),
+      );
+      const { result, unmount } = renderHook(() =>
+        useResourceHealth({ client }),
+      );
+      act(() => result.current.snoozeCriticalAlert());
+      const pending = result.current.refresh();
+      unmount();
+      const timers = vi.getTimerCount();
+      resolve(makeHealth({ hostMemoryPressure: "critical" }));
+      await pending;
+      expect(vi.getTimerCount()).toBe(timers);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("deduplicates health polling to a single IPC call across simultaneous desktop and compact capsule mounts", async () => {
     const client = makeMockClient(
-      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
+      makeHealth({
+        hostMemoryPressure: "critical",
+        hostRamTotalBytes: 24 * GIB,
+        hostRamAvailableBytes: 0.9 * GIB,
+        hostRamUsedBytes: 23.1 * GIB,
+        knownOrphanCount: 2,
+      }),
       makeSnapshot(),
     );
 
@@ -1130,45 +1165,146 @@ describe("Shared single in-flight health polling (P2-19)", () => {
 });
 
 describe("ResourceHealthCapsule adaptive visibility", () => {
-  it("stays completely hidden in Simple Mode when host is healthy and has 0 orphans", async () => {
-    const client = makeMockClient(
-      makeHealth({ hostMemoryPressure: "normal", knownOrphanCount: 0 }),
-    );
-    render(
-      wrapWithInterfaceMode(
-        true,
-        <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
-      ),
-    );
-
-    await waitFor(() => {
-      expect(client.getHealth).toHaveBeenCalled();
-    });
-    expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+  it("stays completely hidden in BOTH Everyday and Engineering modes for normal, warning, and orphan-only states", async () => {
+    for (const simple of [true, false]) {
+      for (const sample of [
+        makeHealth({
+          sampledAtMs: 1000,
+          hostMemoryPressure: "normal",
+          hostRamUsedBytes: 17.5 * GIB,
+          hostRamAvailableBytes: 6.5 * GIB,
+          knownOrphanCount: 0,
+        }),
+        makeHealth({
+          sampledAtMs: 2000,
+          hostMemoryPressure: "normal",
+          knownOrphanCount: 3,
+        }),
+        makeHealth({
+          sampledAtMs: 3000,
+          hostMemoryPressure: "warning",
+          hostRamUsedBytes: 20.8 * GIB,
+          hostRamAvailableBytes: 3.2 * GIB,
+          knownOrphanCount: 2,
+        }),
+      ]) {
+        const client = makeMockClient(sample);
+        const { unmount } = render(
+          wrapWithInterfaceMode(
+            simple,
+            <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
+          ),
+        );
+        await waitFor(() => {
+          expect(client.getHealth).toHaveBeenCalled();
+        });
+        expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+        unmount();
+      }
+    }
   });
 
-  it("surfaces gently in Simple Mode when pressure is elevated or orphans exist, and runs One-Click Relief with confirmation feedback", async () => {
+  it("debounces non-extreme critical pressure to 2 consecutive samples and supports 15m snooze", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let sampleSeq = 0;
+      const baseClient = makeMockClient(
+        makeHealth(),
+        makeSnapshot({
+          host: {
+            ...makeSnapshot().host,
+            swapUsedBytes: 8.5 * GIB,
+          },
+        }),
+      );
+      const client: WebDesktopResourcesApi = {
+        ...baseClient,
+        getHealth: vi.fn(async () => {
+          sampleSeq += 1;
+          return makeHealth({
+            sampledAtMs: 1_765_000_000_000 + sampleSeq * 10_000,
+            hostMemoryPressure: "critical",
+            hostRamTotalBytes: 24 * GIB,
+            hostRamAvailableBytes: 1.8 * GIB, // 7.5% (>= 5%, non-extreme)
+            hostRamUsedBytes: 22.2 * GIB,
+            hostSwapUsedBytes: 8.5 * GIB, // < 12 GiB
+          });
+        }),
+      };
+
+      render(
+        wrapWithInterfaceMode(
+          true,
+          <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
+        ),
+      );
+
+      // Sample 1: debounced, still hidden.
+      await waitFor(() => {
+        expect(client.getHealth).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+
+      // Advance 10s for sample 2 -> capsule surfaces calmly without pulse animations.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      const capsule = await screen.findByTestId("resource-health-capsule");
+      expect(capsule).toHaveTextContent("Memory Critical · 22.2 GB");
+      expect(capsule).toHaveClass("h-7", "rounded-full", "border");
+      expect(capsule).not.toHaveAttribute("data-voice-risk");
+      expect(capsule.outerHTML).not.toMatch(
+        /animate-pulse|animate-ping|animate-bounce/,
+      );
+
+      // Open popover, check Swap & LingerX footprint + snooze button without data-voice-risk.
+      fireEvent.click(capsule);
+      const popover = await screen.findByTestId("resource-health-popover");
+      expect(popover).toBeInTheDocument();
+      expect(screen.getByTestId("popover-memory-breakdown")).toHaveTextContent(
+        /Swap 8\.5 GB/,
+      );
+      const snoozeBtn = screen.getByTestId("popover-snooze-alert");
+      expect(snoozeBtn).toHaveTextContent("Hide for 15m");
+      expect(snoozeBtn).not.toHaveAttribute("data-voice-risk");
+      expect(snoozeBtn).toHaveAttribute("data-voice-close");
+
+      fireEvent.click(snoozeBtn);
+      expect(screen.queryByTestId("resource-health-popover")).toBeNull();
+      expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fast-paths extreme critical pressure in Everyday and Engineering modes, runs One-Click Relief with confirmation feedback, and hides after dismissal", async () => {
     let relieved = false;
-    const baseClient = makeMockClient(
-      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
-      makeSnapshot(),
-    );
+    let pollSeq = 0;
+    const baseClient = makeMockClient(makeHealth(), makeSnapshot());
     const client: WebDesktopResourcesApi = {
       ...baseClient,
-      getHealth: vi.fn(async () =>
-        relieved
+      getHealth: vi.fn(async () => {
+        pollSeq += 1;
+        return relieved
           ? makeHealth({
+              sampledAtMs: 1_765_000_000_000 + pollSeq * 10_000,
               hostMemoryPressure: "normal",
+              hostRamAvailableBytes: 6.5 * GIB,
+              hostRamUsedBytes: 17.5 * GIB,
               knownOrphanCount: 0,
               knownOrphanBytes: 0,
               reclaimableEstimateBytes: 0,
             })
           : makeHealth({
+              sampledAtMs: 1_765_000_000_000 + pollSeq * 10_000,
               hostMemoryPressure: "critical",
+              hostRamTotalBytes: 24 * GIB,
+              hostRamAvailableBytes: 0.9 * GIB, // < 5% extreme fast-path
+              hostRamUsedBytes: 23.1 * GIB,
               knownOrphanCount: 2,
               reclaimableEstimateBytes: 4.5 * GIB,
-            }),
-      ),
+            });
+      }),
       getSnapshot: vi.fn(async () =>
         makeSnapshot(
           relieved
@@ -1216,9 +1352,11 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     );
     const reliefButton = screen.getByTestId("popover-one-click-relief");
     expect(reliefButton).toHaveAttribute("data-voice-risk", "never");
-    expect(screen.getByTestId("popover-view-all")).toBeInTheDocument();
+    expect(screen.getByTestId("popover-view-all")).not.toHaveAttribute(
+      "data-voice-risk",
+    );
 
-    // Clicking One-Click Relief keeps the popover open in Simple Mode so the user reads confirmation.
+    // Clicking One-Click Relief keeps the popover open so the user can read confirmation.
     fireEvent.click(reliefButton);
     await waitFor(() => {
       expect(client.runAction).toHaveBeenCalledWith({
@@ -1231,7 +1369,7 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
       /Freed about 480 MB without interrupting active chats/,
     );
 
-    // Dismissing the popover after memory recovers hides the Simple Mode capsule cleanly.
+    // Dismissing the popover after memory recovers hides the capsule cleanly.
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
@@ -1240,7 +1378,13 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
 
   it("navigates to Resource Manager when clicking View All inside the status bar popover", async () => {
     const client = makeMockClient(
-      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 1 }),
+      makeHealth({
+        hostMemoryPressure: "critical",
+        hostRamTotalBytes: 24 * GIB,
+        hostRamAvailableBytes: 0.9 * GIB,
+        hostRamUsedBytes: 23.1 * GIB,
+        knownOrphanCount: 1,
+      }),
       makeSnapshot(),
     );
     render(
@@ -1270,9 +1414,15 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     expect(screen.queryByTestId("resource-health-popover")).toBeNull();
   });
 
-  it("keeps compact memory warnings named, keyboard dismissible and icon-only", async () => {
+  it("keeps compact critical alerts named, icon-only, Escape-dismissible with stacked-modal yield and focus restoration", async () => {
     const client = makeMockClient(
-      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
+      makeHealth({
+        hostMemoryPressure: "critical",
+        hostRamTotalBytes: 24 * GIB,
+        hostRamAvailableBytes: 0.8 * GIB,
+        hostRamUsedBytes: 23.2 * GIB,
+        knownOrphanCount: 2,
+      }),
       makeSnapshot(),
     );
     render(
@@ -1282,43 +1432,44 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
       ),
     );
     const capsule = await screen.findByRole("button", {
-      name: /Computer memory health.*11.4 GB.*CRITICAL.*2 Leftover/,
+      name: /Memory critical.*23\.2 GB/,
     });
     expect(capsule).toHaveAttribute(
       "title",
       capsule.getAttribute("aria-label"),
     );
-    expect(capsule).toHaveClass("w-7", "h-7", "focus-visible:ring-2");
+    expect(capsule).toHaveClass(
+      "w-7",
+      "h-7",
+      "p-0",
+      "rounded-full",
+      "border",
+      "focus-visible:ring-2",
+    );
     expect(capsule.textContent).toBe("");
     expect(capsule.querySelector("svg")).toBeInTheDocument();
     expect(capsule).toHaveAttribute("aria-haspopup", "dialog");
     fireEvent.click(capsule);
     expect(capsule).toHaveAttribute("aria-expanded", "true");
+
+    // Yield Escape when a top-most stacked modal dialog is present.
+    const stackedModal = document.createElement("div");
+    stackedModal.setAttribute("role", "dialog");
+    stackedModal.setAttribute("aria-modal", "true");
+    document.body.appendChild(stackedModal);
+    try {
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(capsule).toHaveAttribute("aria-expanded", "true");
+    } finally {
+      stackedModal.remove();
+    }
+
+    // Without a stacked modal, Escape closes and restores focus to opener via queueMicrotask.
     fireEvent.keyDown(window, { key: "Escape" });
     expect(capsule).toHaveAttribute("aria-expanded", "false");
-    expect(capsule).toHaveFocus();
-  });
-
-  it("keeps the Expert memory amount readable without a filled capsule", async () => {
-    const client = makeMockClient(
-      makeHealth({
-        hostMemoryPressure: "normal",
-        knownOrphanCount: 0,
-        hostRamUsedBytes: 11.4 * GIB,
-      }),
-    );
-    render(
-      wrapWithInterfaceMode(
-        false,
-        <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
-      ),
-    );
-
-    const capsule = await screen.findByTestId("resource-health-capsule");
-    expect(capsule).toHaveTextContent("11.4 GB");
-    expect(capsule).toHaveClass("px-1.5", "gap-1");
-    expect(capsule).not.toHaveClass("border");
-    expect(capsule).toHaveAccessibleName(/Computer memory health.*11.4 GB/);
+    await waitFor(() => {
+      expect(capsule).toHaveFocus();
+    });
   });
 
   it("registers Cmd+K jump entry pointing to /settings/system?tab=resources", () => {

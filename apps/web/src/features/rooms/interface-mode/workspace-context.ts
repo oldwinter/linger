@@ -16,14 +16,15 @@ export interface CrewOrganizerOpenIntent {
 
 type BasePreferences = Omit<
   ReturnType<typeof useInterfacePreferences>,
-  "replyRhythm" | "setReplyRhythm"
+  "layoutPolicy" | "replyRhythm" | "setReplyRhythm"
 >;
 
 type Workspace = BasePreferences & {
+  layoutPolicy?: ReturnType<typeof useInterfacePreferences>["layoutPolicy"];
   replyRhythm?: ReturnType<typeof useInterfacePreferences>["replyRhythm"];
   setReplyRhythm?: ReturnType<typeof useInterfacePreferences>["setReplyRhythm"];
   ComposerTools: ComponentType<{ attach: () => void }>;
-  Invitation: ComponentType<{ busy: boolean }>;
+  Invitation?: ComponentType<{ busy: boolean }>;
   anotherMeRoomId?: string;
   openCrewOrganizer?: (intent?: CrewOrganizerOpenIntent) => void;
   renderCrewProactiveCard?: (busy: boolean) => ReactNode;

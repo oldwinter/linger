@@ -249,7 +249,6 @@ it.each([1119, 1120, 1121])(
 it.each<Visit>([
   { accountId: "another-account" },
   { tenantId: "another-tenant" },
-  { layout: "simple" },
   { layout: "preview" },
 ])("does not carry an expert return into %o", (target) => {
   const view = openWindow();
@@ -262,4 +261,13 @@ it.each<Visit>([
   view.rerender(windowRoutes(target));
   click("Back");
   expect(screen.getByRole("status")).toHaveTextContent("collapsed");
+});
+
+it("carries a persistent document return into Everyday Mode (layout: simple)", () => {
+  const view = openWindow();
+  click("Open document");
+  click("Activity");
+  view.rerender(windowRoutes({ layout: "simple" }));
+  click("Back");
+  expect(screen.getByRole("status")).toHaveTextContent("visible");
 });

@@ -12,6 +12,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { automationSourceDiagnosticsMessages as dm } from "./automation-source-diagnostics.messages";
+import { automationsA11yLabelsMessages as a11y } from "./automations-a11y-labels.messages";
 import { routinesMessages as rm } from "./routines-shared";
 import type {
   AutomationSourceDiagnostic,
@@ -22,6 +23,7 @@ export interface RoutineSourceDiagnosticAlertProps {
   readonly appsSettingsHref: string;
   readonly diagnostic: AutomationSourceDiagnostic;
   readonly routineId: string;
+  readonly routineName?: string;
 }
 
 function categoryLabel(
@@ -76,6 +78,7 @@ export function RoutineSourceDiagnosticAlert({
   appsSettingsHref,
   diagnostic,
   routineId,
+  routineName,
 }: RoutineSourceDiagnosticAlertProps) {
   const t = useT();
   const detailPanelId = useId();
@@ -84,6 +87,10 @@ export function RoutineSourceDiagnosticAlert({
   const isTransient = diagnostic.kind === "transient_service";
   const summary = primarySummary(diagnostic, t);
   const category = categoryLabel(diagnostic.kind, t);
+  const targetName =
+    typeof routineName === "string"
+      ? routineName.trim().replace(/\s+/gu, " ")
+      : "";
 
   return (
     <div
@@ -145,6 +152,16 @@ export function RoutineSourceDiagnosticAlert({
                 <button
                   aria-controls={detailPanelId}
                   aria-expanded={detailsOpen}
+                  aria-label={
+                    targetName
+                      ? t(
+                          detailsOpen
+                            ? a11y.hideSourceDetailsForTarget
+                            : a11y.showSourceDetailsForTarget,
+                          { target: targetName },
+                        )
+                      : undefined
+                  }
                   className="inline-flex items-center gap-1 rounded px-1 py-0.5 -ml-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                   data-testid={`global-routine-missing-source-toggle-${routineId}`}
                   data-voice-close={detailsOpen || undefined}
@@ -165,6 +182,11 @@ export function RoutineSourceDiagnosticAlert({
         </div>
 
         <Link
+          aria-label={
+            targetName
+              ? t(a11y.reconnectSourceForTarget, { target: targetName })
+              : undefined
+          }
           className={cn(
             "inline-flex shrink-0 self-start items-center gap-1 rounded-md border bg-card px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
             isTransient

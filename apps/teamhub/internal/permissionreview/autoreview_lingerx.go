@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
@@ -146,8 +148,13 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 		}
 	}
 	// A bare name creates a branch, and several flags can move or remove
-	// references. Only listing forms can reuse the git.branch approval.
+	// references. Only listing forms reuse git.branch, while strictly validated
+	// single-command non-default branch deletions use their own rememberable
+	// category.
 	if exe == "git" && sub == "branch" {
+		if isSafeGitBranchDeleteTokens(tokens) {
+			return "shell.cmd.git.branch_delete", "medium", ""
+		}
 		for _, arg := range tokens[2:] {
 			switch arg {
 			case "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current":
@@ -155,6 +162,12 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 				return "shell.arbitrary_command", "high", ""
 			}
 		}
+	}
+	if exe == "git" && sub == "push" && isSafeGitPushDeleteBranchTokens(tokens) {
+		return "shell.cmd.git.push_delete_branch", "medium", ""
+	}
+	if exe == "orca" && isSafeOrcaWorktreeRmTokens(tokens) {
+		return "shell.cmd.orca.worktree_rm", "medium", ""
 	}
 	if isSafeRememberableShellPrefix(exe, sub) {
 		if sub != "" {
@@ -247,7 +260,7 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 		"overrideini", "confcutdir", "rootdir", "basetemp", "junitxml", "logfile",
 		"pyargs", "doctestmodules", "importmode",
 		"manifestpath", "targetdir",
-		"execpath", "gitdir", "worktree", "extdiff", "textconv", "output", "uploadpack", "receivepack",
+		"execpath", "gitdir", "worktree", "namespace", "superprefix", "bare", "extdiff", "textconv", "output", "uploadpack", "receivepack",
 		"ldflags", "gcflags", "asmflags", "gccgoflags", "pkgdir",
 		"modfile", "workfile", "buildmode", "compiler",
 		"shell", "before", "oldfile", "whatif", "ignorescripts", "noignorescripts":
@@ -476,6 +489,305 @@ func isSafeRememberableShellPrefix(exe, sub string) bool {
 	return false
 }
 
+func isSafeNonDefaultGitBranchArg(name string) bool {
+	if name == "" || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
+		return false
+	}
+	if len(name) > 255 || name == "@" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, forbiddenPrefix := range []string{"refs/", "heads/", "tags/", "remotes/", "pull/", "notes/"} {
+		if strings.HasPrefix(lower, forbiddenPrefix) {
+			return false
+		}
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
+		strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") || strings.HasSuffix(strings.ToLower(part), ".lock") {
+			return false
+		}
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\', '\'', '"', '|', ';', '&', '<', '>', '$', '`', '(', ')', '{', '}':
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitRemoteName(remote string) bool {
+	if remote == "" || len(remote) > 128 || strings.HasPrefix(remote, "-") {
+		return false
+	}
+	if strings.Contains(remote, "..") {
+		return false
+	}
+	for i := 0; i < len(remote); i++ {
+		c := remote[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitPushDeleteRefTarget(raw string) bool {
+	if strings.HasPrefix(raw, "refs/heads/") {
+		return isSafeNonDefaultGitBranchArg(strings.TrimPrefix(raw, "refs/heads/"))
+	}
+	return isSafeNonDefaultGitBranchArg(raw)
+}
+
+func isSafeGitBranchDeleteTokens(tokens []string) bool {
+	if len(tokens) < 4 || !strings.EqualFold(tokens[0], "git") || !strings.EqualFold(tokens[1], "branch") {
+		return false
+	}
+	switch tokens[2] {
+	case "-d", "-D", "--delete":
+	default:
+		return false
+	}
+	idx := 3
+	if idx < len(tokens) && tokens[idx] == "--" {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return false
+	}
+	for _, branch := range tokens[idx:] {
+		if !isSafeNonDefaultGitBranchArg(branch) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGitPushDeleteBranchTokens(tokens []string) bool {
+	if len(tokens) < 4 || !strings.EqualFold(tokens[0], "git") || !strings.EqualFold(tokens[1], "push") {
+		return false
+	}
+	switch len(tokens) {
+	case 4:
+		remote, refspec := tokens[2], tokens[3]
+		if !isSafeGitRemoteName(remote) || !strings.HasPrefix(refspec, ":") {
+			return false
+		}
+		return isSafeGitPushDeleteRefTarget(refspec[1:])
+	case 5:
+		if tokens[2] == "--delete" || tokens[2] == "-d" {
+			return isSafeGitRemoteName(tokens[3]) && isSafeGitPushDeleteRefTarget(tokens[4])
+		}
+		if tokens[3] == "--delete" || tokens[3] == "-d" {
+			return isSafeGitRemoteName(tokens[2]) && isSafeGitPushDeleteRefTarget(tokens[4])
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// isSafeOrcaWorktreeName accepts only a single-segment logical worktree name
+// (no slashes, backslashes, path prefixes, traversal, or default branch names)
+// so symlinks or path arguments can never escape the managed worktree scope.
+func isSafeOrcaWorktreeName(name string) bool {
+	if name == "" || len(name) > 128 || name != strings.TrimSpace(name) || !utf8.ValidString(name) {
+		return false
+	}
+	if strings.Contains(name, "..") {
+		return false
+	}
+	if strings.EqualFold(name, "main") || strings.EqualFold(name, "master") || strings.EqualFold(name, "HEAD") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeOrcaWorktreeRmTokens(tokens []string) bool {
+	if len(tokens) < 4 || len(tokens) > 5 ||
+		!strings.EqualFold(tokens[0], "orca") ||
+		tokens[1] != "worktree" ||
+		tokens[2] != "rm" {
+		return false
+	}
+	var target string
+	switch len(tokens) {
+	case 4:
+		target = tokens[3]
+	case 5:
+		switch {
+		case tokens[3] == "--delete-branch":
+			target = tokens[4]
+		case tokens[4] == "--delete-branch":
+			target = tokens[3]
+		default:
+			return false
+		}
+	}
+	return isSafeOrcaWorktreeName(target)
+}
+
+func isGitGlobalFlagWithValue(tok string) bool {
+	switch tok {
+	case "-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--super-prefix", "--config-env":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeShellExecutable strips quotes, takes the basename across both '/'
+// and '\', lowercases, and strips Windows executable suffixes (.exe, .cmd, .bat).
+func normalizeShellExecutable(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	unquoted := strings.NewReplacer(`'`, "", `"`, "").Replace(trimmed)
+	if idx := strings.LastIndexAny(unquoted, `/\`); idx >= 0 {
+		unquoted = unquoted[idx+1:]
+	}
+	lower := strings.ToLower(unquoted)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(lower, ext) {
+			return strings.TrimSuffix(lower, ext)
+		}
+	}
+	return lower
+}
+
+func isGitExecutableToken(tok string) bool {
+	return normalizeShellExecutable(tok) == "git"
+}
+
+func hasGitBranchForceDeleteFlag(lowerText, rawCommand string) bool {
+	if strings.Contains(lowerText, "git branch -d") && strings.Contains(rawCommand, "-D") {
+		return true
+	}
+	tokens := strings.Fields(rawCommand)
+	for i := 0; i < len(tokens); i++ {
+		if !isGitExecutableToken(tokens[i]) {
+			continue
+		}
+		branchIdx := -1
+		for j := i + 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if isGitGlobalFlagWithValue(tok) {
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			if strings.EqualFold(tok, "branch") {
+				branchIdx = j
+			}
+			break
+		}
+		if branchIdx < 0 {
+			continue
+		}
+		for j := branchIdx + 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if tok == "--" {
+				break
+			}
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'D') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCleanSafeGitBranchDeleteCommand(rawCommand string) bool {
+	raw := strings.TrimSpace(rawCommand)
+	if raw == "" || strings.ContainsAny(raw, "|;&<>`$\n\r(){}\\'\"*?[") {
+		return false
+	}
+	tokens := strings.Fields(raw)
+	if !isSafeGitBranchDeleteTokens(tokens) {
+		return false
+	}
+	for _, tok := range tokens[1:] {
+		if hasUnsafeShellToken("git", tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnsafeGitBranchForceDelete(lowerText, rawCommand string) bool {
+	if !hasGitBranchForceDeleteFlag(lowerText, rawCommand) {
+		return false
+	}
+	return !isCleanSafeGitBranchDeleteCommand(rawCommand)
+}
+
+func hasGitPushForceFlag(rawCommand string) bool {
+	tokens := strings.Fields(rawCommand)
+	for i := 0; i < len(tokens); i++ {
+		if !isGitExecutableToken(tokens[i]) {
+			continue
+		}
+		pushIdx := -1
+		for j := i + 1; j < len(tokens); j++ {
+			tok := tokens[j]
+			if isGitGlobalFlagWithValue(tok) {
+				j++
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			if strings.EqualFold(tok, "push") {
+				pushIdx = j
+			}
+			break
+		}
+		if pushIdx < 0 {
+			continue
+		}
+		for j := pushIdx + 1; j < len(tokens); j++ {
+			tok := strings.ToLower(tokens[j])
+			if tok == "--" {
+				break
+			}
+			if tok == "--force" || tok == "-f" || strings.HasPrefix(tok, "--force-with-lease") || strings.HasPrefix(tok, "--force-if-includes") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func detectIrreversibleBoundary(lowerText, rawCommand string) string {
 	tokens := strings.Fields(strings.ToLower(rawCommand))
 	if len(tokens) > 0 && (tokens[0] == "rm" || strings.HasSuffix(tokens[0], "/rm")) {
@@ -490,8 +802,9 @@ func detectIrreversibleBoundary(lowerText, rawCommand string) string {
 	case strings.Contains(lowerText, "rm -rf") || strings.Contains(lowerText, "rm -fr") ||
 		strings.Contains(lowerText, "drop table") || strings.Contains(lowerText, "drop schema") || strings.Contains(lowerText, "drop database") ||
 		strings.Contains(lowerText, "git push --force") || strings.Contains(lowerText, "git push -f") ||
+		hasGitPushForceFlag(rawCommand) ||
 		strings.Contains(lowerText, "git reset --hard") || strings.Contains(lowerText, "git clean -f") ||
-		strings.Contains(lowerText, "git branch -d") && strings.Contains(rawCommand, "-D") ||
+		isUnsafeGitBranchForceDelete(lowerText, rawCommand) ||
 		strings.Contains(lowerText, "mkfs.") || strings.Contains(lowerText, "shred "):
 		return "destructive_delete"
 	case strings.Contains(lowerText, "sudo ") || strings.Contains(lowerText, ".ssh/") ||
@@ -582,5 +895,32 @@ func shouldSkipCloudJudgeWithLocalAutoReview(hint *AutoReviewHint) bool {
 	if hint == nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(hint.Decision), "ask") && strings.TrimSpace(hint.Rationale) != ""
+	if !strings.EqualFold(strings.TrimSpace(hint.Decision), "ask") || strings.TrimSpace(hint.Rationale) == "" {
+		return false
+	}
+	engine := strings.ToLower(strings.TrimSpace(hint.Engine))
+	riskTier := strings.ToLower(strings.TrimSpace(hint.RiskTier))
+	reasonCode := strings.ToLower(strings.TrimSpace(hint.ReasonCode))
+	if engine == "deterministic_fallback" &&
+		(riskTier == "low" || riskTier == "medium") &&
+		strings.TrimSpace(hint.IrreversibleBoundary) == "" &&
+		!hint.EnterpriseLocked &&
+		!hint.InjectionDetected &&
+		reasonCode != "personal_rule_ask_first" &&
+		reasonCode != "local_model_rule_ask_first" &&
+		reasonCode != "enterprise_policy_ask_first" &&
+		reasonCode != "enterprise_local_model_required" {
+		return false
+	}
+	return true
+}
+
+func shouldSkipCloudJudgeForAutonomy(hint *AutoReviewHint, serverAutonomy *typedcard.ActionAutonomyView) bool {
+	if hint == nil || !strings.EqualFold(strings.TrimSpace(hint.Decision), "ask") || strings.TrimSpace(hint.Rationale) == "" {
+		return false
+	}
+	if serverAutonomy != nil && (serverAutonomy.RiskTier == "irreversible" || serverAutonomy.IrreversibleBoundary != "" || serverAutonomy.EnterpriseLocked) {
+		return true
+	}
+	return shouldSkipCloudJudgeWithLocalAutoReview(hint)
 }

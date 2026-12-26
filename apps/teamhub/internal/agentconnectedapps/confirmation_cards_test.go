@@ -349,6 +349,66 @@ func TestDescribeConfirmationGitHubWorkspaceAndStrictWrites(t *testing.T) {
 		t.Fatalf("delete ref card=%+v", deleteRefCard)
 	}
 
+	deleteBranchCard, okDelBranch := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_DELETE_BRANCH",
+		Arguments: map[string]any{
+			"owner":  "oldwinter",
+			"repo":   "linger",
+			"branch": "feat/old-branch",
+		},
+	})
+	if !okDelBranch || deleteBranchCard.Title != "Delete branch feat/old-branch in oldwinter/linger" || len(deleteBranchCard.Fields) != 2 {
+		t.Fatalf("delete branch card=%+v ok=%v", deleteBranchCard, okDelBranch)
+	}
+
+	// Commit with Composio max_retries renders cleanly even when file content exceeds maxCardInput.
+	maxRetriesCard, okMaxRetries := describeConfirmation(github, confirmationAction{
+		ToolSlug: "GITHUB_COMMIT_MULTIPLE_FILES",
+		Arguments: map[string]any{
+			"owner":       "oldwinter",
+			"repo":        "linger",
+			"branch":      "feat/lx-661",
+			"max_retries": float64(3),
+			"message":     "feat: update",
+			"upserts": []any{
+				map[string]any{"path": "docs/large.md", "content": strings.Repeat("x", maxCardInput+500)},
+			},
+		},
+	})
+	if !okMaxRetries || maxRetriesCard.Title != "Commit files in oldwinter/linger" || maxRetriesCard.Input != "" {
+		t.Fatalf("max_retries commit card=%+v ok=%v", maxRetriesCard, okMaxRetries)
+	}
+	var sawMaxRetries bool
+	for _, field := range maxRetriesCard.Fields {
+		if field.Label == "Max retries" && field.Value == "3" {
+			sawMaxRetries = true
+		}
+	}
+	if !sawMaxRetries {
+		t.Fatalf("expected Max retries field on commit card: %+v", maxRetriesCard.Fields)
+	}
+
+	// Invalid max_retries or mixed files + upserts must fail closed to raw JSON fallback.
+	for name, badArgs := range map[string]map[string]any{
+		"max_retries out of range": {
+			"owner": "oldwinter", "repo": "linger", "branch": "feat/x", "max_retries": float64(99),
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "hi"}},
+		},
+		"mixed files and upserts": {
+			"owner": "oldwinter", "repo": "linger", "branch": "feat/x",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "hi"}},
+			"files":   []any{map[string]any{"path": "b.txt", "content": "yo"}},
+		},
+	} {
+		fallback, okFallback := describeConfirmation(github, confirmationAction{
+			ToolSlug:  "GITHUB_COMMIT_MULTIPLE_FILES",
+			Arguments: badArgs,
+		})
+		if !okFallback || fallback.Title != "Run GITHUB_COMMIT_MULTIPLE_FILES" || fallback.Input == "" {
+			t.Fatalf("%s: expected raw JSON fallback, got card=%+v ok=%v", name, fallback, okFallback)
+		}
+	}
+
 	commitCard, _ := describeConfirmation(github, confirmationAction{
 		ToolSlug: "GITHUB_CREATE_A_COMMIT",
 		Arguments: map[string]any{

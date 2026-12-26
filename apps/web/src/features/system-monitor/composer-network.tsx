@@ -11,6 +11,7 @@ import {
   type DesktopOnboardingLxInstallAudit,
 } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
+import { useAirgap } from "@/features/airgap/airgap-context";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxMessages as trustMessages } from "@/features/onboarding-lx/onboarding-lx.messages";
 import { ComposerActionReceiptVisibility } from "@/features/rooms/chat/action-receipt/action-receipt-visibility-control";
@@ -48,6 +49,7 @@ function findLastOffDevice(
 
 export default function ComposerNetwork({
   client,
+  hideWhenIdle = false,
   tenantId,
   room,
   turn,
@@ -55,11 +57,13 @@ export default function ComposerNetwork({
   localInference,
 }: Selection & {
   client: TeamHubClient;
+  hideWhenIdle?: boolean;
   tenantId: string;
   model?: string;
   localInference?: boolean;
 }) {
   const t = useT();
+  const airgap = useAirgap();
   const onboarding = useOptionalOnboardingLx();
   const toggle = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -142,6 +146,19 @@ export default function ComposerNetwork({
             : localModel
               ? t(m.localModel)
               : t(coverage);
+
+  const hasNetworkAlert = Boolean(
+    pending ||
+    otherPending ||
+    activity.query.isError ||
+    data?.interrupted ||
+    airgap.enabled ||
+    airgap.blockedCount > 0 ||
+    open,
+  );
+  if (hideWhenIdle && !hasNetworkAlert) {
+    return null;
+  }
 
   return (
     <div className="relative flex min-w-0 items-center">

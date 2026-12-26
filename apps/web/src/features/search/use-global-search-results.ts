@@ -7,6 +7,7 @@ import {
   type SetStateAction,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "react-router";
 
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { useCoreModules } from "@/features/core-modules/core-modules-context";
@@ -20,9 +21,11 @@ import { HELPER_PURPOSE_META } from "@/features/helpers/helper-purpose-badge";
 import { resolveHelperProfile } from "@/features/helpers/profile";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import {
+  teamHubIdentityQueryKey,
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
+import { buildReopenClosedSideChatCommand } from "@/features/rooms/archive-reopen-lingerx/reopen-closed-side-chat-action";
 import {
   channelDisplayName,
   channelSearchAliases,
@@ -33,7 +36,10 @@ import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useAgentComputerDirectory } from "@/features/rooms/use-agent-computer-directory";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubCurrentIdentity,
+  TeamHubMemoryEntry,
+} from "@/features/teamhub/teamhub-types";
 import {
   actorDisplayName,
   agentDisplayDescription,
@@ -176,6 +182,10 @@ export function useSearchGroups({
   const wantsDocs = !roomScoped && (tab === "all" || tab === "docs");
 
   const queryClient = useQueryClient();
+  const location = useLocation();
+  const accountId =
+    queryClient.getQueryData<TeamHubCurrentIdentity>(teamHubIdentityQueryKey)
+      ?.account?.id ?? "";
   const enterpriseStatus =
     queryClient.getQueryData<EnterpriseStatusResponse | null>(
       enterpriseQueryKeys.status(tenantId),
@@ -467,11 +477,21 @@ export function useSearchGroups({
       .map(
         (hit): SearchResult => ({ hit, id: hit.message.id, kind: "message" }),
       );
-    const rawCommands = buildSearchCommands(tenantId, t, {
-      airgapAvailable: airgap.available,
-      airgapEnabled: airgap.enabled,
-      interfaceMode: interfaceModeContext,
-    });
+    const rawCommands = [
+      ...buildSearchCommands(tenantId, t, {
+        airgapAvailable: airgap.available,
+        airgapEnabled: airgap.enabled,
+        interfaceMode: interfaceModeContext,
+      }),
+      buildReopenClosedSideChatCommand({
+        accountId,
+        currentPathname: location.pathname,
+        currentSearch: location.search,
+        roomId,
+        t,
+        tenantId,
+      }),
+    ];
     const existingCommandPaths = new Set(
       rawCommands.flatMap((command) => (command.path ? [command.path] : [])),
     );
@@ -565,6 +585,7 @@ export function useSearchGroups({
     };
     return GROUP_ORDER.map((groupTab) => byTab[groupTab]);
   }, [
+    accountId,
     agentItems,
     airgap.available,
     airgap.enabled,
@@ -576,8 +597,11 @@ export function useSearchGroups({
     documentSearch.data,
     interfaceModeContext,
     labs,
+    location.pathname,
+    location.search,
     messageSearch.data,
     mode?.simple,
+    roomId,
     roomItems,
     showEnterprise,
     t,

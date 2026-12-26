@@ -271,16 +271,31 @@ func TestSharedTaskLinksAndDiscoveryRestoreAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.reopen(t)
-	if err := os.Mkdir(filepath.Join(fixture.roomTasks(), "task-2"), 0o700); err != nil {
-		t.Fatal(err)
+	if got := fixture.store.activeMetaDiscoveryCount(); got != 0 {
+		t.Fatalf("expected 0 eager Meta discovery loops after restart, got %d", got)
 	}
-	waitFor(t, 2*time.Second, "restored Meta discovery", func() bool {
-		_, err := os.Stat(filepath.Join(meta.WorkspacePath, "playground", "task-2"))
-		return err == nil
-	})
 	if !readsAs(filepath.Join(meta.WorkspacePath, "playground", "task-1", "report.md"), "kept")() {
 		t.Fatal("Meta lost the Task link across restart")
 	}
+	if err := os.Mkdir(filepath.Join(fixture.roomTasks(), "task-2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Reusing or re-applying the Meta view lazily starts discovery and picks up task-2.
+	if err := fixture.store.refreshSharedTaskOnReuse(context.Background(), meta); err != nil {
+		t.Fatalf("refreshSharedTaskOnReuse: %v", err)
+	}
+	waitFor(t, 2*time.Second, "lazily re-armed Meta discovery", func() bool {
+		_, err := os.Stat(filepath.Join(meta.WorkspacePath, "playground", "task-2"))
+		return err == nil
+	})
+	// Once armed, the Meta discovery loop also picks up subsequent concurrent tasks.
+	if err := os.Mkdir(filepath.Join(fixture.roomTasks(), "task-3"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "subsequent Meta discovery after lazy start", func() bool {
+		_, err := os.Stat(filepath.Join(meta.WorkspacePath, "playground", "task-3"))
+		return err == nil
+	})
 	// A newer View with the same scope reuses the registered link.
 	restored := scopedView("alter-2", testAlterKey, alterScope("task-1", "room-1"))
 	record := applyScoped(t, fixture.store, restored)

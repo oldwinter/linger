@@ -3,6 +3,8 @@ import {
   ArrowExpand01Icon,
   ArrowShrink01Icon,
   Attachment01Icon,
+  BellIcon,
+  BellOffIcon,
   Cancel01Icon,
   Delete02Icon,
   EraserIcon,
@@ -17,8 +19,11 @@ import {
   MaximizeScreenIcon,
   MinimizeScreenIcon,
   MinusSignIcon,
+  Moon02Icon,
   MoreHorizontalIcon,
   PanelLeftIcon,
+  PinIcon,
+  PinOffIcon,
   RefreshIcon,
   Search01Icon,
   TextFontIcon,
@@ -49,7 +54,26 @@ import {
   isInsideProtectedTerminalSurface,
   wasXtermEscapeRecent,
 } from "./alma-ux-lingerx/escape-guard";
+import {
+  addFileQuoteItem,
+  removeFileQuoteItem,
+  type FileQuoteItem,
+  type NewFileQuoteInput,
+} from "./alma-ux-lingerx/file-quote-tray";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import { isPtyExhaustedError } from "./alma-ux-lingerx/session-health-helpers";
+import {
+  PtyCapacityAlert,
+  SessionRepairBar,
+} from "./alma-ux-lingerx/session-repair-bar";
+import {
+  PaneMutePinBadges,
+  SleepingPaneBadge,
+} from "./alma-ux-lingerx/sleep-settings-panel";
+import {
+  hasSearchFeature,
+  hasSleepFeature,
+} from "./alma-ux-lingerx/wave-3a-capabilities";
 import type { HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -90,9 +114,16 @@ import {
 } from "./terminal-project";
 import { supportsConversationView, terminalDisplayName } from "./tree";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
-import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
+import type {
+  DesktopHerdrCoreApi,
+  HerdrCoreStatusResponse,
+  HerdrCoreTerminal,
+} from "./types";
 import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
-import { WorktreeDiffStepInView } from "./worktree-diff-view";
+import {
+  WorktreeDiffStepInView,
+  type WorktreeDiffFocusTarget,
+} from "./worktree-diff-view";
 
 const Xterm = lazy(() => import("./lazy-xterm-view"));
 
@@ -126,16 +157,27 @@ interface Props {
   onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   error: boolean;
   eventsConnected?: boolean;
+  status?: HerdrCoreStatusResponse | null;
   refresh: () => void;
   renderList: (selection: ListSelection) => ReactNode;
   renderLaunch: (
     cwd: string,
     onCreated: (term: HerdrCoreTerminal, own: boolean) => void,
     onClose: () => void,
-    options?: { readonly inline?: boolean },
+    options?: {
+      readonly inline?: boolean;
+      readonly onViewTerminals?: () => void;
+    },
   ) => ReactNode;
   onLaunchOpen: (open: boolean) => void;
   launchOpen: boolean;
+  mutatingMuteAddress?: string | null;
+  mutatingPinAddress?: string | null;
+  pendingAttachTerminal?: HerdrCoreTerminal | null;
+  onConsumedPendingAttach?: () => void;
+  onOpenSleepSettings?: (triggerEl?: HTMLElement | null) => void;
+  onToggleMute?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
+  onTogglePin?: (terminal: HerdrCoreTerminal) => Promise<void> | void;
 }
 
 function position({ x, y, w, h }: Box) {
@@ -164,12 +206,20 @@ export function TerminalWorkspace({
   onRegisterCancelHandler,
   error,
   eventsConnected = false,
+  status = null,
   refresh,
   renderList,
   onOpenWorkItem,
   renderLaunch,
   onLaunchOpen,
   launchOpen,
+  mutatingMuteAddress,
+  mutatingPinAddress,
+  pendingAttachTerminal,
+  onConsumedPendingAttach,
+  onOpenSleepSettings,
+  onToggleMute,
+  onTogglePin,
 }: Props) {
   const t = useT();
   const { portalContainer } = useHerdrFullscreenPortal();
@@ -191,6 +241,16 @@ export function TerminalWorkspace({
   const [help, setHelp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const [failureIsPtyExhausted, setFailureIsPtyExhausted] = useState(false);
+  const [stagedQuotesByPane, setStagedQuotesByPane] = useState<
+    Readonly<Record<string, readonly FileQuoteItem[]>>
+  >({});
+  const [draftByPane, setDraftByPane] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [diffFocusByPane, setDiffFocusByPane] = useState<
+    Readonly<Record<string, WorktreeDiffFocusTarget>>
+  >({});
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
   const [openPaneMenuId, setOpenPaneMenuId] = useState<string | null>(null);
@@ -406,6 +466,44 @@ export function TerminalWorkspace({
     terminals,
   ]);
 
+  const [pendingAttachAddress, setPendingAttachAddress] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    setPendingAttachAddress(null);
+  }, [client.computerId, client.transportMode]);
+
+  // Attach newly reopened terminal from Archive drawer
+  useEffect(() => {
+    if (!pendingAttachTerminal) return;
+    setList(false);
+    onLaunchOpen(false);
+    const pane = paneFor(coreId, pendingAttachTerminal, true);
+    setPaneWriteGrants((prev) =>
+      prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+    );
+    setLayout((prev) => addPane(prev, pane));
+    onConsumedPendingAttach?.();
+  }, [coreId, onConsumedPendingAttach, onLaunchOpen, pendingAttachTerminal]);
+
+  // Attach newly branched terminal once refreshed terminals include its address
+  useEffect(() => {
+    if (!pendingAttachAddress) return;
+    const match = terminals.find(
+      (item) => item.address === pendingAttachAddress,
+    );
+    if (!match) return;
+    setPendingAttachAddress(null);
+    setList(false);
+    onLaunchOpen(false);
+    const pane = paneFor(coreId, match, true);
+    setPaneWriteGrants((prev) =>
+      prev[pane.id] === true ? prev : { ...prev, [pane.id]: true },
+    );
+    setLayout((prev) => addPane(prev, pane));
+  }, [coreId, onLaunchOpen, pendingAttachAddress, terminals]);
+
   // Layered Escape stack so pressing Esc inside Vim/Claude Code/Codex or while
   // dismissing inner controls never destroys running PTY sessions.
   const handleWorkspaceCancel = useCallback((): boolean => {
@@ -528,12 +626,21 @@ export function TerminalWorkspace({
     action.current = true;
     setBusy(true);
     setFailure(null);
+    setFailureIsPtyExhausted(false);
     try {
       const result = await operation();
       refresh();
       return result;
     } catch (e) {
-      setFailure(e instanceof Error ? e.message : String(e));
+      if (isPtyExhaustedError(e)) {
+        setFailureIsPtyExhausted(true);
+        setFailure(
+          t(isSimpleMode ? ux.ptyExhaustedSimple : ux.ptyExhaustedExpert),
+        );
+      } else {
+        setFailureIsPtyExhausted(false);
+        setFailure(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       action.current = false;
       setBusy(false);
@@ -556,6 +663,24 @@ export function TerminalWorkspace({
       return next;
     });
     setPaneWriteGrants((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setStagedQuotesByPane((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setDraftByPane((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setDiffFocusByPane((prev) => {
       if (!(id in prev)) return prev;
       const next = { ...prev };
       delete next[id];
@@ -827,6 +952,7 @@ export function TerminalWorkspace({
           className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5"
           data-testid="terminal-workspace-actions"
         >
+          <PtyCapacityAlert ptyUsage={status?.pty_usage} variant="pill" />
           {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
           {tool(
             Layout2ColumnIcon,
@@ -849,6 +975,19 @@ export function TerminalWorkspace({
           {tool(KeyboardIcon, t(m.workspaceShortcuts), () =>
             setHelp((v) => !v),
           )}
+          {hasSleepFeature(status) && onOpenSleepSettings ? (
+            <Button
+              aria-label={t(ux.sleepSettingsTrigger)}
+              data-testid="herdr-sleep-settings-trigger"
+              onClick={(event) => onOpenSleepSettings(event.currentTarget)}
+              size="compactIcon"
+              title={t(ux.sleepSettingsTrigger)}
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Moon02Icon} size={15} />
+            </Button>
+          ) : null}
           {tool(RefreshIcon, t(m.refresh), refresh)}
           {onToggleFullscreen ? (
             <Button
@@ -871,6 +1010,17 @@ export function TerminalWorkspace({
           ) : null}
         </div>
       </div>
+      <SessionRepairBar
+        client={client}
+        key={`${client.transportMode}:${client.computerId}`}
+        loginSession={status?.login_session}
+        onRepaired={refresh}
+      />
+      <PtyCapacityAlert
+        onViewTerminals={() => setList(true)}
+        ptyUsage={status?.pty_usage}
+        variant="banner"
+      />
       {prefix ? (
         <p
           className="bg-[var(--app-status-warning-surface)] px-2 py-1.5 text-xs font-medium text-[var(--app-status-warning-text)]"
@@ -885,8 +1035,26 @@ export function TerminalWorkspace({
         </p>
       ) : null}
       {failure || error ? (
-        <div className="text-xs text-app-danger" role="alert">
-          {failure || t(m.unreachablePane)}
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-2.5 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+          data-testid="terminal-workspace-error"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 break-words">
+            {failure || t(m.unreachablePane)}
+          </span>
+          {failureIsPtyExhausted ? (
+            <Button
+              className="shrink-0"
+              data-testid="terminal-workspace-pty-jump"
+              onClick={() => setList(true)}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(ux.ptyJumpToTerminals)}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       <div className="flex min-h-0 flex-1">
@@ -902,7 +1070,9 @@ export function TerminalWorkspace({
           >
             {renderList({
               onSelect: (address) => {
-                const term = visible.find((item) => item.address === address);
+                const term =
+                  visible.find((item) => item.address === address) ??
+                  terminals.find((item) => item.address === address);
                 if (term) attach(term);
               },
               selectedAddress: current?.address ?? null,
@@ -938,6 +1108,7 @@ export function TerminalWorkspace({
                       () => onLaunchOpen(false),
                       {
                         inline: true,
+                        onViewTerminals: () => setList(true),
                       },
                     )
                   : null}
@@ -990,8 +1161,17 @@ export function TerminalWorkspace({
                 (paneWriteGrants[pane.id] ??
                   (isLive ? pane.owned && canResumeShell(term) : pane.owned)),
               );
-              const setPaneMode = (nextMode: PaneViewMode) =>
+              const setPaneMode = (nextMode: PaneViewMode) => {
+                if (nextMode !== "changes") {
+                  setDiffFocusByPane((prev) => {
+                    if (!(pane.id in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[pane.id];
+                    return next;
+                  });
+                }
                 setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
+              };
               const focusPaneToolbar = () => {
                 const buttons =
                   root.current?.querySelectorAll<HTMLButtonElement>(
@@ -1197,7 +1377,14 @@ export function TerminalWorkspace({
                   >
                     {term ? terminalDisplayName(term) : pane.address}
                   </button>
+                  {term ? (
+                    <PaneMutePinBadges
+                      muted={term.muted}
+                      pinned={term.pinned}
+                    />
+                  ) : null}
                   {term?.keep ? <KeepBadge /> : null}
+                  {term?.sleeping ? <SleepingPaneBadge /> : null}
                   {!isCompactPaneHeader && workItem && onOpenWorkItem ? (
                     <button
                       className="max-w-24 truncate text-xs hover:underline"
@@ -1291,6 +1478,63 @@ export function TerminalWorkspace({
                   className="flex shrink-0 items-center gap-0.5"
                   data-testid="pane-trailing-actions"
                 >
+                  {!isCompactPaneHeader &&
+                  term &&
+                  hasSearchFeature(status) &&
+                  (onTogglePin || onToggleMute) ? (
+                    <>
+                      {onTogglePin ? (
+                        <Button
+                          aria-label={t(
+                            term.pinned ? ux.paneUnpinTarget : ux.panePinTarget,
+                            { target: paneTargetName },
+                          )}
+                          aria-pressed={Boolean(term.pinned)}
+                          data-voice-risk="never"
+                          disabled={mutatingPinAddress === term.address}
+                          onClick={() => void onTogglePin(term)}
+                          size="compactIcon"
+                          title={t(
+                            term.pinned ? ux.paneUnpinAction : ux.panePinAction,
+                          )}
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon
+                            icon={term.pinned ? PinOffIcon : PinIcon}
+                            size={13}
+                          />
+                        </Button>
+                      ) : null}
+                      {onToggleMute ? (
+                        <Button
+                          aria-label={t(
+                            term.muted
+                              ? ux.paneUnmuteTarget
+                              : ux.paneMuteTarget,
+                            { target: paneTargetName },
+                          )}
+                          aria-pressed={Boolean(term.muted)}
+                          data-voice-risk="never"
+                          disabled={mutatingMuteAddress === term.address}
+                          onClick={() => void onToggleMute(term)}
+                          size="compactIcon"
+                          title={t(
+                            term.muted
+                              ? ux.paneUnmuteAction
+                              : ux.paneMuteAction,
+                          )}
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon
+                            icon={term.muted ? BellOffIcon : BellIcon}
+                            size={13}
+                          />
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : null}
                   {isCompactPaneHeader ? (
                     <ActionMenu
                       buttonClassName="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1453,10 +1697,29 @@ export function TerminalWorkspace({
                             <WorktreeDiffStepInView
                               client={client}
                               desktopApi={desktopApi ?? undefined}
+                              status={status}
+                              focusTarget={diffFocusByPane[pane.id] ?? null}
                               isDesktopLocalComputer={isDesktopLocalComputer}
                               key={`${term.address}:${term.created_ms ?? ""}`}
+                              onFocusTargetConsumed={() => {
+                                setDiffFocusByPane((prev) => {
+                                  if (!(pane.id in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[pane.id];
+                                  return next;
+                                });
+                              }}
                               onRefreshWorkbench={refresh}
                               onSendToRoomChat={onSendToRoomChat}
+                              onStageQuote={(input: NewFileQuoteInput) => {
+                                setStagedQuotesByPane((prev) => ({
+                                  ...prev,
+                                  [pane.id]: addFileQuoteItem(
+                                    prev[pane.id] ?? [],
+                                    input,
+                                  ),
+                                }));
+                              }}
                               onTakeOver={
                                 isLive
                                   ? () => {
@@ -1471,13 +1734,83 @@ export function TerminalWorkspace({
                             <TerminalLightView
                               canWrite={paneCanWrite}
                               client={client}
+                              draft={draftByPane[pane.id] ?? ""}
                               key={pane.id}
+                              status={status}
+                              onClearQuotes={() => {
+                                setStagedQuotesByPane((prev) => {
+                                  if (!(pane.id in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[pane.id];
+                                  return next;
+                                });
+                              }}
+                              onDraftChange={(nextDraft) => {
+                                setDraftByPane((prev) =>
+                                  prev[pane.id] === nextDraft
+                                    ? prev
+                                    : { ...prev, [pane.id]: nextDraft },
+                                );
+                              }}
+                              onJumpToQuoteSource={
+                                !isSimpleMode
+                                  ? (item) => {
+                                      setDiffFocusByPane((prev) => ({
+                                        ...prev,
+                                        [pane.id]: {
+                                          filePath: item.filePath,
+                                          lineNumber: item.startLine,
+                                          nonce: Date.now(),
+                                        },
+                                      }));
+                                      setPaneMode("changes");
+                                    }
+                                  : undefined
+                              }
+                              onJumpToTerminal={(nextAddress) => {
+                                const match = terminals.find(
+                                  (item) => item.address === nextAddress,
+                                );
+                                if (match) {
+                                  attach(match, true);
+                                } else {
+                                  setPendingAttachAddress(nextAddress);
+                                  refresh();
+                                }
+                              }}
+                              onReconnect={
+                                isLive
+                                  ? () => {
+                                      refresh();
+                                      setPaneWrite(pane.id, true);
+                                      setPaneMode("terminal");
+                                    }
+                                  : refresh
+                              }
                               onRefreshList={refresh}
+                              onRemoveQuote={(id) => {
+                                setStagedQuotesByPane((prev) => ({
+                                  ...prev,
+                                  [pane.id]: removeFileQuoteItem(
+                                    prev[pane.id] ?? [],
+                                    id,
+                                  ),
+                                }));
+                              }}
+                              onSwitchToLiveTerminal={
+                                isLive
+                                  ? () => {
+                                      setPaneWrite(pane.id, true);
+                                      setPaneMode("terminal");
+                                    }
+                                  : undefined
+                              }
                               onToggleWrite={getPaneToggleWrite(
                                 pane.id,
                                 isLive,
                                 paneCanWrite,
                               )}
+                              stagedQuotes={stagedQuotesByPane[pane.id]}
                               terminal={term}
                             />
                           )}
@@ -1612,7 +1945,9 @@ export function TerminalWorkspace({
         </div>
       </div>
       {dialogOpen && launchOpen
-        ? renderLaunch(project?.cwd ?? "", attach, () => onLaunchOpen(false))
+        ? renderLaunch(project?.cwd ?? "", attach, () => onLaunchOpen(false), {
+            onViewTerminals: () => setList(true),
+          })
         : null}
     </div>
   );

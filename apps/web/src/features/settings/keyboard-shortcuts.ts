@@ -134,8 +134,12 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "Enter" },
       },
       {
-        action: "Steer a running Agent immediately",
-        keys: { mac: "⌘⇧↵ / ⌥↵", other: "Ctrl Shift ↵ / Alt ↵" },
+        action: "Queue the message while an Agent is running",
+        keys: { mac: "⌘↵", other: "Ctrl ↵" },
+      },
+      {
+        action: "Expand writing",
+        keys: { mac: "⌘⇧E", other: "Ctrl Shift E" },
       },
       {
         action: "Start a new line",

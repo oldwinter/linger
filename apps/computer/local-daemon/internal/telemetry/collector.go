@@ -250,9 +250,7 @@ func NewCollector(options Options) *Collector {
 	}
 	if rollupStore != nil {
 		tracker.SetOnRequestCompleted(func(metric CompletedRequestMetric) {
-			if metric.Engine == "" {
-				metric.Engine = c.resolveModelEngineForRollup(metric.ModelID)
-			}
+			metric.Engine = c.resolveModelEngineForRollup(metric.ModelID, metric.Engine, metric.Client)
 			if err := rollupStore.RecordRequest(metric); err != nil {
 				slog.Debug("telemetry.perf_rollup_record_failed", "model_id", metric.ModelID, "error", err)
 			}
@@ -293,9 +291,7 @@ func (c *Collector) RecordModelEviction(modelID, engine string) {
 	if c == nil || c.perfRollup == nil || strings.TrimSpace(modelID) == "" {
 		return
 	}
-	if strings.TrimSpace(engine) == "" {
-		engine = c.resolveModelEngineForRollup(modelID)
-	}
+	engine = c.resolveModelEngineForRollup(modelID, engine, "")
 	_ = c.perfRollup.RecordEviction(modelID, engine, c.now())
 }
 
@@ -304,13 +300,11 @@ func (c *Collector) RecordModelError(modelID, engine string) {
 	if c == nil || c.perfRollup == nil || strings.TrimSpace(modelID) == "" {
 		return
 	}
-	if strings.TrimSpace(engine) == "" {
-		engine = c.resolveModelEngineForRollup(modelID)
-	}
+	engine = c.resolveModelEngineForRollup(modelID, engine, "")
 	_ = c.perfRollup.RecordError(modelID, engine, c.now())
 }
 
-// PerfRollupSummary returns persistent 7d or 30d per-model local inference aggregates.
+// PerfRollupSummary returns persistent 7d or 30d per-model inference aggregates.
 func (c *Collector) PerfRollupSummary(windowDays int) (PerfRollupSummary, error) {
 	if c == nil || c.perfRollup == nil {
 		if windowDays != 30 {
@@ -331,24 +325,55 @@ func (c *Collector) PerfRollupSummary(windowDays int) (PerfRollupSummary, error)
 			Models:      []ModelPerfRollup{},
 		}, nil
 	}
-	return c.perfRollup.Summary(windowDays)
+	var snap *wire.LocalModelsSnapshot
+	if c.snapshotLocalModels != nil {
+		snap = c.snapshotLocalModels()
+	}
+	return c.perfRollup.SummaryWithEngineResolver(windowDays, func(modelID, storedEngine string) string {
+		return resolveModelEngineWithSnapshot(snap, modelID, storedEngine, "")
+	})
 }
 
-func (c *Collector) resolveModelEngineForRollup(modelID string) string {
-	if c == nil || c.snapshotLocalModels == nil {
-		return "local"
+func (c *Collector) resolveModelEngineForRollup(modelID, explicitEngine, client string) string {
+	var snap *wire.LocalModelsSnapshot
+	if c != nil && c.snapshotLocalModels != nil {
+		snap = c.snapshotLocalModels()
 	}
-	snap := c.snapshotLocalModels()
-	if snap == nil {
-		return "local"
-	}
-	needle := strings.TrimSpace(modelID)
-	for _, m := range snap.Models {
-		if m.ID == needle || m.PiModel == needle || m.Name == needle {
-			return normalizeModelEngine(m.Engine)
+	return resolveModelEngineWithSnapshot(snap, modelID, explicitEngine, client)
+}
+
+func resolveModelEngineWithSnapshot(snap *wire.LocalModelsSnapshot, modelID, explicitEngine, client string) string {
+	if snap != nil && !isByokModelID(modelID) && !isExternalGatewayModelID(modelID) {
+		needle := strings.TrimSpace(modelID)
+		targetKey := normalizeTelemetryModelKey(modelID)
+		for _, m := range snap.Models {
+			if matchesLocalModelForRollup(m, needle, targetKey) {
+				if localEng := canonicalizeKnownLocalEngine(explicitEngine); localEng != "" {
+					return localEng
+				}
+				if localEng := canonicalizeKnownLocalEngine(m.Engine); localEng != "" {
+					return localEng
+				}
+				return "local"
+			}
 		}
 	}
-	return "local"
+	return normalizeRollupEngine(modelID, explicitEngine, client)
+}
+
+func matchesLocalModelForRollup(m wire.LocalModel, rawNeedle, normalizedKey string) bool {
+	if rawNeedle != "" && (m.ID == rawNeedle || m.PiModel == rawNeedle || m.Name == rawNeedle) {
+		return true
+	}
+	if normalizedKey == "" {
+		return false
+	}
+	for _, alias := range localModelTelemetryAliases(m) {
+		if alias == normalizedKey {
+			return true
+		}
+	}
+	return false
 }
 
 // Tracker returns the Collector's privacy-safe inference request tracker.

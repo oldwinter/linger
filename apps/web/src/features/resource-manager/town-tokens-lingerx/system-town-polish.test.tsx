@@ -763,7 +763,10 @@ describe("System Town Polish: data-voice-risk Boundary Enforcement", () => {
     ).not.toHaveAttribute("data-voice-risk");
 
     // 3. ResourceHealthCapsule popover (sole status-bar relief surface)
-    const client = makeMockClient(makeHealth(), snapshot);
+    const client = makeMockClient(
+      makeHealth({ hostRamAvailableBytes: 0.9 * GIB }),
+      snapshot,
+    );
     render(
       <MemoryRouter initialEntries={["/t/ten-a/rooms"]}>
         <ResourceHealthCapsule
@@ -777,11 +780,17 @@ describe("System Town Polish: data-voice-risk Boundary Enforcement", () => {
     await waitFor(() => {
       expect(screen.getByTestId("resource-health-popover")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("resource-health-capsule")).not.toHaveAttribute(
+      "data-voice-risk",
+    );
     expect(screen.getByTestId("popover-one-click-relief")).toHaveAttribute(
       "data-voice-risk",
       "never",
     );
     expect(screen.getByTestId("popover-view-all")).not.toHaveAttribute(
+      "data-voice-risk",
+    );
+    expect(screen.getByTestId("popover-snooze-alert")).not.toHaveAttribute(
       "data-voice-risk",
     );
 

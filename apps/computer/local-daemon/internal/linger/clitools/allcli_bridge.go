@@ -76,8 +76,8 @@ func (bridge allCLIBridge) Enrich(parent context.Context, path, bin string, inst
 	var report struct {
 		Version string `json:"schema_version"`
 		Tools   []struct {
-			ID      string                                                                                                                               `json:"id"`
-			Current struct{ Account, User, Username, Host, Context, Profile, Cluster, Region, Namespace, Team, Project, Organization, Workspace string } `json:"current"`
+			ID      string          `json:"id"`
+			Current json.RawMessage `json:"current"`
 		} `json:"tools"`
 	}
 	if json.Unmarshal([]byte(out), &report) != nil || report.Version != "v0.1" || report.Tools == nil {
@@ -88,23 +88,19 @@ func (bridge allCLIBridge) Enrich(parent context.Context, path, bin string, inst
 		if !slices.Contains(ids, tool.ID) {
 			continue
 		}
+		var current map[string]json.RawMessage
+		if json.Unmarshal(tool.Current, &current) != nil {
+			continue
+		}
+		if hostname, ok := current["hostname"]; ok && current["host"] == nil {
+			current["host"] = hostname
+		}
 		var entry Entry
-		for key, value := range map[string]string{
-			"account":      tool.Current.Account,
-			"user":         tool.Current.User,
-			"username":     tool.Current.Username,
-			"host":         tool.Current.Host,
-			"context":      tool.Current.Context,
-			"profile":      tool.Current.Profile,
-			"cluster":      tool.Current.Cluster,
-			"region":       tool.Current.Region,
-			"namespace":    tool.Current.Namespace,
-			"team":         tool.Current.Team,
-			"project":      tool.Current.Project,
-			"organization": tool.Current.Organization,
-			"workspace":    tool.Current.Workspace,
-		} {
-			entry.put(key, value)
+		for key, raw := range current {
+			var value string
+			if json.Unmarshal(raw, &value) == nil {
+				entry.put(key, value)
+			}
 		}
 		contexts[tool.ID] = entry.CurrentContext
 	}

@@ -122,38 +122,24 @@ func NormalizeWindow(nowUTC time.Time, input QueryInput) (WindowBounds, error) {
 		year = input.Year
 	}
 
-	if period == PeriodYear {
-		startLocal := time.Date(year, time.January, 1, 0, 0, 0, 0, loc)
-		endLocalExclusive := time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
-		return WindowBounds{
-			Period:          PeriodYear,
-			Year:            year,
-			HumanActorID:    strings.TrimSpace(input.HumanActorID),
-			TimeZone:        tzName,
-			TZOffsetMinutes: tzOffset,
-			Location:        loc,
-			StartUTC:        startLocal.UTC(),
-			EndUTC:          endLocalExclusive.UTC(),
-			StartLocalDate:  time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC),
-			EndLocalDate:    time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC),
-		}, nil
+	start := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC)
+	if period == Period30d {
+		year = currentLocalYear
+		end = calendarDate(localNow)
+		start = end.AddDate(0, 0, -29)
 	}
-
-	// Trailing 30 local calendar days ending today (inclusive), honoring DST transitions.
-	todayMidnight := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	startLocal := todayMidnight.AddDate(0, 0, -29)
-	endLocalExclusive := todayMidnight.AddDate(0, 0, 1)
 	return WindowBounds{
-		Period:          Period30d,
-		Year:            currentLocalYear,
+		Period:          period,
+		Year:            year,
 		HumanActorID:    strings.TrimSpace(input.HumanActorID),
 		TimeZone:        tzName,
 		TZOffsetMinutes: tzOffset,
 		Location:        loc,
-		StartUTC:        startLocal.UTC(),
-		EndUTC:          endLocalExclusive.UTC(),
-		StartLocalDate:  time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, time.UTC),
-		EndLocalDate:    time.Date(todayMidnight.Year(), todayMidnight.Month(), todayMidnight.Day(), 0, 0, 0, 0, time.UTC),
+		StartUTC:        startOfDateUTC(start, loc),
+		EndUTC:          startOfDateUTC(end.AddDate(0, 0, 1), loc),
+		StartLocalDate:  start,
+		EndLocalDate:    end,
 	}, nil
 }
 
@@ -752,13 +738,14 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	// InstalledAt and days since install.
 	var installedAt *time.Time
 	daysSinceInstall := 0
-	if snap.InstalledAt != nil && !snap.InstalledAt.IsZero() {
+	hasInstalledAt := snap.InstalledAt != nil && !snap.InstalledAt.IsZero()
+	if hasInstalledAt {
 		utc := snap.InstalledAt.UTC()
 		installedAt = &utc
-		diff := nowUTC.Sub(utc)
-		if diff > 0 {
-			daysSinceInstall = int(diff.Hours()/24) + 1
-		} else {
+		installedDate := calendarDate(utc.In(loc))
+		todayDate := calendarDate(localNow)
+		daysSinceInstall = int(todayDate.Sub(installedDate).Hours()/24) + 1
+		if daysSinceInstall < 1 {
 			daysSinceInstall = 1
 		}
 	}
@@ -793,6 +780,9 @@ func ComputeSummary(nowUTC time.Time, bounds WindowBounds, snap RawSnapshot) Sum
 	}
 
 	activeDays := len(activeDaySet)
+	if hasInstalledAt && activeDays > daysSinceInstall {
+		daysSinceInstall = activeDays
+	}
 	isSparse := totalEvents < 5 || activeDays < 2
 
 	// Deterministic 4-axis fingerprint & archetype.

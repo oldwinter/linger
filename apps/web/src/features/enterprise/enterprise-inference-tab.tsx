@@ -25,6 +25,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -47,6 +48,7 @@ import {
   useUpsertEnterpriseInferenceQuotaMutation,
   type EnterpriseInferenceNode,
   type EnterpriseInferenceProviderKind,
+  type EnterpriseInferenceQuota,
   type EnterpriseInferenceQuotaScope,
   type EnterpriseInferenceToken,
 } from "./enterprise-queries";
@@ -185,6 +187,9 @@ export function EnterpriseInferenceTab({
   const [quotaMonthlyTokens, setQuotaMonthlyTokens] = useState("0");
   const [quotaDailyRequests, setQuotaDailyRequests] = useState("0");
   const [quotaConcurrency, setQuotaConcurrency] = useState("8");
+  const [deletingQuota, setDeletingQuota] =
+    useState<EnterpriseInferenceQuota | null>(null);
+  const [deleteQuotaError, setDeleteQuotaError] = useState<string | null>(null);
 
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false);
   const [tokenLabel, setTokenLabel] = useState("");
@@ -244,6 +249,8 @@ export function EnterpriseInferenceTab({
     setNodeApiKey("");
     setDeletingNode(null);
     setQuotaDialogOpen(false);
+    setDeletingQuota(null);
+    setDeleteQuotaError(null);
     setTokenDialogOpen(false);
     setIssuedRawToken(null);
     setTokenCopied(false);
@@ -665,16 +672,8 @@ export function EnterpriseInferenceTab({
                       data-voice-risk="never"
                       disabled={deleteQuota.isPending}
                       onClick={() => {
-                        if (deleteQuotaPendingRef.current.has(quota.id)) return;
-                        deleteQuotaPendingRef.current.add(quota.id);
-                        deleteQuota.mutate(quota.id, {
-                          onSuccess: () =>
-                            setNotice(t(m.inferenceQuotaDeletedNotice)),
-                          onError: (err) => setErrorBanner(errorMessage(err)),
-                          onSettled: () => {
-                            deleteQuotaPendingRef.current.delete(quota.id);
-                          },
-                        });
+                        setDeleteQuotaError(null);
+                        setDeletingQuota(quota);
                       }}
                       size="compact"
                       tone="danger"
@@ -1097,6 +1096,52 @@ export function EnterpriseInferenceTab({
             />
           </div>
         </ModalDialog>
+      ) : null}
+
+      {deletingQuota ? (
+        <ConfirmDialog
+          confirmLabel={t(uxr.enterpriseDeleteQuotaConfirm)}
+          confirmTone="danger"
+          description={t(uxr.enterpriseDeleteQuotaDescription, {
+            scope: deletingQuota.scope_id,
+          })}
+          error={deleteQuotaError}
+          onCancel={() => {
+            setDeleteQuotaError(null);
+            setDeletingQuota(null);
+          }}
+          onConfirm={() => {
+            if (
+              deleteQuotaPendingRef.current.has(deletingQuota.id) ||
+              deleteQuota.isPending
+            ) {
+              return;
+            }
+            deleteQuotaPendingRef.current.add(deletingQuota.id);
+            setDeleteQuotaError(null);
+            const targetId = deletingQuota.id;
+            deleteQuota.mutate(targetId, {
+              onSuccess: () => {
+                setDeletingQuota(null);
+                setDeleteQuotaError(null);
+                setNotice(t(m.inferenceQuotaDeletedNotice));
+              },
+              onError: (err) => {
+                const msg = errorMessage(err);
+                setDeleteQuotaError(msg);
+                setErrorBanner(msg);
+              },
+              onSettled: () => {
+                deleteQuotaPendingRef.current.delete(targetId);
+              },
+            });
+          }}
+          pending={deleteQuota.isPending}
+          title={t(uxr.enterpriseDeleteQuotaTitle, {
+            scope: deletingQuota.scope_id,
+          })}
+          voiceRisk="never"
+        />
       ) : null}
 
       {revokingToken ? (

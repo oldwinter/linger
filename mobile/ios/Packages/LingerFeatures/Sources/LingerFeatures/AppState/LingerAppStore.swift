@@ -76,7 +76,14 @@ public final class LingerAppStore {
     public var hosts: [HostProfileDTO] = []
     public var coreDiscoveredHosts: [DiscoveredHostDTO] = []
     public var roomsScope: RoomsScopeDTO = RoomsScopeDTO()
-    public var liveScope: LiveScopeDTO = LiveScopeDTO()
+    public var liveScope: LiveScopeDTO = LiveScopeDTO() {
+        didSet {
+            recordTerminalRuns(liveScope.activeRuns)
+            if runStopRetryState.phase != .idle {
+                reconcileRunStopRetryState(forRoomId: runStopRetryState.roomId)
+            }
+        }
+    }
     public var libraryScope: LibraryScopeDTO = LibraryScopeDTO()
     public var settingsScope: SettingsScopeDTO = SettingsScopeDTO()
     public var diagnostics: CoreBridgeDiagnostics = CoreBridgeDiagnostics()
@@ -124,7 +131,13 @@ public final class LingerAppStore {
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
     var newSessionActorID: String?
-    public var roomDetailsById: [String: RoomDetailScopeDTO] = [:]
+    public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
+        didSet {
+            for detail in roomDetailsById.values {
+                recordTerminalRuns(detail.runStatuses)
+            }
+        }
+    }
     public var roomInspectById: [String: RoomInspectDTO] = [:]
     public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
     public var mutedRoomIds: Set<String> = []
@@ -196,6 +209,17 @@ public final class LingerAppStore {
     public var runWatchSyncingByRunId: [String: Bool] = [:]
     public var runWatchBusyByRunId: [String: Bool] = [:]
     public var runWatchErrorByRunId: [String: String] = [:]
+    public var runStopRetryState: RunStopRetryState = RunStopRetryState()
+    public private(set) var runStopVisitEpoch: UInt64 = 0
+    var runStopAttemptCounter: UInt64 = 0
+    var runStopTimeoutTask: Task<Void, Never>?
+    static let maxSeenTerminalRuns = 256
+    var seenTerminalRunOrdinalById: [String: Int64] = [:]
+    var seenTerminalRunOrder: [String] = []
+
+    internal func advanceRunStopVisitEpoch() {
+        runStopVisitEpoch &+= 1
+    }
     public var liveTerminalBusySessionIds: Set<String> = []
     public var liveSnoozeTargetDecision: PendingDecisionDTO? {
         didSet {
@@ -729,6 +753,10 @@ public final class LingerAppStore {
         modeSession.effectiveMode
     }
 
+    public var layoutPolicy: InterfaceLayoutPolicy {
+        modeSession.policy
+    }
+
     public var isSimpleMode: Bool {
         modeSession.isSimple
     }
@@ -884,18 +912,7 @@ public final class LingerAppStore {
     }
 
     public var canShowModeInvitation: Bool {
-        guard !dismissedModeInvitation, modeSession.isSimple, modeSession.invitation() != nil else {
-            return false
-        }
-        return InterfaceModeStore.canShowInvitation(
-            route: route,
-            core: core,
-            roomsScope: roomsScope,
-            liveScope: liveScope,
-            busy: isBusy,
-            isRefreshing: isRefreshing,
-            hasToastOrError: toastMessage != nil || bannerError != nil
-        )
+        false
     }
 
     public var totalPendingCount: Int {
@@ -1375,17 +1392,21 @@ public final class LingerAppStore {
         }
     }
 
-    public func previewExpertMode() {
-        modeSession.previewExpert()
-        dismissedModeInvitation = true
+    @discardableResult
+    public func toggleInterfaceMode() -> InterfaceMode {
+        let next = interfaceMode.toggled
+        setInterfaceMode(next)
+        return next
     }
 
+    @available(*, deprecated, message: "Temporary preview bar is retired; use setInterfaceMode(.expert) directly.")
+    public func previewExpertMode() {
+        setInterfaceMode(.expert)
+    }
+
+    @available(*, deprecated, message: "Temporary preview bar is retired; use setInterfaceMode(.simple) directly.")
     public func returnToSimpleMode() {
-        modeSession.returnToSimple()
-        let visible = RootTab.visibleBottomTabs(simpleMode: modeSession.isSimple, active: activeTab)
-        if !visible.contains(activeTab) {
-            activeTab = .rooms
-        }
+        setInterfaceMode(.simple)
     }
 
     private func rebindModeSession() {

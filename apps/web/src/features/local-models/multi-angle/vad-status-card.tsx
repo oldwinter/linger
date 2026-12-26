@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
   getDesktopOptionalPacksBridge,
@@ -12,6 +13,7 @@ import {
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { localSpeechQueryOptions } from "@/features/voice-settings/voice-settings-queries";
+import { uxHubs2165Messages as hubs } from "@/i18n/ux-hubs-2165.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -49,6 +51,7 @@ export function VadStatusCard({
   const packAvailability = useVoicePackAvailability(Boolean(tenantId));
   const [installingPack, setInstallingPack] = useState(false);
   const [installedNow, setInstalledNow] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   const speechQuery = useQuery({
     ...localSpeechQueryOptions(client, tenantId, computerId),
@@ -196,11 +199,20 @@ export function VadStatusCard({
   async function handleInstallPack() {
     if (!bridge?.install || installingPack) return;
     setInstallingPack(true);
+    setInstallError(null);
     try {
       const next = await bridge.install("voice", true);
       if (next.state === "installed" || next.state === "bundled") {
         setInstalledNow(true);
+      } else if (next.state === "error") {
+        setInstallError(next.error?.trim() || t(hubs.vadInstallPackFailed));
       }
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : t(hubs.vadInstallPackFailed);
+      setInstallError(message);
     } finally {
       setInstallingPack(false);
     }
@@ -272,6 +284,11 @@ export function VadStatusCard({
           </Link>
         </div>
       </div>
+      {installError ? (
+        <div className="mt-2.5" data-vad-install-error="">
+          <FormFeedback tone="danger">{installError}</FormFeedback>
+        </div>
+      ) : null}
     </section>
   );
 }

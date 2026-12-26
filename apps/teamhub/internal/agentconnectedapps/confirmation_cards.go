@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -259,6 +260,20 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 			card.Title = "Delete a GitHub reference"
 		}
 		card.Fields = fields("Repository", repository, "Reference", ref)
+	case "GITHUB_DELETE_BRANCH":
+		repository := githubRepo(args)
+		branch := strings.TrimSpace(str(args, "branch"))
+		switch {
+		case branch != "" && repository != "":
+			card.Title = fmt.Sprintf("Delete branch %s in %s", branch, repository)
+		case branch != "":
+			card.Title = fmt.Sprintf("Delete branch %s", branch)
+		case repository != "":
+			card.Title = "Delete a GitHub branch in " + repository
+		default:
+			card.Title = "Delete a GitHub branch"
+		}
+		card.Fields = fields("Repository", repository, "Branch", branch)
 	case "GITHUB_MERGE_A_PULL_REQUEST":
 		repository := githubRepo(args)
 		prNumber := firstString(args, "pull_number", "issue_number")
@@ -363,6 +378,7 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 				"Committer", summary.committerText,
 				"Force", summary.forceText,
 				"Create branch", summary.createBranchText,
+				"Max retries", summary.maxRetriesText,
 				"Commit message", firstString(args, "message", "commit_message"),
 				"Deletes", summary.deletesText,
 				"Upserts", summary.upsertsText,
@@ -828,6 +844,7 @@ type githubCommitDisplay struct {
 	deletesText      string
 	forceText        string
 	createBranchText string
+	maxRetriesText   string
 	authorText       string
 	committerText    string
 }
@@ -1023,6 +1040,13 @@ func githubCommitSummary(args map[string]any) (githubCommitDisplay, bool) {
 	if createBranchFlag {
 		out.createBranchText = "true"
 	}
+	maxRetries, hasMaxRetries, ok := parseGitHubCommitMaxRetries(args["max_retries"])
+	if !ok {
+		return githubCommitDisplay{}, false
+	}
+	if hasMaxRetries {
+		out.maxRetriesText = strconv.Itoa(maxRetries)
+	}
 	authorText, ok := githubCommitActorSummary(args["author"])
 	if !ok {
 		return githubCommitDisplay{}, false
@@ -1034,11 +1058,22 @@ func githubCommitSummary(args map[string]any) (githubCommitDisplay, bool) {
 	}
 	out.committerText = committerText
 
+	rawUpserts, hasUpsertsKey := args["upserts"]
+	rawDeletes, hasDeletesKey := args["deletes"]
+	rawFiles, hasFilesKey := args["files"]
+	hasUpserts := hasUpsertsKey && rawUpserts != nil
+	hasDeletes := hasDeletesKey && rawDeletes != nil
+	hasFiles := hasFilesKey && rawFiles != nil
+	// Reject ambiguous payloads that mix the files alias with upserts/deletes.
+	if hasFiles && (hasUpserts || hasDeletes) {
+		return githubCommitDisplay{}, false
+	}
+
 	var upsertItems []githubContentItem
 	var deleteLines []string
 	var sawRecognized bool
 
-	if rawUpserts, exists := args["upserts"]; exists && rawUpserts != nil {
+	if hasUpserts {
 		items, isList := rawUpserts.([]any)
 		if !isList {
 			return githubCommitDisplay{}, false
@@ -1061,7 +1096,7 @@ func githubCommitSummary(args map[string]any) (githubCommitDisplay, bool) {
 		}
 	}
 
-	if rawDeletes, exists := args["deletes"]; exists && rawDeletes != nil {
+	if hasDeletes {
 		items, isList := rawDeletes.([]any)
 		if !isList {
 			return githubCommitDisplay{}, false
@@ -1089,7 +1124,7 @@ func githubCommitSummary(args map[string]any) (githubCommitDisplay, bool) {
 		}
 	}
 
-	if rawFiles, exists := args["files"]; exists && rawFiles != nil {
+	if hasFiles {
 		items, isList := rawFiles.([]any)
 		if !isList {
 			return githubCommitDisplay{}, false

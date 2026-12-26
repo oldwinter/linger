@@ -9,6 +9,12 @@
     "targetRestoreBadge": "点击恢复",
     "targetSelectableBadge": "可选",
     "targetSelectedAria": "{region}，{value}，已选中",
-    "targetUnselectedAria": "{region}，{value}，未选中"
+    "targetUnselectedAria": "{region}，{value}，未选中",
+    "targetUrlError": "请输入有效的 http:// 或 https:// 页面地址。",
+    "targetUrlHelp": "请先填写要监测的真实 http:// 或 https:// 页面地址，再创建定时复查。",
+    "targetUrlLabel": "目标页面地址",
+    "targetUrlPlaceholder": "https://",
+    "targetUrlReservedError": "定时复查不能使用保留测试域名（.test 或 .invalid）。",
+    "targetUrlUnsetPreviewLabel": "尚未填写目标页面地址"
   }
 }

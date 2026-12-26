@@ -396,4 +396,35 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Applies to new chats and tasks only; running tasks are not interrupted.",
   assistantDialogDefaultLocation: "Default location",
   assistantDialogCustomLocation: "Custom location",
+
+  // Living Drop-Folder Autopilot (#45)
+  dropInboxRulesAction: "Inbox rules",
+  dropInboxDialogTitle: "Inbox rules \u00b7 {name}",
+  dropInboxStatusUnknown: "Inbox status unavailable",
+  dropInboxStatusWatching: "Watching this Inbox",
+  dropInboxWatcherUnknown: "Enabled in rules (watcher status unknown)",
+  dropInboxStatusPaused: "Enabled in rules (watcher paused)",
+  dropInboxStatusOff: "Off (default)",
+  dropInboxCounters: "{processed} processed \u00b7 {rejected} skipped",
+  dropInboxEnableAction: "Enable Inbox",
+  dropInboxDisableAction: "Pause Inbox",
+  dropInboxPathLabel: "Drop into Inbox",
+  dropInboxOutboxPathLabel: "Deliverables in Outbox",
+  dropInboxSafetyNote:
+    "Only Inbox/ can be watched. Files dropped there are treated as untrusted input and still require write approvals.",
+  dropInboxBridgeUnavailableHint:
+    "Desktop sync for live Inbox rules is unavailable on this client. Open the folder to inspect or edit Inbox/_RULES.md directly.",
+  dropInboxLoadError: "Could not load Inbox rules. Try opening again.",
+  dropInboxSaveError: "Could not save Inbox rules. Try again.",
+  dropInboxFrontmatterError:
+    "Check the YAML fields, values and --- delimiters in _RULES.md.",
+  dropInboxUnknownKeyError:
+    'Unknown frontmatter key "{key}" in _RULES.md. Remove or fix the key before saving.',
+  dropInboxPartialSyncNotice:
+    "The local service confirmed the switch but did not confirm the full text. Your draft is still open. Check Inbox/_RULES.md before closing.",
+  dropInboxRulesTooLargeError: "_RULES.md exceeds the 128 KiB limit.",
+  dropInboxEnabledToast: "Inbox enabled in the rules for {name}.",
+  dropInboxPausedToast: "Inbox disabled in the rules for {name}.",
+  dropInboxSavedToast: "Inbox rules saved to _RULES.md.",
+  dropInboxEditorAria: "Edit Inbox _RULES.md for {name}",
 });

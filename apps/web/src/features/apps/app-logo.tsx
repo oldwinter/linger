@@ -31,6 +31,7 @@ const MONOCHROME_DARK_BRAND_KEYS = new Set([
   "tavily",
   "vercel",
   "x",
+  "xai",
 ]);
 
 function logoSlugFromUrl(url: string | undefined): string | undefined {

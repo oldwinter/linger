@@ -1,0 +1,10 @@
+{
+  "uxHubs2165": {
+    "selectionWatchDisclosureHint": "预览从受控页面提取单个区域，并据此创建定时自动化。",
+    "selectionWatchDisclosureOpen": "展开预览",
+    "selectionWatchDisclosureFold": "收起预览",
+    "addProviderKeyAria": "添加密钥（{provider}）",
+    "replaceProviderKeyAria": "更换密钥（{provider}）",
+    "vadInstallPackFailed": "暂时无法安装本地语音包，请重试。"
+  }
+}

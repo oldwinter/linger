@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { useAirgap } from "@/features/airgap/airgap-context";
@@ -27,6 +28,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard } from "../channel-card";
@@ -208,10 +210,12 @@ export function TokenPairingChannelCard({
   const [copiedTarget, setCopiedTarget] = useState<"code" | "owner" | null>(
     null,
   );
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const copyTimer = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
+  const disconnectInFlightRef = useRef(false);
   // Keep plaintext Bot Token strictly in a short-lived ref instead of TanStack
   // Query mutation variables so credentials never persist in MutationCache/Devtools.
   const pendingTokenRef = useRef<string | null>(null);
@@ -219,6 +223,12 @@ export function TokenPairingChannelCard({
   function credentialPayload(token: string): Record<string, unknown> {
     return { ...(credentials ?? {}), [credentialKey]: token };
   }
+
+  useEffect(() => {
+    if (!binding) {
+      setConfirmDisconnectOpen(false);
+    }
+  }, [binding]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -408,6 +418,7 @@ export function TokenPairingChannelCard({
     onMutate: () => setActionError(null),
     onSuccess: () => {
       pendingTokenRef.current = null;
+      setConfirmDisconnectOpen(false);
       setActiveCode(null);
       setBotToken("");
       setShowToken(false);
@@ -418,6 +429,9 @@ export function TokenPairingChannelCard({
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
     onError: (err) => setActionError(mapMutationError(err)),
+    onSettled: () => {
+      disconnectInFlightRef.current = false;
+    },
   });
 
   const busy =
@@ -834,7 +848,10 @@ export function TokenPairingChannelCard({
               data-voice-risk="never"
               disabled={busy}
               loading={disconnectMutation.isPending}
-              onClick={() => disconnectMutation.mutate()}
+              onClick={() => {
+                setActionError(null);
+                setConfirmDisconnectOpen(true);
+              }}
               size="compact"
               tone="danger"
               type="button"
@@ -845,6 +862,30 @@ export function TokenPairingChannelCard({
                 : copy.disconnectAction}
             </Button>
           </div>
+          {confirmDisconnectOpen ? (
+            <ConfirmDialog
+              confirmLabel={t(uxr.channelDisconnectConfirm)}
+              confirmTone="danger"
+              description={t(uxr.channelDisconnectDescription, {
+                channel: copy.name,
+              })}
+              error={actionError}
+              onCancel={() => setConfirmDisconnectOpen(false)}
+              onConfirm={() => {
+                if (
+                  disconnectInFlightRef.current ||
+                  disconnectMutation.isPending
+                ) {
+                  return;
+                }
+                disconnectInFlightRef.current = true;
+                disconnectMutation.mutate();
+              }}
+              pending={disconnectMutation.isPending}
+              title={t(uxr.channelDisconnectTitle, { channel: copy.name })}
+              voiceRisk="never"
+            />
+          ) : null}
         </div>
       ) : null}
     </ChannelCard>

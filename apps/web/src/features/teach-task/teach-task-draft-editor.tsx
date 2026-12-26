@@ -268,7 +268,6 @@ export function TeachTaskDraftEditor({
             <Button
               aria-controls={previewId}
               aria-expanded={showMarkdownPreview}
-              data-voice-close
               onClick={() => setShowMarkdownPreview((prev) => !prev)}
               size="compact"
               tone="ghost"
@@ -313,6 +312,7 @@ export function TeachTaskDraftEditor({
             ) : null}
             <Button
               data-testid="teach-task-save-skill-button"
+              data-voice-risk="never"
               disabled={saving || !draft.targetAgentActorId}
               onClick={onSaveSkill}
               size="compact"

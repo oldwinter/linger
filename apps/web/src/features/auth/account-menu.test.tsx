@@ -222,19 +222,30 @@ describe("AccountMenu v4 popover", () => {
     expect(update.install).toHaveBeenCalledOnce();
   });
 
-  it("shows failure details and retries check when clicking Check for Updates", async () => {
-    const { update } = installDesktop({
+  it("shows friendly failure status without exposing raw errors and retries check when clicking Check for Updates", async () => {
+    const { update, push } = installDesktop({
       kind: "failed",
+      phase: "install",
+      errorCode: "unknown",
       error: "Update package does not match its checksum",
     });
     renderMenu();
     const menu = await openMenu();
-    await vi.waitFor(() =>
-      expect(menu).toHaveTextContent(
-        "Update failed: Update package does not match its checksum",
-      ),
-    );
+    await vi.waitFor(() => expect(menu).toHaveTextContent("Update failed"));
+    expect(menu).not.toHaveTextContent("checksum");
     expect(screen.queryByTestId("account-update-dot")).toBeNull();
+
+    push({
+      kind: "failed",
+      phase: "check",
+      errorCode: "network",
+      error: "net::ERR_INTERNET_DISCONNECTED",
+    });
+    await vi.waitFor(() =>
+      expect(menu).toHaveTextContent("Couldn't check for updates"),
+    );
+    expect(menu).not.toHaveTextContent("ERR_INTERNET_DISCONNECTED");
+
     fireEvent.click(
       within(menu).getByRole("menuitem", { name: /Check for Updates/ }),
     );
@@ -625,17 +636,19 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     });
 
     const menu = await openMenu();
-    expect(within(menu).getByText(`Update check failed: ${err}`)).toBeVisible();
+    expect(within(menu).getByText("Couldn't check for updates")).toBeVisible();
+    expect(menu.textContent).not.toContain(err);
     expect(within(menu).queryByTestId("account-menu-update-dot")).toBeNull();
 
-    // Download failure still uses the update-failed wording.
+    // Download failure still uses the update-failed wording without leaking raw status text.
     push({
       kind: "failed",
       phase: "download",
       version: "0.8.0",
       error: "HTTP 503",
     });
-    expect(within(menu).getByText("Update failed: HTTP 503")).toBeVisible();
+    expect(within(menu).getByText("Update failed")).toBeVisible();
+    expect(menu.textContent).not.toContain("503");
 
     // Switch to zh-CN and back to phase: 'check' to verify localized wording.
     push({
@@ -646,11 +659,8 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     await act(async () => {
       await setLanguage("zh-CN");
     });
-    expect(
-      within(menu).getByText(
-        zhCN.accountMenu.checkFailed.replace("{error}", err),
-      ),
-    ).toBeVisible();
+    expect(within(menu).getByText(zhCN.accountMenu.checkFailed)).toBeVisible();
+    expect(menu.textContent).not.toContain(err);
   });
 
   it("hosts relocated global Interface mode, Pair Phone, and Onboarding Guide entries when shell contexts are active", async () => {
@@ -690,13 +700,10 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
 
     const menu = await openMenu();
-    const modeItem = within(menu).getByRole("menuitem", {
-      name: "Interface mode",
+    const switchItem = within(menu).getByRole("menuitem", {
+      name: "Switch to Everyday",
     });
-    fireEvent.keyDown(modeItem, { key: "ArrowRight" });
-    fireEvent.click(
-      await screen.findByRole("menuitemradio", { name: "Simple mode" }),
-    );
+    fireEvent.click(switchItem);
     expect(choose).toHaveBeenCalledWith("simple");
     expect(onNavigate).toHaveBeenCalledTimes(1);
 
@@ -818,12 +825,12 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
 
     const menu = await openMenu();
-    const modeSubmenu = within(menu).getByRole("menuitem", {
-      name: "Interface mode",
+    const switchToEngineering = within(menu).getByRole("menuitem", {
+      name: "Switch to Engineering",
     });
-    fireEvent.keyDown(modeSubmenu, { key: "ArrowRight" });
-    const gatewayOption = await screen.findByRole("menuitemradio", {
-      name: "Gateway mode",
+    expect(switchToEngineering).toBeVisible();
+    const gatewayOption = within(menu).getByRole("menuitem", {
+      name: "Gateway Mode",
     });
     fireEvent.click(gatewayOption);
     await waitFor(() => expect(enter).toHaveBeenCalledWith(undefined));

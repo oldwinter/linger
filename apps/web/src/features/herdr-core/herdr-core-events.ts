@@ -12,9 +12,13 @@ import type {
   HerdrCoreEventNotification,
   HerdrCoreEventSnapshot,
   HerdrCoreMachine,
+  HerdrCorePermissionMode,
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
   HerdrCoreTerminalForeground,
+  HerdrCoreTerminalHealth,
+  HerdrCoreTerminalHealthKind,
+  HerdrCoreTerminalHealthWindowKind,
   HerdrCoreTerminalStatus,
   HerdrCoreTerminalsResponse,
 } from "./types";
@@ -117,6 +121,47 @@ export function normalizeTerminalForeground(
   };
 }
 
+const VALID_HEALTH_KINDS = new Set<HerdrCoreTerminalHealthKind>([
+  "ok",
+  "disconnected",
+  "usage_limit",
+]);
+
+const VALID_HEALTH_WINDOW_KINDS = new Set<HerdrCoreTerminalHealthWindowKind>([
+  "session",
+  "5h",
+  "daily",
+  "weekly",
+  "monthly",
+]);
+
+export function normalizeTerminalHealth(
+  value: unknown,
+): HerdrCoreTerminalHealth | null {
+  if (!isRecord(value)) return null;
+  const kind = readString(value.kind) as
+    | HerdrCoreTerminalHealthKind
+    | undefined;
+  if (!kind || !VALID_HEALTH_KINDS.has(kind)) return null;
+  const resetAt = readString(value.reset_at);
+  const rawWindowKind = readString(value.window_kind) as
+    | HerdrCoreTerminalHealthWindowKind
+    | undefined;
+  const windowKind =
+    rawWindowKind && VALID_HEALTH_WINDOW_KINDS.has(rawWindowKind)
+      ? rawWindowKind
+      : undefined;
+  const resumeCmd = readString(value.resume_cmd);
+  const message = readString(value.message);
+  return {
+    kind,
+    ...(resetAt !== undefined ? { reset_at: resetAt } : {}),
+    ...(windowKind !== undefined ? { window_kind: windowKind } : {}),
+    ...(resumeCmd !== undefined ? { resume_cmd: resumeCmd } : {}),
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
 function isTerminalLike(value: unknown): value is HerdrCoreTerminal {
   return (
     isRecord(value) &&
@@ -132,6 +177,20 @@ function isMachineLike(value: unknown): value is HerdrCoreMachine {
   );
 }
 
+const VALID_PERMISSION_MODES = new Set<HerdrCorePermissionMode>([
+  "ask",
+  "auto",
+  "bypass",
+]);
+
+function readPermissionMode(
+  value: unknown,
+): HerdrCorePermissionMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim() as HerdrCorePermissionMode;
+  return VALID_PERMISSION_MODES.has(trimmed) ? trimmed : undefined;
+}
+
 export function normalizeHerdrCoreTerminal(
   value: unknown,
 ): HerdrCoreTerminal | null {
@@ -145,6 +204,7 @@ export function normalizeHerdrCoreTerminal(
   const parent = readOptionalString(raw.parent);
   const foregroundCwd = readOptionalString(raw.foreground_cwd);
   const machine = readOptionalString(raw.machine);
+  const permissionMode = readPermissionMode(raw.permission_mode);
   return {
     ...value,
     cwd: readString(raw.cwd) ?? "",
@@ -161,6 +221,12 @@ export function normalizeHerdrCoreTerminal(
       ? { foreground_cwd: foregroundCwd ?? null }
       : {}),
     ...(raw.machine !== undefined ? { machine: machine ?? null } : {}),
+    ...(typeof raw.muted === "boolean" ? { muted: raw.muted } : {}),
+    ...(typeof raw.pinned === "boolean" ? { pinned: raw.pinned } : {}),
+    ...(typeof raw.sleeping === "boolean" ? { sleeping: raw.sleeping } : {}),
+    ...(permissionMode !== undefined
+      ? { permission_mode: permissionMode }
+      : {}),
     ...(raw.status !== undefined
       ? {
           status:
@@ -173,6 +239,12 @@ export function normalizeHerdrCoreTerminal(
             raw.foreground === null
               ? null
               : normalizeTerminalForeground(raw.foreground),
+        }
+      : {}),
+    ...(raw.health !== undefined
+      ? {
+          health:
+            raw.health === null ? null : normalizeTerminalHealth(raw.health),
         }
       : {}),
   };
@@ -323,25 +395,98 @@ export function applyHerdrCoreEvent(
         typeof data?.reported === "boolean"
           ? data.reported
           : existing.reported || nextStatus !== null;
+      const hasHealth = Boolean(data && "health" in data);
+      const nextHealth = hasHealth
+        ? data!.health === null
+          ? null
+          : normalizeTerminalHealth(data!.health)
+        : existing.health;
+      const permMode = readPermissionMode(data?.permission_mode);
       updated = {
         ...existing,
         status: nextStatus,
         status_ms: statusMs,
         reported,
+        ...(hasHealth ? { health: nextHealth } : {}),
+        ...(typeof data?.muted === "boolean" ? { muted: data.muted } : {}),
+        ...(typeof data?.pinned === "boolean" ? { pinned: data.pinned } : {}),
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
+        ...(permMode !== undefined ? { permission_mode: permMode } : {}),
       };
       break;
     }
     case "turn": {
       const turn = readNumber(data?.turn);
       const stateWord = readString(data?.state);
-      const nextStatus: HerdrCoreTerminalStatus | null = stateWord
-        ? { ...(existing.status ?? {}), state: stateWord }
-        : (existing.status ?? null);
+      const nextStatus: HerdrCoreTerminalStatus | null =
+        data && "status" in data
+          ? data.status === null
+            ? null
+            : isRecord(data.status)
+              ? normalizeTerminalStatus(data.status)
+              : (existing.status ?? null)
+          : stateWord
+            ? { ...(existing.status ?? {}), state: stateWord }
+            : (existing.status ?? null);
+      const hasHealth = Boolean(data && "health" in data);
+      const nextHealth = hasHealth
+        ? data!.health === null
+          ? null
+          : normalizeTerminalHealth(data!.health)
+        : existing.health;
+      const permMode = readPermissionMode(data?.permission_mode);
       updated = {
         ...existing,
         ...(turn !== undefined ? { turn } : {}),
         status: nextStatus,
+        ...(hasHealth ? { health: nextHealth } : {}),
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
+        ...(permMode !== undefined ? { permission_mode: permMode } : {}),
       };
+      break;
+    }
+    case "health": {
+      const nextHealth =
+        data && "health" in data
+          ? data.health === null
+            ? null
+            : normalizeTerminalHealth(data.health)
+          : normalizeTerminalHealth(data);
+      updated = {
+        ...existing,
+        health: nextHealth,
+        ...(typeof data?.sleeping === "boolean"
+          ? { sleeping: data.sleeping }
+          : {}),
+      };
+      break;
+    }
+    case "sleep":
+    case "mutes":
+    case "pins":
+    case "permission_mode":
+    case "metadata": {
+      const permMode = readPermissionMode(data?.permission_mode ?? data?.mode);
+      if (
+        typeof data?.muted === "boolean" ||
+        typeof data?.pinned === "boolean" ||
+        typeof data?.sleeping === "boolean" ||
+        permMode !== undefined
+      ) {
+        updated = {
+          ...existing,
+          ...(typeof data?.muted === "boolean" ? { muted: data.muted } : {}),
+          ...(typeof data?.pinned === "boolean" ? { pinned: data.pinned } : {}),
+          ...(typeof data?.sleeping === "boolean"
+            ? { sleeping: data.sleeping }
+            : {}),
+          ...(permMode !== undefined ? { permission_mode: permMode } : {}),
+        };
+      }
       break;
     }
     case "title": {
@@ -414,6 +559,7 @@ export function applyHerdrCoreEvent(
         signal,
         reason,
         status: null,
+        health: null,
       };
       break;
     }

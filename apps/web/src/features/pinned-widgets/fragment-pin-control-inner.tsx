@@ -89,6 +89,7 @@ export default function ConnectedFragmentPinControl({
   >(null);
   const mountedRef = useRef(true);
   const timerRef = useRef<number | undefined>(undefined);
+  const actionInFlightRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -182,7 +183,8 @@ export default function ConnectedFragmentPinControl({
   }
 
   async function handleTogglePin() {
-    if (busyAction) return;
+    if (actionInFlightRef.current || busyAction) return;
+    actionInFlightRef.current = true;
     setBusyAction("pin");
     setReplaceCandidates(null);
     try {
@@ -215,13 +217,15 @@ export default function ConnectedFragmentPinControl({
       }
       showError(t(errorMessageForKey(key)));
     } finally {
+      actionInFlightRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   }
 
   async function handleDesktopFloat(replaceWidgetId?: string) {
     const api = desktopPinnedCards();
-    if (!api || busyAction) return;
+    if (!api || actionInFlightRef.current || busyAction) return;
+    actionInFlightRef.current = true;
     setBusyAction("float");
     try {
       if (pinnedWidget && isFloating && !replaceWidgetId) {
@@ -307,6 +311,7 @@ export default function ConnectedFragmentPinControl({
     } catch (error) {
       showError(t(errorMessageForKey(describePinnedWidgetError(error))));
     } finally {
+      actionInFlightRef.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
   }

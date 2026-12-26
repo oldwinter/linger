@@ -138,9 +138,18 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       "\u6E05\u7A7A\u4EE4\u724C\u5E76\u8FC7\u6EE4",
       "\u6E05\u7A7A\u8D26\u6237\u5E76\u8FC7\u6EE4",
       "\u6E05\u9664\u5168\u90E8\u6570\u636E\u5E76\u641C\u7D22",
+      // Chinese bracket-slot adversarial bypasses: Clear (delete password) filter, Clear (reset account) filter, Clear (destroy key) filter, Clear delete (JP) filter, Clear reset (US) filter
+      "\u6E05\u9664\uFF08\u5220\u9664\u5BC6\u7801\uFF09\u7B5B\u9009",
+      "\u6E05\u9664\uFF08\u91CD\u7F6E\u8D26\u53F7\uFF09\u7B5B\u9009",
+      "\u6E05\u9664\uFF08\u9500\u6BC1\u5BC6\u94A5\uFF09\u8FC7\u6EE4",
+      "\u6E05\u9664\u5220\u9664\uFF08JP\uFF09\u7B5B\u9009",
+      "\u6E05\u9664\u91CD\u7F6E\uFF08US\uFF09\u7B5B\u9009",
       "Clear passwords and search",
       "Clear token search",
       "Clear API key filter",
+      "Clear country filter (delete)",
+      "Clear country filter (reset)",
+      "Clear country filter (wipe)",
       "Reset all data and filters",
       "Clear sessions and filters",
     ];
@@ -159,6 +168,7 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
   const highRiskZhLabels: readonly [string, string][] = [
     ["delete", "\u5220\u9664\u5BF9\u8BDD"],
     ["remove", "\u79FB\u9664\u6210\u5458"],
+    ["destroy", "\u9500\u6BC1\u5BC6\u94A5"],
     ["clear", "\u6E05\u9664\u6240\u6709\u4F1A\u8BDD"],
     ["empty", "\u6E05\u7A7A\u7F13\u5B58"],
     ["reset", "\u91CD\u7F6E\u5BC6\u94A5"],
@@ -236,6 +246,8 @@ describe("voice-ui-bridge EN + ZH high-risk fallback heuristics", () => {
       "\u91CD\u7F6E\u7B5B\u9009",
       "\u91CD\u7F6E\u6240\u6709\u7B5B\u9009",
       "\u6E05\u9664\u65E5\u672C\uFF08JP\uFF09\u7B5B\u9009",
+      "\u6E05\u9664\uFF08US\uFF09\u7B5B\u9009",
+      "\u6E05\u9664(US)\u7B5B\u9009",
       "\u6E05\u9664 AA \u7B5B\u9009",
     ];
     mountButtons(safeLabels);

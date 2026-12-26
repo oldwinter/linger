@@ -3,6 +3,7 @@
 package localtools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -933,16 +934,31 @@ done
 			if err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
-			if len(raw) > offset && raw[len(raw)-1] == '\n' {
-				var cmd struct {
-					TaskID string `json:"task_id"`
-					Watch  uint32 `json:"watch"`
+			for offset < len(raw) {
+				nl := bytes.IndexByte(raw[offset:], '\n')
+				if nl < 0 {
+					break
 				}
-				if err := json.Unmarshal(raw[offset:], &cmd); err != nil || cmd.TaskID != task || cmd.Watch != id {
-					t.Fatalf("want watch %d for %s, got %s", id, task, raw[offset:])
+				line := bytes.TrimSpace(raw[offset : offset+nl])
+				offset += nl + 1
+				if len(line) == 0 {
+					continue
+				}
+				var cmd struct {
+					TaskID    string          `json:"task_id"`
+					Watch     uint32          `json:"watch"`
+					PiPPolicy json.RawMessage `json:"pip_policy"`
+				}
+				if err := json.Unmarshal(line, &cmd); err != nil {
+					t.Fatalf("want watch %d for %s, got %s", id, task, line)
+				}
+				if len(cmd.PiPPolicy) > 0 && cmd.TaskID == "" && cmd.Watch == 0 {
+					continue
+				}
+				if cmd.TaskID != task || cmd.Watch != id {
+					t.Fatalf("want watch %d for %s, got %s", id, task, line)
 				}
 				t.Logf("helper received watch %d for %s", id, task)
-				offset = len(raw)
 				return
 			}
 			if w.helperPID() == 0 || time.Now().After(deadline) {

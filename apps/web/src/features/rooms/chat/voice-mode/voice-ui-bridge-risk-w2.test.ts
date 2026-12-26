@@ -81,7 +81,10 @@ describe("Wave 5B Voice Risk Guardrails Wave 2 regression guards", () => {
     );
 
     expect(trustNetworkPageSource).not.toContain("data-voice-close");
-    expectNeverGuard(trustNetworkPageSource, "handleCloseGroup\\(grp\\.id\\)");
+    expectNeverGuard(trustNetworkPageSource, 'kind:\\s*"close-group"');
+    expect(trustNetworkPageSource).toMatch(
+      /handleConfirmDestructiveAction\(\)[\s\S]{0,680}voiceRisk="never"/,
+    );
 
     // Vault recovery
     expectNeverGuard(recoveryTimelinePanelSource, "setRestoreConfirm");

@@ -1,0 +1,20 @@
+{
+  "promptOptimizeLingerx": {
+    "optimizeLabel": "润色提示词",
+    "optimizeTitle": "发送前一键润色提示词",
+    "optimizingCancelLabel": "取消润色",
+    "optimizingCancelShort": "取消",
+    "optimizingCancelTitle": "正在润色…点击取消",
+    "undoLabel": "撤销润色",
+    "undoTitle": "还原润色前的原稿",
+    "localModelRequiredToast": "飞行模式下需先加载本地模型才可润色提示词",
+    "privacyLocalModelRequiredToast": "当前对话仅使用本地通道，需先加载本地模型才可润色提示词",
+    "promptTooLongToast": "内容超过 {limit} 字上限，暂不支持一键润色",
+    "failedToast": "暂时无法润色，原稿已完整保留",
+    "noChangesToast": "表达已经很清晰，无需改动",
+    "statusRefining": "正在润色提示词…",
+    "statusRefined": "已完成润色，可点击撤销润色还原原稿",
+    "statusRestored": "已还原润色前的原稿",
+    "statusCanceled": "已取消润色"
+  }
+}

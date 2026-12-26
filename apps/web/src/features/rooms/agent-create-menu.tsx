@@ -26,6 +26,7 @@ export const navPlusButtonClass =
   "flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-accent hover:text-accent-foreground active:scale-[0.85] active:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:size-11";
 
 export function AgentCreateMenu({
+  everyday = false,
   onCreateAgent,
   onCreateHelper,
   onCreateRoom,
@@ -33,6 +34,7 @@ export function AgentCreateMenu({
   onCreateSection,
   onOrganizeCrew,
 }: {
+  everyday?: boolean;
   onCreateAgent: () => void;
   onCreateHelper?: () => void;
   onCreateRoom: () => void;
@@ -53,13 +55,17 @@ export function AgentCreateMenu({
           },
         ]
       : []),
-    {
-      description: t(roomListMessages.createAgentDescription),
-      icon: <Icon icon={BotIcon} size={14} />,
-      id: "create-agent",
-      label: t(roomListMessages.createAgent),
-      onSelect: onCreateAgent,
-    },
+    ...(everyday
+      ? []
+      : [
+          {
+            description: t(roomListMessages.createAgentDescription),
+            icon: <Icon icon={BotIcon} size={14} />,
+            id: "create-agent",
+            label: t(roomListMessages.createAgent),
+            onSelect: onCreateAgent,
+          },
+        ]),
     {
       description: t(roomListMessages.createRoomDescription),
       icon: <Icon icon={UserGroupIcon} size={14} />,

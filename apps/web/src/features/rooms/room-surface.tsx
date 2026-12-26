@@ -55,8 +55,8 @@ import {
   RoomHelperWorkspaceSlot,
   useRoomHelperSurface,
 } from "@/features/helpers/room-helper-host";
-import { OnboardingLxChecklistPill } from "@/features/onboarding-lx/checklist-pill";
-import { RecentChats } from "./interface-mode/mode-controls";
+import { resolveLayoutPolicyFromContext } from "./interface-mode/layout-policy";
+import { EverydayWorkingFolderHeaderPill } from "./interface-mode/working-folder-entry";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
@@ -156,7 +156,6 @@ import {
   PANEL_COLLECTION_TAB_IDS,
   PANEL_COLLECTION_TAB_TITLES,
   panelTabKey,
-  type PanelTabScope,
 } from "./task-sidebar/panel-tab-types";
 import {
   readAgentTaskSidebarPinned,
@@ -554,9 +553,8 @@ function RoomSurfaceContent({
   }, [identity.account.id, roomId, sideChatParentRoomId, tenantId]);
 
   const mode = useInterfaceMode();
-  const layout = mode?.preview ? "preview" : mode?.simple ? "simple" : "expert";
-  const [session] = useState<NonNullable<PanelTabScope["temporary"]>>({});
-  const temporary = layout === "expert" ? undefined : session;
+  const layout = mode?.simple ? "simple" : "expert";
+  const temporary = undefined;
   const scope = useMemo(
     () => ({
       temporary,
@@ -745,9 +743,8 @@ function RoomSurfaceContent({
   ]);
 
   // A canvas or Agent-delivered previewable file arriving while the Room is
-  // open opens in the panel at once.
+  // open opens in the panel at once in both Everyday and Engineering modes.
   function openDeliveredMessageFile(message: TeamHubMessage) {
-    if (mode?.simple) return;
     const target = selectAutoOpenMessageFile(message);
     if (!target) return;
     if (target.kind === "file" && target.documentId) {
@@ -1309,6 +1306,7 @@ function RoomHeader({
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const mode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const simple = isChatView && mode?.simple;
   const activity = useRoomActivity(tenantId, true);
   const { runningRoomIds } = activity;
@@ -1683,18 +1681,7 @@ function RoomHeader({
     >
       {archiveRoom.dialog}
       <div className="flex min-w-0 items-center">
-        {simple ? (
-          <RecentChats
-            activity={activity}
-            rooms={mode.rooms}
-            tenantId={tenantId}
-            pending={mode.pending}
-            onActions={mode.openActions}
-            onSearch={mode.openSearch}
-          />
-        ) : (
-          <MobileNavigationButton />
-        )}
+        <MobileNavigationButton />
         <span
           aria-hidden="true"
           className="room-header-list-toggle-slot hidden size-8 shrink-0"
@@ -1737,6 +1724,16 @@ function RoomHeader({
               onTogglePanel={onTogglePanel}
               roomName={room.name}
             />
+            {layoutPolicy.showWorkingFolderHeaderEntry &&
+            isDirectRoom &&
+            !isDeletedDirectAgent &&
+            directAgent?.agent_management_id ? (
+              <EverydayWorkingFolderHeaderPill
+                agentManagementId={directAgent.agent_management_id}
+                displayName={room.name}
+                tenantId={tenantId}
+              />
+            ) : null}
             {isDeletedDirectAgent ? (
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                 {t(roomSurfaceMessages.roomDeleted)}
@@ -1886,7 +1883,6 @@ function RoomHeader({
           </Button>
         ) : null}
         <span className="contents" data-history-rail-header-slot="" />
-        {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
           conversationActions={conversationActions}
           directAgentActorId={
@@ -1899,7 +1895,7 @@ function RoomHeader({
           roomId={roomId}
           tenantId={tenantId}
         />
-        {simple && !panelOpen ? null : panelOpen ? (
+        {panelOpen ? (
           <span
             aria-hidden="true"
             className="size-8 shrink-0"

@@ -4,10 +4,10 @@
  *
  * Syncs directly from canonical repo sources (zero npm dependencies required):
  *   1. 81 curated music SVG agent avatars     -> LingerDesignSystem Assets.xcassets/Avatars/
- *   2. 58 Town & Graphite vector icons        -> LingerDesignSystem Assets.xcassets/Icons/ (template SVGs)
+ *   2. All Town & Graphite vector icons       -> LingerDesignSystem Assets.xcassets/Icons/ (template SVGs)
  *   3. Brand mark, cover image & AppIcon      -> Assets.xcassets/Brand/ & LingerXApp AppIcon.appiconset
  *   4. Geist Variable font & radio catalog    -> LingerDesignSystem Resources/Fonts & Resources/Data
- *   5. All 27 EN & zh-rCN string catalogs     -> LingerDesignSystem Resources/{en,zh-Hans}.lproj/Localizable.strings
+ *   5. All EN & zh-rCN string catalogs        -> LingerDesignSystem Resources/{en,zh-Hans}.lproj/Localizable.strings
  *   6. Generated Swift asset index            -> TownAssetCatalog.generated.swift
  *
  * Usage:

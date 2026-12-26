@@ -1,7 +1,6 @@
 package dshplugins
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -20,9 +18,6 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -1457,8 +1452,11 @@ func (m *Manager) SetEnabled(ctx context.Context, req ToggleRequest) (*ToggleRes
 		return nil, newCodedError(ErrCodeNotInstalled, "Install this extension before turning it on.", nil)
 	}
 
-	// Strictly validate installed dependency manifest before enabling.
+	// Strictly validate installed dependency pin and manifest before enabling.
 	if req.Enabled && isInstalledDep {
+		if err := verifyPinnedDependencySpec(pkgName, manifest.Dependencies[pkgName], nil); err != nil {
+			return nil, err
+		}
 		if err := verifyInstalledPackageManifest(stageProfileDir, pkgName, "", install.Version, m.hostPlatform); err != nil {
 			return nil, err
 		}
@@ -1583,12 +1581,20 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	}
 
 	// Non-official / untrusted-source / git extensions ALWAYS require explicit
-	// user risk confirmation (judged by trusted source, never bare package name).
+	// user risk confirmation (judged by trusted source, never bare package name)
+	// and an exact pinned version, commit SHA, or SemVer release tag.
 	isOfficial := isTrustedOfficialSource(specInfo.PackageName, specInfo.SourceType, specInfo.Registry, specInfo.GitURL, catalog)
 	if !isOfficial && !req.ConfirmRisks {
 		return nil, newCodedError(
 			ErrCodeConfirmationRequired,
 			"Confirm the extension safety notice before installing third-party or custom extensions.",
+			nil,
+		)
+	}
+	if !isOfficial && specInfo.SourceType != "git" && specInfo.PinnedVersion == "" {
+		return nil, newCodedError(
+			ErrCodeInvalidPackageSpec,
+			"Third-party extensions must pin an exact version number (for example 1.2.3) or a pinned Git commit/tag.",
 			nil,
 		)
 	}
@@ -1646,7 +1652,16 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	}
 	args = append(args, specInfo.InstallSpec)
 
-	cmdEnv := buildPluginCommandEnv(effectiveEnv, stageHome, pnpmBin)
+	cmdIsolatedHome, releaseCmdHome, err := localworkspace.PrivateTempRoot(filepath.Join(m.stateDir, "operation-tmp"), "linger-dsh-cmd-*")
+	if err != nil {
+		return nil, newCodedError(ErrCodeCommitFailed, "Could not prepare an isolated environment for extension installation.", err)
+	}
+	defer func() { _ = releaseCmdHome() }()
+
+	cmdEnv, err := buildPluginCommandEnv(effectiveEnv, stageHome, cmdIsolatedHome, pnpmBin)
+	if err != nil {
+		return nil, newCodedError(ErrCodeCommitFailed, "Could not prepare an isolated environment for extension installation.", err)
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, pluginCommandTimeout)
 	defer cancel()
 
@@ -1696,6 +1711,13 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*InstallResu
 	}
 	if _, inDeps := manifest.Dependencies[installedPkg]; !inDeps {
 		return nil, newCodedError(ErrCodeInvalidPackageSpec, "Installed package was not recorded in the extension configuration.", nil)
+	}
+
+	// Verify on-disk package.json dependency pinning and lockfile commit consistency
+	// before probing or promoting so floating branches, local paths, or commit swaps
+	// fail closed.
+	if err := verifyInstalledDependencyPinning(stageProfileDir, installedPkg, manifest.Dependencies[installedPkg], &specInfo); err != nil {
+		return nil, err
 	}
 
 	// Enforce the exact same node_modules symlink/boundary policy BEFORE
@@ -1923,13 +1945,24 @@ func (m *Manager) Uninstall(ctx context.Context, req UninstallRequest) (*Uninsta
 	}
 	defer cleanupStage()
 
+	cmdIsolatedHome, releaseCmdHome, err := localworkspace.PrivateTempRoot(filepath.Join(m.stateDir, "operation-tmp"), "linger-dsh-cmd-*")
+	if err != nil {
+		return nil, newCodedError(ErrCodeUninstallFailed, "Could not prepare an isolated environment for extension removal.", err)
+	}
+	defer func() { _ = releaseCmdHome() }()
+
+	cmdEnv, err := buildPluginCommandEnv(effectiveEnv, stageHome, cmdIsolatedHome, pnpmBin)
+	if err != nil {
+		return nil, newCodedError(ErrCodeUninstallFailed, "Could not prepare an isolated environment for extension removal.", err)
+	}
+
 	cmdCtx, cancel := context.WithTimeout(ctx, pluginCommandTimeout)
 	defer cancel()
 	_, stderrOut, runErr := m.cmdRunner(
 		cmdCtx,
 		install.BinaryPath,
 		[]string{"plugin", "--profile", ManagedProfileName, "remove", pkgName},
-		buildPluginCommandEnv(effectiveEnv, stageHome, pnpmBin),
+		cmdEnv,
 		stageProfileDir,
 	)
 	if err := ctx.Err(); err != nil {
@@ -2171,6 +2204,7 @@ type validatedInstallSpec struct {
 	GitHost       string
 	GitPath       string
 	CommitSHA     string
+	PinnedTag     string
 }
 
 func findCachedMarketEntry(market *MarketIndexSummary, pkgName string) (ExtensionEntry, bool) {
@@ -2194,26 +2228,6 @@ func findOfficialCatalogEntry(cat officialCatalog, pkgName string) (ExtensionEnt
 		}
 	}
 	return ExtensionEntry{}, false
-}
-
-func buildPinnedGitSpec(rawURL, commit, subPath string) (string, string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || !u.IsAbs() || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		!gitRepoPathRe.MatchString(u.Path) || tarballSuffixRe.MatchString(u.Path) {
-		return "", "", newCodedError(ErrCodeInvalidPackageSpec, "Git extension repository URL is invalid.", nil)
-	}
-	commit = strings.TrimSpace(commit)
-	if !isValidCommitSHA(commit) {
-		return "", "", newCodedError(ErrCodeInvalidPackageSpec, "Git extension sources must pin a lowercase 40-character commit hash.", nil)
-	}
-	spec := "git+" + u.String() + "#" + commit
-	if trimmedPath := strings.TrimSpace(subPath); trimmedPath != "" {
-		if !isValidRelativePackagePath(trimmedPath) {
-			return "", "", newCodedError(ErrCodeInvalidPackageSpec, "Git extension subpath is invalid.", nil)
-		}
-		spec += "&path:/" + trimmedPath
-	}
-	return spec, u.Hostname(), nil
 }
 
 func resolveAndValidateInstallSpec(
@@ -2420,188 +2434,6 @@ func resolveAndValidateInstallSpec(
 	return specInfo, nil
 }
 
-func validateAndBuildInstallSpec(req InstallRequest, dshVersion string) (validatedInstallSpec, error) {
-	rawSpec := strings.TrimSpace(req.Spec)
-	pkgName := strings.TrimSpace(req.PackageName)
-	version := strings.TrimSpace(req.Version)
-	registry := strings.TrimSpace(req.Registry)
-
-	var regHost string
-	if registry != "" {
-		u, err := url.Parse(registry)
-		if err != nil || !u.IsAbs() || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Registry address must be a valid HTTP(S) URL without credentials.", nil)
-		}
-		registry = u.String()
-		regHost = u.Hostname()
-	}
-
-	// Reject shell metacharacters, flags, whitespace, or control bytes everywhere.
-	for _, field := range []string{rawSpec, pkgName, version} {
-		if strings.HasPrefix(field, "-") || containsUnsafeArgChars(field) {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "The extension identifier contains unsupported characters.", nil)
-		}
-	}
-
-	// Case 1: Pinned Git install spec (`git+https://host/org/repo.git#<40-hex-commit>[&path:/sub/dir]`).
-	if strings.HasPrefix(rawSpec, "git+https://") {
-		basePart, frag, hasFrag := strings.Cut(rawSpec[len("git+"):], "#")
-		if !hasFrag {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git extension sources must pin an exact 40-character commit hash.", nil)
-		}
-		u, err := url.Parse(basePart)
-		if err != nil || !u.IsAbs() || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-			!gitRepoPathRe.MatchString(u.Path) || tarballSuffixRe.MatchString(u.Path) {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git extension repository URL is invalid.", nil)
-		}
-		commitPart, extraPart, hasExtra := strings.Cut(frag, "&")
-		if !isValidCommitSHA(commitPart) {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git extension sources must pin a lowercase 40-character commit hash.", nil)
-		}
-		subPath := ""
-		if hasExtra {
-			if !strings.HasPrefix(extraPart, "path:/") || !isValidRelativePackagePath(strings.TrimPrefix(extraPart, "path:/")) {
-				return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Git extension subpath is invalid.", nil)
-			}
-			subPath = strings.TrimPrefix(extraPart, "path:/")
-		}
-		if pkgName != "" && !isValidNPMPackageName(pkgName) {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "The extension package name is invalid.", nil)
-		}
-		if version != "" && !isValidExactSemver(version) {
-			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Extension version must be an exact version number (for example 1.0.0).", nil)
-		}
-		return validatedInstallSpec{
-			PackageName:   pkgName,
-			PinnedVersion: version,
-			InstallSpec:   rawSpec,
-			SourceType:    "git",
-			GitURL:        u.String(),
-			GitHost:       u.Hostname(),
-			GitPath:       subPath,
-			CommitSHA:     commitPart,
-		}, nil
-	}
-
-	// Case 2: npm package spec (`pkg` or `pkg@exactVersion`).
-	if pkgName == "" && rawSpec != "" {
-		namePart, verPart := splitNPMPackageAndVersion(rawSpec)
-		pkgName = namePart
-		if version == "" {
-			version = verPart
-		}
-	}
-	if !isValidNPMPackageName(pkgName) {
-		return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Enter a valid extension package name.", nil)
-	}
-	if version != "" && !isValidExactSemver(version) {
-		return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "Extension version must be an exact version number (for example 1.0.0).", nil)
-	}
-	if version == "" && strings.HasPrefix(pkgName, "@deepseek-ai/dsh-") && isValidExactSemver(dshVersion) {
-		version = dshVersion
-	}
-
-	installSpec := pkgName
-	if version != "" {
-		installSpec = pkgName + "@" + version
-	}
-	reqSource := strings.ToLower(strings.TrimSpace(req.SourceType))
-	srcType := "npm"
-	if strings.HasPrefix(pkgName, "@deepseek-ai/dsh-") && isTrustedOfficialRegistry(registry) && reqSource != "npm" && reqSource != "git" {
-		srcType = "official"
-	}
-	return validatedInstallSpec{
-		PackageName:   pkgName,
-		PinnedVersion: version,
-		InstallSpec:   installSpec,
-		SourceType:    srcType,
-		Registry:      registry,
-		RegistryHost:  regHost,
-	}, nil
-}
-
-func splitNPMPackageAndVersion(spec string) (name, version string) {
-	if strings.HasPrefix(spec, "@") {
-		slash := strings.IndexByte(spec, '/')
-		if slash < 0 {
-			return spec, ""
-		}
-		at := strings.IndexByte(spec[slash+1:], '@')
-		if at < 0 {
-			return spec, ""
-		}
-		splitIdx := slash + 1 + at
-		return spec[:splitIdx], spec[splitIdx+1:]
-	}
-	name, version, _ = strings.Cut(spec, "@")
-	return name, version
-}
-
-func containsUnsafeArgChars(s string) bool {
-	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || strings.ContainsRune(";&|`$(){}[]<>\"'\\*?!\n\r\t", r) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeRegistryURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !u.IsAbs() || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("invalid registry url")
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
-	u.Path = strings.TrimRight(u.Path, "/")
-	return u.String(), nil
-}
-
-func isTrustedOfficialRegistry(registry string) bool {
-	norm, err := normalizeRegistryURL(registry)
-	if err != nil {
-		return false
-	}
-	return norm == "" || norm == "https://registry.npmjs.org"
-}
-
-// isTrustedOfficialSource verifies BOTH that pkgName is in the offline
-// `@deepseek-ai/dsh-official-bundles` catalog AND that its installation source
-// is trusted (never a git repo or third-party registry masquerading under an
-// official package name).
-func isTrustedOfficialSource(pkgName, sourceType, registry, gitURL string, cat officialCatalog) bool {
-	if !isOfficialPackageName(pkgName, cat) {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(sourceType), "git") || strings.TrimSpace(gitURL) != "" {
-		return false
-	}
-	return isTrustedOfficialRegistry(registry)
-}
-
-func isOfficialPackageName(pkgName string, cat officialCatalog) bool {
-	for _, entry := range cat.Builtins {
-		if entry.PackageName == pkgName {
-			return true
-		}
-	}
-	for _, entry := range cat.Connectors {
-		if entry.PackageName == pkgName {
-			return true
-		}
-	}
-	for _, entry := range cat.OnDemand {
-		if entry.PackageName == pkgName {
-			return true
-		}
-	}
-	return false
-}
-
 func readInstalledDepVersion(profileDir, pkgName string) string {
 	if profileDir == "" {
 		return ""
@@ -2619,80 +2451,4 @@ func readInstalledDepVersion(profileDir, pkgName string) string {
 		return ""
 	}
 	return strings.TrimSpace(mf.Version)
-}
-
-func buildPluginCommandEnv(hostEnv map[string]string, dshHomeDir, pnpmBin string) map[string]string {
-	env := native.SanitizeDSHEnvironment(hostEnv)
-	for k := range env {
-		if strings.EqualFold(k, "DSH_HOME") ||
-			strings.EqualFold(k, "npm_config_ignore_scripts") {
-			delete(env, k)
-		}
-	}
-	env["DSH_HOME"] = dshHomeDir
-	// Double-layer enforcement alongside pnpm-workspace.yaml allowBuilds={} and
-	// managed .npmrc ignore-scripts=true so lifecycle scripts never execute.
-	env["npm_config_ignore_scripts"] = "true"
-	if pnpmDir := filepath.Dir(pnpmBin); pnpmDir != "" {
-		curPath := lookupEnvCaseInsensitive(env, "PATH")
-		if curPath == "" {
-			env["PATH"] = pnpmDir
-		} else if !strings.Contains(curPath, pnpmDir) {
-			env["PATH"] = pnpmDir + string(os.PathListSeparator) + curPath
-		}
-	}
-	return env
-}
-
-func detectPnpmBinary(env map[string]string) string {
-	if override := lookupEnvCaseInsensitive(env, "LINGER_DSH_PNPM_BIN"); override != "" && fileExists(override) {
-		return override
-	}
-	if p, err := exec.LookPath("pnpm"); err == nil && strings.TrimSpace(p) != "" {
-		return p
-	}
-	home := lookupEnvCaseInsensitive(env, "HOME")
-	if home == "" {
-		home = lookupEnvCaseInsensitive(env, "USERPROFILE")
-	}
-	candidates := []string{
-		"/opt/homebrew/bin/pnpm",
-		"/usr/local/bin/pnpm",
-	}
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, ".local", "share", "pnpm", "pnpm"),
-			filepath.Join(home, ".volta", "bin", "pnpm"),
-			filepath.Join(home, ".asdf", "shims", "pnpm"),
-			filepath.Join(home, ".local", "share", "mise", "shims", "pnpm"),
-		)
-	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
-		}
-	}
-	return ""
-}
-
-func defaultCommandRunner(
-	ctx context.Context,
-	binPath string,
-	args []string,
-	env map[string]string,
-	dir string,
-) (string, string, error) {
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	process.Prepare(cmd)
-	cmd.Dir = dir
-	envSlice := make([]string, 0, len(env))
-	for k, v := range env {
-		envSlice = append(envSlice, k+"="+v)
-	}
-	cmd.Env = envSlice
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &stdout, limit: 32 * 1024}
-	cmd.Stderr = &limitedWriter{w: &stderr, limit: 32 * 1024}
-	err := cmd.Run()
-	return redact.Text(stdout.String()), redact.Text(stderr.String()), err
 }

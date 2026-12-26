@@ -5,7 +5,7 @@ import {
   PlusSignIcon,
   ShieldAlertIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -19,6 +19,7 @@ import {
   isPrivacyModeAllowedByOrgFloor,
   type EffectivePrivacyPolicyLock,
 } from "@/features/enterprise/enterprise-discovery";
+import { privacyShieldIsolationMessages } from "@/features/local-jury/privacy-shield-isolation.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
 import { cn } from "@/lib/cn";
@@ -134,6 +135,7 @@ export function PrivacyAirlockControls({
   sessionAudit,
 }: PrivacyAirlockControlsProps) {
   const t = useT();
+  const localClassifierLabelId = useId();
   const [newTerm, setNewTerm] = useState("");
   const [newCategory, setNewCategory] = useState<EntityCategory>("COMPANY");
   const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
@@ -329,6 +331,17 @@ export function PrivacyAirlockControls({
                   {decision.reason}
                 </p>
               ) : null}
+              {!decision.room_id?.trim() ||
+              decision.origin_verified !== true ? (
+                <p
+                  className="text-[11px] text-app-muted"
+                  data-privacy-decision-unverified-origin="true"
+                >
+                  {t(
+                    privacyShieldIsolationMessages.popoverUnverifiedOriginHint,
+                  )}
+                </p>
+              ) : null}
               {onSubmitDecision ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -418,7 +431,7 @@ export function PrivacyAirlockControls({
 
         {activeCategories.length === 0 ? (
           <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-            {t(m.shieldNoEntities)}
+            {policyMode === "off" ? t(m.policyDescOff) : t(m.shieldNoEntities)}
           </p>
         ) : (
           <ul
@@ -516,7 +529,10 @@ export function PrivacyAirlockControls({
           >
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="text-xs font-medium text-app-ink">
+                <p
+                  className="text-xs font-medium text-app-ink"
+                  id={localClassifierLabelId}
+                >
                   {t(m.localClassifierLabel)}
                 </p>
                 {classifierStatus ? (
@@ -538,6 +554,7 @@ export function PrivacyAirlockControls({
               </p>
             </div>
             <Button
+              aria-labelledby={localClassifierLabelId}
               aria-pressed={normalizeClassifierEngine(policy) === "hot_llm"}
               disabled={isUpdatingPolicy || policyMode === "off"}
               onClick={() =>

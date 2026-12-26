@@ -6,11 +6,21 @@ import type {
   LocalModelEngineLogsResponse,
   LocalModelLogSourceId,
   LocalModelLogSourceInfo,
+  LocalModelPresetBounds,
+  LocalModelPresetCapabilities,
+  LocalModelPresetDeleteData,
+  LocalModelPresetDeleteRequest,
+  LocalModelPresetGetRequest,
+  LocalModelPresetResult,
+  LocalModelPresetSaveData,
+  LocalModelPresetSaveRequest,
+  LocalModelPresetView,
   LocalModelRelocatePreflight,
   LocalModelRelocationPhase,
   LocalModelRelocationStatus,
   LocalModelResetDefaultsRequest,
   LocalModelResetDefaultsResult,
+  LocalModelRuntimePreset,
   LocalModelStorageResult,
   LocalModelStorageSnapshot,
   LocalModelTrashDeleteData,
@@ -137,6 +147,181 @@ const RELOCATION_PHASES: readonly LocalModelRelocationPhase[] = [
   "failed",
   "cancelled",
 ];
+
+function asOptionalFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function asOptionalNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const contextLength = asOptionalFiniteNumber(data.context_length);
+  const temperature = asOptionalFiniteNumber(data.temperature);
+  const maxTokens = asOptionalFiniteNumber(data.max_tokens);
+  const memoryGuardGb = asOptionalFiniteNumber(data.memory_guard_gb);
+  const hotCacheMaxSize = asOptionalNonEmptyString(data.hot_cache_max_size);
+  const pagedSsdCacheMaxSize = asOptionalNonEmptyString(
+    data.paged_ssd_cache_max_size,
+  );
+  const updatedAt = asOptionalNonEmptyString(data.updated_at);
+  return {
+    ...(contextLength !== undefined
+      ? { contextLength: Math.trunc(contextLength) }
+      : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(maxTokens !== undefined ? { maxTokens: Math.trunc(maxTokens) } : {}),
+    ...(memoryGuardGb !== undefined
+      ? { memoryGuardGb: Math.trunc(memoryGuardGb) }
+      : {}),
+    ...(hotCacheMaxSize ? { hotCacheMaxSize } : {}),
+    ...(pagedSsdCacheMaxSize ? { pagedSsdCacheMaxSize } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function mapPresetBounds(raw: unknown): LocalModelPresetBounds {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const memoryGuardGbMin = asOptionalFiniteNumber(data.memory_guard_gb_min);
+  const memoryGuardGbMax = asOptionalFiniteNumber(data.memory_guard_gb_max);
+  const hotCacheMaxMbMin = asOptionalFiniteNumber(data.hot_cache_max_mb_min);
+  const hotCacheMaxMbMax = asOptionalFiniteNumber(data.hot_cache_max_mb_max);
+  const pagedSsdCacheMaxGbMin = asOptionalFiniteNumber(
+    data.paged_ssd_cache_max_gb_min,
+  );
+  const pagedSsdCacheMaxGbMax = asOptionalFiniteNumber(
+    data.paged_ssd_cache_max_gb_max,
+  );
+  return {
+    contextLengthMin: Math.trunc(
+      asOptionalFiniteNumber(data.context_length_min) ?? 512,
+    ),
+    contextLengthMax: Math.trunc(
+      asOptionalFiniteNumber(data.context_length_max) ?? 262_144,
+    ),
+    temperatureMin: asOptionalFiniteNumber(data.temperature_min) ?? 0,
+    temperatureMax: asOptionalFiniteNumber(data.temperature_max) ?? 2,
+    maxTokensMin: Math.trunc(asOptionalFiniteNumber(data.max_tokens_min) ?? 64),
+    maxTokensMax: Math.trunc(
+      asOptionalFiniteNumber(data.max_tokens_max) ?? 131_072,
+    ),
+    ...(memoryGuardGbMin !== undefined
+      ? { memoryGuardGbMin: Math.trunc(memoryGuardGbMin) }
+      : {}),
+    ...(memoryGuardGbMax !== undefined
+      ? { memoryGuardGbMax: Math.trunc(memoryGuardGbMax) }
+      : {}),
+    ...(hotCacheMaxMbMin !== undefined
+      ? { hotCacheMaxMbMin: Math.trunc(hotCacheMaxMbMin) }
+      : {}),
+    ...(hotCacheMaxMbMax !== undefined
+      ? { hotCacheMaxMbMax: Math.trunc(hotCacheMaxMbMax) }
+      : {}),
+    ...(pagedSsdCacheMaxGbMin !== undefined
+      ? { pagedSsdCacheMaxGbMin: Math.trunc(pagedSsdCacheMaxGbMin) }
+      : {}),
+    ...(pagedSsdCacheMaxGbMax !== undefined
+      ? { pagedSsdCacheMaxGbMax: Math.trunc(pagedSsdCacheMaxGbMax) }
+      : {}),
+  };
+}
+
+function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const referenceConfig = asOptionalNonEmptyString(data.reference_config);
+  const referenceConfigHint = asOptionalNonEmptyString(
+    data.reference_config_hint,
+  );
+  return {
+    engine: typeof data.engine === "string" ? data.engine : "",
+    managed: data.managed === true,
+    readOnly: data.read_only === true,
+    supportsCommonParams: data.supports_common_params === true,
+    supportsContext: data.supports_context === true,
+    supportsTemperature: data.supports_temperature === true,
+    supportsMaxTokens: data.supports_max_tokens === true,
+    supportsMemoryGuard: data.supports_memory_guard === true,
+    supportsHotCache: data.supports_hot_cache === true,
+    supportsSsdCache: data.supports_ssd_cache === true,
+    supportsReloadApply: data.supports_reload_apply === true,
+    bounds: mapPresetBounds(data.bounds),
+    ...(referenceConfig ? { referenceConfig } : {}),
+    ...(referenceConfigHint ? { referenceConfigHint } : {}),
+  };
+}
+
+function mapPresetView(
+  data: Record<string, unknown>,
+  fallbackModelId: string,
+): LocalModelPresetView {
+  const clampedFields = Array.isArray(data.clamped_fields)
+    ? data.clamped_fields.filter(
+        (entry): entry is string => typeof entry === "string",
+      )
+    : undefined;
+  return {
+    modelId:
+      typeof data.model_id === "string" && data.model_id
+        ? data.model_id
+        : fallbackModelId,
+    modelState:
+      typeof data.model_state === "string" && data.model_state
+        ? data.model_state
+        : "idle",
+    hasCustomPreset: data.has_custom_preset === true,
+    ...(data.preset && typeof data.preset === "object"
+      ? { preset: mapRuntimePreset(data.preset) }
+      : {}),
+    defaults: mapRuntimePreset(data.defaults),
+    effective: mapRuntimePreset(data.effective),
+    capabilities: mapPresetCapabilities(data.capabilities),
+    ...(clampedFields && clampedFields.length > 0 ? { clampedFields } : {}),
+  };
+}
+
+function serializePresetPayload(
+  preset: LocalModelRuntimePreset,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (
+    typeof preset.contextLength === "number" &&
+    Number.isFinite(preset.contextLength)
+  ) {
+    out.context_length = Math.trunc(preset.contextLength);
+  }
+  if (
+    typeof preset.temperature === "number" &&
+    Number.isFinite(preset.temperature)
+  ) {
+    out.temperature = preset.temperature;
+  }
+  if (
+    typeof preset.maxTokens === "number" &&
+    Number.isFinite(preset.maxTokens)
+  ) {
+    out.max_tokens = Math.trunc(preset.maxTokens);
+  }
+  if (
+    typeof preset.memoryGuardGb === "number" &&
+    Number.isFinite(preset.memoryGuardGb)
+  ) {
+    out.memory_guard_gb = Math.trunc(preset.memoryGuardGb);
+  }
+  if (typeof preset.hotCacheMaxSize === "string" && preset.hotCacheMaxSize) {
+    out.hot_cache_max_size = preset.hotCacheMaxSize.trim();
+  }
+  if (
+    typeof preset.pagedSsdCacheMaxSize === "string" &&
+    preset.pagedSsdCacheMaxSize
+  ) {
+    out.paged_ssd_cache_max_size = preset.pagedSsdCacheMaxSize.trim();
+  }
+  return out;
+}
 
 function asFiniteNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -402,7 +587,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   }
 
   async #controlCall<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     route: string,
     body: Record<string, unknown> | undefined,
     map: (data: Record<string, unknown>) => T,
@@ -452,6 +637,100 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
             : "Local Computer Daemon is unavailable.",
       };
     }
+  }
+
+  async getModelPreset(
+    request: LocalModelPresetGetRequest,
+  ): Promise<LocalModelPresetResult<LocalModelPresetView>> {
+    const modelId = request.modelId.trim();
+    const params = new URLSearchParams({ model_id: modelId });
+    if (request.engine?.trim()) {
+      params.set("engine", request.engine.trim());
+    }
+    return this.#controlCall<LocalModelPresetView>(
+      "GET",
+      `/v1/local-models/presets?${params.toString()}`,
+      undefined,
+      (data) => mapPresetView(data, modelId),
+      "PRESET_READ_FAILED",
+      15_000,
+    );
+  }
+
+  async saveModelPreset(
+    request: LocalModelPresetSaveRequest,
+  ): Promise<LocalModelPresetResult<LocalModelPresetSaveData>> {
+    const modelId = request.modelId.trim();
+    const body: Record<string, unknown> = {
+      model_id: modelId,
+      apply_now: request.applyNow === true,
+      preset: serializePresetPayload(request.preset),
+      ...(request.engine?.trim() ? { engine: request.engine.trim() } : {}),
+    };
+    return this.#controlCall<LocalModelPresetSaveData>(
+      "PUT",
+      "/v1/local-models/presets",
+      body,
+      (data) => {
+        const view = mapPresetView(data, modelId);
+        const reloadedModelId = asOptionalNonEmptyString(
+          data.reloaded_model_id,
+        );
+        return {
+          ...view,
+          appliedMode:
+            data.applied_mode === "reloaded" ? "reloaded" : "next_load",
+          restartedOmlx: data.restarted_omlx === true,
+          ...(reloadedModelId ? { reloadedModelId } : {}),
+        };
+      },
+      "PRESET_SAVE_FAILED",
+      request.applyNow ? RESET_DEFAULTS_CONTROL_TIMEOUT_MS : 15_000,
+    );
+  }
+
+  async deleteModelPreset(
+    request: LocalModelPresetDeleteRequest = {},
+  ): Promise<LocalModelPresetResult<LocalModelPresetDeleteData>> {
+    const modelId = request.modelId?.trim() ?? "";
+    const params = new URLSearchParams();
+    if (modelId) {
+      params.set("model_id", modelId);
+    }
+    if (request.engine?.trim()) {
+      params.set("engine", request.engine.trim());
+    }
+    if (request.applyNow) {
+      params.set("apply_now", "true");
+    }
+    const query = params.toString();
+    const route = query
+      ? `/v1/local-models/presets?${query}`
+      : "/v1/local-models/presets";
+    return this.#controlCall<LocalModelPresetDeleteData>(
+      "DELETE",
+      route,
+      undefined,
+      (data) => {
+        const reloadedModelId = asOptionalNonEmptyString(
+          data.reloaded_model_id,
+        );
+        const resolvedModelId =
+          asOptionalNonEmptyString(data.model_id) ?? (modelId || undefined);
+        return {
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+          deleted: data.deleted === true,
+          appliedMode:
+            data.applied_mode === "reloaded" ? "reloaded" : "next_load",
+          restartedOmlx: data.restarted_omlx === true,
+          ...(reloadedModelId ? { reloadedModelId } : {}),
+          defaults: mapRuntimePreset(data.defaults),
+          capabilities: mapPresetCapabilities(data.capabilities),
+        };
+      },
+      "PRESET_DELETE_FAILED",
+      request.applyNow ? RESET_DEFAULTS_CONTROL_TIMEOUT_MS : 15_000,
+    );
   }
 
   async getModelStorage(): Promise<

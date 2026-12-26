@@ -79,6 +79,8 @@ extension LingerAppStore {
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
         runWatchBusyByRunId.removeAll()
+        seenTerminalRunOrdinalById.removeAll()
+        seenTerminalRunOrder.removeAll()
         liveTerminalBusySessionIds.removeAll()
         clearLiveSnoozeTarget()
         clearLiveStopRunTarget()

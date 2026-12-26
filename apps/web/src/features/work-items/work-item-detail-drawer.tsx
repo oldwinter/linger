@@ -571,7 +571,7 @@ export function WorkItemDetailDrawer({
         <header className="shrink-0 space-y-1.5 border-b border-app-border/70 px-4 py-3 sm:px-5 lg:border-b-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
+              <span className="text-xs font-medium text-muted-foreground tabular-nums">
                 {t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
                   number: String(item.number),
                 })}
@@ -889,14 +889,14 @@ export function WorkItemDetailDrawer({
             </dd>
 
             <dt className="text-muted-foreground">{t(m.created)}</dt>
-            <dd className="text-foreground">
+            <dd className="tabular-nums text-foreground">
               <time dateTime={item.created_at}>
                 {formatWorkItemDate(item.created_at, locale)}
               </time>
             </dd>
 
             <dt className="text-muted-foreground">{t(m.updated)}</dt>
-            <dd className="text-foreground">
+            <dd className="tabular-nums text-foreground">
               <time dateTime={item.updated_at}>
                 {formatWorkItemDate(item.updated_at, locale)}
               </time>

@@ -17,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useTranslation } from "@/i18n/use-translation";
 import { WrappedAudioEngine } from "./wrapped-audio";
 import {
@@ -666,7 +667,13 @@ export function WrappedLingerxPage() {
           peakHourLabel: t(m.act1PeakHourLabel),
           peakDayLabel: t(m.act1PeakWeekdayLabel),
           topAgentEyebrow: t(m.act5TopAgentShort),
+          topAgentName: summary.crew.topAgents[0]
+            ? agentDisplayName(summary.crew.topAgents[0].name, t)
+            : undefined,
           topRoomShort: t(m.act5TopRoomShort),
+          topRoomTitle: summary.crew.highlightRoom
+            ? agentDisplayName(summary.crew.highlightRoom.title, t)
+            : undefined,
           activeDaysLabel: t(m.act5ActiveDaysShort),
           localPurityLabel: t(m.act5LocalPurityShort),
           streakLabel: t(m.act5StreakShort),
@@ -937,6 +944,7 @@ export function WrappedLingerxPage() {
               </div>
               <div className="lxw-lang-segmented">
                 <button
+                  aria-pressed={period === "year"}
                   className={`lxw-lang-opt ${period === "year" ? "is-active" : ""}`}
                   data-testid="wrapped-popover-period-year"
                   onClick={() => {
@@ -948,6 +956,7 @@ export function WrappedLingerxPage() {
                   {t(m.periodFullYear, { year: String(selectedYear) })}
                 </button>
                 <button
+                  aria-pressed={period === "30d"}
                   className={`lxw-lang-opt ${period === "30d" ? "is-active" : ""}`}
                   data-testid="wrapped-popover-period-30d"
                   onClick={() => {

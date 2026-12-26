@@ -63,13 +63,22 @@ export function TaskBudget({ taskId, tenantId }: Props) {
   const sources = Array.isArray(view.sources) ? view.sources : [];
   const warning = view.state === "near_limit" || view.state === "exhausted";
   const paused = sources.filter((source) => source.paused).length;
+  const safeLimit =
+    Number.isFinite(view.limit) && view.limit > 0 ? view.limit : 0;
+  const safeUsed = Number.isFinite(view.used) && view.used > 0 ? view.used : 0;
+  const safeRemaining =
+    Number.isFinite(view.remaining) && view.remaining > 0 ? view.remaining : 0;
+  const progressPct =
+    safeLimit > 0
+      ? Math.min(100, Math.max(0, (100 * safeUsed) / safeLimit))
+      : 0;
   const label =
     view.state === "unlimited"
       ? t(m.unlimited)
       : t(view.unit === "tokens" ? m.progress : m.duration, {
-          used: format(view.used),
-          limit: format(view.limit),
-          left: format(view.remaining),
+          used: format(safeUsed),
+          limit: format(safeLimit),
+          left: format(safeRemaining),
         });
   return (
     <details
@@ -84,14 +93,14 @@ export function TaskBudget({ taskId, tenantId }: Props) {
         <span className="block break-words text-muted-foreground tabular-nums">
           {label}
         </span>
-        {view.revision > 0 && view.state !== "ended" ? (
+        {view.revision > 0 && view.state !== "ended" && safeLimit > 0 ? (
           <span
             role="progressbar"
             className="mt-1 block h-1.5 w-full overflow-hidden rounded-full bg-muted"
             aria-label={label}
             aria-valuemin={0}
-            aria-valuemax={view.limit}
-            aria-valuenow={Math.min(view.limit, view.used)}
+            aria-valuemax={safeLimit}
+            aria-valuenow={Math.min(safeLimit, safeUsed)}
           >
             <span
               className={
@@ -100,7 +109,7 @@ export function TaskBudget({ taskId, tenantId }: Props) {
                   : "block h-full rounded-full bg-primary"
               }
               style={{
-                width: `${Math.min(100, (100 * view.used) / view.limit)}%`,
+                width: `${progressPct}%`,
               }}
             />
           </span>

@@ -274,6 +274,7 @@ func (a *permissionAutoReviewAdapter) ReviewTool(ctx context.Context, req arperm
 	}
 
 	explicitAllow := verdict.Decision == ar.DecisionAllow &&
+		verdict.ActionCategory != "connected_app.github.server_gated" &&
 		(verdict.Engine == ar.EngineLocalModel ||
 			verdict.ReasonCode == "personal_rule_allow_auto" ||
 			verdict.ReasonCode == "graduated_autonomy_allowed" ||

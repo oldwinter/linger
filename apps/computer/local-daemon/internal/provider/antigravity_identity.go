@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -143,6 +144,7 @@ func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnos
 	}
 	if d.Status == "error" {
 		*d = previous
+		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
 		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
 		return
 	}
@@ -156,9 +158,17 @@ func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnos
 	if d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
 		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = previous.AccountEmail, previous.AccountKeyHash, previous.AccountIdentityKnown
 	}
+	if len(d.AvailableCommands) == 0 && len(previous.AvailableCommands) > 0 {
+		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
+	}
 }
 
 func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
+	if cmds := outcome.availableCommands.clone(); len(cmds) > 0 {
+		d.AvailableCommands = cmds
+	} else if !outcome.accountIdentityInconclusive {
+		d.AvailableCommands = nil
+	}
 	d.AntigravityFileLogin = outcome.antigravityFileLogin
 	if isAntigravityCustomWrapperDiagnostic(*d) {
 		d.AntigravityFileLogin.Script = d.executable

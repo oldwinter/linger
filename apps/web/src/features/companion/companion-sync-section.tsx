@@ -21,6 +21,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
@@ -132,6 +133,9 @@ export function CompanionSyncSection({
   const [desktopKeyMessage, setDesktopKeyMessage] = useState<string | null>(
     null,
   );
+  const [desktopSyncWarning, setDesktopSyncWarning] = useState<string | null>(
+    null,
+  );
   const toggleSyncInFlightRef = useRef(false);
   const desktopAutoSyncInFlightRef = useRef(false);
   const clearDesktopKeyInFlightRef = useRef(false);
@@ -155,13 +159,18 @@ export function CompanionSyncSection({
 
   const toggleSyncMutation = useMutation({
     mutationFn: async (nextEnabled: boolean) => {
+      setDesktopSyncWarning(null);
       const updated = await updateCompanionConfig(client, tenantId, {
         sync_enabled: nextEnabled,
       });
       if (desktopBridge) {
-        await desktopBridge
-          .updateSettings({ companionAutoSync: nextEnabled })
-          .catch(() => undefined);
+        try {
+          await desktopBridge.updateSettings({
+            companionAutoSync: nextEnabled,
+          });
+        } catch {
+          setDesktopSyncWarning(t(uxr.companionDesktopSyncWarn));
+        }
       }
       return updated;
     },
@@ -334,6 +343,10 @@ export function CompanionSyncSection({
                 <FormFeedback tone="danger">
                   {formatCompanionError(toggleSyncMutation.error, t)}
                 </FormFeedback>
+              </div>
+            ) : desktopSyncWarning ? (
+              <div className="mt-2">
+                <FormFeedback tone="danger">{desktopSyncWarning}</FormFeedback>
               </div>
             ) : null
           }
@@ -767,7 +780,29 @@ export function CompanionSyncSection({
             ) : null}
           </div>
 
-          {snapshots.length === 0 ? (
+          {snapshotsQuery.isError ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 px-4 py-4"
+              data-testid="companion-snapshots-load-error"
+            >
+              <FormFeedback tone="danger">
+                {formatCompanionError(
+                  snapshotsQuery.error,
+                  t,
+                  t(uxr.companionSnapshotsLoadFailed),
+                )}
+              </FormFeedback>
+              <Button
+                loading={snapshotsQuery.isFetching}
+                onClick={() => void snapshotsQuery.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
+          ) : snapshots.length === 0 ? (
             <p className="px-4 py-4 text-xs text-muted-foreground">
               {t(m.syncSnapshotsEmpty)}
             </p>
@@ -856,6 +891,8 @@ export function CompanionSyncSection({
           footer={
             <>
               <Button
+                data-autofocus=""
+                data-voice-close=""
                 disabled={rollbackMutation.isPending}
                 onClick={() => {
                   rollbackMutation.reset();

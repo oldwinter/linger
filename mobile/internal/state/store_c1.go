@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -225,8 +226,15 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		return err
 	}
 
+	// Sample the local run mutation sequence immediately before issuing this
+	// room's run-statuses GET so SSE updates received while ListMessages was
+	// blocked are not misclassified as newer than this GET.
+	s.mu.RLock()
+	preGetRunSeq := s.nextRunMutationSeq
+	s.mu.RUnlock()
+
 	// Fetch active run statuses for this room too.
-	runs, _ := client.ListRoomRunStatuses(ctx, roomID)
+	runs, runsErr := client.ListRoomRunStatuses(ctx, roomID)
 
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) || (!older && s.roomBodies.current != roomID) {
@@ -241,8 +249,8 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	} else if s.stream != nil {
 		s.stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
 	}
-	if len(runs) > 0 {
-		s.mergeRoomRunsLocked(roomID, runs)
+	if runsErr == nil {
+		s.mergeRoomRunsSinceLocked(roomID, runs, preGetRunSeq)
 	}
 	s.rebuildPendingDecisionsLocked()
 	s.offlineViewingCache = false
@@ -318,14 +326,8 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 				s.roomDraftSeq[roomID]++
 			}
 			s.mu.Unlock()
-			if st, sErr := cs.Stats(ctx); sErr == nil {
-				s.mu.Lock()
-				if s.cacheStore == cs {
-					s.cacheStats = st
-				}
-				s.mu.Unlock()
-			}
-			s.SetStatusMessage(i18n.T("state.toast.offline_queued_outbox"))
+			s.RefreshCacheStats(ctx, session)
+			s.setStatusMessageForSession(session, i18n.T("state.toast.offline_queued_outbox"))
 			return api.Message{}, nil
 		}
 		return api.Message{}, errors.New(i18n.T("state.err.not_connected"))
@@ -376,13 +378,7 @@ func (s *AppStore) QueueHelperMessage(ctx context.Context, helperID, agentID, te
 	if err := session.Cache.EnqueueOutbox(ctx, fmt.Sprintf("mob_%d", time.Now().UnixNano()), "message.create", agentID, pl); err != nil {
 		return err
 	}
-	if stats, err := session.Cache.Stats(ctx); err == nil {
-		s.mu.Lock()
-		if s.workspaceGen == session.Generation {
-			s.cacheStats = stats
-		}
-		s.mu.Unlock()
-	}
+	s.RefreshCacheStats(ctx, session)
 	s.notify()
 	return nil
 }
@@ -478,13 +474,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		return nil
 	})
 	if sent > 0 || err != nil {
-		if st, sErr := session.Cache.Stats(ctx); sErr == nil {
-			s.mu.Lock()
-			if s.cacheStore == session.Cache {
-				s.cacheStats = st
-			}
-			s.mu.Unlock()
-		}
+		s.RefreshCacheStats(ctx, session)
 		s.notify()
 	}
 	return sent, err
@@ -1605,35 +1595,570 @@ func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID stri
 
 // CancelRun cancels an active Agent run via POST /v0/rooms/:r/runs/:run/cancel.
 func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
+	_, err := s.CancelRunWithRequestID(ctx, roomID, runID, "")
+	return err
+}
+
+// CancelRunWithRequestID requests cancellation of one exact (roomID, runID) with
+// an idempotent requestID. Unlike optimistic UI mutations, cancel_requested never
+// flips local run state to aborted; only server-confirmed terminal states or
+// subsequent authoritative events transition the run, and late receipts for a
+// superseded run never affect a newer active run in the same room.
+func (s *AppStore) CancelRunWithRequestID(ctx context.Context, roomID, runID, requestID string) (api.RoomRunCancelResult, error) {
+	roomID = strings.TrimSpace(roomID)
+	runID = strings.TrimSpace(runID)
+	requestID = strings.TrimSpace(requestID)
+	if roomID == "" || runID == "" {
+		return api.RoomRunCancelResult{}, errors.New("state: room_id and run_id are required")
+	}
 	session := s.SessionFor(ctx)
 	client := session.Client
-	if client == nil {
-		return errors.New(i18n.T("state.err.not_connected"))
+	if client == nil || !session.Online {
+		return api.RoomRunCancelResult{}, errors.New(i18n.T("state.err.not_connected"))
 	}
 	ctx, release := session.Bind(ctx)
 	defer release()
-	if err := client.CancelRoomRun(ctx, roomID, runID); err != nil {
-		if !s.setTransientErrorForSession(session, api.PresentError(err)) {
-			return context.Canceled
+
+	attemptKey := cancelAttemptKey(roomID, runID)
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return api.RoomRunCancelResult{}, context.Canceled
+	}
+	if s.cancelAttemptSeq == nil {
+		s.cancelAttemptSeq = make(map[string]uint64)
+	}
+	s.nextCancelAttemptSeq++
+	attemptSeq := s.nextCancelAttemptSeq
+	s.cancelAttemptSeq[attemptKey] = attemptSeq
+	s.mu.Unlock()
+
+	res, err := client.CancelRoomRunWithRequestID(ctx, roomID, runID, requestID)
+	if err != nil {
+		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return api.RoomRunCancelResult{}, context.Canceled
 		}
-		return err
+		targetStale := s.isCancelTargetStaleLocked(roomID, runID)
+		staleAttempt := s.cancelAttemptSeq[attemptKey] != attemptSeq
+		if targetStale || !staleAttempt {
+			delete(s.cancelAttemptSeq, attemptKey)
+		}
+		stale := targetStale || staleAttempt
+		if !stale {
+			s.transientError = api.PresentError(err)
+		}
+		s.mu.Unlock()
+		if !stale {
+			s.notify()
+		}
+		return api.RoomRunCancelResult{}, err
+	}
+	if resRunID := strings.TrimSpace(res.RunID); resRunID != "" && resRunID != runID {
+		return api.RoomRunCancelResult{}, fmt.Errorf("state: cancel run receipt run_id mismatch: got %q, want %q", resRunID, runID)
+	}
+	if res.Status == "already_terminal" {
+		// Immediately clear the confirmed-terminal active row and record its
+		// watermark under s.mu BEFORE issuing the optional off-lock follow-up GET,
+		// so a hanging follow-up GET never leaves the run active or working=true.
+		s.mu.Lock()
+		if !s.sameWorkspaceSessionLocked(session) {
+			s.mu.Unlock()
+			return api.RoomRunCancelResult{}, context.Canceled
+		}
+		targetStale := s.isCancelTargetStaleLocked(roomID, runID)
+		s.recordConfirmedTerminalIDLocked(roomID, runID)
+		s.dropActiveRunLocked(roomID, runID)
+		delete(s.cancelAttemptSeq, attemptKey)
+		if !targetStale {
+			s.transientError = ""
+			s.statusMessage = i18n.T("state.toast.run_cancel_requested")
+		}
+		s.mu.Unlock()
+		s.notify()
+
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, 3*time.Second)
+		runs, rsErr := client.ListRoomRunStatuses(refreshCtx, roomID)
+		cancelRefresh()
+		if rsErr == nil {
+			s.mu.Lock()
+			if !s.sameWorkspaceSessionLocked(session) {
+				s.mu.Unlock()
+				return api.RoomRunCancelResult{}, context.Canceled
+			}
+			s.mergeAlreadyTerminalRefreshLocked(roomID, runID, runs)
+			s.mu.Unlock()
+			s.notify()
+		}
+		return res, nil
 	}
 	s.mu.Lock()
 	if !s.sameWorkspaceSessionLocked(session) {
 		s.mu.Unlock()
-		return context.Canceled
+		return api.RoomRunCancelResult{}, context.Canceled
 	}
-	for i := range s.activeRuns {
-		if s.activeRuns[i].RunID == runID {
-			s.activeRuns[i].Status = "aborted"
+	targetStale := s.isCancelTargetStaleLocked(roomID, runID)
+	isLatestAttempt := s.cancelAttemptSeq[attemptKey] == attemptSeq
+	shouldNotify := false
+	if !targetStale {
+		// Never optimistically flip active -> aborted on cancel_requested; keep the
+		// run active until server confirmation or SSE/poll delivers terminal state.
+		if res.Status == "canceled" {
+			foundActive := false
+			for i := range s.activeRuns {
+				if s.activeRuns[i].RoomID == roomID && s.activeRuns[i].RunID == runID && s.activeRuns[i].Status == "active" {
+					s.activeRuns[i].Status = "aborted"
+					s.recordTerminalRunLocked(s.activeRuns[i])
+					foundActive = true
+				}
+			}
+			if !foundActive {
+				s.recordConfirmedTerminalIDLocked(roomID, runID)
+			}
+			s.updateWorkingRoomLocked(roomID)
+			delete(s.cancelAttemptSeq, attemptKey)
+			s.transientError = ""
+			s.statusMessage = i18n.T("state.toast.run_cancel_requested")
+			shouldNotify = true
+		} else if isLatestAttempt {
+			s.transientError = ""
+			s.statusMessage = i18n.T("state.toast.run_cancel_requested")
+			shouldNotify = true
+		}
+	} else {
+		delete(s.cancelAttemptSeq, attemptKey)
+		if res.Status == "canceled" {
+			s.recordConfirmedTerminalIDLocked(roomID, runID)
+			s.dropActiveRunLocked(roomID, runID)
 		}
 	}
-	s.rebuildWorkingRoomsLocked()
-	s.transientError = ""
-	s.statusMessage = i18n.T("state.toast.run_cancel_requested")
 	s.mu.Unlock()
-	s.notify()
-	return nil
+	if shouldNotify {
+		s.notify()
+	}
+	return res, nil
+}
+
+const maxRecentTerminalRuns = 256
+
+// terminalRunWatermark records either a concrete terminal RoomRunStatus
+// (hasRun == true, observed via SSE/GET/canceled) or a confirmed-terminal run ID
+// sentinel (hasRun == false, e.g. from already_terminal when the server omits
+// completed rows or the follow-up GET fails) without fabricating a terminal reason.
+type terminalRunWatermark struct {
+	run        api.RoomRunStatus
+	hasRun     bool
+	recordedAt time.Time
+}
+
+func cancelAttemptKey(roomID, runID string) string {
+	return roomID + "\x00" + runID
+}
+
+func isTerminalRunStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "aborted", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
+// isStaleRunStatusSnapshot reports whether incoming is strictly older than
+// existing (e.g. a stale GET response trying to regress a terminal run back to
+// active or overwrite a higher EventOrdinal / newer UpdatedAt).
+func isStaleRunStatusSnapshot(existing, incoming api.RoomRunStatus) bool {
+	existingTerminal := isTerminalRunStatus(existing.Status)
+	incomingTerminal := isTerminalRunStatus(incoming.Status)
+	if existingTerminal && !incomingTerminal {
+		return true
+	}
+	if existing.EventOrdinal > 0 && incoming.EventOrdinal > 0 {
+		if incoming.EventOrdinal < existing.EventOrdinal {
+			return true
+		}
+		if incoming.EventOrdinal > existing.EventOrdinal {
+			return false
+		}
+		if !incoming.UpdatedAt.IsZero() && !existing.UpdatedAt.IsZero() && incoming.UpdatedAt.Before(existing.UpdatedAt) {
+			return true
+		}
+		return existing.Replied && !incoming.Replied
+	}
+	if existing.EventOrdinal > 0 && incoming.EventOrdinal == 0 {
+		if !existingTerminal && incomingTerminal {
+			return false
+		}
+		if !incoming.UpdatedAt.IsZero() && !existing.UpdatedAt.IsZero() && incoming.UpdatedAt.After(existing.UpdatedAt) {
+			return false
+		}
+		return true
+	}
+	if existing.EventOrdinal == 0 && incoming.EventOrdinal > 0 {
+		return !incoming.UpdatedAt.IsZero() && !existing.UpdatedAt.IsZero() && incoming.UpdatedAt.Before(existing.UpdatedAt)
+	}
+	if !existingTerminal && incomingTerminal {
+		return false
+	}
+	if !incoming.UpdatedAt.IsZero() && !existing.UpdatedAt.IsZero() && incoming.UpdatedAt.Before(existing.UpdatedAt) {
+		return true
+	}
+	return existing.Replied && !incoming.Replied
+}
+
+func (s *AppStore) recordTerminalRunLocked(run api.RoomRunStatus) {
+	if !isTerminalRunStatus(run.Status) || run.RunID == "" {
+		return
+	}
+	if s.recentTerminalRuns == nil {
+		s.recentTerminalRuns = make(map[string]terminalRunWatermark)
+	}
+	if prev, ok := s.recentTerminalRuns[run.RunID]; ok && prev.hasRun && isStaleRunStatusSnapshot(prev.run, run) {
+		return
+	}
+	now := time.Now().UTC()
+	if !run.UpdatedAt.IsZero() && run.UpdatedAt.After(now) {
+		now = run.UpdatedAt
+	}
+	s.recentTerminalRuns[run.RunID] = terminalRunWatermark{
+		run:        run,
+		hasRun:     true,
+		recordedAt: now,
+	}
+	s.evictExcessTerminalRunsLocked(run.RunID)
+}
+
+func (s *AppStore) recordConfirmedTerminalIDLocked(roomID, runID string) {
+	if runID == "" {
+		return
+	}
+	if s.recentTerminalRuns == nil {
+		s.recentTerminalRuns = make(map[string]terminalRunWatermark)
+	}
+	if prev, ok := s.recentTerminalRuns[runID]; ok && prev.hasRun {
+		return
+	}
+	var maxOrd int64
+	var maxUpdated time.Time
+	for _, r := range s.activeRuns {
+		if r.RunID == runID {
+			if r.EventOrdinal > maxOrd {
+				maxOrd = r.EventOrdinal
+			}
+			if r.UpdatedAt.After(maxUpdated) {
+				maxUpdated = r.UpdatedAt
+			}
+		}
+	}
+	s.recentTerminalRuns[runID] = terminalRunWatermark{
+		run: api.RoomRunStatus{
+			RunID:        runID,
+			RoomID:       roomID,
+			EventOrdinal: maxOrd,
+			UpdatedAt:    maxUpdated,
+		},
+		hasRun:     false,
+		recordedAt: time.Now().UTC(),
+	}
+	s.evictExcessTerminalRunsLocked(runID)
+}
+
+func (s *AppStore) evictExcessTerminalRunsLocked(keepID string) {
+	if len(s.recentTerminalRuns) <= maxRecentTerminalRuns {
+		return
+	}
+	var oldestID string
+	var oldestTime time.Time
+	first := true
+	for id, wm := range s.recentTerminalRuns {
+		if id == keepID {
+			continue
+		}
+		if first || wm.recordedAt.Before(oldestTime) {
+			oldestID = id
+			oldestTime = wm.recordedAt
+			first = false
+		}
+	}
+	if oldestID != "" {
+		delete(s.recentTerminalRuns, oldestID)
+	}
+}
+
+func (s *AppStore) dropActiveRunLocked(roomID, runID string) {
+	if runID == "" {
+		return
+	}
+	next := make([]api.RoomRunStatus, 0, len(s.activeRuns))
+	changed := false
+	for _, r := range s.activeRuns {
+		if r.RoomID == roomID && r.RunID == runID && r.Status == "active" {
+			changed = true
+			continue
+		}
+		next = append(next, r)
+	}
+	if changed {
+		s.activeRuns = next
+		s.updateWorkingRoomLocked(roomID)
+		s.pruneRunMutationSeqLocked()
+	}
+	s.pruneCancelAttemptSeqForRoomLocked(roomID)
+}
+
+func (s *AppStore) markRunMutatedLocked(runID string) {
+	if runID == "" {
+		return
+	}
+	if s.runMutationSeq == nil {
+		s.runMutationSeq = make(map[string]uint64)
+	}
+	s.nextRunMutationSeq++
+	s.runMutationSeq[runID] = s.nextRunMutationSeq
+}
+
+func (s *AppStore) pruneRunMutationSeqLocked() {
+	if len(s.runMutationSeq) == 0 {
+		return
+	}
+	present := make(map[string]struct{}, len(s.activeRuns))
+	for _, run := range s.activeRuns {
+		present[run.RunID] = struct{}{}
+	}
+	for id := range s.runMutationSeq {
+		if _, ok := present[id]; !ok {
+			delete(s.runMutationSeq, id)
+		}
+	}
+}
+
+// resolveIncomingRunLocked reconciles an incoming run snapshot against both an
+// existing slice row (if any) and s.recentTerminalRuns watermarks so no stale
+// snapshot can downgrade a higher-ordinal or terminal run back to active.
+func (s *AppStore) resolveIncomingRunLocked(existing *api.RoomRunStatus, incoming api.RoomRunStatus) (api.RoomRunStatus, bool) {
+	best := incoming
+	if existing != nil && isStaleRunStatusSnapshot(*existing, best) {
+		best = *existing
+	}
+	if wm, ok := s.recentTerminalRuns[incoming.RunID]; ok {
+		if wm.hasRun {
+			if isStaleRunStatusSnapshot(wm.run, best) {
+				best = wm.run
+			}
+		} else if !isTerminalRunStatus(best.Status) {
+			return api.RoomRunStatus{}, false
+		}
+	}
+	return best, true
+}
+
+func (s *AppStore) pruneCancelAttemptSeqLocked() {
+	if len(s.cancelAttemptSeq) == 0 {
+		return
+	}
+	activeKeys := make(map[string]struct{}, len(s.activeRuns))
+	for _, run := range s.activeRuns {
+		if run.Status == "active" {
+			activeKeys[cancelAttemptKey(run.RoomID, run.RunID)] = struct{}{}
+		}
+	}
+	for key := range s.cancelAttemptSeq {
+		if _, ok := activeKeys[key]; !ok {
+			delete(s.cancelAttemptSeq, key)
+		}
+	}
+}
+
+func (s *AppStore) pruneCancelAttemptSeqForRoomLocked(roomID string) {
+	if len(s.cancelAttemptSeq) == 0 {
+		return
+	}
+	prefix := roomID + "\x00"
+	activeKeys := make(map[string]struct{}, len(s.activeRuns))
+	for _, run := range s.activeRuns {
+		if run.RoomID == roomID && run.Status == "active" {
+			activeKeys[cancelAttemptKey(run.RoomID, run.RunID)] = struct{}{}
+		}
+	}
+	for key := range s.cancelAttemptSeq {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if _, ok := activeKeys[key]; !ok {
+			delete(s.cancelAttemptSeq, key)
+		}
+	}
+}
+
+// mergeAlreadyTerminalRefreshLocked merges a post-already_terminal room run
+// refresh for canceledRunID without letting a stale GET snapshot erase newer
+// active runs or regress terminal/higher-ordinal runs in the same room.
+func (s *AppStore) mergeAlreadyTerminalRefreshLocked(roomID, canceledRunID string, refreshedRuns []api.RoomRunStatus) {
+	refreshedByID := make(map[string]api.RoomRunStatus, len(refreshedRuns))
+	for _, r := range refreshedRuns {
+		if r.RunID == "" {
+			continue
+		}
+		if r.RoomID == "" {
+			r.RoomID = roomID
+		}
+		if r.RunID == canceledRunID && !isTerminalRunStatus(r.Status) {
+			continue
+		}
+		if prev, ok := refreshedByID[r.RunID]; !ok || !isStaleRunStatusSnapshot(prev, r) {
+			refreshedByID[r.RunID] = r
+		}
+	}
+	existingByID := make(map[string]api.RoomRunStatus, len(s.activeRuns))
+	byID := make(map[string]api.RoomRunStatus, len(s.activeRuns)+len(refreshedByID))
+	for _, r := range s.activeRuns {
+		if r.RoomID != roomID {
+			if resolved, keep := s.resolveIncomingRunLocked(nil, r); keep {
+				byID[r.RunID] = resolved
+			}
+			continue
+		}
+		existingByID[r.RunID] = r
+		if _, inRefreshed := refreshedByID[r.RunID]; inRefreshed {
+			continue
+		}
+		// Never let a stale GET from canceling canceledRunID erase another
+		// concurrently active run in the same room.
+		if r.RunID != canceledRunID && r.Status == "active" {
+			if resolved, keep := s.resolveIncomingRunLocked(nil, r); keep {
+				byID[r.RunID] = resolved
+			}
+		}
+	}
+	for runID, r := range refreshedByID {
+		var existingPtr *api.RoomRunStatus
+		if existing, ok := existingByID[runID]; ok {
+			ex := existing
+			existingPtr = &ex
+		}
+		if resolved, keep := s.resolveIncomingRunLocked(existingPtr, r); keep {
+			if isTerminalRunStatus(resolved.Status) {
+				s.recordTerminalRunLocked(resolved)
+			}
+			byID[runID] = resolved
+		}
+	}
+	next := make([]api.RoomRunStatus, 0, len(byID))
+	for _, r := range byID {
+		if isTerminalRunStatus(r.Status) {
+			s.recordTerminalRunLocked(r)
+		}
+		next = append(next, r)
+	}
+	sort.Slice(next, func(i, j int) bool {
+		return next[i].UpdatedAt.After(next[j].UpdatedAt)
+	})
+	s.activeRuns = next
+	s.updateWorkingRoomLocked(roomID)
+	s.pruneCancelAttemptSeqForRoomLocked(roomID)
+}
+
+// mergeHostRefreshRunsLocked merges a full-host RefreshActiveHost run snapshot
+// with live SSE rows and terminal watermarks under s.mu so stale full-host GETs
+// never regress terminal/higher-ordinal runs or erase active runs added via SSE
+// after each room's own run-statuses GET (or the room-activity GET for rooms
+// that were not fetched individually).
+func (s *AppStore) mergeHostRefreshRunsLocked(
+	refreshedRuns []api.RoomRunStatus,
+	failedRunStatusRooms map[string]bool,
+	roomPreGetSeq map[string]uint64,
+	activityPreGetSeq uint64,
+	sameTenant bool,
+) {
+	existingByID := make(map[string]api.RoomRunStatus, len(s.activeRuns))
+	if sameTenant {
+		for _, r := range s.activeRuns {
+			existingByID[r.RunID] = r
+		}
+	}
+	refreshedByID := make(map[string]api.RoomRunStatus, len(refreshedRuns))
+	for _, r := range refreshedRuns {
+		if r.RunID == "" {
+			continue
+		}
+		if prev, ok := refreshedByID[r.RunID]; !ok || !isStaleRunStatusSnapshot(prev, r) {
+			refreshedByID[r.RunID] = r
+		}
+	}
+	byID := make(map[string]api.RoomRunStatus, len(refreshedByID)+len(existingByID))
+	for runID, r := range refreshedByID {
+		var existingPtr *api.RoomRunStatus
+		if existing, ok := existingByID[runID]; ok {
+			ex := existing
+			existingPtr = &ex
+		}
+		if resolved, keep := s.resolveIncomingRunLocked(existingPtr, r); keep {
+			if isTerminalRunStatus(resolved.Status) {
+				s.recordTerminalRunLocked(resolved)
+			}
+			byID[runID] = resolved
+		}
+	}
+	if sameTenant {
+		for _, prev := range s.activeRuns {
+			if _, ok := byID[prev.RunID]; ok {
+				continue
+			}
+			preserveFailed := failedRunStatusRooms[prev.RoomID]
+			cutoffSeq, hasRoomSeq := roomPreGetSeq[prev.RoomID]
+			if !hasRoomSeq {
+				cutoffSeq = activityPreGetSeq
+			}
+			preserveNewerSSE := prev.Status == "active" && s.runMutationSeq[prev.RunID] > cutoffSeq
+			if !preserveFailed && !preserveNewerSSE {
+				continue
+			}
+			if resolved, keep := s.resolveIncomingRunLocked(nil, prev); keep {
+				byID[prev.RunID] = resolved
+			}
+		}
+	}
+	next := make([]api.RoomRunStatus, 0, len(byID))
+	for _, r := range byID {
+		if isTerminalRunStatus(r.Status) {
+			s.recordTerminalRunLocked(r)
+		}
+		next = append(next, r)
+	}
+	sort.Slice(next, func(i, j int) bool {
+		return next[i].UpdatedAt.After(next[j].UpdatedAt)
+	})
+	s.activeRuns = next
+	s.pruneCancelAttemptSeqLocked()
+	s.pruneRunMutationSeqLocked()
+}
+
+// isCancelTargetStaleLocked reports whether (roomID, runID) is no longer the
+// active stoppable target: either runID is already terminal/absent (including
+// when the room is idle), or runID has already replied while a newer unreplied
+// active run has taken over in roomID.
+func (s *AppStore) isCancelTargetStaleLocked(roomID, runID string) bool {
+	targetActive := false
+	targetReplied := false
+	otherUnrepliedActive := false
+	for _, run := range s.activeRuns {
+		if run.RoomID != roomID {
+			continue
+		}
+		if run.RunID == runID {
+			if run.Status == "active" {
+				targetActive = true
+				targetReplied = run.Replied
+			}
+		} else if run.Status == "active" && !run.Replied {
+			otherUnrepliedActive = true
+		}
+	}
+	if !targetActive {
+		return true
+	}
+	return targetReplied && otherUnrepliedActive
 }
 
 // RedeliverRunInputs retries unconfirmed inputs on a stopped run.
@@ -1800,10 +2325,26 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 				s.mu.Unlock()
 				return
 			}
+			if wm, ok := s.recentTerminalRuns[run.RunID]; ok {
+				if wm.hasRun {
+					if isStaleRunStatusSnapshot(wm.run, run) {
+						s.mu.Unlock()
+						return
+					}
+				} else if !isTerminalRunStatus(run.Status) {
+					// Ignore out-of-order stale active SSE for a run already confirmed terminal.
+					s.mu.Unlock()
+					return
+				}
+			}
 			updated := false
 			for i := range s.activeRuns {
 				if s.activeRuns[i].RunID == run.RunID {
 					prev := s.activeRuns[i]
+					if isStaleRunStatusSnapshot(prev, run) {
+						updated = true
+						break
+					}
 					if run.RoomID == "" {
 						run.RoomID = prev.RoomID
 					}
@@ -1817,6 +2358,7 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 						run.CreatedAt = prev.CreatedAt
 					}
 					s.activeRuns[i] = run
+					s.markRunMutatedLocked(run.RunID)
 					updated = true
 					break
 				}
@@ -1824,8 +2366,13 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 			isResumableAborted := run.Status == "aborted" && run.ResumeAvailable != nil && *run.ResumeAvailable
 			if !updated && (run.Status == "active" || isResumableAborted) {
 				s.activeRuns = append(s.activeRuns, run)
+				s.markRunMutatedLocked(run.RunID)
 			}
-			s.rebuildWorkingRoomsLocked()
+			if isTerminalRunStatus(run.Status) {
+				s.recordTerminalRunLocked(run)
+				delete(s.cancelAttemptSeq, cancelAttemptKey(run.RoomID, run.RunID))
+			}
+			s.updateWorkingRoomLocked(run.RoomID)
 			s.mu.Unlock()
 		}
 		s.ScheduleStudioSnapshotRefresh()
@@ -1845,14 +2392,58 @@ func (s *AppStore) upsertRoomMessageLocked(roomID string, msg api.Message) {
 }
 
 func (s *AppStore) mergeRoomRunsLocked(roomID string, runs []api.RoomRunStatus) {
+	s.mergeRoomRunsSinceLocked(roomID, runs, math.MaxUint64)
+}
+
+// mergeRoomRunsSinceLocked merges a room run-status GET snapshot while
+// preserving active runs written locally via SSE after preGetRunSeq so an older
+// in-flight GET (e.g. LoadRoomMessages pagination) cannot erase a newer Run B.
+func (s *AppStore) mergeRoomRunsSinceLocked(roomID string, runs []api.RoomRunStatus, preGetRunSeq uint64) {
+	existingForRoom := make(map[string]api.RoomRunStatus)
 	byID := make(map[string]api.RoomRunStatus, len(s.activeRuns)+len(runs))
 	for _, r := range s.activeRuns {
 		if r.RoomID != roomID {
-			byID[r.RunID] = r
+			if resolved, keep := s.resolveIncomingRunLocked(nil, r); keep {
+				byID[r.RunID] = resolved
+			}
+		} else {
+			existingForRoom[r.RunID] = r
 		}
 	}
+	refreshedByID := make(map[string]api.RoomRunStatus, len(runs))
 	for _, r := range runs {
-		byID[r.RunID] = r
+		if r.RunID == "" {
+			continue
+		}
+		if r.RoomID == "" {
+			r.RoomID = roomID
+		}
+		if prev, ok := refreshedByID[r.RunID]; !ok || !isStaleRunStatusSnapshot(prev, r) {
+			refreshedByID[r.RunID] = r
+		}
+	}
+	for runID, r := range refreshedByID {
+		var existingPtr *api.RoomRunStatus
+		if existing, ok := existingForRoom[runID]; ok {
+			ex := existing
+			existingPtr = &ex
+		}
+		if resolved, keep := s.resolveIncomingRunLocked(existingPtr, r); keep {
+			if isTerminalRunStatus(resolved.Status) {
+				s.recordTerminalRunLocked(resolved)
+			}
+			byID[runID] = resolved
+		}
+	}
+	for runID, prev := range existingForRoom {
+		if _, ok := byID[runID]; ok {
+			continue
+		}
+		if prev.Status == "active" && s.runMutationSeq[runID] > preGetRunSeq {
+			if resolved, keep := s.resolveIncomingRunLocked(nil, prev); keep {
+				byID[runID] = resolved
+			}
+		}
 	}
 	next := make([]api.RoomRunStatus, 0, len(byID))
 	for _, r := range byID {
@@ -1862,7 +2453,28 @@ func (s *AppStore) mergeRoomRunsLocked(roomID string, runs []api.RoomRunStatus) 
 		return next[i].UpdatedAt.After(next[j].UpdatedAt)
 	})
 	s.activeRuns = next
-	s.rebuildWorkingRoomsLocked()
+	s.updateWorkingRoomLocked(roomID)
+	s.pruneCancelAttemptSeqForRoomLocked(roomID)
+	s.pruneRunMutationSeqLocked()
+}
+
+// updateWorkingRoomLocked recomputes s.workingRoomIDs only for roomID without
+// clearing working indicators recorded for other rooms (such as a room reported
+// running by /room-activity whose /run-statuses GET failed with 503).
+func (s *AppStore) updateWorkingRoomLocked(roomID string) {
+	if roomID == "" {
+		return
+	}
+	if s.workingRoomIDs == nil {
+		s.workingRoomIDs = make(map[string]bool)
+	}
+	for _, run := range s.activeRuns {
+		if run.RoomID == roomID && run.Status == "active" && !run.Replied {
+			s.workingRoomIDs[roomID] = true
+			return
+		}
+	}
+	delete(s.workingRoomIDs, roomID)
 }
 
 func (s *AppStore) rebuildWorkingRoomsLocked() {

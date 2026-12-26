@@ -486,7 +486,9 @@ export function LivePanelCard({
     handleUpdateBlock(nextBlock);
     if (item.work_item_id) {
       void syncTodoDoneToWorkItem(client, item.work_item_id, nextDone).catch(
-        () => null,
+        () => {
+          setCardError(t(m.errorGeneric));
+        },
       );
     }
   }
@@ -656,14 +658,17 @@ export function LivePanelCard({
       if (desktopApi) {
         if (desktopFloating) {
           await desktopApi.close(widget.id);
-          const updated = await updatePinnedWidget(
-            client,
-            tenantId,
-            widget.id,
-            { desktop_pinned: false },
-          ).catch(() => null);
-          if (updated)
+          try {
+            const updated = await updatePinnedWidget(
+              client,
+              tenantId,
+              widget.id,
+              { desktop_pinned: false },
+            );
             upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+          } catch {
+            setCardError(t(m.errorGeneric));
+          }
         } else {
           const opened = await desktopApi.open({
             widgetId: widget.id,
@@ -678,14 +683,17 @@ export function LivePanelCard({
             setCardError(t(m.errorGeneric));
             return;
           }
-          const updated = await updatePinnedWidget(
-            client,
-            tenantId,
-            widget.id,
-            { desktop_pinned: true },
-          ).catch(() => null);
-          if (updated)
+          try {
+            const updated = await updatePinnedWidget(
+              client,
+              tenantId,
+              widget.id,
+              { desktop_pinned: true },
+            );
             upsertPinnedWidgetInCache(queryClient, tenantId, updated);
+          } catch {
+            setCardError(t(m.errorGeneric));
+          }
         }
       } else if (isWebFloating) {
         closeFloatingLivePanel(widget.id);
