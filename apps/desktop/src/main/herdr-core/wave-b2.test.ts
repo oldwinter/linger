@@ -33,7 +33,7 @@ describe("Desktop HerdrCoreLocalBridge Wave B2", () => {
     }
   });
 
-  it.each(["daemon", "login", "inherited"])(
+  it.each(["daemon", "login", "inherited", "empty"])(
     "serves transcript images from the %s state directory on start and resume",
     async (source) => {
       const root = mkdtempSync(path.join(tmpdir(), "herdr-b2-state-"));
@@ -41,8 +41,11 @@ describe("Desktop HerdrCoreLocalBridge Wave B2", () => {
       const daemonStateDirectory = path.join(root, "computer", "state");
       const login = path.join(root, "login");
       const inherited = path.join(root, "inherited");
+      const env: NodeJS.ProcessEnv = {};
+      if (source === "inherited") env.XDG_STATE_HOME = inherited;
+      if (source === "empty") env.XDG_STATE_HOME = "";
       const state =
-        source === "daemon"
+        source === "daemon" || source === "empty"
           ? daemonStateDirectory
           : path.join(source === "login" ? login : inherited, "linger");
       const images = path.join(state, "herdr-core", "images");
@@ -52,7 +55,7 @@ describe("Desktop HerdrCoreLocalBridge Wave B2", () => {
       const host = new HerdrCoreBridgeModule({
         daemonStateDirectory,
         detectorDeps: {
-          env: source === "inherited" ? { XDG_STATE_HOME: inherited } : {},
+          env,
           resolvedLoginShellEnv:
             source === "daemon" ? {} : { XDG_STATE_HOME: login },
         },

@@ -17,12 +17,20 @@ export async function archiveSideChats(
   tenantId: string,
   parentId: string,
   ids: readonly string[],
+  mode: "manual" | "idle" = "manual",
 ) {
   const isCurrent = captureCleanupSession(queryClient, tenantId);
   async function update(targets: readonly string[], archived: boolean) {
     const results = await Promise.allSettled(
       targets.map((id) =>
-        updateRoomSideChat(client, parentId, id, { archived }),
+        updateRoomSideChat(
+          client,
+          parentId,
+          id,
+          archived && mode === "idle"
+            ? { archive_if_idle: true }
+            : { archived },
+        ),
       ),
     );
     const changed = targets.filter(

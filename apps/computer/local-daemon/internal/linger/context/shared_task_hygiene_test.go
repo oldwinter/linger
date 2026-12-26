@@ -742,3 +742,30 @@ func TestStartupSweepProtectsFreshUnlockedGenerationAndSweepsStaleUnlocked(t *te
 		t.Fatalf("expected stale unlocked .generation-live to be swept, lstat err=%v", err)
 	}
 }
+
+func TestSharedTaskHygieneKeepsManagedLinkWhenTargetReturns(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	record := applyScoped(t, fixture.store, scopedView("task-restart", testAlterKey, alterScope("task-1", "room-1")))
+	target := filepath.Join(fixture.roomTasks(), "task-1")
+	link := filepath.Join(record.EffectiveWorkspacePath(), "playground", "task-1")
+	if err := os.WriteFile(filepath.Join(target, "report.md"), []byte("preserved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	offline := filepath.Join(filepath.Dir(fixture.tasks), "offline")
+	if err := os.Rename(target, offline); err != nil {
+		t.Fatal(err)
+	}
+	fixture.reopen(t)
+	if err := os.Rename(offline, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.store.refreshSharedTaskOnReuse(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	if !readsAs(filepath.Join(link, "report.md"), "preserved")() {
+		t.Fatal("restored task is not accessible from its managed link")
+	}
+}

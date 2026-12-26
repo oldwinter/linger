@@ -1697,6 +1697,7 @@ export function TerminalWorkspace({
                             <WorktreeDiffStepInView
                               client={client}
                               desktopApi={desktopApi ?? undefined}
+                              status={status}
                               focusTarget={diffFocusByPane[pane.id] ?? null}
                               isDesktopLocalComputer={isDesktopLocalComputer}
                               key={`${term.address}:${term.created_ms ?? ""}`}

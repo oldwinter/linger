@@ -372,9 +372,12 @@ type TenantListFilter struct {
 
 // Result is a Routine write.
 type Result struct {
-	Value  Reminder
-	Status int
-	Replay bool
+	Value            Reminder
+	Status           int
+	Replay           bool
+	settledTenantID  string
+	settledRoutineID string
+	settledRunStatus string
 }
 
 type ScheduleResult struct {

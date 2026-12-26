@@ -34,6 +34,7 @@ import type {
 } from "../types";
 import { EMPTY_PAGE_GRACE_MS } from "./conversation-stability";
 import { SettledItemsList } from "./conversation-v2-items";
+import { SubagentDrillDownDrawer } from "./conversation-v2-panels";
 import {
   formatContextTokensCompact,
   hasConversationV2Feature,
@@ -2601,4 +2602,110 @@ describe("Wave 2B: Gate Round 2 Regressions (P1-1..P1-5, P2-1..P2-5, Nits)", () 
     ]);
     unmount();
   });
+});
+it.each(["items", "tick", "session_changed"] as const)(
+  "clears the prior transcript on a different session in the first %s event",
+  async (kind) => {
+    const next = deferred<HerdrCoreConversationPageResponse>();
+    let stream: HerdrCoreConversationStreamHandlers | undefined;
+    const getConversation = vi
+      .fn()
+      .mockResolvedValueOnce(sampleV2Page({ has_more: true }))
+      .mockReturnValue(next.promise);
+    const client = createMockClient({
+      getConversation,
+      subscribeConversationStream: async (_query, handlers, signal) => {
+        stream = handlers;
+        await new Promise<void>((resolve) =>
+          signal?.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      },
+    });
+    const { result } = renderHook(() =>
+      useConversationV2Stream({
+        client,
+        address: "pane",
+        createdMs: 1,
+        enabled: true,
+        autoRefresh: true,
+      }),
+    );
+    await waitFor(() => expect(stream).toBeDefined());
+    const changed = {
+      session_id: "sess-2",
+      start: 0,
+      end: 35,
+      agent: "claude" as const,
+    };
+    act(() => {
+      if (kind === "session_changed")
+        stream!.onMessage({ kind, data: changed });
+      else if (kind === "tick")
+        stream!.onMessage({
+          kind,
+          data: { session_id: "sess-2", supported: true, offset: 35 },
+        });
+      else
+        stream!.onMessage({
+          kind,
+          data: {
+            ...changed,
+            has_more: false,
+            items: [{ id: "partial", kind: "user", text: "Partial" }],
+          },
+        });
+    });
+    expect(result.current.items).toEqual([]);
+    expect(result.current.hasMore).toBe(false);
+    expect(result.current.sessionGeneration).toBe(1);
+    expect(getConversation).toHaveBeenCalledTimes(2);
+    await act(async () =>
+      next.resolve(
+        sampleV2Page({
+          ...changed,
+          items: [{ id: "fresh", kind: "assistant", text: "Fresh" }],
+        }),
+      ),
+    );
+    expect(result.current.items.map((item) => item.id)).toEqual(["fresh"]);
+    expect(result.current.sessionGeneration).toBe(1);
+  },
+);
+
+it("releases child history on tool switch and rejects pages from a different child session", async () => {
+  const pending = deferred<HerdrCoreConversationPageResponse>();
+  const client = createMockClient({
+    getSubagentConversation: async ({ tool_id, before }) => {
+      if (before && tool_id === "a") return pending.promise;
+      if (before)
+        return sampleV2Page({
+          session_id: "other",
+          start: 0,
+          items: [{ id: "foreign", kind: "user", text: "Wrong session" }],
+        });
+      return sampleV2Page({ session_id: tool_id, has_more: true });
+    },
+  });
+  const drawer = (id: string) => (
+    <SubagentDrillDownDrawer
+      client={client}
+      address="pane"
+      createdMs={1}
+      toolId={id}
+      simple={false}
+      lightboxOpen={false}
+      onOpenLightbox={vi.fn()}
+      onClose={vi.fn()}
+    />
+  );
+  const { rerender } = render(drawer("a"));
+  const earlier = () => screen.findByTestId("herdr-subagent-load-earlier");
+  fireEvent.click(await earlier());
+  rerender(drawer("b"));
+  expect(await earlier()).toBeEnabled();
+  await act(async () => {
+    fireEvent.click(await earlier());
+  });
+  expect(screen.queryByText("Wrong session")).toBeNull();
+  await act(async () => pending.resolve(sampleV2Page()));
 });

@@ -1887,25 +1887,31 @@ func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
 	return b.lookupAsyncLoadLocked(modelID) != nil
 }
 
+// A catalog-only row or a load in progress cannot settle a queued
+// operation, even if the row also reports a provisional loaded flag.
+func settledOMLXModelState(entries []omlxCatalogEntry, servedID string) (loaded, known bool) {
+	wireID := normalizeOMLXWireModelID(servedID)
+	for _, entry := range entries {
+		entryID := strings.TrimSpace(entry.ID)
+		if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
+			if !entry.HasLoadState || entry.IsLoading {
+				return false, false
+			}
+			return entry.Loaded, true
+		}
+	}
+	return false, false
+}
+
 // pollModelLoadedState is the ONE typed polling result shared by the
 // settlement tracker and the foreground waiter. unsupported is true ONLY
 // when BOTH status endpoints explicitly return 404/405/501; every other
 // failure (transport, truncated body, 5xx) is unresolved, never
-// unsupported. found reports whether the model entry was present.
+// unsupported. found reports whether the model has a settled state.
 func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string, expectGen uint64, exited chan struct{}) (loaded bool, found bool, unsupported bool) {
-	wireID := normalizeOMLXWireModelID(servedID)
-	scan := func(entries []omlxCatalogEntry) (bool, bool) {
-		for _, entry := range entries {
-			entryID := strings.TrimSpace(entry.ID)
-			if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
-				return entry.Loaded, true
-			}
-		}
-		return false, false
-	}
 	entries, _, ok, status1, _ := b.fetchModelsStatusTyped(ctx, "/v1/models/status")
 	if ok {
-		loaded, found := scan(entries)
+		loaded, found := settledOMLXModelState(entries, servedID)
 		return loaded, found, false
 	}
 	// Guard the fallback GET: a cancelled context or a terminated
@@ -1916,7 +1922,7 @@ func (b *OMLXBackend) pollModelLoadedState(ctx context.Context, servedID string,
 	}
 	entries2, _, ok2, status2, _ := b.fetchModelsStatusTyped(ctx, "/admin/api/models")
 	if ok2 {
-		loaded, found := scan(entries2)
+		loaded, found := settledOMLXModelState(entries2, servedID)
 		return loaded, found, false
 	}
 	if isUnsupportedStatusCode(status1) && isUnsupportedStatusCode(status2) {
@@ -1959,20 +1965,14 @@ func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) leg
 		}
 		return legacyStateTransient
 	}
-	wireID := normalizeOMLXWireModelID(servedID)
-	for _, entry := range entries {
-		entryID := strings.TrimSpace(entry.ID)
-		if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
-			if !entry.HasLoadState || entry.IsLoading {
-				return legacyStateUnknown
-			}
-			if entry.Loaded {
-				return legacyStateLoaded
-			}
-			return legacyStateIdle
-		}
+	loaded, known := settledOMLXModelState(entries, servedID)
+	if !known {
+		return legacyStateUnknown
 	}
-	return legacyStateUnknown
+	if loaded {
+		return legacyStateLoaded
+	}
+	return legacyStateIdle
 }
 
 // asyncOpStillCurrentLocked revalidates an operation; caller holds b.mu.

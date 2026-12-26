@@ -252,6 +252,34 @@ describe("redesigned CLI surface", () => {
     expect(result.fetch).not.toHaveBeenCalled();
     expect(JSON.parse(result.output)).toHaveProperty("cli.options.--content");
   });
+  it("distinguishes Room and Thread sends from Task replies in help and schema", async () => {
+    const help = await invoke(["message", "send", "--help"], undefined, {});
+    const result = await invoke(
+      ["message", "send", "--schema", "--json"],
+      undefined,
+      {},
+    );
+    const schema = JSON.parse(result.output);
+    for (const text of [
+      help.output,
+      schema.cli.notes.join(" "),
+      schema.input_schema.description,
+    ]) {
+      expect(text).toContain("configured Room by default");
+      expect(text).toContain("--thread <id>");
+      expect(text).toContain("cannot send messages from a Task");
+      expect(text).toContain("final reply");
+    }
+  });
+  it.each(["human", "build", "commands", "publish", "update", "skill"])(
+    "rejects retired %s root before configuration",
+    async (root) => {
+      const result = await invoke([root, "--json"]);
+      expect(result.code).toBe(2);
+      expect(JSON.parse(result.error).error.code).toBe("usage");
+      expect(result.fetch).not.toHaveBeenCalled();
+    },
+  );
   it("preserves target context for an invalid business input without claiming existence", async () => {
     const result = await invoke([
       "message",

@@ -1,6 +1,7 @@
 package mobilegateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -445,6 +447,56 @@ func TestPriorityPreemptionControlAndInteractiveBeatBulkDownload(t *testing.T) {
 	}
 	if sawBulkEnd {
 		t.Fatal("control/interactive/SSE waited behind the entire bulk download instead of preempting it")
+	}
+}
+
+func TestDispatchAbortPurgesOnlyUnsentResponseFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sendHeader bool
+		abort      bool
+		want       []frameType
+	}{
+		{"normal", false, false, []frameType{frameResponse, frameData, frameEnd}},
+		{"abort before drain", false, true, []frameType{frameReset}},
+		{"abort after header", true, true, []frameType{frameResponse, frameReset}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cancel := propNewTestSession(t.Context(), 1, false, nil)
+			defer cancel(nil)
+			var got []frameType
+			next := func() bool {
+				item, _, ok := s.outbound.next(time.Now(), s.pacer)
+				if !ok {
+					return false
+				}
+				f, err := decodeFrame(item.plaintext)
+				if err != nil || f.stream != 1 {
+					t.Fatalf("unexpected response frame %+v, %v", f, err)
+				}
+				got = append(got, f.kind)
+				return true
+			}
+			s.gateway.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if _, err := w.Write([]byte("part")); err != nil {
+					t.Fatal(err)
+				}
+				if tc.sendHeader && !next() {
+					t.Fatal("missing response header")
+				}
+				if tc.abort {
+					panic(http.ErrAbortHandler)
+				}
+			})
+			st := newStream(s, 1)
+			s.streams[1] = st
+			s.dispatchRequest(st, []byte(`{"method":"GET","path":"/v0/me"}`))
+			for next() {
+			}
+			if !slices.Equal(got, tc.want) || s.lookup(1) != nil {
+				t.Fatalf("frames = %v, want %v and a released stream", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1320,6 +1372,94 @@ func (c *gateWriteNetConn) Write(p []byte) (int, error) {
 			<-wait
 		}
 	}
+}
+
+type pipeUpgradeWriter struct {
+	http.ResponseWriter
+	conn net.Conn
+	buf  *bufio.ReadWriter
+}
+
+func (w pipeUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, w.buf, nil
+}
+
+func TestRelaySpareHandoffKeepsAsyncPong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		ready := make(chan *websocket.Conn, 1)
+		go func() {
+			buf := bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server))
+			req, err := http.ReadRequest(buf.Reader)
+			if err != nil {
+				t.Error(err)
+				_ = server.Close()
+				return
+			}
+			defer req.Body.Close()
+			peer, err := upgrader.Upgrade(pipeUpgradeWriter{httptest.NewRecorder(), server, buf}, req, nil)
+			if err != nil {
+				t.Error(err)
+				_ = server.Close()
+				return
+			}
+			ready <- peer
+		}()
+		dialer := websocket.Dialer{NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+			return client, nil
+		}}
+		conn, resp, err := dialer.Dial("ws://relay.invalid/data", nil)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newWSWire(conn)
+		defer w.Close(closeNormal, "")
+		peer := <-ready
+		defer peer.Close()
+		go func() {
+			if err := peer.WriteMessage(websocket.BinaryMessage, []byte("first")); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := peer.WriteControl(websocket.PingMessage, []byte("ka"), time.Now().Add(time.Second)); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := peer.WriteMessage(websocket.BinaryMessage, []byte("next")); err != nil {
+				t.Error(err)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		first, err := w.readWithIdleTimeout(ctx, time.Second)
+		if err != nil || string(first) != "first" {
+			t.Fatalf("spare first frame = %q, %v", first, err)
+		}
+		// The peer does not read the Pong until we have received the next frame.
+		start := time.Now()
+		data, err := w.Read(ctx)
+		if err != nil || string(data) != "next" || time.Since(start) != 0 {
+			t.Fatalf("active read = %q, %v after %v of virtual time", data, err, time.Since(start))
+		}
+		synctest.Wait()
+		var pong string
+		peer.SetPongHandler(func(data string) error { pong = data; return nil })
+		done := make(chan error, 1)
+		go func() { done <- w.Write(ctx, []byte("reply")) }()
+		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+		_, reply, err := peer.ReadMessage()
+		if err != nil || pong != "ka" || string(reply) != "reply" {
+			t.Fatalf("pong = %q, reply = %q, err = %v", pong, reply, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestWSWireNonBlockingPongUnderBackpressureAndShutdown(t *testing.T) {

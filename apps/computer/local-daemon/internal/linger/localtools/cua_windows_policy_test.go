@@ -152,6 +152,34 @@ func TestWindowsRefusalCircuitBreaker(t *testing.T) {
 	}
 }
 
+func TestWindowsRefusalCircuitBreakerResetsOnlyInterruptedWindow(t *testing.T) {
+	refusal := windowsRefusedResult("click", json.RawMessage(`{"isError":true,"structuredContent":{"code":"background_unavailable"}}`))
+	for _, other := range []json.RawMessage{
+		json.RawMessage(`{"isError":true,"structuredContent":{"code":"element_not_found"}}`),
+		json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"unrelated failure"}]}`),
+	} {
+		c := &cuaSession{goos: "windows"}
+		for range 2 {
+			c.applyWindowsRefusalCircuitBreaker(12, 34, refusal)
+			c.applyWindowsRefusalCircuitBreaker(12, 35, refusal)
+		}
+		if got := c.applyWindowsRefusalCircuitBreaker(12, 34, other); !bytes.Equal(got, other) {
+			t.Fatalf("unrelated failure changed: %s", got)
+		}
+		for range 2 {
+			if got := c.applyWindowsRefusalCircuitBreaker(12, 34, refusal); !bytes.Equal(got, refusal) {
+				t.Fatalf("premature breaker after %s: %s", other, got)
+			}
+		}
+		for _, window := range []int64{34, 35} {
+			got := c.applyWindowsRefusalCircuitBreaker(12, window, refusal)
+			if !bytes.Contains(got, []byte(`"circuit_breaker":true`)) || !bytes.Contains(got, []byte(`"refusal_streak":3`)) {
+				t.Fatalf("expected third consecutive refusal on window %d to trip breaker: %s", window, got)
+			}
+		}
+	}
+}
+
 func testMCPClient(t *testing.T, handle func(method string, params json.RawMessage) (json.RawMessage, error)) *mcpClient {
 	t.Helper()
 	clientEnd, driverEnd := net.Pipe()

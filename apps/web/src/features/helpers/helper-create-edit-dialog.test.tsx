@@ -587,7 +587,9 @@ describe("HelperCreateEditDialog", () => {
       target: { value: "Next Trip" },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Create new helper" }));
+    const create = screen.getByRole("button", { name: "Create new helper" });
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
 
     await waitFor(() => {
       expect(commitRequests).toHaveLength(1);

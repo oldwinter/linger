@@ -737,8 +737,8 @@ func TestReadFileTailDiscardsPartialFirstLine(t *testing.T) {
 	if !ok {
 		t.Fatal("readFileTailBounded returned ok=false")
 	}
-	if strings.HasPrefix(tail, "eval time") || strings.Contains(tail, "task 99") {
-		t.Fatalf("expected truncated first line to be discarded, got prefix %q", tail[:min(80, len(tail))])
+	if tail != middleFiller+tailValid {
+		t.Fatalf("expected exactly the complete lines after task 99, got prefix %q", tail[:min(80, len(tail))])
 	}
 	stats := ParseLlamaServerLog(tail, 50, nil)
 	if stats == nil || len(stats.RecentRows) != 1 || stats.RecentRows[0].GenTokens != 80 {
@@ -1060,6 +1060,45 @@ func TestVramSystemPoolMigOnlyHybridAndNvidiaUma(t *testing.T) {
 			t.Fatalf("NVIDIA UMA unified model must use 100GiB uma, got limit=%v pool=%q", m.VramLimitBytes, m.VramPoolKind)
 		}
 	})
+}
+
+func TestParseStrataLogsKeepsEmptyBootsAligned(t *testing.T) {
+	const engineBoot = "strata-poly: ready for requests (context 32768)\n"
+	const first = "strata serve: prompt 4000 tokens = 3800 reused + 200 read in 250 ms (800.0 tok/s), 1 generated in 30 ms (33.3 tok/s)\n"
+	const second = "strata serve: prompt 9000 tokens = 8900 reused + 100 read in 120 ms (833.3 tok/s), 1 generated in 35 ms (28.6 tok/s)\n"
+	const interrupted = "strata serve: prompt 6000 tokens = 5700 reused + 300 read in 300 ms (1000.0 tok/s), 1 generated in 30 ms (33.3 tok/s)\n"
+	const serverBoot = "[strata] starting the engine: /opt/strata/strata-poly --batch\nready: http://127.0.0.1:41234/v1\n"
+	const done = "[strata] done: 70 tokens in 3.50 s (20.0 tok/s) (stop, cancel=False)\n"
+	const cancel = "[strata] done: 0 tokens in 3 s (no speed) (cancel, cancel=True)\n"
+	const nextDone = "[strata] done: 55 tokens in 2.20 s (25.0 tok/s) (stop, cancel=False)\n"
+	for _, tc := range []struct {
+		name, engineTail, serverTail string
+		wantRows                     int
+	}{
+		{"pending", second, "", 1},
+		{"cancelled", second, cancel, 1},
+		{"engine not yet flushed", "", nextDone, 1},
+		{"completed", second, nextDone, 2},
+		{"restarted after cancellation", interrupted + engineBoot + second, cancel + serverBoot + nextDone, 2},
+		{"restarted while reading", interrupted + engineBoot + second, "[strata] reading the prompt: 6000 tokens\n" + serverBoot + nextDone, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := ParseStrataLogs(engineBoot+first+engineBoot+tc.engineTail, serverBoot+done+serverBoot+tc.serverTail, 50, nil, nil)
+			if stats == nil || len(stats.RecentRows) != tc.wantRows {
+				t.Fatalf("want %d completed turns, got %+v", tc.wantRows, stats)
+			}
+			row := stats.RecentRows[0]
+			if row.PromptTokens == nil || *row.PromptTokens != 4000 || row.GenTokens != 70 {
+				t.Fatalf("first boot completion moved to another request: %+v", row)
+			}
+			if tc.wantRows == 2 {
+				next := stats.RecentRows[1]
+				if next.PromptTokens == nil || *next.PromptTokens != 9000 || next.GenTokens != 55 {
+					t.Fatalf("latest completion mismatch: %+v", next)
+				}
+			}
+		})
+	}
 }
 
 func TestParseStrataLogsMultiRestartRealBootLinesAndNonStartupOneTokenDone(t *testing.T) {

@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import { sleep } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  computeJitteredBackoffMs,
+  splitFenceSafeMarkdown,
+} from "../channel-resilience-lingerx.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
@@ -89,6 +93,7 @@ export interface WeChatAdapterOptions {
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly randomImpl?: () => number;
 }
 
 /** Runs one WeChat ClawBot iLink long-poll loop and outbound sender. */
@@ -100,6 +105,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     return filterWeChatMarkdown(markdown);
   }
 
+  splitText(markdown: string): readonly string[] {
+    return splitFenceSafeMarkdown(
+      filterWeChatMarkdown(markdown),
+      this.capabilities.maxTextChars,
+      { trimChunks: true },
+    );
+  }
+
   readonly #bindingId: string;
   readonly #botToken: string;
   readonly #baseUrl: string;
@@ -107,6 +120,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #randomImpl: () => number;
 
   #remoteUserId: string | undefined;
   #remoteUserIdPersisted: boolean;
@@ -135,6 +149,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl ?? fetch;
     this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#randomImpl = options.randomImpl ?? Math.random;
     this.#getUpdatesBuf =
       typeof options.initialState?.get_updates_buf === "string"
         ? options.initialState.get_updates_buf
@@ -339,10 +354,12 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
                 lastReportedErrorCode = "WECHAT_API_ERROR";
               }
             }
-            const delayMs =
-              consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
-                ? BACKOFF_DELAY_MS
-                : RETRY_DELAY_MS;
+            const delayMs = computeJitteredBackoffMs({
+              attempt: consecutiveFailures,
+              baseMs: RETRY_DELAY_MS,
+              maxMs: BACKOFF_DELAY_MS,
+              random: this.#randomImpl,
+            });
             await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
             continue;
           }
@@ -435,9 +452,16 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
             MAX_CONSECUTIVE_FAILURES + 1,
           );
           markedConnected = false;
+          const delayMs = computeJitteredBackoffMs({
+            attempt: consecutiveFailures,
+            baseMs: RETRY_DELAY_MS,
+            maxMs: BACKOFF_DELAY_MS,
+            random: this.#randomImpl,
+          });
           this.#logger.log("warn", "channels.wechat_poll_error", {
             binding_id: this.#bindingId,
             failures: consecutiveFailures,
+            backoff_ms: delayMs,
             error: String(err),
           });
           if (lastReportedErrorCode !== "WECHAT_NETWORK_ERROR") {
@@ -449,10 +473,6 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
               lastReportedErrorCode = "WECHAT_NETWORK_ERROR";
             }
           }
-          const delayMs =
-            consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
-              ? BACKOFF_DELAY_MS
-              : RETRY_DELAY_MS;
           await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
         }
       }
@@ -464,6 +484,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   async sendText(message: OutboundChannelMessage): Promise<SendOutcome> {
     if (this.#startReady) {
       await this.#startReady;
+    }
+    if (message.signal?.aborted) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: "CHANNEL_ABORTED",
+      };
     }
     const preflight = this.canSend();
     if (!preflight.ok) {
@@ -478,12 +506,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         quoteText: message.text,
         teamHubMessageId: message.teamHubMessageId,
         label: "sendMessage",
+        ...(message.signal ? { signal: message.signal } : {}),
       });
     } catch (err) {
       return this.#handleSendError(
         err,
         message.roomSeq,
         "channels.wechat_send_failed",
+        message.signal,
       );
     }
   }
@@ -491,6 +521,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   async sendMedia(media: OutboundChannelMedia): Promise<SendOutcome> {
     if (this.#startReady) {
       await this.#startReady;
+    }
+    if (media.signal?.aborted) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: "CHANNEL_ABORTED",
+      };
     }
     const preflight = this.canSend();
     if (!preflight.ok) {
@@ -506,6 +544,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         media,
         logger: this.#logger,
         fetchImpl: this.#fetchImpl,
+        ...(media.signal ? { abortSignal: media.signal } : {}),
       });
       if (!uploaded.ok) {
         if (uploaded.staleToken) {
@@ -528,12 +567,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         quoteText: media.filename,
         teamHubMessageId: media.teamHubMessageId,
         label: "sendMediaMessage",
+        ...(media.signal ? { signal: media.signal } : {}),
       });
     } catch (err) {
       return this.#handleSendError(
         err,
         media.roomSeq,
         "channels.wechat_media_send_failed",
+        media.signal,
       );
     }
   }
@@ -567,6 +608,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     readonly quoteText: string;
     readonly teamHubMessageId: string | undefined;
     readonly label: string;
+    readonly signal?: AbortSignal;
   }): Promise<SendOutcome> {
     const raw = await ilinkPost({
       baseUrl: this.#baseUrl,
@@ -589,6 +631,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
       timeoutMs: DEFAULT_API_TIMEOUT_MS,
       label: params.label,
       fetchImpl: this.#fetchImpl,
+      ...(params.signal ? { abortSignal: params.signal } : {}),
     });
     const resp = raw.trim() ? parseWeixinApiJson<SendMessageResp>(raw) : {};
     if (
@@ -607,8 +650,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     if ((resp.ret && resp.ret !== 0) || (resp.errcode && resp.errcode !== 0)) {
       return {
         ok: false,
-        retryable: false,
-        errorCode: "WECHAT_SEND_REJECTED",
+        retryable: true,
+        confirmedNotSent: true,
+        errorCode: "WECHAT_API_ERROR",
       };
     }
     const persisted = this.#rememberQuote(
@@ -628,7 +672,19 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     };
   }
 
-  #handleSendError(err: unknown, roomSeq: number, event: string): SendOutcome {
+  #handleSendError(
+    err: unknown,
+    roomSeq: number,
+    event: string,
+    signal?: AbortSignal,
+  ): SendOutcome {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        retryable: false,
+        errorCode: "CHANNEL_ABORTED",
+      };
+    }
     if (err instanceof HttpStatusError && err.status === 403) {
       this.#conflictUntilMs = Date.now() + CONFLICT_BACKOFF_MS;
       return {
@@ -636,6 +692,23 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         retryable: false,
         errorCode: "WECHAT_CONFLICT",
         runtimeStatus: "conflict",
+      };
+    }
+    if (
+      err instanceof HttpStatusError &&
+      err.status >= 400 &&
+      err.status < 500 &&
+      err.status !== 401 &&
+      err.status !== 408 &&
+      err.status !== 409 &&
+      err.status !== 429
+    ) {
+      return {
+        ok: false,
+        retryable: false,
+        permanentRejection: true,
+        confirmedNotSent: true,
+        errorCode: "WECHAT_SEND_REJECTED",
       };
     }
     this.#logger.log("warn", event, {
@@ -724,7 +797,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         reference_id: cacheMissReferenceId,
       });
     }
-    const attachments = await this.#downloadInboundAttachments(msg);
+    const attachments = await this.#downloadInboundAttachments(msg, ctx.signal);
     if (!text && attachments.length === 0) return;
 
     if (!this.#remoteUserIdPersisted) {
@@ -757,12 +830,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
 
   async #downloadInboundAttachments(
     msg: WeixinMessage,
+    signal?: AbortSignal,
   ): Promise<InboundChannelAttachment[]> {
     if (msg.message_type !== MESSAGE_TYPE_USER || msg.group_id?.trim()) {
       return [];
     }
     const out: InboundChannelAttachment[] = [];
     for (const item of msg.item_list ?? []) {
+      if (signal?.aborted) break;
       if (out.length >= MAX_INBOUND_MEDIA_ITEMS) break;
       const attachment = await downloadWeChatMediaItem({
         bindingId: this.#bindingId,
@@ -771,10 +846,11 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         imageOrdinal: out.length + 1,
         logger: this.#logger,
         fetchImpl: this.#fetchImpl,
+        ...(signal ? { abortSignal: signal } : {}),
       });
       if (attachment) out.push(attachment);
     }
-    if (out.length === 0) {
+    if (out.length === 0 && !signal?.aborted) {
       const refItem = findReferenceMessage(msg)?.message_item;
       if (refItem) {
         const refAttachment = await downloadWeChatMediaItem({
@@ -784,6 +860,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
           imageOrdinal: 1,
           logger: this.#logger,
           fetchImpl: this.#fetchImpl,
+          ...(signal ? { abortSignal: signal } : {}),
         });
         if (refAttachment) out.push(refAttachment);
       }

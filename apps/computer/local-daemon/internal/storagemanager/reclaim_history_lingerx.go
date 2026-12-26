@@ -66,12 +66,20 @@ func (s *Service) historyActiveSnapshot() historyActiveTracker {
 			m[trimmed] = struct{}{}
 		}
 	}
+	// SharedTaskStorage names the agents directory with SharedTaskKey.
+	// Keep supporting literal IDs in older workspace layouts.
+	addAgent := func(id string) {
+		if id = strings.TrimSpace(id); id != "" {
+			tracker.agentIDs[id] = struct{}{}
+			tracker.agentIDs[stableShortAgentHash(id, 48)] = struct{}{}
+		}
+	}
 	if s.deps.ActiveOperations != nil {
 		for _, op := range s.deps.ActiveOperations() {
 			addToken(tracker.opTokens, op.OperationID)
 			addToken(tracker.opTokens, op.ExecutionContextKey)
 			addToken(tracker.opTokens, op.ContextViewRef)
-			addToken(tracker.agentIDs, op.AgentID)
+			addAgent(op.AgentID)
 			addToken(tracker.contextKeys, op.ExecutionContextKey)
 		}
 	}
@@ -81,7 +89,7 @@ func (s *Service) historyActiveSnapshot() historyActiveTracker {
 			if res.Parked {
 				continue
 			}
-			addToken(tracker.agentIDs, res.AgentID)
+			addAgent(res.AgentID)
 			addToken(tracker.contextKeys, res.ContextKey)
 			addToken(tracker.opTokens, res.ContextKey)
 			if home := strings.TrimSpace(res.RuntimeHome); home != "" {
@@ -94,6 +102,11 @@ func (s *Service) historyActiveSnapshot() historyActiveTracker {
 			addToken(tracker.contextKeys, key)
 			addToken(tracker.opTokens, key)
 		}
+	}
+	// Context views are keyed by the first 16 bytes of the key digest.
+	// A live context may not have published its record yet.
+	for key := range tracker.contextKeys {
+		tracker.opTokens[stableShortAgentHash(key, 32)] = struct{}{}
 	}
 	return tracker
 }
@@ -334,6 +347,7 @@ func (s *Service) scanTaskWorkspacesHistoryPreview(
 
 		if sub.Truncated || sub.Incomplete {
 			incomplete = true
+			return true
 		}
 		age := now.Sub(sub.ModTime)
 		if age < threshold {
@@ -609,7 +623,10 @@ func (s *Service) scanContextViewsHistoryPreview(
 	defer func() { _ = cvRoot.Close() }()
 
 	incomplete := false
-	snapshotsByHash := s.contextSnapshotsByHash(ctx, stateDir)
+	snapshotsByHash, snapshotErr := s.contextSnapshotsByHash(ctx, stateDir)
+	if snapshotErr != nil {
+		return true
+	}
 	migratedByAgent := s.readAssistantMigrationTimestamps(stateDir)
 	cvDisplayPath := filepath.Join(stateDir, "context-views")
 
@@ -641,6 +658,7 @@ func (s *Service) scanContextViewsHistoryPreview(
 		viewScan := scanRootTreeSafe(ctx, viewRoot, treeScanOptions{Budget: budget})
 		if viewScan.Truncated || viewScan.Incomplete {
 			incomplete = true
+			return true
 		}
 		age := now.Sub(viewScan.ModTime)
 		if age < threshold {
@@ -1208,7 +1226,9 @@ func (s *Service) cleanTaskStaleSubdirs(
 				res.SkippedItems++
 				continue
 			}
-			_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			if mode == HistoryReclaimModePermanent {
+				_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			}
 			if mode == HistoryReclaimModeTrash {
 				outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, childFull, now)
 				if trashErr != nil {
@@ -1256,7 +1276,9 @@ func (s *Service) cleanTaskStaleSubdirs(
 				res.SkippedItems++
 				continue
 			}
-			_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			if mode == HistoryReclaimModePermanent {
+				_ = makeRealSubtreeWritableRoot(dirRoot, name)
+			}
 			if mode == HistoryReclaimModeTrash {
 				outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, childFull, now)
 				if trashErr != nil {
@@ -1365,11 +1387,12 @@ func (s *Service) executeTaskWorkspacesArchived(
 				return
 			}
 
-			// Query fresh active state BEFORE scanning live mtime so any
-			// concurrent op or file write happening right before mutation is caught.
 			active := s.historyActiveSnapshot()
-			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
 			dirtyWt := countDirtyWorktreesInTask(ctx, taskRoot, taskFullPath, stateDir)
+			// A deliverable may change while Git or the activity provider is
+			// being queried. Check the tree after both, as for cache cleanup.
+			finalActive := s.historyActiveSnapshot()
+			sub := scanRootTreeSafe(ctx, taskRoot, treeScanOptions{Budget: budget})
 			_ = taskRoot.Close()
 
 			if sub.Truncated || sub.Incomplete {
@@ -1379,6 +1402,7 @@ func (s *Service) executeTaskWorkspacesArchived(
 			if now.Sub(sub.ModTime) < threshold ||
 				isWithinGraceWindow(now, sub.ModTime, s.deps.TransientGraceWindow) ||
 				directoryHasAnyActiveLock(taskFullPath) ||
+				finalActive.matchesTask(taskFullPath, taskName, agentKey) ||
 				active.matchesTask(taskFullPath, taskName, agentKey) {
 				res.SkippedActiveItems++
 				res.SkippedItems++
@@ -1386,12 +1410,6 @@ func (s *Service) executeTaskWorkspacesArchived(
 			}
 			if dirtyWt > 0 {
 				res.SkippedDirtyWorktrees += dirtyWt
-				res.SkippedItems++
-				return
-			}
-			// Final fresh active/lock recheck immediately before mutating.
-			if finalActive := s.historyActiveSnapshot(); finalActive.matchesTask(taskFullPath, taskName, agentKey) || directoryHasAnyActiveLock(taskFullPath) {
-				res.SkippedActiveItems++
 				res.SkippedItems++
 				return
 			}
@@ -1465,7 +1483,11 @@ func (s *Service) executeContextViewsReclaimable(
 
 	now := s.deps.Now()
 	budget := newScanBudget(s.deps.MaxScanEntries)
-	snapshotsByHash := s.contextSnapshotsByHash(ctx, stateDir)
+	snapshotsByHash, snapshotErr := s.contextSnapshotsByHash(ctx, stateDir)
+	if snapshotErr != nil {
+		res.Errors = append(res.Errors, "context snapshot unavailable")
+		return res
+	}
 	migratedByAgent := s.readAssistantMigrationTimestamps(stateDir)
 	cvDisplayPath := filepath.Join(stateDir, "context-views")
 
@@ -1741,6 +1763,12 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 			continue
 		}
 
+		current, statErr := pgRoot.Lstat(name)
+		if statErr != nil || isSymlinkOrReparse(current) || !os.SameFile(info, current) {
+			res.SkippedItems++
+			continue
+		}
+		info = current
 		var childBytes int64
 		var childModTime time.Time
 		if info.IsDir() {
@@ -1762,9 +1790,6 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 		}
 
 		if mode == HistoryReclaimModeTrash {
-			if info.IsDir() {
-				_ = makeRealSubtreeWritableRoot(pgRoot, name)
-			}
 			outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, childFull, now)
 			if trashErr != nil {
 				res.SkippedItems++
@@ -1792,9 +1817,11 @@ func (s *Service) reclaimContextViewLegacyPlayground(
 				acted = true
 			}
 		} else {
-			if rmErr := pgRoot.Remove(name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			if rmErr := pgRoot.Remove(name); rmErr != nil {
 				res.SkippedItems++
-				res.Errors = append(res.Errors, rmErr.Error())
+				if !errors.Is(rmErr, fs.ErrNotExist) {
+					res.Errors = append(res.Errors, rmErr.Error())
+				}
 			} else {
 				res.FreedBytes += childBytes
 				acted = true
@@ -1857,6 +1884,10 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 
 	switch {
 	case len(parts) == 3 && parts[1] == "playground" && parts[2] == previousContextDirName:
+		if strings.TrimSpace(snapshotsByHash[hashName].VisibleWorkspacePath) != "" {
+			res.SkippedItems++
+			return
+		}
 		wsRoot, wsExists, wsUnsafe, _ := openRealSubroot(viewRoot, reclaimableCacheParentDefault)
 		if wsUnsafe || !wsExists || wsRoot == nil {
 			return
@@ -1912,7 +1943,9 @@ func (s *Service) reclaimContextViewExplicitArtifact(
 		return
 	}
 
-	_ = makeRealSubtreeWritableRoot(parentRoot, targetName)
+	if mode == HistoryReclaimModePermanent {
+		_ = makeRealSubtreeWritableRoot(parentRoot, targetName)
+	}
 	if mode == HistoryReclaimModeTrash {
 		outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, targetFullPath, now)
 		if trashErr != nil {
@@ -2003,13 +2036,19 @@ func (s *Service) reclaimNestedRealSubdir(
 		return 0, false, true, "", nil
 	}
 
-	// Ensure parent and target directories are writable (read-only projections use 0500).
+	// Only the parent needs to be writable for a rename. It can be a
+	// retained read-only projection, so restore it on success and failure.
 	if parentDir, openErr := cur.Open("."); openErr == nil {
-		_ = parentDir.Chmod(0o700)
-		_ = parentDir.Close()
+		defer func() { _ = parentDir.Close() }()
+		if info, err := parentDir.Stat(); err == nil && info.Mode().Perm()&0o200 == 0 {
+			if parentDir.Chmod(info.Mode().Perm()|0o200) == nil {
+				defer func() { _ = parentDir.Chmod(info.Mode().Perm()) }()
+			}
+		}
 	}
-	_ = makeRealSubtreeWritableRoot(cur, leaf)
-
+	if mode == HistoryReclaimModePermanent {
+		_ = makeRealSubtreeWritableRoot(cur, leaf)
+	}
 	if mode == HistoryReclaimModeTrash {
 		outcome, trashErr := moveToTrashOrQuarantine(ctx, stateDir, s.deps.HomeDirectory, targetFull, now)
 		if trashErr != nil {
@@ -2033,19 +2072,24 @@ func (s *Service) unlinkSharedTaskLinksAfterRemoval(ctx context.Context, removed
 	}
 	res.UnlinkedSymlinks += linkRes.UnlinkedSymlinks
 	res.PrunedLinkRows += linkRes.PrunedRows
+	res.SkippedItems += linkRes.SkippedUnsafe + linkRes.SkippedActive
+	res.SkippedActiveItems += linkRes.SkippedActive
 }
 
-func (s *Service) contextSnapshotsByHash(ctx context.Context, stateDir string) map[string]AgentContextSnapshot {
+func (s *Service) contextSnapshotsByHash(ctx context.Context, stateDir string) (map[string]AgentContextSnapshot, error) {
 	out := make(map[string]AgentContextSnapshot)
 	if s.deps.AgentContexts == nil {
-		return out
+		return out, nil
 	}
 	snaps, err := s.deps.AgentContexts(ctx)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	cvRoot := filepath.Join(filepath.Clean(stateDir), "context-views")
 	for _, snap := range snaps {
+		if key := strings.TrimSpace(snap.ExecutionContextKey); key != "" {
+			out[stableShortAgentHash(key, 32)] = snap
+		}
 		ws := filepath.Clean(strings.TrimSpace(snap.WorkspacePath))
 		if ws == "" {
 			continue
@@ -2059,7 +2103,7 @@ func (s *Service) contextSnapshotsByHash(ctx context.Context, stateDir string) m
 			out[segs[0]] = snap
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) readAssistantMigrationTimestamps(stateDir string) map[string]int64 {
@@ -2191,7 +2235,7 @@ func makeRealSubtreeWritableDepth(parentRoot *os.Root, name string, depth, maxDe
 			}
 			if info.IsDir() {
 				_ = makeRealSubtreeWritableDepth(childRoot, childName, depth+1, maxDepth)
-			} else if info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
+			} else if runtime.GOOS == "windows" && info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
 				if f, fErr := childRoot.Open(childName); fErr == nil {
 					_ = f.Chmod(0o600)
 					_ = f.Close()

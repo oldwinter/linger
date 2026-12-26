@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -384,27 +385,52 @@ func (s *Service) RunRustXNG(ctx context.Context, request Request) (Outcome, boo
 	if guardTenantID == "" {
 		guardTenantID = tenantIDFromContext(ctx)
 	}
+	var guardCheck outboundguard.CheckResult
+	guardRecorded := false
 	if s.outboundGuard != nil {
-		if check := s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget); !check.Allowed {
+		guardCheck = s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget)
+		if !guardCheck.Allowed {
 			return Outcome{}, false, &Failure{
 				Code:       CodeRateLimited,
 				Backend:    RustXNG,
-				RetryAfter: check.RetryAfter,
+				RetryAfter: guardCheck.RetryAfter,
 			}
 		}
+		defer func() {
+			if !guardRecorded && guardCheck.HalfOpenProbe {
+				s.outboundGuard.ReleaseProbe(guardTenantID, guardTarget, guardCheck.Epoch)
+			}
+		}()
 	}
 	outcome, passed, err := s.rustxng.Search(ctx, request)
 	if s.outboundGuard != nil {
 		var failure *Failure
 		switch {
 		case err == nil:
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 200, 0)
+			s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+				StatusCode: http.StatusOK,
+				Epoch:      guardCheck.Epoch,
+				HasEpoch:   true,
+			})
+			guardRecorded = true
+		case errors.Is(err, context.Canceled):
+			// Release any half-open probe via defer without altering bucket state.
 		case errors.As(err, &failure) && failure.Code == CodeRateLimited:
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
+			s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+				StatusCode:  http.StatusTooManyRequests,
+				RetryAfter:  failure.RetryAfter,
+				RateLimited: true,
+				Epoch:       guardCheck.Epoch,
+				HasEpoch:    true,
+			})
+			guardRecorded = true
 		case errors.As(err, &failure) && failure.Code == CodeQuotaExhausted:
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 402, 0)
-		default:
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 503, 0)
+			s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+				StatusCode: http.StatusPaymentRequired,
+				Epoch:      guardCheck.Epoch,
+				HasEpoch:   true,
+			})
+			guardRecorded = true
 		}
 	}
 	return outcome, passed, err
@@ -1017,27 +1043,52 @@ func (s *Service) runSingleBackend(ctx context.Context, ring keyring, b Backend,
 	if guardTenantID == "" {
 		guardTenantID = tenantIDFromContext(ctx)
 	}
+	var guardCheck outboundguard.CheckResult
+	guardRecorded := false
 	if s.outboundGuard != nil {
-		if check := s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget); !check.Allowed {
+		guardCheck = s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget)
+		if !guardCheck.Allowed {
 			return Outcome{}, &Failure{
 				Code:       CodeRateLimited,
 				Backend:    b,
-				RetryAfter: check.RetryAfter,
+				RetryAfter: guardCheck.RetryAfter,
 			}
 		}
+		defer func() {
+			if !guardRecorded && guardCheck.HalfOpenProbe {
+				s.outboundGuard.ReleaseProbe(guardTenantID, guardTarget, guardCheck.Epoch)
+			}
+		}()
 	}
 	ctx = providerContext(ctx, request.Command)
 	outcome, observed, err := s.providers.run(ctx, b, ring[b].key, request)
 	var failure *Failure
 	if s.outboundGuard != nil {
 		if err == nil {
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 200, 0)
-		} else if errors.As(err, &failure) {
+			s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+				StatusCode: http.StatusOK,
+				Epoch:      guardCheck.Epoch,
+				HasEpoch:   true,
+			})
+			guardRecorded = true
+		} else if !errors.Is(err, context.Canceled) && errors.As(err, &failure) {
 			switch failure.Code {
 			case CodeRateLimited:
-				s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
+				s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+					StatusCode:  http.StatusTooManyRequests,
+					RetryAfter:  failure.RetryAfter,
+					RateLimited: true,
+					Epoch:       guardCheck.Epoch,
+					HasEpoch:    true,
+				})
+				guardRecorded = true
 			case CodeQuotaExhausted:
-				s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 402, 0)
+				s.outboundGuard.Record(guardTenantID, guardTarget, outboundguard.Outcome{
+					StatusCode: http.StatusPaymentRequired,
+					Epoch:      guardCheck.Epoch,
+					HasEpoch:   true,
+				})
+				guardRecorded = true
 			}
 		}
 	}

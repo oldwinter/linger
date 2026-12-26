@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
@@ -378,6 +379,101 @@ func TestTrackingItemsScheduledInstruction(t *testing.T) {
 	}
 	if !strings.Contains(body, item.ID) || !strings.HasSuffix(body, instruction) {
 		t.Fatalf("scheduled Routine lost its item or instruction (%d bytes)", len(body))
+	}
+}
+
+func TestTrackingItemsLongScheduledInstruction(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, pool := newConnectedAnotherMeEnv(t, nil, skipping(app.JobQueue, app.SkillPackageProbe))
+	ctx := t.Context()
+	owner := reminder.TrackingOwner{TenantID: acmeTenant, ActorID: "actor_acme_alice"}
+	room := anotherMeRoomID(t, pool, owner.ActorID)
+	var management string
+	if err := pool.QueryRow(ctx, "SELECT agent_management_id FROM agent_registrations WHERE actor_id=$1", anotherMeActorID(t, env, acmeTenant, owner.ActorID)).Scan(&management); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := agentcredential.New(pool).IssueManaged(ctx, management, "Routine length")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := reminder.NewTrackingService(pool).Apply(ctx, owner, reminder.TrackingChanges{Create: []reminder.TrackingCreate{{
+		TrackingFields: reminder.TrackingFields{Kind: "question", Content: "Status", SourceRef: "message:status", SourceDate: "2026-10-23", SourceTimezone: "UTC"},
+		IdempotencyKey: "status",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := items.Items[0].ID
+	for i, size := range []int{50_001, 100, 19_257, 20_001, 50_000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			instruction := strings.Repeat("é", size-1) + "z"
+			status, body := postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/routines", map[string]any{
+				"invocation_id": routineInvocation(fmt.Sprintf("%02d", i)), "name": "Status", "instruction": instruction,
+				"mention_actor_id": "self", "tracking_item_id": item, "tracking_purpose": "check",
+				"schedule": map[string]any{"kind": "once", "run_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "timezone": "UTC"},
+			})
+			if size > 50_000 {
+				if status != http.StatusBadRequest || !strings.Contains(string(body), "invalid_request") || countRows(t, env, "SELECT count(*) FROM room_reminders WHERE tracking_item_id=$1", item) != 0 {
+					t.Fatalf("oversized instruction: HTTP %d", status)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Fatalf("create: HTTP %d %s", status, body)
+			}
+			type response struct {
+				Routine struct {
+					ID, Instruction string
+					Revision        int64
+				}
+			}
+			var created response
+			decode(t, body, &created)
+			id := created.Routine.ID
+			if id == "" || created.Routine.Instruction != instruction {
+				t.Fatal("lost instruction at creation")
+			}
+			fireDueRoutine(t, env, id)
+			var wake, queued string
+			if err := pool.QueryRow(ctx, "SELECT id, fired_routine_instruction FROM proactive_pending_wakes WHERE fired_routine_id=$1 AND tracking_item_id=$2 AND length(body)<=20000", id, item).Scan(&wake, &queued); err != nil || queued != instruction {
+				t.Fatalf("queued instruction: %v", err)
+			}
+			status, body = postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/routines/get", map[string]any{"routine_id": id})
+			var current response
+			decode(t, body, &current)
+			if status != http.StatusOK || current.Routine.Instruction != instruction {
+				t.Fatalf("read after fire: HTTP %d", status)
+			}
+			if size == 20_001 {
+				// A later edit must not replace this occurrence's snapshot.
+				status, body = postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/routines/updates", map[string]any{
+					"invocation_id": routineInvocation("10"), "routine_id": id, "expected_revision": current.Routine.Revision, "instruction": "New task",
+				})
+				if status != http.StatusOK || !strings.Contains(string(body), "New task") {
+					t.Fatalf("edit after fire: HTTP %d", status)
+				}
+			}
+			if wait, err := reminder.Deliver(ctx, pool, wake, time.Now().Add(reminder.Window+time.Minute), reminder.Window); err != nil || wait != 0 {
+				t.Fatalf("delivery: %s %v", wait, err)
+			}
+			var message, saved string
+			if err := pool.QueryRow(ctx, "SELECT body, fired_routine_instruction FROM messages WHERE fired_routine_id=$1", id).Scan(&message, &saved); err != nil || saved != instruction || !strings.Contains(message, item) {
+				t.Fatalf("delivered instruction: %v", err)
+			}
+			if size < 50_000 {
+				if !strings.HasSuffix(message, instruction) || strings.Contains(message, "teamhub automation show") {
+					t.Fatal("expected the full instruction inline")
+				}
+				return
+			}
+			// At the Message limit even the mention cannot fit alongside the
+			// instruction. Verify the lookup shown to the Agent after the fire.
+			if !strings.Contains(message, "teamhub automation show "+id+" --json") ||
+				!strings.Contains(message, "50000 characters") ||
+				!strings.Contains(message, fmt.Sprintf("revision %d.", current.Routine.Revision)) {
+				t.Fatal("missing or stale instruction reference")
+			}
+		})
 	}
 }
 

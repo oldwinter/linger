@@ -513,14 +513,21 @@ func TestPiAnswersTheManagedExtensionsReview(t *testing.T) {
 			if asked := len(requester.asked); asked != map[bool]int{true: 1}[c.reviewer] {
 				t.Fatalf("reviews asked = %d", asked)
 			}
-			data, _ := os.ReadFile(dialogs)
+			data, err := os.ReadFile(dialogs)
+			if err != nil {
+				t.Fatal(err)
+			}
 			answers := map[string]map[string]any{}
 			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 				var answer map[string]any
 				if json.Unmarshal([]byte(line), &answer) != nil {
 					t.Fatalf("answer %q", line)
 				}
-				answers[answer["id"].(string)] = answer
+				id, ok := answer["id"].(string)
+				if !ok || id == "" || answers[id] != nil {
+					t.Fatalf("missing or duplicate dialog ID in %q", line)
+				}
+				answers[id] = answer
 			}
 			if len(answers) != 2 || answers["ui-other"]["cancelled"] != true {
 				t.Fatalf("answers = %v", answers)

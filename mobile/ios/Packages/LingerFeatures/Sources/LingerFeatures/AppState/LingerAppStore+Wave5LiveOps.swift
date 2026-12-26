@@ -35,15 +35,27 @@ extension LingerAppStore {
     }
 
     public var liveOverviewSnapshot: LiveOverviewSnapshot {
-        LiveOverviewEngine.project(scope: viewerLiveScope, filters: liveFilterState)
+        LiveOverviewEngine.project(
+            scope: viewerLiveScope,
+            filters: liveFilterState,
+            includeTerminals: layoutPolicy.showTerminals
+        )
     }
 
     public var liveUnfilteredOverviewCount: Int {
-        LiveOverviewEngine.project(scope: viewerLiveScope, filters: LiveOpsFilterState()).totalVisibleCount
+        LiveOverviewEngine.project(
+            scope: viewerLiveScope,
+            filters: LiveOpsFilterState(),
+            includeTerminals: layoutPolicy.showTerminals
+        ).totalVisibleCount
     }
 
     public var liveAvailableRooms: [LiveFilterFacetOption] {
-        LiveOverviewEngine.availableRooms(scope: viewerLiveScope, roomNames: liveRoomNamesMap)
+        LiveOverviewEngine.availableRooms(
+            scope: viewerLiveScope,
+            roomNames: liveRoomNamesMap,
+            includeTerminals: layoutPolicy.showTerminals
+        )
     }
 
     public var liveAvailableAssistants: [LiveFilterFacetOption] {
@@ -52,7 +64,12 @@ extension LingerAppStore {
 
     public var liveNeedsYouCount: Int {
         // The core aggregate includes other owners and has no actor metadata.
-        LiveRunsOrdering.needsYouCount(viewerLiveScope, blockedTerminalCount: core.blockedTerminalCount)
+        let showTerminals = layoutPolicy.showTerminals
+        return LiveRunsOrdering.needsYouCount(
+            viewerLiveScope,
+            blockedTerminalCount: showTerminals ? core.blockedTerminalCount : 0,
+            includeTerminals: showTerminals
+        )
     }
 
     public var liveRunsBadgeCount: Int {

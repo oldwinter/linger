@@ -12,7 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
@@ -473,9 +474,10 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     );
 
     // Dragging a non-running managed task leaves Todo & Waiting rails quiet while showing quick resolve bar.
-    const managedCard = screen.getByRole("link", {
-      name: /Failed managed task/,
-    });
+    const managedCard = document.querySelector<HTMLAnchorElement>(
+      'a[data-work-item-id="wi-managed-failed"]',
+    )!;
+    expect(managedCard).not.toBeNull();
     const managedDT = {
       dropEffect: "none",
       effectAllowed: "none",
@@ -491,9 +493,10 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     fireEvent.dragEnd(managedCard);
 
     // Dragging a manual issue highlights collapsed Waiting rail and drops cleanly.
-    const manualCard = screen.getByRole("link", {
-      name: /Manual in-progress issue/,
-    });
+    const manualCard = document.querySelector<HTMLAnchorElement>(
+      'a[data-work-item-id="wi-manual"]',
+    )!;
+    expect(manualCard).not.toBeNull();
     const manualDT = {
       dropEffect: "none",
       effectAllowed: "none",
@@ -603,7 +606,10 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       }),
     ];
 
-    renderDashboard(runtime, "/t/tenant-northstar/dashboard?state=waiting");
+    const first = renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard?state=waiting",
+    );
     expect(await screen.findByText("Waiting via URL")).toBeVisible();
     expect(screen.queryByText("Open issue")).toBeNull();
     const clearStatusChip = screen.getByRole("button", {
@@ -612,6 +618,68 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     expect(clearStatusChip).toBeVisible();
     fireEvent.click(clearStatusChip);
     expect(await screen.findByText("Open issue")).toBeVisible();
+    first.unmount();
+
+    // Drawer open switches List table to compactForDrawer mode (no forced 960px min-width).
+    const drawerRender = renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard/wi-state-wait",
+    );
+    const table = await screen.findByRole("table", { name: "Work Items list" });
+    expect(table).not.toHaveClass("lg:min-w-[960px]");
+    expect(
+      within(table).getByRole("columnheader", { name: "Origin Room" }),
+    ).toHaveClass("hidden", "2xl:table-cell");
+    expect(
+      within(table).getByRole("columnheader", { name: "Agent execution" }),
+    ).toHaveClass("hidden", "2xl:table-cell");
+    expect(within(table).queryByText("What happened")).toBeNull();
+
+    // Verify zh-CN renders disambiguated Active tab label cleanly.
+    await setLanguage("zh-CN");
+    expect(
+      screen.getByRole("tab", {
+        name: new RegExp(`^${zhCN.workItemsView.scopeActive}`),
+      }),
+    ).toBeVisible();
+    drawerRender.unmount();
+    resetLanguageForTest();
+
+    // Collapsing a populated Closed column reclaims horizontal width as a 48px rail.
+    const closedItem = makeItem(human, {
+      id: "wi-closed-reclaim",
+      resolution: "not_planned",
+      state: "resolved",
+      title: "Retired experiment",
+    });
+    runtime.seed.workItems = [
+      makeItem(human, {
+        id: "wi-done-reclaim",
+        resolution: "completed",
+        state: "resolved",
+        title: "Shipped release",
+      }),
+      closedItem,
+    ];
+    renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard?tab=completed&view=board",
+    );
+    await screen.findByText("Retired experiment");
+    const completedGrid = document.querySelector<HTMLElement>(
+      ".work-items-board-grid",
+    );
+    expect(completedGrid?.style.getPropertyValue("--board-cols")).toBe(
+      "minmax(300px, 1fr) minmax(300px, 1fr)",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Collapse closed" }));
+    expect(completedGrid?.style.getPropertyValue("--board-cols")).toBe(
+      "minmax(300px, 1fr) 48px",
+    );
+    expect(screen.getByRole("region", { name: "Closed" })).toHaveAttribute(
+      "data-collapsed-rail",
+      "true",
+    );
   });
 
   it("renders hierarchy and deliverables in detail drawer and handles WORK_ITEM_HAS_OPEN_WORK on edit save and board drag-to-done", async () => {
@@ -754,8 +822,12 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       runtime,
       "/t/tenant-northstar/dashboard?tab=all&view=board",
     );
-    const card = await screen.findByRole("link", {
-      name: /Guarded dashboard item/,
+    const card = await waitFor(() => {
+      const next = document.querySelector<HTMLAnchorElement>(
+        'a[data-work-item-id="wi-guard-main"]',
+      );
+      if (!next) throw new Error("Guarded dashboard card not found");
+      return next;
     });
     const dt = {
       dropEffect: "none",

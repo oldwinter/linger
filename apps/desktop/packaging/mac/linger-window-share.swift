@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
 //   {"activity": {"window_id": 12345, "task_id": "linger-abc", "kind": "click", "nx": 0.5, "ny": 0.5, "sx": 900, "sy": 600}}
 //   {"paused": true}
 //   {"pip_visible": true}
+//   {"pip_policy": {"auto_show": true, "always_on_top": true, "hide_in_fullscreen": false, "content_protection": true, "locked": false, "privacy_veil": false, "privacy_reason": "", "airgap_paused": false, "avoid_rect": {"x": 1000, "y": 500, "width": 380, "height": 250}}}
 //   {"stop": 12345}
 //   {"stop_task": "linger-abc"}
 //   {"stop_app": {"pid": 420, "bundle_id": "com.apple.Notes"}}
@@ -30,6 +31,7 @@ import UniformTypeIdentifiers
 //   {"stopped": 12345, "pid": 420, "bundle_id": "com.apple.Notes"}
 //   {"pause_toggled": true, "paused": true, "window_id": 12345, "pid": 420}
 //   {"window_activated_by_user": 12345, "pid": 420}
+//   {"pip_bounds": {"visible": true, "x": 1100, "y": 650, "width": 340, "height": 226, "corner": 3}}
 //
 // Holding an SCStream per controlled window displays macOS's native multi-window
 // ScreenCaptureKit indicator logo, popover previews, and native "Stop Sharing"
@@ -156,6 +158,19 @@ private final class WindowShareManager: @unchecked Sendable {
             controller.onStopRequested = { [weak self] wid, pid, bundleID in
                 self?.stopByUser(windowID: wid, fallbackPID: pid, fallbackBundleID: bundleID)
             }
+            controller.onBoundsChanged = { visible, rect, corner in
+                var boundsPayload: [String: Any] = [
+                    "visible": visible,
+                    "corner": corner,
+                ]
+                if visible, rect.width > 0, rect.height > 0 {
+                    boundsPayload["x"] = Int(rect.origin.x.rounded())
+                    boundsPayload["y"] = Int(rect.origin.y.rounded())
+                    boundsPayload["width"] = Int(rect.width.rounded())
+                    boundsPayload["height"] = Int(rect.height.rounded())
+                }
+                emitJSON(["pip_bounds": boundsPayload])
+            }
         } else {
             self.pipController = nil
         }
@@ -201,6 +216,45 @@ private final class WindowShareManager: @unchecked Sendable {
 
     func setPiPVisible(_ visible: Bool) {
         pipController?.setVisible(visible)
+    }
+
+    func applyPiPPolicy(_ raw: [String: Any]) {
+        var policy = FloatingPIPPolicy()
+        if let autoShow = raw["auto_show"] as? Bool {
+            policy.autoShow = autoShow
+        }
+        if let alwaysOnTop = raw["always_on_top"] as? Bool {
+            policy.alwaysOnTop = alwaysOnTop
+        }
+        if let hideInFullscreen = raw["hide_in_fullscreen"] as? Bool {
+            policy.hideInFullscreen = hideInFullscreen
+        }
+        if let contentProtection = raw["content_protection"] as? Bool {
+            policy.contentProtection = contentProtection
+        }
+        if let locked = raw["locked"] as? Bool {
+            policy.locked = locked
+        }
+        if let privacyVeil = raw["privacy_veil"] as? Bool {
+            policy.privacyVeil = privacyVeil
+        }
+        if let privacyReason = raw["privacy_reason"] as? String {
+            policy.privacyReason = privacyReason
+        }
+        if let airgapPaused = raw["airgap_paused"] as? Bool {
+            policy.airgapPaused = airgapPaused
+        }
+        if let avoid = raw["avoid_rect"] as? [String: Any],
+           let ax = (avoid["x"] as? NSNumber)?.doubleValue,
+           let ay = (avoid["y"] as? NSNumber)?.doubleValue,
+           let aw = (avoid["width"] as? NSNumber)?.doubleValue,
+           let ah = (avoid["height"] as? NSNumber)?.doubleValue,
+           ax.isFinite, ay.isFinite, aw.isFinite, ah.isFinite, aw > 0, ah > 0 {
+            policy.avoidRectCG = CGRect(x: ax, y: ay, width: aw, height: ah)
+        } else {
+            policy.avoidRectCG = nil
+        }
+        pipController?.applyPolicy(policy)
     }
 
     private func updateFrameRates(activeWindowID: UInt32, visible: Bool) {
@@ -1514,7 +1568,9 @@ private func backgroundAXPress(
         return ["status": "ineligible", "reason": "window_not_found"]
     }
 
-    // Walk native AX descendants of targetWindow, skipping AXWebArea and AXMenuBar.
+    // Walk native AX descendants of targetWindow, skipping AXWebArea, AXMenuBar,
+    // and deep file-list containers (AXOutline/AXBrowser/AXTable/AXList) so
+    // Save/Open sheet buttons (e.g. OKButton) are reached before maxNodes.
     var queue: [AXUIElement] = [rootWin]
     var head = 0
     var visited = 0
@@ -1530,7 +1586,7 @@ private func backgroundAXPress(
         visited += 1
         AXUIElementSetMessagingTimeout(el, t)
         let elRole = axStringAttr(el, kAXRoleAttribute as CFString)
-        if elRole == "AXWebArea" || elRole == "AXMenuBar" {
+        if elRole == "AXWebArea" || elRole == "AXMenuBar" || elRole == "AXOutline" || elRole == "AXBrowser" || elRole == "AXTable" || elRole == "AXList" {
             continue
         }
         if elRole == role {
@@ -3756,6 +3812,75 @@ private func extractMacCGQueryRequestID(_ object: [String: Any]) -> Any? {
     return nil
 }
 
+private func pasteboardChangeCount() -> Int {
+    NSPasteboard.general.changeCount
+}
+
+private func pasteboardSaveAndSet(_ text: String) -> [String: Any] {
+    let pb = NSPasteboard.general
+    var saved: [[String: Data]] = []
+    if let items = pb.pasteboardItems {
+        saved.reserveCapacity(items.count)
+        for item in items {
+            var kept: [String: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    kept[type.rawValue] = data
+                }
+            }
+            saved.append(kept)
+        }
+    }
+    guard let archivedData = try? PropertyListSerialization.data(
+        fromPropertyList: saved,
+        format: .binary,
+        options: 0
+    ) else {
+        return ["ok": false, "error": "archive_failed"]
+    }
+    let archiveBase64 = archivedData.base64EncodedString()
+    // Stay well under Go's 4 MiB JSON-line scanner cap; leave clipboard
+    // untouched so caller can safely fall back without losing user data.
+    if archiveBase64.utf8.count > 2 * 1024 * 1024 {
+        return ["ok": false, "error": "archive_too_large"]
+    }
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+    return [
+        "ok": true,
+        "change_count": pb.changeCount,
+        "archive": archiveBase64,
+    ]
+}
+
+private func pasteboardRestore(expectedCount: Int, archiveBase64: String) -> [String: Any] {
+    let pb = NSPasteboard.general
+    if pb.changeCount != expectedCount {
+        return ["status": "changed"]
+    }
+    guard let data = Data(base64Encoded: archiveBase64, options: .ignoreUnknownCharacters),
+          let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+          let saved = raw as? [[String: Data]] else {
+        return ["status": "invalid_archive"]
+    }
+    var items: [NSPasteboardItem] = []
+    items.reserveCapacity(saved.count)
+    for kept in saved {
+        let item = NSPasteboardItem()
+        for (typeRaw, bytes) in kept {
+            item.setData(bytes, forType: NSPasteboard.PasteboardType(typeRaw))
+        }
+        items.append(item)
+    }
+    pb.clearContents()
+    if !items.isEmpty {
+        pb.writeObjects(items)
+    }
+    return ["status": "restored"]
+}
+
 private func runMacCGQueryDaemon(
     customOpHandler: ((String, Any, [String: Any]) -> [String: Any]?)? = nil
 ) {
@@ -3916,6 +4041,27 @@ private func runMacCGQueryDaemon(
                         state: pointState
                     )
                 )
+            case "pasteboard_change_count":
+                emitMacCGQueryJSON([
+                    "id": reqID,
+                    "ok": true,
+                    "result": pasteboardChangeCount(),
+                ])
+            case "pasteboard_save_set":
+                let text = (object["text"] as? String) ?? ""
+                emitMacCGQueryJSON([
+                    "id": reqID,
+                    "ok": true,
+                    "result": pasteboardSaveAndSet(text),
+                ])
+            case "pasteboard_restore":
+                let expectedCount = (object["expected_count"] as? NSNumber)?.intValue ?? -1
+                let archive = (object["archive"] as? String) ?? ""
+                emitMacCGQueryJSON([
+                    "id": reqID,
+                    "ok": true,
+                    "result": pasteboardRestore(expectedCount: expectedCount, archiveBase64: archive),
+                ])
             default:
                 if let customReply = customOpHandler?(op, reqID, object) {
                     emitMacCGQueryJSON(customReply)
@@ -4127,6 +4273,8 @@ enum LingerWindowShareMain {
                         manager.setPaused(paused)
                     } else if let visible = object["pip_visible"] as? Bool {
                         manager.setPiPVisible(visible)
+                    } else if let policyObj = object["pip_policy"] as? [String: Any] {
+                        manager.applyPiPPolicy(policyObj)
                     } else if let taskID = object["stop_task"] as? String {
                         manager.stopTask(taskID)
                     } else if let raw = object["stop"] as? NSNumber {

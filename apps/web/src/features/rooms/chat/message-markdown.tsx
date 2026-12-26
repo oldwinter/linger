@@ -81,6 +81,11 @@ const InlineMermaidBlock = lazy(async () => ({
   default: (await import("./inline-mermaid-block")).InlineMermaidBlock,
 }));
 
+const InlineInfographicBlock = lazy(async () => ({
+  default: (await import("./infographic-lingerx/inline-infographic-block"))
+    .InlineInfographicBlock,
+}));
+
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
 const VAULT_CITE_PREFIX = "[vault:" + "lvlt_";
@@ -310,6 +315,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     mentionsByUrl,
     documentsByUrl,
     skillsByUrl,
+    streaming: Boolean(streaming),
     quote:
       source && authorKind === "agent" && !streaming
         ? mapQuoteLines(source, body, renderedMarkdown, quoteSourceStart)
@@ -395,11 +401,13 @@ const MarkdownLinksContext = createContext<{
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
   skillsByUrl: ReadonlyMap<string, SkillToken>;
+  streaming?: boolean;
 }>({
   authorKind: "human",
   mentionsByUrl: new Map(),
   documentsByUrl: new Map(),
   skillsByUrl: new Map(),
+  streaming: false,
 });
 
 // Renderer identities must stay stable: ReactMarkdown uses them as element
@@ -1179,6 +1187,7 @@ function MarkdownCodeBlock({
 }) {
   const preRef = useRef<HTMLPreElement>(null);
   const mountedRef = useRef(true);
+  const { streaming } = useContext(MarkdownLinksContext);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -1214,14 +1223,18 @@ function MarkdownCodeBlock({
     [collapsed, lines, normalizedCode],
   );
   const isMermaid = language === "mermaid";
+  const isInfographic = language === "infographic";
   const quoteAction = (
     <BlockQuoteButton
-      kind={isMermaid ? "diagram" : "code"}
+      kind={isMermaid || isInfographic ? "diagram" : "code"}
       position={position}
     />
   );
   const canHighlight = Boolean(
-    !isMermaid && language && HIGHLIGHT_LANGUAGE_PATTERN.test(language),
+    !isMermaid &&
+    !isInfographic &&
+    language &&
+    HIGHLIGHT_LANGUAGE_PATTERN.test(language),
   );
 
   useEffect(() => {
@@ -1417,6 +1430,22 @@ function MarkdownCodeBlock({
           copyLabel={copyLabel}
           lineCount={lineCount}
           onCopy={copyCode}
+        />
+      </Suspense>
+    );
+  }
+
+  if (isInfographic) {
+    return (
+      <Suspense fallback={codeBlockElement}>
+        <InlineInfographicBlock
+          code={normalizedCode}
+          copied={copied}
+          copyLabel={copyLabel}
+          lineCount={lineCount}
+          onCopy={copyCode}
+          quoteAction={quoteAction}
+          streaming={Boolean(streaming)}
         />
       </Suspense>
     );

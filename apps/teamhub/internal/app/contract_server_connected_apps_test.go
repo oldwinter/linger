@@ -76,6 +76,107 @@ func TestConnectedAppsErrorsCarryTheirIssues(t *testing.T) {
 	}
 }
 
+func TestConnectedAppsErrorsMapOutboundCircuitOpenTo429WithRetryAfter(t *testing.T) {
+	t.Run("explicit retry_after rounds up and preserves structured code and issues", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		issue := agentconnectedapps.Issue{
+			Path:    "outbound_guard",
+			Code:    "outbound_circuit_open",
+			Message: "Outbound calls to connector:github:search are temporarily paused; retry after 31s",
+		}
+		(&App{}).writeAgentConnectedAppsError(c, "execute_app_tool", &agentconnectedapps.Error{
+			Code:       "outbound_circuit_open",
+			Message:    issue.Message,
+			Retryable:  true,
+			RetryAfter: 30200 * time.Millisecond,
+			Issues:     []agentconnectedapps.Issue{issue},
+		})
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("status=%d want 429 body=%s", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("Retry-After"); got != "31" {
+			t.Fatalf("Retry-After=%q want 31", got)
+		}
+		if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control=%q want no-store", got)
+		}
+		var envelope struct {
+			Error struct {
+				Code      string              `json:"code"`
+				Message   string              `json:"message"`
+				RequestID string              `json:"request_id"`
+				Issues    []map[string]string `json:"issues"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		if envelope.Error.Code != "outbound_circuit_open" || envelope.Error.RequestID == "" {
+			t.Fatalf("unexpected error envelope: %+v", envelope.Error)
+		}
+		wantIssues := []map[string]string{{"path": issue.Path, "code": issue.Code, "message": issue.Message}}
+		if !reflect.DeepEqual(envelope.Error.Issues, wantIssues) {
+			t.Fatalf("issues=%+v want %+v", envelope.Error.Issues, wantIssues)
+		}
+	})
+
+	t.Run("zero retry_after enforces minimum 1s and fallback message", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		(&App{}).writeAgentConnectedAppsError(c, "execute_app_tool", &agentconnectedapps.Error{
+			Code: "outbound_circuit_open",
+		})
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("status=%d want 429 body=%s", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("Retry-After=%q want 1", got)
+		}
+		if !strings.Contains(recorder.Body.String(), `"code":"outbound_circuit_open"`) ||
+			!strings.Contains(recorder.Body.String(), "circuit breaker") {
+			t.Fatalf("unexpected fallback body: %s", recorder.Body.String())
+		}
+	})
+
+	t.Run("provider_rate_limited emits Retry-After when duration is present", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		(&App{}).writeAgentConnectedAppsError(c, "execute_app_tool", &agentconnectedapps.Error{
+			Code:       "provider_rate_limited",
+			Message:    "The connected app provider rate limited this request",
+			Retryable:  true,
+			RetryAfter: 12 * time.Second,
+		})
+		if recorder.Code != http.StatusTooManyRequests || recorder.Header().Get("Retry-After") != "12" {
+			t.Fatalf("status=%d Retry-After=%q want 429 and 12", recorder.Code, recorder.Header().Get("Retry-After"))
+		}
+	})
+
+	t.Run("other mapped codes keep existing status codes", func(t *testing.T) {
+		for _, tc := range []struct {
+			code       string
+			wantStatus int
+		}{
+			{"invalid_input", http.StatusBadRequest},
+			{"connection_not_found", http.StatusNotFound},
+			{"tool_execution_failed", http.StatusConflict},
+			{"provider_unavailable", http.StatusServiceUnavailable},
+			{"unexpected_unknown_code", http.StatusInternalServerError},
+		} {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			(&App{}).writeAgentConnectedAppsError(c, "execute_app_tool", &agentconnectedapps.Error{
+				Code:    tc.code,
+				Message: "test message",
+			})
+			if recorder.Code != tc.wantStatus {
+				t.Errorf("code=%q status=%d want %d", tc.code, recorder.Code, tc.wantStatus)
+			}
+		}
+	})
+}
+
 // Older macOS XProtect definitions match Mach-O binaries against MACOS.PIRRIT.TWEN
 // when 3 of 5 signature strings are present. Because teamhub and migrate already
 // contain two unrelated matches (from transcript_version_id and agent_id), all

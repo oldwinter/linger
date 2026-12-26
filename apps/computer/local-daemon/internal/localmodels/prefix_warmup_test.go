@@ -1577,6 +1577,10 @@ func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
 	})
 	defer lib.Close()
 
+	// An early test failure must release G1 before Close waits for its exit.
+	unblockG1 := sync.OnceFunc(func() { close(releaseG1) })
+	defer unblockG1()
+
 	snapFor := func(ctxTokens uint64) *wire.LocalModelsSnapshot {
 		return &wire.LocalModelsSnapshot{
 			Available:   true,
@@ -1624,7 +1628,7 @@ func TestPrefixWarmupSerializesSupersededGoroutines(t *testing.T) {
 	}
 
 	// Release G1; G3 must only enter after G1 has completely exited WarmupPrefix.
-	close(releaseG1)
+	unblockG1()
 	select {
 	case <-g3Entered:
 	case <-time.After(3 * time.Second):

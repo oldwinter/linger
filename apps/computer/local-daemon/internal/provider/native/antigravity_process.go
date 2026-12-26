@@ -80,9 +80,8 @@ type acpProcess struct {
 	defaultEffort     string
 	offeredModels     []string
 	offeredModelPairs []string
-	offeredEfforts    []string
+	effort            antigravityEffortSelector
 	appliedModel      string
-	appliedEffort     string
 	explicitModelSet  bool
 	explicitEffortSet bool
 }

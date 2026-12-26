@@ -784,6 +784,60 @@ describe("N2 Pillar 2: LIFO Reopen Flow, Skip-Deleted Cascade, Overflow Menu, âŒ
     return { queryClient, runtime, ...rendered };
   }
 
+  it("keeps a newer closure above an earlier reopen when its request fails", async () => {
+    const scope = {
+      accountId: ACCOUNT_A,
+      parentRoomId: PARENT_ROOM_1,
+      tenantId: TENANT_1,
+    };
+    const runtime = createTestTeamHubRuntime();
+    let fail!: (error: Error) => void;
+    runtime.client.api.PATCH = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    ) as typeof runtime.client.api.PATCH;
+    pushClosedSideChat(scope, { sideChatId: "a", title: "A" });
+    const result = reopenNextClosedSideChat({
+      client: runtime.client,
+      scope,
+      queryClient: new QueryClient(),
+    });
+    pushClosedSideChat(scope, { sideChatId: "b", title: "B" });
+    fail(new Error("Offline"));
+    expect((await result).status).toBe("failed");
+    expect(
+      getClosedSideChatStack(scope).map((item) => item.sideChatId),
+    ).toEqual(["b", "a"]);
+  });
+
+  it("blocks the reopen shortcut while a close request is running", async () => {
+    const scope = {
+      accountId: ACCOUNT_A,
+      parentRoomId: PARENT_ROOM_1,
+      tenantId: TENANT_1,
+    };
+    pushClosedSideChat(scope, { sideChatId: "c", title: "C" });
+    const { runtime } = renderSideChatHarness();
+    runtime.client.api.PATCH = vi.fn(
+      () => new Promise(() => {}),
+    ) as typeof runtime.client.api.PATCH;
+    fireEvent.click(await screen.findByTestId("side-chat-tab-close-sc-a"));
+    await waitFor(() =>
+      expect(runtime.client.api.PATCH).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("side-chat-tab-close-sc-b")).toBeDisabled(),
+    );
+    fireEvent.keyDown(window, {
+      key: "T",
+      code: "KeyT",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(runtime.client.api.PATCH).toHaveBeenCalledTimes(1);
+  });
   it("closes A then B and restores B then A in exact LIFO order via overflow menu and Alt+Shift+T", async () => {
     const patchLog: Array<{ sideChatId: string; archived?: boolean }> = [];
     renderSideChatHarness({

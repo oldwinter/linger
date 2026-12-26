@@ -76,7 +76,6 @@ import type {
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
   TeamHubMessageSegment,
-  TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import { resolvePointChatTextBlock } from "@/features/teamhub/point-chat-envelope";
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
@@ -156,7 +155,8 @@ import { usePrefersReducedMotion } from "../use-prefers-reduced-motion";
 import { settledCardNotice } from "../cards/settled-card-notice";
 import { SettledCardNotice } from "./decision-answer-receipt-bubble";
 import { SettledCardReceipt } from "../cards/card-receipt";
-import type { PendingMessageFailure } from "./pending-message-failure";
+import { canRestoreFailedDraft } from "./pending-message-failure";
+import type { PendingRoomMessage } from "./pending-room-message";
 import { ReplyContext } from "./reply-context";
 import {
   canQuoteBlocks,
@@ -188,39 +188,11 @@ import {
   SuspendedMessageReactionBar as MessageReactionBar,
 } from "./message-row-lazy";
 
+export type { PendingRoomMessage } from "./pending-room-message";
+
 const SENDING_NOTICE_DELAY_MS = 1000;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 const EMPTY_DOCUMENT_IDS: ReadonlySet<string> = new Set();
-
-export interface PendingRoomMessage {
-  attachments: Array<{
-    clientId: string;
-    error?: string;
-    file: File;
-    filename: string;
-    progress: number;
-    sizeBytes: number;
-    status: "failed" | "ready" | "staging";
-  }>;
-  body: string;
-  contextMessages: TeamHubMessage[];
-  contextDocumentVersionIds?: readonly string[];
-  documentReferences?: readonly unknown[];
-  skillReferences?: readonly unknown[];
-  clientId: string;
-  // Epoch milliseconds of the first send; retries keep it.
-  createdAt: number;
-  // TeamHub's own words for a refusal, or the sentence an older client stored.
-  error?: string;
-  // The person stopped this send. Coming back does not try it again.
-  heldByPerson?: true;
-  // Why this client could not finish the send; worded when it is shown.
-  failure?: PendingMessageFailure;
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  status: "failed" | "sending" | "unknown";
-  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-}
 
 interface MessageRowProps {
   actorDisplayNames: Readonly<Record<string, string>>;
@@ -1979,11 +1951,8 @@ export function PendingMessageRow({
     ? message.mentions.filter(Boolean)
     : EMPTY_MESSAGE_MENTIONS;
   const canRestore =
-    message.status === "failed" &&
+    canRestoreFailedDraft(message) &&
     !attachments.length &&
-    !message.contextDocumentVersionIds?.length &&
-    !message.documentReferences?.length &&
-    !message.skillReferences?.length &&
     contextMessages.length <= 1;
   const uncertain = t(composerMessages.deliveryUnconfirmed);
   const actionHint =
