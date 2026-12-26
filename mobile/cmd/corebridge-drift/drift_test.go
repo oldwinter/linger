@@ -350,6 +350,22 @@ func TestNegativeUnknownKotlinAction(t *testing.T) {
 	assertViolationContains(t, root, `kotlin/actions: unknown CoreBridge action "rooms.deletedAction"`)
 }
 
+func TestNegativeMalformedKotlinDispatchLiteral(t *testing.T) {
+	for _, call := range []string{
+		`CoreBridge.dispatch("rooms-sendMessage", null)`,
+		`CoreBridge.dispatch(type = "rooms-sendMessage", payload = null)`,
+		`CoreBridge.dispatch(visit, "rooms-sendMessage", null)`,
+	} {
+		t.Run(call, func(t *testing.T) {
+			root := writeSyntheticRepo(t)
+			mutateFile(t, root,
+				"mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/CoreBridge.kt",
+				`CoreBridge.dispatch("rooms.sendMessage", null)`, call)
+			assertViolationContains(t, root, `kotlin/actions: unknown CoreBridge action "rooms-sendMessage"`)
+		})
+	}
+}
+
 func TestNegativeMissingHostOpInSwiftAndKotlin(t *testing.T) {
 	root := writeSyntheticRepo(t)
 	mutateFile(t, root,

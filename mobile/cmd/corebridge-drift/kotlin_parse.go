@@ -180,37 +180,22 @@ func splitTopLevelArgs(toks []tokenItem) [][]tokenItem {
 }
 
 func extractKotlinActionArg(args [][]tokenItem) (tokenItem, bool) {
+	// The Go registry validates names. Filtering by shape here would silently
+	// drop misspelled literals such as "rooms-sendMessage" from the audit.
 	// Named parameter `type = "foo.bar"` takes priority.
 	for _, arg := range args {
 		if len(arg) == 3 && arg[0].kind == tokIdent && arg[0].text == "type" &&
-			arg[1].text == "=" && arg[2].kind == tokString && isActionLiteral(arg[2].text) {
+			arg[1].text == "=" && arg[2].kind == tokString && isStaticWireLiteral(arg[2].text) {
 			return arg[2], true
 		}
 	}
 	// Positional: arg[0] for dispatch("foo.bar", ...) or arg[1] for dispatch(visit, "foo.bar", ...).
 	for idx := 0; idx < len(args) && idx < 2; idx++ {
-		if len(args[idx]) == 1 && args[idx][0].kind == tokString && isActionLiteral(args[idx][0].text) {
+		if len(args[idx]) == 1 && args[idx][0].kind == tokString && isStaticWireLiteral(args[idx][0].text) {
 			return args[idx][0], true
 		}
 	}
 	return tokenItem{}, false
-}
-
-func isActionLiteral(s string) bool {
-	if !isStaticWireLiteral(s) {
-		return false
-	}
-	dot := strings.IndexByte(s, '.')
-	if dot <= 0 || dot == len(s)-1 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_') {
-			return false
-		}
-	}
-	return true
 }
 
 func extractKotlinHostOps(toks []tokenItem, rel string, c *KotlinContract) {
