@@ -34,6 +34,23 @@ const ALIGNED_TABLE_MD = [
 ].join("\n");
 
 describe("Rich-text chat table copy & alignment", () => {
+  it("copies rendered formulas as TeX once in both clipboard formats", async () => {
+    const formulas = "$x^2 < 5$ and $\\frac{1}{2}$";
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={`| Formula |\n| --- |\n| ${formulas} |`}
+      />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(2),
+    );
+    const table = screen.getByRole<HTMLTableElement>("table");
+    const { html, tsv } = tableClipboard.serializeTableElement(table);
+    expect(tsv).toBe(`Formula\n${formulas}`);
+    expect(html).toContain(">$x^2 &lt; 5$ and $\\frac{1}{2}$</td>");
+  });
+
   it("forwards whitelisted remark-gfm textAlign onto th and td", () => {
     render(<MessageMarkdown authorKind="agent" body={ALIGNED_TABLE_MD} />);
 
