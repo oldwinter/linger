@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // KotlinContract captures CoreBridge contract usages extracted from Android Kotlin + JNI C sources.
@@ -184,18 +186,57 @@ func extractKotlinActionArg(args [][]tokenItem) (tokenItem, bool) {
 	// drop misspelled literals such as "rooms-sendMessage" from the audit.
 	// Named parameter `type = "foo.bar"` takes priority.
 	for _, arg := range args {
-		if len(arg) == 3 && arg[0].kind == tokIdent && arg[0].text == "type" &&
-			arg[1].text == "=" && arg[2].kind == tokString && isStaticWireLiteral(arg[2].text) {
-			return arg[2], true
+		if len(arg) >= 2 && arg[0].kind == tokIdent && arg[0].text == "type" && arg[1].text == "=" {
+			return kotlinActionLiteral(arg[2:])
 		}
 	}
 	// Positional: arg[0] for dispatch("foo.bar", ...) or arg[1] for dispatch(visit, "foo.bar", ...).
 	for idx := 0; idx < len(args) && idx < 2; idx++ {
-		if len(args[idx]) == 1 && args[idx][0].kind == tokString && isStaticWireLiteral(args[idx][0].text) {
-			return args[idx][0], true
+		if len(args[idx]) == 1 && args[idx][0].kind == tokString {
+			return kotlinActionLiteral(args[idx])
 		}
 	}
 	return tokenItem{}, false
+}
+
+func kotlinActionLiteral(arg []tokenItem) (tokenItem, bool) {
+	if len(arg) != 1 || arg[0].kind != tokString {
+		return tokenItem{}, false
+	}
+	tok := arg[0]
+	// Only a source-level template makes a literal dynamic. A dollar
+	// produced by \$ or \u0024 is part of the action name.
+	s := tok.quotedBody
+	if s == "" {
+		s = tok.text // Triple-quoted strings keep their backslashes.
+	}
+	var value strings.Builder
+	for len(s) > 0 {
+		if s[0] == '$' {
+			next, _ := utf8.DecodeRuneInString(s[1:])
+			if next == '{' || next == '`' || next == '_' || unicode.IsLetter(next) {
+				return tokenItem{}, false
+			}
+		}
+		if tok.quotedBody != "" && s[0] == '\\' && len(s) > 1 {
+			switch s[1] {
+			case '$', '\'':
+				value.WriteByte(s[1])
+				s = s[2:]
+				continue
+			case 't', 'b', 'n', 'r', '"', '\\', 'u':
+				if r, _, rest, err := strconv.UnquoteChar(s, '"'); err == nil {
+					value.WriteRune(r)
+					s = rest
+					continue
+				}
+			}
+		}
+		value.WriteByte(s[0])
+		s = s[1:]
+	}
+	tok.text = value.String()
+	return tok, true
 }
 
 func extractKotlinHostOps(toks []tokenItem, rel string, c *KotlinContract) {
