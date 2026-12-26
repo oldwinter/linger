@@ -45,7 +45,9 @@ function isReadOnlyReflogAction(subject) {
 }
 
 function isReadOnlyHeadMove(initial, current) {
-  if (Number.isSafeInteger(initial.reflogCount) && initial.reflogCount >= 0) {
+  if ("reflogCount" in initial) {
+    if (!Number.isSafeInteger(initial.reflogCount) || initial.reflogCount < 0)
+      return false;
     const delta = current.reflogCount - initial.reflogCount;
     if (delta === 0) return current.head === initial.head;
     if (delta < 0) return false;
@@ -172,11 +174,7 @@ function stop(event) {
         save({ initial: before });
         return {};
       }
-      if (
-        previous.initial.digest === before.digest ||
-        isReadOnlyHeadMove(previous.initial, before)
-      )
-        return {};
+      if (isReadOnlyHeadMove(previous.initial, before)) return {};
     }
     if (
       previous.passed === before.digest ||

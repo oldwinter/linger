@@ -495,12 +495,29 @@ it(
       expect(existsSync(calls)).toBe(false);
       expect(existsSync(join(worktree, "node_modules"))).toBe(false);
 
-      // Additional read-only navigation commands keep the clean worktree unblocked.
+      // Additional read-only navigation commands, including a round-trip back to the
+      // initial commit, keep the clean worktree unblocked.
       git(worktree, "switch", "-q", "--detach", "main");
+      expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
       git(worktree, "reset", "-q", "--hard", "pr-review");
       expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
       expect(existsSync(calls)).toBe(false);
       expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+      // Legitimate branch round-trip on the primary checkout without node_modules.
+      expect(
+        run({ session_id: "roundtrip-main", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      git(repo, "checkout", "-q", "pr-review");
+      git(repo, "checkout", "-q", "main");
+      expect(
+        run({ session_id: "roundtrip-main", hook_event_name: "Stop" }),
+      ).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(repo, "node_modules"))).toBe(false);
 
       // Backward compatibility: a legacy state file without reflogCount also allows clean checkout.
       const gitDir = git(worktree, "rev-parse", "--absolute-git-dir").trim();
@@ -614,6 +631,96 @@ it(
       });
 
       expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(5));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "blocks Stop when a session commits and returns HEAD to the initial baseline",
+  { timeout: 15000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-commit-roundtrip-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+
+      // 1. Switch to feature, commit unverified work, then switch back to main (same HEAD/digest).
+      expect(
+        run({
+          session_id: "switch-commit-return",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      git(repo, "switch", "-q", "-c", "feature");
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'agent';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "agent");
+      git(repo, "switch", "-q", "main");
+      expect(
+        run({ session_id: "switch-commit-return", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      // 2. Commit on main then reset --hard HEAD~1 back to the initial baseline.
+      expect(
+        run({
+          session_id: "commit-reset-return",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'agent-reset';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "agent-reset");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(
+        run({ session_id: "commit-reset-return", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      // 3. Truncated reflog (reflogCount decreased) must fail closed even on the same HEAD/digest.
+      expect(
+        run({
+          session_id: "truncated-reflog",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      const gitDir = git(repo, "rev-parse", "--absolute-git-dir").trim();
+      const stateFiles = readdirSync(gitDir).filter((file) =>
+        /^linger-verify-[a-f0-9]+$/.test(file),
+      );
+      for (const file of stateFiles) {
+        const full = join(gitDir, file);
+        const state = JSON.parse(readFileSync(full, "utf8")) as {
+          initial?: { reflogCount?: number };
+          attempt?: string;
+        };
+        if (state.initial && !state.attempt) {
+          state.initial.reflogCount = (state.initial.reflogCount ?? 0) + 10;
+          writeFileSync(full, JSON.stringify(state));
+        }
+      }
+      expect(
+        run({ session_id: "truncated-reflog", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(3));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
