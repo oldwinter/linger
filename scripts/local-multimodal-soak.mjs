@@ -715,7 +715,8 @@ export async function loadLabeledCorpus(
   if (Array.isArray(manifest.ocr)) {
     for (let i = 0; i < manifest.ocr.length; i += 1) {
       const item = manifest.ocr[i];
-      const expectedText = String(item?.expectedText ?? "").trim();
+      const expectedText =
+        typeof item?.expectedText === "string" ? item.expectedText.trim() : "";
       if (!expectedText) {
         throw new Error(`Corpus ocr[${i}] requires non-empty expectedText`);
       }
@@ -746,9 +747,12 @@ export async function loadLabeledCorpus(
   if (Array.isArray(manifest.asr)) {
     for (let i = 0; i < manifest.asr.length; i += 1) {
       const item = manifest.asr[i];
-      const expectedText = String(item?.expectedText ?? "").trim();
-      if (!expectedText) {
-        throw new Error(`Corpus asr[${i}] requires non-empty expectedText`);
+      const expectedText =
+        typeof item?.expectedText === "string" ? item.expectedText.trim() : "";
+      if (!tokenizeWordsCjkAware(expectedText).length) {
+        throw new Error(
+          `Corpus asr[${i}] requires expectedText with at least one word`,
+        );
       }
       const { buffer, filename } = await readContainedCorpusFile(
         rootReal,
@@ -875,7 +879,8 @@ function sampleVmStatDarwin() {
 // Place the redirect policy and a hard upper bound on each local request,
 // including response body reads. Callers may supply a shorter sampling signal.
 export async function localFetch(url, init = {}, request = fetch) {
-  const timeout = AbortSignal.timeout(30_000);
+  // A cold start above the 30 s demotion threshold must still be observable.
+  const timeout = AbortSignal.timeout(60_000);
   const signal = init.signal
     ? AbortSignal.any([init.signal, timeout])
     : timeout;

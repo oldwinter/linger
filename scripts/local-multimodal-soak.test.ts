@@ -1021,6 +1021,22 @@ describe("soak observations", () => {
     ).toBe(3072 * 1024);
   });
 
+  it("allows a cold start to cross the hardware demotion threshold", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await localFetch(
+        "http://127.0.0.1:8000/health",
+        {},
+        async () => new Response(null),
+      );
+      expect(timeout.mock.calls[0][0]).toBeGreaterThan(
+        C9_2_SOAK_THRESHOLDS.maxColdStartMsBeforeExclusiveDemote,
+      );
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("requires redirect errors and closes a failed response body", async () => {
     const cancel = vi.fn();
     const response = new Response(new ReadableStream({ cancel }), {
@@ -1078,6 +1094,43 @@ describe("soak sample contracts", () => {
       expect(asr).toMatchObject({ ok: true, wer: 0 });
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("charges empty transcriptions only against a real reference", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ text: "" }));
+    try {
+      const read = (reference) =>
+        runAsrProbe(
+          "http://127.0.0.1:8000",
+          "",
+          "asr",
+          buildMinimalWavBuffer(),
+          "sample.wav",
+          0,
+          reference,
+          false,
+        );
+      expect(await read("spoken words")).toMatchObject({ ok: false, wer: 1 });
+      expect(await read(null)).toMatchObject({ ok: true, wer: null });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rejects references without tokens to score", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "references-"));
+    try {
+      await writeFile(path.join(dir, "a.wav"), buildMinimalWavBuffer());
+      for (const expectedText of ["...", 42]) {
+        await writeFile(
+          path.join(dir, "manifest.json"),
+          JSON.stringify({ asr: [{ file: "a.wav", expectedText }] }),
+        );
+        await expect(loadLabeledCorpus(dir)).rejects.toThrow(/expectedText/);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
