@@ -429,22 +429,17 @@ func matchesAnyPattern(text string, patterns []*regexp.Regexp) bool {
 func containsValidPaymentCardNumber(text string) bool {
 	matches := takeoverPANPattern.FindAllString(text, 8)
 	for _, m := range matches {
-		var digits [19]int
-		n := 0
+		digits := make([]int, 0, 19)
 		for i := 0; i < len(m); i++ {
 			if m[i] >= '0' && m[i] <= '9' {
-				if n >= len(digits) {
-					n = 0
+				if len(digits) == cap(digits) {
+					digits = nil
 					break
 				}
-				digits[n] = int(m[i] - '0')
-				n++
+				digits = append(digits, int(m[i]-'0'))
 			}
 		}
-		if n < 13 || n > 19 {
-			continue
-		}
-		if luhnValid(digits[:n]) {
+		if len(digits) >= 13 && luhnValid(digits) {
 			return true
 		}
 	}
