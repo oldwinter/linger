@@ -13,9 +13,11 @@ import {
   type ClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
 } from "react";
@@ -75,6 +77,7 @@ export interface ComposerFocusSheetProps {
   readonly onSend: (overrideDeliveryMode?: TeamHubMessageDeliveryMode) => void;
   readonly placeholder: string;
   readonly selectedContextMessages: readonly TeamHubMessage[];
+  readonly sheetTextareaRef?: RefObject<HTMLTextAreaElement | null>;
   readonly selectedFiles: readonly ComposerAttachment[];
   readonly sendDisabled: boolean;
   readonly stagedQuoteReply: StagedQuoteReply | null;
@@ -143,6 +146,7 @@ export function ComposerFocusSheet({
   placeholder,
   selectedContextMessages,
   selectedFiles,
+  sheetTextareaRef,
   sendDisabled,
   stagedQuoteReply,
   submitting,
@@ -152,6 +156,7 @@ export function ComposerFocusSheet({
   const backdropRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useImperativeHandle(sheetTextareaRef, () => textareaRef.current!, []);
   const isComposingRef = useRef(false);
   const latestSelectionRef = useRef<FocusSheetSelection>(initialSelection);
   const onCloseRef = useRef(onClose);
