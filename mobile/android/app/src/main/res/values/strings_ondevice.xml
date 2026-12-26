@@ -94,6 +94,7 @@
     <string name="ondevice_mirror_label">Download source</string>
     <string name="ondevice_mirror_hf">Hugging Face</string>
     <string name="ondevice_mirror_cn">CN Mirror (hf-mirror)</string>
+    <string name="ondevice_mirror_modelscope">ModelScope</string>
     <string name="ondevice_import_btn">Import local .litertlm</string>
     <string name="ondevice_importing_btn">Importing…</string>
     <string name="ondevice_tier_flagship_rec">Recommended · 12 GB</string>
@@ -101,6 +102,8 @@
     <string name="ondevice_tier_lightweight">Lightweight</string>
     <string name="ondevice_tier_flagship_google">12 GB Flagship</string>
     <string name="ondevice_tier_ultra_fast">Ultra-fast</string>
+    <string name="ondevice_tier_vision_multimodal">Vision · Multimodal</string>
+    <string name="ondevice_tier_coming_soon">Phase 2 · Coming soon</string>
     <string name="ondevice_tier_imported">Imported</string>
     <string name="ondevice_model_meta_fmt">%1$s · %2$s · ~%3$d MB RAM</string>
     <string name="ondevice_model_download_btn">Download</string>
@@ -170,4 +173,8 @@
     <string name="ondevice_toast_copied_cmd">Termux command copied</string>
     <string name="ondevice_toast_copied_json">Pi models.json copied</string>
     <string name="ondevice_toast_settings_saved">Local service settings saved</string>
+    <string name="ondevice_download_notif_channel">On-device model downloads</string>
+    <string name="ondevice_download_notif_title">Downloading on-device model</string>
+    <string name="ondevice_download_notif_preparing">Preparing download…</string>
+    <string name="ondevice_download_notif_verifying">Verifying SHA-256…</string>
 </resources>
