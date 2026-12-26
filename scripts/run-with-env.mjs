@@ -24,9 +24,9 @@ for (const assignment of args.slice(0, separator)) {
   if (key === "NODE_OPTIONS" && env.NODE_OPTIONS) {
     // Preserve an explicit caller/runner heap cap (e.g. a memory-constrained
     // self-hosted runner setting --max-old-space-size=2560 in .env).
-    if (/--max-old-space-size(?:=|\s)/.test(env.NODE_OPTIONS)) {
+    if (/--max[-_]old[-_]space[-_]size(?:=|\s)/.test(env.NODE_OPTIONS)) {
       value = value
-        .replace(/--max-old-space-size(?:=\S+|\s+\S+)/g, "")
+        .replace(/--max[-_]old[-_]space[-_]size(?:=\S+|\s+\S+)/g, "")
         .replace(/\s+/g, " ")
         .trim();
     }

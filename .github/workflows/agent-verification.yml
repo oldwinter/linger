@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           case " ${NODE_OPTIONS:-} " in
-            *--max-old-space-size*) ;;
+            *--max[-_]old[-_]space[-_]size*) ;;
             *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=4096" ;;
           esac
           pnpm verify:quick
@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           case " ${NODE_OPTIONS:-} " in
-            *--max-old-space-size*) ;;
+            *--max[-_]old[-_]space[-_]size*) ;;
             *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=4096" ;;
           esac
           pnpm verify:full

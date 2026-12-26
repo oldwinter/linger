@@ -613,9 +613,12 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       }
     }
 
-    // 2 (agent-verification: classify-and-quick + verify-full)
-    // + 2 (evolution-ratchet) + 1 (agent-contract-review)
-    // + 1 (p0-agent-runtime-gate) + 25 (ci.yml) + 6 (mobile-ci.yml) = 37 jobs.
+    // Pool distribution across all 37 gated Linux jobs:
+    // - CI_LINUX_RUNNER: 23 (15 ci.yml + 1 agent-verification classify-and-quick
+    //   + 2 evolution-ratchet + 1 agent-contract-review + 4 mobile-ci)
+    // - CI_DOCKER_LINUX_RUNNER: 3 (2 ci.yml + 1 p0-agent-runtime-gate)
+    // - CI_HEAVY_LINUX_RUNNER: 9 (8 ci.yml heavy/OS-sensitive + 1 verify-full)
+    // - CI_ANDROID_LINUX_RUNNER: 2 (2 mobile-ci Android SDK jobs)
     expect(checkedRunnerJobs).toBe(37);
   });
 
@@ -663,6 +666,66 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       expect(job?.services?.postgres?.ports, label).toEqual([5432]);
     }
 
+    // node_services_postgres keeps static default URLs at job env (required by
+    // apps/node-services/tests/check-command.test.ts) and overrides them at
+    // runtime with the dynamically mapped port via GITHUB_ENV.
+    const nsPgJob = ci.jobs?.node_services_postgres;
+    expect(nsPgJob?.env?.MEMORY_CHUNK_TEST_DATABASE_URL).toMatch(
+      /^postgres:\/\//,
+    );
+    expect(nsPgJob?.env?.MEMORY_SOURCE_TEST_DATABASE_URL).toMatch(
+      /^postgres:\/\//,
+    );
+    const nsPgExportStep = (nsPgJob?.steps ?? []).find((s) =>
+      String(s.run ?? "").includes("MEMORY_CHUNK_TEST_DATABASE_URL="),
+    );
+    expect(nsPgExportStep?.env?.POSTGRES_PORT).toBe(
+      "${{ job.services.postgres.ports['5432'] }}",
+    );
+
+    // Heavy / Ubuntu-24.04-FFmpeg-sensitive ci.yml jobs -> CI_HEAVY_LINUX_RUNNER.
+    const heavyCiJobs = [
+      "web-lint",
+      "web-typecheck-doctor",
+      "web-build",
+      "web-tests",
+      "desktop",
+      "voice_runtime",
+      "computer_go_lint_race",
+      "computer_go_unit",
+    ] as const;
+    for (const jobId of heavyCiJobs) {
+      const runsOn = String(ci.jobs?.[jobId]?.["runs-on"] ?? "");
+      expect(runsOn, `ci.yml:${jobId}`).toContain("vars.CI_HEAVY_LINUX_RUNNER");
+      expect(runsOn, `ci.yml:${jobId}`).not.toContain("vars.CI_LINUX_RUNNER");
+      expect(runsOn, `ci.yml:${jobId}`).toContain("'ubuntu-latest'");
+    }
+
+    // Lightweight / backend / gate ci.yml jobs stay on CI_LINUX_RUNNER.
+    for (const jobId of [
+      "changes",
+      "repository-gate",
+      "node_services_static",
+      "node_services_tests",
+      "packages",
+      "tear",
+      "teamhub_cli",
+      "chrome_extension",
+      "installer",
+      "contracts",
+      "teamhub_static",
+      "teamhub_test",
+      "relay",
+      "companion_cloud",
+      "computer_ts_compat",
+    ] as const) {
+      const runsOn = String(ci.jobs?.[jobId]?.["runs-on"] ?? "");
+      expect(runsOn, `ci.yml:${jobId}`).toContain("vars.CI_LINUX_RUNNER");
+      expect(runsOn, `ci.yml:${jobId}`).not.toContain(
+        "vars.CI_HEAVY_LINUX_RUNNER",
+      );
+    }
+
     // Android SDK jobs -> CI_ANDROID_LINUX_RUNNER (never CI_LINUX_RUNNER); pure Go mobile stays on CI_LINUX_RUNNER.
     for (const jobId of ["mobile-android-debug", "mobile-android-release"]) {
       const runsOn = String(mobile.jobs?.[jobId]?.["runs-on"] ?? "");
@@ -684,6 +747,28 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     expect(
       String(agentVerify.jobs?.["verify-full"]?.["runs-on"] ?? ""),
     ).not.toContain("vars.CI_LINUX_RUNNER");
+
+    // Exact 4-pool count across all 6 routed workflows: 23 + 3 + 9 + 2 = 37.
+    const counts: Record<(typeof RUNNER_VARS)[number], number> = {
+      CI_LINUX_RUNNER: 0,
+      CI_DOCKER_LINUX_RUNNER: 0,
+      CI_HEAVY_LINUX_RUNNER: 0,
+      CI_ANDROID_LINUX_RUNNER: 0,
+    };
+    for (const file of workflowFiles) {
+      const wf = readWorkflow(`.github/workflows/${file}`);
+      for (const job of Object.values(wf.jobs ?? {})) {
+        const runsOn = String(job["runs-on"] ?? "");
+        const matched = RUNNER_VARS.find((v) => runsOn.includes(v));
+        if (matched) counts[matched] += 1;
+      }
+    }
+    expect(counts).toEqual({
+      CI_LINUX_RUNNER: 23,
+      CI_DOCKER_LINUX_RUNNER: 3,
+      CI_HEAVY_LINUX_RUNNER: 9,
+      CI_ANDROID_LINUX_RUNNER: 2,
+    });
 
     // Windows and macOS jobs stay untouched.
     expect(ci.jobs?.computer_go_windows?.["runs-on"]).toBe("windows-latest");
@@ -797,25 +882,41 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       agentVerify.jobs?.["verify-full"]?.env?.NODE_OPTIONS,
     ).toBeUndefined();
 
-    // run-with-env.mjs preserves a pre-set --max-old-space-size cap and applies
-    // the default when none is set.
-    const preserved = spawnSync(
-      process.execPath,
-      [
-        runWithEnvCli,
-        "NODE_OPTIONS=--max-old-space-size=6144",
-        "--",
+    // run-with-env.mjs preserves a pre-set --max-old-space-size or V8
+    // underscore --max_old_space_size cap and applies the default when unset.
+    for (const existingCap of [
+      "--max-old-space-size=2560",
+      "--max_old_space_size=2560",
+    ]) {
+      const preserved = spawnSync(
         process.execPath,
-        "-p",
-        "process.env.NODE_OPTIONS",
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, NODE_OPTIONS: "--max-old-space-size=2560" },
-      },
-    );
-    expect(preserved.status, preserved.stderr).toBe(0);
-    expect(preserved.stdout.trim()).toBe("--max-old-space-size=2560");
+        [
+          runWithEnvCli,
+          "NODE_OPTIONS=--max-old-space-size=6144",
+          "--",
+          process.execPath,
+          "-p",
+          "process.env.NODE_OPTIONS",
+        ],
+        {
+          encoding: "utf8",
+          env: { ...process.env, NODE_OPTIONS: existingCap },
+        },
+      );
+      expect(preserved.status, preserved.stderr).toBe(0);
+      expect(preserved.stdout.trim()).toBe(existingCap);
+    }
+
+    // Workflows also match both hyphen and underscore V8 flag spellings.
+    for (const relPath of [
+      ".github/workflows/ci.yml",
+      ".github/workflows/agent-verification.yml",
+    ]) {
+      expect(
+        readFileSync(path.join(repoRoot, relPath), "utf8"),
+        relPath,
+      ).toContain("*--max[-_]old[-_]space[-_]size*");
+    }
 
     const defaulted = spawnSync(
       process.execPath,
@@ -857,6 +958,16 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     for (const runnerVar of RUNNER_VARS) {
       expect(doc, `docs/agent-verification.md missing ${runnerVar}`).toContain(
         runnerVar,
+      );
+    }
+    for (const hostPrereq of [
+      "python3",
+      "fs.inotify.max_user_watches",
+      "GIT_CONFIG_GLOBAL",
+      "COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+    ]) {
+      expect(doc, `docs/agent-verification.md missing ${hostPrereq}`).toContain(
+        hostPrereq,
       );
     }
   });
