@@ -123,7 +123,7 @@ func (op *operation) browserScreenshot(ctx context.Context) *permission.Screensh
 	if op.pages.returnedID != "" {
 		return nil
 	}
-	ctx, release, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+	ctx, release, err := op.manager.holdLane(ctx, browserLaneForEnv(op.spec.AgentID, op.getBrowserEnvID()))
 	if err != nil {
 		return nil
 	}

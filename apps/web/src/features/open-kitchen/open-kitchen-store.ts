@@ -1,6 +1,11 @@
 import { useEffect, useSyncExternalStore } from "react";
 
 import type {
+  BrowserEnvActionResult,
+  BrowserEnvCookieImportPreview,
+  BrowserEnvCookieImportResult,
+  BrowserEnvironmentColor,
+  BrowserEnvironmentsSnapshot,
   OpenKitchenActionResult,
   OpenKitchenBridgeApi,
   OpenKitchenProfileActionResult,
@@ -102,6 +107,9 @@ export function normalizeOpenKitchenProfileSites(
       site.domain.length > 0,
   );
   return {
+    ...(typeof raw?.envId === "string" && raw.envId
+      ? { envId: raw.envId }
+      : {}),
     profileIsolated: Boolean(raw?.profileIsolated ?? true),
     sites,
   };
@@ -141,6 +149,8 @@ function mergeIncomingSnapshot(
     const prior = prevById.get(session.sessionId);
     if (
       prior?.frameDataUrl &&
+      prior.browserEnvId === session.browserEnvId &&
+      prior.isolated === session.isolated &&
       prior.frameSeq > 0 &&
       prior.frameSeq === session.frameSeq
     ) {
@@ -619,19 +629,29 @@ export function stopOpenKitchenSession(
   return runSessionMutation((b) => b.stopSession(sessionId));
 }
 
-export async function listOpenKitchenProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
+export async function listOpenKitchenProfileSites(
+  envId?: string,
+): Promise<OpenKitchenProfileSitesSnapshot> {
   const bridge = getOpenKitchenBridge();
-  if (!bridge) return { profileIsolated: true, sites: [] };
-  return normalizeOpenKitchenProfileSites(await bridge.listProfileSites());
+  if (!bridge)
+    return { envId: envId || "default", profileIsolated: true, sites: [] };
+  const raw =
+    envId !== undefined
+      ? await bridge.listProfileSites(envId)
+      : await bridge.listProfileSites();
+  return normalizeOpenKitchenProfileSites(raw);
 }
 
 export async function clearOpenKitchenSiteSession(
   domain: string,
+  envId?: string,
 ): Promise<OpenKitchenProfileActionResult> {
   const bridge = getOpenKitchenBridge();
   if (!bridge) return { ok: false, code: "UNSUPPORTED" };
   try {
-    return await bridge.clearSiteSession(domain);
+    return envId !== undefined
+      ? await bridge.clearSiteSession(domain, envId)
+      : await bridge.clearSiteSession(domain);
   } catch (cause) {
     return {
       ok: false,
@@ -641,11 +661,143 @@ export async function clearOpenKitchenSiteSession(
   }
 }
 
-export async function clearAllOpenKitchenSessions(): Promise<OpenKitchenProfileActionResult> {
+export async function clearAllOpenKitchenSessions(
+  envId?: string,
+): Promise<OpenKitchenProfileActionResult> {
   const bridge = getOpenKitchenBridge();
   if (!bridge) return { ok: false, code: "UNSUPPORTED" };
   try {
-    return await bridge.clearAllSessions();
+    return envId !== undefined
+      ? await bridge.clearAllSessions(envId)
+      : await bridge.clearAllSessions();
+  } catch (cause) {
+    return {
+      ok: false,
+      code: "IPC_ERROR",
+      error: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
+}
+
+const DEFAULT_ENVS_SNAPSHOT: BrowserEnvironmentsSnapshot = {
+  defaultEnvId: "default",
+  environments: [
+    { id: "default", name: "Default", color: "neutral", isDefault: true },
+  ],
+};
+
+export async function listBrowserEnvironments(): Promise<BrowserEnvironmentsSnapshot> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.listEnvironments) return DEFAULT_ENVS_SNAPSHOT;
+  try {
+    const snap = await bridge.listEnvironments();
+    if (
+      !snap ||
+      !Array.isArray(snap.environments) ||
+      snap.environments.length === 0
+    ) {
+      return DEFAULT_ENVS_SNAPSHOT;
+    }
+    return snap;
+  } catch {
+    return DEFAULT_ENVS_SNAPSHOT;
+  }
+}
+
+export async function createBrowserEnvironment(input: {
+  readonly name: string;
+  readonly color: BrowserEnvironmentColor;
+}): Promise<BrowserEnvActionResult> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.createEnvironment) return { ok: false, code: "UNSUPPORTED" };
+  try {
+    return await bridge.createEnvironment(input);
+  } catch (cause) {
+    return {
+      ok: false,
+      code: "IPC_ERROR",
+      error: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
+}
+
+export async function updateBrowserEnvironment(input: {
+  readonly id: string;
+  readonly name: string;
+  readonly color: BrowserEnvironmentColor;
+}): Promise<BrowserEnvActionResult> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.updateEnvironment) return { ok: false, code: "UNSUPPORTED" };
+  try {
+    return await bridge.updateEnvironment(input);
+  } catch (cause) {
+    return {
+      ok: false,
+      code: "IPC_ERROR",
+      error: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
+}
+
+export async function deleteBrowserEnvironment(
+  id: string,
+): Promise<BrowserEnvActionResult> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.deleteEnvironment) return { ok: false, code: "UNSUPPORTED" };
+  try {
+    return await bridge.deleteEnvironment(id);
+  } catch (cause) {
+    return {
+      ok: false,
+      code: "IPC_ERROR",
+      error: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
+}
+
+export async function previewBrowserEnvCookieImport(input: {
+  readonly envId: string;
+  readonly domain: string;
+  readonly rawText: string;
+}): Promise<BrowserEnvCookieImportPreview> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.previewCookieImport) {
+    return {
+      envId: input.envId,
+      domain: input.domain,
+      format: "",
+      validCount: 0,
+      rejectedCount: 0,
+      canImport: false,
+      errorCode: "UNSUPPORTED",
+      errorMessage: "Cookie import is unavailable in this client.",
+    };
+  }
+  try {
+    return await bridge.previewCookieImport(input);
+  } catch (cause) {
+    return {
+      envId: input.envId,
+      domain: input.domain,
+      format: "",
+      validCount: 0,
+      rejectedCount: 0,
+      canImport: false,
+      errorCode: "IPC_ERROR",
+      errorMessage: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
+}
+
+export async function importBrowserEnvCookies(input: {
+  readonly envId: string;
+  readonly domain: string;
+  readonly rawText: string;
+}): Promise<BrowserEnvCookieImportResult> {
+  const bridge = getOpenKitchenBridge();
+  if (!bridge?.importCookies) return { ok: false, code: "UNSUPPORTED" };
+  try {
+    return await bridge.importCookies(input);
   } catch (cause) {
     return {
       ok: false,

@@ -19,15 +19,24 @@ import {
   type PreviewViewState,
 } from "../shared/api.js";
 import {
+  DEFAULT_BROWSER_ENV_ID,
+  PREVIEW_PARTITION,
+  clearAllInPreviewSession,
+  clearSiteInPreviewSession,
+  configurePreviewSessionSecurity,
+  hostMatchesManagedDomain,
+  importManualCookiesToSession,
+  normalizeBrowserEnvId,
+  previewPartitionForEnv,
+} from "./browser-environments-lingerx.js";
+import {
   LocalImageQueue,
   previewLocalImage,
 } from "./local-image-preview-lingerx.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
 import { checkDesktopSessionUrl } from "./airgap-guard.js";
 
-// Previews keep their sign-ins across restarts, apart from the app's own
-// session with the Linger server.
-export const PREVIEW_PARTITION = "persist:linger-preview";
+export { PREVIEW_PARTITION };
 // A page asks for at most this many views; each is a renderer process.
 const MAX_VIEWS = 8;
 // Script popups, such as a sign-in window, one view may have open at once.
@@ -39,9 +48,6 @@ const MAX_BOUND_SIZE = 16_384;
 const MIN_BOUND_COORD = -16_384;
 const MAX_BOUND_COORD = 32_768;
 const COMMANDS = new Set<PreviewCommand>(["back", "forward", "reload"]);
-// Permissions a previewed site gets without asking: none that reach the
-// camera, microphone, location or notifications.
-const PREVIEW_PERMISSIONS = new Set(["clipboard-sanitized-write"]);
 
 export interface PreviewViewsHost {
   window(): BaseWindow | undefined;
@@ -53,6 +59,7 @@ export interface PreviewViewsHost {
 }
 
 interface Preview {
+  readonly envId: string;
   readonly view: WebContentsView;
   readonly popups: Set<BrowserWindow>;
   readonly cleanup: (() => void)[];
@@ -298,11 +305,24 @@ export function windowBounds(
   return scaled;
 }
 
-let previewSession: Session | undefined;
+const previewSessions = new Map<string, Session>();
 
-function ensurePreviewSession(): Session {
-  if (previewSession) return previewSession;
-  const target = session.fromPartition(PREVIEW_PARTITION);
+/**
+ * Thin Electron host adapter returning the hardened Session for an isolated
+ * preview environment partition (`persist:linger-preview` for default,
+ * `persist:linger-preview-env-<id>` for custom environments). Never probes
+ * `safeStorage`, never reads external browsers, and does not rely on a global
+ * `--use-mock-keychain` flag on the Electron main process.
+ */
+export function ensurePreviewSessionForEnv(rawEnvId?: unknown): Session {
+  const partition = previewPartitionForEnv(rawEnvId);
+  const cached = previewSessions.get(partition);
+  if (cached) return cached;
+  const target = configurePreviewSessionSecurity(
+    session.fromPartition(partition),
+    (url) =>
+      checkDesktopSessionUrl(url, { source: "browser", kind: "preview" }),
+  );
   if (
     typeof target.getUserAgent === "function" &&
     typeof target.setUserAgent === "function"
@@ -310,29 +330,68 @@ function ensurePreviewSession(): Session {
     const cleaned = sanitizePreviewUserAgent(target.getUserAgent());
     if (cleaned) target.setUserAgent(cleaned);
   }
-  target.setPermissionRequestHandler((_contents, permission, done) =>
-    done(PREVIEW_PERMISSIONS.has(permission)),
-  );
-  target.setPermissionCheckHandler((_contents, permission) =>
-    PREVIEW_PERMISSIONS.has(permission),
-  );
-  target.setDevicePermissionHandler?.(() => false);
-  target.setUSBProtectedClassesHandler?.(() => []);
-  target.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
-  target.webRequest?.onBeforeRequest?.((details, callback) => {
-    if (
-      !checkDesktopSessionUrl(details.url, {
-        source: "browser",
-        kind: "preview",
-      })
-    ) {
-      callback({ cancel: true });
-      return;
-    }
-    callback({});
-  });
-  previewSession = target;
+  previewSessions.set(partition, target);
   return target;
+}
+
+/** Clears the in-process preview partition cache (used by unit tests). */
+export function resetPreviewSessionsForTests(): void {
+  previewSessions.clear();
+}
+
+/**
+ * Writes validated single-domain cookies into the Electron preview partition
+ * belonging strictly to rawEnvId.
+ */
+export async function importManualCookiesToPreviewPartition(
+  rawEnvId: string,
+  targetDomain: string,
+  rawText: string,
+): Promise<number> {
+  if (typeof session?.fromPartition !== "function") return 0;
+  return importManualCookiesToSession(
+    ensurePreviewSessionForEnv(rawEnvId),
+    targetDomain,
+    rawText,
+  );
+}
+
+/**
+ * Clears cookies and origin storage for one website domain inside the target
+ * isolated preview partition without affecting other sites or environments,
+ * also covering active preview/popup subdomain origins loaded in that env.
+ */
+export async function clearPreviewSiteInEnv(
+  rawEnvId: string | undefined,
+  rawDomain: string,
+): Promise<void> {
+  if (typeof session?.fromPartition !== "function") return;
+  const envId = normalizeBrowserEnvId(rawEnvId, true) ?? DEFAULT_BROWSER_ENV_ID;
+  const activeOrigins: string[] = [];
+  for (const registry of activePreviewRegistries) {
+    activeOrigins.push(...registry.getActiveOriginsForEnv(envId, rawDomain));
+  }
+  return clearSiteInPreviewSession(
+    ensurePreviewSessionForEnv(envId),
+    rawDomain,
+    activeOrigins,
+  );
+}
+
+/**
+ * Wipes all storage and HTTP cache for an isolated preview partition. Hard
+ * refuses clearing the built-in default partition unless allowDefault is set.
+ */
+export async function clearPreviewPartitionForEnv(
+  rawEnvId: string,
+  options?: { readonly allowDefault?: boolean },
+): Promise<void> {
+  const envId = normalizeBrowserEnvId(rawEnvId, Boolean(options?.allowDefault));
+  if (!envId) {
+    throw new Error("Cannot clear the protected default preview partition");
+  }
+  if (typeof session?.fromPartition !== "function") return;
+  return clearAllInPreviewSession(ensurePreviewSessionForEnv(envId));
 }
 
 function applyPreviewUserAgent(contents: WebContents, target: Session): void {
@@ -348,7 +407,7 @@ function applyPreviewUserAgent(contents: WebContents, target: Session): void {
 }
 
 function previewWebPreferences(
-  targetSession: Session = ensurePreviewSession(),
+  targetSession: Session = ensurePreviewSessionForEnv(DEFAULT_BROWSER_ENV_ID),
 ): Electron.WebPreferences {
   return {
     session: targetSession,
@@ -430,6 +489,13 @@ export function getActivePreviewWebContents(
   return null;
 }
 
+/** Closes all open preview views and popups belonging to a deleted environment. */
+export function closePreviewViewsForEnv(envId: string): void {
+  for (const registry of activePreviewRegistries) {
+    registry.closeByEnv(envId);
+  }
+}
+
 /**
  * The link preview panel's native views. The Linger page lays each one over
  * its panel and hides it while a menu or dialog covers the panel. The page
@@ -476,7 +542,7 @@ export class PreviewViews {
       });
     });
     handle(IPC.previewSetZoom, (id, factor) => this.#setZoom(id, factor));
-    handle(IPC.previewOpen, (id, url) => this.#open(id, url));
+    handle(IPC.previewOpen, (id, url, envId) => this.#open(id, url, envId));
     handle(IPC.previewPlace, (id, bounds) => this.#place(id, bounds));
     handle(IPC.previewHide, (id) => this.#hide(id));
     handle(IPC.previewCommand, (id, command) => this.#command(id, command));
@@ -501,6 +567,45 @@ export class PreviewViews {
   closeAll(): void {
     this.#images.cancel();
     for (const id of [...this.#previews.keys()]) this.#close(id);
+  }
+
+  /** Closes every open preview view bound to the given environment ID. */
+  closeByEnv(rawEnvId: string): void {
+    const envId = normalizeBrowserEnvId(rawEnvId, true);
+    if (!envId) return;
+    for (const [id, preview] of [...this.#previews.entries()]) {
+      if (preview.envId === envId) {
+        this.#close(id);
+      }
+    }
+  }
+
+  /** Collects active preview and popup origins matching domain inside envId. */
+  getActiveOriginsForEnv(rawEnvId: string, rawDomain: string): string[] {
+    const envId = normalizeBrowserEnvId(rawEnvId, true);
+    if (!envId) return [];
+    const origins = new Set<string>();
+    const collect = (contents: WebContents | undefined) => {
+      if (!contents || contents.isDestroyed()) return;
+      const url = previewUrl(contents.getURL());
+      if (!url) return;
+      try {
+        const parsed = new URL(url);
+        if (hostMatchesManagedDomain(parsed.hostname, rawDomain)) {
+          origins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore unparseable URLs.
+      }
+    };
+    for (const preview of this.#previews.values()) {
+      if (preview.envId !== envId) continue;
+      collect(preview.view.webContents);
+      for (const popup of preview.popups) {
+        if (!popup.isDestroyed()) collect(popup.webContents);
+      }
+    }
+    return [...origins];
   }
 
   /** Returns the active preview WebContents (matching id when given, or most recent). */
@@ -548,11 +653,16 @@ export class PreviewViews {
     }
   }
 
-  #open(id: string, value: unknown): void {
+  #open(id: string, value: unknown, rawEnvId?: unknown): void {
     const url = previewUrl(value);
     if (!url) throw new Error("Invalid preview URL");
+    const envId = normalizeBrowserEnvId(rawEnvId, true);
+    if (!envId) throw new Error("Invalid browser environment ID");
     let preview = this.#previews.get(id);
-    if (preview?.view.webContents.isDestroyed()) {
+    if (
+      preview?.view.webContents.isDestroyed() ||
+      (preview && preview.envId !== envId)
+    ) {
       this.#close(id);
       preview = undefined;
     }
@@ -561,7 +671,7 @@ export class PreviewViews {
       if (!window || window.isDestroyed()) throw new Error("No window");
       if (this.#previews.size >= MAX_VIEWS)
         throw new Error("Too many previews");
-      const targetSession = ensurePreviewSession();
+      const targetSession = ensurePreviewSessionForEnv(envId);
       const view = new WebContentsView({
         webPreferences: previewWebPreferences(targetSession),
       });
@@ -576,6 +686,7 @@ export class PreviewViews {
       }
       this.#watchWindowClose(window);
       preview = {
+        envId,
         view,
         popups: new Set(),
         cleanup: [],
@@ -731,7 +842,9 @@ export class PreviewViews {
           autoHideMenuBar: true,
           parent: window,
           title: new URL(url).host,
-          webPreferences: previewWebPreferences(),
+          webPreferences: previewWebPreferences(
+            ensurePreviewSessionForEnv(preview.envId),
+          ),
         },
       };
     });
@@ -746,7 +859,10 @@ export class PreviewViews {
         return;
       }
       preview.popups.add(popup);
-      applyPreviewUserAgent(popup.webContents, ensurePreviewSession());
+      applyPreviewUserAgent(
+        popup.webContents,
+        ensurePreviewSessionForEnv(preview.envId),
+      );
       const cleanupPopupWeb = keepToWeb(popup.webContents);
       popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       const titleWithHost = () => {

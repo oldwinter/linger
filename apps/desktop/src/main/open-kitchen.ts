@@ -1,6 +1,12 @@
 import http from "node:http";
 
 import type {
+  BrowserEnvActionResult,
+  BrowserEnvCookieImportPreview,
+  BrowserEnvCookieImportResult,
+  BrowserEnvironment,
+  BrowserEnvironmentColor,
+  BrowserEnvironmentsSnapshot,
   CuaHumanTakeoverInputKind,
   CuaHumanTakeoverListenerHealth,
   CuaHumanTakeoverPreferences,
@@ -28,10 +34,33 @@ import type {
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import {
+  DEFAULT_BROWSER_ENV_ID,
+  isValidBrowserEnvColor,
+  normalizeBrowserEnvId,
+} from "./browser-environments-lingerx.js";
+import {
   type DaemonControlHttpResult,
   type DaemonControlRequester,
   resolveDaemonControlSocketPath,
 } from "./local-vaults.js";
+import {
+  clearPreviewPartitionForEnv,
+  clearPreviewSiteInEnv,
+  closePreviewViewsForEnv,
+  importManualCookiesToPreviewPartition,
+} from "./preview-views.js";
+
+// The daemon sends a named browser swatch. Watch PiP expects a CSS hex color.
+const browserEnvSwatches: Readonly<Record<BrowserEnvironmentColor, string>> = {
+  blue: "#3b82f6",
+  green: "#10b981",
+  orange: "#f97316",
+  red: "#f43f5e",
+  purple: "#a855f7",
+  pink: "#ec4899",
+  teal: "#14b8a6",
+  yellow: "#eab308",
+};
 
 const VALID_STATES = new Set<OpenKitchenSessionState>([
   "idle",
@@ -186,8 +215,14 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   const frameHeight = asNumber(obj.frame_height);
   const errorMessage = asString(obj.error_message);
   const takeoverCount = asNumber(obj.takeover_count);
-  const envColor = asString(obj.env_color);
-  const envLabel = asString(obj.env_label);
+  const browserEnvId = asString(obj.browser_env_id);
+  const browserEnvName = asString(obj.browser_env_name);
+  const browserEnvColor = asString(obj.browser_env_color);
+  const swatch = browserEnvColor?.trim().toLowerCase();
+  const envColor =
+    asString(obj.env_color) ||
+    (isValidBrowserEnvColor(swatch) ? browserEnvSwatches[swatch] : undefined);
+  const envLabel = asString(obj.env_label) || browserEnvName;
   const vaultFillActive =
     typeof obj.vault_fill_active === "boolean"
       ? obj.vault_fill_active
@@ -236,6 +271,9 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     canTakeOver: Boolean(obj.can_take_over),
     interactive: Boolean(obj.interactive),
     isolated: obj.isolated !== false,
+    ...(browserEnvId ? { browserEnvId } : {}),
+    ...(browserEnvName ? { browserEnvName } : {}),
+    ...(browserEnvColor ? { browserEnvColor } : {}),
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
     ...(errorMessage ? { errorMessage } : {}),
     ...(takeoverCount !== undefined ? { takeoverCount } : {}),
@@ -518,9 +556,85 @@ export function normalizeProfileSitesSnapshot(
       activeSession: Boolean(rec.active_session),
     });
   }
+  const envId = asString(obj?.env_id);
   return {
+    ...(envId ? { envId } : {}),
     profileIsolated: obj?.profile_isolated !== false,
     sites,
+  };
+}
+
+function normalizeBrowserEnvironment(raw: unknown): BrowserEnvironment | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const name = asString(obj.name);
+  const rawColor = asString(obj.color);
+  if (!id || !name || !rawColor) return null;
+  const isDefault = id === DEFAULT_BROWSER_ENV_ID || Boolean(obj.is_default);
+  const color = isDefault
+    ? "neutral"
+    : isValidBrowserEnvColor(rawColor)
+      ? rawColor
+      : null;
+  if (!color) return null;
+  const createdAt = asString(obj.created_at);
+  const updatedAt = asString(obj.updated_at);
+  return {
+    id,
+    name,
+    color,
+    isDefault,
+    ...(createdAt ? { createdAt } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+export function normalizeBrowserEnvironmentsSnapshot(
+  raw: unknown,
+): BrowserEnvironmentsSnapshot {
+  const obj = asRecord(raw);
+  const rawList = Array.isArray(obj?.environments) ? obj.environments : [];
+  const environments: BrowserEnvironment[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeBrowserEnvironment(item);
+    if (normalized) environments.push(normalized);
+  }
+  if (!environments.some((env) => env.id === DEFAULT_BROWSER_ENV_ID)) {
+    environments.unshift({
+      id: DEFAULT_BROWSER_ENV_ID,
+      name: "Default",
+      color: "neutral",
+      isDefault: true,
+    });
+  }
+  return {
+    defaultEnvId: asString(obj?.default_env_id) ?? DEFAULT_BROWSER_ENV_ID,
+    environments,
+  };
+}
+
+function normalizeCookieImportPreview(
+  raw: unknown,
+  fallbackEnvId: string,
+  fallbackDomain: string,
+): BrowserEnvCookieImportPreview {
+  const obj = asRecord(raw);
+  const rejectedDomains = asStringArray(obj?.rejected_domains);
+  const cookieNames = asStringArray(obj?.cookie_names);
+  const errorCode = asString(obj?.error_code);
+  const errorMessage = asString(obj?.error_message);
+  return {
+    envId: asString(obj?.env_id) ?? fallbackEnvId,
+    domain: asString(obj?.domain) ?? fallbackDomain,
+    format: asString(obj?.format) ?? "",
+    validCount: Math.max(0, Math.floor(asNumber(obj?.valid_count) ?? 0)),
+    rejectedCount: Math.max(0, Math.floor(asNumber(obj?.rejected_count) ?? 0)),
+    ...(rejectedDomains ? { rejectedDomains } : {}),
+    ...(cookieNames ? { cookieNames } : {}),
+    canImport: Boolean(obj?.can_import),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
   };
 }
 
@@ -999,11 +1113,18 @@ export class OpenKitchenBridge {
     }
   }
 
-  async listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
+  async listProfileSites(
+    envId?: string,
+  ): Promise<OpenKitchenProfileSitesSnapshot> {
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const query =
+      normalizedEnv && normalizedEnv !== DEFAULT_BROWSER_ENV_ID
+        ? `?env_id=${encodeURIComponent(normalizedEnv)}`
+        : "";
     try {
       const res = await this.#options.requestDaemon(
         "GET",
-        "/open-kitchen/profiles/sites",
+        `/open-kitchen/profiles/sites${query}`,
       );
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
@@ -1012,17 +1133,352 @@ export class OpenKitchenBridge {
     } catch {
       // Daemon offline -> empty list.
     }
-    return { profileIsolated: true, sites: [] };
+    return {
+      envId: normalizedEnv ?? DEFAULT_BROWSER_ENV_ID,
+      profileIsolated: true,
+      sites: [],
+    };
   }
 
   async clearSiteSession(
     domain: string,
+    envId?: string,
   ): Promise<OpenKitchenProfileActionResult> {
-    return this.#postProfileClear({ domain });
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const payload: Record<string, unknown> = { domain };
+    if (normalizedEnv) payload.env_id = normalizedEnv;
+    const result = await this.#postProfileClear(payload);
+    if (result.ok) {
+      try {
+        await clearPreviewSiteInEnv(normalizedEnv, domain);
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
+    }
+    return result;
   }
 
-  async clearAllSessions(): Promise<OpenKitchenProfileActionResult> {
-    return this.#postProfileClear({ clear_all: true });
+  async clearAllSessions(
+    envId?: string,
+  ): Promise<OpenKitchenProfileActionResult> {
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const payload: Record<string, unknown> = { clear_all: true };
+    if (normalizedEnv) payload.env_id = normalizedEnv;
+    const result = await this.#postProfileClear(payload);
+    if (result.ok) {
+      const targetEnv = normalizedEnv ?? DEFAULT_BROWSER_ENV_ID;
+      closePreviewViewsForEnv(targetEnv);
+      try {
+        await clearPreviewPartitionForEnv(targetEnv, {
+          allowDefault: true,
+        });
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
+    }
+    return result;
+  }
+
+  async listEnvironments(): Promise<BrowserEnvironmentsSnapshot> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/environments",
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeBrowserEnvironmentsSnapshot(env.data);
+      }
+    } catch {
+      // Daemon offline -> built-in default environment only.
+    }
+    return normalizeBrowserEnvironmentsSnapshot(null);
+  }
+
+  async createEnvironment(input: {
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }): Promise<BrowserEnvActionResult> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        "/open-kitchen/environments",
+        { name: input.name, color: input.color },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const created = normalizeBrowserEnvironment(data?.environment);
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(data);
+        return {
+          ok: true,
+          ...(created ? { environment: created } : {}),
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async updateEnvironment(input: {
+    readonly id: string;
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }): Promise<BrowserEnvActionResult> {
+    const envId = normalizeBrowserEnvId(input.id, false);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_ID",
+        error: "Cannot modify the default or an invalid browser environment",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "PUT",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}`,
+        { name: input.name, color: input.color },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const updated = normalizeBrowserEnvironment(data?.environment);
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(data);
+        return {
+          ok: true,
+          ...(updated ? { environment: updated } : {}),
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async deleteEnvironment(id: string): Promise<BrowserEnvActionResult> {
+    const envId = normalizeBrowserEnvId(id, false);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "DEFAULT_ENV_PROTECTED",
+        error: "The default browser environment cannot be deleted",
+      };
+    }
+    // Verify the environment exists in the daemon before touching Electron
+    // preview views or partitions, then wipe the Electron partition BEFORE
+    // deleting the daemon registry entry. If Electron partition cleanup fails,
+    // the daemon entry stays registered so the user can retry from the list;
+    // if daemon deletion fails afterward, partition cleanup is idempotent.
+    try {
+      const listRes = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/environments",
+      );
+      const listEnv = asRecord(listRes.body) as RawEnvelope | null;
+      if (listRes.status < 200 || listRes.status >= 300 || !listEnv?.ok) {
+        const err = extractError(listRes);
+        return { ok: false, code: err.code, error: err.message };
+      }
+      const currentSnapshot = normalizeBrowserEnvironmentsSnapshot(
+        listEnv.data,
+      );
+      if (!currentSnapshot.environments.some((item) => item.id === envId)) {
+        return {
+          ok: false,
+          code: "BROWSER_ENV_NOT_FOUND",
+          error: `Browser environment "${envId}" not found`,
+          snapshot: currentSnapshot,
+        };
+      }
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    closePreviewViewsForEnv(envId);
+    try {
+      await clearPreviewPartitionForEnv(envId, { allowDefault: false });
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "PREVIEW_PARTITION_CLEAR_FAILED",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/delete`,
+        {},
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(env.data);
+        return {
+          ok: true,
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async previewCookieImport(input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }): Promise<BrowserEnvCookieImportPreview> {
+    const envId = normalizeBrowserEnvId(input.envId, true);
+    if (!envId) {
+      return {
+        envId: input.envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: "INVALID_ENV_ID",
+        errorMessage: "Invalid browser environment ID",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/cookies/preview`,
+        { domain: input.domain, raw_text: input.rawText },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeCookieImportPreview(env.data, envId, input.domain);
+      }
+      const err = extractError(res);
+      return {
+        envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: err.code,
+        errorMessage: err.message,
+      };
+    } catch (cause) {
+      return {
+        envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: "DAEMON_UNREACHABLE",
+        errorMessage: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async importCookies(input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }): Promise<BrowserEnvCookieImportResult> {
+    const envId = normalizeBrowserEnvId(input.envId, true);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_ID",
+        error: "Invalid browser environment ID",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/cookies/import`,
+        { domain: input.domain, raw_text: input.rawText },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const resolvedEnvId = asString(data?.env_id) ?? envId;
+        const resolvedDomain = asString(data?.domain) ?? input.domain;
+        const resolvedFormat = asString(data?.format) ?? "";
+        const importedCount = Math.max(
+          0,
+          Math.floor(asNumber(data?.imported_count) ?? 0),
+        );
+        const appliedLive = Boolean(data?.applied_live);
+        const profileSites = normalizeProfileSitesSnapshot(data?.profile_sites);
+        try {
+          await importManualCookiesToPreviewPartition(
+            resolvedEnvId,
+            resolvedDomain,
+            input.rawText,
+          );
+        } catch (cause) {
+          return {
+            ok: false,
+            code: "PREVIEW_COOKIE_WRITE_FAILED",
+            error: cause instanceof Error ? cause.message : String(cause),
+            envId: resolvedEnvId,
+            domain: resolvedDomain,
+            format: resolvedFormat,
+            importedCount,
+            appliedLive,
+            profileSites,
+          };
+        }
+        return {
+          ok: true,
+          envId: resolvedEnvId,
+          domain: resolvedDomain,
+          format: resolvedFormat,
+          importedCount,
+          appliedLive,
+          profileSites,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
   }
 
   async #postProfileClear(

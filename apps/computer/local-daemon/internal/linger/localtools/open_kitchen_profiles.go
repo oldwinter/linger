@@ -31,6 +31,7 @@ type OpenKitchenProfileSite struct {
 // OpenKitchenProfileSitesSnapshot summarizes saved site sessions in the
 // isolated local browser profile.
 type OpenKitchenProfileSitesSnapshot struct {
+	EnvID           string                   `json:"env_id,omitempty"`
 	ProfileIsolated bool                     `json:"profile_isolated"`
 	Sites           []OpenKitchenProfileSite `json:"sites"`
 }
@@ -40,11 +41,15 @@ type persistedOpenKitchenSites struct {
 	Sites   map[string]OpenKitchenProfileSite `json:"sites"`
 }
 
-func (m *Manager) openKitchenSitesPath() string {
+func (m *Manager) openKitchenSitesPathForEnv(rawEnvID string) string {
 	if m == nil || m.options.StateDirectory == "" {
 		return ""
 	}
-	return filepath.Join(m.options.StateDirectory, "computer-tools", "open-kitchen-sites.json")
+	envID, err := normalizeBrowserEnvID(rawEnvID, true)
+	if err != nil || envID == DefaultBrowserEnvironmentID {
+		return filepath.Join(m.options.StateDirectory, "computer-tools", "open-kitchen-sites.json")
+	}
+	return filepath.Join(m.options.StateDirectory, "computer-tools", "open-kitchen-sites-"+envID+".json")
 }
 
 func (m *Manager) openKitchenBrowserProfilesRoots() []string {
@@ -130,7 +135,11 @@ func hostMatchesManagedDomain(host, domain string) bool {
 }
 
 func (m *Manager) loadPersistedSitesLocked() map[string]OpenKitchenProfileSite {
-	path := m.openKitchenSitesPath()
+	return m.loadPersistedSitesForEnvLocked(DefaultBrowserEnvironmentID)
+}
+
+func (m *Manager) loadPersistedSitesForEnvLocked(envID string) map[string]OpenKitchenProfileSite {
+	path := m.openKitchenSitesPathForEnv(envID)
 	if path == "" {
 		return map[string]OpenKitchenProfileSite{}
 	}
@@ -145,8 +154,8 @@ func (m *Manager) loadPersistedSitesLocked() map[string]OpenKitchenProfileSite {
 	return doc.Sites
 }
 
-func (m *Manager) savePersistedSitesLocked(sites map[string]OpenKitchenProfileSite) error {
-	path := m.openKitchenSitesPath()
+func (m *Manager) savePersistedSitesForEnvLocked(envID string, sites map[string]OpenKitchenProfileSite) error {
+	path := m.openKitchenSitesPathForEnv(envID)
 	if path == "" {
 		return nil
 	}
@@ -161,6 +170,31 @@ func (m *Manager) savePersistedSitesLocked(sites map[string]OpenKitchenProfileSi
 }
 
 func (m *Manager) recordOpenKitchenVisitedSite(rawURL string) {
+	m.recordOpenKitchenVisitedSiteForEnv(DefaultBrowserEnvironmentID, rawURL)
+}
+
+func (m *Manager) recordOpenKitchenVisitedSiteForEnv(envID, rawURL string) {
+	if m == nil || isLoopbackOrLocalBrowserURL(rawURL) {
+		return
+	}
+	normalized, err := normalizeBrowserEnvID(envID, true)
+	if err != nil {
+		return
+	}
+	if normalized == DefaultBrowserEnvironmentID {
+		m.recordOpenKitchenVisitedSiteForEnvHeld(normalized, rawURL)
+		return
+	}
+	envLock := m.browserEnvLifecycleLock(normalized)
+	envLock.RLock()
+	defer envLock.RUnlock()
+	if !m.isBrowserEnvActive(normalized) {
+		return
+	}
+	m.recordOpenKitchenVisitedSiteForEnvHeld(normalized, rawURL)
+}
+
+func (m *Manager) recordOpenKitchenVisitedSiteForEnvHeld(envID, rawURL string) {
 	if m == nil || isLoopbackOrLocalBrowserURL(rawURL) {
 		return
 	}
@@ -174,13 +208,13 @@ func (m *Manager) recordOpenKitchenVisitedSite(rawURL string) {
 	}
 	m.openKitchenSitesMu.Lock()
 	defer m.openKitchenSitesMu.Unlock()
-	sites := m.loadPersistedSitesLocked()
+	sites := m.loadPersistedSitesForEnvLocked(envID)
 	entry := sites[domain]
 	entry.Domain = domain
 	entry.Origin = origin
 	entry.LastVisitedAt = time.Now().UTC().Format(time.RFC3339)
 	sites[domain] = entry
-	_ = m.savePersistedSitesLocked(sites)
+	_ = m.savePersistedSitesForEnvLocked(envID, sites)
 }
 
 func normalizeManageableSiteDomain(raw string) (string, error) {
@@ -196,27 +230,56 @@ func normalizeManageableSiteDomain(raw string) (string, error) {
 	return domain, nil
 }
 
-// ListOpenKitchenProfileSites returns sites present in LingerX's isolated local
-// browser profile, merging saved metadata with live cookie domains from running
-// managed browsers and offline profile Cookie databases.
+// ListOpenKitchenProfileSites returns sites present in LingerX's default
+// isolated local browser profile.
 func (m *Manager) ListOpenKitchenProfileSites(ctx context.Context) OpenKitchenProfileSitesSnapshot {
+	snap, _ := m.ListOpenKitchenProfileSitesForEnv(ctx, DefaultBrowserEnvironmentID)
+	return snap
+}
+
+// ListOpenKitchenProfileSitesForEnv returns sites present in one isolated
+// browser environment, merging saved metadata, imported manual cookies, live
+// cookie domains from running managed browsers in that environment, and
+// offline profile Cookie databases in that environment only.
+func (m *Manager) ListOpenKitchenProfileSitesForEnv(ctx context.Context, rawEnvID string) (OpenKitchenProfileSitesSnapshot, error) {
 	result := OpenKitchenProfileSitesSnapshot{
+		EnvID:           DefaultBrowserEnvironmentID,
 		ProfileIsolated: true,
 		Sites:           []OpenKitchenProfileSite{},
 	}
 	if m == nil {
-		return result
+		return result, nil
 	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return result, err
+	}
+	result.EnvID = env.ID
+
 	m.openKitchenSitesMu.Lock()
-	merged := m.loadPersistedSitesLocked()
+	merged := m.loadPersistedSitesForEnvLocked(env.ID)
 	m.openKitchenSitesMu.Unlock()
 
-	// Collect running managed browsers (snapshot slice without holding m.mu across I/O).
+	// Include manually imported cookies saved for this environment so sites
+	// appear immediately even before a managed browser launches.
+	for domain, count := range m.importedCookieCountsForEnv(env.ID) {
+		entry := merged[domain]
+		entry.Domain = domain
+		if entry.Origin == "" {
+			entry.Origin = "https://" + domain
+		}
+		if entry.CookieCount < count {
+			entry.CookieCount = count
+		}
+		merged[domain] = entry
+	}
+
+	// Collect running managed browsers strictly matching env.ID.
 	m.mu.Lock()
 	running := make([]*nativeBrowser, 0, len(m.browsers))
 	runningProfiles := map[string]bool{}
 	for _, b := range m.browsers {
-		if b == nil {
+		if b == nil || b.effectiveEnvID() != env.ID {
 			continue
 		}
 		select {
@@ -251,9 +314,8 @@ func (m *Manager) ListOpenKitchenProfileSites(ctx context.Context) OpenKitchenPr
 		}
 	}
 
-	// Inspect stopped isolated profile Cookie DBs read-only so users can still
-	// see and sign out of persisted sites after closing the browser.
-	for _, cookieDB := range m.offlineProfileCookieDBs(runningProfiles) {
+	// Inspect stopped isolated profile Cookie DBs read-only for this env only.
+	for _, cookieDB := range m.offlineProfileCookieDBsForEnv(env.ID, runningProfiles) {
 		counts := inspectSQLiteCookieDomains(ctx, cookieDB)
 		for domain, count := range counts {
 			entry := merged[domain]
@@ -283,11 +345,11 @@ func (m *Manager) ListOpenKitchenProfileSites(ctx context.Context) OpenKitchenPr
 		return strings.Compare(a.Domain, b.Domain)
 	})
 	result.Sites = list
-	return result
+	return result, nil
 }
 
-// ClearOpenKitchenSiteSession signs out of one site inside LingerX's isolated
-// local browser profile without affecting other saved sites.
+// ClearOpenKitchenSiteSession signs out of one site inside LingerX's default
+// isolated local browser profile without affecting other saved sites.
 func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain string) error {
 	if m == nil {
 		return nil
@@ -301,7 +363,7 @@ func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain str
 	running := make([]*nativeBrowser, 0, len(m.browsers))
 	runningProfiles := map[string]bool{}
 	for _, b := range m.browsers {
-		if b == nil {
+		if b == nil || b.effectiveEnvID() != DefaultBrowserEnvironmentID {
 			continue
 		}
 		select {
@@ -336,21 +398,108 @@ func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain str
 			}
 		}
 	}
+	if jarErr := m.deleteImportedCookiesDomain(DefaultBrowserEnvironmentID, domain); jarErr != nil {
+		errs = append(errs, jarErr)
+	}
 
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	m.openKitchenSitesMu.Lock()
-	sites := m.loadPersistedSitesLocked()
+	sites := m.loadPersistedSitesForEnvLocked(DefaultBrowserEnvironmentID)
 	delete(sites, domain)
-	saveErr := m.savePersistedSitesLocked(sites)
+	saveErr := m.savePersistedSitesForEnvLocked(DefaultBrowserEnvironmentID, sites)
+	m.openKitchenSitesMu.Unlock()
+	return saveErr
+}
+
+// ClearOpenKitchenSiteSessionForEnv signs out of one site strictly inside the
+// selected isolated browser environment without affecting other sites or
+// environments.
+func (m *Manager) ClearOpenKitchenSiteSessionForEnv(ctx context.Context, rawEnvID, rawDomain string) error {
+	if m == nil {
+		return nil
+	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return err
+	}
+	if env.ID == DefaultBrowserEnvironmentID {
+		return m.ClearOpenKitchenSiteSession(ctx, rawDomain)
+	}
+	domain, err := normalizeManageableSiteDomain(rawDomain)
+	if err != nil {
+		return err
+	}
+
+	envLock := m.browserEnvLifecycleLock(env.ID)
+	envLock.RLock()
+	defer envLock.RUnlock()
+	if !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
+	}
+
+	m.mu.Lock()
+	running := make([]*nativeBrowser, 0, len(m.browsers))
+	runningProfiles := map[string]bool{}
+	for _, b := range m.browsers {
+		if b == nil || b.effectiveEnvID() != env.ID {
+			continue
+		}
+		select {
+		case <-b.done:
+			continue
+		default:
+			running = append(running, b)
+			if b.profile != "" {
+				runningProfiles[filepath.Clean(b.profile)] = true
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	var errs []error
+	for _, b := range running {
+		if b.endpoint != "" {
+			extraOrigins := discoverProfileOriginsForDomain(b.profile, domain)
+			if cErr := clearOpenKitchenSiteViaCDP(ctx, b.endpoint, domain, extraOrigins...); cErr != nil {
+				errs = append(errs, cErr)
+			}
+		}
+	}
+	for _, profileDir := range m.offlineProfileDirsForEnv(env.ID, runningProfiles) {
+		if cErr := clearOfflineProfileSiteStorage(ctx, profileDir, domain); cErr != nil {
+			errs = append(errs, cErr)
+			continue
+		}
+		for _, candidate := range profileCookieDBPaths(profileDir) {
+			if cErr := deleteDomainFromSQLiteCookies(ctx, candidate, domain); cErr != nil {
+				errs = append(errs, cErr)
+			}
+		}
+	}
+	if jarErr := m.deleteImportedCookiesDomain(env.ID, domain); jarErr != nil {
+		errs = append(errs, jarErr)
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
+	}
+	m.openKitchenSitesMu.Lock()
+	sites := m.loadPersistedSitesForEnvLocked(env.ID)
+	delete(sites, domain)
+	saveErr := m.savePersistedSitesForEnvLocked(env.ID, sites)
 	m.openKitchenSitesMu.Unlock()
 	return saveErr
 }
 
 // ClearAllOpenKitchenBrowserSessions stops every active isolated browser
 // session, terminates managed browser processes cleanly, and removes all
-// isolated browser profile directories and saved site records.
+// isolated browser profile directories and saved site records across all
+// environments.
 func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error {
 	if m == nil {
 		return nil
@@ -371,22 +520,33 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 		delete(m.agentBrowserSessions, key)
 	}
 	browsers := make([]struct {
-		agentID string
+		mapKey  string
 		browser *nativeBrowser
 	}, 0, len(m.browsers))
-	for agentID, b := range m.browsers {
+	for mapKey, b := range m.browsers {
 		browsers = append(browsers, struct {
-			agentID string
+			mapKey  string
 			browser *nativeBrowser
-		}{agentID: agentID, browser: b})
+		}{mapKey: mapKey, browser: b})
 	}
 	m.mu.Unlock()
 
+	var stopErrs []error
 	for _, s := range pooled {
-		errs = append(errs, s.close())
+		if err := s.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+			m.mu.Lock()
+			m.agentBrowserStray = append(m.agentBrowserStray, s)
+			m.mu.Unlock()
+		}
 	}
 	for _, item := range browsers {
-		errs = append(errs, m.stopNativeBrowser(item.agentID, item.browser))
+		if err := m.stopNativeBrowserByKey(item.mapKey, item.browser); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	if stopErr := errors.Join(stopErrs...); stopErr != nil {
+		return codedErrorf("ENV_STOP_FAILED", "failed to stop active browser sessions: %w", stopErr)
 	}
 
 	for _, root := range m.openKitchenBrowserProfilesRoots() {
@@ -394,8 +554,153 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 			errs = append(errs, rmErr)
 		}
 	}
+	if m.options.StateDirectory != "" {
+		jarRoot := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-env-cookies")
+		if rmErr := os.RemoveAll(jarRoot); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, rmErr)
+		}
+	}
 	m.openKitchenSitesMu.Lock()
-	if sitesPath := m.openKitchenSitesPath(); sitesPath != "" {
+	if m.options.StateDirectory != "" {
+		toolsDir := filepath.Join(m.options.StateDirectory, "computer-tools")
+		if entries, err := os.ReadDir(toolsDir); err == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if name == "open-kitchen-sites.json" || (strings.HasPrefix(name, "open-kitchen-sites-") && strings.HasSuffix(name, ".json")) {
+					if rmErr := os.Remove(filepath.Join(toolsDir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						errs = append(errs, rmErr)
+					}
+				}
+			}
+		}
+	}
+	m.openKitchenSitesMu.Unlock()
+	return errors.Join(errs...)
+}
+
+// ClearAllOpenKitchenBrowserSessionsForEnv stops every running browser session
+// belonging strictly to envID and deletes that environment's profile dirs,
+// imported cookie jar, and saved site metadata without disturbing other
+// environments. If stopping any session or browser process fails, no on-disk
+// files are deleted.
+func (m *Manager) ClearAllOpenKitchenBrowserSessionsForEnv(ctx context.Context, rawEnvID string) error {
+	if m == nil {
+		return nil
+	}
+	env, err := m.ResolveBrowserEnvironment(rawEnvID)
+	if err != nil {
+		return err
+	}
+	var initialStopErr error
+	if m.openKitchen != nil {
+		initialStopErr = m.openKitchen.StopSessionsForEnv(ctx, env.ID)
+	}
+	envLock := m.browserEnvLifecycleLock(env.ID)
+	envLock.Lock()
+	defer envLock.Unlock()
+	if env.ID != DefaultBrowserEnvironmentID && !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
+	}
+	return m.clearAllOpenKitchenBrowserSessionsForEnvLocked(ctx, env.ID, initialStopErr)
+}
+
+func (m *Manager) clearAllOpenKitchenBrowserSessionsForEnvLocked(ctx context.Context, envID string, initialStopErr error) error {
+	var stopErrs []error
+	if initialStopErr != nil {
+		stopErrs = append(stopErrs, initialStopErr)
+	}
+	if m.openKitchen != nil {
+		if err := m.openKitchen.StopSessionsForEnv(ctx, envID); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	m.mu.Lock()
+	pooled := make([]*agentBrowserSession, 0)
+	for key, session := range m.agentBrowserSessions {
+		if session == nil || session.browser == nil || session.browser.effectiveEnvID() != envID {
+			continue
+		}
+		if session.idle != nil {
+			session.idle.Stop()
+			session.idle = nil
+		}
+		pooled = append(pooled, session)
+		delete(m.agentBrowserSessions, key)
+	}
+	browsers := make([]struct {
+		mapKey  string
+		browser *nativeBrowser
+	}, 0)
+	seenBrowsers := map[*nativeBrowser]bool{}
+	for mapKey, b := range m.browsers {
+		if b == nil || b.effectiveEnvID() != envID {
+			continue
+		}
+		seenBrowsers[b] = true
+		browsers = append(browsers, struct {
+			mapKey  string
+			browser *nativeBrowser
+		}{mapKey: mapKey, browser: b})
+	}
+	launching := make([]*nativeBrowser, 0)
+	for b, bEnv := range m.launchingBrowsers {
+		if b == nil || bEnv != envID || seenBrowsers[b] {
+			continue
+		}
+		launching = append(launching, b)
+	}
+	m.mu.Unlock()
+
+	for _, s := range pooled {
+		if err := s.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+			m.mu.Lock()
+			m.agentBrowserStray = append(m.agentBrowserStray, s)
+			m.mu.Unlock()
+		}
+	}
+	for _, item := range browsers {
+		if err := m.stopNativeBrowserByKey(item.mapKey, item.browser); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+	for _, b := range launching {
+		if err := b.close(); err != nil {
+			stopErrs = append(stopErrs, err)
+		}
+	}
+
+	if stopErr := errors.Join(stopErrs...); stopErr != nil {
+		return codedErrorf("ENV_STOP_FAILED", "failed to stop active browser sessions for environment %q: %w", envID, stopErr)
+	}
+
+	var errs []error
+	for _, root := range m.openKitchenBrowserProfilesRoots() {
+		if envID == DefaultBrowserEnvironmentID {
+			entries, readErr := os.ReadDir(root)
+			if readErr != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if entry.Name() == "envs" {
+					continue
+				}
+				if rmErr := os.RemoveAll(filepath.Join(root, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					errs = append(errs, rmErr)
+				}
+			}
+		} else {
+			envDir := filepath.Join(root, "envs", envID)
+			if rmErr := os.RemoveAll(envDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				errs = append(errs, rmErr)
+			}
+		}
+	}
+	if jarErr := m.deleteImportedCookieJar(envID); jarErr != nil {
+		errs = append(errs, jarErr)
+	}
+	m.openKitchenSitesMu.Lock()
+	if sitesPath := m.openKitchenSitesPathForEnv(envID); sitesPath != "" {
 		if rmErr := os.Remove(sitesPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			errs = append(errs, rmErr)
 		}
@@ -405,10 +710,18 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 }
 
 func (m *Manager) offlineProfileDirs(runningProfiles map[string]bool) []string {
+	return m.offlineProfileDirsForEnv(DefaultBrowserEnvironmentID, runningProfiles)
+}
+
+func (m *Manager) offlineProfileDirsForEnv(envID string, runningProfiles map[string]bool) []string {
 	var dirs []string
 	seen := map[string]bool{}
 	for _, root := range m.openKitchenBrowserProfilesRoots() {
-		entries, err := os.ReadDir(root)
+		scanRoot := root
+		if envID != "" && envID != DefaultBrowserEnvironmentID {
+			scanRoot = filepath.Join(root, "envs", envID)
+		}
+		entries, err := os.ReadDir(scanRoot)
 		if err != nil {
 			continue
 		}
@@ -416,7 +729,10 @@ func (m *Manager) offlineProfileDirs(runningProfiles map[string]bool) []string {
 			if !entry.IsDir() {
 				continue
 			}
-			profileDir := filepath.Clean(filepath.Join(root, entry.Name()))
+			if (envID == "" || envID == DefaultBrowserEnvironmentID) && entry.Name() == "envs" {
+				continue
+			}
+			profileDir := filepath.Clean(filepath.Join(scanRoot, entry.Name()))
 			if runningProfiles[profileDir] || seen[profileDir] {
 				continue
 			}
@@ -440,9 +756,9 @@ func profileCookieDBPaths(profileDir string) []string {
 	return paths
 }
 
-func (m *Manager) offlineProfileCookieDBs(runningProfiles map[string]bool) []string {
+func (m *Manager) offlineProfileCookieDBsForEnv(envID string, runningProfiles map[string]bool) []string {
 	var paths []string
-	for _, profileDir := range m.offlineProfileDirs(runningProfiles) {
+	for _, profileDir := range m.offlineProfileDirsForEnv(envID, runningProfiles) {
 		paths = append(paths, profileCookieDBPaths(profileDir)...)
 	}
 	return paths

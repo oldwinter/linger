@@ -189,6 +189,15 @@ type Manager struct {
 	// checkpoints, emergency stop, and isolated profile session management.
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
+	browserEnvMu       sync.Mutex
+	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
+	// environment deletion against concurrent launches, cookie imports, and
+	// visited-site writes. Lock order:
+	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu    sync.Mutex
+	browserEnvLocks     map[string]*sync.RWMutex
+	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
 	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
 	// hosts the cross-platform throttled CUA Watch PiP feed.
 	cuaPip *cuaPipController
@@ -386,6 +395,7 @@ type operation struct {
 	preview       *workspacePreview
 	nativeBrowser *nativeBrowser
 	nativeProxy   *nativeCDPProxy
+	browserEnvID  string
 	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.
@@ -1326,13 +1336,13 @@ func describeBrowserMode(tools []tool, userChrome, chromeRequired, connectable b
 	}
 	for index := range tools {
 		if tools[index].Name == "browser_navigate" || tools[index].Name == "browser_tabs" {
-			tools[index].Description += note
+			tools[index].Description += note + browserEnvToolNote
 		}
 		if tools[index].Name == "browser_navigate" {
 			tools[index].Description += siteSkillNote
 		}
 	}
-	return tools
+	return attachBrowserEnvToToolSchemas(tools)
 }
 
 // siteSkillNote leaves the choice of tools on a site to a Skill written for

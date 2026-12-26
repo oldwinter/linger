@@ -581,6 +581,55 @@ describe("WatchPipModule", () => {
     }
   }
 
+  it("drops the prior environment preview even at the same frame sequence", () => {
+    mainWin.focused = false;
+    const push = (changes: Partial<OpenKitchenSessionView>) =>
+      pushSnapshot(
+        makeSnapshot([
+          makeSession({
+            browserEnvId: "first",
+            frameDataUrl: undefined,
+            ...changes,
+          }),
+        ]),
+      );
+    push({ frameDataUrl: VALID_FRAME_A });
+    const win = createdWindows[0]!;
+    win.emit("ready-to-show");
+    const item = () => mod.windowSnapshot().items[0]!;
+    push({ envColor: "#3b82f6" });
+    expect(item().frameDataUrl).toBe(VALID_FRAME_A);
+    push({ browserEnvId: "second", envColor: "#a855f7" });
+    expect(item().envColor).toBe("#a855f7");
+    expect(item().frameDataUrl).toBeUndefined();
+    push({});
+    expect(item().frameDataUrl).toBeUndefined();
+    push({ frameDataUrl: VALID_FRAME_B, frameSeq: 2 });
+    expect(item().frameDataUrl).toBe(VALID_FRAME_B);
+    push({ isolated: false, frameSeq: 2 });
+    expect(item().frameDataUrl).toBeUndefined();
+  });
+
+  it("does not recover a veiled preview when switching environments", () => {
+    mainWin.focused = false;
+    pushSnapshot(makeSnapshot([makeSession({ browserEnvId: "first" })]));
+    createdWindows[0]!.emit("ready-to-show");
+    const item = () => mod.windowSnapshot().items[0]!;
+    pushSnapshot(
+      makeSnapshot([
+        makeSession({ browserEnvId: "second", stepKind: "vault_fill" }),
+      ]),
+    );
+    expect(item().privacyVeil).toBe(true);
+    expect(item().frameDataUrl).toBeUndefined();
+    pushSnapshot(
+      makeSnapshot([
+        makeSession({ browserEnvId: "second", frameDataUrl: undefined }),
+      ]),
+    );
+    expect(item().frameDataUrl).toBeUndefined();
+  });
+
   it("auto-shows with showInactive when main window is unfocused, marks transient overlay, and enforces zero-idle watch lease", async () => {
     expect(permissionRequestDenied).toBe(true);
     expect(permissionCheckResult).toBe(false);

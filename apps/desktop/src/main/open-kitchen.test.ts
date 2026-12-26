@@ -190,6 +190,40 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     });
   });
 
+  it("carries browser environment colors into PiP without overriding explicit legacy fields", () => {
+    const work = {
+      state: "browsing",
+      isolated: true,
+      browser_env_name: "Work",
+      browser_env_color: "purple",
+    };
+    const snap = normalizeOpenKitchenSnapshot(
+      {
+        available: true,
+        sessions: [
+          { ...work, session_id: "work" },
+          {
+            ...work,
+            session_id: "legacy",
+            env_color: "#112233",
+            env_label: "Legacy",
+          },
+          { ...work, session_id: "default", browser_env_color: "neutral" },
+        ],
+      },
+      { packState: "installed", airgapEnabled: false },
+    );
+    expect(snap.sessions[0]).toMatchObject({
+      envColor: "#a855f7",
+      envLabel: "Work",
+    });
+    expect(snap.sessions[1]).toMatchObject({
+      envColor: "#112233",
+      envLabel: "Legacy",
+    });
+    expect(snap.sessions[2]?.envColor).toBeUndefined();
+  });
+
   it("normalizes isolated profile site lists without exposing cookie values", () => {
     const sites = normalizeProfileSitesSnapshot({
       profile_isolated: true,

@@ -99,7 +99,8 @@ func (op *operation) pinTakeoverPage(ctx context.Context, reportedURL string) (*
 	if err != nil {
 		return nil, errTakeoverPageLost
 	}
-	_, releaseLane, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+	lane := browserLaneForEnv(op.spec.AgentID, op.getBrowserEnvID())
+	_, releaseLane, err := op.manager.holdLane(ctx, lane)
 	if err != nil {
 		releaseCalls()
 		return nil, errTakeoverPageLost
@@ -126,7 +127,7 @@ func (op *operation) pinTakeoverPage(ctx context.Context, reportedURL string) (*
 		op.browser == nil || op.browser.closed() || !op.nativeProxy.pause() {
 		return nil, errTakeoverPageLost
 	}
-	journal, err := op.manager.namedJournal(browserLane(op.spec.AgentID))
+	journal, err := op.manager.namedJournal(lane)
 	if err != nil || journal.blocked() || op.manager.journal.blocksFocus() {
 		return nil, errTakeoverPageLost
 	}

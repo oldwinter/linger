@@ -235,7 +235,8 @@ const api: LingerDesktopApi = {
       return () => ipcRenderer.off(IPC.previewFrameRefused, listener);
     },
     view: {
-      open: (id, url) => ipcRenderer.invoke(IPC.previewOpen, id, url),
+      open: (id, url, envId) =>
+        ipcRenderer.invoke(IPC.previewOpen, id, url, envId),
       place: (id, bounds) => ipcRenderer.invoke(IPC.previewPlace, id, bounds),
       hide: (id) => ipcRenderer.invoke(IPC.previewHide, id),
       command: (id, command) =>
@@ -650,10 +651,23 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.openKitchenSendInput, { sessionId, input }),
     stopSession: (sessionId) =>
       ipcRenderer.invoke(IPC.openKitchenStopSession, sessionId),
-    listProfileSites: () => ipcRenderer.invoke(IPC.openKitchenListProfileSites),
-    clearSiteSession: (domain) =>
-      ipcRenderer.invoke(IPC.openKitchenClearSiteSession, domain),
-    clearAllSessions: () => ipcRenderer.invoke(IPC.openKitchenClearAllSessions),
+    listProfileSites: (envId) =>
+      ipcRenderer.invoke(IPC.openKitchenListProfileSites, envId),
+    clearSiteSession: (domain, envId) =>
+      ipcRenderer.invoke(IPC.openKitchenClearSiteSession, domain, envId),
+    clearAllSessions: (envId) =>
+      ipcRenderer.invoke(IPC.openKitchenClearAllSessions, envId),
+    listEnvironments: () => ipcRenderer.invoke(IPC.openKitchenListEnvironments),
+    createEnvironment: (input) =>
+      ipcRenderer.invoke(IPC.openKitchenCreateEnvironment, input),
+    updateEnvironment: (input) =>
+      ipcRenderer.invoke(IPC.openKitchenUpdateEnvironment, input),
+    deleteEnvironment: (id) =>
+      ipcRenderer.invoke(IPC.openKitchenDeleteEnvironment, id),
+    previewCookieImport: (input) =>
+      ipcRenderer.invoke(IPC.openKitchenPreviewCookieImport, input),
+    importCookies: (input) =>
+      ipcRenderer.invoke(IPC.openKitchenImportCookies, input),
   },
   resources: {
     getHealth: () => ipcRenderer.invoke(IPC.resourcesGetHealth),

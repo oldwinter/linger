@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -224,6 +225,34 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
     );
     expect(container).toBeEmptyDOMElement();
   });
+
+  it.each(["navigate", "vault_fill"])(
+    "preserves a preview only within one environment and isolation mode on %s",
+    async (stepKind) => {
+      const initial = makeSession({ browserEnvId: "first" });
+      const { push } = installMockDesktopOpenKitchen(makeSnapshot([initial]));
+      render(<OpenKitchenInlineViewport roomId="room-1" variant="dock" />);
+      const preview = await screen.findByTestId("open-kitchen-pip-expand");
+      const image = () => preview.querySelector("img");
+      const update = (changes: Partial<OpenKitchenSessionView>) => {
+        act(() =>
+          push(
+            makeSnapshot([{ ...initial, frameDataUrl: undefined, ...changes }]),
+          ),
+        );
+      };
+      update({ browserEnvColor: "blue" });
+      expect(image()?.getAttribute("src")).toBe(initial.frameDataUrl);
+      update({ browserEnvId: "second", stepKind });
+      expect(image()).toBeNull();
+      update({});
+      expect(image()).toBeNull();
+      update({ frameSeq: 2, frameDataUrl: initial.frameDataUrl });
+      expect(image()).not.toBeNull();
+      update({ frameSeq: 2, isolated: false });
+      expect(image()).toBeNull();
+    },
+  );
 
   it("renders Raycast PiP viewport with sanitized domain, cursor highlight, expand modal, and red emergency Stop", async () => {
     const onEmergencyStop = vi.fn();
