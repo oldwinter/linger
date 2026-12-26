@@ -698,6 +698,22 @@ export function useRoomMessageDelivery({
             ),
           });
         }
+        // A legacy roster check can fail before the final queue check.
+        // Only the queue may retry an unposted draft, even if cleanup fails.
+        if (isNew && validateQueuedSend && !attemptedWrite) {
+          setOutgoing((items) =>
+            items.filter(
+              (item) =>
+                item.clientId !== sending.clientId ||
+                !sameScope(item.scope, sending.scope),
+            ),
+          );
+          await outbox.remove(sending.scope, sending.clientId, {
+            ...sending,
+            heldByPerson: true,
+          });
+          throw error;
+        }
         const failed = uploadSaveFailed
           ? outboxPersistenceFailedIntent(
               {

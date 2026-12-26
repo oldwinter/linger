@@ -26,6 +26,7 @@ import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { subscribeCommittedIdempotencyKeys } from "../room-drafts";
+import { roomQueryKey } from "../room-queries";
 import { composerMessages } from "./composer.messages";
 import {
   roomMessageSender,
@@ -778,6 +779,51 @@ describe("Room Message delivery identity", () => {
     expect(reloaded.result.current.outgoing).toEqual([]);
     expect(create).not.toHaveBeenCalled();
   });
+
+  it.each(["offline", "withdrawn", "changed"])(
+    "leaves a pre-POST legacy roster failure with the queue (%s)",
+    async (reason) => {
+      const scope = testOutboxScope("room-1");
+      const createMessage = vi.fn<TestRouteHandler>(() => committedMessage());
+      const { outbox, queryClient, result, server } = renderLiveDelivery({
+        createMessage,
+      });
+      queryClient.setQueryData(roomQueryKey(scope.tenantId, scope.roomId), {
+        id: scope.roomId,
+        supports_membership_review: false,
+      });
+      let current = true;
+      const members = vi.fn<TestRouteHandler>(() => {
+        if (reason === "changed") return { items: [], has_more: false };
+        current = reason !== "withdrawn";
+        throw new TypeError("Roster unavailable");
+      });
+      server.on("GET", "/v0/rooms/{roomId}/members", members);
+
+      await act(async () => {
+        const outcome = await result.current.sendMessage({
+          body: "Queued",
+          expectedMembership: [
+            { actor_id: "member", joined_at: "2026-12-20T00:00:00Z" },
+          ],
+          files: [],
+          mentions: [],
+          messageIdempotencyKey: "roster-unposted",
+          onCommitted: vi.fn(),
+          validateQueuedSend: () => current,
+        });
+        expect(outcome.ok).toBe(false);
+        if (reason === "changed")
+          expect(outcome).toMatchObject({
+            error: { code: "ROOM_MEMBERS_CHANGED" },
+          });
+      });
+      expect(members).toHaveBeenCalledOnce();
+      expect(createMessage).not.toHaveBeenCalled();
+      expect(result.current.outgoing).toEqual([]);
+      expect(await outbox.list(scope)).toEqual([]);
+    },
+  );
 
   it("restores a queued POST that reached the network before navigation", async () => {
     const outbox = createMemoryRoomMessageOutbox();
@@ -2434,6 +2480,7 @@ function renderLiveDelivery({
 }) {
   const { client, server } = messageClient(createMessage);
   const queryClient = new QueryClient();
+  const outbox = createMemoryRoomMessageOutbox();
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
@@ -2443,11 +2490,12 @@ function renderLiveDelivery({
         composition: liveComposition(client),
         messagesQueryKey: ["messages"],
         roomId: "room-1",
-        ...useTestOutbox("room-1"),
+        outbox,
+        outboxScope: testOutboxScope("room-1"),
       }),
     { wrapper },
   );
-  return { ...view, server };
+  return { ...view, outbox, queryClient, server };
 }
 
 /**
