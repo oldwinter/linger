@@ -9,6 +9,7 @@ import {
   classifyInterfaceEntries,
   discoverAddresses,
   extractHostName,
+  ipv4CidrsOverlap,
   isAllowedHostHeader,
   isBenchmarkOrProxyTunIpv4,
   isIpv4InCidr,
@@ -435,7 +436,7 @@ describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
     expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/0")).toBe(false);
   });
 
-  it("safely widens /32 mesh virtual LAN adapters to /24 unless overlapping a physical LAN /24", () => {
+  it("safely widens /32 mesh virtual LAN adapters to /24 unless overlapping any physical LAN CIDR (/8../32)", () => {
     const safeMesh = discoverAddresses(
       {
         en0: [ifaceWithPrefix("192.168.1.42", 24)],
@@ -444,17 +445,56 @@ describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
       { manualVirtualNetHosts: ["easytier.home.arpa"] },
     );
     expect(safeMesh.lan).toEqual(["192.168.1.42"]);
+    expect(safeMesh.lanCidrs).toEqual(["192.168.1.0/24"]);
     expect(safeMesh.autoVpn).toEqual(["10.126.126.5"]);
     expect(safeMesh.vpn).toEqual(["easytier.home.arpa", "10.126.126.5"]);
     expect(safeMesh.vpnCidrs).toEqual(["10.126.126.0/24"]);
 
-    // When a /32 mesh adapter shares the physical LAN /24, NEVER widen it to /24.
-    const overlappingMesh = discoverAddresses({
+    // When a /32 mesh adapter overlaps a physical /24, /23, or /16 LAN CIDR, NEVER widen it.
+    const overlapping24 = discoverAddresses({
       en0: [ifaceWithPrefix("192.168.1.42", 24)],
       et_0: [ifaceWithPrefix("192.168.1.50", 32)],
     });
-    expect(overlappingMesh.lan).toEqual(["192.168.1.42"]);
-    expect(overlappingMesh.vpn).toEqual(["192.168.1.50"]);
-    expect(overlappingMesh.vpnCidrs).toEqual(["192.168.1.50/32"]);
+    expect(overlapping24.lanCidrs).toEqual(["192.168.1.0/24"]);
+    expect(overlapping24.vpnCidrs).toEqual(["192.168.1.50/32"]);
+
+    const overlapping16 = discoverAddresses({
+      en0: [ifaceWithPrefix("10.126.126.42", 16)],
+      et_0: [ifaceWithPrefix("10.126.126.5", 32)],
+    });
+    expect(overlapping16.lanCidrs).toEqual(["10.126.0.0/16"]);
+    expect(overlapping16.vpnCidrs).toEqual(["10.126.126.5/32"]);
+
+    const overlapping23 = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.42", 23)],
+      et_0: [ifaceWithPrefix("192.168.0.5", 32)],
+    });
+    expect(overlapping23.lanCidrs).toEqual(["192.168.0.0/23"]);
+    expect(overlapping23.vpnCidrs).toEqual(["192.168.0.5/32"]);
+
+    // Missing prefixBits on a LAN interface falls back safely to /24.
+    const missingLanMask = discoverAddresses({
+      en0: [
+        {
+          address: "192.168.50.10",
+          netmask: "",
+          family: "IPv4",
+          mac: "00:11:22:33:44:55",
+          internal: false,
+          cidr: null,
+        },
+      ],
+    });
+    expect(missingLanMask.lanCidrs).toEqual(["192.168.50.0/24"]);
+
+    // Direct ipv4CidrsOverlap edge checks across /8, /16, /23, /24, /32, disjoint, and /0.
+    expect(ipv4CidrsOverlap("10.126.126.0/24", "10.126.0.0/16")).toBe(true);
+    expect(ipv4CidrsOverlap("10.126.0.0/16", "10.126.126.5/32")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.0.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.1.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("10.0.0.0/8", "10.126.126.0/24")).toBe(true);
+    expect(ipv4CidrsOverlap("192.168.1.0/24", "10.126.126.0/24")).toBe(false);
+    expect(ipv4CidrsOverlap("192.168.0.0/23", "192.168.2.0/24")).toBe(false);
+    expect(ipv4CidrsOverlap("10.0.0.0/0", "10.126.126.0/24")).toBe(false);
   });
 });

@@ -22,6 +22,7 @@ export interface DirectAddressClassification {
 
 export interface DiscoveredAddresses {
   readonly lan: readonly string[];
+  readonly lanCidrs?: readonly string[];
   readonly tailscale: readonly string[];
   readonly autoTailscale?: readonly string[];
   readonly vpn?: readonly string[];
@@ -31,6 +32,7 @@ export interface DiscoveredAddresses {
 }
 
 export interface DiscoveredAddressesResult extends DiscoveredAddresses {
+  readonly lanCidrs: readonly string[];
   readonly autoTailscale: readonly string[];
   readonly vpn: readonly string[];
   readonly autoVpn: readonly string[];
@@ -301,19 +303,59 @@ function ipv4ToUint32(ip: string): number | null {
   );
 }
 
-export function isIpv4InCidr(ip: string, cidr: string): boolean {
+function uint32ToIpv4(num: number): string {
+  return [
+    (num >>> 24) & 0xff,
+    (num >>> 16) & 0xff,
+    (num >>> 8) & 0xff,
+    num & 0xff,
+  ].join(".");
+}
+
+function parseIpv4Cidr(cidr: string): {
+  readonly network: number;
+  readonly mask: number;
+  readonly prefixBits: number;
+} | null {
   const slashIdx = cidr.lastIndexOf("/");
-  if (slashIdx <= 0) return false;
+  if (slashIdx <= 0) return null;
   const baseIp = cidr.slice(0, slashIdx).trim();
   const rawBits = cidr.slice(slashIdx + 1).trim();
-  if (!/^\d{1,2}$/u.test(rawBits)) return false;
+  if (!/^\d{1,2}$/u.test(rawBits)) return null;
   const prefixBits = Number(rawBits);
-  if (prefixBits < 1 || prefixBits > 32) return false;
-  const ipNum = ipv4ToUint32(ip);
+  if (prefixBits < 1 || prefixBits > 32) return null;
   const baseNum = ipv4ToUint32(baseIp);
-  if (ipNum === null || baseNum === null) return false;
+  if (baseNum === null) return null;
   const mask = prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
-  return (ipNum & mask) >>> 0 === (baseNum & mask) >>> 0;
+  return { network: (baseNum & mask) >>> 0, mask, prefixBits };
+}
+
+function normalizeIpv4Cidr(ip: string, prefixBits: number): string | null {
+  if (!Number.isInteger(prefixBits) || prefixBits < 1 || prefixBits > 32) {
+    return null;
+  }
+  const num = ipv4ToUint32(ip);
+  if (num === null) return null;
+  const mask = prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
+  return `${uint32ToIpv4((num & mask) >>> 0)}/${prefixBits}`;
+}
+
+export function isIpv4InCidr(ip: string, cidr: string): boolean {
+  const parsed = parseIpv4Cidr(cidr);
+  if (!parsed) return false;
+  const ipNum = ipv4ToUint32(ip);
+  if (ipNum === null) return false;
+  return (ipNum & parsed.mask) >>> 0 === parsed.network;
+}
+
+// Reports whether two IPv4 CIDR networks intersect (either contains or equals
+// the other). Rejects invalid or `/0` CIDRs as non-overlapping.
+export function ipv4CidrsOverlap(cidrA: string, cidrB: string): boolean {
+  const a = parseIpv4Cidr(cidrA);
+  const b = parseIpv4Cidr(cidrB);
+  if (!a || !b) return false;
+  const broaderMask = a.prefixBits <= b.prefixBits ? a.mask : b.mask;
+  return (a.network & broaderMask) >>> 0 === (b.network & broaderMask) >>> 0;
 }
 
 function isReservedManualIpv4(ip: string): boolean {
@@ -589,11 +631,18 @@ export function discoverAddresses(
   }
 
   const classified = classifyInterfaceEntries(ipv4Entries);
-  const lanSlash24Set = new Set<string>();
-  for (const lanIp of classified.lan) {
-    const slash24 = ipv4Subnet24Cidr(lanIp);
-    if (slash24) lanSlash24Set.add(slash24);
+  const acceptedLanSet = new Set(classified.lan);
+  const lanCidrSet = new Set<string>();
+  for (const entry of ipv4Entries) {
+    const { bucket, canonicalIp } = classifyInterfaceEntry(entry);
+    if (bucket === "lan" && acceptedLanSet.has(canonicalIp)) {
+      const bits =
+        entry.prefixBits >= 1 && entry.prefixBits <= 32 ? entry.prefixBits : 24;
+      const normalized = normalizeIpv4Cidr(canonicalIp, bits);
+      if (normalized) lanCidrSet.add(normalized);
+    }
   }
+  const lanCidrs = [...lanCidrSet].sort(compareAscii);
   const acceptedVpnSet = new Set(classified.vpn);
   const vpnCidrSet = new Set<string>();
   for (const entry of ipv4Entries) {
@@ -604,11 +653,14 @@ export function discoverAddresses(
       // Dedicated mesh adapters (EasyTier, ZeroTier, NetBird, Nebula) on
       // macOS/Windows frequently assign a host `/32` address on a shared `/24`
       // virtual overlay. Safely widen `/32` to its `/24` ONLY when that `/24`
-      // does not overlap any physical LAN `/24` (preventing allowLan=false bypass).
+      // does not overlap ANY discovered physical LAN CIDR (`/8`..`/32`).
       if (isMesh && bits === 32 && isRfc1918Ipv4(canonicalIp)) {
-        const slash24 = ipv4Subnet24Cidr(canonicalIp);
-        if (slash24 && !lanSlash24Set.has(slash24)) {
-          vpnCidrSet.add(slash24);
+        const candidate24 = ipv4Subnet24Cidr(canonicalIp);
+        if (
+          candidate24 &&
+          !lanCidrs.some((lanCidr) => ipv4CidrsOverlap(candidate24, lanCidr))
+        ) {
+          vpnCidrSet.add(candidate24);
           continue;
         }
       }
@@ -639,6 +691,7 @@ export function discoverAddresses(
 
   return {
     lan: merged.lan,
+    lanCidrs,
     tailscale: merged.tailscale,
     autoTailscale,
     vpn: merged.vpn,

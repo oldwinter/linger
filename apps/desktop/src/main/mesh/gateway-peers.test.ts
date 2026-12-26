@@ -147,4 +147,55 @@ it("accepts only Tailscale IPs (and optional loopback) as mesh peers", () => {
       allowedVpnCidrs: ["169.254.10.2/24"],
     }),
   ).toBe(false);
+
+  // Defense-in-depth fail-closed boundary: when allowLan is false, any IPv4
+  // peer inside a discovered physical LAN CIDR (/24, /23, /16, /8) is rejected
+  // even if mistakenly listed in allowedVpnCidrs or allowedVpnIps.
+  expect(
+    isAllowedMeshPeerIp("192.168.1.50", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      lanCidrs: ["192.168.1.0/24"],
+      allowedVpnCidrs: ["192.168.1.50/32"],
+      allowedVpnIps: ["192.168.1.50"],
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("10.126.126.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      lanCidrs: ["10.126.0.0/16"],
+      allowedVpnCidrs: ["10.126.126.0/24"],
+      allowedVpnIps: ["10.126.126.9"],
+    }),
+  ).toBe(false);
+  expect(
+    isAllowedMeshPeerIp("192.168.0.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      lanCidrs: ["192.168.0.0/23"],
+      allowedVpnCidrs: ["192.168.0.0/24"],
+    }),
+  ).toBe(false);
+  // Tailscale CGNAT and non-overlapping VPN peers remain allowed.
+  expect(
+    isAllowedMeshPeerIp("100.64.10.2", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      lanCidrs: ["10.126.0.0/16"],
+    }),
+  ).toBe(true);
+  expect(
+    isAllowedMeshPeerIp("10.126.126.9", {
+      allowLan: false,
+      allowVpn: true,
+      allowLoopback: false,
+      lanCidrs: ["192.168.1.0/24"],
+      allowedVpnCidrs: ["10.126.126.0/24"],
+    }),
+  ).toBe(true);
 });

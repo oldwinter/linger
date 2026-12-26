@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import {
   discoverAddresses,
   extractHostName,
+  ipv4CidrsOverlap,
   ipv4Subnet24Cidr,
   isAllowedHostHeader,
   isIpv4InCidr,
@@ -74,6 +75,7 @@ export interface MeshPeerIpPolicy {
   readonly allowLoopback?: boolean;
   readonly allowLan?: boolean;
   readonly allowVpn?: boolean;
+  readonly lanCidrs?: readonly string[];
   readonly allowedVpnCidrs?: readonly string[];
   readonly allowedVpnIps?: readonly string[];
 }
@@ -97,6 +99,7 @@ export function isAllowedMeshPeerIp(
     typeof policy === "boolean" ? false : (policy.allowLan ?? false);
   const allowVpn =
     typeof policy === "boolean" ? false : (policy.allowVpn ?? false);
+  const lanCidrs = typeof policy === "boolean" ? undefined : policy.lanCidrs;
   const allowedVpnCidrs =
     typeof policy === "boolean" ? undefined : policy.allowedVpnCidrs;
   const allowedVpnIps =
@@ -107,6 +110,13 @@ export function isAllowedMeshPeerIp(
   if (allowLoopback && (ip === "127.0.0.1" || ip === "::1")) return true;
   if (allowLan && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) {
     return true;
+  }
+  // Hard fail-closed boundary: when allowLan is false, NEVER admit any IPv4
+  // peer inside a discovered physical LAN CIDR regardless of VPN rules.
+  if (!allowLan && lanCidrs) {
+    for (const lanCidr of lanCidrs) {
+      if (isIpv4InCidr(ip, lanCidr)) return false;
+    }
   }
   if (allowVpn && (isRfc1918Ipv4(ip) || isPrivateLanIpv6(ip))) {
     if (allowedVpnCidrs) {
@@ -496,24 +506,31 @@ export class TailscaleMeshGateway {
 
   #localAddressSnapshot(): {
     readonly ips: ReadonlySet<string>;
+    readonly lanCidrs: readonly string[];
     readonly vpnCidrs: readonly string[];
     readonly vpnIps: readonly string[];
   } {
     const discovered = this.#discoveredAddresses();
     const lanSet = new Set(discovered.lan);
-    const lanSlash24Set = new Set<string>();
-    for (const lanIp of discovered.lan) {
-      const slash24 = ipv4Subnet24Cidr(lanIp);
-      if (slash24) lanSlash24Set.add(slash24);
-    }
+    const lanCidrs =
+      discovered.lanCidrs && discovered.lanCidrs.length > 0
+        ? discovered.lanCidrs
+        : discovered.lan
+            .map((lanIp) => ipv4Subnet24Cidr(lanIp))
+            .filter((cidr): cidr is string => cidr !== null);
+    const inPhysicalLan = (ip: string): boolean =>
+      lanSet.has(ip) || lanCidrs.some((lanCidr) => isIpv4InCidr(ip, lanCidr));
     const vpnIpsList = (discovered.vpn ?? []).filter(
-      (ip) => this.#allowLanPeers || !lanSet.has(ip),
+      (ip) => this.#allowLanPeers || !inPhysicalLan(ip),
     );
     const vpnCidrs = (discovered.vpnCidrs ?? []).filter((cidr) => {
       if (this.#allowLanPeers) return true;
       const baseIp = cidr.split("/", 1)[0]?.trim() ?? "";
-      if (lanSet.has(baseIp)) return false;
-      return !discovered.lan.some((lanIp) => isIpv4InCidr(lanIp, cidr));
+      if (inPhysicalLan(baseIp)) return false;
+      return (
+        !lanCidrs.some((lanCidr) => ipv4CidrsOverlap(cidr, lanCidr)) &&
+        !discovered.lan.some((lanIp) => isIpv4InCidr(lanIp, cidr))
+      );
     });
     const manualHosts = this.#options.getManualVirtualNetHosts?.() ?? [];
     const ips = new Set<string>([
@@ -530,15 +547,18 @@ export class TailscaleMeshGateway {
       } else if (isRfc1918Ipv4(validated) || isPrivateLanIpv6(validated)) {
         const manualSlash24 = ipv4Subnet24Cidr(validated);
         const overlapsPhysicalLan =
-          lanSet.has(validated) ||
-          (manualSlash24 !== null && lanSlash24Set.has(manualSlash24));
+          inPhysicalLan(validated) ||
+          (manualSlash24 !== null &&
+            lanCidrs.some((lanCidr) =>
+              ipv4CidrsOverlap(manualSlash24, lanCidr),
+            ));
         if (this.#allowLanPeers || !overlapsPhysicalLan) {
           ips.add(validated);
           vpnIpSet.add(validated);
         }
       }
     }
-    return { ips, vpnCidrs, vpnIps: [...vpnIpSet] };
+    return { ips, lanCidrs, vpnCidrs, vpnIps: [...vpnIpSet] };
   }
 
   #localIps(): ReadonlySet<string> {
@@ -579,6 +599,7 @@ export class TailscaleMeshGateway {
         allowLoopback: this.#allowLoopbackPeers,
         allowLan: this.#allowLanPeers,
         allowVpn: this.#allowVpnPeers,
+        lanCidrs: snapshot.lanCidrs,
         allowedVpnCidrs: snapshot.vpnCidrs,
         allowedVpnIps: snapshot.vpnIps,
       })

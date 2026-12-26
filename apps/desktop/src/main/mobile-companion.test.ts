@@ -1186,8 +1186,11 @@ describe("MobileCompanionModule", () => {
       sessionCookie: async () => "teamhub_session=web_cookie_123",
       discoverAddresses: () => ({
         lan: ["192.168.1.42"],
+        lanCidrs: ["192.168.1.0/24"],
         tailscale: ["100.88.1.2"],
+        autoTailscale: ["100.88.1.2"],
         vpn: ["10.126.126.2"],
+        autoVpn: ["10.126.126.2"],
         vpnCidrs: ["10.126.126.2/24"],
         allIps: [
           "127.0.0.1",
@@ -1265,6 +1268,17 @@ describe("MobileCompanionModule", () => {
       expect(refreshedOpts.getManualVirtualNetHosts?.()).toEqual([
         "10.126.126.9",
         "studio.easytier.local",
+      ]);
+      // P3-R3-3: #discoverAddresses() preserves autoTailscale, autoVpn, and lanCidrs
+      // even when manualVirtualNetHosts are merged.
+      const discoveredWithManual = refreshedOpts.getAddresses?.();
+      expect(discoveredWithManual?.autoVpn).toEqual(["10.126.126.2"]);
+      expect(discoveredWithManual?.autoTailscale).toEqual(["100.88.1.2"]);
+      expect(discoveredWithManual?.lanCidrs).toEqual(["192.168.1.0/24"]);
+      expect(discoveredWithManual?.vpn).toEqual([
+        "10.126.126.9",
+        "studio.easytier.local",
+        "10.126.126.2",
       ]);
       // SPKI fingerprint MUST remain identical while new SANs are covered.
       expect(refreshedOpts.tlsMaterial!.fingerprint).toBe(initialFingerprint);

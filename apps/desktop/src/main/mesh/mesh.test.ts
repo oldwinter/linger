@@ -2352,6 +2352,110 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     expect(
       (await requestAsPeer(port3, "10.200.0.9", `10.200.0.9:${port3}`)).status,
     ).toBe(200);
+
+    // Helper for building OS NetworkInterfaceInfo stubs with exact prefix lengths.
+    const ifaceEntry = (
+      address: string,
+      prefixBits: number,
+    ): os.NetworkInterfaceInfo => {
+      const mask =
+        prefixBits === 32 ? 0xffffffff : (~0 << (32 - prefixBits)) >>> 0;
+      const netmask = [
+        (mask >>> 24) & 0xff,
+        (mask >>> 16) & 0xff,
+        (mask >>> 8) & 0xff,
+        mask & 0xff,
+      ].join(".");
+      return {
+        address,
+        netmask,
+        family: "IPv4",
+        mac: "00:11:22:33:44:55",
+        internal: false,
+        cidr: `${address}/${prefixBits}`,
+      };
+    };
+
+    const startOverlapGateway = async (
+      interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+      manualHosts: readonly string[] = [],
+    ): Promise<number> => {
+      const gw = new TailscaleMeshGateway({
+        bindHost: "127.0.0.1",
+        port: 0,
+        hostName: () => "Studio Hub",
+        hostname: "studio-hub",
+        getUpstreamOrigin: () => upstreamOrigin,
+        getAddresses: () => discoverAddresses(interfaces),
+        ...(manualHosts.length > 0
+          ? { getManualVirtualNetHosts: () => manualHosts }
+          : {}),
+        invites: new MeshInviteManager(),
+        mintSession: async () => "cookie",
+        allowLoopbackPeers: false,
+        allowLanPeers: false,
+        allowVpnPeers: true,
+        getPeerAddress: (req) => String(req.headers["x-test-peer"] ?? ""),
+      });
+      const listenPort = await gw.start();
+      cleanups.push(() => gw.stop());
+      return listenPort;
+    };
+
+    // Scenario 1: en0 192.168.1.42/24 + et_0 192.168.1.50/32 -> BOTH .50 and .51 MUST return 403!
+    const p1 = await startOverlapGateway({
+      en0: [ifaceEntry("192.168.1.42", 24)],
+      et_0: [ifaceEntry("192.168.1.50", 32)],
+    });
+    for (const peer of ["192.168.1.50", "192.168.1.51"]) {
+      const res = await requestAsPeer(p1, peer, `192.168.1.50:${p1}`);
+      expect(res.status, `scenario 1 peer ${peer}`).toBe(403);
+      expect(res.body.error).toBe("MESH_PEER_FORBIDDEN");
+    }
+
+    // Scenario 2: en0 10.126.126.42/16 + et_0 10.126.126.5/32 -> peer 10.126.126.9 MUST return 403!
+    const p2 = await startOverlapGateway({
+      en0: [ifaceEntry("10.126.126.42", 16)],
+      et_0: [ifaceEntry("10.126.126.5", 32)],
+    });
+    for (const peer of ["10.126.126.9", "10.126.5.9"]) {
+      const res = await requestAsPeer(p2, peer, `10.126.126.5:${p2}`);
+      expect(res.status, `scenario 2 peer ${peer}`).toBe(403);
+      expect(res.body.error).toBe("MESH_PEER_FORBIDDEN");
+    }
+
+    // Scenario 3: en0 10.126.126.42/16 + manual 10.126.126.9 -> peer 10.126.126.9 MUST return 403!
+    const p3 = await startOverlapGateway(
+      { en0: [ifaceEntry("10.126.126.42", 16)] },
+      ["10.126.126.9"],
+    );
+    const s3 = await requestAsPeer(p3, "10.126.126.9", `10.126.126.9:${p3}`);
+    expect(s3.status).toBe(403);
+    expect(s3.body.error).toBe("MESH_PEER_FORBIDDEN");
+
+    // Scenario 4: en0 192.168.1.42/23 + et_0 192.168.0.5/32 -> peer 192.168.0.9 MUST return 403!
+    const p4 = await startOverlapGateway({
+      en0: [ifaceEntry("192.168.1.42", 23)],
+      et_0: [ifaceEntry("192.168.0.5", 32)],
+    });
+    for (const peer of ["192.168.0.9", "192.168.0.5"]) {
+      const res = await requestAsPeer(p4, peer, `192.168.0.5:${p4}`);
+      expect(res.status, `scenario 4 peer ${peer}`).toBe(403);
+      expect(res.body.error).toBe("MESH_PEER_FORBIDDEN");
+    }
+
+    // Scenario 5 (positive control): en0 192.168.1.42/24 + et_0 10.126.126.5/32 ->
+    // EasyTier peer 10.126.126.9 passes (200) while physical LAN peer 192.168.1.50 returns 403.
+    const p5 = await startOverlapGateway({
+      en0: [ifaceEntry("192.168.1.42", 24)],
+      et_0: [ifaceEntry("10.126.126.5", 32)],
+    });
+    expect(
+      (await requestAsPeer(p5, "10.126.126.9", `10.126.126.5:${p5}`)).status,
+    ).toBe(200);
+    const s5Lan = await requestAsPeer(p5, "192.168.1.50", `10.126.126.5:${p5}`);
+    expect(s5Lan.status).toBe(403);
+    expect(s5Lan.body.error).toBe("MESH_PEER_FORBIDDEN");
   });
 
   it("TailscaleMeshModule explicitly passes allowVpnPeers and immediately refreshes hubEndpoints on manual virtual LAN updates", async () => {

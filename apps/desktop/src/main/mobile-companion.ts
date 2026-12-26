@@ -1010,8 +1010,11 @@ export class MobileCompanionModule implements Module {
     );
     return {
       lan: merged.lan,
+      ...(base.lanCidrs ? { lanCidrs: base.lanCidrs } : {}),
       tailscale: merged.tailscale,
+      autoTailscale: base.autoTailscale ?? base.tailscale,
       vpn: merged.vpn,
+      autoVpn: base.autoVpn ?? base.vpn ?? [],
       ...(base.vpnCidrs ? { vpnCidrs: base.vpnCidrs } : {}),
       allIps: Array.from(new Set([...base.allIps, ...mergedIps])),
     };
