@@ -6168,6 +6168,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Losslessly roll back a Personal Wiki page Document to an earlier Version.
+     * @description Appends a new immutable Document Version reusing the target Version's stored Markdown content object when content differs, or returns already_current when the target Version is already current or has identical SHA-256 content. Protected by optimistic locking on expected_current_version_id, staging-refresh exclusion, and Idempotency-Key replay.
+     */
+    post: operations["rollbackPersonalWikiDocumentVersion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/documents/batch-trash": {
     parameters: {
       query?: never;
@@ -13038,6 +13062,8 @@ export interface components {
       draft_capability: "none" | "read" | "write";
       /** @description TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization. */
       can_edit_native_content: boolean;
+      /** @description True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version. */
+      can_rollback_wiki_version?: boolean;
       from: components["schemas"]["UnifiedDocumentFrom"][];
       capabilities: components["schemas"]["UnifiedDocumentCapabilities"];
       /** @description Additive V2 access projection. Legacy capabilities and from remain separate compatibility fields during the rolling window and are not duplicated as V2 aliases. */
@@ -13079,6 +13105,18 @@ export interface components {
       source_invocation_id?: components["schemas"]["Id"];
       exporter_schema_version?: number;
       created_at: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiDocumentVersionRollbackRequest: {
+      expected_current_version_id: components["schemas"]["Id"];
+    };
+    /** @enum {string} */
+    PersonalWikiDocumentVersionRollbackStatus: "restored" | "already_current";
+    PersonalWikiDocumentVersionRollbackResult: {
+      status: components["schemas"]["PersonalWikiDocumentVersionRollbackStatus"];
+      version: components["schemas"]["DocumentVersion"];
+      restored_from_version_id: components["schemas"]["Id"];
+      restored_from_version_number: number;
+      wiki_revision_id: components["schemas"]["Id"];
     };
     DocumentRevisionInput: {
       id: components["schemas"]["Id"];
@@ -42404,6 +42442,51 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Document"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackPersonalWikiDocumentVersion: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackRequest"];
+      };
+    };
+    responses: {
+      /** @description Target Version is already current or has identical content; no new Version was appended. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
+        };
+      };
+      /** @description Lossless rollback appended a new current Document Version and advanced the Personal Wiki revision. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
         };
       };
       400: components["responses"]["BadRequest"];

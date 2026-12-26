@@ -835,17 +835,19 @@ func (a *App) deleteMyDocumentFolder(c *gin.Context) {
 }
 
 func documentModel(value document.Document) httpapi.Document {
+	canRollbackWikiVersion := value.CanRollbackWikiVersion
 	model := httpapi.Document{
 		Id: value.ID, TenantId: value.TenantID, Title: value.Title, Format: value.Format,
 		RepresentationFormat: value.RepresentationFormat,
 		Owner:                unifiedDocumentActorModel(value.Owner), Creator: unifiedDocumentActorModel(value.Creator),
-		Status:               httpapi.UnifiedDocumentStatus(value.Status),
-		DraftCapability:      httpapi.DocumentDraftCapability(value.DraftCapability),
-		CanEditNativeContent: value.CanEditNativeContent,
-		Capabilities:         documentCapabilitiesModel(value.Capabilities),
-		From:                 make([]httpapi.UnifiedDocumentFrom, 0, len(value.From)),
-		SizeBytes:            &value.SizeBytes,
-		CreatedAt:            value.CreatedAt, UpdatedAt: value.UpdatedAt,
+		Status:                 httpapi.UnifiedDocumentStatus(value.Status),
+		DraftCapability:        httpapi.DocumentDraftCapability(value.DraftCapability),
+		CanEditNativeContent:   value.CanEditNativeContent,
+		CanRollbackWikiVersion: &canRollbackWikiVersion,
+		Capabilities:           documentCapabilitiesModel(value.Capabilities),
+		From:                   make([]httpapi.UnifiedDocumentFrom, 0, len(value.From)),
+		SizeBytes:              &value.SizeBytes,
+		CreatedAt:              value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
 	if value.CurrentVersion != nil {
 		model.CurrentVersion = &httpapi.UnifiedDocumentVersionRef{

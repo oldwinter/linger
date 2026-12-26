@@ -4029,6 +4029,13 @@ operations:
       - related
     server_action: wiki_related
   - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback
+    operation_id: rollbackPersonalWikiDocumentVersion
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human one-click UI lossless version rollback workflow for Personal Wiki pages.
+  - method: POST
     path: /v0/tenants/{tenantId}/personal-wiki/garden-export
     operation_id: exportPersonalWikiGarden
     domain: wiki

@@ -12278,6 +12278,24 @@ func (e PersonalWikiDispatchFailureReason) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiDocumentVersionRollbackStatus.
+const (
+	PersonalWikiDocumentVersionRollbackStatusAlreadyCurrent PersonalWikiDocumentVersionRollbackStatus = "already_current"
+	PersonalWikiDocumentVersionRollbackStatusRestored       PersonalWikiDocumentVersionRollbackStatus = "restored"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiDocumentVersionRollbackStatus enum.
+func (e PersonalWikiDocumentVersionRollbackStatus) Valid() bool {
+	switch e {
+	case PersonalWikiDocumentVersionRollbackStatusAlreadyCurrent:
+		return true
+	case PersonalWikiDocumentVersionRollbackStatusRestored:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiFailureReason.
 const (
 	PersonalWikiFailureReasonComputerOffline     PersonalWikiFailureReason = "computer_offline"
@@ -23167,8 +23185,11 @@ type Document struct {
 	AccessV2 *DocumentAccessEnvelopeV2 `json:"access_v2,omitempty"`
 
 	// CanEditNativeContent TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization.
-	CanEditNativeContent bool                        `json:"can_edit_native_content"`
-	Capabilities         UnifiedDocumentCapabilities `json:"capabilities"`
+	CanEditNativeContent bool `json:"can_edit_native_content"`
+
+	// CanRollbackWikiVersion True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version.
+	CanRollbackWikiVersion *bool                       `json:"can_rollback_wiki_version,omitempty"`
+	Capabilities           UnifiedDocumentCapabilities `json:"capabilities"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt       Timestamp                         `json:"created_at"`
@@ -33012,6 +33033,27 @@ type PersonalWikiDiagnosticsLatestRefresh struct {
 // PersonalWikiDispatchFailureReason Full machine-readable failure reason recorded on a Wiki refresh dispatch failure.
 type PersonalWikiDispatchFailureReason string
 
+// PersonalWikiDocumentVersionRollbackRequest defines model for PersonalWikiDocumentVersionRollbackRequest.
+type PersonalWikiDocumentVersionRollbackRequest struct {
+	// ExpectedCurrentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExpectedCurrentVersionId Id `json:"expected_current_version_id"`
+}
+
+// PersonalWikiDocumentVersionRollbackResult defines model for PersonalWikiDocumentVersionRollbackResult.
+type PersonalWikiDocumentVersionRollbackResult struct {
+	// RestoredFromVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RestoredFromVersionId     Id                                        `json:"restored_from_version_id"`
+	RestoredFromVersionNumber int                                       `json:"restored_from_version_number"`
+	Status                    PersonalWikiDocumentVersionRollbackStatus `json:"status"`
+	Version                   DocumentVersion                           `json:"version"`
+
+	// WikiRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiRevisionId Id `json:"wiki_revision_id"`
+}
+
+// PersonalWikiDocumentVersionRollbackStatus defines model for PersonalWikiDocumentVersionRollbackStatus.
+type PersonalWikiDocumentVersionRollbackStatus string
+
 // PersonalWikiExcludedSourceSample defines model for PersonalWikiExcludedSourceSample.
 type PersonalWikiExcludedSourceSample struct {
 	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -41581,6 +41623,12 @@ type ListRelatedPersonalWikiPagesParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// RollbackPersonalWikiDocumentVersionParams defines parameters for RollbackPersonalWikiDocumentVersion.
+type RollbackPersonalWikiDocumentVersionParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetPersonalWikiPreviewParams defines parameters for GetPersonalWikiPreview.
 type GetPersonalWikiPreviewParams struct {
 	RefreshId string `form:"refresh_id" json:"refresh_id"`
@@ -42733,6 +42781,9 @@ type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesReque
 
 // UploadPersonalWikiDocumentMultipartRequestBody defines body for UploadPersonalWikiDocument for multipart/form-data ContentType.
 type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest
+
+// RollbackPersonalWikiDocumentVersionJSONRequestBody defines body for RollbackPersonalWikiDocumentVersion for application/json ContentType.
+type RollbackPersonalWikiDocumentVersionJSONRequestBody = PersonalWikiDocumentVersionRollbackRequest
 
 // ExportPersonalWikiGardenJSONRequestBody defines body for ExportPersonalWikiGarden for application/json ContentType.
 type ExportPersonalWikiGardenJSONRequestBody = WikiGardenExportRequest

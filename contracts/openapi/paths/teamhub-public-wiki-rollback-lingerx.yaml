@@ -1,0 +1,97 @@
+personalWikiDocumentVersionRollback:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: documentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: documentVersionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Documents]
+    operationId: rollbackPersonalWikiDocumentVersion
+    summary: Losslessly roll back a Personal Wiki page Document to an earlier Version.
+    description: >-
+      Appends a new immutable Document Version reusing the target Version's stored Markdown content
+      object when content differs, or returns already_current when the target Version is already
+      current or has identical SHA-256 content. Protected by optimistic locking on
+      expected_current_version_id, staging-refresh exclusion, and Idempotency-Key replay.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/PersonalWikiDocumentVersionRollbackRequest"
+    responses:
+      "200":
+        description: Target Version is already current or has identical content; no new Version was appended.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PersonalWikiDocumentVersionRollbackResult"
+      "201":
+        description: Lossless rollback appended a new current Document Version and advanced the Personal Wiki revision.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PersonalWikiDocumentVersionRollbackResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+components:
+  schemas:
+    PersonalWikiDocumentVersionRollbackRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - expected_current_version_id
+      properties:
+        expected_current_version_id:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    PersonalWikiDocumentVersionRollbackStatus:
+      type: string
+      enum:
+        - restored
+        - already_current
+      x-enum-varnames:
+        - PersonalWikiDocumentVersionRollbackStatusRestored
+        - PersonalWikiDocumentVersionRollbackStatusAlreadyCurrent
+    PersonalWikiDocumentVersionRollbackResult:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - version
+        - restored_from_version_id
+        - restored_from_version_number
+        - wiki_revision_id
+      properties:
+        status:
+          $ref: "#/components/schemas/PersonalWikiDocumentVersionRollbackStatus"
+        version:
+          $ref: "../components/room-documents.yaml#/components/schemas/DocumentVersion"
+        restored_from_version_id:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+        restored_from_version_number:
+          type: integer
+          minimum: 1
+        wiki_revision_id:
+          $ref: "../components/common.yaml#/components/schemas/Id"
