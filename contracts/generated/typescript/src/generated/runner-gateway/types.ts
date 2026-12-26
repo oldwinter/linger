@@ -2846,6 +2846,10 @@ export interface RunnerHello {
     | "dsh"
   )[];
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.
+   */
+  runtime_diagnostics_pending?: boolean;
   capabilities: RunnerCapability[];
   workspace_grants: WorkspaceGrant[];
   agent_runners: AgentRunnerSnapshot[];
@@ -3115,6 +3119,10 @@ export interface RunnerRuntimeDiagnostics {
   sent_at: Timestamp;
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.
+   */
+  runtime_diagnostics_pending?: boolean;
   /**
    * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
    */

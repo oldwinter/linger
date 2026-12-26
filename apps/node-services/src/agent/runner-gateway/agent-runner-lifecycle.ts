@@ -106,13 +106,6 @@ export class AgentRunnerLifecycle {
   ): Promise<number> {
     options.signal?.throwIfAborted();
     return this.runAgentMutation(options.agentId, async () => {
-      this.owners
-        .connections()
-        .requireLocalPlacement(
-          options.placement,
-          options.modelId,
-          options.reasoningEffort,
-        );
       const computerId = options.placement.computerId;
       const connection = this.owners.connections().getConnection(computerId);
       if (!connection?.connected) {
@@ -139,6 +132,13 @@ export class AgentRunnerLifecycle {
       ) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
+      this.owners
+        .connections()
+        .requireLocalPlacement(
+          options.placement,
+          options.modelId,
+          options.reasoningEffort,
+        );
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -234,6 +234,15 @@ export class AgentRunnerLifecycle {
         computerId,
         new Map(placements.map((placement) => [placement.agentId, placement])),
       );
+    }
+    // Keep raw TeamHub placements while the Daemon finishes its startup
+    // diagnostics backfill. Resolving against a partial model catalog would
+    // emit false placement.unavailable warnings and reject queued activation.
+    if (
+      this.owners.connections().getConnection(computerId)
+        ?.awaitingInitialRuntimeDiagnosticsSync
+    ) {
+      return [];
     }
     return placements.flatMap((placement) => {
       const resolved = this.#tryResolveRawPlacement(computerId, placement);

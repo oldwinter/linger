@@ -8962,6 +8962,10 @@
         "runtime_diagnostics": {
           "$ref": "#/$defs/RuntimeDiagnostics"
         },
+        "runtime_diagnostics_pending": {
+          "description": "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
+          "type": "boolean"
+        },
         "capabilities": {
           "type": "array",
           "uniqueItems": true,
@@ -9161,6 +9165,10 @@
         },
         "runtime_diagnostics": {
           "$ref": "#/$defs/RuntimeDiagnostics"
+        },
+        "runtime_diagnostics_pending": {
+          "description": "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
+          "type": "boolean"
         },
         "windows_git_bash": {
           "description": "Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.",

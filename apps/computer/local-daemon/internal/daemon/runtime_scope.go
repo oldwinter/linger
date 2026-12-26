@@ -16,6 +16,32 @@ func (d *Daemon) runtimeEnabled(kind string) bool {
 	return runtimeEnabled(d.enabledRuntimes, kind)
 }
 
+// initialRuntimeDiagnosticsPending identifies the startup split where the
+// preferred Runtime was discovered synchronously and the remaining enabled
+// Runtimes are still being probed by the monitor. An empty enabled scope means
+// the daemon intentionally discovered the complete default scope up front.
+func (d *Daemon) initialRuntimeDiagnosticsPending(diagnostics json.RawMessage) bool {
+	if len(d.enabledRuntimes) <= 1 {
+		return false
+	}
+	var rows []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(diagnostics, &rows) != nil {
+		return true
+	}
+	seen := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		seen[row.Type] = struct{}{}
+	}
+	for _, runtimeType := range d.enabledRuntimes {
+		if _, ok := seen[runtimeType]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func validateRuntimeInventoryScope(scope, runtimes []string, diagnostics json.RawMessage, observations []transport.RegistrationObservation) error {
 	if scope == nil {
 		return nil

@@ -147,6 +147,7 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 		return transport.Hello{}, 0, err
 	}
 	runtimes, runtimeDiagnostics, runtimeObservations, snapshotRev := d.runtimeInventoryWithRevision()
+	runtimeDiagnosticsPending := d.initialRuntimeDiagnosticsPending(runtimeDiagnostics)
 	// runner.hello is sent before runner.welcome reveals service_features, so
 	// welcome-gated fields (non-legacy reasoning efforts, available_version,
 	// explicit model concurrency, runtime identity/override diagnostics,
@@ -171,19 +172,20 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	helloActiveOperations := filterGatewayActiveOperations(activeOperations, false)
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
-		ProtocolVersion:    d.protocolVersion,
-		RunnerID:           d.computerID,
-		ConnectionNonce:    nonce,
-		Identity:           deviceIdentity,
-		SentAt:             time.Now().UTC(),
-		DisplayName:        d.displayName,
-		Runtimes:           helloRuntimes,
-		RuntimeDiagnostics: helloDiagnostics,
-		WorkspaceGrants:    append(json.RawMessage(nil), d.workspaceGrants...),
-		Capabilities:       d.capabilities(),
-		Registrations:      registrations,
-		AgentRunners:       helloAgentRunners,
-		ActiveOperations:   helloActiveOperations,
+		ProtocolVersion:           d.protocolVersion,
+		RunnerID:                  d.computerID,
+		ConnectionNonce:           nonce,
+		Identity:                  deviceIdentity,
+		SentAt:                    time.Now().UTC(),
+		DisplayName:               d.displayName,
+		Runtimes:                  helloRuntimes,
+		RuntimeDiagnostics:        helloDiagnostics,
+		RuntimeDiagnosticsPending: runtimeDiagnosticsPending,
+		WorkspaceGrants:           append(json.RawMessage(nil), d.workspaceGrants...),
+		Capabilities:              d.capabilities(),
+		Registrations:             registrations,
+		AgentRunners:              helloAgentRunners,
+		ActiveOperations:          helloActiveOperations,
 	}
 	hello.Signature, err = deviceIdentity.Sign(transport.IdentityProofPayload(hello))
 	if err != nil {
@@ -777,6 +779,7 @@ func (d *Daemon) updateRuntimeInventory(
 	d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 	revision := d.diagnosticsRevision
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	runtimeDiagnosticsPending := d.initialRuntimeDiagnosticsPending(d.runtimeDiagnostics)
 	d.inventoryMu.Unlock()
 
 	if reconcileAction.reason != "" {
@@ -804,6 +807,7 @@ func (d *Daemon) updateRuntimeInventory(
 	if d.cliTools.Load() {
 		ev.CLIToolsSupported = new(true)
 	}
+	ev.RuntimeDiagnosticsPending = &runtimeDiagnosticsPending
 	if d.dshExtensions.Load() {
 		supported := true
 		ev.DshExtensionsSupported = &supported

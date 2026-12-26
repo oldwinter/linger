@@ -385,6 +385,51 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     unsubscribe();
   });
 
+  it("holds placements during the initial diagnostics backfill and resumes queued readiness", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    placeAgent(gateway, placement());
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        runtime_diagnostics_pending: true,
+      },
+      peer,
+    );
+
+    let settled = false;
+    const readiness = gateway
+      .ensureReadyLocalAgentRunner(localRequirement("agent-reviewer"))
+      .finally(() => {
+        settled = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
+      false,
+    );
+
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:05.000Z",
+      revision: 2,
+      runtime_diagnostics: runtimeDiagnostics({
+        ready: ["codex", "claude"],
+      }),
+      runtime_diagnostics_pending: false,
+    });
+    const ensure = await vi.waitFor(() =>
+      requireCommand(peer, "agent_runner.ensure"),
+    );
+    await acknowledgeReady(connection, ensure);
+    await expect(readiness).resolves.toBe(1);
+  });
+
   it("completes Local Agent readiness only after the Daemon confirms the Agent Runner", async () => {
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
     const peer = new RecordingPeer();

@@ -9141,6 +9141,11 @@ export const runnerGatewayEnvelopeSchema = {
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
         },
+        runtime_diagnostics_pending: {
+          description:
+            "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
+          type: "boolean",
+        },
         capabilities: {
           type: "array",
           uniqueItems: true,
@@ -9348,6 +9353,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
+        },
+        runtime_diagnostics_pending: {
+          description:
+            "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
+          type: "boolean",
         },
         windows_git_bash: {
           description:

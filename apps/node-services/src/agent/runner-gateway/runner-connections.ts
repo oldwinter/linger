@@ -106,6 +106,7 @@ import {
 } from "./runner-operation.js";
 
 const POST_WELCOME_DSH_SYNC_TIMEOUT_MS = 10_000;
+const INITIAL_RUNTIME_DIAGNOSTICS_SYNC_TIMEOUT_MS = 10_000;
 /** RFC 6455 application close code used when a Runner misses its heartbeat deadline. */
 export const RUNNER_HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000;
 
@@ -467,6 +468,11 @@ export class RunnerConnections {
       if (needsPostWelcomeDshSync) {
         connection.awaitingPostWelcomeDshSync = true;
       }
+      const needsInitialRuntimeDiagnosticsSync =
+        hello.runtime_diagnostics_pending === true;
+      if (needsInitialRuntimeDiagnosticsSync) {
+        connection.awaitingInitialRuntimeDiagnosticsSync = true;
+      }
       await this.send(connection, welcome);
       if (needsPostWelcomeDshSync) {
         const timer = setTimeout(() => {
@@ -495,6 +501,45 @@ export class RunnerConnections {
         }, this.context.options.postWelcomeDshSyncTimeoutMs ?? POST_WELCOME_DSH_SYNC_TIMEOUT_MS);
         timer.unref?.();
         connection.postWelcomeDshSyncTimer = timer;
+      }
+      if (needsInitialRuntimeDiagnosticsSync) {
+        const timer = setTimeout(() => {
+          if (
+            !connection.connected ||
+            this.#connections.get(connection.runnerId) !== connection ||
+            !connection.awaitingInitialRuntimeDiagnosticsSync
+          ) {
+            return;
+          }
+          connection.awaitingInitialRuntimeDiagnosticsSync = false;
+          delete connection.initialRuntimeDiagnosticsSyncTimer;
+          logAgentEvent(
+            "warn",
+            "runner.connection.runtime_diagnostics_sync_timeout",
+            {
+              computerId: connection.runnerId,
+              connectionEpoch: connection.connectionEpoch,
+            },
+          );
+          void this.owners
+            .lifecycle()
+            .refreshComputerPlacements(connection.runnerId)
+            .then(() => this.#finishAgentRunnerHandshake(connection))
+            .catch((error: unknown) => {
+              logAgentEvent(
+                "warn",
+                "runner.connection.runtime_diagnostics_sync_failed",
+                {
+                  computerId: connection.runnerId,
+                  connectionEpoch: connection.connectionEpoch,
+                  error,
+                },
+              );
+              this.disconnect(connection);
+            });
+        }, this.context.options.initialRuntimeDiagnosticsSyncTimeoutMs ?? INITIAL_RUNTIME_DIAGNOSTICS_SYNC_TIMEOUT_MS);
+        timer.unref?.();
+        connection.initialRuntimeDiagnosticsSyncTimer = timer;
       }
       const commandId = `registration-snapshot-${this.context.createId()}`;
       (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
@@ -996,6 +1041,16 @@ export class RunnerConnections {
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
+        if (
+          connection.awaitingInitialRuntimeDiagnosticsSync &&
+          envelope.runtime_diagnostics_pending !== true
+        ) {
+          connection.awaitingInitialRuntimeDiagnosticsSync = false;
+          if (connection.initialRuntimeDiagnosticsSyncTimer) {
+            clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
+            delete connection.initialRuntimeDiagnosticsSyncTimer;
+          }
+        }
         if (connection.postWelcomeDshSyncTimer) {
           // Cancel the barrier timeout synchronously once a valid post-welcome
           // diagnostics frame has been validated and merged, before the first
@@ -1045,12 +1100,17 @@ export class RunnerConnections {
             ),
           });
         }
-        await this.owners
-          .lifecycle()
-          .refreshComputerPlacements(
-            connection.runnerId,
-            envelope.agent_runners,
-          );
+        if (!connection.awaitingInitialRuntimeDiagnosticsSync) {
+          await this.owners
+            .lifecycle()
+            .refreshComputerPlacements(
+              connection.runnerId,
+              envelope.agent_runners,
+            );
+          if (connection.agentRunnerHandshake) {
+            this.#finishAgentRunnerHandshake(connection);
+          }
+        }
         if (connection.awaitingPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = false;
           await this.owners
@@ -1700,6 +1760,7 @@ export class RunnerConnections {
   }
 
   #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
+    if (connection.awaitingInitialRuntimeDiagnosticsSync) return;
     const waiters = connection.agentRunnerHandshake;
     if (!waiters) return;
     delete connection.agentRunnerHandshake;
@@ -1713,6 +1774,11 @@ export class RunnerConnections {
     }
     connection.awaitingPostWelcomeDshSync = false;
     delete connection.deferredDshReconcileOperations;
+    if (connection.initialRuntimeDiagnosticsSyncTimer) {
+      clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
+      delete connection.initialRuntimeDiagnosticsSyncTimer;
+    }
+    connection.awaitingInitialRuntimeDiagnosticsSync = false;
     this.#finishAgentRunnerHandshake(connection);
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);

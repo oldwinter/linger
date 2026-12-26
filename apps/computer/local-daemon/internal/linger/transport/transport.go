@@ -12,20 +12,21 @@ import (
 // Hello contains only device proof and observed local capabilities. Enrollment
 // credentials are carried by the concrete transport and never enter this type.
 type Hello struct {
-	ProtocolVersion    string
-	RunnerID           string
-	ConnectionNonce    string
-	DisplayName        string
-	Identity           Identity
-	Signature          []byte
-	SentAt             time.Time
-	Runtimes           []string
-	RuntimeDiagnostics json.RawMessage
-	Capabilities       []string
-	WorkspaceGrants    json.RawMessage
-	AgentRunners       json.RawMessage
-	ActiveOperations   json.RawMessage
-	Registrations      []RegistrationObservation
+	ProtocolVersion           string
+	RunnerID                  string
+	ConnectionNonce           string
+	DisplayName               string
+	Identity                  Identity
+	Signature                 []byte
+	SentAt                    time.Time
+	Runtimes                  []string
+	RuntimeDiagnostics        json.RawMessage
+	RuntimeDiagnosticsPending bool
+	Capabilities              []string
+	WorkspaceGrants           json.RawMessage
+	AgentRunners              json.RawMessage
+	ActiveOperations          json.RawMessage
+	Registrations             []RegistrationObservation
 }
 
 func IdentityProofPayload(hello Hello) []byte {

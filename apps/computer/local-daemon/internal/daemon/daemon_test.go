@@ -2620,3 +2620,26 @@ func TestDaemonFlushesRuntimeInventoryUpdatedBeforeWelcome(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialRuntimeDiagnosticsPendingOnlyForConfiguredBackfill(t *testing.T) {
+	partial := json.RawMessage(`[{"type":"codex"}]`)
+	complete := json.RawMessage(`[{"type":"codex"},{"type":"pi"}]`)
+	for _, test := range []struct {
+		name    string
+		enabled []string
+		raw     json.RawMessage
+		want    bool
+	}{
+		{name: "partial configured scope", enabled: []string{"codex", "pi"}, raw: partial, want: true},
+		{name: "complete configured scope", enabled: []string{"codex", "pi"}, raw: complete, want: false},
+		{name: "single runtime", enabled: []string{"codex"}, raw: partial, want: false},
+		{name: "default scope", enabled: nil, raw: partial, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d := &Daemon{enabledRuntimes: test.enabled}
+			if got := d.initialRuntimeDiagnosticsPending(test.raw); got != test.want {
+				t.Fatalf("initialRuntimeDiagnosticsPending() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}

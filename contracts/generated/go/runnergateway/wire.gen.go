@@ -4330,23 +4330,24 @@ func (RunnerHelloDaemonIdentity) RequiredFields() []string {
 
 // RunnerHello mirrors the RunnerHello schema shape.
 type RunnerHello struct {
-	Type                 string                           `json:"type"`
-	ProtocolVersion      string                           `json:"protocol_version"`
-	DaemonVersion        string                           `json:"daemon_version"`
-	Platform             string                           `json:"platform"`
-	RunnerID             string                           `json:"runner_id"`
-	DisplayName          string                           `json:"display_name,omitempty"`
-	ConnectionNonce      string                           `json:"connection_nonce"`
-	DaemonIdentity       RunnerHelloDaemonIdentity        `json:"daemon_identity"`
-	RuntimeRegistrations []RuntimeRegistrationObservation `json:"runtime_registrations"`
-	SentAt               string                           `json:"sent_at"`
-	Capacity             *uint64                          `json:"capacity,omitempty"`
-	Runtimes             []string                         `json:"runtimes"`
-	RuntimeDiagnostics   []RuntimeDiagnostic              `json:"runtime_diagnostics"`
-	Capabilities         []string                         `json:"capabilities"`
-	WorkspaceGrants      []WorkspaceGrant                 `json:"workspace_grants"`
-	AgentRunners         []json.RawMessage                `json:"agent_runners"`
-	ActiveOperations     []ActiveOperation                `json:"active_operations"`
+	Type                      string                           `json:"type"`
+	ProtocolVersion           string                           `json:"protocol_version"`
+	DaemonVersion             string                           `json:"daemon_version"`
+	Platform                  string                           `json:"platform"`
+	RunnerID                  string                           `json:"runner_id"`
+	DisplayName               string                           `json:"display_name,omitempty"`
+	ConnectionNonce           string                           `json:"connection_nonce"`
+	DaemonIdentity            RunnerHelloDaemonIdentity        `json:"daemon_identity"`
+	RuntimeRegistrations      []RuntimeRegistrationObservation `json:"runtime_registrations"`
+	SentAt                    string                           `json:"sent_at"`
+	Capacity                  *uint64                          `json:"capacity,omitempty"`
+	Runtimes                  []string                         `json:"runtimes"`
+	RuntimeDiagnostics        []RuntimeDiagnostic              `json:"runtime_diagnostics"`
+	RuntimeDiagnosticsPending *bool                            `json:"runtime_diagnostics_pending,omitempty"`
+	Capabilities              []string                         `json:"capabilities"`
+	WorkspaceGrants           []WorkspaceGrant                 `json:"workspace_grants"`
+	AgentRunners              []json.RawMessage                `json:"agent_runners"`
+	ActiveOperations          []ActiveOperation                `json:"active_operations"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHello.
@@ -4429,18 +4430,19 @@ func (RunnerHeartbeat) RequiredFields() []string {
 
 // RunnerRuntimeDiagnostics mirrors the RunnerRuntimeDiagnostics schema shape.
 type RunnerRuntimeDiagnostics struct {
-	Type                   string              `json:"type"`
-	ProtocolVersion        string              `json:"protocol_version"`
-	RunnerID               string              `json:"runner_id"`
-	SentAt                 string              `json:"sent_at"`
-	Revision               uint64              `json:"revision"`
-	RuntimeDiagnostics     []RuntimeDiagnostic `json:"runtime_diagnostics"`
-	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
-	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
-	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
-	CLIToolsSupported      *bool               `json:"cli_tools_supported,omitempty"`
-	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
-	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
+	Type                      string              `json:"type"`
+	ProtocolVersion           string              `json:"protocol_version"`
+	RunnerID                  string              `json:"runner_id"`
+	SentAt                    string              `json:"sent_at"`
+	Revision                  uint64              `json:"revision"`
+	RuntimeDiagnostics        []RuntimeDiagnostic `json:"runtime_diagnostics"`
+	RuntimeDiagnosticsPending *bool               `json:"runtime_diagnostics_pending,omitempty"`
+	WindowsGitBash            *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations          []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners              []json.RawMessage   `json:"agent_runners,omitempty"`
+	CLIToolsSupported         *bool               `json:"cli_tools_supported,omitempty"`
+	DshExtensionsSupported    *bool               `json:"dsh_extensions_supported,omitempty"`
+	ByokDisplayName           *bool               `json:"byok_display_name,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

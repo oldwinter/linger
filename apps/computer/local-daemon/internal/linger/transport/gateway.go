@@ -547,10 +547,11 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerRuntimeDiagnostics, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
-			WindowsGitBash:         windowsGitBash,
-			CLIToolsSupported:      event.CLIToolsSupported,
-			DshExtensionsSupported: dshExtensionsSupported,
-			ByokDisplayName:        byokDisplayName,
+			RuntimeDiagnosticsPending: event.RuntimeDiagnosticsPending,
+			WindowsGitBash:            windowsGitBash,
+			CLIToolsSupported:         event.CLIToolsSupported,
+			DshExtensionsSupported:    dshExtensionsSupported,
+			ByokDisplayName:           byokDisplayName,
 		}
 		if len(event.ActiveOperations) > 0 {
 			if err := json.Unmarshal(event.ActiveOperations, &frame.ActiveOperations); err != nil {
@@ -836,6 +837,10 @@ func (s *gatewayStream) runnerHello() (wire.RunnerHello, error) {
 		SentAt:       s.hello.SentAt.Format(time.RFC3339Nano),
 		Runtimes:     append([]string{}, s.hello.Runtimes...),
 		Capabilities: append([]string{}, s.hello.Capabilities...),
+	}
+	if s.hello.RuntimeDiagnosticsPending {
+		pending := true
+		hello.RuntimeDiagnosticsPending = &pending
 	}
 	for _, part := range []struct {
 		raw    json.RawMessage
