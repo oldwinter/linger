@@ -1,4 +1,4 @@
-import { managedPiModelSource } from "@linger/service-kit/local-pi-model";
+import { isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import { isModelCallKind, type RunKind } from "../model-tasks.js";
@@ -11,6 +11,11 @@ import {
   type UsageLocalRuntimeType,
   type UsageTotalsEntry,
 } from "../usage-totals.js";
+import {
+  assertOptionalBooleanField,
+  classifyExecutionTargetHardened,
+  saturatingAddSafeInt,
+} from "./hardening-lingerx.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
   hasAsciiControlChars,
@@ -25,13 +30,6 @@ import {
 const DEFAULT_MAX_PENDING_RECORDS = 512;
 const MAX_MODEL_ID_LENGTH = 128;
 const MAX_REPORTED_MODEL_BYTES = 2 * 1024 ** 4; // 2 TiB upper sanity bound
-
-const DIRECT_LOCAL_MODEL_PREFIXES = [
-  "omlx/",
-  "omlx:",
-  "local/",
-  "local:",
-] as const;
 
 export interface LocalRuntimeAvailabilitySnapshot {
   readonly localModelAvailable: boolean;
@@ -81,32 +79,7 @@ export function classifyExecutionTarget(
   runtimeType: UsageLocalRuntimeType,
   model?: string,
 ): "local" | "cloud" {
-  const normalized = (model ?? "").trim().toLowerCase();
-  if (normalized.length > 0) {
-    const piSource = managedPiModelSource(normalized);
-    if (piSource === "byok") {
-      return "cloud";
-    }
-    if (piSource === "local") {
-      return "local";
-    }
-    if (
-      DIRECT_LOCAL_MODEL_PREFIXES.some((prefix) =>
-        normalized.startsWith(prefix),
-      )
-    ) {
-      return "local";
-    }
-  }
-  if (
-    runtimeType === "codex" ||
-    runtimeType === "claude" ||
-    runtimeType === "antigravity" ||
-    runtimeType === "gemini"
-  ) {
-    return "cloud";
-  }
-  return "cloud";
+  return classifyExecutionTargetHardened(runtimeType, model);
 }
 
 function readNonNegativeInt(value: unknown): number {
@@ -117,9 +90,12 @@ function readNonNegativeInt(value: unknown): number {
 }
 
 function parseRawRunUsageEntry(
-  raw: Record<string, unknown>,
+  raw: unknown,
   fallbackRuntime: UsageLocalRuntimeType,
 ): UsageTotalsEntry | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
   const input = readNonNegativeInt(raw.input);
   const cacheRead = readNonNegativeInt(raw.cache_read);
   const cacheWrite = readNonNegativeInt(raw.cache_write);
@@ -131,7 +107,8 @@ function parseRawRunUsageEntry(
   const model =
     modelRaw.length > 0 &&
     modelRaw.length <= MAX_MODEL_ID_LENGTH &&
-    !hasAsciiControlChars(modelRaw)
+    !hasAsciiControlChars(modelRaw) &&
+    !isDangerousKey(modelRaw)
       ? modelRaw
       : fallbackRuntime;
   return {
@@ -150,8 +127,10 @@ function toTokenUsageRecord(params: {
   readonly entry: UsageTotalsEntry;
   readonly timestamp: number;
 }): TokenUsageRecord | null {
-  const totalInputTokens =
-    params.entry.input + params.entry.cache_read + params.entry.cache_write;
+  const totalInputTokens = saturatingAddSafeInt(
+    saturatingAddSafeInt(params.entry.input, params.entry.cache_read),
+    params.entry.cache_write,
+  );
   const outputTokens = params.entry.output;
   if (totalInputTokens <= 0 && outputTokens <= 0) {
     return null;
@@ -297,16 +276,28 @@ export class HybridRouterRuntimeBridge {
         nextModelBytes = Math.floor(patch.activeLocalModelBytes);
       }
     }
+    const nextLocalAvailable = assertOptionalBooleanField(
+      patch.localModelAvailable,
+      "localModelAvailable",
+    );
+    const nextMemoryArbiterYielded = assertOptionalBooleanField(
+      patch.memoryArbiterYielded,
+      "memoryArbiterYielded",
+    );
+    const nextPrivacyAirlockEnabled = assertOptionalBooleanField(
+      patch.privacyAirlockEnabled,
+      "privacyAirlockEnabled",
+    );
     this.#activeLocalModelId = nextModelId;
     this.#activeLocalModelBytes = nextModelBytes;
-    if (patch.localModelAvailable !== undefined) {
-      this.#localModelAvailable = Boolean(patch.localModelAvailable);
+    if (nextLocalAvailable !== undefined) {
+      this.#localModelAvailable = nextLocalAvailable;
     }
-    if (patch.memoryArbiterYielded !== undefined) {
-      this.#memoryArbiterYielded = Boolean(patch.memoryArbiterYielded);
+    if (nextMemoryArbiterYielded !== undefined) {
+      this.#memoryArbiterYielded = nextMemoryArbiterYielded;
     }
-    if (patch.privacyAirlockEnabled !== undefined) {
-      this.#privacyAirlockEnabled = Boolean(patch.privacyAirlockEnabled);
+    if (nextPrivacyAirlockEnabled !== undefined) {
+      this.#privacyAirlockEnabled = nextPrivacyAirlockEnabled;
     }
 
     this.#updatedAt = new Date(this.#now()).toISOString();

@@ -12,6 +12,11 @@ import {
   normalizeLoopbackChatCompletionsUrl,
   OMLX_CACHE_STORE_HEADER,
 } from "../local-arena/types.js";
+import {
+  isUnavailableModelStatus,
+  raceWithAbortSignal,
+  readBoundedStreamBytes,
+} from "./hardening-lingerx.js";
 import type {
   HybridRouterRuntimeBridge,
   LocalRuntimeAvailabilitySnapshot,
@@ -207,12 +212,7 @@ function decodeCatalogEntry(
     statusLower === "running"
   ) {
     loaded = true;
-  } else if (
-    statusLower === "idle" ||
-    statusLower === "unloaded" ||
-    statusLower === "loading" ||
-    statusLower === "stopped"
-  ) {
+  } else if (isUnavailableModelStatus(statusLower)) {
     loaded = false;
   }
 
@@ -405,6 +405,7 @@ function decodeLegacyModelsList(payload: unknown): {
 async function readBoundedResponseJson(
   response: Response,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const declared = response.headers.get("content-length");
   if (declared !== null) {
@@ -415,31 +416,14 @@ async function readBoundedResponseJson(
     }
   }
   if (!response.body) {
-    const text = await response.text();
+    const text = await raceWithAbortSignal(response.text(), signal);
     if (Buffer.byteLength(text, "utf8") > maxBytes) return undefined;
     return JSON.parse(text) as unknown;
   }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          return undefined;
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = Buffer.concat(chunks, totalBytes).toString("utf8");
-  return JSON.parse(merged) as unknown;
+  const merged = await readBoundedStreamBytes(response.body, maxBytes, {
+    ...(signal ? { signal } : {}),
+  });
+  return JSON.parse(merged.toString("utf8")) as unknown;
 }
 
 async function fetchLoopbackStatusJson(options: {
@@ -474,12 +458,15 @@ async function fetchLoopbackStatusJson(options: {
     : timeoutSignal;
 
   try {
-    const response = await options.fetchImpl(validated, {
-      method: "GET",
-      headers,
-      redirect: "error",
+    const response = await raceWithAbortSignal(
+      options.fetchImpl(validated, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+      }),
       signal,
-    });
+    );
     if (
       response.type === "opaqueredirect" ||
       (response.status >= 300 && response.status < 400)
@@ -502,6 +489,7 @@ async function fetchLoopbackStatusJson(options: {
     const payload = await readBoundedResponseJson(
       response,
       MAX_OMLX_STATUS_RESPONSE_BYTES,
+      signal,
     );
     if (payload === undefined) {
       return { outcome: "unreachable" };
