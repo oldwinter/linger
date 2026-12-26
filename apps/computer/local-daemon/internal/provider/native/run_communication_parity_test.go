@@ -284,7 +284,9 @@ func TestRunCommunicationCancelRevokesBeforeOutcome(t *testing.T) {
 		if err != nil {
 			break
 		}
-		resp.Body.Close()
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("close bridge cancellation probe response: %v", err)
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("bridge still reachable while waiting for cancellation outcome")
 		}
