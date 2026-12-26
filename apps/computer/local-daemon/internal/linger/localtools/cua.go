@@ -1798,6 +1798,9 @@ func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments ma
 	if runtime.GOOS == "darwin" && arguments["scope"] != "desktop" {
 		c.notifyPiPActivity(name, arguments)
 	}
+	if cuaPipInputTools[name] && c.op != nil && c.op.manager != nil && c.op.manager.cuaPip != nil {
+		c.op.manager.cuaPip.NoteInputActivity(c.op, name)
+	}
 	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && arguments["scope"] != "desktop" {
 		c.scalePointerArgs(name, arguments)
 	}

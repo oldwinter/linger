@@ -150,6 +150,32 @@ func (m *Manager) OpenKitchenHTTPHandler() http.Handler {
 			writeOpenKitchenOK(w, m.ListOpenKitchenProfileSites(r.Context()))
 			return
 
+		case path == "/watch-pip/policy":
+			if m.cuaPip == nil {
+				writeOpenKitchenError(w, http.StatusServiceUnavailable, "WATCH_PIP_UNAVAILABLE", "Watch PiP policy controller is unavailable")
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				writeOpenKitchenOK(w, map[string]any{
+					"policy":         m.cuaPip.EffectivePolicy(),
+					"native_cua_pip": m.cuaPip.NativeState(),
+				})
+			case http.MethodPut, http.MethodPost:
+				var patch WatchPipPolicyPatch
+				if !decodeOpenKitchenRequiredObjectBody(w, r, &patch) {
+					return
+				}
+				effective := m.cuaPip.ApplyPolicyPatch(patch)
+				writeOpenKitchenOK(w, map[string]any{
+					"policy":         effective,
+					"native_cua_pip": m.cuaPip.NativeState(),
+				})
+			default:
+				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
+			}
+			return
+
 		case path == "/human-takeover/state":
 			if r.Method != http.MethodGet {
 				writeOpenKitchenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")

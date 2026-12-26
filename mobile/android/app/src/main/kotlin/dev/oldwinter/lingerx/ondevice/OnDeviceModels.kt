@@ -1,13 +1,19 @@
 package dev.oldwinter.lingerx.ondevice
 
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.io.File
 import java.net.URI
 import java.util.Locale
 
 /**
  * Execution backends available inside LingerX Android's local on-device chat.
  * All three coexist with paired Desktop Companion hosts without affecting them.
+ * `@SerialName("on_device_litert")` is retained for backward compatibility with
+ * existing `config.json` and `sessions.json` files; it routes through [OnDeviceEngineRouter]
+ * across both LiteRT-LM and Linger Fast GGML runtimes.
  */
 @Serializable
 enum class LocalExecutionSource {
@@ -22,8 +28,115 @@ enum class LocalExecutionSource {
 }
 
 /**
- * Hardware accelerator preference for the native LiteRT-LM runtime.
- * AUTO prefers GPU (OpenCL/ML Drift) and falls back cleanly to CPU if init fails.
+ * On-device inference engine family routed by [OnDeviceEngineRouter].
+ */
+@Serializable
+enum class OnDeviceEngineFamily {
+    @SerialName("litert_lm")
+    LITERT_LM,
+
+    @SerialName("linger_fast_ggml")
+    LINGER_FAST_GGML,
+
+    @SerialName("auto")
+    AUTO,
+}
+
+/**
+ * On-disk artifact packaging format for on-device models.
+ */
+@Serializable
+enum class ModelArtifactFormat {
+    @SerialName("litertlm")
+    LITERTLM,
+
+    @SerialName("gguf_single")
+    GGUF_SINGLE,
+
+    @SerialName("gguf_sharded")
+    GGUF_SHARDED,
+
+    @SerialName("gguf_flash_moe_bundle")
+    GGUF_FLASH_MOE_BUNDLE,
+}
+
+/**
+ * Role of an individual file inside a multi-artifact model bundle.
+ */
+@Serializable
+enum class ModelArtifactRole {
+    @SerialName("weights")
+    WEIGHTS,
+
+    @SerialName("shard")
+    SHARD,
+
+    @SerialName("mmproj")
+    MMPROJ,
+
+    @SerialName("engram_ple")
+    ENGRAM_PLE,
+
+    @SerialName("draft")
+    DRAFT,
+
+    @SerialName("experts_index")
+    EXPERTS_INDEX,
+}
+
+@Serializable
+data class ModelArtifactSpec(
+    val role: ModelArtifactRole = ModelArtifactRole.WEIGHTS,
+    val fileName: String,
+    val expectedSizeBytes: Long = 0L,
+    val sha256: String = "",
+    val repoIdOverride: String = "",
+    val modelScopeRepoIdOverride: String = "",
+    val optional: Boolean = false,
+)
+
+/**
+ * Structured reasoning effort passed to inference engines.
+ * Maps 1:1 to `LingerThinkingEffort` (`NONE=0, LOW=1, MEDIUM=2, HIGH=3`).
+ */
+@Serializable
+enum class ThinkingEffort(val nativeOrdinal: Int) {
+    @SerialName("none")
+    NONE(0),
+
+    @SerialName("low")
+    LOW(1),
+
+    @SerialName("medium")
+    MEDIUM(2),
+
+    @SerialName("high")
+    HIGH(3);
+
+    companion object {
+        fun fromLegacyBoolean(enabled: Boolean): ThinkingEffort =
+            if (enabled) MEDIUM else NONE
+    }
+}
+
+/**
+ * KV cache quantization level for GGML-based runtimes (`LingerKvCacheQuant`).
+ */
+@Serializable
+enum class KvCacheQuantization(val nativeOrdinal: Int) {
+    @SerialName("f16")
+    F16(0),
+
+    @SerialName("q8_0")
+    Q8_0(1),
+
+    @SerialName("q4_0")
+    Q4_0(2),
+}
+
+/**
+ * Hardware accelerator preference for native on-device runtimes.
+ * AUTO prefers GPU (Vulkan / OpenCL) and falls back cleanly to CPU if init fails.
  */
 @Serializable
 enum class AcceleratorPreference {
@@ -40,7 +153,7 @@ enum class AcceleratorPreference {
     NPU,
 }
 
-/** Download mirror source for `.litertlm` artifacts (zero weights bundled in APK). */
+/** Download mirror source for on-device model artifacts (zero weights bundled in APK). */
 @Serializable
 enum class DownloadMirrorSource {
     @SerialName("huggingface")
@@ -48,6 +161,9 @@ enum class DownloadMirrorSource {
 
     @SerialName("hf_mirror")
     HF_MIRROR,
+
+    @SerialName("modelscope")
+    MODELSCOPE,
 }
 
 @Serializable
@@ -66,6 +182,12 @@ enum class ModelTierBadge {
 
     @SerialName("ultra_fast")
     ULTRA_FAST,
+
+    @SerialName("vision_multimodal")
+    VISION_MULTIMODAL,
+
+    @SerialName("coming_soon")
+    COMING_SOON,
 
     @SerialName("imported")
     IMPORTED,
@@ -87,23 +209,152 @@ data class OnDeviceModelSpec(
     val supportsTools: Boolean = true,
     val isImported: Boolean = false,
     val localPathOverride: String? = null,
+    val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LITERT_LM,
+    val artifactFormat: ModelArtifactFormat = ModelArtifactFormat.LITERTLM,
+    val modelFamilyHint: String = "",
+    val modelScopeRepoId: String = "",
+    val sha256: String = "",
+    val artifacts: List<ModelArtifactSpec> = emptyList(),
+    val supportsVision: Boolean = false,
+    val supportedVisionResolutions: List<Int> = emptyList(),
+    val minRecommendedRamGb: Int = 8,
+    val requiresFastUfs: Boolean = false,
+    val comingSoon: Boolean = false,
+    val comingSoonNote: String = "",
 ) {
-    fun downloadUrl(mirror: DownloadMirrorSource): String {
-        if (repoId.isBlank() || fileName.isBlank()) return ""
-        val host = when (mirror) {
-            DownloadMirrorSource.HUGGINGFACE -> "https://huggingface.co"
-            DownloadMirrorSource.HF_MIRROR -> "https://hf-mirror.com"
+    /** Returns the full artifact manifest, synthesizing a single-file entry when [artifacts] is empty. */
+    fun resolvedArtifacts(): List<ModelArtifactSpec> {
+        if (artifacts.isNotEmpty()) return artifacts
+        return listOf(
+            ModelArtifactSpec(
+                role = ModelArtifactRole.WEIGHTS,
+                fileName = fileName,
+                expectedSizeBytes = expectedSizeBytes,
+                sha256 = sha256,
+            ),
+        )
+    }
+
+    val isMultiFileBundle: Boolean
+        get() = artifacts.size > 1 ||
+            artifactFormat == ModelArtifactFormat.GGUF_SHARDED ||
+            artifactFormat == ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE
+
+    fun downloadUrl(mirror: DownloadMirrorSource): String = downloadUrlForArtifact(mirror, null)
+
+    fun downloadUrlForArtifact(mirror: DownloadMirrorSource, artifact: ModelArtifactSpec?): String {
+        val targetFile = artifact?.fileName?.ifBlank { fileName } ?: fileName
+        if (targetFile.isBlank()) return ""
+        return when (mirror) {
+            DownloadMirrorSource.HUGGINGFACE -> {
+                val repo = artifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
+                if (repo.isBlank()) "" else "https://huggingface.co/$repo/resolve/main/$targetFile?download=true"
+            }
+            DownloadMirrorSource.HF_MIRROR -> {
+                val repo = artifact?.repoIdOverride?.ifBlank { repoId } ?: repoId
+                if (repo.isBlank()) "" else "https://hf-mirror.com/$repo/resolve/main/$targetFile?download=true"
+            }
+            DownloadMirrorSource.MODELSCOPE -> {
+                val msRepo = artifact?.modelScopeRepoIdOverride?.ifBlank { modelScopeRepoId } ?: modelScopeRepoId
+                if (msRepo.isBlank()) "" else "https://modelscope.cn/models/$msRepo/resolve/master/$targetFile"
+            }
         }
-        return "$host/$repoId/resolve/main/$fileName?download=true"
     }
 }
 
 /**
- * Curated zero-bundled `.litertlm` model catalog tuned for MediaTek Dimensity
- * 12 GB flagship Android devices as well as <= 8 GB phones.
+ * Resolved on-disk files for loading a single-file or multi-file model bundle into an engine.
+ */
+data class EngineModelBundle(
+    val spec: OnDeviceModelSpec,
+    val primaryFile: File,
+    val mmprojFile: File? = null,
+    val shardFiles: List<File> = emptyList(),
+    val engramPleFile: File? = null,
+    val draftFile: File? = null,
+    val expertsDir: File? = null,
+)
+
+/**
+ * Load-time options passed to [OnDeviceInferenceEngine.loadBundle].
+ */
+data class EngineLoadOptions(
+    val accelerator: AcceleratorPreference = AcceleratorPreference.AUTO,
+    val maxContextTokens: Int = 4096,
+    val cpuThreads: Int = 4,
+    val kvCacheQuant: KvCacheQuantization = KvCacheQuantization.Q8_0,
+    val visionResolution: Int = 512,
+    val useMmap: Boolean = true,
+    val flashMoeRamBudgetMb: Int = 0,
+) {
+    fun normalizedVisionResolution(): Int = when {
+        visionResolution <= 256 -> 256
+        visionResolution <= 512 -> 512
+        else -> 1024
+    }
+}
+
+/**
+ * Local image attachment passed to vision-capable on-device models (e.g. MiniCPM-V 4.7 1B).
+ */
+@Serializable
+data class LocalImageAttachment(
+    val path: String,
+    val mimeType: String = "image/jpeg",
+    val maxEdge: Int = 512,
+)
+
+/**
+ * Execution phase reported by real-time inference HUD telemetry (`LingerHudPhase`).
+ */
+@Serializable
+enum class HudSamplePhase(val nativeOrdinal: Int) {
+    @SerialName("idle")
+    IDLE(0),
+
+    @SerialName("prefill")
+    PREFILL(1),
+
+    @SerialName("decode")
+    DECODE(2),
+
+    @SerialName("complete")
+    COMPLETE(3),
+
+    @SerialName("error")
+    ERROR(4);
+
+    companion object {
+        fun fromNativeOrdinal(value: Int): HudSamplePhase =
+            entries.firstOrNull { it.nativeOrdinal == value } ?: IDLE
+    }
+}
+
+/**
+ * Real-time per-turn telemetry streamed from native inference engines to the UI HUD.
+ */
+@Serializable
+data class LiveInferenceHudSample(
+    val phase: HudSamplePhase = HudSamplePhase.IDLE,
+    val ttftMs: Long = 0L,
+    val prefillTokPerSec: Double = 0.0,
+    val decodeTokPerSec: Double = 0.0,
+    val promptTokens: Int = 0,
+    val generatedTokens: Int = 0,
+    val contextCapacityTokens: Int = 0,
+    val rssMb: Int = 0,
+    val kvCacheMb: Int = 0,
+    val activeBackendDetail: String = "",
+    val thermalStatus: String = "nominal",
+    val flashMoeCacheHitRate: Double = 0.0,
+)
+
+/**
+ * Curated zero-bundled model catalog spanning both LiteRT-LM (`.litertlm`) and
+ * Phase 1 Linger Fast GGML (`Q4_K_M` GGUF + multimodal bundles) plus Phase 2 FlashMoE slots.
  */
 object OnDeviceModelCatalog {
-    val curatedModels: List<OnDeviceModelSpec> = listOf(
+    val curatedLiteRtModels: List<OnDeviceModelSpec> = listOf(
         OnDeviceModelSpec(
             id = "qwen3-4b-instruct-2507",
             displayName = "Qwen3-4B-Instruct-2507",
@@ -117,6 +368,10 @@ object OnDeviceModelCatalog {
             tier = ModelTierBadge.FLAGSHIP_RECOMMENDED,
             supportsThinking = false,
             supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = ModelArtifactFormat.LITERTLM,
+            sha256 = "9e48b165836256f5344d9d044930607b9c47f6ef34e27f82e96881664f3ba2fd",
+            minRecommendedRamGb = 12,
         ),
         OnDeviceModelSpec(
             id = "qwen3-1.7b",
@@ -131,6 +386,10 @@ object OnDeviceModelCatalog {
             tier = ModelTierBadge.FAST_FIRST_TEST,
             supportsThinking = true,
             supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = ModelArtifactFormat.LITERTLM,
+            sha256 = "2a72330b504a6596d53a2c00923c57173b10f1b83e6a541213ffec08d1fc5de8",
+            minRecommendedRamGb = 6,
         ),
         OnDeviceModelSpec(
             id = "gemma-4-e2b",
@@ -145,6 +404,10 @@ object OnDeviceModelCatalog {
             tier = ModelTierBadge.LIGHTWEIGHT,
             supportsThinking = true,
             supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = ModelArtifactFormat.LITERTLM,
+            sha256 = "3128b3d7ac7f261fce24d69fb25f1c6138be9abda54f54d6693c759564121396",
+            minRecommendedRamGb = 8,
         ),
         OnDeviceModelSpec(
             id = "gemma-4-e4b",
@@ -159,6 +422,10 @@ object OnDeviceModelCatalog {
             tier = ModelTierBadge.FLAGSHIP_GOOGLE,
             supportsThinking = true,
             supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = ModelArtifactFormat.LITERTLM,
+            sha256 = "06ae3ca30bb4d7f98b4a34444cf67d31ce822d71af91de7ad5b3f808d4508e2a",
+            minRecommendedRamGb = 12,
         ),
         OnDeviceModelSpec(
             id = "qwen3-0.6b",
@@ -173,8 +440,115 @@ object OnDeviceModelCatalog {
             tier = ModelTierBadge.ULTRA_FAST,
             supportsThinking = true,
             supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LITERT_LM,
+            artifactFormat = ModelArtifactFormat.LITERTLM,
+            sha256 = "bf1aba9ce8d963124407353c6aa4cbf72eba78db21ae133de983eac672ce83e0",
+            minRecommendedRamGb = 4,
         ),
     )
+
+    val curatedFastGgmlModels: List<OnDeviceModelSpec> = listOf(
+        // Phase 1 ready-to-run Q4_K_M models (requires infer_pack_base_arm64 on Android 10+).
+        OnDeviceModelSpec(
+            id = "spark-x2.6-4b-q4km",
+            displayName = "Spark-X2.6-4B Q4_K_M",
+            family = "Spark 2.5",
+            repoId = "XHToken/Spark-X2.6-4B-GGUF",
+            modelScopeRepoId = "XHToken/Spark-X2.6-4B-GGUF",
+            fileName = "Spark-X2.6-4B-Q4_K_M.gguf",
+            expectedSizeBytes = 3_543_441_312L,
+            estimatedRamMb = 3_800,
+            defaultContextTokens = 8192,
+            quantization = "Q4_K_M",
+            tier = ModelTierBadge.FLAGSHIP_RECOMMENDED,
+            supportsThinking = true,
+            supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            modelFamilyHint = "spark2_5",
+            sha256 = "91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9",
+            minRecommendedRamGb = 8,
+        ),
+        OnDeviceModelSpec(
+            id = "minicpm-v-4.7-1b-q4km",
+            displayName = "MiniCPM-V 4.7 1B Q4_K_M",
+            family = "MiniCPM-V",
+            repoId = "openbmb/MiniCPM-V-4.7-1B-gguf",
+            modelScopeRepoId = "OpenBMB/MiniCPM-V-4.7-1B-gguf",
+            fileName = "MiniCPM-V-4_7-1B-Q4_K_M.gguf",
+            expectedSizeBytes = 1_782_121_664L,
+            estimatedRamMb = 2_400,
+            defaultContextTokens = 8192,
+            quantization = "Q4_K_M + mmproj",
+            tier = ModelTierBadge.VISION_MULTIMODAL,
+            supportsThinking = false,
+            supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = ModelArtifactFormat.GGUF_SINGLE,
+            modelFamilyHint = "minicpm_v",
+            sha256 = "f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d",
+            artifacts = listOf(
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.WEIGHTS,
+                    fileName = "MiniCPM-V-4_7-1B-Q4_K_M.gguf",
+                    expectedSizeBytes = 672_003_680L,
+                    sha256 = "f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d",
+                ),
+                ModelArtifactSpec(
+                    role = ModelArtifactRole.MMPROJ,
+                    fileName = "mmproj-model-f16.gguf",
+                    expectedSizeBytes = 1_110_117_984L,
+                    sha256 = "fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900",
+                ),
+            ),
+            supportsVision = true,
+            supportedVisionResolutions = listOf(256, 512, 1024),
+            minRecommendedRamGb = 6,
+        ),
+        // Phase 2 MoE Q4 schema placeholders (strict Q4-only quality policy; never silently downgrade to Q2).
+        OnDeviceModelSpec(
+            id = "minicpm5-15b-a2.5b-q4",
+            displayName = "MiniCPM5-15B-A2.5B Q4",
+            family = "MiniCPM5 MoE",
+            fileName = "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            expectedSizeBytes = 9_663_676_416L,
+            estimatedRamMb = 7_200,
+            defaultContextTokens = 16384,
+            quantization = "Q4_K_M MoE",
+            tier = ModelTierBadge.COMING_SOON,
+            supportsThinking = true,
+            supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            modelFamilyHint = "minicpm5_moe",
+            minRecommendedRamGb = 12,
+            requiresFastUfs = true,
+            comingSoon = true,
+            comingSoonNote = "Phase 2 FlashMoE Q4 bundle (12 GB+ RAM recommended; Q4 only, no Q2 downgrade).",
+        ),
+        OnDeviceModelSpec(
+            id = "qwen4-35b-a3b-q4",
+            displayName = "Qwen4-35B-A3B Q4",
+            family = "Qwen4 MoE",
+            fileName = "Qwen4-35B-A3B-Q4_K_M.gguf",
+            expectedSizeBytes = 21_474_836_480L,
+            estimatedRamMb = 8_600,
+            defaultContextTokens = 32768,
+            quantization = "Q4_K_M MoE",
+            tier = ModelTierBadge.COMING_SOON,
+            supportsThinking = true,
+            supportsTools = true,
+            engineFamily = OnDeviceEngineFamily.LINGER_FAST_GGML,
+            artifactFormat = ModelArtifactFormat.GGUF_FLASH_MOE_BUNDLE,
+            modelFamilyHint = "qwen4",
+            minRecommendedRamGb = 12,
+            requiresFastUfs = true,
+            comingSoon = true,
+            comingSoonNote = "Phase 2 FlashMoE Q4 bundle (12 GB+ RAM & fast UFS recommended; Q4 only, temperature >= 0.4).",
+        ),
+    )
+
+    val curatedModels: List<OnDeviceModelSpec> = curatedLiteRtModels + curatedFastGgmlModels
 
     fun findById(id: String, imported: List<OnDeviceModelSpec> = emptyList()): OnDeviceModelSpec? =
         curatedModels.firstOrNull { it.id == id } ?: imported.firstOrNull { it.id == id }
@@ -195,6 +569,26 @@ data class DeviceHardwareProfile(
     val batteryPercent: Int = 100,
     val charging: Boolean = false,
     val thermalStatus: String = "nominal",
+    // v2 hardware telemetry fields (all defaulted for backward JSON compatibility)
+    val isQualcomm: Boolean = false,
+    val isSnapdragonFlagship: Boolean = false,
+    val hexagonHtpGeneration: String = "",
+    val dimensityTier: String = "",
+    val cpuIsaFeatures: List<String> = emptyList(),
+    val hasSme2: Boolean = false,
+    val hasI8mm: Boolean = false,
+    val hasDotProd: Boolean = false,
+    val hasBf16: Boolean = false,
+    val vulkanSupported: Boolean = false,
+    val vulkanHardwareVersion: Int = 0,
+    val vulkanDeviceName: String = "",
+    val vulkanBlacklisted: Boolean = false,
+    val totalStorageBytes: Long = 0L,
+    val availableStorageBytes: Long = 0L,
+    val ufsSequentialReadMbPerSec: Double = 0.0,
+    val optimalCpuThreads: Int = 4,
+    val androidApiLevel: Int = 0,
+    val supportsFastGgmlEngine: Boolean = false,
 ) {
     val totalRamGb: Double
         get() = if (totalRamBytes > 0L) totalRamBytes.toDouble() / (1024.0 * 1024.0 * 1024.0) else 0.0
@@ -202,11 +596,19 @@ data class DeviceHardwareProfile(
     val availableRamMb: Long
         get() = if (availableRamBytes > 0L) availableRamBytes / (1024L * 1024L) else 0L
 
+    val availableStorageGb: Double
+        get() = if (availableStorageBytes > 0L) availableStorageBytes.toDouble() / (1024.0 * 1024.0 * 1024.0) else 0.0
+
     val isHighMemoryTier: Boolean
         get() = totalRamBytes >= TEN_POINT_FIVE_GB
 
+    val isUltraMemoryTier: Boolean
+        get() = totalRamBytes >= FOURTEEN_POINT_FIVE_GB
+
     companion object {
         const val TEN_POINT_FIVE_GB: Long = 10_500L * 1024L * 1024L
+        const val FOURTEEN_POINT_FIVE_GB: Long = 14_500L * 1024L * 1024L
+        const val TWENTY_ONE_GB: Long = 21_000L * 1024L * 1024L
     }
 }
 
@@ -224,6 +626,12 @@ data class ModelDownloadProgress(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val bytesPerSecond: Long = 0L,
+    val etaSeconds: Long? = null,
+    val activeMirror: DownloadMirrorSource? = null,
+    val activeArtifactFileName: String? = null,
+    val completedArtifactCount: Int = 0,
+    val totalArtifactCount: Int = 1,
+    val verifyingChecksum: Boolean = false,
     val errorMessage: String? = null,
 ) {
     val fraction: Float?
@@ -239,8 +647,14 @@ data class LocalInferenceMetrics(
     val ttftMs: Long = 0L,
     val totalMs: Long = 0L,
     val tokensPerSecond: Double = 0.0,
+    val prefillTokensPerSecond: Double = 0.0,
+    val promptTokens: Int = 0,
+    val generatedTokens: Int = 0,
+    val rssMb: Int = 0,
+    val kvCacheMb: Int = 0,
     val backendLabel: String = "",
     val modelLabel: String = "",
+    val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LITERT_LM,
     val aborted: Boolean = false,
 )
 
@@ -265,6 +679,7 @@ data class LocalChatMessage(
     val source: LocalExecutionSource = LocalExecutionSource.ON_DEVICE_LITERT,
     val toolCalls: List<LocalToolCallEvent> = emptyList(),
     val metrics: LocalInferenceMetrics? = null,
+    val imageAttachments: List<LocalImageAttachment> = emptyList(),
 )
 
 @Serializable
@@ -296,7 +711,22 @@ data class OnDeviceSettingsConfig(
     val phonePiUrl: String = "http://127.0.0.1:11438",
     val phonePiWorkspaceHint: String = "",
     val phonePiModelOverride: String = "",
-)
+    // SPI v2 & Downloader v2 settings (backward compatible with legacy config.json)
+    val preferredEngine: OnDeviceEngineFamily = OnDeviceEngineFamily.AUTO,
+    val thinkingEffort: ThinkingEffort? = null,
+    val visionResolution: Int = 512,
+    val kvCacheQuant: KvCacheQuantization = KvCacheQuantization.Q8_0,
+    val wifiOnlyDownloads: Boolean = false,
+    val pauseOnLowBattery: Boolean = true,
+    val pauseOnThermalThrottling: Boolean = true,
+) {
+    /**
+     * Resolves the effective structured [ThinkingEffort], automatically migrating legacy
+     * `config.json` payloads that only persisted `enableThinking: Boolean`.
+     */
+    fun effectiveThinkingEffort(): ThinkingEffort =
+        thinkingEffort ?: ThinkingEffort.fromLegacyBoolean(enableThinking)
+}
 
 enum class EngineRuntimePhase {
     UNLOADED,
@@ -332,8 +762,13 @@ data class OnDeviceUiState(
     val totalModelsDiskBytes: Long = 0L,
     val enginePhase: EngineRuntimePhase = EngineRuntimePhase.UNLOADED,
     val loadedModelId: String? = null,
+    val activeEngineFamily: OnDeviceEngineFamily? = null,
     val activeBackendLabel: String = "",
     val engineError: String? = null,
+    val liveHud: LiveInferenceHudSample? = null,
+    val inferPack: NativePackUiState = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64),
+    val hexagonPack: NativePackUiState = NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64),
+    val ufsBenchmarkRunning: Boolean = false,
     val sessions: List<LocalChatSession> = emptyList(),
     val activeSessionId: String = "",
     val isGenerating: Boolean = false,
@@ -351,7 +786,7 @@ data class OnDeviceUiState(
 
     val downloadedModels: List<OnDeviceModelSpec>
         get() = allModels.filter { model ->
-            model.isImported || downloads[model.id]?.phase == DownloadPhase.DOWNLOADED
+            !model.comingSoon && (model.isImported || downloads[model.id]?.phase == DownloadPhase.DOWNLOADED)
         }
 
     val selectedModel: OnDeviceModelSpec?

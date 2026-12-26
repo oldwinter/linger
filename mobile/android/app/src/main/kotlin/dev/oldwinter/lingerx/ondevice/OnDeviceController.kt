@@ -2,6 +2,12 @@ package dev.oldwinter.lingerx.ondevice
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import dev.oldwinter.lingerx.core.NativePackId
+import dev.oldwinter.lingerx.core.NativePackManager
+import dev.oldwinter.lingerx.core.NativePackSpec
+import dev.oldwinter.lingerx.core.NativePackUiState
+import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,43 +21,106 @@ import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+
+internal object OnDeviceControllerInternalToken
 
 /**
  * Reactive controller for all on-device LLM features:
- * - Native LiteRT-LM downloads, SAF `.litertlm` imports, loading, unloading, streaming chat & tools
- * - Loopback OpenAI-compatible external server (e.g. Termux llama-server)
- * - Termux Phone Pi Agent bridge with tool-call cards and abort
- * - Optional in-app loopback OpenAI share server reusing loaded weights
+ * - Multi-engine SPI v2 ([OnDeviceEngineRouter] across LiteRT-LM & Linger Fast GGML)
+ * - Resumable multi-artifact downloads routed exclusively through [ModelDownloadForegroundService]
+ *   and WorkManager timeout continuation, plus SAF `.litertlm` / `.gguf` & folder bundle imports
+ * - Signed Split APK native runtime packs (`infer_pack_base_arm64` & Phase 2 `infer_pack_hexagon_arm64`)
+ * - Real-time inference HUD telemetry ([LiveInferenceHudSample]) & structured [ThinkingEffort]
+ * - Loopback OpenAI-compatible external server, Phone Pi Agent bridge, and in-app share server
  * - Multi-session local persistence strictly isolated from desktop Rooms
  */
-class OnDeviceController(
-    private val appContext: Context,
+class OnDeviceController internal constructor(
+    private val appContext: Context?,
     private val scope: CoroutineScope,
-    private val store: LocalChatStore = LocalChatStore(File(appContext.filesDir, "ondevice-llm")),
-    private val storage: OnDeviceModelStorage = OnDeviceModelStorage(File(appContext.filesDir, "ondevice-llm/models")),
-    private val hardwareProvider: () -> DeviceHardwareProfile = { DeviceHardwareInspector.inspect(appContext) },
-    private val desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
-    engineOverride: OnDeviceInferenceEngine? = null,
-    private val openAiClient: LocalOpenAiLoopbackClient = LocalOpenAiLoopbackClient(),
-    private val piClient: PhonePiBridgeClient = PhonePiBridgeClient(),
-    private val onShowToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    private val store: LocalChatStore,
+    private val storage: OnDeviceModelStorage,
+    private val nativePackManager: NativePackManager?,
+    private val hardwareProvider: () -> DeviceHardwareProfile,
+    private val desktopNotesProvider: () -> List<LocalSearchSnippet>,
+    engineOverride: OnDeviceInferenceEngine?,
+    private val openAiClient: LocalOpenAiLoopbackClient,
+    private val piClient: PhonePiBridgeClient,
+    private val downloadDispatcher: ModelDownloadDispatcher,
+    private val isMeteredNetworkProvider: () -> Boolean,
+    private val onShowToast: (message: String, isError: Boolean) -> Unit,
+    @Suppress("UNUSED_PARAMETER") token: OnDeviceControllerInternalToken,
 ) : Closeable {
+
+    constructor(
+        appContext: Context,
+        scope: CoroutineScope,
+        store: LocalChatStore = LocalChatStore(File(appContext.filesDir, "ondevice-llm")),
+        storage: OnDeviceModelStorage = OnDeviceModelStorage(File(appContext.filesDir, "ondevice-llm/models")),
+        nativePackManager: NativePackManager = NativePackManager(appContext, scope),
+        hardwareProvider: () -> DeviceHardwareProfile = {
+            val sentinel = File(appContext.filesDir, "ondevice-llm/vulkan_blacklist.sentinel")
+            val bridge = AndroidLingerInferNativeBridge(
+                nativeLibDirProvider = { nativePackManager.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64) },
+            )
+            DeviceHardwareInspector.inspect(
+                context = appContext,
+                nativeBridge = bridge,
+                blacklistSentinelPath = sentinel.absolutePath,
+            )
+        },
+        desktopNotesProvider: () -> List<LocalSearchSnippet> = { emptyList() },
+        engineOverride: OnDeviceInferenceEngine? = null,
+        openAiClient: LocalOpenAiLoopbackClient = LocalOpenAiLoopbackClient(),
+        piClient: PhonePiBridgeClient = PhonePiBridgeClient(),
+        downloadDispatcher: ModelDownloadDispatcher = AndroidModelDownloadDispatcher(appContext),
+        isMeteredNetworkProvider: () -> Boolean = { OnDeviceModelStorage.isActiveNetworkMetered(appContext) },
+        onShowToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    ) : this(
+        appContext = appContext,
+        scope = scope,
+        store = store,
+        storage = storage,
+        nativePackManager = nativePackManager,
+        hardwareProvider = hardwareProvider,
+        desktopNotesProvider = desktopNotesProvider,
+        engineOverride = engineOverride,
+        openAiClient = openAiClient,
+        piClient = piClient,
+        downloadDispatcher = downloadDispatcher,
+        isMeteredNetworkProvider = isMeteredNetworkProvider,
+        onShowToast = onShowToast,
+        token = OnDeviceControllerInternalToken,
+    )
 
     private val _state = MutableStateFlow(OnDeviceUiState())
     val state: StateFlow<OnDeviceUiState> = _state.asStateFlow()
 
-    private val downloadJobs = ConcurrentHashMap<String, Job>()
     private var activeGenJob: Job? = null
+    private val busId = "ctrl_${UUID.randomUUID().toString().take(8)}"
 
     @Volatile
     private var activeExternalCancel: (() -> Unit)? = null
 
-    private val engine: OnDeviceInferenceEngine = engineOverride ?: LiteRtLmEngineManager(
-        context = appContext,
-        hardwareProvider = hardwareProvider,
-        localNotesProvider = { collectLocalSearchSnippets() },
-    )
+    private val engine: OnDeviceInferenceEngine = engineOverride ?: run {
+        val ctx = requireNotNull(appContext) { "appContext is required when engineOverride is null" }
+        val liteRt = LiteRtLmEngineManager(
+            context = ctx,
+            hardwareProvider = hardwareProvider,
+            localNotesProvider = { collectLocalSearchSnippets() },
+        )
+        val fastGgml = LingerFastEngineManager(
+            kvCacheDir = File(ctx.filesDir, "ondevice-llm/kv-cache"),
+            blacklistSentinelFile = File(ctx.filesDir, "ondevice-llm/vulkan_blacklist.sentinel"),
+            hardwareProvider = hardwareProvider,
+            localNotesProvider = { collectLocalSearchSnippets() },
+            bridge = AndroidLingerInferNativeBridge(
+                nativeLibDirProvider = {
+                    nativePackManager?.resolveInstalledNativeLibDir(NativePackSpec.INFER_PACK_BASE_ARM64)
+                },
+            ),
+        )
+        OnDeviceEngineRouter(liteRtEngine = liteRt, fastGgmlEngine = fastGgml)
+    }
 
     private val shareServer = OnDeviceOpenAiShareServer(
         engine = engine,
@@ -60,6 +129,32 @@ class OnDeviceController(
 
     init {
         hydrateInitialState()
+        observeNativePackStates()
+        ModelDownloadServiceBus.register(busId) { progress ->
+            _state.update { st ->
+                val diskBytes = when (progress.phase) {
+                    DownloadPhase.DOWNLOADED,
+                    DownloadPhase.FAILED,
+                    DownloadPhase.PAUSED,
+                    DownloadPhase.NOT_DOWNLOADED,
+                    -> storage.totalDiskUsageBytes()
+                    DownloadPhase.DOWNLOADING -> st.totalModelsDiskBytes
+                }
+                val nextConfig = if (progress.phase == DownloadPhase.DOWNLOADED && st.loadedModelId == null) {
+                    st.config.copy(selectedModelId = progress.modelId).also(store::saveConfig)
+                } else {
+                    st.config
+                }
+                st.copy(
+                    downloads = st.downloads + (progress.modelId to progress),
+                    totalModelsDiskBytes = diskBytes,
+                    config = nextConfig,
+                )
+            }
+            if (progress.phase == DownloadPhase.FAILED) {
+                onShowToast(progress.errorMessage ?: "Model download failed", true)
+            }
+        }
     }
 
     private fun hydrateInitialState() {
@@ -72,7 +167,12 @@ class OnDeviceController(
             listOf(initial)
         }
         val allModels = OnDeviceModelCatalog.curatedModels + imported
-        val downloadMap = allModels.associate { it.id to storage.currentDownloadState(it) }
+        val activeSnapshot = ModelDownloadServiceBus.snapshot()
+        val downloadMap = allModels.associate { spec ->
+            val live = activeSnapshot[spec.id]
+            val progress = if (live?.phase == DownloadPhase.DOWNLOADING) live else storage.currentDownloadState(spec)
+            spec.id to progress
+        }
         val shareToken = store.getOrCreateShareServerToken()
 
         _state.value = OnDeviceUiState(
@@ -82,6 +182,10 @@ class OnDeviceController(
             importedModels = imported,
             downloads = downloadMap,
             totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+            inferPack = nativePackManager?.currentState(NativePackId.INFER_PACK_BASE_ARM64)
+                ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64),
+            hexagonPack = nativePackManager?.currentState(NativePackId.INFER_PACK_HEXAGON_ARM64)
+                ?: NativePackUiState.initial(NativePackSpec.INFER_PACK_HEXAGON_ARM64),
             sessions = sessions,
             activeSessionId = sessions.first().id,
             shareServer = ShareServerStatus(
@@ -93,15 +197,32 @@ class OnDeviceController(
         )
     }
 
+    private fun observeNativePackStates() {
+        val packMgr = nativePackManager ?: return
+        scope.launch {
+            packMgr.stateFlow(NativePackId.INFER_PACK_BASE_ARM64).collect { packState ->
+                _state.update { it.copy(inferPack = packState) }
+            }
+        }
+        scope.launch {
+            packMgr.stateFlow(NativePackId.INFER_PACK_HEXAGON_ARM64).collect { packState ->
+                _state.update { it.copy(hexagonPack = packState) }
+            }
+        }
+    }
+
     fun refreshHardwareAndDisk() {
         scope.launch(Dispatchers.IO) {
+            nativePackManager?.refreshStatus(NativePackId.INFER_PACK_BASE_ARM64)
+            nativePackManager?.refreshStatus(NativePackId.INFER_PACK_HEXAGON_ARM64)
             val hw = runCatching { hardwareProvider() }.getOrDefault(_state.value.hardware)
             val allModels = _state.value.allModels
             val currentDownloads = _state.value.downloads
+            val busSnapshot = ModelDownloadServiceBus.snapshot()
             val refreshedDownloads = allModels.associate { spec ->
-                val existing = currentDownloads[spec.id]
-                if (existing?.phase == DownloadPhase.DOWNLOADING) {
-                    spec.id to existing
+                val live = busSnapshot[spec.id] ?: currentDownloads[spec.id]
+                if (live?.phase == DownloadPhase.DOWNLOADING) {
+                    spec.id to live
                 } else {
                     spec.id to storage.currentDownloadState(spec)
                 }
@@ -117,6 +238,49 @@ class OnDeviceController(
         }
     }
 
+    /** Runs the cached 64 MB UFS sequential read speed benchmark on Dispatchers.IO. */
+    fun runUfsReadBenchmark(forceRefresh: Boolean = false) {
+        val ctx = appContext ?: return
+        if (_state.value.ufsBenchmarkRunning) return
+        _state.update { it.copy(ufsBenchmarkRunning = true) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val hw = _state.value.hardware
+                val mbPerSec = UfsReadSpeedBenchmark.getOrMeasure(
+                    cacheDir = File(ctx.filesDir, "ondevice-llm"),
+                    fingerprint = Build.FINGERPRINT.orEmpty(),
+                    totalStorageBytes = hw.totalStorageBytes,
+                    forceRefresh = forceRefresh,
+                )
+                if (mbPerSec > 0.0) {
+                    _state.update { st ->
+                        st.copy(hardware = st.hardware.copy(ufsSequentialReadMbPerSec = mbPerSec))
+                    }
+                }
+            } finally {
+                _state.update { it.copy(ufsBenchmarkRunning = false) }
+            }
+        }
+    }
+
+    // --- Native Runtime Packs (Split APK) ---
+
+    fun installInferPackBase() {
+        nativePackManager?.startDownloadAndInstall(NativePackId.INFER_PACK_BASE_ARM64)
+    }
+
+    fun installStagedInferPackBase() {
+        nativePackManager?.installStagedPack(NativePackId.INFER_PACK_BASE_ARM64)
+    }
+
+    fun cancelInferPackBaseDownload() {
+        nativePackManager?.cancelDownload(NativePackId.INFER_PACK_BASE_ARM64)
+    }
+
+    fun removeInferPackBase() {
+        nativePackManager?.removePack(NativePackId.INFER_PACK_BASE_ARM64)
+    }
+
     // --- Execution Source & Settings ---
 
     fun selectExecutionSource(source: LocalExecutionSource) {
@@ -129,12 +293,16 @@ class OnDeviceController(
         updateConfig { it.copy(selectedModelId = modelId) }
     }
 
+    fun setPreferredEngine(family: OnDeviceEngineFamily) {
+        updateConfig { it.copy(preferredEngine = family) }
+    }
+
     fun setAccelerator(accelerator: AcceleratorPreference) {
         updateConfig { it.copy(accelerator = accelerator) }
     }
 
     fun setMaxContextTokens(tokens: Int) {
-        updateConfig { it.copy(maxContextTokens = tokens.coerceIn(512, 8192)) }
+        updateConfig { it.copy(maxContextTokens = tokens.coerceIn(512, 65536)) }
     }
 
     fun setDownloadMirror(mirror: DownloadMirrorSource) {
@@ -146,7 +314,39 @@ class OnDeviceController(
     }
 
     fun setThinkingEnabled(enabled: Boolean) {
-        updateConfig { it.copy(enableThinking = enabled) }
+        val effort = ThinkingEffort.fromLegacyBoolean(enabled)
+        updateConfig { it.copy(enableThinking = enabled, thinkingEffort = effort) }
+    }
+
+    fun setThinkingEffort(effort: ThinkingEffort) {
+        updateConfig {
+            it.copy(
+                thinkingEffort = effort,
+                enableThinking = effort != ThinkingEffort.NONE,
+            )
+        }
+    }
+
+    fun setVisionResolution(maxEdge: Int) {
+        val normalized = LingerFastEngineManager.normalizeVisionEdge(maxEdge)
+        updateConfig { it.copy(visionResolution = normalized) }
+        scope.launch {
+            runCatching { engine.setVisionResolution(normalized) }
+        }
+    }
+
+    fun setKvCacheQuantization(quant: KvCacheQuantization) {
+        updateConfig { it.copy(kvCacheQuant = quant) }
+    }
+
+    fun setDownloadGuards(wifiOnly: Boolean, pauseOnLowBattery: Boolean, pauseOnThermal: Boolean) {
+        updateConfig {
+            it.copy(
+                wifiOnlyDownloads = wifiOnly,
+                pauseOnLowBattery = pauseOnLowBattery,
+                pauseOnThermalThrottling = pauseOnThermal,
+            )
+        }
     }
 
     fun updateLocalServerSettings(url: String, model: String, token: String? = null) {
@@ -245,87 +445,153 @@ class OnDeviceController(
 
     fun startDownload(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
-        if (spec.isImported || downloadJobs.containsKey(modelId)) return
-        val mirror = _state.value.config.downloadMirror
-
-        val job = scope.launch(Dispatchers.IO) {
-            try {
-                storage.downloadModel(spec, mirror) { progress ->
-                    _state.update { st ->
-                        st.copy(downloads = st.downloads + (modelId to progress))
-                    }
-                }
-                _state.update { st ->
-                    st.copy(
-                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-                        config = if (st.loadedModelId == null) {
-                            st.config.copy(selectedModelId = modelId).also(store::saveConfig)
-                        } else {
-                            st.config
-                        },
-                    )
-                }
-            } catch (_: CancellationException) {
-                _state.update { st ->
-                    st.copy(totalModelsDiskBytes = storage.totalDiskUsageBytes())
-                }
-            } catch (t: Throwable) {
-                _state.update { st ->
-                    st.copy(
-                        downloads = st.downloads + (
-                            modelId to ModelDownloadProgress(
-                                modelId = modelId,
-                                phase = DownloadPhase.FAILED,
-                                downloadedBytes = storage.partialFile(spec).takeIf { it.isFile }?.length() ?: 0L,
-                                totalBytes = spec.expectedSizeBytes,
-                                errorMessage = t.message ?: "Download failed",
-                            )
-                            ),
-                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-                    )
-                }
-                onShowToast(t.message ?: "Model download failed", true)
-            } finally {
-                downloadJobs.remove(modelId)
-            }
+        if (spec.comingSoon) {
+            onShowToast(spec.comingSoonNote.ifBlank { "${spec.displayName} is coming in Phase 2" }, false)
+            return
         }
-        downloadJobs[modelId] = job
+        if (spec.isImported) return
+        if (_state.value.downloads[modelId]?.phase == DownloadPhase.DOWNLOADING ||
+            ModelDownloadServiceBus.isActive(modelId)
+        ) {
+            return
+        }
+        val checksumError = storage.validateRemoteSpecChecksums(spec)
+        if (checksumError != null) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (
+                        modelId to storage.currentDownloadState(spec).copy(
+                            phase = DownloadPhase.FAILED,
+                            errorMessage = checksumError,
+                        )
+                        ),
+                )
+            }
+            onShowToast(checksumError, true)
+            return
+        }
+        val cfg = _state.value.config
+        val hw = _state.value.hardware
+        val policy = DownloadPreflightPolicy(
+            wifiOnly = cfg.wifiOnlyDownloads,
+            pauseOnLowBattery = cfg.pauseOnLowBattery,
+            pauseOnThermalThrottling = cfg.pauseOnThermalThrottling,
+        )
+        val isMetered = isMeteredNetworkProvider()
+        val preflight = storage.evaluatePreflight(spec, hw, policy, isMetered)
+        if (!preflight.allowed) {
+            val reason = preflight.blockReason ?: "Download blocked by device pre-flight policy"
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (
+                        modelId to storage.currentDownloadState(spec).copy(
+                            phase = DownloadPhase.FAILED,
+                            errorMessage = reason,
+                        )
+                        ),
+                )
+            }
+            onShowToast(reason, true)
+            return
+        }
+        if (!preflight.ufsAdvisory.isNullOrBlank()) {
+            _state.update { it.copy(statusNotice = preflight.ufsAdvisory) }
+        }
+
+        val initialProgress = storage.currentDownloadState(spec).copy(
+            phase = DownloadPhase.DOWNLOADING,
+            activeMirror = cfg.downloadMirror,
+            errorMessage = null,
+        )
+        _state.update { st ->
+            st.copy(downloads = st.downloads + (modelId to initialProgress))
+        }
+        try {
+            downloadDispatcher.startDownload(modelId, cfg.downloadMirror)
+        } catch (t: Throwable) {
+            val msg = t.message ?: "Failed to start background model download service"
+            val failedProgress = storage.currentDownloadState(spec).copy(
+                phase = DownloadPhase.FAILED,
+                errorMessage = msg,
+            )
+            ModelDownloadServiceBus.clear(modelId)
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (modelId to failedProgress),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+            onShowToast(msg, true)
+        }
     }
 
     fun cancelDownload(modelId: String) {
-        downloadJobs.remove(modelId)?.cancel()
+        downloadDispatcher.cancelDownload(modelId)
+        val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
+        if (ModelDownloadServiceBus.isActive(modelId)) {
+            ModelDownloadServiceBus.clear(modelId)
+        }
+        if (_state.value.downloads[modelId]?.phase == DownloadPhase.DOWNLOADING) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (modelId to storage.currentDownloadState(spec)),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+        }
     }
 
     fun importLocalModel(uri: Uri) {
+        val ctx = appContext ?: return
         if (_state.value.importingModel) return
         _state.update { it.copy(importingModel = true) }
         scope.launch(Dispatchers.IO) {
             try {
-                val spec = storage.importFromUri(appContext, uri)
-                val nextImported = (_state.value.importedModels.filterNot { it.id == spec.id } + spec)
-                store.saveImportedModels(nextImported)
-                val nextCfg = _state.value.config.copy(selectedModelId = spec.id)
-                store.saveConfig(nextCfg)
-                _state.update { st ->
-                    st.copy(
-                        importingModel = false,
-                        importedModels = nextImported,
-                        config = nextCfg,
-                        downloads = st.downloads + (spec.id to storage.currentDownloadState(spec)),
-                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
-                    )
-                }
-                onShowToast("Imported ${spec.displayName}", false)
+                val spec = storage.importFromUri(ctx, uri)
+                registerImportedSpec(spec)
             } catch (t: Throwable) {
                 _state.update { it.copy(importingModel = false) }
-                onShowToast(t.message ?: "Failed to import .litertlm file", true)
+                onShowToast(t.message ?: "Failed to import model file", true)
             }
         }
+    }
+
+    fun importLocalModelBundle(treeUri: Uri) {
+        val ctx = appContext ?: return
+        if (_state.value.importingModel) return
+        _state.update { it.copy(importingModel = true) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val spec = storage.importBundleFromTreeUri(ctx, treeUri)
+                registerImportedSpec(spec)
+            } catch (t: Throwable) {
+                _state.update { it.copy(importingModel = false) }
+                onShowToast(t.message ?: "Failed to import model bundle folder", true)
+            }
+        }
+    }
+
+    private fun registerImportedSpec(spec: OnDeviceModelSpec) {
+        val nextImported = (_state.value.importedModels.filterNot { it.id == spec.id } + spec)
+        store.saveImportedModels(nextImported)
+        val nextCfg = _state.value.config.copy(selectedModelId = spec.id)
+        store.saveConfig(nextCfg)
+        _state.update { st ->
+            st.copy(
+                importingModel = false,
+                importedModels = nextImported,
+                config = nextCfg,
+                downloads = st.downloads + (spec.id to storage.currentDownloadState(spec)),
+                totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+            )
+        }
+        onShowToast("Imported ${spec.displayName}", false)
     }
 
     fun deleteModel(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
         cancelDownload(modelId)
+        ModelDownloadServiceBus.clear(modelId)
         scope.launch(Dispatchers.IO) {
             if (_state.value.loadedModelId == modelId) {
                 stopGeneration()
@@ -334,7 +600,9 @@ class OnDeviceController(
                     it.copy(
                         enginePhase = EngineRuntimePhase.UNLOADED,
                         loadedModelId = null,
+                        activeEngineFamily = null,
                         activeBackendLabel = "",
+                        liveHud = null,
                         engineError = null,
                     )
                 }
@@ -362,19 +630,25 @@ class OnDeviceController(
 
     fun loadModel(modelId: String) {
         val spec = OnDeviceModelCatalog.findById(modelId, _state.value.importedModels) ?: return
-        val file = storage.modelFile(spec)
-        if (!file.isFile || file.length() <= 0L) {
-            onShowToast("Download or import ${spec.displayName} first", true)
-            return
-        }
         if (_state.value.enginePhase == EngineRuntimePhase.LOADING) return
 
         scope.launch {
-            loadModelInternal(spec, file)
+            val bundle = withContext(Dispatchers.IO) { storage.resolveBundle(spec) }
+            if (bundle == null) {
+                _state.update { st ->
+                    st.copy(
+                        downloads = st.downloads + (modelId to storage.currentDownloadState(spec)),
+                        totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                    )
+                }
+                onShowToast("Download or import ${spec.displayName} first", true)
+                return@launch
+            }
+            loadModelBundleInternal(bundle)
         }
     }
 
-    private suspend fun loadModelInternal(spec: OnDeviceModelSpec, file: File): Boolean {
+    private suspend fun loadModelBundleInternal(bundle: EngineModelBundle): Boolean {
         _state.update {
             it.copy(
                 enginePhase = EngineRuntimePhase.LOADING,
@@ -384,18 +658,20 @@ class OnDeviceController(
         return try {
             val cfg = _state.value.config
             val hw = _state.value.hardware
-            val result = engine.loadModel(
-                spec = spec,
-                modelFile = file,
+            val options = EngineLoadOptions(
                 accelerator = cfg.accelerator,
                 maxContextTokens = cfg.maxContextTokens,
-                cpuThreads = DeviceHardwareInspector.optimalCpuThreads(hw.cpuCores),
+                cpuThreads = DeviceHardwareInspector.optimalCpuThreads(hw),
+                kvCacheQuant = cfg.kvCacheQuant,
+                visionResolution = cfg.visionResolution,
             )
-            updateConfig { it.copy(selectedModelId = spec.id) }
+            val result = engine.loadBundle(bundle, options)
+            updateConfig { it.copy(selectedModelId = bundle.spec.id) }
             _state.update {
                 it.copy(
                     enginePhase = EngineRuntimePhase.READY,
                     loadedModelId = result.modelId,
+                    activeEngineFamily = result.engineFamily,
                     activeBackendLabel = result.activeBackendLabel,
                     engineError = null,
                 )
@@ -406,6 +682,7 @@ class OnDeviceController(
                 it.copy(
                     enginePhase = EngineRuntimePhase.ERROR,
                     loadedModelId = null,
+                    activeEngineFamily = null,
                     activeBackendLabel = "",
                     engineError = t.message ?: "Failed to load on-device model",
                 )
@@ -423,7 +700,9 @@ class OnDeviceController(
                 it.copy(
                     enginePhase = EngineRuntimePhase.UNLOADED,
                     loadedModelId = null,
+                    activeEngineFamily = null,
                     activeBackendLabel = "",
+                    liveHud = null,
                     engineError = null,
                 )
             }
@@ -515,9 +794,18 @@ class OnDeviceController(
 
     // --- Streaming Chat Execution across all 3 Local Sources ---
 
+    /** Backward-compatible text-only overload for existing UI and tests. */
     fun sendMessage(rawText: String) {
+        sendMessage(rawText = rawText, images = emptyList(), thinkingEffortOverride = null)
+    }
+
+    fun sendMessage(
+        rawText: String,
+        images: List<LocalImageAttachment> = emptyList(),
+        thinkingEffortOverride: ThinkingEffort? = null,
+    ) {
         val text = rawText.trim()
-        if (text.isEmpty() || _state.value.isGenerating) return
+        if ((text.isEmpty() && images.isEmpty()) || _state.value.isGenerating) return
 
         val session = _state.value.activeSession ?: run {
             createSession()
@@ -532,6 +820,7 @@ class OnDeviceController(
             content = text,
             createdAtMs = now,
             source = source,
+            imageAttachments = images,
         )
         val assistantMsgId = "a_${UUID.randomUUID().toString().take(8)}"
         val placeholderAssistant = LocalChatMessage(
@@ -562,11 +851,13 @@ class OnDeviceController(
         activeGenJob = scope.launch {
             try {
                 val metrics = when (source) {
-                    LocalExecutionSource.ON_DEVICE_LITERT -> runOnDeviceLiteRtTurn(
+                    LocalExecutionSource.ON_DEVICE_LITERT -> runOnDeviceEngineTurn(
                         sessionId = session.id,
                         historyBefore = historyBefore,
                         userPrompt = text,
                         assistantMsgId = assistantMsgId,
+                        images = images,
+                        thinkingEffort = thinkingEffortOverride ?: _state.value.config.effectiveThinkingEffort(),
                     )
                     LocalExecutionSource.LOCAL_OPENAI_SERVER -> runLocalOpenAiTurn(
                         sessionId = session.id,
@@ -634,22 +925,30 @@ class OnDeviceController(
         activeGenJob?.cancel()
     }
 
-    private suspend fun runOnDeviceLiteRtTurn(
+    private suspend fun runOnDeviceEngineTurn(
         sessionId: String,
         historyBefore: List<LocalChatMessage>,
         userPrompt: String,
         assistantMsgId: String,
+        images: List<LocalImageAttachment>,
+        thinkingEffort: ThinkingEffort,
     ): LocalInferenceMetrics {
         val cfg = _state.value.config
         val targetSpec = _state.value.selectedModel
-            ?: throw IllegalStateException("No on-device model downloaded yet. Download or import a .litertlm model first.")
-        val modelFile = storage.modelFile(targetSpec)
-        if (!modelFile.isFile || modelFile.length() <= 0L) {
-            throw IllegalStateException("Selected model ${targetSpec.displayName} is not downloaded yet.")
+            ?: throw IllegalStateException("No on-device model downloaded yet. Download or import a model first.")
+        val bundle = withContext(Dispatchers.IO) { storage.resolveBundle(targetSpec) }
+        if (bundle == null) {
+            _state.update { st ->
+                st.copy(
+                    downloads = st.downloads + (targetSpec.id to storage.currentDownloadState(targetSpec)),
+                    totalModelsDiskBytes = storage.totalDiskUsageBytes(),
+                )
+            }
+            throw IllegalStateException("Selected model ${targetSpec.displayName} is not downloaded or failed integrity verification.")
         }
 
         if (engine.loadedModelId != targetSpec.id) {
-            val loaded = loadModelInternal(targetSpec, modelFile)
+            val loaded = loadModelBundleInternal(bundle)
             if (!loaded) {
                 throw IllegalStateException(_state.value.engineError ?: "Failed to initialize ${targetSpec.displayName}")
             }
@@ -657,17 +956,19 @@ class OnDeviceController(
 
         _state.update { it.copy(enginePhase = EngineRuntimePhase.GENERATING) }
 
-        return engine.generateChatTurn(
+        return engine.generateChatTurnV2(
             sessionId = sessionId,
             historyBeforePrompt = historyBefore,
             userPrompt = userPrompt,
             systemInstruction = ON_DEVICE_SYSTEM_PROMPT,
-            enableThinking = cfg.enableThinking,
+            thinkingEffort = thinkingEffort,
             enableLocalTools = cfg.enableLocalTools,
+            images = images,
             callbacks = GenerationChunkCallbacks(
                 onTextDelta = { delta -> appendAssistantText(sessionId, assistantMsgId, delta) },
                 onThinkingDelta = { thought -> appendAssistantThinking(sessionId, assistantMsgId, thought) },
                 onToolEvent = { event -> upsertToolEvent(sessionId, assistantMsgId, event) },
+                onHudSample = { sample -> _state.update { it.copy(liveHud = sample) } },
             ),
         )
     }
@@ -728,16 +1029,17 @@ class OnDeviceController(
                 it.copy(
                     enginePhase = EngineRuntimePhase.UNLOADED,
                     loadedModelId = null,
+                    activeEngineFamily = null,
                     activeBackendLabel = "",
+                    liveHud = null,
                 )
             }
         }
     }
 
     override fun close() {
+        ModelDownloadServiceBus.unregister(busId)
         stopGeneration()
-        downloadJobs.values.forEach { it.cancel() }
-        downloadJobs.clear()
         runCatching { shareServer.close() }
         runCatching { engine.close() }
     }
@@ -809,31 +1111,31 @@ class OnDeviceController(
     }
 
     private fun persistSessionsNow() {
-        val snapshot = _state.value.sessions
-        scope.launch(Dispatchers.IO) {
-            store.saveSessions(snapshot)
-        }
+        store.saveSessions(_state.value.sessions)
     }
 
     private fun collectLocalSearchSnippets(): List<LocalSearchSnippet> {
-        val fromLocalChats = _state.value.sessions.flatMap { sess ->
-            sess.messages
-                .filter { !it.streaming && it.content.isNotBlank() }
-                .map { msg ->
-                    LocalSearchSnippet(
+        val out = ArrayList<LocalSearchSnippet>()
+        _state.value.sessions.take(10).forEach { sess ->
+            sess.messages.takeLast(12).forEach { msg ->
+                if (msg.content.isNotBlank() && !msg.streaming) {
+                    out += LocalSearchSnippet(
                         source = "local_chat",
                         title = sess.title,
                         text = msg.content,
                     )
                 }
+            }
         }
-        val fromDesktopCache = runCatching { desktopNotesProvider() }.getOrDefault(emptyList())
-        return fromLocalChats + fromDesktopCache
+        runCatching { desktopNotesProvider() }.getOrDefault(emptyList()).forEach { out += it }
+        return out
     }
 
     companion object {
-        private const val DEFAULT_SESSION_TITLE = "New local chat"
+        private const val DEFAULT_SESSION_TITLE = "Offline Chat"
         private const val ON_DEVICE_SYSTEM_PROMPT =
-            "You are LingerX running privately on this Android phone. Be concise, accurate, and reply in the user's language."
+            "You are LingerX running privately and completely offline on the user's phone. " +
+                "Be concise, helpful, and reply in the user's language. " +
+                "Use available offline phone tools when asked about time, battery/memory status, or cached local notes."
     }
 }

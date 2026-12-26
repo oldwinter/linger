@@ -60,6 +60,9 @@ type OpenKitchenSessionView struct {
 	RoomID          string              `json:"room_id,omitempty"`
 	RunRef          string              `json:"run_ref,omitempty"`
 	TaskID          string              `json:"task_id,omitempty"`
+	SourceKind      string              `json:"source_kind,omitempty"`
+	AppName         string              `json:"app_name,omitempty"`
+	BundleID        string              `json:"bundle_id,omitempty"`
 	State           OpenKitchenState    `json:"state"`
 	PageTitle       string              `json:"page_title,omitempty"`
 	DisplayURL      string              `json:"display_url,omitempty"`
@@ -78,6 +81,10 @@ type OpenKitchenSessionView struct {
 	BrowserEnvID    string              `json:"browser_env_id,omitempty"`
 	BrowserEnvName  string              `json:"browser_env_name,omitempty"`
 	BrowserEnvColor string              `json:"browser_env_color,omitempty"`
+	VaultFillActive bool                `json:"vault_fill_active,omitempty"`
+	FeedStatus      string              `json:"feed_status,omitempty"`
+	FeedDegraded    bool                `json:"feed_degraded,omitempty"`
+	InputYieldUntil string              `json:"input_yield_until,omitempty"`
 	UpdatedAt       string              `json:"updated_at"`
 	ErrorMessage    string              `json:"error_message,omitempty"`
 	TakeoverCount   int                 `json:"takeover_count,omitempty"`
@@ -93,6 +100,7 @@ type OpenKitchenSnapshot struct {
 	AirgapEnabled      bool                             `json:"airgap_enabled"`
 	ActiveSessionID    string                           `json:"active_session_id,omitempty"`
 	Sessions           []OpenKitchenSessionView         `json:"sessions"`
+	NativeCuaPip       *NativeCuaPipState               `json:"native_cua_pip,omitempty"`
 	HumanTakeover      *uiruntime.HumanTakeoverSnapshot `json:"human_takeover,omitempty"`
 	HumanTakeoverPrefs *uiruntime.HumanTakeoverPrefs    `json:"human_takeover_prefs,omitempty"`
 	UpdatedAt          string                           `json:"updated_at"`
@@ -304,6 +312,10 @@ func (h *openKitchenHub) handleAirgapChanged(enabled bool) {
 	snap := h.snapshotLocked(true, 0)
 	h.broadcastLocked(snap)
 	h.mu.Unlock()
+
+	if h.manager != nil && h.manager.cuaPip != nil {
+		h.manager.cuaPip.SetDaemonAirgapPaused(enabled)
+	}
 
 	if !enabled {
 		return
@@ -720,6 +732,13 @@ func (h *openKitchenHub) buildSnapshotLocked(includeFrame bool, minSeq uint64, r
 		}
 		views = append(views, view)
 	}
+	var nativeCuaPip *NativeCuaPipState
+	if h.manager != nil && h.manager.cuaPip != nil {
+		nativeCuaPip = h.manager.cuaPip.NativeState()
+		if cuaViews := h.manager.cuaPip.SessionViews(includeFrame, minSeq); len(cuaViews) > 0 {
+			views = append(views, cuaViews...)
+		}
+	}
 	slices.SortFunc(views, func(a, b OpenKitchenSessionView) int {
 		aActive := isActiveOpenKitchenState(a.State)
 		bActive := isActiveOpenKitchenState(b.State)
@@ -756,10 +775,28 @@ func (h *openKitchenHub) buildSnapshotLocked(includeFrame bool, minSeq uint64, r
 		AirgapEnabled:      airgapOn,
 		ActiveSessionID:    activeID,
 		Sessions:           views,
+		NativeCuaPip:       nativeCuaPip,
 		HumanTakeover:      htSnap,
 		HumanTakeoverPrefs: htPrefs,
 		UpdatedAt:          h.now().UTC().Format(time.RFC3339),
 	}
+}
+
+// NotifyCuaPipChanged broadcasts an updated snapshot to subscribed SSE viewers
+// whenever macOS native FloatingPIP bounds change or a cross-platform CUA Watch
+// PiP session produces a throttled frame or state transition.
+func (h *openKitchenHub) NotifyCuaPipChanged() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed || len(h.subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	snap := h.buildSnapshotLocked(true, 0, false)
+	h.broadcastLocked(snap)
+	h.mu.Unlock()
 }
 
 // NotifyHumanTakeoverChanged broadcasts an updated lightweight snapshot (without
@@ -1470,6 +1507,10 @@ func (h *openKitchenHub) SetWatching(sessionID string, watching bool) (OpenKitch
 	if h == nil {
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
+	if isCuaPipSessionID(sessionID) && h.manager != nil && h.manager.cuaPip != nil {
+		h.manager.cuaPip.SetWatching(sessionID, watching)
+		return h.Snapshot(true, 0), nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -1566,6 +1607,12 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 	if h == nil {
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
 	}
+	if isCuaPipSessionID(sessionID) && h.manager != nil && h.manager.cuaPip != nil {
+		if err := h.manager.cuaPip.StartTakeover(sessionID); err != nil {
+			return h.Snapshot(true, 0), err
+		}
+		return h.Snapshot(true, 0), nil
+	}
 	var (
 		op              *operation
 		origRec         *openKitchenSessionRecord
@@ -1643,6 +1690,12 @@ func (h *openKitchenHub) StartTakeover(ctx context.Context, sessionID string) (O
 func (h *openKitchenHub) ResumeTakeover(ctx context.Context, sessionID string) (OpenKitchenSnapshot, error) {
 	if h == nil {
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
+	}
+	if isCuaPipSessionID(sessionID) && h.manager != nil && h.manager.cuaPip != nil {
+		if err := h.manager.cuaPip.ResumeTakeover(sessionID); err != nil {
+			return h.Snapshot(true, 0), err
+		}
+		return h.Snapshot(true, 0), nil
 	}
 	var (
 		op                *operation
@@ -1837,6 +1890,10 @@ func (h *openKitchenHub) markSessionStoppedLocked(rec *openKitchenSessionRecord,
 func (h *openKitchenHub) StopSession(ctx context.Context, sessionID string) (OpenKitchenSnapshot, error) {
 	if h == nil {
 		return OpenKitchenSnapshot{Available: false, Sessions: []OpenKitchenSessionView{}}, errors.New("open kitchen unavailable")
+	}
+	if isCuaPipSessionID(sessionID) && h.manager != nil && h.manager.cuaPip != nil {
+		h.manager.cuaPip.StopSession(sessionID)
+		return h.Snapshot(true, 0), nil
 	}
 	h.mu.Lock()
 	if h.closed {

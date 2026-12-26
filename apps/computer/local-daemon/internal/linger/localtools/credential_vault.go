@@ -247,11 +247,17 @@ func (op *operation) beginVaultInjection() func() {
 	op.vaultFillInFlight.Add(1)
 	if op.manager != nil {
 		op.manager.vaultInjectionInFlight.Add(1)
+		if op.manager.cuaPip != nil {
+			op.manager.cuaPip.SetDaemonVaultFillActive(true)
+		}
 	}
 	return func() {
 		op.vaultFillInFlight.Add(-1)
 		if op.manager != nil {
 			op.manager.vaultInjectionInFlight.Add(-1)
+			if op.manager.cuaPip != nil {
+				op.manager.cuaPip.SetDaemonVaultFillActive(false)
+			}
 		}
 	}
 }
@@ -864,7 +870,15 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	defer release()
 
 	m.vaultInjectionInFlight.Add(1)
-	defer m.vaultInjectionInFlight.Add(-1)
+	if m.cuaPip != nil {
+		m.cuaPip.SetDaemonVaultFillActive(true)
+	}
+	defer func() {
+		m.vaultInjectionInFlight.Add(-1)
+		if m.cuaPip != nil {
+			m.cuaPip.SetDaemonVaultFillActive(false)
+		}
+	}()
 
 	// Step 1: Query LIVE page URL directly from the browser right now.
 	htOpID := strings.TrimSpace(req.OperationID)

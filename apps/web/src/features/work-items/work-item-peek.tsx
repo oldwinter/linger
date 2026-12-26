@@ -62,6 +62,7 @@ import {
   workItemStateLabel,
 } from "./work-item-labels";
 import { workItemsMessages as m } from "./work-items.messages";
+import { workItemRoomDisplayName } from "./work-item-room-filter";
 import {
   tenantWorkItemCommentsQueryOptions,
   tenantWorkItemTargetQueryOptions,
@@ -470,7 +471,7 @@ export function WorkItemPeek({
               }}
               to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`}
             >
-              {originRoomLabel ?? `#${originRoom.name}`}
+              {originRoomLabel ?? `#${workItemRoomDisplayName(originRoom, t)}`}
             </Link>
           ) : null}
           {item.work_room_id ? (
