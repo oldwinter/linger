@@ -586,6 +586,39 @@ describe("ComputerDaemonModule", () => {
     expect(modelActivity).toEqual([3, 0]);
   });
 
+  it("keeps herdr state across sparse status updates and clears it before disconnect", async () => {
+    const { daemon, ctx, bus, children } = setup();
+    await daemon.start(ctx);
+    const child = children[0]!;
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/worker"],
+      herdr_core_watch_online: true,
+    });
+    const frames = vi.fn();
+    const onDisconnect = vi.fn(() => daemon.herdrCoreWorkingIds());
+    bus.on("runtime.activity_frame", frames);
+    bus.on("computer.connection", onDisconnect);
+    child.send({ type: "status", active_operations: 1 });
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: ["local/worker"],
+        herdrCoreWatchOnline: true,
+      }),
+    );
+    child.exit(1);
+    expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("disconnected");
+    expect(onDisconnect).toHaveReturnedWith(undefined);
+    expect(frames).toHaveBeenCalledTimes(2);
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: undefined,
+        herdrCoreWatchOnline: undefined,
+      }),
+    );
+    await daemon.stop();
+  });
+
   it("resets background model activity when the daemon exits or stops", async () => {
     const { daemon, ctx, bus, children } = setup();
     const modelActivity: number[] = [];

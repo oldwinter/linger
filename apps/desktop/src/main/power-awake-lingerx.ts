@@ -600,6 +600,12 @@ export class PowerAwakeLingerxModule implements Module {
             frame.herdrCoreWorkingIds ?? [],
             frame.herdrCoreWatchOnline,
           );
+        } else if (this.#daemonReportsHerdrCore) {
+          // A reset frame may be the only exit signal when already offline.
+          this.#daemonReportsHerdrCore = false;
+          const immediateRelease = this.#clearHerdrCoreSource();
+          this.#evaluate({ immediateRelease });
+          return;
         }
         this.#evaluate();
       }),
@@ -1827,6 +1833,15 @@ export class PowerAwakeLingerxModule implements Module {
     }
     this.#drainPendingReleases("reconcile");
     this.#pruneExpiredRuns();
+    const mode = this.#configuredMode();
+    const pausedByLowBattery =
+      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
+    const releaseImmediately =
+      mode === "off" || pausedByLowBattery || this.#temporarilyPaused;
+    // Remove stale settle placeholders before deciding if this run ended.
+    if (releaseImmediately && this.#herdrCoreSettleTimer) {
+      this.#clearHerdrCoreSource();
+    }
     const activeRunCount = this.#countUniqueActiveRuns();
 
     // Auto-reset single-run temporary pause ONLY when the merged total active
@@ -1835,18 +1850,8 @@ export class PowerAwakeLingerxModule implements Module {
       this.#temporarilyPaused = false;
     }
 
-    const mode = this.#configuredMode();
-    const pausedByLowBattery =
-      this.#configuredPauseOnLowBattery() && this.#isLowBattery();
-
-    // Immediate release conditions (zero debounce): off, low-battery pause, or manual pause.
-    if (mode === "off" || pausedByLowBattery || this.#temporarilyPaused) {
+    if (releaseImmediately) {
       this.#clearReleaseTimer();
-      // Preserve a live Herdr source while paused. Only a source accompanied
-      // by the settle timer is a stale 45s placeholder that may be discarded.
-      if (this.#herdrCoreSettleTimer) {
-        this.#clearHerdrCoreSource();
-      }
       this.#releaseBlockerNow(
         mode === "off"
           ? "mode_off"
