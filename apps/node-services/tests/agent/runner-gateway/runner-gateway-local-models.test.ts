@@ -100,7 +100,7 @@ const snapshot = (toolVersion: string): LocalModelsSnapshot => ({
 
 const connect = async (
   registry?: TestLocalComputerRegistry,
-  daemonVersion = "dev",
+  daemonVersion = "0.87.0",
   localSpeech = true,
   heartbeatIntervalMs = 60_000,
 ) => {
@@ -262,7 +262,7 @@ describe("Runner Gateway local models", () => {
   // pre-0.52.0 releases reject unknown keys and keep receiving target_release.
   it.each([
     [
-      "dev",
+      "0.87.0",
       [
         "local_models",
         "byok_endpoint",
@@ -407,7 +407,7 @@ describe("Runner Gateway local models", () => {
   // When local speech is disabled, even a Computer that understands it never
   // reports speech status or takes a speech command.
   it("welcomes no Computer with local_voice_asr while local speech is off", async () => {
-    const { sent } = await connect(undefined, "dev", false);
+    const { sent } = await connect(undefined, "0.87.0", false);
     const welcome = sent.find((frame) => frame.type === "runner.welcome");
     expect(welcome && "service_features" in welcome).toBe(true);
     expect(
@@ -1341,7 +1341,7 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
         type: "runner.hello",
         platform: "linux",
         protocol_version: "2",
-        daemon_version: "dev",
+        daemon_version: "0.87.0",
         ...currentRunnerIdentity(),
         capabilities: [...CURRENT_RUNNER_CAPABILITIES],
         runner_id: target.computerId,
@@ -1826,7 +1826,7 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
         type: "runner.hello",
         platform: "linux",
         protocol_version: "2",
-        daemon_version: "dev",
+        daemon_version: "0.87.0",
         ...currentRunnerIdentity(),
         capabilities: [...CURRENT_RUNNER_CAPABILITIES],
         runner_id: target.computerId,
@@ -1877,7 +1877,7 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
     try {
       const { gateway, connection, sent } = await connect(
         undefined,
-        "dev",
+        "0.87.0",
         true,
         1_000_000,
       );

@@ -1008,7 +1008,7 @@ func run(args []string) (resultErr error) {
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:               runtimes,
 		EnabledRuntimes:        computer.EnabledRuntimes,
-		StartupBackfillPending: len(backfillRuntimes) > 0,
+		StartupBackfillPending: len(backfillRuntimes) > 0 && !parsed.gatewayOnly,
 		RuntimeDiagnostics:     diagnostics, WorkspaceGrants: encodedGrants,
 		WorkspaceGrantRoots:            workspaceGrants,
 		StateDirectory:                 computer.StateDirectory,

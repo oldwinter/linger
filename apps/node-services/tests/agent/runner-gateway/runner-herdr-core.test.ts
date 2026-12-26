@@ -35,7 +35,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function connect(daemonVersion = "dev", placeAgent = false) {
+async function connect(daemonVersion = "0.87.0", placeAgent = false) {
   const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
   if (placeAgent) {
     testRegistryOf(gateway).place(
@@ -121,7 +121,10 @@ async function connect(daemonVersion = "dev", placeAgent = false) {
 
 describe("RunnerHerdrCore control plane", () => {
   it("dispatches owner-scoped herdr_core calls without requiring an Agent placement", async () => {
-    const { gateway, connection, nextToolCall } = await connect("dev", false);
+    const { gateway, connection, nextToolCall } = await connect(
+      "0.87.0",
+      false,
+    );
     const pending = gateway.callHerdrCore({
       tenantId: "tenant-1",
       ownerActorId: "actor-1",
@@ -171,7 +174,7 @@ describe("RunnerHerdrCore control plane", () => {
   });
 
   it("rejects unknown tools, wrong owners, and offline Computers", async () => {
-    const { gateway, connection } = await connect("dev", false);
+    const { gateway, connection } = await connect("0.87.0", false);
     await expect(
       gateway.callHerdrCore({
         tenantId: "tenant-1",
@@ -207,7 +210,7 @@ describe("RunnerHerdrCore control plane", () => {
   });
 
   it("requires Agent placement for Agent-scoped callComputerTool on server herdr_core", async () => {
-    const { gateway } = await connect("dev", false);
+    const { gateway } = await connect("0.87.0", false);
     await expect(
       gateway.callComputerTool({
         tenantId: "tenant-1",
@@ -224,7 +227,7 @@ describe("RunnerHerdrCore control plane", () => {
   });
 
   it("forwards runner.herdr_core_event to TeamHub and survives transient report failures", async () => {
-    const { gateway, connection } = await connect("dev", false);
+    const { gateway, connection } = await connect("0.87.0", false);
     const registry = testRegistryOf(gateway);
     await connection.receive({
       type: "runner.herdr_core_event",
@@ -286,7 +289,7 @@ describe("RunnerHerdrCore control plane", () => {
   });
 
   it("drops status.kind and retries once when an older TeamHub rejects it with 400", async () => {
-    const { connection, gateway } = await connect("dev", false);
+    const { connection, gateway } = await connect("0.87.0", false);
     const registry = testRegistryOf(gateway);
     const reportMock = vi
       .fn()
@@ -342,7 +345,7 @@ describe("RunnerHerdrCore control plane", () => {
 
   it("P2-2: stages HTTP 400 fallback by stripping suppress_phone_push before status.kind", async () => {
     // Intermediate TeamHub accepts status.kind="permission" but rejects suppress_phone_push.
-    const { connection, gateway } = await connect("dev", false);
+    const { connection, gateway } = await connect("0.87.0", false);
     const registry = testRegistryOf(gateway);
     const reportMock = vi.fn(
       async (
@@ -449,7 +452,10 @@ describe("RunnerHerdrCore control plane", () => {
   });
 
   it("allows owner-scoped session_repair tool dispatch", async () => {
-    const { connection, gateway, nextToolCall } = await connect("dev", false);
+    const { connection, gateway, nextToolCall } = await connect(
+      "0.87.0",
+      false,
+    );
     const pending = gateway.callHerdrCore({
       tenantId: "tenant-1",
       ownerActorId: "actor-1",

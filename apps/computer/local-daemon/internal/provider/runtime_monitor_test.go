@@ -1589,6 +1589,7 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	var discoverCalls atomic.Int32
 	var seenRuntimes []string
 	var published DiscoveryResult
+	var lifecycle []string
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1608,9 +1609,13 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 			return DiscoveryResult{Diagnostics: found, Installations: InstallationsFromDiagnostics(found)}, nil
 		},
 		OnChanged: func(next DiscoveryResult) error {
+			lifecycle = append(lifecycle, "changed")
 			published = next
 			cancel()
 			return nil
+		},
+		OnBackfillComplete: func() {
+			lifecycle = append(lifecycle, "complete")
 		},
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1643,6 +1648,9 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	if _, ok := published.Installations["antigravity"]; ok {
 		t.Fatalf("not_installed antigravity unexpectedly in installations: %+v", published.Installations)
 	}
+	if want := []string{"changed", "complete"}; !reflect.DeepEqual(lifecycle, want) {
+		t.Fatalf("backfill lifecycle = %v, want %v", lifecycle, want)
+	}
 }
 
 func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
@@ -1666,6 +1674,7 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	var recordedErrors []error
 	var discoverRuntimes [][]string
 	var published DiscoveryResult
+	var backfillCompletions int
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1694,6 +1703,9 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 			cancel()
 			return nil
 		},
+		OnBackfillComplete: func() {
+			backfillCompletions++
+		},
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
@@ -1712,6 +1724,9 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	}
 	if len(published.Diagnostics) != 4 || published.Diagnostics[0].Type != "codex" || published.Diagnostics[2].Type != "pi" {
 		t.Fatalf("recovered diagnostics = %+v", published.Diagnostics)
+	}
+	if backfillCompletions != 1 {
+		t.Fatalf("backfill completions = %d, want 1", backfillCompletions)
 	}
 }
 

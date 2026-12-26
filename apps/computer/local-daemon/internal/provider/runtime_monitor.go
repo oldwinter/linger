@@ -270,6 +270,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		return discoverWithResolvedEnv(ctx, discoverOptions, nil, forceTerminalCapture)
 	}
 	requested := false
+	backfillCompleted := len(options.BackfillRuntimes) == 0
+	completeBackfill := func() {
+		if backfillCompleted || options.OnBackfillComplete == nil {
+			return
+		}
+		backfillCompleted = true
+		options.OnBackfillComplete()
+	}
 	catalogReconciled := false
 	requestedRuntimes := make(map[string]bool)
 	if len(options.BackfillRuntimes) > 0 {
@@ -301,9 +309,6 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				antigravityTracker.recordBackfill(backfillFresh, merged.Diagnostics)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
-				if options.OnBackfillComplete != nil {
-					options.OnBackfillComplete()
-				}
 				if err := options.OnChanged(shaped); err != nil {
 					antigravityTracker.recordPublishOutcome(backfillFresh, err)
 					if options.OnError != nil {
@@ -319,6 +324,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						prevAntigravityCred, hasPrevAntigravityCred = fp, ok
 					}
 					prevCredFingerprints = observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
+					completeBackfill()
 				}
 			}
 		} else {
@@ -427,6 +433,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var err error
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
+		didFullDiscovery := false
 		antigravityFresh := false
 		antigravityProbed := false
 		antigravityConclusive := false
@@ -452,6 +459,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				probeStarted := time.Now()
 				next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, executablesChanged)
 				if err == nil {
+					didFullDiscovery = true
 					clear(requestedRuntimes)
 					now := time.Now()
 					rawObserved = next.Diagnostics
@@ -477,6 +485,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 					next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, false)
 					if err == nil {
+						didFullDiscovery = true
 						clear(requestedRuntimes)
 						doneNow := time.Now()
 						rawObserved = next.Diagnostics
@@ -717,6 +726,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		antigravityTracker.recordPublishOutcome(antigravityFresh, nil)
 		settleAntigravityUrgentRefresh(options.OnAntigravityRefreshSettled, antigravityFresh, antigravityUrgentRefreshSeq, next.Diagnostics)
 		current, published = next, shaped
+		if didFullDiscovery {
+			completeBackfill()
+		}
 		if antigravityProbed && antigravityConclusive {
 			lastAntigravityAuthFingerprint = sampledAntigravityFP
 		}

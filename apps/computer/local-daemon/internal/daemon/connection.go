@@ -1382,6 +1382,12 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if len(postWelcomeDiag) == 0 && len(d.runtimeDiagnostics) > 0 {
 		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 	}
+	// The wire contract requires at least one runtime diagnostic. A Computer
+	// with no diagnostics has nothing safe to publish during stream activation,
+	// even when a feature flag would otherwise force an update.
+	if len(postWelcomeDiag) == 0 && len(d.runtimeDiagnostics) == 0 {
+		needPublish = false
+	}
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision

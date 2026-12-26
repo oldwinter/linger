@@ -51,7 +51,7 @@ const connect = async () => {
       type: "runner.hello",
       platform: "darwin",
       protocol_version: "2",
-      daemon_version: "dev",
+      daemon_version: "0.87.0",
       ...currentRunnerIdentity(),
       capabilities: [...CURRENT_RUNNER_CAPABILITIES],
       runner_id: "computer-local",

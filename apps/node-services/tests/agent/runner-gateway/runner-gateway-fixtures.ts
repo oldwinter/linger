@@ -39,7 +39,7 @@ export const hello = (
   type: "runner.hello",
   platform: "darwin",
   protocol_version: "2",
-  daemon_version: "0.98.0",
+  daemon_version: "0.87.0",
   ...currentRunnerIdentity(),
   capabilities: [...CURRENT_RUNNER_CAPABILITIES],
   runner_id: "runner-local",

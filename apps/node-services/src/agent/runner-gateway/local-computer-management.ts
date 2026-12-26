@@ -124,9 +124,12 @@ export const FIRST_PROTOCOL_2_COMPUTER_VERSION = "0.43.0";
 // older Computer rejects the unknown key and would never reach its
 // `target_release`, so it is welcomed without the field.
 export const FIRST_SERVICE_FEATURES_COMPUTER_VERSION = "0.52.0";
-// The first release that sends post-welcome runtime diagnostics with an explicit
-// startup backfill state. Older Daemons do not receive this welcome feature.
-export const FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION = "0.99.0";
+// The runtime_diagnostics_pending welcome feature is advertised by every
+// service that understands service_features (Computer >= 0.52.0). Older
+// Daemons ignore unknown features. Only Daemons from the first release that
+// sends the explicit post-welcome startup state arm the initial sync barrier.
+// Source builds report "dev" and follow the current wire contract.
+export const FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION = "0.88.0";
 // The first release that decodes a cancel for one model_invoke. An older
 // Computer closes the connection on it, so its calls are never swapped out.
 export const FIRST_MODEL_INVOKE_CANCEL_COMPUTER_VERSION = "0.53.0";

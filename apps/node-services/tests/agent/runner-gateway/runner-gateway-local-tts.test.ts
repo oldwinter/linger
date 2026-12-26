@@ -985,7 +985,7 @@ describe("Runner Gateway local TTS", () => {
       await legacyBatchPromise;
     }
 
-    for (const daemonVersion of ["0.78.0", "dev"]) {
+    for (const daemonVersion of ["0.78.0", "0.87.0"]) {
       const modern = await connect(undefined, daemonVersion);
       const modernWelcome = modern.sent.find(
         (frame) => frame.type === "runner.welcome",

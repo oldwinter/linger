@@ -46,7 +46,7 @@ const request = (model = local, local_only = model === local) => ({
 const signal = () => new AbortController().signal;
 afterEach(() => resetNodeAirgapForTest());
 
-async function connect(daemonVersion = "dev") {
+async function connect(daemonVersion = "0.87.0") {
   const usage = vi.fn();
   const gateway = createTestRunnerGateway({ onModelInvokeUsage: usage });
   const peer = new RecordingPeer();

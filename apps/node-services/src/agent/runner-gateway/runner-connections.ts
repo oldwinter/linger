@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type {
   AgentToDaemonEnvelope,
+  AgentRunnerSnapshot,
   DaemonToAgentEnvelope,
   RunnerHello,
   RunnerWelcome,
@@ -108,6 +109,23 @@ import {
 
 const POST_WELCOME_DSH_SYNC_TIMEOUT_MS = 10_000;
 const INITIAL_RUNTIME_DIAGNOSTICS_SYNC_TIMEOUT_MS = 10_000;
+
+function mergeAgentRunnerSnapshots(
+  ...groups: readonly (readonly AgentRunnerSnapshot[] | undefined)[]
+): AgentRunnerSnapshot[] {
+  const merged = new Map<string, AgentRunnerSnapshot>();
+  for (const group of groups) {
+    for (const snapshot of group ?? []) {
+      const key = `${snapshot.tenant_id}\0${snapshot.agent_id}`;
+      const existing = merged.get(key);
+      if (!existing || snapshot.runner_revision >= existing.runner_revision) {
+        merged.set(key, snapshot);
+      }
+    }
+  }
+  return [...merged.values()];
+}
+
 /** RFC 6455 application close code used when a Runner misses its heartbeat deadline. */
 export const RUNNER_HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000;
 
@@ -498,7 +516,6 @@ export class RunnerConnections {
         connection.awaitingPostWelcomeDshSync = true;
       }
       const needsInitialRuntimeDiagnosticsSync =
-        hello.daemon_version !== "dev" &&
         isComputerVersionAtLeast(
           hello.daemon_version,
           FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
@@ -1075,22 +1092,6 @@ export class RunnerConnections {
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
-        if (connection.awaitingInitialRuntimeDiagnosticsSync) {
-          if (envelope.runtime_diagnostics_pending === true) {
-            connection.initialRuntimeDiagnosticsPendingSeenTrue = true;
-          } else if (
-            envelope.runtime_diagnostics_pending === false ||
-            !connection.initialRuntimeDiagnosticsPendingSeenTrue
-          ) {
-            await this.#releaseInitialRuntimeDiagnosticsSync(
-              connection,
-              envelope.runtime_diagnostics_pending === false
-                ? "complete"
-                : "legacy",
-            );
-            releasedInitialRuntimeDiagnostics = true;
-          }
-        }
         if (connection.postWelcomeDshSyncTimer) {
           // Cancel the barrier timeout synchronously once a valid post-welcome
           // diagnostics frame has been validated and merged, before the first
@@ -1140,6 +1141,26 @@ export class RunnerConnections {
             ),
           });
         }
+        if (connection.awaitingInitialRuntimeDiagnosticsSync) {
+          if (envelope.runtime_diagnostics_pending === true) {
+            connection.initialRuntimeDiagnosticsPendingSeenTrue = true;
+          } else if (
+            envelope.runtime_diagnostics_pending === false ||
+            !connection.initialRuntimeDiagnosticsPendingSeenTrue
+          ) {
+            await this.#releaseInitialRuntimeDiagnosticsSync(
+              connection,
+              envelope.runtime_diagnostics_pending === false
+                ? "complete"
+                : "legacy",
+              mergeAgentRunnerSnapshots(
+                connection.pendingPlacementSnapshots,
+                envelope.agent_runners,
+              ),
+            );
+            releasedInitialRuntimeDiagnostics = true;
+          }
+        }
         if (
           !connection.awaitingInitialRuntimeDiagnosticsSync &&
           !releasedInitialRuntimeDiagnostics
@@ -1156,6 +1177,12 @@ export class RunnerConnections {
         }
         if (connection.awaitingPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = false;
+          const dshSnapshots = mergeAgentRunnerSnapshots(
+            connection.pendingPlacementSnapshots,
+            envelope.agent_runners,
+          );
+          connection.pendingPlacementRefresh = false;
+          delete connection.pendingPlacementSnapshots;
           await this.owners
             .operations()
             .completeDeferredDshReconciliation(
@@ -1164,10 +1191,8 @@ export class RunnerConnections {
             );
           await this.owners
             .lifecycle()
-            .refreshComputerPlacements(
-              connection.runnerId,
-              envelope.agent_runners,
-            );
+            .refreshComputerPlacements(connection.runnerId, dshSnapshots);
+          this.#finishAgentRunnerHandshake(connection);
         } else if (addedActiveOperations.length > 0) {
           await this.owners
             .operations()
@@ -1811,6 +1836,7 @@ export class RunnerConnections {
   async #releaseInitialRuntimeDiagnosticsSync(
     connection: ConnectedRunner,
     _reason: "complete" | "legacy" | "timeout",
+    reportedSnapshots?: readonly AgentRunnerSnapshot[],
   ): Promise<void> {
     if (!connection.awaitingInitialRuntimeDiagnosticsSync) return;
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
@@ -1829,9 +1855,18 @@ export class RunnerConnections {
       this.#finishAgentRunnerHandshake(connection);
       return;
     }
-    const snapshots = connection.pendingPlacementSnapshots;
-    connection.pendingPlacementRefresh = false;
-    delete connection.pendingPlacementSnapshots;
+    const snapshots = mergeAgentRunnerSnapshots(
+      connection.hello.agent_runners,
+      connection.pendingPlacementSnapshots,
+      reportedSnapshots,
+    );
+    if (connection.awaitingPostWelcomeDshSync) {
+      connection.pendingPlacementRefresh = true;
+      connection.pendingPlacementSnapshots = snapshots;
+    } else {
+      connection.pendingPlacementRefresh = false;
+      delete connection.pendingPlacementSnapshots;
+    }
     await this.owners
       .lifecycle()
       .refreshComputerPlacements(connection.runnerId, snapshots);
@@ -1839,7 +1874,11 @@ export class RunnerConnections {
   }
 
   #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
-    if (connection.awaitingInitialRuntimeDiagnosticsSync) return;
+    if (
+      connection.awaitingInitialRuntimeDiagnosticsSync ||
+      connection.awaitingPostWelcomeDshSync
+    )
+      return;
     const waiters = connection.agentRunnerHandshake;
     if (!waiters) return;
     delete connection.agentRunnerHandshake;

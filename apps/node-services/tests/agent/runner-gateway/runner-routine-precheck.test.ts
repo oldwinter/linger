@@ -88,7 +88,7 @@ const connectComputer = async (options?: {
       type: "runner.hello",
       platform: "darwin",
       protocol_version: "2",
-      daemon_version: options?.daemonVersion ?? "dev",
+      daemon_version: options?.daemonVersion ?? "0.87.0",
       ...currentRunnerIdentity(),
       capabilities: [...CURRENT_RUNNER_CAPABILITIES],
       runner_id: target.computerId,

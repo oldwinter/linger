@@ -108,7 +108,7 @@ const signedHello = (sentAt = "2026-09-02T12:00:00Z"): RunnerHello => {
   const hello: RunnerHello = {
     type: "runner.hello",
     platform: "darwin",
-    daemon_version: "dev",
+    daemon_version: "0.87.0",
     protocol_version: "2",
     runner_id: "computer-local",
     connection_nonce: "nonce-daemon-identity-test",

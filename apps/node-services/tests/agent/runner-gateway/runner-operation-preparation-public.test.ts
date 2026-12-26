@@ -1313,7 +1313,7 @@ describe("RunnerGateway", () => {
   it.each([
     { daemonVersion: "0.79.0", warmPrefix: true, expectWarmPrefix: false },
     { daemonVersion: "0.80.0", warmPrefix: true, expectWarmPrefix: true },
-    { daemonVersion: "dev", warmPrefix: true, expectWarmPrefix: true },
+    { daemonVersion: "0.87.0", warmPrefix: true, expectWarmPrefix: true },
     { daemonVersion: "0.80.0", warmPrefix: false, expectWarmPrefix: false },
     { daemonVersion: "0.80.0", warmPrefix: undefined, expectWarmPrefix: false },
   ])(

@@ -67,7 +67,7 @@ const hello = (
   type: "runner.hello",
   platform: "darwin",
   protocol_version: "2",
-  daemon_version: "0.98.0",
+  daemon_version: "0.87.0",
   ...currentRunnerIdentity(),
   capabilities: [...CURRENT_RUNNER_CAPABILITIES],
   runner_id: "computer-local",
@@ -393,7 +393,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       principal(),
       {
         ...hello(),
-        daemon_version: "0.99.0",
+        daemon_version: "dev",
         runtimes: ["codex"],
         runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
       },
@@ -2077,9 +2077,9 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     });
     await touchPaused;
 
-    // While touch() is still suspended, concurrent ensureReadyLocalAgentRunner
-    // calls MUST already see the rev=7 snapshot & floor (never emitting rev=1!).
-    const adoptedRev = await gateway.ensureReadyLocalAgentRunner({
+    // The concurrent ensure must not emit a stale rev=1 command while the
+    // post-welcome diagnostics touch and DSH reconciliation are suspended.
+    const adoptedPromise = gateway.ensureReadyLocalAgentRunner({
       agentId: "agent-dsh-cold-adopt",
       modelId: dshModel,
       reasoningEffort: "low",
@@ -2093,6 +2093,17 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
         assignmentRevision: 1,
       },
     });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      commands(peer, "agent_runner.ensure").filter(
+        (cmd) => cmd.agent_id === "agent-dsh-cold-adopt",
+      ),
+    ).toHaveLength(0);
+    // The DSH barrier intentionally keeps the handshake waiter suspended until
+    // deferred placement reconciliation has completed.
+    releaseTouch();
+    await receivePromise;
+    const adoptedRev = await adoptedPromise;
     expect(adoptedRev).toBe(7);
     expect(
       commands(peer, "agent_runner.ensure").filter(
@@ -2124,9 +2135,7 @@ describe("RunnerGateway deletion and moves change only registration rows", () =>
     )!;
     expect(bumpCmd.runner_revision).toBe(8);
 
-    // Release touch() and confirm ready; no stale rev=1 or duplicate rev=9 ensure is sent.
-    releaseTouch();
-    await receivePromise;
+    // Confirm ready; no stale rev=1 or duplicate rev=9 ensure is sent.
     await acknowledgeReady(conn, bumpCmd);
     await expect(bumpReadyPromise).resolves.toBe(8);
     expect(
