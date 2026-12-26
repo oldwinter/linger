@@ -11,8 +11,8 @@ import "./wiki-working-card.css";
 export function useAnotherMeActorId(tenantId: string): string | undefined {
   const { client } = useTeamHubRuntime();
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId));
-  return agents.data?.items.find((agent) => agent.agent_type === "anotherme")
-    ?.actor.id;
+  const items = Array.isArray(agents.data?.items) ? agents.data.items : [];
+  return items.find((agent) => agent?.agent_type === "anotherme")?.actor?.id;
 }
 
 function WorkingAvatar({
