@@ -123,7 +123,6 @@ exit 0
 // (codex, claude, antigravity, pi, dsh) x 10 security contracts = 50 subtests.
 func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 	for _, rt := range fiveCoreRuntimes {
-		rt := rt
 		t.Run(rt, func(t *testing.T) {
 			t.Run("C01_StartupProbeIsolation", func(t *testing.T) {
 				if runtime.GOOS == "windows" {
@@ -780,7 +779,6 @@ func TestC93Issue2109CodexFallbackReadOnlySweepIsolation(t *testing.T) {
 		{"agent-fresh-1", "scope-fresh-1", "task-2109-concurrent-1"},
 		{"agent-fresh-2", "scope-fresh-2", "task-2109-concurrent-2"},
 	} {
-		tc := tc
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

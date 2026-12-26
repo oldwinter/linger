@@ -200,7 +200,6 @@ func TestC93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt(t *testing.T) {
 		{"agent-a", "scope-a", "sweep-2109-a", scopeFileA, scopeFileB},
 		{"agent-b", "scope-b", "sweep-2109-b", scopeFileB, scopeFileA},
 	} {
-		tc := tc
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
