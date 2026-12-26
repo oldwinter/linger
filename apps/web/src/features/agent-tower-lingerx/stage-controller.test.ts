@@ -63,7 +63,26 @@ function makeContainer(width = 960, height = 600): HTMLDivElement {
   return el;
 }
 
-function makeSnapshot(novaState: "working" | "needs_you" = "working") {
+function makeSnapshot(
+  novaState: "working" | "needs_you" = "working",
+  options?: {
+    readonly handoffEdges?: LiveStudioSnapshotResponse["handoff_edges"];
+    readonly agentCount?: number;
+    readonly scale?: "auto" | "loft" | "tower";
+  },
+) {
+  const extraCount = Math.max(0, (options?.agentCount ?? 2) - 2);
+  const extraAgents = Array.from({ length: extraCount }, (_, idx) => ({
+    actor_id: `actor-extra-${idx}`,
+    avatar_key: "figure:band_04:698470",
+    compacting: false,
+    display_name: `Extra ${idx}`,
+    error_streak: 0,
+    role: "Builder",
+    state: "working" as const,
+    updated_at: "2026-12-26T00:00:00Z",
+  }));
+  const handoffEdges = options?.handoffEdges ?? [];
   const snapshot: LiveStudioSnapshotResponse = {
     agents: [
       {
@@ -86,13 +105,18 @@ function makeSnapshot(novaState: "working" | "needs_you" = "working") {
         state: novaState,
         updated_at: "2026-12-26T00:00:00Z",
       },
+      ...extraAgents,
     ],
     generated_at: "2026-12-26T00:00:00Z",
-    handoff_edges: [],
+    handoff_edges: handoffEdges,
     studio_lighting: "day",
   };
   const viewModel = buildTowerViewModel({ snapshot });
-  const plan = buildTowerSpatialPlan(viewModel.agents, [], "loft");
+  const plan = buildTowerSpatialPlan(
+    viewModel.agents,
+    viewModel.handoffEdges,
+    options?.scale ?? "loft",
+  );
   return { viewModel, plan };
 }
 
@@ -347,5 +371,238 @@ describe("AgentTowerStageController real 3D engine lifecycle (stage-controller.t
     expect(controller.camera.left).toBeLessThan(-10.5);
 
     controller.dispose();
+  });
+
+  it("keeps ambient powerMode across passive updateScene refreshes after idle timeout or window blur and reuses unchanged handoff TubeGeometry", () => {
+    const container = makeContainer(1200, 640);
+    const fake = makeFakeRenderer();
+    const controller = new AgentTowerStageController(
+      container,
+      {
+        onSelect: vi.fn(),
+        onBadgesChange: vi.fn(),
+      },
+      { rendererFactory: () => fake.renderer },
+    );
+
+    const handoffEdges = [
+      {
+        from_actor_id: "actor-am",
+        to_actor_id: "actor-nova",
+        kind: "recent_handoff" as const,
+        room_id: "room-1",
+      },
+    ];
+    const first = makeSnapshot("working", { handoffEdges });
+    controller.updateScene({
+      plan: first.plan,
+      viewModel: first.viewModel,
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+      resetCamera: true,
+    });
+
+    const initialArcMesh = controller.builtScene!.handoffArcsGroup
+      .children[0] as THREE.Mesh;
+    expect(initialArcMesh).toBeDefined();
+    const arcGeoDisposeSpy = vi.spyOn(initialArcMesh.geometry, "dispose");
+
+    // 1. After idle timeout (> 4s), passive refresh stays in ambient (never bounces back to live)
+    vi.advanceTimersByTime(4500);
+    expect(controller.powerMode).toBe("ambient");
+
+    const passive1 = makeSnapshot("needs_you", { handoffEdges });
+    controller.updateScene({
+      plan: passive1.plan,
+      viewModel: passive1.viewModel,
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: false,
+      resetCamera: false,
+    });
+    expect(controller.powerMode).toBe("ambient");
+    expect(controller.builtScene!.handoffArcsGroup.children[0]).toBe(
+      initialArcMesh,
+    );
+    expect(arcGeoDisposeSpy).not.toHaveBeenCalled();
+
+    // 2. Wake via pointer interaction, then blur window -> passive refresh stays ambient
+    fake.renderer.domElement.dispatchEvent(
+      new PointerEvent("pointerdown", { clientX: 120, clientY: 120 }),
+    );
+    expect(controller.powerMode).toBe("live");
+
+    window.dispatchEvent(new Event("blur"));
+    expect(controller.powerMode).toBe("ambient");
+
+    const passive2 = makeSnapshot("working", { handoffEdges });
+    controller.updateScene({
+      plan: passive2.plan,
+      viewModel: passive2.viewModel,
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: false,
+      resetCamera: false,
+    });
+    expect(controller.powerMode).toBe("ambient");
+    expect(controller.builtScene!.handoffArcsGroup.children[0]).toBe(
+      initialArcMesh,
+    );
+    expect(arcGeoDisposeSpy).not.toHaveBeenCalled();
+
+    controller.dispose();
+  });
+
+  it("caps single-floor focus zoom on narrow 358x590 portrait viewports while giving full zoom on 1280x720 desktop", () => {
+    const portraitContainer = makeContainer(358, 590);
+    const portraitFake = makeFakeRenderer();
+    const portraitController = new AgentTowerStageController(
+      portraitContainer,
+      {
+        onSelect: vi.fn(),
+        onBadgesChange: vi.fn(),
+      },
+      { rendererFactory: () => portraitFake.renderer },
+    );
+
+    const tower = makeSnapshot("working", { agentCount: 10, scale: "tower" });
+    portraitController.updateScene({
+      plan: tower.plan,
+      viewModel: tower.viewModel,
+      theme: "midnight",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+      resetCamera: true,
+    });
+    portraitController.setFocusFloor("2F");
+    expect(portraitController.targetZoom).toBeGreaterThanOrEqual(1.02);
+    expect(portraitController.targetZoom).toBeLessThan(1.48);
+
+    // Advance one tick so reducedMotion snaps camera and verify floor + elevator corners stay inside [-0.98, +0.98] NDC
+    vi.advanceTimersByTime(40);
+    const f2 = tower.plan.floorById.get("2F")!;
+    const corners = [
+      new THREE.Vector3(
+        -tower.plan.footprintWidth / 2,
+        f2.yBase,
+        tower.plan.footprintDepth / 2,
+      ),
+      new THREE.Vector3(
+        tower.plan.elevatorX + 0.82,
+        f2.yBase,
+        tower.plan.elevatorZ - 0.82,
+      ),
+    ];
+    for (const corner of corners) {
+      corner.project(portraitController.camera);
+      expect(corner.x).toBeGreaterThanOrEqual(-0.98);
+      expect(corner.x).toBeLessThanOrEqual(0.98);
+    }
+
+    const desktopContainer = makeContainer(1280, 720);
+    const desktopFake = makeFakeRenderer();
+    const desktopController = new AgentTowerStageController(
+      desktopContainer,
+      {
+        onSelect: vi.fn(),
+        onBadgesChange: vi.fn(),
+      },
+      { rendererFactory: () => desktopFake.renderer },
+    );
+    desktopController.updateScene({
+      plan: tower.plan,
+      viewModel: tower.viewModel,
+      theme: "midnight",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+      resetCamera: true,
+    });
+    desktopController.setFocusFloor("2F");
+    expect(desktopController.targetZoom).toBeCloseTo(1.48, 2);
+
+    portraitController.dispose();
+    desktopController.dispose();
+  });
+
+  it("synchronizes focusFloorId, onResetView, upper-floor visibility, and camera target across structureSignature changes (Loft -> Tower)", () => {
+    const container = makeContainer(1280, 720);
+    const fake = makeFakeRenderer();
+    const onResetView = vi.fn();
+    const controller = new AgentTowerStageController(
+      container,
+      {
+        onSelect: vi.fn(),
+        onBadgesChange: vi.fn(),
+        onResetView,
+      },
+      { rendererFactory: () => fake.renderer },
+    );
+
+    const loft = makeSnapshot("working", { agentCount: 8, scale: "auto" });
+    expect(loft.plan.scale).toBe("loft");
+    controller.updateScene({
+      plan: loft.plan,
+      viewModel: loft.viewModel,
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+      resetCamera: true,
+    });
+
+    // Focus 2F in Loft mode
+    controller.setFocusFloor("2F");
+    expect(controller.focusFloorId).toBe("2F");
+    expect(controller.targetZoom).toBeCloseTo(1.24, 2);
+    expect(onResetView).not.toHaveBeenCalled();
+
+    // Roster grows 8 -> 9 auto-switching Loft -> Tower (structureSignature changes, resetCamera: true)
+    const tower = makeSnapshot("working", { agentCount: 9, scale: "auto" });
+    expect(tower.plan.scale).toBe("tower");
+    controller.updateScene({
+      plan: tower.plan,
+      viewModel: tower.viewModel,
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+      resetCamera: true,
+    });
+
+    // Focus floor resets to null, React callback fires, camera returns to panorama zoom 1.0,
+    // and every floor (including 3F & RT above 2F) stays fully visible at its baseY!
+    expect(controller.focusFloorId).toBeNull();
+    expect(onResetView).toHaveBeenCalledTimes(1);
+    expect(controller.targetZoom).toBeCloseTo(1.0, 2);
+    expect(controller.camera.zoom).toBeCloseTo(1.0, 2);
+
+    for (const fg of controller.builtScene!.floorGroups) {
+      expect(fg.group.visible).toBe(true);
+      expect(fg.group.position.y).toBeCloseTo(fg.baseY, 2);
+    }
+
+    controller.dispose();
+  });
+
+  it("cleans up renderer, DOM canvas, and listeners if constructor fails during initial resize", () => {
+    const container = makeContainer(960, 600);
+    const fake = makeFakeRenderer();
+    fake.setSize.mockImplementation(() => {
+      throw new Error("Simulated resize failure");
+    });
+
+    expect(
+      () =>
+        new AgentTowerStageController(
+          container,
+          {
+            onSelect: vi.fn(),
+            onBadgesChange: vi.fn(),
+          },
+          { rendererFactory: () => fake.renderer },
+        ),
+    ).toThrow("Simulated resize failure");
+
+    expect(fake.dispose).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("canvas")).toBeNull();
   });
 });

@@ -221,4 +221,51 @@ describe("CrewDirector 3D choreography and projection (crew-director.ts)", () =>
     built.dispose();
     atlas.dispose();
   });
+
+  it("separates bottom-clamped nameplates via a reverse pass without colliding with labels directly above them", () => {
+    const atlas = createScreenAtlas();
+    const agents = Array.from({ length: 4 }, (_, i) =>
+      makeAgent({
+        actorId: `actor-bot-${i}`,
+        displayName: `Bot ${i}`,
+        state: "working",
+      }),
+    );
+    const plan = buildTowerSpatialPlan(agents, [], "loft");
+    const built = buildTowerScene({
+      plan,
+      agents,
+      theme: "loft",
+      nightQuotaWait: false,
+      screenTexture: atlas.texture,
+      basementOnline: true,
+    });
+    const director = new CrewDirector();
+    director.attachToScene(built, plan, agents, [], true);
+
+    // Position camera so 2F agents project very close to the bottom edge of a compact 460px viewport
+    const camera = new THREE.OrthographicCamera(-14, 14, 14, -14, 0.1, 120);
+    camera.position.set(18, 16, 22);
+    camera.lookAt(0, 14, 0);
+    camera.updateMatrixWorld();
+    camera.updateProjectionMatrix();
+
+    const badges = director.projectAgentBadges(camera, 360, 460, null);
+    const visible = badges.filter((b) => b.visible);
+    for (let i = 0; i < visible.length; i += 1) {
+      const a = visible[i]!;
+      expect(a.y).toBeGreaterThanOrEqual(64);
+      expect(a.y).toBeLessThanOrEqual(404);
+      for (let j = i + 1; j < visible.length; j += 1) {
+        const b = visible[j]!;
+        if (Math.abs(a.x - b.x) < 136) {
+          expect(Math.abs(a.y - b.y)).toBeGreaterThanOrEqual(27.5);
+        }
+      }
+    }
+
+    director.dispose();
+    built.dispose();
+    atlas.dispose();
+  });
 });

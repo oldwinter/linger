@@ -225,6 +225,69 @@ export interface BuildTowerViewModelInput {
   readonly routines?: readonly TeamHubRoutine[] | null;
 }
 
+export function mergeBasementTelemetry(
+  baseEveryday: TowerBasementEverydaySummary,
+  baseEngineering: TowerBasementEngineeringSummary,
+  systemTelemetry?: SystemTelemetryView | null,
+): {
+  readonly everyday: TowerBasementEverydaySummary;
+  readonly engineering: TowerBasementEngineeringSummary;
+} {
+  if (!systemTelemetry) {
+    return { everyday: baseEveryday, engineering: baseEngineering };
+  }
+  const telemetrySnap = systemTelemetry.telemetry;
+  const loadedFromTelemetry = (
+    telemetrySnap?.inference?.loaded_models ?? []
+  ).map((item) => item.name || item.id);
+  const loadedModels = [
+    ...new Set([...loadedFromTelemetry, ...baseEngineering.loadedModels]),
+  ].filter(Boolean);
+  const online = Boolean(
+    baseEveryday.online || systemTelemetry.online || loadedModels.length > 0,
+  );
+  const memUsedBytes = telemetrySnap?.hardware?.memory?.used_bytes;
+  const memTotalBytes = telemetrySnap?.hardware?.memory?.total_bytes;
+
+  return {
+    everyday: {
+      ...baseEveryday,
+      online,
+      loadedModelCount: loadedModels.length,
+    },
+    engineering: {
+      ...baseEngineering,
+      online,
+      chipName: telemetrySnap?.hardware?.chip_name ?? baseEngineering.chipName,
+      loadedModels,
+      activeSlots:
+        typeof telemetrySnap?.inference?.active_slots === "number"
+          ? telemetrySnap.inference.active_slots
+          : baseEngineering.activeSlots,
+      decodeTokS:
+        typeof telemetrySnap?.inference?.decode_tok_s === "number"
+          ? telemetrySnap.inference.decode_tok_s
+          : baseEngineering.decodeTokS,
+      kvCacheUsedPct:
+        typeof telemetrySnap?.inference?.kv_cache_used_pct === "number"
+          ? telemetrySnap.inference.kv_cache_used_pct
+          : baseEngineering.kvCacheUsedPct,
+      gpuUtilizationPct:
+        typeof telemetrySnap?.hardware?.gpu?.util_pct === "number"
+          ? telemetrySnap.hardware.gpu.util_pct
+          : baseEngineering.gpuUtilizationPct,
+      memoryUsedGb:
+        typeof memUsedBytes === "number" && memUsedBytes > 0
+          ? Math.round((memUsedBytes / 1024 ** 3) * 10) / 10
+          : baseEngineering.memoryUsedGb,
+      memoryTotalGb:
+        typeof memTotalBytes === "number" && memTotalBytes > 0
+          ? Math.round((memTotalBytes / 1024 ** 3) * 10) / 10
+          : baseEngineering.memoryTotalGb,
+    },
+  };
+}
+
 export function buildTowerViewModel(
   input: BuildTowerViewModelInput,
 ): TowerViewModel {
@@ -362,69 +425,47 @@ export function buildTowerViewModel(
   const onlineComputer =
     computers.find((comp) => comp.status === "online") ?? computers[0] ?? null;
 
-  const telemetrySnap = input.systemTelemetry?.telemetry;
   const loadedFromModels = (input.localModels?.models ?? [])
     .filter((item) => item?.model?.state === "loaded")
-    .map((item) => item.model.name || item.model.id);
-  const loadedFromTelemetry = (
-    telemetrySnap?.inference?.loaded_models ?? []
-  ).map((item) => item.name || item.id);
-  const loadedModels = [
-    ...new Set([...loadedFromTelemetry, ...loadedFromModels]),
-  ].filter(Boolean);
+    .map((item) => item.model.name || item.model.id)
+    .filter(Boolean);
 
   const activeAutomationCount = (input.routines ?? []).filter(
     (routine) => routine.enabled !== false,
   ).length;
 
-  const isOnline = Boolean(
-    input.systemTelemetry?.online ||
-    onlineComputer?.status === "online" ||
-    loadedModels.length > 0,
+  const baseOnline = Boolean(
+    onlineComputer?.status === "online" || loadedFromModels.length > 0,
   );
 
-  const memUsedBytes = telemetrySnap?.hardware?.memory?.used_bytes;
-  const memTotalBytes = telemetrySnap?.hardware?.memory?.total_bytes;
-
-  const basementEveryday: TowerBasementEverydaySummary = {
-    online: isOnline,
-    loadedModelCount: loadedModels.length,
+  const baseEveryday: TowerBasementEverydaySummary = {
+    online: baseOnline,
+    loadedModelCount: loadedFromModels.length,
     activeAutomationCount,
     computerName: onlineComputer?.display_name ?? null,
   };
 
-  const basementEngineering: TowerBasementEngineeringSummary = {
-    online: isOnline,
+  const baseEngineering: TowerBasementEngineeringSummary = {
+    online: baseOnline,
     computerId: onlineComputer?.computer_id ?? null,
     computerName: onlineComputer?.display_name ?? null,
-    chipName: telemetrySnap?.hardware?.chip_name ?? null,
-    loadedModels,
-    activeSlots:
-      typeof telemetrySnap?.inference?.active_slots === "number"
-        ? telemetrySnap.inference.active_slots
-        : null,
-    decodeTokS:
-      typeof telemetrySnap?.inference?.decode_tok_s === "number"
-        ? telemetrySnap.inference.decode_tok_s
-        : null,
-    kvCacheUsedPct:
-      typeof telemetrySnap?.inference?.kv_cache_used_pct === "number"
-        ? telemetrySnap.inference.kv_cache_used_pct
-        : null,
-    gpuUtilizationPct:
-      typeof telemetrySnap?.hardware?.gpu?.util_pct === "number"
-        ? telemetrySnap.hardware.gpu.util_pct
-        : null,
-    memoryUsedGb:
-      typeof memUsedBytes === "number" && memUsedBytes > 0
-        ? Math.round((memUsedBytes / 1024 ** 3) * 10) / 10
-        : null,
-    memoryTotalGb:
-      typeof memTotalBytes === "number" && memTotalBytes > 0
-        ? Math.round((memTotalBytes / 1024 ** 3) * 10) / 10
-        : null,
+    chipName: null,
+    loadedModels: loadedFromModels,
+    activeSlots: null,
+    decodeTokS: null,
+    kvCacheUsedPct: null,
+    gpuUtilizationPct: null,
+    memoryUsedGb: null,
+    memoryTotalGb: null,
     activeAutomationCount,
   };
+
+  const { everyday: basementEveryday, engineering: basementEngineering } =
+    mergeBasementTelemetry(
+      baseEveryday,
+      baseEngineering,
+      input.systemTelemetry,
+    );
 
   return {
     agents,

@@ -24,7 +24,7 @@ export const BASEMENT_HEIGHT = 3.2;
 export const ROOFTOP_HEIGHT = 2.6;
 export const FOOTPRINT_WIDTH = 13.6;
 export const FOOTPRINT_DEPTH = 9.4;
-export const ELEVATOR_X = 7.68;
+export const ELEVATOR_X = 7.82;
 export const ELEVATOR_Z = -2.4;
 export const STAIRS_X = 5.55;
 export const STAIRS_Z = -1.0;
@@ -250,15 +250,17 @@ function buildBasementFloor(yBase: number): TowerFloorPlan {
     {
       kind: "basement",
       floorId: "B1",
-      position: { x: 1.8, z: 1.5 },
+      position: { x: 2.2, z: 1.5 },
       facingYaw: Math.PI,
     },
   ];
   const colliders: TowerColliderRect[] = [
-    // Server racks along back wall
-    { minX: -5.4, maxX: 3.6, minZ: -3.8, maxZ: -1.8 },
-    // Central compute telemetry plinth
-    { minX: -1.2, maxX: 1.2, minZ: -0.4, maxZ: 0.9 },
+    // Back-wall compute racks (5 racks + front bezels & LED strips)
+    { minX: -5.4, maxX: 3.75, minZ: -3.8, maxZ: -2.45 },
+    // Left-wall forward compute/energy cabinets
+    { minX: -6.35, maxX: -5.1, minZ: -0.65, maxZ: 2.75 },
+    // Central forward-shifted telemetry console
+    { minX: -0.85, maxX: 1.65, minZ: 0.65, maxZ: 1.85 },
   ];
   return {
     id: "B1",

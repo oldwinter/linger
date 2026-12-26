@@ -37,7 +37,10 @@ import {
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { tenantRoutinesQueryOptions } from "@/features/routines/routines-queries";
-import { useSystemTelemetryStream } from "@/features/system-monitor/system-monitor-queries";
+import {
+  useSystemTelemetryStream,
+  type SystemTelemetryView,
+} from "@/features/system-monitor/system-monitor-queries";
 import {
   useOptionalTeamHubRuntime,
   type TeamHubRuntime,
@@ -61,6 +64,7 @@ import {
 } from "./stage-controller";
 import {
   buildTowerViewModel,
+  mergeBasementTelemetry,
   sanitizeEverydayActivity,
   type BuildTowerViewModelInput,
 } from "./tower-data-adapter";
@@ -116,7 +120,14 @@ export function AgentTowerView(props: AgentTowerViewProps) {
   if (runtime && props.tenantId) {
     return <AgentTowerRuntimeConnected {...props} runtime={runtime} />;
   }
-  return <AgentTowerViewContent {...props} extraData={null} />;
+  return (
+    <AgentTowerViewContent
+      {...props}
+      extraData={null}
+      liveTelemetry={null}
+      telemetryOnline={false}
+    />
+  );
 }
 
 function AgentTowerRuntimeConnected(
@@ -163,14 +174,24 @@ function AgentTowerRuntimeConnected(
     tenantId,
   });
 
-  const extraData = useMemo<Omit<BuildTowerViewModelInput, "snapshot">>(
+  // Decouple high-frequency 1-2s live hardware telemetry from 3D scene inputs:
+  // the 3D scene only depends on the stable boolean `telemetryOnline`, while
+  // live metrics flow exclusively into the B1 Compute Room UI card.
+  const telemetryOnline = Boolean(
+    telemetryStream.view?.online ||
+    (telemetryStream.view?.telemetry?.inference?.loaded_models?.length ?? 0) >
+      0,
+  );
+
+  const extraData = useMemo<
+    Omit<BuildTowerViewModelInput, "snapshot" | "systemTelemetry">
+  >(
     () => ({
       tenantAgents: agentsQuery.data?.items,
       anotherMe: anotherMeQuery.data,
       rooms: roomsQuery.data?.items,
       localComputers: computersQuery.data?.items,
       localModels: localModelsQuery.data,
-      systemTelemetry: telemetryStream.view,
       routines: routinesQuery.data?.items,
     }),
     [
@@ -179,12 +200,18 @@ function AgentTowerRuntimeConnected(
       roomsQuery.data?.items,
       computersQuery.data?.items,
       localModelsQuery.data,
-      telemetryStream.view,
       routinesQuery.data?.items,
     ],
   );
 
-  return <AgentTowerViewContent {...props} extraData={extraData} />;
+  return (
+    <AgentTowerViewContent
+      {...props}
+      extraData={extraData}
+      liveTelemetry={telemetryStream.view}
+      telemetryOnline={telemetryOnline}
+    />
+  );
 }
 
 function AgentTowerViewContent({
@@ -197,8 +224,15 @@ function AgentTowerViewContent({
   onSwitchTo2d,
   webglSupportedOverride,
   extraData,
+  liveTelemetry,
+  telemetryOnline,
 }: AgentTowerViewProps & {
-  readonly extraData: Omit<BuildTowerViewModelInput, "snapshot"> | null;
+  readonly extraData: Omit<
+    BuildTowerViewModelInput,
+    "snapshot" | "systemTelemetry"
+  > | null;
+  readonly liveTelemetry: SystemTelemetryView | null;
+  readonly telemetryOnline: boolean;
 }) {
   const t = useT();
   const { resolved: appTheme } = useTheme();
@@ -241,6 +275,34 @@ function AgentTowerViewContent({
     [snapshot, extraData],
   );
 
+  const basementOnline = Boolean(
+    telemetryOnline || viewModel.basementEveryday.online,
+  );
+
+  const sceneViewModel = useMemo(
+    () =>
+      viewModel.basementEveryday.online === basementOnline
+        ? viewModel
+        : {
+            ...viewModel,
+            basementEveryday: {
+              ...viewModel.basementEveryday,
+              online: basementOnline,
+            },
+          },
+    [viewModel, basementOnline],
+  );
+
+  const basementCardData = useMemo(
+    () =>
+      mergeBasementTelemetry(
+        viewModel.basementEveryday,
+        viewModel.basementEngineering,
+        liveTelemetry,
+      ),
+    [viewModel.basementEveryday, viewModel.basementEngineering, liveTelemetry],
+  );
+
   const plan = useMemo(
     () =>
       buildTowerSpatialPlan(
@@ -270,6 +332,7 @@ function AgentTowerViewContent({
   const stageRef = useRef<AgentTowerStageController | null>(null);
   const archSignatureRef = useRef<string>("");
   const structureSignatureRef = useRef<string>("");
+  const structureResetPendingRef = useRef<string>("");
 
   const handleSceneSelect = useCallback(
     (next: TowerInteractiveSelection | null) => {
@@ -321,12 +384,12 @@ function AgentTowerViewContent({
 
   const archSignature = useMemo(
     () =>
-      `${structureSignature}|${resolvedTheme}|${viewModel.isNightQuotaWait}|${viewModel.basementEveryday.online}`,
+      `${structureSignature}|${resolvedTheme}|${viewModel.isNightQuotaWait}|${basementOnline}`,
     [
       structureSignature,
       resolvedTheme,
       viewModel.isNightQuotaWait,
-      viewModel.basementEveryday.online,
+      basementOnline,
     ],
   );
 
@@ -334,12 +397,17 @@ function AgentTowerViewContent({
     const stage = stageRef.current;
     if (!stage) return;
     const rebuildArchitecture = archSignatureRef.current !== archSignature;
-    const resetCamera = structureSignatureRef.current !== structureSignature;
+    const prevStructure = structureSignatureRef.current;
+    const resetCamera = prevStructure !== structureSignature;
     archSignatureRef.current = archSignature;
     structureSignatureRef.current = structureSignature;
+    if (prevStructure !== "" && resetCamera) {
+      structureResetPendingRef.current = structureSignature;
+      setFocusFloorId(null);
+    }
     stage.updateScene({
       plan,
-      viewModel,
+      viewModel: sceneViewModel,
       theme: resolvedTheme,
       reducedMotion,
       rebuildArchitecture,
@@ -347,7 +415,7 @@ function AgentTowerViewContent({
     });
   }, [
     plan,
-    viewModel,
+    sceneViewModel,
     resolvedTheme,
     reducedMotion,
     archSignature,
@@ -358,6 +426,7 @@ function AgentTowerViewContent({
   useEffect(() => {
     if (!selection || selectedActorId) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         setSelection(null);
       }
@@ -373,6 +442,17 @@ function AgentTowerViewContent({
   }, [selection, selectedActorId]);
 
   useEffect(() => {
+    // Wait for structure-change panorama reset to flush focusFloorId -> null
+    // instead of re-applying the stale pre-resize floor in the same commit.
+    if (
+      structureResetPendingRef.current === structureSignature &&
+      focusFloorId !== null
+    ) {
+      return;
+    }
+    if (focusFloorId === null) {
+      structureResetPendingRef.current = "";
+    }
     // Clear focus floor if scale switch removed that floor (e.g., B1/RT -> Loft)
     if (focusFloorId && !plan.floorById.has(focusFloorId)) {
       setFocusFloorId(null);
@@ -380,7 +460,7 @@ function AgentTowerViewContent({
       return;
     }
     stageRef.current?.setFocusFloor(focusFloorId);
-  }, [focusFloorId, plan.floorById]);
+  }, [focusFloorId, plan.floorById, structureSignature]);
 
   // Per-floor status dots for the right-side vintage elevator strip
   const floorStatusMap = useMemo(() => {
@@ -778,7 +858,7 @@ function AgentTowerViewContent({
           aria-label={t(m.floorAllAria)}
           aria-pressed={focusFloorId === null}
           className={cn(
-            "flex h-8 w-10 items-center justify-center rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "flex h-8 w-10 shrink-0 items-center justify-center rounded-xl text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             focusFloorId === null
               ? "bg-app-ink text-app-canvas"
               : "text-app-muted hover:bg-app-hover hover:text-app-ink",
@@ -790,7 +870,10 @@ function AgentTowerViewContent({
           {t(m.floorAll)}
         </button>
 
-        <div aria-hidden="true" className="my-0.5 h-px w-6 bg-border" />
+        <div
+          aria-hidden="true"
+          className="my-0.5 h-px w-6 shrink-0 bg-border"
+        />
 
         {elevatorFloorsDesc.map((floor) => {
           const active = focusFloorId === floor.id;
@@ -806,7 +889,7 @@ function AgentTowerViewContent({
               aria-label={t(m.floorButtonAria, { label: displayLabel })}
               aria-pressed={active}
               className={cn(
-                "relative flex h-8 w-10 items-center justify-center rounded-xl text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "relative flex h-8 w-10 shrink-0 items-center justify-center rounded-xl text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 active
                   ? "bg-app-ink text-app-canvas"
                   : "text-app-ink hover:bg-app-hover",
@@ -908,7 +991,7 @@ function AgentTowerViewContent({
       {/* Empty State Gentle Guidance Strip (Sample Loft Diorama remains visible) */}
       {viewModel.isEmpty && !selection ? (
         <div
-          className="absolute bottom-12 left-3 right-3 z-20 flex max-w-sm flex-col gap-2 rounded-2xl border border-border bg-app-surface p-4 shadow-md sm:bottom-3 sm:left-auto sm:right-20"
+          className="absolute bottom-12 left-3 right-20 z-20 flex max-h-[calc(100%-6rem)] max-w-sm flex-col gap-2 overflow-y-auto rounded-2xl border border-border bg-app-surface p-4 shadow-md sm:bottom-3 sm:left-auto sm:right-20"
           data-testid="agent-tower-empty-guidance"
         >
           <div className="flex items-center gap-2 text-app-ink">
@@ -961,8 +1044,8 @@ function AgentTowerViewContent({
       {/* Anchored Card: B1 Energy / Compute Room */}
       {selection?.kind === "basement" ? (
         <BasementRoomCard
-          engineering={viewModel.basementEngineering}
-          everyday={viewModel.basementEveryday}
+          engineering={basementCardData.engineering}
+          everyday={basementCardData.everyday}
           isEverydayMode={isEverydayMode}
           onClose={() => setSelection(null)}
           tenantId={tenantId}
@@ -1011,7 +1094,7 @@ function AgentQuickCommandCard({
   return (
     <aside
       aria-label={agentName}
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
+      className="absolute bottom-12 left-3 right-3 z-30 max-h-[calc(100%-6rem)] overflow-y-auto rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-testid="agent-tower-quick-card"
       data-voice-closable="true"
     >
@@ -1131,7 +1214,7 @@ function ConferenceRoomCard({
   return (
     <aside
       aria-label={t(m.conferenceCardTitle)}
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
+      className="absolute bottom-12 left-3 right-3 z-30 max-h-[calc(100%-6rem)] overflow-y-auto rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-testid="agent-tower-conference-card"
       data-voice-closable="true"
     >
@@ -1235,7 +1318,7 @@ function BasementRoomCard({
           ? t(m.basementEverydayTitle)
           : t(m.basementEngineeringTitle)
       }
-      className="absolute bottom-12 left-3 right-3 z-30 rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
+      className="absolute bottom-12 left-3 right-3 z-30 max-h-[calc(100%-6rem)] overflow-y-auto rounded-2xl border border-border bg-app-surface p-4 shadow-lg sm:bottom-3 sm:left-auto sm:right-20 sm:w-80"
       data-mode={isEverydayMode ? "everyday" : "engineering"}
       data-testid="agent-tower-basement-card"
       data-voice-closable="true"

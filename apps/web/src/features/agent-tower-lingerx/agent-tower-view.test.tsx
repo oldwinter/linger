@@ -252,7 +252,8 @@ describe("AgentTowerView and LiveStudioPage integration", () => {
       "midnight",
     );
 
-    // Opening a floating card hides cameraHint and Escape dismisses the card
+    // Opening a floating card hides cameraHint; defaultPrevented Escape is ignored;
+    // unprevented Escape dismisses the card
     fireEvent.click(screen.getByTestId("agent-tower-zone-conference"));
     expect(
       await screen.findByTestId("agent-tower-conference-card"),
@@ -261,6 +262,16 @@ describe("AgentTowerView and LiveStudioPage integration", () => {
       screen.queryByTestId("agent-tower-camera-hint"),
     ).not.toBeInTheDocument();
 
+    const preventedEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      cancelable: true,
+    });
+    preventedEscape.preventDefault();
+    window.dispatchEvent(preventedEscape);
+    expect(
+      screen.getByTestId("agent-tower-conference-card"),
+    ).toBeInTheDocument();
+
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(
@@ -268,6 +279,10 @@ describe("AgentTowerView and LiveStudioPage integration", () => {
       ).not.toBeInTheDocument();
     });
     expect(screen.getByTestId("agent-tower-camera-hint")).toBeInTheDocument();
+
+    // Elevator strip buttons carry shrink-0 so tall towers never squash button heights
+    expect(screen.getByTestId("agent-tower-floor-ALL")).toHaveClass("shrink-0");
+    expect(screen.getByTestId("agent-tower-floor-2F")).toHaveClass("shrink-0");
   });
 
   it("persists 3D/2D view mode across LiveStudioPage switches and opens StudioApprovalDrawer in place", async () => {

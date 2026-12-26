@@ -447,11 +447,11 @@ export function buildTowerScene(input: {
       );
     }
     // Cutaway slab trim edge strictly outside slab along front (+Z) and right (+X)
-    // with zero corner overlap.
+    // with zero corner or vertical overlap.
     propParts.push(
       makeBakedBox(
         w + 0.14,
-        0.24,
+        0.22,
         0.14,
         0.07,
         -0.11,
@@ -465,7 +465,7 @@ export function buildTowerScene(input: {
       ),
       makeBakedBox(
         0.14,
-        0.24,
+        0.22,
         d,
         halfW + 0.07,
         -0.11,
@@ -574,7 +574,7 @@ export function buildTowerScene(input: {
               0.04,
               1.35,
               1.65,
-              -halfW + 0.36,
+              -halfW + 0.38,
               1.75,
               wz,
               theme === "midnight" ? "#4F6B9E" : "#FFF4DF",
@@ -604,15 +604,15 @@ export function buildTowerScene(input: {
       );
     }
 
-    // Brass landing threshold connecting floor right edge to exterior glass elevator
+    // Brass landing threshold connecting floor right trim cleanly to exterior glass elevator
     if (plan.scale === "tower") {
       propParts.push(
         makeBakedBox(
-          0.14,
+          0.055,
           0.08,
           1.34,
-          halfW + 0.14,
-          -0.02,
+          halfW + 0.1675,
+          -0.04,
           ELEVATOR_Z,
           palette.brassHex,
           pools,
@@ -1642,14 +1642,14 @@ function populateLobbyFloor(args: {
   floorGroup.add(confHit);
   interactiveHitMeshes.push(confHit);
 
-  // F. Outdoor Ground Courtyard Terrace (Loft mode)
+  // F. Outdoor Ground Courtyard Terrace (Loft mode, flush with right slab trim)
   if (plan.scale === "loft") {
     propParts.push(
       makeBakedBox(
         3.0,
         0.16,
         floor.depth,
-        floor.width / 2 + 1.55,
+        floor.width / 2 + 1.64,
         -0.14,
         0,
         "#B79B74",
@@ -1725,8 +1725,8 @@ function populateBasementFloor(args: {
         floorY: 0,
         ambientFloor: floorAmbient,
       }),
-      // Lighter architectural front bezel frame for crisp silhouette contrast
-      makeBakedBox(1.22, 2.18, 0.05, rx, 1.18, -2.59, "#4C5C77", pools, {
+      // Lighter architectural front bezel frame flush against rack front (-2.60)
+      makeBakedBox(1.22, 2.18, 0.05, rx, 1.18, -2.575, "#4C5C77", pools, {
         floorY: 0,
         ambientFloor: floorAmbient,
       }),
@@ -1739,7 +1739,7 @@ function populateBasementFloor(args: {
           0.06,
           rx,
           0.55 + row * 0.48,
-          -2.55,
+          -2.52,
           ledColors[(idx + row) % ledColors.length]!,
           pools,
           { floorY: 0, ambientFloor: 1 },
@@ -1769,7 +1769,7 @@ function populateBasementFloor(args: {
         floorY: 0,
         ambientFloor: floorAmbient,
       }),
-      makeBakedBox(0.06, 1.98, 1.2, -5.23, 1.08, rz, "#536584", pools, {
+      makeBakedBox(0.06, 1.98, 1.2, -5.22, 1.08, rz, "#536584", pools, {
         floorY: 0,
         ambientFloor: floorAmbient,
       }),
@@ -1780,7 +1780,7 @@ function populateBasementFloor(args: {
           0.06,
           0.09,
           0.95,
-          -5.19,
+          -5.16,
           0.5 + row * 0.44,
           rz,
           ledColors[(idx + row) % ledColors.length]!,
@@ -1811,18 +1811,18 @@ function populateBasementFloor(args: {
       floorY: 0,
       ambientFloor: floorAmbient,
     }),
-    makeBakedBox(2.38, 0.08, 1.12, 0.4, 0.98, 1.25, "#6C7F9C", pools, {
+    makeBakedBox(2.38, 0.08, 1.12, 0.4, 1.0, 1.25, "#6C7F9C", pools, {
       floorY: 0,
       ambientFloor: floorAmbient,
     }),
-    makeBakedBox(1.56, 0.86, 0.08, 0.4, 1.46, 0.95, "#2C384D", pools, {
+    makeBakedBox(1.56, 0.86, 0.08, 0.4, 1.47, 0.95, "#2C384D", pools, {
       floorY: 0,
       ambientFloor: floorAmbient,
     }),
   );
   const consoleScreen = new THREE.PlaneGeometry(1.42, 0.72);
   mapPlaneGeometryToChannel(consoleScreen, "chart");
-  consoleScreen.translate(0.4, 1.46, 1.01);
+  consoleScreen.translate(0.4, 1.47, 1.01);
   screenParts.push(consoleScreen);
 
   // Clickable hit-box for B1 Energy / Compute Room
@@ -1848,7 +1848,7 @@ function populateRooftopFloor(args: {
   const halfW = floor.width / 2;
   const halfD = floor.depth / 2;
 
-  // Low rooftop parapet along back & left edges
+  // Low rooftop parapet along back & left edges (non-overlapping corner butt joint)
   propParts.push(
     makeBakedBox(
       floor.width,
@@ -1864,10 +1864,10 @@ function populateRooftopFloor(args: {
     makeBakedBox(
       0.22,
       0.58,
-      floor.depth,
+      floor.depth - 0.22,
       -halfW + 0.11,
       0.29,
-      0,
+      0.11,
       palette.wallTrimHex,
       pools,
       { floorY: 0, ambientFloor: palette.vertexAmbientFloor },
@@ -2049,8 +2049,8 @@ function buildGlassElevatorShaft(
     shaftGroup.add(post);
   }
 
-  // Transparent glass shaft enclosure
-  const shaftGlassGeo = track(new THREE.BoxGeometry(1.52, shaftH, 1.52));
+  // Transparent glass shaft enclosure flush inside the 4 corner mullions
+  const shaftGlassGeo = track(new THREE.BoxGeometry(1.47, shaftH, 1.47));
   const shaftGlass = new THREE.Mesh(shaftGlassGeo, glassMat);
   shaftGlass.position.set(ex, shaftH / 2, ez);
   shaftGroup.add(shaftGlass);

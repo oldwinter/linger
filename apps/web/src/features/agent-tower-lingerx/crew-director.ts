@@ -62,6 +62,7 @@ export class CrewDirector {
   #handoffEdges: readonly LiveStudioHandoffEdge[] = [];
   #handoffArcEntries: HandoffArcEntry[] = [];
   #handoffDisposables: (THREE.BufferGeometry | THREE.Material)[] = [];
+  #handoffArcSignature: string | null = null;
   #elapsedSec = 0;
 
   constructor() {
@@ -75,6 +76,9 @@ export class CrewDirector {
     handoffEdges: readonly LiveStudioHandoffEdge[],
     snapImmediate = true,
   ): void {
+    if (this.#builtScene !== builtScene) {
+      this.#handoffArcSignature = null;
+    }
     this.#builtScene = builtScene;
     this.#plan = plan;
     this.#handoffEdges = handoffEdges;
@@ -461,7 +465,7 @@ export class CrewDirector {
       });
     }
 
-    // Greedy anti-overlap relaxation with realistic pill footprint + strict bounds clamp
+    // Forward top-to-bottom anti-overlap relaxation with bottom clamp
     raw.sort((a, b) => a.y - b.y || a.x - b.x);
     const minDx = focusFloorLevel === null ? 136 : 152;
     const minDy = 28;
@@ -475,25 +479,61 @@ export class CrewDirector {
           Math.abs(curr.x - prev.x) < minDx &&
           Math.abs(curr.y - prev.y) < minDy
         ) {
-          const nextDown = prev.y + minDy;
-          if (nextDown <= maxY) {
-            curr.y = nextDown;
-          } else {
-            const nextUp = prev.y - minDy;
-            curr.y = nextUp >= minY ? nextUp : maxY;
-          }
+          curr.y = Math.min(maxY, prev.y + minDy);
         }
       }
       curr.x = THREE.MathUtils.clamp(curr.x, minX, maxX);
       curr.y = THREE.MathUtils.clamp(curr.y, minY, maxY);
     }
 
+    // Reverse bottom-to-top separation pass so bottom-clamped badges push
+    // upward cleanly without overlapping labels sitting directly above them
+    raw.sort((a, b) => a.y - b.y || a.x - b.x);
+    for (let i = raw.length - 1; i >= 0; i -= 1) {
+      const curr = raw[i]!;
+      if (!curr.visible) continue;
+      for (let j = raw.length - 1; j > i; j -= 1) {
+        const lower = raw[j]!;
+        if (!lower.visible) continue;
+        if (
+          Math.abs(curr.x - lower.x) < minDx &&
+          Math.abs(curr.y - lower.y) < minDy
+        ) {
+          curr.y = Math.max(minY, lower.y - minDy);
+        }
+      }
+      curr.y = THREE.MathUtils.clamp(curr.y, minY, maxY);
+    }
+
     return raw;
+  }
+
+  #computeHandoffArcSignature(): string {
+    const parts: string[] = [];
+    for (const edge of this.#handoffEdges) {
+      const from = this.#actors.get(edge.from_actor_id);
+      const to = this.#actors.get(edge.to_actor_id);
+      if (!from || !to) continue;
+      parts.push(
+        `${edge.from_actor_id}>${edge.to_actor_id}:${edge.kind}:${from.floorId}:${Math.round(from.position.x * 100)},${Math.round(from.position.y * 100)},${Math.round(from.position.z * 100)}->${to.floorId}:${Math.round(to.position.x * 100)},${Math.round(to.position.y * 100)},${Math.round(to.position.z * 100)}`,
+      );
+    }
+    return parts.join("|");
   }
 
   #rebuildHandoffArcs(): void {
     const built = this.#builtScene;
     if (!built) return;
+    const nextSignature = this.#computeHandoffArcSignature();
+    if (
+      this.#handoffArcSignature !== null &&
+      nextSignature === this.#handoffArcSignature &&
+      built.handoffArcsGroup.children.length === this.#handoffArcEntries.length
+    ) {
+      return;
+    }
+    this.#handoffArcSignature = nextSignature;
+
     while (built.handoffArcsGroup.children.length > 0) {
       built.handoffArcsGroup.remove(built.handoffArcsGroup.children[0]!);
     }
@@ -555,6 +595,7 @@ export class CrewDirector {
     }
     this.#handoffDisposables = [];
     this.#handoffArcEntries = [];
+    this.#handoffArcSignature = null;
     this.#builtScene = null;
     this.#plan = null;
   }
