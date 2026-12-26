@@ -22,6 +22,17 @@ func Hidden(node *html.Node) bool {
 	return false
 }
 
+type inlineVisibility struct {
+	hidden, important bool
+}
+
+// Within one style attribute, the last declaration of equal priority wins.
+func (v *inlineVisibility) set(hidden, important bool) {
+	if important || !v.important {
+		v.hidden, v.important = hidden, important
+	}
+}
+
 func hidesText(style string) bool {
 	style = styleLiteral.ReplaceAllStringFunc(style, func(token string) string {
 		if token[0] == '/' {
@@ -30,19 +41,38 @@ func hidesText(style string) bool {
 		}
 		return `""`
 	})
+	var display, visibility, msoHide inlineVisibility
 	for declaration := range strings.SplitSeq(strings.ToLower(style), ";") {
 		name, value, ok := strings.Cut(declaration, ":")
 		if !ok {
 			continue
 		}
-		name = strings.TrimSpace(name)
-		if plain, priority, found := strings.Cut(value, "!"); found && strings.TrimSpace(priority) == "important" {
-			value = plain
+		value, priority, important := strings.Cut(value, "!")
+		if important && strings.TrimSpace(priority) != "important" {
+			continue
 		}
 		value = strings.TrimSpace(value)
-		if (name == "display" && value == "none") || (name == "visibility" && value == "hidden") || (name == "mso-hide" && value == "all") {
-			return true
+		// Ignore unsupported values rather than clearing an explicit hide.
+		switch strings.TrimSpace(name) {
+		case "display":
+			switch value {
+			case "none", "block", "inline", "inline-block", "contents", "flow", "flow-root", "list-item",
+				"flex", "inline-flex", "grid", "inline-grid", "table", "inline-table",
+				"table-row", "table-cell", "table-caption", "table-column", "table-column-group",
+				"table-row-group", "table-header-group", "table-footer-group", "ruby",
+				"initial", "inherit", "unset", "revert", "revert-layer":
+				display.set(value == "none", important)
+			}
+		case "visibility":
+			switch value {
+			case "hidden", "visible", "initial", "inherit", "unset", "revert", "revert-layer":
+				visibility.set(value == "hidden", important)
+			}
+		case "mso-hide":
+			if value == "all" || value == "none" {
+				msoHide.set(value == "all", important)
+			}
 		}
 	}
-	return false
+	return display.hidden || visibility.hidden || msoHide.hidden
 }

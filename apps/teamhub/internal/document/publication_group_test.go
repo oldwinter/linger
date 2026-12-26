@@ -17,6 +17,7 @@ func TestHTMLExcerptSkipsFallbackMarkupAndTitles(t *testing.T) {
 		"<div style='display: none'>Draft</div>",
 		"<span style='color:red; VISIBILITY: hidden !important'>Draft</span>",
 		"<div style='mso-hide:all'>Draft</div>",
+		"<div hidden style='display:block!important'>Draft</div>",
 		"<div style='display:none /* preview */'>Draft</div>",
 		"<div style=\"content:'unfinished\n;display:none\">Draft</div>",
 		"<div style='content:\"unfinished\n;visibility:hidden'>Draft</div>",
@@ -47,6 +48,30 @@ func TestHTMLExcerptBlockBoundaries(t *testing.T) {
 	raw := "<dl><dt>Status</dt><dd>Ready</dd></dl><p>Re<strong>view</strong></p>"
 	if got := ExtractTextExcerpt("text/html", "file.html", []byte(raw)); got != "Status Ready Review" {
 		t.Errorf("compact HTML excerpt = %q", got)
+	}
+}
+
+func TestHTMLExcerptResolvesInlineVisibilityOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		style string
+		want  string
+	}{
+		{"display:none;display:block", "Orchid budget"},
+		{"display:none;DISPLAY:inline !important", "Orchid budget"},
+		{"visibility:hidden;visibility:visible", "Orchid budget"},
+		{"display:block !important;display:none", "Orchid budget"},
+		{"visibility:hidden!important;visibility:visible !important", "Orchid budget"},
+		{"mso-hide:all;mso-hide:none", "Orchid budget"},
+		{"display:none!important;display:block", ""},
+		{"display:block;display:none", ""},
+		{"display:none;display:invalid", ""},
+		{"display:none;visibility:hidden;display:block", ""},
+		{"mso-hide:all;display:block", ""},
+	} {
+		raw := `<p style="` + tc.style + `">Orchid budget</p>`
+		if got := ExtractTextExcerpt("text/html", "report.html", []byte(raw)); got != tc.want {
+			t.Errorf("style %q: excerpt = %q, want %q", tc.style, got, tc.want)
+		}
 	}
 }
 
