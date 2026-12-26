@@ -48,6 +48,13 @@ import {
   type ResolvedVoiceRuntime,
 } from "./runtime-probe.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
+import {
+  createSingleFlightProbe,
+  hasAsciiControlChars,
+  isRedirectResponse,
+  readResponseTextBounded,
+  resolveCompanionLocalTtsEnv,
+} from "./voice-hardening-lingerx.js";
 
 export type VoiceWorker =
   | "asr"
@@ -98,11 +105,18 @@ export function resolveCompanionLocalLlmEnv(
   env: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const result: Record<string, string> = {};
-  const descriptorFile =
-    env.LINGER_OMLX_DESCRIPTOR_FILE?.trim() ||
-    env.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim() ||
-    env.OMLX_RUNTIME_DESCRIPTOR_FILE?.trim() ||
-    "";
+  let descriptorFile = "";
+  for (const key of [
+    "LINGER_OMLX_DESCRIPTOR_FILE",
+    "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
+    "OMLX_RUNTIME_DESCRIPTOR_FILE",
+  ] as const) {
+    const candidate = env[key]?.trim();
+    if (candidate && !hasAsciiControlChars(candidate)) {
+      descriptorFile = candidate;
+      break;
+    }
+  }
   if (descriptorFile) {
     result.LINGER_OMLX_DESCRIPTOR_FILE = descriptorFile;
   }
@@ -206,33 +220,6 @@ type FetchResult =
   | { readonly ok: true; readonly keys: ProviderKeys }
   | { readonly ok: false; readonly reason: string; readonly status?: number };
 
-async function readBoundedResponseText(
-  response: Response,
-  maxBytes: number,
-): Promise<string | undefined> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : undefined;
-  }
-  const chunks: Buffer[] = [];
-  let sizeBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, sizeBytes).toString("utf8");
-      sizeBytes += value.byteLength;
-      if (sizeBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        return undefined;
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 async function fetchProviderKeys(
   config: VoiceConfig,
   fetchImpl: typeof fetch,
@@ -263,14 +250,21 @@ async function fetchProviderKeys(
   }
   let body: unknown;
   try {
-    const rawText = await readBoundedResponseText(
+    const readResult = await readResponseTextBounded(
       response,
       MAX_PROVIDER_KEYS_RESPONSE_BYTES,
+      signal,
     );
-    if (rawText === undefined) {
-      return { ok: false, reason: "invalid_response" };
+    if (readResult.kind !== "ok") {
+      return {
+        ok: false,
+        reason:
+          readResult.kind === "aborted"
+            ? "teamhub_unreachable"
+            : "invalid_response",
+      };
     }
-    body = JSON.parse(rawText);
+    body = JSON.parse(readResult.text);
   } catch {
     return { ok: false, reason: "invalid_response" };
   }
@@ -326,13 +320,21 @@ function freeWorkerPort(): Promise<number> {
 
 /** A LiveKit agents worker answers 2xx on its health port only once it is
  * registered with LiveKit, so this is when it can take a dispatched job. */
-async function probeVoiceWorker(port: number): Promise<boolean> {
+async function probeVoiceWorker(
+  port: number,
+  stopSignal?: AbortSignal,
+): Promise<boolean> {
   try {
+    const timeoutSignal = AbortSignal.timeout(1_000);
+    const signal = stopSignal
+      ? AbortSignal.any([stopSignal, timeoutSignal])
+      : timeoutSignal;
     const response = await fetch(`http://127.0.0.1:${port}/`, {
-      signal: AbortSignal.timeout(1_000),
+      redirect: "error",
+      signal,
     });
     await response.body?.cancel().catch(() => undefined);
-    return response.ok;
+    return !isRedirectResponse(response) && response.ok;
   } catch {
     return false;
   }
@@ -363,8 +365,12 @@ export async function startVoiceService(options: {
   const env = options.environment ?? process.env;
   const config = readVoiceConfig(env);
   const fetchImpl = options.fetch ?? fetch;
-  const probeWorker = options.probeWorker ?? probeVoiceWorker;
   const allocatePort = options.allocatePort ?? freeWorkerPort;
+  const stopped = new AbortController();
+  const rawProbeWorker =
+    options.probeWorker ??
+    ((port: number) => probeVoiceWorker(port, stopped.signal));
+  const probeWorker = createSingleFlightProbe(rawProbeWorker);
   const resolveRuntime =
     options.resolveVoiceRuntime ?? (() => resolveVoiceRuntime(env));
   const probeRuntime = (): ResolvedVoiceRuntime | undefined => {
@@ -393,7 +399,6 @@ export async function startVoiceService(options: {
   let dormant = false;
   let dormantLogged = false;
   let reconciledLocalAsrUrl: string | undefined;
-  const stopped = new AbortController();
   const bridgeSockets = new Set<{ terminate(): void }>();
   const entries = new Map<
     VoiceWorker,
@@ -718,14 +723,12 @@ export async function startVoiceService(options: {
   const companionTtsToken = randomBytes(32).toString("base64url");
   const companionAsrToken = randomBytes(32).toString("base64url");
   const companion = entries.get("companion")!;
-  const explicitLocalTtsUrl = env.VOICE_LOCAL_TTS_URL?.trim();
-  const companionRelayTtsEnv: Record<string, string> =
-    !explicitLocalTtsUrl && options.http.url
-      ? {
-          VOICE_LOCAL_TTS_URL: `${options.http.url}${COMPANION_LOCAL_TTS_PATH}`,
-          VOICE_LOCAL_TTS_TOKEN: companionTtsToken,
-        }
-      : {};
+  const companionRelayTtsEnv = resolveCompanionLocalTtsEnv({
+    httpUrl: options.http.url,
+    token: companionTtsToken,
+    environment: env,
+    relayPath: COMPANION_LOCAL_TTS_PATH,
+  });
   const companionRelayAsrEnv = resolveCompanionLocalAsrEnv({
     httpUrl: options.http.url,
     token: companionAsrToken,
@@ -827,12 +830,14 @@ export async function startVoiceService(options: {
   }
   const poll = setInterval(() => void reconcile(), VOICE_RECONCILE_POLL_MS);
   const companionTarget = () => {
+    if (stopping) return undefined;
     if (dormant && ensureRuntimeAvailable()) void reconcile();
     return companion.child && companion.childGeneration === companion.generation
       ? { port: companion.port!, token: companionToken }
       : undefined;
   };
   const bridgeTarget = () => {
+    if (stopping) return undefined;
     if (dormant && ensureRuntimeAvailable()) void reconcile();
     return bridge.child && bridge.childGeneration === bridge.generation
       ? { port: bridge.port!, token: bridgeToken }
@@ -881,22 +886,23 @@ export async function startVoiceService(options: {
     ).every(Boolean);
   /** Reconciles, then waits until every wanted worker can take a job, so the
    * caller's next voice dispatch finds a registered worker. */
-  const reconcileAndWait = async () => {
+  const reconcileAndWait = async (requestSignal?: AbortSignal) => {
     if (!(await reconcile())) return false;
     const deadline = Date.now() + VOICE_READY_WAIT_MS;
-    while (!stopping) {
+    while (!stopping && !requestSignal?.aborted) {
       if (await workersReady()) return !stopping;
-      if (dormant || anyWantedHalted()) return false;
+      if (dormant || anyWantedHalted() || requestSignal?.aborted) return false;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
       await new Promise<void>((resolve) => {
-        if (stopping || stopped.signal.aborted) {
+        if (stopping || stopped.signal.aborted || requestSignal?.aborted) {
           resolve();
           return;
         }
         const finish = () => {
           clearTimeout(timer);
           stopped.signal.removeEventListener("abort", finish);
+          requestSignal?.removeEventListener("abort", finish);
           resolve();
         };
         const timer = setTimeout(
@@ -904,6 +910,7 @@ export async function startVoiceService(options: {
           Math.min(VOICE_READY_POLL_MS, remaining),
         );
         stopped.signal.addEventListener("abort", finish);
+        requestSignal?.addEventListener("abort", finish);
       });
     }
     return false;
@@ -986,7 +993,9 @@ export async function startVoiceService(options: {
         );
       if (request.method !== "POST")
         return new Response(null, { status: 405, headers: { allow: "POST" } });
-      return reconcileAndWait().then((ready) => Response.json({ ready }));
+      return reconcileAndWait(request.signal).then((ready) =>
+        Response.json({ ready }),
+      );
     },
     readiness: async () => {
       // On Slim installs without the optional voice pack, stay dormant without

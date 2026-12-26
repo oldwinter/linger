@@ -5,12 +5,22 @@ import path from "node:path";
 import { isRecord } from "@linger/service-kit";
 import { hasBearerToken, type JsonLogger } from "@linger/service-kit/node";
 
-import { readBodyWithLimit } from "../http-host.js";
 import {
   assertLoopbackUrl,
   OMLX_CACHE_STORE_HEADER,
 } from "../local-arena/types.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
+import {
+  clampTimeoutMs,
+  hasAsciiControlChars,
+  isMultipartFormDataContentType,
+  isRedirectResponse,
+  normalizeLoopbackAsrEndpointUrl,
+  readRequestBodyBounded,
+  readResponseTextBounded,
+  sanitizeAudioMimeType,
+  sanitizeHttpErrorMessage,
+} from "./voice-hardening-lingerx.js";
 
 /**
  * Internal loopback prefix exposed by node-services so the supervised Voice
@@ -180,26 +190,11 @@ interface ResolvedAsrUpstream {
 }
 
 function normalizeUpstreamAsrUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || hasControlChars(trimmed)) return null;
-  let validated: URL;
-  try {
-    validated = assertLoopbackUrl(trimmed);
-  } catch {
-    return null;
-  }
-  // Never recurse back into our own companion ASR relay route.
-  if (
-    validated.pathname === COMPANION_LOCAL_ASR_PREFIX ||
-    validated.pathname.startsWith(`${COMPANION_LOCAL_ASR_PREFIX}/`)
-  ) {
-    return null;
-  }
-  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
-  if (trimmedPath.endsWith(COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX)) {
-    return validated.toString();
-  }
-  return `${validated.toString().replace(/\/+$/u, "")}${COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX}`;
+  return normalizeLoopbackAsrEndpointUrl(
+    rawUrl,
+    COMPANION_LOCAL_ASR_PREFIX,
+    COMPANION_LOCAL_ASR_TRANSCRIPTIONS_SUFFIX,
+  );
 }
 
 function readBoundedPrivateTextFile(
@@ -368,43 +363,6 @@ function resolveUpstreamAsrTarget(options: {
   return discoverSpeechSidecarUpstream(options.environment);
 }
 
-async function readBoundedResponseText(
-  response: Response,
-  maxBytes: number,
-): Promise<string | undefined> {
-  const declared = response.headers.get("content-length");
-  if (declared !== null) {
-    const parsedLen = Number(declared);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
-    }
-  }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : undefined;
-  }
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, totalBytes).toString("utf8");
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          return undefined;
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function authenticateAsrRequest(
   pathname: string,
   authorization: string | undefined,
@@ -465,7 +423,7 @@ export async function handleCompanionLocalAsrRequest(
   }
 
   const contentType = options.request.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("multipart/form-data")) {
+  if (!isMultipartFormDataContentType(contentType)) {
     await options.request.body?.cancel().catch(() => undefined);
     return errorJson(
       400,
@@ -474,31 +432,25 @@ export async function handleCompanionLocalAsrRequest(
     );
   }
 
-  const contentLengthHeader = options.request.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const declaredLength = Number(contentLengthHeader);
-    if (
-      Number.isFinite(declaredLength) &&
-      declaredLength > MAX_COMPANION_ASR_REQUEST_BYTES
-    ) {
-      await options.request.body?.cancel().catch(() => undefined);
-      return errorJson(
-        413,
-        "PAYLOAD_TOO_LARGE",
-        "Companion local ASR request body exceeds maximum size",
-      );
-    }
-  }
-
-  let bodyBuffer: Buffer | undefined;
-  try {
-    bodyBuffer = await readBodyWithLimit(
-      options.request,
-      MAX_COMPANION_ASR_REQUEST_BYTES,
+  const readResult = await readRequestBodyBounded(
+    options.request,
+    MAX_COMPANION_ASR_REQUEST_BYTES,
+  );
+  if (readResult.kind === "too_large") {
+    return errorJson(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      "Companion local ASR request body exceeds maximum size",
     );
-  } catch (error) {
+  }
+  if (readResult.kind === "aborted") {
+    return errorJson(499, "request_cancelled", "Request was cancelled", {
+      "x-asr-error-code": "request_cancelled",
+    });
+  }
+  if (readResult.kind === "error") {
     options.logger.log("warn", "voice_companion.local_asr_body_read_failed", {
-      error: sanitizeErrorForLog(error, [options.token]),
+      error: sanitizeErrorForLog(readResult.error, [options.token]),
     });
     return errorJson(
       400,
@@ -506,13 +458,7 @@ export async function handleCompanionLocalAsrRequest(
       "Could not read local ASR request body",
     );
   }
-  if (bodyBuffer === undefined) {
-    return errorJson(
-      413,
-      "PAYLOAD_TOO_LARGE",
-      "Companion local ASR request body exceeds maximum size",
-    );
-  }
+  const bodyBuffer = readResult.buffer;
 
   let formData: FormData;
   try {
@@ -556,15 +502,31 @@ export async function handleCompanionLocalAsrRequest(
     );
   }
 
+  const timeoutMs = clampTimeoutMs(
+    options.timeoutMs,
+    DEFAULT_ASR_RELAY_TIMEOUT_MS,
+    100,
+    120_000,
+  );
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.request.signal
+    ? AbortSignal.any([options.request.signal, timeoutSignal])
+    : timeoutSignal;
+
   // 1. Direct local ASR callback seam (if wired).
   const transcribe = options.transcribe?.();
   if (transcribe) {
+    if (options.request.signal?.aborted) {
+      return errorJson(499, "request_cancelled", "Request was cancelled", {
+        "x-asr-error-code": "request_cancelled",
+      });
+    }
     try {
       const result = await transcribe({
         audioWavBase64: wavBytes.toString("base64"),
         ...(language ? { language } : {}),
         ...(modelId ? { modelId } : {}),
-        signal: options.request.signal,
+        signal,
       });
       return Response.json(
         {
@@ -577,14 +539,37 @@ export async function handleCompanionLocalAsrRequest(
         },
       );
     } catch (error) {
+      if (options.request.signal?.aborted) {
+        return errorJson(499, "request_cancelled", "Request was cancelled", {
+          "x-asr-error-code": "request_cancelled",
+        });
+      }
+      if (timeoutSignal.aborted) {
+        options.logger.log("warn", "voice_companion.local_asr_timeout", {
+          error: sanitizeErrorForLog(error, [options.token]),
+        });
+        return errorJson(
+          504,
+          "local_asr_timeout",
+          "Local ASR transcription timed out",
+          { "x-asr-error-code": "local_asr_timeout" },
+        );
+      }
       if (error instanceof CompanionLocalAsrUnavailableError) {
         options.logger.log("warn", "voice_companion.local_asr_unavailable", {
           code: error.code,
           error: sanitizeErrorForLog(error, [options.token]),
         });
-        return errorJson(503, "local_asr_not_ready", error.message, {
-          "x-asr-error-code": "local_asr_not_ready",
-        });
+        return errorJson(
+          503,
+          "local_asr_not_ready",
+          sanitizeHttpErrorMessage(error.message, "Local ASR is unavailable", [
+            options.token,
+          ]),
+          {
+            "x-asr-error-code": "local_asr_not_ready",
+          },
+        );
       }
       options.logger.log("warn", "voice_companion.local_asr_failed", {
         error: sanitizeErrorForLog(error, [options.token]),
@@ -617,7 +602,7 @@ export async function handleCompanionLocalAsrRequest(
   outForm.append(
     "file",
     new Blob([new Uint8Array(wavBytes)], {
-      type: fileEntry.type || "audio/wav",
+      type: sanitizeAudioMimeType(fileEntry.type),
     }),
     "clip.wav",
   );
@@ -635,12 +620,6 @@ export async function handleCompanionLocalAsrRequest(
     headers.authorization = `Bearer ${upstream.apiKey}`;
   }
 
-  const timeoutMs =
-    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
-      ? Math.max(100, Math.min(120_000, Math.trunc(options.timeoutMs)))
-      : DEFAULT_ASR_RELAY_TIMEOUT_MS;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = AbortSignal.any([options.request.signal, timeoutSignal]);
   const fetchImpl = options.fetchImpl ?? fetch;
   const secrets = upstream.apiKey
     ? [options.token, upstream.apiKey]
@@ -656,6 +635,22 @@ export async function handleCompanionLocalAsrRequest(
       signal,
     });
   } catch (error) {
+    if (options.request.signal?.aborted) {
+      return errorJson(499, "request_cancelled", "Request was cancelled", {
+        "x-asr-error-code": "request_cancelled",
+      });
+    }
+    if (timeoutSignal.aborted) {
+      options.logger.log("warn", "voice_companion.local_asr_upstream_timeout", {
+        error: sanitizeErrorForLog(error, secrets),
+      });
+      return errorJson(
+        504,
+        "local_asr_timeout",
+        "Local ASR upstream timed out",
+        { "x-asr-error-code": "local_asr_timeout" },
+      );
+    }
     options.logger.log(
       "warn",
       "voice_companion.local_asr_upstream_unreachable",
@@ -671,14 +666,16 @@ export async function handleCompanionLocalAsrRequest(
     );
   }
 
-  if (
-    upstreamRes.type === "opaqueredirect" ||
-    (upstreamRes.status >= 300 && upstreamRes.status < 400) ||
-    !upstreamRes.ok
-  ) {
+  if (isRedirectResponse(upstreamRes) || !upstreamRes.ok) {
     await upstreamRes.body?.cancel().catch(() => undefined);
-    const status = upstreamRes.status === 503 ? 503 : 502;
-    const code = status === 503 ? "local_asr_not_ready" : "local_asr_failed";
+    const status =
+      upstreamRes.status === 503 ? 503 : upstreamRes.status === 504 ? 504 : 502;
+    const code =
+      status === 503
+        ? "local_asr_not_ready"
+        : status === 504
+          ? "local_asr_timeout"
+          : "local_asr_failed";
     options.logger.log("warn", "voice_companion.local_asr_upstream_error", {
       upstream_status: upstreamRes.status,
     });
@@ -690,11 +687,28 @@ export async function handleCompanionLocalAsrRequest(
     );
   }
 
-  const rawText = await readBoundedResponseText(
+  const bodyResult = await readResponseTextBounded(
     upstreamRes,
     MAX_ASR_RESPONSE_BYTES,
+    signal,
   );
-  if (rawText === undefined) {
+  if (bodyResult.kind === "aborted") {
+    if (options.request.signal?.aborted) {
+      return errorJson(499, "request_cancelled", "Request was cancelled", {
+        "x-asr-error-code": "request_cancelled",
+      });
+    }
+    options.logger.log("warn", "voice_companion.local_asr_upstream_timeout", {
+      reason: "response_body_timeout",
+    });
+    return errorJson(
+      504,
+      "local_asr_timeout",
+      "Local ASR upstream timed out while reading response",
+      { "x-asr-error-code": "local_asr_timeout" },
+    );
+  }
+  if (bodyResult.kind === "too_large") {
     return errorJson(
       502,
       "local_asr_failed",
@@ -702,6 +716,30 @@ export async function handleCompanionLocalAsrRequest(
       { "x-asr-error-code": "local_asr_failed" },
     );
   }
+  if (bodyResult.kind === "invalid_utf8") {
+    return errorJson(
+      502,
+      "local_asr_failed",
+      "Local ASR upstream returned invalid UTF-8",
+      { "x-asr-error-code": "local_asr_failed" },
+    );
+  }
+  if (bodyResult.kind === "error") {
+    options.logger.log(
+      "warn",
+      "voice_companion.local_asr_upstream_read_failed",
+      {
+        error: sanitizeErrorForLog(bodyResult.error, secrets),
+      },
+    );
+    return errorJson(
+      502,
+      "local_asr_failed",
+      "Local ASR upstream response stream failed",
+      { "x-asr-error-code": "local_asr_failed" },
+    );
+  }
+  const rawText = bodyResult.text;
 
   let payload: unknown;
   try {
@@ -737,9 +775,11 @@ export async function handleCompanionLocalAsrRequest(
       { "x-asr-error-code": "local_asr_failed" },
     );
   }
+  const rawDetectedLanguage =
+    typeof payload.language === "string" ? payload.language.trim() : "";
   const detectedLanguage =
-    typeof payload.language === "string" && payload.language.trim()
-      ? payload.language.trim().slice(0, MAX_LANGUAGE_CHARS)
+    rawDetectedLanguage && !hasAsciiControlChars(rawDetectedLanguage)
+      ? rawDetectedLanguage.slice(0, MAX_LANGUAGE_CHARS)
       : language;
 
   return Response.json(
