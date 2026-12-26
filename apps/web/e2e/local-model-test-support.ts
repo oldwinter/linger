@@ -319,6 +319,12 @@ export async function runWithModelErrorObservation(
   if (primary) throw primary.error;
 }
 
+export function waitForComposerPrivacyShield(page: Page) {
+  return page
+    .locator('[data-composer-privacy-shield-trigger="true"]')
+    .waitFor({ state: "attached" });
+}
+
 export async function navigateAndAwaitEnterprise(
   page: Page,
   tenantId: string,
@@ -329,12 +335,14 @@ export async function navigateAndAwaitEnterprise(
     requirePolicy = false,
     settleObservedRequests,
     timeoutMs = 15_000,
+    waitForReady,
   }: {
     includeStatus?: boolean;
     policyCount?: number;
     requirePolicy?: boolean;
     settleObservedRequests: () => Promise<void>;
     timeoutMs?: number;
+    waitForReady?: () => Promise<void>;
   },
   navigate: () => Promise<unknown>,
 ) {
@@ -358,6 +366,10 @@ export async function navigateAndAwaitEnterprise(
   );
   if (remaining.size === 0) {
     await navigate();
+    if (waitForReady) {
+      await waitForReady();
+      await settleObservedRequests();
+    }
     return;
   }
 
@@ -435,13 +447,9 @@ export async function navigateAndAwaitEnterprise(
   };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    page.on("request", onRequest);
-    page.on("requestfailed", onRequestFailed);
-    page.on("framenavigated", onFrameNavigated);
-    page.on("response", onResponse);
-    await navigate();
-    if (remaining.size > 0) {
+  const waitForMatched = async () => {
+    if (remaining.size === 0) return;
+    try {
       const timedOut = await Promise.race([
         allMatched.then(() => false),
         new Promise<boolean>((resolve) => {
@@ -456,6 +464,21 @@ export async function navigateAndAwaitEnterprise(
           `Timed out after ${timeoutMs}ms waiting for post-commit enterprise responses: ${missing}`,
         );
       }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    page.on("request", onRequest);
+    page.on("requestfailed", onRequestFailed);
+    page.on("framenavigated", onFrameNavigated);
+    page.on("response", onResponse);
+    await navigate();
+    if (waitForReady) {
+      await Promise.all([waitForMatched(), waitForReady()]);
+      await settleObservedRequests();
+    } else {
+      await waitForMatched();
     }
   } finally {
     clearTimeout(timer);
@@ -473,11 +496,23 @@ export async function runAndAwaitResponse(
   {
     count = 1,
     description = "matching response",
+    settleObservedRequests,
     timeoutMs = 15_000,
-  }: { count?: number; description?: string; timeoutMs?: number } = {},
+    waitForReady,
+  }: {
+    count?: number;
+    description?: string;
+    settleObservedRequests?: () => Promise<void>;
+    timeoutMs?: number;
+    waitForReady?: () => Promise<void>;
+  } = {},
 ): Promise<Response[]> {
   if (count <= 0) {
     await action();
+    if (waitForReady) {
+      await waitForReady();
+      await settleObservedRequests?.();
+    }
     return [];
   }
   const matched: Response[] = [];
@@ -496,20 +531,34 @@ export async function runAndAwaitResponse(
     if (matched.length === count) resolveMatched(matched);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const waitForMatched = async (): Promise<Response[]> => {
+    if (matched.length >= count) return matched;
+    try {
+      const result = await Promise.race([
+        matchedPromise,
+        new Promise<typeof TIMED_OUT>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs, TIMED_OUT);
+        }),
+      ]);
+      if (result === TIMED_OUT) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for ${description} (${matched.length}/${count})`,
+        );
+      }
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   try {
     page.on("response", onResponse);
     await action();
-    if (matched.length >= count) return matched;
-    const result = await Promise.race([
-      matchedPromise,
-      new Promise<typeof TIMED_OUT>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs, TIMED_OUT);
-      }),
-    ]);
-    if (result === TIMED_OUT) {
-      throw new Error(
-        `Timed out after ${timeoutMs}ms waiting for ${description} (${matched.length}/${count})`,
-      );
+    let result: Response[];
+    if (waitForReady) {
+      [result] = await Promise.all([waitForMatched(), waitForReady()]);
+      await settleObservedRequests?.();
+    } else {
+      result = await waitForMatched();
     }
     return result;
   } finally {

@@ -13,6 +13,7 @@ import {
   navigateAndAwaitEnterprise,
   runAndAwaitResponse,
   runWithModelErrorObservation,
+  waitForComposerPrivacyShield,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -1201,7 +1202,8 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           new URL(page.url()).hostname,
         );
         // Seeded chat room landing mounts both AirgapProvider (local hosts) and
-        // lazy ComposerPrivacyShield (all hosts), each issuing security-policy.
+        // lazy ComposerPrivacyShield (all hosts); wait for composer readiness
+        // too so two Airgap polls cannot satisfy the wait before it mounts.
         await runAndAwaitResponse(
           page,
           (response) =>
@@ -1217,6 +1219,8 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           {
             count: isLocalOrigin ? 2 : 1,
             description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
+            settleObservedRequests,
+            waitForReady: () => waitForComposerPrivacyShield(page),
           },
         );
 
@@ -1310,7 +1314,11 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           page,
           tenantId,
           url(directRoomPath),
-          { requirePolicy: true, settleObservedRequests },
+          {
+            requirePolicy: true,
+            settleObservedRequests,
+            waitForReady: () => waitForComposerPrivacyShield(page),
+          },
           () => page.goto(url(directRoomPath)),
         );
 

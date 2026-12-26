@@ -10,6 +10,7 @@ import {
   navigateAndAwaitEnterprise,
   runAndAwaitResponse,
   runWithModelErrorObservation,
+  waitForComposerPrivacyShield,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -51,7 +52,11 @@ interface LocalComputerRecord {
   status: string;
 }
 
-async function signIn(page: Page, tenantId: string) {
+async function signIn(
+  page: Page,
+  tenantId: string,
+  settleObservedRequests: () => Promise<void>,
+) {
   await blockExternalFonts(page);
   await page.goto("/login");
   await page.getByLabel("Email").fill("alice@example.com");
@@ -60,7 +65,8 @@ async function signIn(page: Page, tenantId: string) {
     new URL(page.url()).hostname,
   );
   // Seeded chat room landing mounts both AirgapProvider (local hosts) and
-  // lazy ComposerPrivacyShield (all hosts), each issuing security-policy.
+  // lazy ComposerPrivacyShield (all hosts); wait for composer readiness too
+  // so two Airgap polls cannot satisfy the wait before the composer mounts.
   await runAndAwaitResponse(
     page,
     (response) =>
@@ -74,6 +80,8 @@ async function signIn(page: Page, tenantId: string) {
     {
       count: isLocalOrigin ? 2 : 1,
       description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
+      settleObservedRequests,
+      waitForReady: () => waitForComposerPrivacyShield(page),
     },
   );
 }
@@ -165,7 +173,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
     async ({ addCleanup, settleObservedRequests }) => {
       await harness.connectOwnerComputer();
       await installComputerProbes(page, tenantId);
-      await signIn(page, tenantId);
+      await signIn(page, tenantId, settleObservedRequests);
 
       const agentsResponse = await page.request.get(
         `/v0/tenants/${tenantId}/agents?limit=200`,
@@ -370,7 +378,11 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
           page,
           tenantId,
           directRoomPath,
-          { requirePolicy: true, settleObservedRequests },
+          {
+            requirePolicy: true,
+            settleObservedRequests,
+            waitForReady: () => waitForComposerPrivacyShield(page),
+          },
           () => page.goto(directRoomPath),
         );
         await expect(

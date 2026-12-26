@@ -356,25 +356,37 @@ describe("observeModelErrors (strictly passive observer)", () => {
   });
 
   it("fails promptly with body_timeout when response.text() stalls on an unexpected 500", async () => {
-    const h = createFakePage();
-    const check = observeModelErrors(h.page, {
-      bodyReadTimeoutMs: 40,
-      settleTimeoutMs: 500,
-    });
-    let rejectLate!: (err: Error) => void;
-    const stalledBody = new Promise<string>((_resolve, reject) => {
-      rejectLate = reject;
-    });
-    const req = makeRequest("http://127.0.0.1:3008/v0/rooms/room_1");
-    h.emitResponse(makeResponse(req, 500, () => stalledBody));
+    vi.useFakeTimers();
+    try {
+      const h = createFakePage();
+      const check = observeModelErrors(h.page, {
+        bodyReadTimeoutMs: 40,
+        settleTimeoutMs: 500,
+      });
+      let rejectLate!: (err: Error) => void;
+      const stalledBody = new Promise<string>((_resolve, reject) => {
+        rejectLate = reject;
+      });
+      const req = makeRequest("http://127.0.0.1:3008/v0/rooms/room_1");
+      h.emitResponse(makeResponse(req, 500, () => stalledBody));
 
-    const startedAt = Date.now();
-    await expect(check()).rejects.toThrow(/HTTP_500:body_timeout/);
-    expect(Date.now() - startedAt).toBeLessThan(400);
+      let caught: unknown;
+      const checkPromise = check().catch((error) => {
+        caught = error;
+      });
+      await vi.advanceTimersByTimeAsync(39);
+      expect(caught).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await checkPromise;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toMatch(/HTTP_500:body_timeout/);
 
-    // Late rejection after timeout must not cause an unhandled rejection.
-    rejectLate(new Error("late body abort"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+      // Late rejection after timeout must not cause an unhandled rejection.
+      rejectLate(new Error("late body abort"));
+      await vi.advanceTimersByTimeAsync(10);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("settleObservedRequests waits for both in-flight requests and slow body reads, and times out cleanly", async () => {
@@ -1133,6 +1145,84 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     expect(h.activeListenerCount()).toBe(0);
     expect(h.offCalls).toHaveLength(h.onCalls.length);
   });
+
+  it("does not return early when two Airgap polls arrive before waitForReady (composer mount) and drains the composer's 3rd GET", async () => {
+    const startUrl = "http://127.0.0.1:3008/t/tenant_acme/rooms";
+    const roomUrl = "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat";
+    const h = createFakePage({ initialUrl: startUrl });
+    const check = observeModelErrors(h.page, { settleTimeoutMs: 1_000 });
+    const listenerBaseline = h.activeListenerCount();
+
+    let markComposerReady!: () => void;
+    const composerReady = new Promise<void>((resolve) => {
+      markComposerReady = resolve;
+    });
+
+    let done = false;
+    const navPromise = navigateAndAwaitEnterprise(
+      h.page,
+      "tenant_acme",
+      roomUrl,
+      {
+        requirePolicy: true,
+        settleObservedRequests: check.settleObservedRequests,
+        timeoutMs: 1_000,
+        waitForReady: () => composerReady,
+      },
+      async () => undefined,
+    ).then(() => {
+      done = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const navReq = makeRequest(roomUrl, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq);
+    h.emitFrameNavigated(roomUrl);
+
+    // Two Airgap polls arrive BEFORE composer mounts -> count=2 is satisfied,
+    // but waitForReady keeps navigateAndAwaitEnterprise pending.
+    for (let i = 0; i < 2; i++) {
+      const airgapReq = makeRequest(SECURITY_POLICY_URL);
+      h.emitRequest(airgapReq);
+      h.emitResponse(
+        makeResponse(airgapReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+      );
+      h.emitRequestFinished(airgapReq);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // Composer finally mounts: dispatches its 3rd security-policy GET (still in-flight)
+    // and attaches [data-composer-privacy-shield-trigger].
+    const composerReq = makeRequest(SECURITY_POLICY_URL);
+    let resolveComposerBody!: (body: string) => void;
+    const composerBody = new Promise<string>((resolve) => {
+      resolveComposerBody = resolve;
+    });
+    h.emitRequest(composerReq);
+    markComposerReady();
+
+    // Still pending because composer's 3rd GET has not finished + read body yet.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    h.emitResponse(makeResponse(composerReq, 404, () => composerBody));
+    h.emitRequestFinished(composerReq);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    resolveComposerBody(jsonError("ENTERPRISE_MODE_DISABLED"));
+    await navPromise;
+    expect(done).toBe(true);
+    // All navigateAndAwaitEnterprise listeners removed (only observeModelErrors remains).
+    expect(h.activeListenerCount()).toBe(listenerBaseline);
+    await check();
+    expect(h.activeListenerCount()).toBe(0);
+  });
 });
 
 describe("runAndAwaitResponse (cancellable response wait)", () => {
@@ -1223,5 +1313,60 @@ describe("runAndAwaitResponse (cancellable response wait)", () => {
     ).rejects.toThrow(/click failed/);
     expect(hThrow.activeListenerCount()).toBe(0);
     expect(hThrow.offCalls).toHaveLength(hThrow.onCalls.length);
+
+    // 5. Does not return early when two Airgap polls arrive before waitForReady and drains composer's 3rd GET.
+    const hAirgap = createFakePage();
+    const obs = observeModelErrors(hAirgap.page, { settleTimeoutMs: 1_000 });
+    const baseListeners = hAirgap.activeListenerCount();
+    let resolveReady!: () => void;
+    const readyGate = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    let airgapDone = false;
+    const airgapPromise = runAndAwaitResponse(
+      hAirgap.page,
+      (res) =>
+        res.request().method() === "GET" &&
+        new URL(res.url()).pathname ===
+          "/v0/tenants/tenant_acme/enterprise/security-policy",
+      async () => {
+        for (let i = 0; i < 2; i++) {
+          const r = makeRequest(SECURITY_POLICY_URL);
+          hAirgap.emitRequest(r);
+          hAirgap.emitResponse(
+            makeResponse(r, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+          );
+          hAirgap.emitRequestFinished(r);
+        }
+      },
+      {
+        count: 2,
+        description: "security-policy",
+        settleObservedRequests: obs.settleObservedRequests,
+        timeoutMs: 1_000,
+        waitForReady: () => readyGate,
+      },
+    ).then(() => {
+      airgapDone = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(airgapDone).toBe(false);
+
+    const composerReq = makeRequest(SECURITY_POLICY_URL);
+    hAirgap.emitRequest(composerReq);
+    resolveReady();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(airgapDone).toBe(false);
+
+    hAirgap.emitResponse(
+      makeResponse(composerReq, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    hAirgap.emitRequestFinished(composerReq);
+    await airgapPromise;
+    expect(airgapDone).toBe(true);
+    expect(hAirgap.activeListenerCount()).toBe(baseListeners);
+    await obs();
+    expect(hAirgap.activeListenerCount()).toBe(0);
   });
 });
