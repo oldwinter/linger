@@ -195,14 +195,20 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
     const patchedAgent = (await patchResponse.json()) as TenantAgentRecord;
     const patchedRevision = patchedAgent.configuration_revision;
     addCleanup("restoreAgentRuntime", async () => {
-      await page.request
-        .patch(`/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`, {
+      const restoreResponse = await page.request.patch(
+        `/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`,
+        {
           data: {
             expected_configuration_revision: patchedRevision,
             runtime: originalRuntime,
           },
-        })
-        .catch(() => undefined);
+        },
+      );
+      if (!restoreResponse.ok()) {
+        throw new Error(
+          `restoreAgentRuntime failed with HTTP ${restoreResponse.status()}: ${await restoreResponse.text()}`,
+        );
+      }
     });
     expect(patchedAgent.runtime.reasoning_effort).toBe("xhigh");
 
