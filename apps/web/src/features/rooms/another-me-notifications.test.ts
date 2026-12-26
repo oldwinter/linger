@@ -10,13 +10,19 @@ import {
   vi,
 } from "vitest";
 
-import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubNeedsYouInbox,
+  TeamHubRoomListItem,
+  TeamHubSideChatSummary,
+} from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { writeQuietUntil } from "./another-me-quiet";
 import {
   anotherMeNotice,
+  anotherMeSideChatMessages,
+  anotherMeSideChatNotices,
   useAnotherMeNotifications,
 } from "./another-me-notifications";
 import { cardPromptsMessages } from "./cards/card-prompts.messages";
@@ -240,5 +246,130 @@ describe("useAnotherMeNotifications", () => {
     expect(focus).toHaveBeenCalledOnce();
     expect(open).toHaveBeenCalledWith("room_1");
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
+
+  it("enforces quiet default, opt-in, approval bypass, and unknown fail-open for Another Me side chats", () => {
+    const makeSideChat = (
+      id: string,
+      messageId: string,
+      origin?: TeamHubSideChatSummary["subsession_origin"],
+    ): TeamHubSideChatSummary => ({
+      created_at: "2026-12-26T08:00:00Z",
+      id,
+      latest_message: {
+        author: agent,
+        created_at: "2026-12-26T09:00:00Z",
+        id: messageId,
+        raw_message: `Update from ${id}`,
+        room_seq: 2,
+      },
+      run_state: "idle",
+      side_chat_of_room_id: "room_1",
+      ...(origin ? { subsession_origin: origin } : {}),
+      tenant_id: "tenant_1",
+      title: `Side ${id}`,
+      unread_message_count: 1,
+      updated_at: "2026-12-26T09:00:00Z",
+    });
+
+    const baseline = [
+      makeSideChat("sc_agent", "m1", "agent_spawned"),
+      makeSideChat("sc_human", "m2", "user_initiated"),
+      makeSideChat("sc_unknown", "m3"),
+    ];
+    const seen = anotherMeSideChatMessages(baseline);
+    const updated = [
+      makeSideChat("sc_agent", "m4", "agent_spawned"),
+      makeSideChat("sc_human", "m5", "user_initiated"),
+      makeSideChat("sc_unknown", "m6"),
+    ];
+
+    // Default OFF: agent_spawned ordinary completion is silenced; user_initiated & unknown notify.
+    expect(
+      anotherMeSideChatNotices(updated, "room_1", undefined, seen, {
+        subsessionCompletionNotifications: false,
+      }).map((item) => item.roomId),
+    ).toEqual(["sc_human", "sc_unknown"]);
+
+    // Opt-in ON: agent_spawned completion resumes notifying.
+    expect(
+      anotherMeSideChatNotices(updated, "room_1", undefined, seen, {
+        subsessionCompletionNotifications: true,
+      }).map((item) => item.roomId),
+    ).toEqual(["sc_agent", "sc_human", "sc_unknown"]);
+
+    // Default OFF + pending approval in sc_agent: approval ALWAYS penetrates.
+    const approvalInbox: TeamHubNeedsYouInbox = {
+      counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+      decisions: [
+        {
+          card: {
+            card_type: "personal_notice",
+            decision_id: "dec_sc_1",
+            decision_owner: human,
+            intent: "decision_requested",
+            kind: "connector_write",
+            requester: agent,
+            status: "pending",
+            title: "Approve deploy",
+            version: 1,
+          },
+          created_at: "2026-12-26T09:00:00Z",
+          decision_id: "dec_sc_1",
+          message_id: "m4",
+          room_id: "sc_agent",
+          room_kind: "direct",
+          room_member_decision_allowed: false,
+          room_name: "Side sc_agent",
+          snoozed: false,
+        },
+      ],
+      due_tracking_items: [],
+      generated_at: "2026-12-26T09:01:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    };
+    expect(
+      anotherMeSideChatNotices(updated, "room_1", undefined, seen, {
+        needsYouInbox: approvalInbox,
+        subsessionCompletionNotifications: false,
+      }).map((item) => item.roomId),
+    ).toEqual(["sc_agent", "sc_human", "sc_unknown"]);
+
+    // Hook integration: emits OS notifications for allowed side chats and opens them on click.
+    const open = vi.fn();
+    const { rerender } = renderHook(
+      (props: {
+        sideChats: TeamHubSideChatSummary[];
+        subsessionCompletionNotifications: boolean;
+      }) =>
+        useAnotherMeNotifications({
+          agentActorId: agent.id,
+          open,
+          roomId: "room_1",
+          rooms: [room({ id: "msg_1", raw_message: "hi" })],
+          sideChats: props.sideChats,
+          subsessionCompletionNotifications:
+            props.subsessionCompletionNotifications,
+        }),
+      {
+        initialProps: {
+          sideChats: baseline,
+          subsessionCompletionNotifications: false,
+        },
+      },
+    );
+    expect(FakeNotification.shown).toEqual([]);
+
+    rerender({
+      sideChats: updated,
+      subsessionCompletionNotifications: false,
+    });
+    expect(FakeNotification.shown.map((n) => n.title)).toEqual([
+      "Side sc_human",
+      "Side sc_unknown",
+    ]);
+    act(() => FakeNotification.shown[0]?.onclick?.());
+    expect(open).toHaveBeenCalledWith("sc_human");
   });
 });

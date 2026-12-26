@@ -14987,6 +14987,27 @@ func (e StudioLighting) Valid() bool {
 	}
 }
 
+// Defines values for SubsessionOrigin.
+const (
+	SubsessionOriginAgentSpawned  SubsessionOrigin = "agent_spawned"
+	SubsessionOriginUnknown       SubsessionOrigin = "unknown"
+	SubsessionOriginUserInitiated SubsessionOrigin = "user_initiated"
+)
+
+// Valid indicates whether the value is a known member of the SubsessionOrigin enum.
+func (e SubsessionOrigin) Valid() bool {
+	switch e {
+	case SubsessionOriginAgentSpawned:
+		return true
+	case SubsessionOriginUnknown:
+		return true
+	case SubsessionOriginUserInitiated:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SystemModelReasoningEffort.
 const (
 	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
@@ -16345,19 +16366,19 @@ func (e UnifiedDocumentStatus) Valid() bool {
 
 // Defines values for UrlPreviewFramingFraming.
 const (
-	UrlPreviewFramingFramingAllowed UrlPreviewFramingFraming = "allowed"
-	UrlPreviewFramingFramingRefused UrlPreviewFramingFraming = "refused"
-	UrlPreviewFramingFramingUnknown UrlPreviewFramingFraming = "unknown"
+	Allowed UrlPreviewFramingFraming = "allowed"
+	Refused UrlPreviewFramingFraming = "refused"
+	Unknown UrlPreviewFramingFraming = "unknown"
 )
 
 // Valid indicates whether the value is a known member of the UrlPreviewFramingFraming enum.
 func (e UrlPreviewFramingFraming) Valid() bool {
 	switch e {
-	case UrlPreviewFramingFramingAllowed:
+	case Allowed:
 		return true
-	case UrlPreviewFramingFramingRefused:
+	case Refused:
 		return true
-	case UrlPreviewFramingFramingUnknown:
+	case Unknown:
 		return true
 	default:
 		return false
@@ -18486,6 +18507,18 @@ type Account struct {
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
+}
+
+// AccountNotificationPreferences defines model for AccountNotificationPreferences.
+type AccountNotificationPreferences struct {
+	// SubsessionCompletionNotifications When false (default), ordinary completion and failure notices for agent-spawned background sub-sessions stay quiet so the main conversation reports back; approvals, Needs You decisions, and question cards always notify immediately across every channel.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
+}
+
+// AccountNotificationPreferencesUpdateRequest defines model for AccountNotificationPreferencesUpdateRequest.
+type AccountNotificationPreferencesUpdateRequest struct {
+	// SubsessionCompletionNotifications Whether ordinary completion and failure notices from agent-spawned background sub-sessions should trigger user notifications.
+	SubsessionCompletionNotifications bool `json:"subsession_completion_notifications"`
 }
 
 // AccountProfile defines model for AccountProfile.
@@ -36033,6 +36066,9 @@ type SideChatSummary struct {
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
 
+	// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+	SubsessionOrigin *SubsessionOrigin `json:"subsession_origin,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId           Id     `json:"tenant_id"`
 	Title              string `json:"title"`
@@ -36360,6 +36396,9 @@ type SubmitTeamBotKnowledgeContributionRequest struct {
 	Tags            *[]string `json:"tags,omitempty"`
 	Title           string    `json:"title"`
 }
+
+// SubsessionOrigin Structured provenance of a Side Chat or background sub-session. agent_spawned indicates creation by an Agent; user_initiated indicates creation by a Human; unknown fails open so alerts are never dropped.
+type SubsessionOrigin string
 
 // SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
 type SystemModelReasoningEffort string
@@ -42001,6 +42040,9 @@ type ChangeEmailJSONRequestBody = EmailChangeRequest
 
 // SetAccountGenerationLanguageJSONRequestBody defines body for SetAccountGenerationLanguage for application/json ContentType.
 type SetAccountGenerationLanguageJSONRequestBody = GenerationLanguageRequest
+
+// PutAccountNotificationPreferencesJSONRequestBody defines body for PutAccountNotificationPreferences for application/json ContentType.
+type PutAccountNotificationPreferencesJSONRequestBody = AccountNotificationPreferencesUpdateRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = PasswordChangeRequest
