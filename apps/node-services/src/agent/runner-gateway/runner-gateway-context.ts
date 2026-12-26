@@ -352,7 +352,11 @@ export interface ConnectedRunner {
   postWelcomeDshSyncTimer?: ReturnType<typeof setTimeout>;
   /** True while the Daemon completes deferred startup Runtime diagnostics. */
   awaitingInitialRuntimeDiagnosticsSync?: boolean;
+  initialRuntimeDiagnosticsPendingSeenTrue?: boolean;
   initialRuntimeDiagnosticsSyncTimer?: ReturnType<typeof setTimeout>;
+  initialRuntimeDiagnosticsWaiters?: Set<() => void>;
+  pendingPlacementRefresh?: boolean;
+  pendingPlacementSnapshots?: NonNullable<RunnerHello["agent_runners"]>;
   deferredDshReconcileOperations?: Set<string>;
   readonly retiredOperationPreparations: Map<
     string,

@@ -111,20 +111,26 @@ export class AgentRunnerLifecycle {
       if (!connection?.connected) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
-      await this.#leaveOtherComputers(options.agentId, computerId);
+      await this.owners
+        .connections()
+        .awaitInitialRuntimeDiagnostics(computerId, options.signal);
       options.signal?.throwIfAborted();
-      let timeoutMs = this.context.agentRunnerReadyTimeoutMs;
+      if (
+        !connection.connected ||
+        this.owners.connections().getConnection(computerId) !== connection
+      ) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
+      const timeoutMs = this.context.agentRunnerReadyTimeoutMs;
       if (connection.agentRunnerHandshake) {
         // Never bind to the previous connection's record while welcome is in flight.
-        const started = performance.now();
+        // The readiness budget starts after handshake and diagnostics synchronization.
         await waitForHandshake(
           connection.agentRunnerHandshake,
           timeoutMs,
           options.signal,
         );
         options.signal?.throwIfAborted();
-        timeoutMs -= performance.now() - started;
-        if (timeoutMs <= 0) throw new LocalAgentRunnerReadinessError();
       }
       if (
         !connection.connected ||
@@ -139,6 +145,8 @@ export class AgentRunnerLifecycle {
           options.modelId,
           options.reasoningEffort,
         );
+      await this.#leaveOtherComputers(options.agentId, computerId);
+      options.signal?.throwIfAborted();
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -275,6 +283,17 @@ export class AgentRunnerLifecycle {
     computerId: string,
     reportedSnapshots?: readonly AgentRunnerSnapshot[],
   ): Promise<void> {
+    const connection = this.owners.connections().getConnection(computerId);
+    if (
+      connection?.awaitingInitialRuntimeDiagnosticsSync ||
+      connection?.awaitingPostWelcomeDshSync
+    ) {
+      connection.pendingPlacementRefresh = true;
+      if (reportedSnapshots !== undefined) {
+        connection.pendingPlacementSnapshots = [...reportedSnapshots];
+      }
+      return;
+    }
     const reportedByKey = new Map<string, AgentRunnerSnapshot>(
       (reportedSnapshots ?? []).map((snapshot) => [
         agentRunnerKey({

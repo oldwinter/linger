@@ -147,7 +147,6 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 		return transport.Hello{}, 0, err
 	}
 	runtimes, runtimeDiagnostics, runtimeObservations, snapshotRev := d.runtimeInventoryWithRevision()
-	runtimeDiagnosticsPending := d.initialRuntimeDiagnosticsPending(runtimeDiagnostics)
 	// runner.hello is sent before runner.welcome reveals service_features, so
 	// welcome-gated fields (non-legacy reasoning efforts, available_version,
 	// explicit model concurrency, runtime identity/override diagnostics,
@@ -172,20 +171,19 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	helloActiveOperations := filterGatewayActiveOperations(activeOperations, false)
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
-		ProtocolVersion:           d.protocolVersion,
-		RunnerID:                  d.computerID,
-		ConnectionNonce:           nonce,
-		Identity:                  deviceIdentity,
-		SentAt:                    time.Now().UTC(),
-		DisplayName:               d.displayName,
-		Runtimes:                  helloRuntimes,
-		RuntimeDiagnostics:        helloDiagnostics,
-		RuntimeDiagnosticsPending: runtimeDiagnosticsPending,
-		WorkspaceGrants:           append(json.RawMessage(nil), d.workspaceGrants...),
-		Capabilities:              d.capabilities(),
-		Registrations:             registrations,
-		AgentRunners:              helloAgentRunners,
-		ActiveOperations:          helloActiveOperations,
+		ProtocolVersion:    d.protocolVersion,
+		RunnerID:           d.computerID,
+		ConnectionNonce:    nonce,
+		Identity:           deviceIdentity,
+		SentAt:             time.Now().UTC(),
+		DisplayName:        d.displayName,
+		Runtimes:           helloRuntimes,
+		RuntimeDiagnostics: helloDiagnostics,
+		WorkspaceGrants:    append(json.RawMessage(nil), d.workspaceGrants...),
+		Capabilities:       d.capabilities(),
+		Registrations:      registrations,
+		AgentRunners:       helloAgentRunners,
+		ActiveOperations:   helloActiveOperations,
 	}
 	hello.Signature, err = deviceIdentity.Sign(transport.IdentityProofPayload(hello))
 	if err != nil {
@@ -604,6 +602,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.runtimeCommands.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeCommands))
 	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
 	d.cliTools.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCLITools))
+	d.reportRuntimeDiagnosticsPending.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeDiagnosticsPending))
 	d.dshExtensions.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHExtensions))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
@@ -714,6 +713,15 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false, true)
 }
 
+// CompleteStartupBackfill marks the startup discovery backfill complete and
+// republishes the current inventory so a negotiated diagnostics barrier is
+// released even when the visible catalog did not change.
+func (d *Daemon) CompleteStartupBackfill(ctx context.Context) error {
+	d.startupBackfillPending.Store(false)
+	runtimes, diagnostics, observations, _ := d.runtimeInventoryWithRevision()
+	return d.UpdateRuntimeInventory(ctx, runtimes, diagnostics, observations)
+}
+
 // UpdateRuntimeInventoryWithAntigravityIdentity updates the Daemon's runtime
 // inventory along with the strictly local-only effective Antigravity account
 // key hash (never serialized on the wire or logged) so ready-to-ready wrapper
@@ -779,7 +787,9 @@ func (d *Daemon) updateRuntimeInventory(
 	d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 	revision := d.diagnosticsRevision
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
-	runtimeDiagnosticsPending := d.initialRuntimeDiagnosticsPending(d.runtimeDiagnostics)
+	rawDiagnostics := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	pendingBackfill := d.startupBackfillPending.Load()
+	reportPending := d.reportRuntimeDiagnosticsPending.Load()
 	d.inventoryMu.Unlock()
 
 	if reconcileAction.reason != "" {
@@ -792,6 +802,9 @@ func (d *Daemon) updateRuntimeInventory(
 		return nil
 	}
 	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load(), d.dshRuntime.Load(), d.runtimeCommands.Load())
+	if len(payload) == 0 && reportPending && len(rawDiagnostics) > 0 {
+		payload = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(rawDiagnostics))
+	}
 	if len(payload) == 0 {
 		// RuntimeDiagnostics requires minItems: 1 on the wire; when only
 		// unsupported runtimes (such as dsh before dsh_runtime negotiation)
@@ -807,7 +820,9 @@ func (d *Daemon) updateRuntimeInventory(
 	if d.cliTools.Load() {
 		ev.CLIToolsSupported = new(true)
 	}
-	ev.RuntimeDiagnosticsPending = &runtimeDiagnosticsPending
+	if reportPending {
+		ev.RuntimeDiagnosticsPending = &pendingBackfill
+	}
 	if d.dshExtensions.Load() {
 		supported := true
 		ev.DshExtensionsSupported = &supported
@@ -1343,6 +1358,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
+	pendingBackfill := d.startupBackfillPending.Load()
 	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false, false, false)
 	if len(helloFiltered) == 0 && len(d.runtimeDiagnostics) > 0 {
 		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
@@ -1359,9 +1375,13 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 			unlockedByWelcome ||
 			dshSyncNeeded ||
 			reportWindowsGitBash != nil)) ||
+		d.reportRuntimeDiagnosticsPending.Load() ||
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
 		reportByokDisplayName != nil
+	if len(postWelcomeDiag) == 0 && len(d.runtimeDiagnostics) > 0 {
+		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
+	}
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -1380,6 +1400,9 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		WindowsGitBash:  reportWindowsGitBash,
 		ByokDisplayName: reportByokDisplayName,
 		Payload:         payloadDiag,
+	}
+	if d.reportRuntimeDiagnosticsPending.Load() {
+		ev.RuntimeDiagnosticsPending = &pendingBackfill
 	}
 	if allowDSHRuntime {
 		ev.ActiveOperations = postWelcomeActiveOps
@@ -1726,6 +1749,7 @@ const serviceFeatureRuntimeCommands = "runtime_commands"
 // type in diagnostics, registrations, and usage payloads.
 const serviceFeatureDSHRuntime = "dsh_runtime"
 const serviceFeatureCLITools = "cli_tools"
+const serviceFeatureRuntimeDiagnosticsPending = "runtime_diagnostics_pending"
 const serviceFeatureDSHExtensions = "dsh_extensions"
 
 // serviceFeatureSystemTelemetryPinnedSource in runner.welcome's service_features

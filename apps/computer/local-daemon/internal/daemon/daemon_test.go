@@ -2541,6 +2541,26 @@ func TestTerminalPayloadFailureDetailOptIn(t *testing.T) {
 	}
 }
 
+func TestStartupBackfillPendingUsesExplicitDiscoveryState(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:             "computer-1",
+		ControlPlane:           fakeControlPlane{},
+		IdentityStore:          fakeStore{value: device},
+		OperationResolver:      fakeOperationResolver{},
+		StartupBackfillPending: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.startupBackfillPending.Load() {
+		t.Fatal("startup backfill should remain pending for a non-empty discovery backfill")
+	}
+}
+
 func TestDaemonFlushesRuntimeInventoryUpdatedBeforeWelcome(t *testing.T) {
 	initialDiag := json.RawMessage(`[{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-09-01T00:00:00Z"}]`)
 	backfillDiag := json.RawMessage(`[{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-09-01T00:00:05Z"},{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-09-01T00:00:00Z"}]`)
@@ -2616,29 +2636,6 @@ func TestDaemonFlushesRuntimeInventoryUpdatedBeforeWelcome(t *testing.T) {
 			close(release)
 			if err := <-done; !errors.Is(err, io.EOF) {
 				t.Fatalf("runConnection() error = %v", err)
-			}
-		})
-	}
-}
-
-func TestInitialRuntimeDiagnosticsPendingOnlyForConfiguredBackfill(t *testing.T) {
-	partial := json.RawMessage(`[{"type":"codex"}]`)
-	complete := json.RawMessage(`[{"type":"codex"},{"type":"pi"}]`)
-	for _, test := range []struct {
-		name    string
-		enabled []string
-		raw     json.RawMessage
-		want    bool
-	}{
-		{name: "partial configured scope", enabled: []string{"codex", "pi"}, raw: partial, want: true},
-		{name: "complete configured scope", enabled: []string{"codex", "pi"}, raw: complete, want: false},
-		{name: "single runtime", enabled: []string{"codex"}, raw: partial, want: false},
-		{name: "default scope", enabled: nil, raw: partial, want: false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			d := &Daemon{enabledRuntimes: test.enabled}
-			if got := d.initialRuntimeDiagnosticsPending(test.raw); got != test.want {
-				t.Fatalf("initialRuntimeDiagnosticsPending() = %v, want %v", got, test.want)
 			}
 		})
 	}

@@ -444,6 +444,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_diagnostics_pending",
       ],
     },
     ReasoningEffort: {
@@ -9141,11 +9142,6 @@ export const runnerGatewayEnvelopeSchema = {
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
         },
-        runtime_diagnostics_pending: {
-          description:
-            "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
-          type: "boolean",
-        },
         capabilities: {
           type: "array",
           uniqueItems: true,
@@ -9356,7 +9352,7 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics_pending: {
           description:
-            "Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.",
+            "Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.",
           type: "boolean",
         },
         windows_git_bash: {

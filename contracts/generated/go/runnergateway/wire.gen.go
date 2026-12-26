@@ -4330,24 +4330,23 @@ func (RunnerHelloDaemonIdentity) RequiredFields() []string {
 
 // RunnerHello mirrors the RunnerHello schema shape.
 type RunnerHello struct {
-	Type                      string                           `json:"type"`
-	ProtocolVersion           string                           `json:"protocol_version"`
-	DaemonVersion             string                           `json:"daemon_version"`
-	Platform                  string                           `json:"platform"`
-	RunnerID                  string                           `json:"runner_id"`
-	DisplayName               string                           `json:"display_name,omitempty"`
-	ConnectionNonce           string                           `json:"connection_nonce"`
-	DaemonIdentity            RunnerHelloDaemonIdentity        `json:"daemon_identity"`
-	RuntimeRegistrations      []RuntimeRegistrationObservation `json:"runtime_registrations"`
-	SentAt                    string                           `json:"sent_at"`
-	Capacity                  *uint64                          `json:"capacity,omitempty"`
-	Runtimes                  []string                         `json:"runtimes"`
-	RuntimeDiagnostics        []RuntimeDiagnostic              `json:"runtime_diagnostics"`
-	RuntimeDiagnosticsPending *bool                            `json:"runtime_diagnostics_pending,omitempty"`
-	Capabilities              []string                         `json:"capabilities"`
-	WorkspaceGrants           []WorkspaceGrant                 `json:"workspace_grants"`
-	AgentRunners              []json.RawMessage                `json:"agent_runners"`
-	ActiveOperations          []ActiveOperation                `json:"active_operations"`
+	Type                 string                           `json:"type"`
+	ProtocolVersion      string                           `json:"protocol_version"`
+	DaemonVersion        string                           `json:"daemon_version"`
+	Platform             string                           `json:"platform"`
+	RunnerID             string                           `json:"runner_id"`
+	DisplayName          string                           `json:"display_name,omitempty"`
+	ConnectionNonce      string                           `json:"connection_nonce"`
+	DaemonIdentity       RunnerHelloDaemonIdentity        `json:"daemon_identity"`
+	RuntimeRegistrations []RuntimeRegistrationObservation `json:"runtime_registrations"`
+	SentAt               string                           `json:"sent_at"`
+	Capacity             *uint64                          `json:"capacity,omitempty"`
+	Runtimes             []string                         `json:"runtimes"`
+	RuntimeDiagnostics   []RuntimeDiagnostic              `json:"runtime_diagnostics"`
+	Capabilities         []string                         `json:"capabilities"`
+	WorkspaceGrants      []WorkspaceGrant                 `json:"workspace_grants"`
+	AgentRunners         []json.RawMessage                `json:"agent_runners"`
+	ActiveOperations     []ActiveOperation                `json:"active_operations"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHello.

@@ -120,7 +120,8 @@ export type ServiceFeature =
   | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
-  | "system_telemetry_pinned_source";
+  | "system_telemetry_pinned_source"
+  | "runtime_diagnostics_pending";
 export type JsonValue =
   | null
   | boolean
@@ -2846,10 +2847,6 @@ export interface RunnerHello {
     | "dsh"
   )[];
   runtime_diagnostics: RuntimeDiagnostics;
-  /**
-   * Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.
-   */
-  runtime_diagnostics_pending?: boolean;
   capabilities: RunnerCapability[];
   workspace_grants: WorkspaceGrant[];
   agent_runners: AgentRunnerSnapshot[];
@@ -3120,7 +3117,7 @@ export interface RunnerRuntimeDiagnostics {
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
   /**
-   * Whether the Computer is still completing its first full Runtime diagnostics and model catalog discovery.
+   * Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.
    */
   runtime_diagnostics_pending?: boolean;
   /**

@@ -255,6 +255,7 @@ describe("Runner Gateway local models", () => {
     "dsh_extensions",
     "model_response_truncation",
     "system_telemetry_pinned_source",
+    "runtime_diagnostics_pending",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

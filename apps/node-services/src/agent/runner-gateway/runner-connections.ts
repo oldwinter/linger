@@ -53,6 +53,7 @@ import {
   FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
+  FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
@@ -231,6 +232,34 @@ export class RunnerConnections {
       ({ type }) => type === runtimeType,
     );
     return isRuntimeDiagnosticExecutionReady(diagnostic);
+  }
+
+  /** Waits for the negotiated first runtime diagnostics catalog to settle. */
+  async awaitInitialRuntimeDiagnostics(
+    computerId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const connection = this.#connections.get(computerId);
+    if (!connection?.awaitingInitialRuntimeDiagnosticsSync) return;
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const waiters = (connection.initialRuntimeDiagnosticsWaiters ??=
+        new Set());
+      const finish = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+        waiters.delete(wake);
+      };
+      const wake = (): void => {
+        finish();
+        resolve();
+      };
+      const onAbort = (): void => {
+        finish();
+        reject(signal?.reason);
+      };
+      waiters.add(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   /** Waits while a Computer that is expected to reconnect is not yet execution-ready. */
@@ -469,7 +498,14 @@ export class RunnerConnections {
         connection.awaitingPostWelcomeDshSync = true;
       }
       const needsInitialRuntimeDiagnosticsSync =
-        hello.runtime_diagnostics_pending === true;
+        hello.daemon_version !== "dev" &&
+        isComputerVersionAtLeast(
+          hello.daemon_version,
+          FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
+        ) &&
+        Boolean(
+          welcome.service_features?.includes("runtime_diagnostics_pending"),
+        );
       if (needsInitialRuntimeDiagnosticsSync) {
         connection.awaitingInitialRuntimeDiagnosticsSync = true;
       }
@@ -511,8 +547,6 @@ export class RunnerConnections {
           ) {
             return;
           }
-          connection.awaitingInitialRuntimeDiagnosticsSync = false;
-          delete connection.initialRuntimeDiagnosticsSyncTimer;
           logAgentEvent(
             "warn",
             "runner.connection.runtime_diagnostics_sync_timeout",
@@ -521,22 +555,21 @@ export class RunnerConnections {
               connectionEpoch: connection.connectionEpoch,
             },
           );
-          void this.owners
-            .lifecycle()
-            .refreshComputerPlacements(connection.runnerId)
-            .then(() => this.#finishAgentRunnerHandshake(connection))
-            .catch((error: unknown) => {
-              logAgentEvent(
-                "warn",
-                "runner.connection.runtime_diagnostics_sync_failed",
-                {
-                  computerId: connection.runnerId,
-                  connectionEpoch: connection.connectionEpoch,
-                  error,
-                },
-              );
-              this.disconnect(connection);
-            });
+          void this.#releaseInitialRuntimeDiagnosticsSync(
+            connection,
+            "timeout",
+          ).catch((error: unknown) => {
+            logAgentEvent(
+              "warn",
+              "runner.connection.runtime_diagnostics_sync_failed",
+              {
+                computerId: connection.runnerId,
+                connectionEpoch: connection.connectionEpoch,
+                error,
+              },
+            );
+            this.disconnect(connection);
+          });
         }, this.context.options.initialRuntimeDiagnosticsSyncTimeoutMs ?? INITIAL_RUNTIME_DIAGNOSTICS_SYNC_TIMEOUT_MS);
         timer.unref?.();
         connection.initialRuntimeDiagnosticsSyncTimer = timer;
@@ -933,6 +966,7 @@ export class RunnerConnections {
       connection.pendingDiagnosticsRefreshes =
         (connection.pendingDiagnosticsRefreshes ?? 0) + 1;
       const newlyReadyRuntimeTypes: LocalRuntimeType[] = [];
+      let releasedInitialRuntimeDiagnostics = false;
       try {
         // A selection probe can change only the reason for a health check.
         // Keep reporting it to TeamHub, but avoid issuing a registration
@@ -1041,14 +1075,20 @@ export class RunnerConnections {
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
         );
-        if (
-          connection.awaitingInitialRuntimeDiagnosticsSync &&
-          envelope.runtime_diagnostics_pending !== true
-        ) {
-          connection.awaitingInitialRuntimeDiagnosticsSync = false;
-          if (connection.initialRuntimeDiagnosticsSyncTimer) {
-            clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
-            delete connection.initialRuntimeDiagnosticsSyncTimer;
+        if (connection.awaitingInitialRuntimeDiagnosticsSync) {
+          if (envelope.runtime_diagnostics_pending === true) {
+            connection.initialRuntimeDiagnosticsPendingSeenTrue = true;
+          } else if (
+            envelope.runtime_diagnostics_pending === false ||
+            !connection.initialRuntimeDiagnosticsPendingSeenTrue
+          ) {
+            await this.#releaseInitialRuntimeDiagnosticsSync(
+              connection,
+              envelope.runtime_diagnostics_pending === false
+                ? "complete"
+                : "legacy",
+            );
+            releasedInitialRuntimeDiagnostics = true;
           }
         }
         if (connection.postWelcomeDshSyncTimer) {
@@ -1100,7 +1140,10 @@ export class RunnerConnections {
             ),
           });
         }
-        if (!connection.awaitingInitialRuntimeDiagnosticsSync) {
+        if (
+          !connection.awaitingInitialRuntimeDiagnosticsSync &&
+          !releasedInitialRuntimeDiagnostics
+        ) {
           await this.owners
             .lifecycle()
             .refreshComputerPlacements(
@@ -1118,6 +1161,12 @@ export class RunnerConnections {
             .completeDeferredDshReconciliation(
               connection,
               addedActiveOperations,
+            );
+          await this.owners
+            .lifecycle()
+            .refreshComputerPlacements(
+              connection.runnerId,
+              envelope.agent_runners,
             );
         } else if (addedActiveOperations.length > 0) {
           await this.owners
@@ -1759,6 +1808,36 @@ export class RunnerConnections {
     return model;
   }
 
+  async #releaseInitialRuntimeDiagnosticsSync(
+    connection: ConnectedRunner,
+    _reason: "complete" | "legacy" | "timeout",
+  ): Promise<void> {
+    if (!connection.awaitingInitialRuntimeDiagnosticsSync) return;
+    connection.awaitingInitialRuntimeDiagnosticsSync = false;
+    connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
+    if (connection.initialRuntimeDiagnosticsSyncTimer) {
+      clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
+      delete connection.initialRuntimeDiagnosticsSyncTimer;
+    }
+    for (const wake of [...(connection.initialRuntimeDiagnosticsWaiters ?? [])])
+      wake();
+    delete connection.initialRuntimeDiagnosticsWaiters;
+    if (
+      !connection.connected ||
+      this.#connections.get(connection.runnerId) !== connection
+    ) {
+      this.#finishAgentRunnerHandshake(connection);
+      return;
+    }
+    const snapshots = connection.pendingPlacementSnapshots;
+    connection.pendingPlacementRefresh = false;
+    delete connection.pendingPlacementSnapshots;
+    await this.owners
+      .lifecycle()
+      .refreshComputerPlacements(connection.runnerId, snapshots);
+    this.#finishAgentRunnerHandshake(connection);
+  }
+
   #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
     if (connection.awaitingInitialRuntimeDiagnosticsSync) return;
     const waiters = connection.agentRunnerHandshake;
@@ -1779,6 +1858,12 @@ export class RunnerConnections {
       delete connection.initialRuntimeDiagnosticsSyncTimer;
     }
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
+    connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
+    for (const wake of [...(connection.initialRuntimeDiagnosticsWaiters ?? [])])
+      wake();
+    delete connection.initialRuntimeDiagnosticsWaiters;
+    delete connection.pendingPlacementSnapshots;
+    connection.pendingPlacementRefresh = false;
     this.#finishAgentRunnerHandshake(connection);
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);

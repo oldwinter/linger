@@ -42,8 +42,10 @@ type RuntimeMonitorOptions struct {
 	// OnAntigravityCredentialsChanged observes local credential fingerprint changes.
 	OnAntigravityCredentialsChanged func()
 	OnChanged                       func(DiscoveryResult) error
-	OnError                         func(error)
-	Discover                        func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
+	// OnBackfillComplete runs once after startup backfill probing finishes.
+	OnBackfillComplete func()
+	OnError            func(error)
+	Discover           func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
 	// TerminalEnvironment caches the login-shell PATH across full discovery
 	// ticks when Discover is nil. When nil, the monitor creates its own cache.
 	TerminalEnvironment *TerminalEnvironmentCache
@@ -299,6 +301,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				antigravityTracker.recordBackfill(backfillFresh, merged.Diagnostics)
 				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
+				if options.OnBackfillComplete != nil {
+					options.OnBackfillComplete()
+				}
 				if err := options.OnChanged(shaped); err != nil {
 					antigravityTracker.recordPublishOutcome(backfillFresh, err)
 					if options.OnError != nil {

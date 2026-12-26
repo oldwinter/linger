@@ -67,7 +67,7 @@ const hello = (
   type: "runner.hello",
   platform: "darwin",
   protocol_version: "2",
-  daemon_version: "dev",
+  daemon_version: "0.98.0",
   ...currentRunnerIdentity(),
   capabilities: [...CURRENT_RUNNER_CAPABILITIES],
   runner_id: "computer-local",
@@ -119,7 +119,7 @@ const localRequirement = (
   agentId: string,
   overrides: Partial<{
     computerId: string;
-    runtimeType: "codex" | "claude";
+    runtimeType: "codex" | "claude" | "antigravity";
     assignmentRevision: number;
   }> = {},
 ) => ({
@@ -387,22 +387,33 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
 
   it("holds placements during the initial diagnostics backfill and resumes queued readiness", async () => {
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
-    placeAgent(gateway, placement());
+    placeAgent(gateway, placement({ runtime: { type: "antigravity" } }));
     const peer = new RecordingPeer();
     const connection = await gateway.acceptConnection(
       principal(),
       {
         ...hello(),
+        daemon_version: "0.99.0",
         runtimes: ["codex"],
         runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
-        runtime_diagnostics_pending: true,
       },
       peer,
     );
 
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:01.000Z",
+      revision: 1,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      runtime_diagnostics_pending: true,
+    });
     let settled = false;
     const readiness = gateway
-      .ensureReadyLocalAgentRunner(localRequirement("agent-reviewer"))
+      .ensureReadyLocalAgentRunner(
+        localRequirement("agent-reviewer", { runtimeType: "antigravity" }),
+      )
       .finally(() => {
         settled = true;
       });
@@ -419,7 +430,7 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       sent_at: "2026-07-30T00:00:05.000Z",
       revision: 2,
       runtime_diagnostics: runtimeDiagnostics({
-        ready: ["codex", "claude"],
+        ready: ["codex", "antigravity"],
       }),
       runtime_diagnostics_pending: false,
     });
