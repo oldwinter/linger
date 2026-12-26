@@ -1,6 +1,7 @@
 import { ArrowUpRight01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { firstUnicodeChar } from "@/lib/unicode-slice";
 import {
@@ -16,6 +17,8 @@ import {
   type WrappedSummary,
 } from "./wrapped-model";
 import { SHADER_PRESETS } from "./wrapped-shaders";
+import type { WrappedStyleId } from "./wrapped-storage";
+import { WrappedStyleSwitcher } from "./wrapped-style-switcher";
 import {
   AfterHoursKeycapsVisual,
   AgentBokehOrbit,
@@ -141,7 +144,7 @@ function KineticWord({
   readonly startIndex: number;
 }) {
   return (
-    <span className={className}>
+    <span aria-hidden="true" className={className}>
       {Array.from(text).map((ch, idx) => (
         <span
           className="lxw-intro-char"
@@ -173,6 +176,8 @@ export function IntroStage({
   onSelectYear,
   onEnableSample,
   onStart,
+  styleId,
+  onSelectStyle,
 }: {
   readonly active: boolean;
   readonly period: WrappedPeriod;
@@ -187,6 +192,8 @@ export function IntroStage({
   readonly onSelectYear: (year: number) => void;
   readonly onEnableSample: () => void;
   readonly onStart: () => void;
+  readonly styleId?: WrappedStyleId;
+  readonly onSelectStyle?: (next: WrappedStyleId) => void;
 }) {
   const t = useT();
   const topA = t(m.introTitleTopA);
@@ -204,8 +211,10 @@ export function IntroStage({
   return (
     <section
       aria-label={t(m.introAria)}
+      aria-hidden={!active}
       className={`lxw-stage lxw-stage-intro ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-intro"
+      inert={!active}
     >
       <FlutedCanvas
         active={active}
@@ -219,7 +228,11 @@ export function IntroStage({
           <span>{t(m.brandName)}</span>
         </div>
 
-        <h1 className="lxw-intro-title" key={`${period}_${year}`}>
+        <h1
+          aria-label={`${topA} ${topB} ${bottomA} ${bottomB}`}
+          className="lxw-intro-title"
+          key={`${period}_${year}`}
+        >
           <span className="lxw-intro-title-line">
             <KineticWord
               className="lxw-intro-word-bright"
@@ -250,6 +263,17 @@ export function IntroStage({
           {period === "30d" ? t(m.introSubtitle30d) : t(m.introSubtitleYear)}
         </p>
 
+        {/* Style Switcher + Period Switcher */}
+        {styleId && onSelectStyle ? (
+          <div className="lxw-intro-style-slot">
+            <WrappedStyleSwitcher
+              onChange={onSelectStyle}
+              tone="dark"
+              value={styleId}
+            />
+          </div>
+        ) : null}
+
         {/* Period Switcher (Full Year / Last 30 Days + selectable years) */}
         <div
           className="lxw-period-bar"
@@ -274,6 +298,7 @@ export function IntroStage({
             </button>
           ))}
           <button
+            aria-pressed={period === "30d"}
             className={`lxw-period-pill ${period === "30d" ? "is-active" : ""}`}
             data-testid="wrapped-period-30d"
             onClick={() => onSelectPeriod("30d")}
@@ -384,8 +409,10 @@ export function Act1RhythmStage({
   return (
     <section
       aria-label={t(m.act1HeroTitle)}
+      aria-hidden={!active}
       className={`lxw-stage ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-rhythm"
+      inert={!active}
     >
       <div className="lxw-grid-rhythm">
         {/* Col 1 Row 1: Messages Awakened */}
@@ -648,8 +675,10 @@ export function Act2CrewStage({
   return (
     <section
       aria-label={t(m.act2HeroTitle)}
+      aria-hidden={!active}
       className={`lxw-stage ${active ? "is-active" : ""}`}
       data-testid="wrapped-stage-crew"
+      inert={!active}
     >
       <div className="lxw-grid-crew">
         {/* Left Column */}
@@ -771,7 +800,9 @@ export function Act2CrewStage({
               {highlight ? (
                 <>
                   <div className="lxw-highlight-title lxw-sensitive">
-                    {privacy ? t(m.redactedRoom) : highlight.title}
+                    {privacy
+                      ? t(m.redactedRoom)
+                      : agentDisplayName(highlight.title, t)}
                   </div>
                   <div className="lxw-highlight-foot">
                     <span className="lxw-metric-label">
@@ -850,10 +881,10 @@ export function Act2CrewStage({
                   {t(m.act2TopPairBadge, {
                     agentA: privacy
                       ? t(m.redactedAgent)
-                      : summary.crew.topPair.agentA,
+                      : agentDisplayName(summary.crew.topPair.agentA, t),
                     agentB: privacy
                       ? t(m.redactedAgent)
-                      : summary.crew.topPair.agentB,
+                      : agentDisplayName(summary.crew.topPair.agentB, t),
                     count: redactText(
                       String(summary.crew.topPair.count),
                       privacy,
@@ -883,7 +914,9 @@ export function Act2CrewStage({
                       {privacy ? "•" : firstUnicodeChar(agentInitials(ag.name))}
                     </span>
                     <span className="lxw-rank-name lxw-sensitive">
-                      {privacy ? `${t(m.redactedAgent)} #${idx + 1}` : ag.name}
+                      {privacy
+                        ? `${t(m.redactedAgent)} #${idx + 1}`
+                        : agentDisplayName(ag.name, t)}
                     </span>
                     <span className="lxw-rank-count lxw-sensitive">
                       {redactText(ag.count.toLocaleString(), privacy)}

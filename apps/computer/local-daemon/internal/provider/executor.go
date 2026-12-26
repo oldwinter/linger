@@ -85,6 +85,7 @@ type OperationSpec struct {
 	LocalEngine                             string
 	IsLocalPiProxy                          func(string) bool
 	Prompt                                  string
+	RuntimeDirectives                       *RuntimeDirectives
 	ResumeSessionID                         string
 	PreviousSession                         *PreviousSession
 	Timeout                                 time.Duration
@@ -1394,6 +1395,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			ExposeTurnStarted:     spec.OperationKind == "run.start",
 			ClaudePolicy:          claudePolicy,
 			Readiness:             readiness,
+			RuntimeDirectives:     spec.RuntimeDirectives.Clone(),
 		}
 		var blockedByLogin *Result
 		if spec.Provider == "antigravity" && spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil {

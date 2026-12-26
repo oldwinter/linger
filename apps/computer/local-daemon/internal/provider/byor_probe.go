@@ -70,7 +70,11 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 				Message: spec.SignInHint,
 			}
 		}
-		return runtimeProbeOutcome{Status: "ready", catalog: &probe.Models}
+		return runtimeProbeOutcome{
+			Status:            "ready",
+			catalog:           &probe.Models,
+			availableCommands: newRuntimeCommandList(probe.AvailableCommands),
+		}
 	}
 }
 

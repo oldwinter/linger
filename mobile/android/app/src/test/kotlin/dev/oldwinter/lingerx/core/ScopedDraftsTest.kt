@@ -39,16 +39,22 @@ class ScopedDraftsTest {
     )
 
     @Test
-    fun editorSurvivesPreviewAndRestartAndIsolatesTheSameRoomOnTwoHosts() {
+    fun editorSurvivesSymmetricHotSwitchAndRestartAndIsolatesTheSameRoomOnTwoHosts() {
         val drafts = create()
         val key = draftKey("studio", "room")
         val other = draftKey("work", "room")
         val editor = drafts.open(key)
         drafts.edit(key, "unsent")
         val session = ModeSession("studio", ModeHistory()) {}
-        session.previewExpert()
-        session.choose(InterfaceMode.EXPERT)
+        val targetBefore = session.target
+        assertEquals(InterfaceMode.EXPERT, session.toggleMode())
+        assertEquals(targetBefore, session.target)
         assertSame(editor, drafts.open(key))
+        assertEquals("unsent", drafts.open(key).value)
+        assertEquals(InterfaceMode.SIMPLE, session.toggleMode())
+        assertEquals(targetBefore, session.target)
+        assertSame(editor, drafts.open(key))
+        assertEquals("unsent", drafts.open(key).value)
         assertEquals("", drafts.open(other).value)
         drafts.edit(other, "different")
         assertEquals("unsent", create().open(key).value)

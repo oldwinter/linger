@@ -249,6 +249,8 @@ describe("useLogout", () => {
       "meeting-resume.v1:account-jenny",
       JSON.stringify([]),
     );
+    const towerKey = "lingerx:tower:outfits:tenant-northstar";
+    window.localStorage.setItem(towerKey, JSON.stringify({ nova: "codex" }));
     const planKey = "day-planner.v1:account-jenny:tenant-northstar:actor-1";
     window.localStorage.setItem(planKey, JSON.stringify({ tasks: [] }));
     let finishOutbox!: () => void;
@@ -333,6 +335,7 @@ describe("useLogout", () => {
     expect(
       window.localStorage.getItem("meeting-resume.v1:account-jenny"),
     ).toBeNull();
+    expect(window.localStorage.getItem(towerKey)).toBeNull();
     expect(window.localStorage.getItem(planKey)).toBeNull();
     expect(
       queryClient.getQueryData(["herdr-core", "status", "comp-1"]),

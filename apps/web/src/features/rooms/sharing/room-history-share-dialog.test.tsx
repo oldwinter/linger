@@ -139,7 +139,7 @@ describe("Room history share dialog", () => {
     });
 
     const revokeButtons = await screen.findAllByRole("button", {
-      name: "Revoke",
+      name: /^Revoke shared snapshot from /,
     });
     expect(revokeButtons).toHaveLength(2);
     expect(revokeButtons[0]).toHaveClass("text-destructive");
@@ -152,16 +152,24 @@ describe("Room history share dialog", () => {
     ).toBeVisible();
 
     // Cancel aborts confirmation cleanly.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /^Cancel revoking shared snapshot from /,
+      }),
+    );
     expect(
       screen.queryByText("Revoking permanently disables this shared link."),
     ).not.toBeInTheDocument();
     expect(revoke).not.toHaveBeenCalled();
 
     // Confirming calls revoke and puts only the target row into loading state.
-    fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
+    fireEvent.click(
+      screen.getAllByRole("button", {
+        name: /^Revoke shared snapshot from /,
+      })[0]!,
+    );
     const confirmButton = screen.getByRole("button", {
-      name: "Confirm revoke",
+      name: /^Confirm revoke shared snapshot from /,
     });
     expect(confirmButton).toHaveClass("text-destructive");
     fireEvent.click(confirmButton);
@@ -171,10 +179,14 @@ describe("Room history share dialog", () => {
     );
     const rows = screen.getAllByRole("listitem");
     expect(
-      within(rows[0]!).getByRole("button", { name: "Confirm revoke" }),
+      within(rows[0]!).getByRole("button", {
+        name: /^Confirm revoke shared snapshot from /,
+      }),
     ).toHaveAttribute("aria-busy", "true");
     expect(
-      within(rows[1]!).getByRole("button", { name: "Revoke" }),
+      within(rows[1]!).getByRole("button", {
+        name: /^Revoke shared snapshot from /,
+      }),
     ).not.toHaveAttribute("aria-busy");
 
     await act(async () => {
@@ -275,8 +287,14 @@ describe("Room history share dialog", () => {
       revoke,
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Revoke" }));
-    const confirmBtn = screen.getByRole("button", { name: "Confirm revoke" });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /^Revoke shared snapshot from /,
+      }),
+    );
+    const confirmBtn = screen.getByRole("button", {
+      name: /^Confirm revoke shared snapshot from /,
+    });
     fireEvent.click(confirmBtn);
     fireEvent.click(confirmBtn);
     await waitFor(() => expect(revoke).toHaveBeenCalledTimes(1));

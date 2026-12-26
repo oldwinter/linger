@@ -38,6 +38,15 @@ const (
 var ErrVisualizationNotFound = errors.New("personal knowledge graph visualization not found")
 var ErrMemoryEntryNotFound = errors.New("personal memory entry not found")
 
+// ErrMeetingRegenerationUnavailable reports that a meeting exists but cannot be queued for summary regeneration.
+var ErrMeetingRegenerationUnavailable = errors.New("meeting summary regeneration is unavailable")
+
+// ErrInvalidMeetingRequest reports that a meeting capture ID or request payload was rejected as invalid.
+var ErrInvalidMeetingRequest = errors.New("meeting request is invalid")
+
+// MeetingSummaryRegenerateResult is Memory's reply after queuing or confirming a meeting summary.
+type MeetingSummaryRegenerateResult = nodeservicesinternal.MeetingSummaryRegenerateResult
+
 // MemoryEntry is one Personal Memory entry as Memory returns it.
 type MemoryEntry = nodeservicesinternal.MemoryEntry
 
@@ -305,6 +314,44 @@ func (c *Client) GetRelatedPersonalWikiPages(
 		return PersonalWikiRelatedResponse{}, errors.New("Memory Wiki related pages response was empty")
 	}
 	return *response.JSON200, nil
+}
+
+// RegenerateMeetingSummary asks Memory to queue a fresh summary run for one
+// meeting capture belonging to the authorized Human owner.
+func (c *Client) RegenerateMeetingSummary(
+	ctx context.Context,
+	tenantID string,
+	ownerActorID string,
+	captureSessionID string,
+) (MeetingSummaryRegenerateResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, proxyTimeout)
+	defer cancel()
+	response, err := c.api.RegenerateMeetingSummaryWithResponse(
+		ctx,
+		captureSessionID,
+		nodeservicesinternal.MeetingSummaryRegenerateRequest{
+			TenantId:     tenantID,
+			OwnerActorId: ownerActorID,
+		},
+	)
+	if err != nil {
+		return MeetingSummaryRegenerateResult{}, fmt.Errorf("regenerate meeting summary: %w", err)
+	}
+	switch response.StatusCode() {
+	case http.StatusOK:
+		if response.JSON200 == nil {
+			return MeetingSummaryRegenerateResult{}, errors.New("Memory meeting regenerate response was empty")
+		}
+		return *response.JSON200, nil
+	case http.StatusBadRequest:
+		return MeetingSummaryRegenerateResult{}, ErrInvalidMeetingRequest
+	case http.StatusNotFound:
+		return MeetingSummaryRegenerateResult{}, ErrMemoryEntryNotFound
+	case http.StatusConflict:
+		return MeetingSummaryRegenerateResult{}, ErrMeetingRegenerationUnavailable
+	default:
+		return MeetingSummaryRegenerateResult{}, fmt.Errorf("Memory meeting regenerate returned HTTP %d", response.StatusCode())
+	}
 }
 
 // Knowledge forwards one Agent knowledge request that TeamHub has already

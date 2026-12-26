@@ -3,6 +3,282 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 export type HerdrCoreConversation =
   components["schemas"]["HerdrCoreConversation"];
 
+export type HerdrCoreConversationAgentV2 =
+  components["schemas"]["HerdrCoreConversationAgentV2"];
+
+export type HerdrCoreConversationItemKind =
+  components["schemas"]["HerdrCoreConversationItemKind"];
+
+export type HerdrCoreConversationImageRef =
+  components["schemas"]["HerdrCoreConversationImageRef"];
+
+export type HerdrCoreConversationToolCall =
+  components["schemas"]["HerdrCoreConversationToolCall"];
+
+export type HerdrCoreConversationItem =
+  components["schemas"]["HerdrCoreConversationItem"];
+
+export type HerdrCoreConversationTodo =
+  components["schemas"]["HerdrCoreConversationTodo"];
+
+export type HerdrCoreConversationQueuedMessage =
+  components["schemas"]["HerdrCoreConversationQueuedMessage"];
+
+export type HerdrCoreConversationSettings =
+  components["schemas"]["HerdrCoreConversationSettings"];
+
+export type HerdrCoreConversationPendingSubagent =
+  components["schemas"]["HerdrCoreConversationPendingSubagent"];
+
+export type HerdrCoreConversationPageResponse =
+  components["schemas"]["HerdrCoreConversationPageResponse"];
+
+export type HerdrCorePermissionMode =
+  components["schemas"]["HerdrCorePermissionMode"];
+
+export type HerdrCoreSleepSettings =
+  components["schemas"]["HerdrCoreSleepSettings"];
+
+export type HerdrCoreSleepSettingsUpdateRequest =
+  components["schemas"]["HerdrCoreSleepSettingsUpdateRequest"];
+
+export type HerdrCoreArchiveEntry =
+  components["schemas"]["HerdrCoreArchiveEntry"];
+
+export type HerdrCoreArchiveListResponse =
+  components["schemas"]["HerdrCoreArchiveListResponse"];
+
+export type HerdrCoreArchiveCreateRequest =
+  components["schemas"]["HerdrCoreArchiveCreateRequest"];
+
+export type HerdrCoreArchiveCreateResponse =
+  components["schemas"]["HerdrCoreArchiveCreateResponse"];
+
+export type HerdrCoreArchiveReopenRequest =
+  components["schemas"]["HerdrCoreArchiveReopenRequest"];
+
+export interface HerdrCoreArchiveReopenResponse {
+  readonly reopened_id: string;
+  readonly cwd: string;
+  readonly terminal: HerdrCoreTerminal;
+}
+
+export type HerdrCoreArchiveDeleteResponse =
+  components["schemas"]["HerdrCoreArchiveDeleteResponse"];
+
+export interface HerdrCoreArchiveConversationQuery {
+  readonly id: string;
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export type HerdrCoreCheckpointPoint =
+  components["schemas"]["HerdrCoreCheckpointPoint"];
+
+export type HerdrCoreRewindMode = components["schemas"]["HerdrCoreRewindMode"];
+
+export interface HerdrCoreRewindPointsQuery {
+  readonly address: string;
+  readonly cwd?: string;
+}
+
+export type HerdrCoreRewindPointsResponse =
+  components["schemas"]["HerdrCoreRewindPointsResponse"];
+
+export interface HerdrCoreRewindPreviewQuery {
+  readonly address: string;
+  readonly message_id: string;
+  readonly cwd?: string;
+}
+
+export type HerdrCoreRewindPreviewResponse =
+  components["schemas"]["HerdrCoreRewindPreviewResponse"];
+
+export type HerdrCoreRewindRequest =
+  components["schemas"]["HerdrCoreRewindRequest"];
+
+export type HerdrCoreRewindResponse =
+  components["schemas"]["HerdrCoreRewindResponse"];
+
+export type HerdrCoreBranchMode = components["schemas"]["HerdrCoreBranchMode"];
+
+export type HerdrCoreBranchRequest =
+  components["schemas"]["HerdrCoreBranchRequest"];
+
+export type HerdrCoreBranchResponse =
+  components["schemas"]["HerdrCoreBranchResponse"];
+
+export interface HerdrCoreSearchQuery {
+  readonly q: string;
+  readonly limit?: number;
+}
+
+export type HerdrCoreSearchHit = components["schemas"]["HerdrCoreSearchHit"];
+
+export type HerdrCoreSearchResponse =
+  components["schemas"]["HerdrCoreSearchResponse"];
+
+export type HerdrCoreMutesUpdateRequest =
+  components["schemas"]["HerdrCoreMutesUpdateRequest"];
+
+export type HerdrCorePinsUpdateRequest =
+  components["schemas"]["HerdrCorePinsUpdateRequest"];
+
+export type HerdrCoreMutesPinsResponse =
+  components["schemas"]["HerdrCoreMutesPinsResponse"];
+
+export type HerdrCoreScheduledSendItem =
+  components["schemas"]["HerdrCoreScheduledSendItem"];
+
+export interface HerdrCoreScheduledSendListQuery {
+  readonly address?: string;
+}
+
+export type HerdrCoreScheduledSendListResponse =
+  components["schemas"]["HerdrCoreScheduledSendListResponse"];
+
+export type HerdrCoreScheduledSendPutRequest =
+  components["schemas"]["HerdrCoreScheduledSendPutRequest"];
+
+export type HerdrCoreScheduledSendPutResponse =
+  components["schemas"]["HerdrCoreScheduledSendPutResponse"];
+
+export interface HerdrCoreScheduledSendDeleteQuery {
+  readonly id?: string;
+  readonly address?: string;
+}
+
+export type HerdrCoreScheduledSendDeleteResponse =
+  components["schemas"]["HerdrCoreScheduledSendDeleteResponse"];
+
+export type HerdrCoreScheduleResumeRequest =
+  components["schemas"]["HerdrCoreScheduleResumeRequest"];
+
+export type HerdrCoreScheduledResumeItem =
+  components["schemas"]["HerdrCoreScheduledResumeItem"];
+
+export type HerdrCoreScheduleResumeResponse =
+  components["schemas"]["HerdrCoreScheduleResumeResponse"];
+
+export type HerdrCoreScheduleResumeDeleteResponse =
+  components["schemas"]["HerdrCoreScheduleResumeDeleteResponse"];
+
+export type HerdrCoreModelOption =
+  components["schemas"]["HerdrCoreModelOption"];
+
+export interface HerdrCoreModelsQuery {
+  readonly agent?: string;
+  readonly cwd?: string;
+  readonly fast?: boolean;
+}
+
+export type HerdrCoreModelsResponse =
+  components["schemas"]["HerdrCoreModelsResponse"];
+
+export type HerdrCorePermissionModeRequest =
+  components["schemas"]["HerdrCorePermissionModeRequest"];
+
+export type HerdrCorePermissionModeResponse =
+  components["schemas"]["HerdrCorePermissionModeResponse"];
+
+export interface HerdrCoreRecapQuery {
+  readonly address: string;
+  readonly away_seconds?: number;
+}
+
+export type HerdrCoreRecapRequest =
+  components["schemas"]["HerdrCoreRecapRequest"];
+
+export type HerdrCoreRecapResponse =
+  components["schemas"]["HerdrCoreRecapResponse"];
+
+export type HerdrCoreRepliesRequest =
+  components["schemas"]["HerdrCoreRepliesRequest"];
+
+export type HerdrCoreRepliesResponse =
+  components["schemas"]["HerdrCoreRepliesResponse"];
+
+export interface HerdrCoreLandedQuery {
+  readonly cwd: string;
+  readonly branch?: string;
+  readonly base?: string;
+}
+
+export type HerdrCoreLandedResponse =
+  components["schemas"]["HerdrCoreLandedResponse"];
+
+export interface HerdrCoreConversationQuery {
+  readonly address: string;
+  readonly before?: number;
+  readonly since?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreSubagentConversationQuery {
+  readonly address: string;
+  readonly tool_id: string;
+  readonly before?: number;
+  readonly limit?: number;
+}
+
+export interface HerdrCoreConversationStreamItemsPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+  readonly has_more: boolean;
+  readonly items: readonly HerdrCoreConversationItem[];
+}
+
+export interface HerdrCoreConversationStreamSessionChangedPayload {
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface HerdrCoreConversationStreamTickPayload {
+  readonly supported?: boolean;
+  readonly agent?: HerdrCoreConversationAgentV2;
+  readonly session_id?: string;
+  readonly offset?: number;
+}
+
+export type HerdrCoreConversationStreamMessage =
+  | {
+      readonly kind: "items";
+      readonly data: HerdrCoreConversationStreamItemsPayload;
+    }
+  | {
+      readonly kind: "todos";
+      readonly todos: readonly HerdrCoreConversationTodo[];
+    }
+  | {
+      readonly kind: "queued";
+      readonly queued: readonly HerdrCoreConversationQueuedMessage[];
+    }
+  | {
+      readonly kind: "settings";
+      readonly settings: HerdrCoreConversationSettings;
+    }
+  | {
+      readonly kind: "subagents";
+      readonly pending_subagents: readonly HerdrCoreConversationPendingSubagent[];
+    }
+  | {
+      readonly kind: "session_changed";
+      readonly data: HerdrCoreConversationStreamSessionChangedPayload;
+    }
+  | {
+      readonly kind: "tick";
+      readonly data: HerdrCoreConversationStreamTickPayload;
+    };
+
+export interface HerdrCoreConversationStreamHandlers {
+  readonly onOpen?: () => void;
+  readonly onMessage: (message: HerdrCoreConversationStreamMessage) => void;
+}
+
 export type HerdrCoreTerminalStatusWord =
   | "idle"
   | "working"
@@ -94,6 +370,10 @@ export interface HerdrCoreTerminal {
   readonly status_ms?: number | null;
   readonly foreground?: HerdrCoreTerminalForeground | null;
   readonly health?: HerdrCoreTerminalHealth | null;
+  readonly muted?: boolean;
+  readonly pinned?: boolean;
+  readonly sleeping?: boolean;
+  readonly permission_mode?: HerdrCorePermissionMode;
 }
 
 export interface HerdrCoreMachine {

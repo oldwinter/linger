@@ -1597,12 +1597,7 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeOperationForbidden, "Mutating herdr-core tools are forbidden under read_only_sweep policy")
 		return
 	}
-	if !request.ToolName.Valid() ||
-		request.ToolName == agentapi.Answer ||
-		request.ToolName == agentapi.SessionRepair ||
-		request.ToolName == agentapi.Conversation ||
-		request.ToolName == agentapi.ConversationSubagent ||
-		request.ToolName == agentapi.Image {
+	if !request.ToolName.Valid() || isOwnerOnlyHerdrCoreAgentTool(request.ToolName) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Unsupported herdr-core tool name")
 		return
 	}

@@ -1,0 +1,9 @@
+{
+  "resourceCriticalTopbar": {
+    "actionSnooze": "暂隐 15 分钟",
+    "capsuleCriticalAriaLabel": "内存高危 · 已用 {memory} · 点击打开内存减压菜单",
+    "capsuleCriticalLabel": "内存高危 · {memory}",
+    "popoverLingerXLine": "LingerX 占用 {size}",
+    "popoverSwapLine": "Swap {used}"
+  }
+}

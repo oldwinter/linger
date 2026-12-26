@@ -17,6 +17,11 @@ export const dialogMessages = defineMessages("dialogs", {
     "Restarting stops in-flight tasks and background automations on this computer. Interrupted background automations will not automatically resume after LingerX restarts. Wait for them to finish if you do not want to interrupt them.",
   restartAndStop: "Restart and Stop Tasks",
   keepRunning: "Keep Running",
+  quitAndUpdateConfirm:
+    "Quit LingerX, stop running tasks, and install v{version}?",
+  quitAndUpdateConfirmDetail:
+    "LingerX will finish installing v{version} as it quits so the new version opens next time. Until you open LingerX again, tasks from your phone or the web can't run on this computer.",
+  quitAndUpdate: "Quit and Install Update",
   cancel: "Cancel",
   startFailed: "LingerX failed to start: {error}",
   configUnreadable: "LingerX couldn't start on this computer",

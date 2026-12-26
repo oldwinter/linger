@@ -46,6 +46,7 @@ const (
 	ErrCodeFileTooLarge       = "VAULT_FILE_TOO_LARGE"
 	ErrCodeFileAlreadyExists  = "VAULT_FILE_ALREADY_EXISTS"
 	ErrCodeAmbiguousReference = "VAULT_AMBIGUOUS_REFERENCE"
+	ErrCodeInternal           = "INTERNAL_ERROR"
 )
 
 // VaultError carries a stable machine-readable code and HTTP status.

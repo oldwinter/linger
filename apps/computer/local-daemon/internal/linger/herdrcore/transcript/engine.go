@@ -162,6 +162,34 @@ func (e *Engine) Prune(liveAddresses map[string]struct{}) {
 	e.launches.Prune(liveAddresses)
 	e.claims.Prune(liveAddresses)
 	e.remoteMirror.Prune(liveAddresses)
+
+	livePaths := make(map[string]struct{})
+	for _, p := range e.claims.LivePaths() {
+		livePaths[p] = struct{}{}
+	}
+	for _, p := range e.remoteMirror.LivePaths() {
+		livePaths[p] = struct{}{}
+	}
+	for _, childPath := range e.scanKeep.liveSubagentPaths(livePaths) {
+		livePaths[childPath] = struct{}{}
+	}
+	e.scanKeep.Prune(livePaths)
+	e.dirCache.SweepIdle(defaultScanKeepIdleTTL)
+}
+
+// SweepIdle releases idle parsed items from ScanKeep (preserving durable
+// checkpoint metadata per Invariant I4) and evicts idle DirCache snapshots.
+func (e *Engine) SweepIdle(maxIdle time.Duration) (scanKeepEvicted int, dirCacheEvicted int) {
+	if e == nil {
+		return 0, 0
+	}
+	if e.scanKeep != nil {
+		scanKeepEvicted = e.scanKeep.SweepIdle(maxIdle)
+	}
+	if e.dirCache != nil {
+		dirCacheEvicted = e.dirCache.SweepIdle(maxIdle)
+	}
+	return scanKeepEvicted, dirCacheEvicted
 }
 
 func (e *Engine) discoverRemoteSession(ctx context.Context, term TerminalContext) (*SessionRef, error) {
@@ -227,6 +255,16 @@ func (e *Engine) ReadSubagent(ctx context.Context, term TerminalContext, toolID 
 	return e.readSessionRef(ctx, childRef, term.Cwd, opts)
 }
 
+// ReadSessionFile reads and paginates a known session file directly using the
+// 7-engine parser and rooted safe-file reader, enabling zero-terminal previews
+// for archived tabs and read-only external past sessions.
+func (e *Engine) ReadSessionFile(ctx context.Context, ref SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
+	if e == nil {
+		return ConversationPage{Supported: false, Items: []Item{}}, nil
+	}
+	return e.readSessionRef(ctx, &ref, cwd, opts)
+}
+
 func (e *Engine) readSessionRef(ctx context.Context, ref *SessionRef, cwd string, opts PageOptions) (ConversationPage, error) {
 	state, fileEnd, err := e.loadParsedState(ctx, ref, cwd, opts.ImageURLBase)
 	if err != nil {
@@ -279,14 +317,48 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 	if !plan.Reset && plan.PriorState != nil && plan.ReadFrom > 0 {
 		state.seedFromCheckpoint(plan.PriorState)
 	}
-	if ref.Agent == AgentAgy && ref.AuxFullPath != "" {
-		state.auxFullLines = loadAgyFullTranscriptLines(ref.AuxFullPath)
-	}
 
-	scannedBytes, scanErr := ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
-		state.feedLine(offset, nextOffset, line)
-		return true
-	})
+	var scannedBytes int64
+	var scanErr error
+	if ref.Agent == AgentAgy && ref.AuxFullPath != "" {
+		var neededLines map[int]struct{}
+		firstTruncOffset := int64(-1)
+		firstTruncLineNum := 0
+		scanLineNum := state.lineNum
+		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
+			if firstTruncOffset < 0 {
+				if lineNeedsAgyFullBackfill(line) {
+					firstTruncOffset = offset
+					firstTruncLineNum = state.lineNum
+					neededLines = map[int]struct{}{scanLineNum: {}}
+					scanLineNum++
+					return true
+				}
+				state.feedLine(offset, nextOffset, line)
+				scanLineNum++
+				return true
+			}
+			if lineNeedsAgyFullBackfill(line) {
+				neededLines[scanLineNum] = struct{}{}
+			}
+			scanLineNum++
+			return true
+		})
+		if scanErr == nil && firstTruncOffset >= 0 {
+			state.auxFullLines = loadAgyFullTranscriptLines(ctx, ref.AuxFullPath, neededLines)
+			state.lineNum = firstTruncLineNum
+			_, scanErr = ScanLinesRange(ctx, f, firstTruncOffset, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
+				state.feedLine(offset, nextOffset, line)
+				return true
+			})
+			state.auxFullLines = nil
+		}
+	} else {
+		scannedBytes, scanErr = ScanLinesRange(ctx, f, plan.ReadFrom, plan.FileSize, func(offset, nextOffset int64, line []byte) bool {
+			state.feedLine(offset, nextOffset, line)
+			return true
+		})
+	}
 	if scannedBytes > 0 {
 		e.totalBytesScanned.Add(scannedBytes)
 	}
@@ -314,6 +386,7 @@ func (e *Engine) loadParsedState(ctx context.Context, ref *SessionRef, cwd, imag
 		HeadSHA256:    plan.HeadSHA256,
 		TailSHA256:    plan.TailSHA256,
 		ParsedOffset:  plan.FileSize,
+		LineNum:       state.lineNum,
 		Todos:         state.todos,
 		Queued:        state.queued,
 		Settings:      settingsPtr,

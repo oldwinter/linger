@@ -81,6 +81,8 @@ const notActions: Record<string, string> = {
     "folds the inline Idea evidence drawer in place; it closes nothing",
   "/src/features/personal-pulse/ideas-page.tsx: personalPulse.dismissIdea":
     "dismisses the Idea card (marked data-voice-risk='never'); it closes no dialog or panel",
+  "/src/features/personal-pulse/ideas-page.tsx: uxA11yW2.dismissIdeaTarget":
+    "dismisses the Idea card (marked data-voice-risk='never'); it closes no dialog or panel",
   "/src/features/personal-pulse/moments-page.tsx: personalPulse.proofCollapse":
     "folds the inline proof detail in place; it closes nothing",
   "/src/features/rooms/members/agent-runtime-context-card.tsx: agentInfo.airlockBlocked":
@@ -193,6 +195,10 @@ const notActions: Record<string, string> = {
     "folds the inline webhook deliveries log in place; it closes no dialog or panel",
   "/src/features/webhooks/webhooks-management-section.tsx: webhooks.hideDeliveries":
     "folds the inline webhook deliveries log in place; it closes no dialog or panel",
+  "/src/features/rooms/side-chat/side-chat-strip.tsx: sideChat.archivedToggle":
+    "expands or collapses the read-only archived side chats dropdown in place; it archives nothing",
+  "/src/features/rooms/side-chat/side-chat-strip.tsx: sideChat.archivedBadge":
+    "read-only Archived status badge inside a side chat tab switcher; clicking only switches tabs",
 };
 
 type Need = "confirm" | "never" | "close";

@@ -342,7 +342,11 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	if err := createReplay(ctx, command.tx, command.actor.ID, operation, key, hash, workItemID, http.StatusOK, result.Value); err != nil {
 		return Result[Item]{}, err
 	}
-	return result, commitResult(ctx, command.tx, result)
+	if err := commitResult(ctx, command.tx, result); err != nil {
+		return Result[Item]{}, err
+	}
+	s.notifyWorkItemSettled(ctx, result.Value)
+	return result, nil
 }
 
 func createDescriptionReferences(ctx context.Context, queries *store.Queries, item store.WorkItem, orderedActorIDs []string) error {

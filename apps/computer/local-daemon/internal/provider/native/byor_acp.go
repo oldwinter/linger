@@ -166,6 +166,7 @@ func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
 type BYORProbeResult struct {
 	AuthenticationRequired bool
 	Models                 ModelList
+	AvailableCommands      []RuntimeCommand
 }
 
 func invocationEnvMap(entries []string) map[string]string {
@@ -179,8 +180,7 @@ func invocationEnvMap(entries []string) map[string]string {
 }
 
 const (
-	// byorProbeUsageSettle bounds how long ProbeBYORACP waits for an optional
-	// asynchronous usage_update notification right after session/new.
+	// One shared window for asynchronous usage and command updates.
 	byorProbeUsageSettle = 75 * time.Millisecond
 )
 
@@ -270,13 +270,13 @@ func (u byorPromptUsage) count() TokenCount {
 	}
 }
 
-func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
+func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool, commands []RuntimeCommand) {
 	var envelope struct {
 		SessionID string    `json:"sessionId"`
 		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
-		return "", nil, 0, false, false
+		return "", nil, 0, false, false, nil
 	}
 	switch envelope.Update.SessionUpdate {
 	case "usage_update":
@@ -287,11 +287,11 @@ func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64
 			val := *envelope.Update.Used
 			used = &val
 		}
-		return envelope.SessionID, used, size, true, false
+		return envelope.SessionID, used, size, true, false, nil
 	case "available_commands_update":
-		return envelope.SessionID, nil, 0, false, true
+		return envelope.SessionID, nil, 0, false, true, parseACPAvailableCommands(envelope.Update.AvailableCommands)
 	default:
-		return envelope.SessionID, nil, 0, false, false
+		return envelope.SessionID, nil, 0, false, false, nil
 	}
 }
 
@@ -494,12 +494,12 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 	}
 
 	var (
-		probeMu        sync.Mutex
-		probeSizeByID  = map[string]int{}
-		probeAnySize   int
-		probeDone      bool
-		probeNotify    = make(chan struct{}, 1)
-		bridgeObserved *dshBridgeReadyParams
+		probeMu           sync.Mutex
+		probeSizeByID     = map[string]int{}
+		probeAnySize      int
+		probeCommandsByID = map[string][]RuntimeCommand{}
+		probeNotify       = make(chan struct{}, 1)
+		bridgeObserved    *dshBridgeReadyParams
 	)
 	expectedBridgeNonce = strings.TrimSpace(expectedBridgeNonce)
 	if kind == "dsh" {
@@ -532,7 +532,7 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		if frame.Method != "session/update" {
 			return
 		}
-		sid, _, size, isUsage, isCmd := parseBYORUsageUpdate(frame.Params)
+		sid, _, size, isUsage, isCmd, cmds := parseBYORUsageUpdate(frame.Params)
 		if !isUsage && !isCmd {
 			return
 		}
@@ -542,9 +542,8 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 				probeSizeByID[sid] = size
 			}
 			probeAnySize = size
-			probeDone = true
 		} else if isCmd {
-			probeDone = true
+			probeCommandsByID[sid] = cmds
 		}
 		probeMu.Unlock()
 		signalProbe()
@@ -597,36 +596,42 @@ func probeBYORACPWithArgsAndDefault(ctx context.Context, kind string, inv Invoca
 		recordDSHBridgeLiveVerification(inv.Program, effectiveDSHVersion, expectedBridgeNonce, true, obs)
 	}
 
-	// Give CLIs that emit usage_update asynchronously right after session/new a
-	// brief bounded window without stalling silent CLIs.
-	readDiscoveredSize := func() (int, bool) {
+	// A usage update (or a bridge readiness notification) can arrive before
+	// the command snapshot. Only the session's command frame, even an empty
+	// one, settles discovery early. Older adapters may omit the session ID.
+	readCommands := func() ([]RuntimeCommand, bool) {
 		probeMu.Lock()
 		defer probeMu.Unlock()
-		if session.SessionID != "" {
-			if sz := probeSizeByID[session.SessionID]; sz > 0 {
-				return sz, true
-			}
+		commands, ok := probeCommandsByID[session.SessionID]
+		if !ok {
+			commands, ok = probeCommandsByID[""]
 		}
-		if probeAnySize > 0 {
-			return probeAnySize, true
-		}
-		return 0, probeDone
+		return commands, ok
 	}
-	discoveredSize, settled := readDiscoveredSize()
-	if !settled && discoveredSize == 0 {
-		timer := time.NewTimer(byorProbeUsageSettle)
+	timer := time.NewTimer(byorProbeUsageSettle)
+	defer timer.Stop()
+	for {
+		if _, ok := readCommands(); ok {
+			break
+		}
 		select {
 		case <-probeNotify:
+			continue
 		case <-proc.conn.closed:
 		case <-ctx.Done():
 		case <-timer.C:
 		}
-		timer.Stop()
-		discoveredSize, _ = readDiscoveredSize()
+		break
 	}
 
+	discoveredCommands, _ := readCommands()
+	probeMu.Lock()
+	discoveredSize := cmp.Or(probeSizeByID[session.SessionID], probeAnySize)
+	probeMu.Unlock()
+
 	return BYORProbeResult{
-		Models: byorCatalogFromSessionWithDefault(byor, session, discoveredSize, fallbackDefaultID),
+		Models:            byorCatalogFromSessionWithDefault(byor, session, discoveredSize, fallbackDefaultID),
+		AvailableCommands: discoveredCommands,
 	}, nil
 }
 

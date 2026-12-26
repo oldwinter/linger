@@ -105,6 +105,10 @@ export interface HerdrCoreTerminal {
   readonly status?: HerdrCoreStatusRecord | null;
   readonly status_ms?: number | null;
   readonly health?: HerdrCoreTerminalHealth;
+  readonly muted?: boolean;
+  readonly pinned?: boolean;
+  readonly sleeping?: boolean;
+  readonly permission_mode?: "ask" | "auto" | "bypass";
   readonly foreground?: {
     readonly pid?: number | null;
     readonly name?: string | null;

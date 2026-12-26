@@ -51,7 +51,7 @@ describe("Library Home", () => {
     vi.restoreAllMocks();
   });
 
-  it("offers My pages, Shared with me, and Meetings without Favorite or Unfiled", async () => {
+  it("offers My pages, Shared with me, Meetings, and Gallery without Favorite or Unfiled", async () => {
     const runtime = createDocumentTestRuntime();
 
     renderHome(runtime);
@@ -66,6 +66,7 @@ describe("Library Home", () => {
       "My pages",
       "Shared with me",
       "Meetings",
+      "Gallery",
     ]);
     expect(screen.getByRole("tab", { name: "My pages" })).toHaveAttribute(
       "aria-selected",

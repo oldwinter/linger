@@ -56,6 +56,11 @@ type Draft struct {
 	// DeliveryMode is "queue" (default) or "steer" for Human conversation
 	// Messages when an Agent already has a running Run.
 	DeliveryMode string
+	// RuntimeDirectives carries normalized JSON runtime slash-command directives
+	// for runtimes such as Antigravity (e.g. /goal).
+	RuntimeDirectives json.RawMessage
+	// CancelGoal marks a steer Message requesting soft-cancel of an active Goal Run.
+	CancelGoal bool
 	// ExternalTrigger marks a Message injected by an external bridge or inbound
 	// webhook; external triggers always queue rather than steering an active Run.
 	ExternalTrigger bool
@@ -277,6 +282,8 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		ExternalTrigger:         draft.ExternalTrigger,
 		ExternalNonOwner:        draft.ExternalNonOwner,
 		MentionEveryone:         draft.MentionEveryone,
+		RuntimeDirectives:       draft.RuntimeDirectives,
+		CancelGoal:              draft.CancelGoal,
 	})
 	if err != nil {
 		return Persisted{}, err
@@ -302,6 +309,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 			RawMessage:   message.Body, Segments: append([]Segment(nil), content.Segments...),
 			CreatedAt: message.CreatedAt.Time, ReplyToMessageID: draft.ReplyToMessageID,
 			LocalRunID: message.LocalRunID.String, MentionEveryone: message.MentionEveryone,
+			RuntimeDirectives: message.RuntimeDirectives, CancelGoal: message.CancelGoal,
 		},
 		tenantID: draft.TenantID, thread: threadRoom, body: message.Body, segments: segments,
 		attachments: visible, contexts: contexts, mentionIDs: mentionIDs,
@@ -384,6 +392,8 @@ type payloadMessage struct {
 	Author               actorRef         `json:"author"`
 	MessageKind          string           `json:"message_kind"`
 	DeliveryMode         string           `json:"delivery_mode,omitempty"`
+	RuntimeDirectives    json.RawMessage  `json:"runtime_directives,omitempty"`
+	CancelGoal           bool             `json:"cancel_goal,omitempty"`
 	RawMessage           string           `json:"raw_message"`
 	Segments             json.RawMessage  `json:"segments"`
 	Attachments          []Attachment     `json:"attachments"`
@@ -420,8 +430,10 @@ func (message Persisted) payload() payloadMessage {
 	return payloadMessage{
 		ID: message.Message.ID, TenantID: message.tenantID, RoomID: message.Message.RoomID,
 		Author:      actorRef{ID: author.ID, TenantID: author.TenantID, Kind: author.Kind, DisplayName: author.DisplayName},
-		MessageKind: message.Message.MessageKind, DeliveryMode: deliveryMode, RawMessage: message.body,
-		Segments: message.segments, Attachments: attachments, ContextMessages: message.contexts,
+		MessageKind: message.Message.MessageKind, DeliveryMode: deliveryMode,
+		RuntimeDirectives: message.Message.RuntimeDirectives, CancelGoal: message.Message.CancelGoal,
+		RawMessage: message.body,
+		Segments:   message.segments, Attachments: attachments, ContextMessages: message.contexts,
 		ReplyToMessageID: message.Message.ReplyToMessageID, CardContextMessageID: message.cardContextMessageID,
 		Card: message.Card, Notice: message.notice, CardTitle: message.cardTitle, CardKind: message.cardKind,
 		Continues: message.continues, MentionEveryone: message.Message.MentionEveryone, CreatedAt: message.Message.CreatedAt,

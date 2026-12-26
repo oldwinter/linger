@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Renders any of the 58 synced Town & Graphite template SVG icons tinted cleanly.
+/// Renders any synced Town & Graphite template SVG icon tinted cleanly.
 public struct TownIcon: View {
     public let name: TownIconName
     public let size: CGFloat

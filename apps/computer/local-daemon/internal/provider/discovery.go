@@ -20,6 +20,15 @@ import (
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
+// RuntimeCommandInput describes optional argument hints for an ACP slash command.
+type RuntimeCommandInput = native.RuntimeCommandInput
+
+// RuntimeCommand describes one slash command advertised by an ACP Runtime.
+type RuntimeCommand = native.RuntimeCommand
+
+// RuntimeDirectives carries structured slash-command directives for an Operation.
+type RuntimeDirectives = native.RuntimeDirectives
+
 type RuntimeDiagnostic struct {
 	Type                     string         `json:"type"`
 	Status                   string         `json:"status"`
@@ -33,6 +42,8 @@ type RuntimeDiagnostic struct {
 	Models                   []RuntimeModel `json:"models"`
 	Health                   *RuntimeHealth `json:"health,omitempty"`
 	ModelCatalogError        string         `json:"model_catalog_error,omitempty"`
+	// AvailableCommands lists ACP slash commands advertised via available_commands_update.
+	AvailableCommands []RuntimeCommand `json:"available_commands,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`
 	Error          *DiagnosticError `json:"error,omitempty"`
@@ -871,6 +882,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		skipAntigravityContextWindows: options.SkipModelCatalog,
 		antigravityCustomWrapper:      kind == "antigravity" && localworkspace.IsCustomAntigravityWrapperPath(candidate.canonical, observation.ExecutableOverride),
 		attempt:                       options.AuthProbeAttempts[kind],
+		defaultTimeout:                options.Timeout <= 0,
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
@@ -1773,6 +1785,7 @@ func DiagnosticsJSON(observations []RuntimeDiagnostic) (json.RawMessage, error) 
 		if wire[i].ExecutableOverride == "" {
 			wire[i].ExecutableOverrideSource = ""
 		}
+		wire[i].AvailableCommands = native.SanitizeRuntimeCommands(wire[i].AvailableCommands, redact.Text)
 	}
 	return json.Marshal(wire)
 }

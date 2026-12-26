@@ -1,5 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { useT } from "@/i18n/use-translation";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -34,6 +35,7 @@ export function RunningTerminalsPreview({
       <ul className="mt-2.5 flex flex-col gap-1.5">
         {terminals.slice(0, PREVIEW_LIMIT).map((term) => {
           const displayName = terminalDisplayName(term);
+          const safeDisplayName = compactAriaTarget(displayName);
           return (
             <li
               className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-app-surface px-2.5 py-2"
@@ -47,10 +49,10 @@ export function RunningTerminalsPreview({
               </div>
               <Button
                 aria-label={
-                  terminals.length > 1
+                  safeDisplayName
                     ? t(ux.attachTerminalTarget, {
                         action: attachLabel,
-                        target: displayName,
+                        target: safeDisplayName,
                       })
                     : undefined
                 }

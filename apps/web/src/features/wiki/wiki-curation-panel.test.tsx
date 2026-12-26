@@ -66,7 +66,7 @@ describe("WikiCurationPanel", () => {
     expect(screen.getByText("Overview")).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.curationEditItem) }),
+      screen.getByRole("button", { name: "Edit curation note: Overview" }),
     );
     fireEvent.change(
       screen.getByPlaceholderText(translate(m.curationPinnedFactPlaceholder)),
@@ -89,7 +89,7 @@ describe("WikiCurationPanel", () => {
 
     // Clicking remove opens a confirmation dialog instead of deleting immediately.
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.curationRemoveItem) }),
+      screen.getByRole("button", { name: "Remove curation note: Overview" }),
     );
     const confirmDialog = screen.getByRole("dialog", {
       name: translate(m.curationDeleteConfirmTitle),
@@ -128,7 +128,7 @@ describe("WikiCurationPanel", () => {
 
     // Confirm permanently deletes the annotation.
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.curationRemoveItem) }),
+      screen.getByRole("button", { name: "Remove curation note: Overview" }),
     );
     const secondDialog = screen.getByRole("dialog", {
       name: translate(m.curationDeleteConfirmTitle),

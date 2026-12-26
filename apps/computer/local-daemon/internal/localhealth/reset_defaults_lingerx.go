@@ -15,6 +15,12 @@ type ResetDefaultsOptions struct {
 	// DefaultIdleUnloadTTLSec is the host's true startup default idle-unload
 	// TTL in seconds (e.g. 600 on <=24 GiB Apple Silicon macOS, 0 when unset).
 	DefaultIdleUnloadTTLSec int
+	// BeforeHotRestore is optionally invoked strictly INSIDE the canonical lock
+	// (evalMu -> executor.mu) after conflict checks and BEFORE Phase 1a mutates
+	// any hot persisted local-model knobs. Callers use it to snapshot exact
+	// pre-restore runtime and managed Pi settings state for fail-closed
+	// compensation.
+	BeforeHotRestore func(ctx context.Context, localKeys []string) error
 	// RestoreDriftedLiveKnobs optionally restores live daemon runtime knobs
 	// that drifted outside persisted overrides. It runs strictly INSIDE the
 	// canonical lock (evalMu -> executor.mu) and AFTER the in-flight Saga
@@ -31,6 +37,13 @@ type ResetDefaultsOptions struct {
 	// (such as an unresponsive engine or LOAD_NO_ROOM refusal) aborts commit
 	// and preserves all overrides and collecting verifications intact.
 	ConfirmReload func(ctx context.Context) error
+	// VerifyBeforeCommit is optionally invoked after hot/live restores, any
+	// required oMLX restart, and reload confirmation succeed, and strictly
+	// BEFORE persisted override records are deleted or collecting verifications
+	// are cancelled. Callers use this to refresh snapshots and verify strict Pi
+	// profile sync so a corrupt Pi tracker or models.json write failure never
+	// permanently drops persisted override records.
+	VerifyBeforeCommit func(ctx context.Context) error
 }
 
 // ResetDefaultsResult summarizes persisted local-model tuning overrides
@@ -333,6 +346,12 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 		return result, errors.New("oMLX restart handler is unavailable for restart-bound overrides")
 	}
 
+	if opts.BeforeHotRestore != nil {
+		if snapErr := opts.BeforeHotRestore(ctx, slices.Clone(localKeys)); snapErr != nil {
+			return result, snapErr
+		}
+	}
+
 	// Phase 1a: Restore hot persisted local-model overrides first, failing
 	// closed on any error without deleting persisted override records.
 	if hasHotOverrides {
@@ -374,6 +393,15 @@ func (s *Service) ResetToDefaults(ctx context.Context, computerID string, opts R
 	if opts.ConfirmReload != nil {
 		if reloadErr := opts.ConfirmReload(ctx); reloadErr != nil {
 			return result, reloadErr
+		}
+	}
+
+	// Phase 2c: Verify final runtime snapshot and strict Pi profile sync
+	// strictly BEFORE deleting persisted override records or cancelling
+	// collecting verifications.
+	if opts.VerifyBeforeCommit != nil {
+		if verifyErr := opts.VerifyBeforeCommit(ctx); verifyErr != nil {
+			return result, verifyErr
 		}
 	}
 

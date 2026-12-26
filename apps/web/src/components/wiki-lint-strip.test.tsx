@@ -8,6 +8,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -254,7 +255,7 @@ describe("WikiLintStrip", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Dismiss warning: / }));
     expect(screen.getByText("All lint items dismissed")).toBeVisible();
     expect(screen.queryByText("Ships May 1 vs July 9")).toBeNull();
 
@@ -284,7 +285,7 @@ describe("WikiLintStrip", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
     await waitFor(() => {
       expect(onRequestFix).toHaveBeenCalledTimes(1);
     });
@@ -317,7 +318,7 @@ describe("WikiLintStrip", () => {
         ]}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
     await waitFor(() => {
       expect(hostileFix).toHaveBeenCalledTimes(1);
     });
@@ -341,7 +342,7 @@ describe("WikiLintStrip", () => {
         warnings={[sampleWarnings[0]!]}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledTimes(1);
     });
@@ -368,7 +369,7 @@ describe("WikiLintStrip", () => {
         warnings={[sampleWarnings[0]!]}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Request fix for / }));
     await waitFor(() => {
       expect(execCommand).toHaveBeenCalledWith("copy");
     });
@@ -392,11 +393,19 @@ describe("WikiLintStrip", () => {
     expect(
       screen.getByRole("heading", { name: zhCN.wikiLint.title }),
     ).toBeVisible();
+    const zhRequestFixPrefix =
+      uxA11yW2Zh.uxA11yW2.requestFixTarget.split("{target}")[0]!;
+    const zhDismissPrefix =
+      uxA11yW2Zh.uxA11yW2.dismissLintWarningTarget.split("{target}")[0]!;
     expect(
-      screen.getAllByRole("button", { name: zhCN.wikiLint.requestFix }),
+      screen.getAllByRole("button", {
+        name: (label) => label.startsWith(zhRequestFixPrefix),
+      }),
     ).toHaveLength(2);
     expect(
-      screen.getAllByRole("button", { name: zhCN.wikiLint.dismiss }),
+      screen.getAllByRole("button", {
+        name: (label) => label.startsWith(zhDismissPrefix),
+      }),
     ).toHaveLength(2);
     expect(
       screen.getAllByText(zhCN.wikiLint.jumpToSource).length,
@@ -416,7 +425,9 @@ describe("WikiLintStrip", () => {
     ).toBeVisible();
 
     fireEvent.click(
-      screen.getAllByRole("button", { name: zhCN.wikiLint.requestFix })[0]!,
+      screen.getAllByRole("button", {
+        name: (label) => label.startsWith(zhRequestFixPrefix),
+      })[0]!,
     );
     await waitFor(() => {
       expect(onRequestFix).toHaveBeenCalledTimes(1);

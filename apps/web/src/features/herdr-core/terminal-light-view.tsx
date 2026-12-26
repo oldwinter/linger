@@ -2,10 +2,12 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Alert01Icon,
   ArrowDown01Icon,
+  ArrowUp01Icon,
   Attachment01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   ClipboardCopyIcon,
+  Clock01Icon,
   Delete02Icon,
   RefreshIcon,
   SentIcon,
@@ -13,7 +15,10 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  lazy,
   memo,
+  Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -41,6 +46,22 @@ import {
   type OptimisticSentBubble,
 } from "./alma-ux-lingerx/conversation-stability";
 import {
+  ConversationImageLightbox,
+  ConversationV2Timeline,
+  type LightboxImageState,
+} from "./alma-ux-lingerx/conversation-v2-items";
+import {
+  ConversationContextPill,
+  QueuedMessagesStrip,
+  SubagentDrillDownDrawer,
+  SubagentsCapsule,
+  TodosProgressCapsule,
+} from "./alma-ux-lingerx/conversation-v2-panels";
+import {
+  hasConversationV2Feature,
+  useConversationV2Stream,
+} from "./alma-ux-lingerx/conversation-v2-state";
+import {
   FileQuoteTray,
   InteractiveSlashBridgeNotice,
   serializeFileQuotesWithDraft,
@@ -51,17 +72,63 @@ import { InteractivePromptCard } from "./alma-ux-lingerx/interactive-prompt-card
 import { PaneHealthBanner } from "./alma-ux-lingerx/pane-health-banner";
 import { parsePrompt } from "./alma-ux-lingerx/prompt-parser";
 import { detectInteractiveSlashCommand } from "./alma-ux-lingerx/session-health-helpers";
+import { hasRewindFeature } from "./alma-ux-lingerx/wave-3a-capabilities";
+import { hasWave3BFeature } from "./alma-ux-lingerx/wave-3b-helpers";
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { useHerdrFullscreenPortal } from "./fullscreen-portal-context";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { TerminalConversation } from "./terminal-conversation";
 import {
   reportsCodingAssistant,
+  terminalCurrentCwd,
   terminalDisplayName,
   terminalStatusWord,
 } from "./tree";
-import type { HerdrCoreConversation, HerdrCoreTerminal } from "./types";
+import type {
+  HerdrCoreBranchResponse,
+  HerdrCoreConversation,
+  HerdrCoreConversationItem,
+  HerdrCoreStatusResponse,
+  HerdrCoreTerminal,
+} from "./types";
+
+const LazyRewindConfirmDialog = lazy(() =>
+  import("./alma-ux-lingerx/rewind-branch-dialogs").then((mod) => ({
+    default: mod.RewindConfirmDialog,
+  })),
+);
+const LazyBranchSessionDialog = lazy(() =>
+  import("./alma-ux-lingerx/rewind-branch-dialogs").then((mod) => ({
+    default: mod.BranchSessionDialog,
+  })),
+);
+const LazyScheduledSendPopover = lazy(() =>
+  import("./alma-ux-lingerx/scheduled-send-popover").then((mod) => ({
+    default: mod.ScheduledSendPopover,
+  })),
+);
+const LazyPermissionModePill = lazy(() =>
+  import("./alma-ux-lingerx/permission-model-pills").then((mod) => ({
+    default: mod.PermissionModePill,
+  })),
+);
+const LazyAgentModelCatalogPill = lazy(() =>
+  import("./alma-ux-lingerx/permission-model-pills").then((mod) => ({
+    default: mod.AgentModelCatalogPill,
+  })),
+);
+const LazyRecapStrip = lazy(() =>
+  import("./alma-ux-lingerx/quiet-ai-assist").then((mod) => ({
+    default: mod.RecapStrip,
+  })),
+);
+const LazyQuickReplyChips = lazy(() =>
+  import("./alma-ux-lingerx/quiet-ai-assist").then((mod) => ({
+    default: mod.QuickReplyChips,
+  })),
+);
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 
 const QUICK_KEYS = [
   { label: "y", keys: ["y", "enter"] },
@@ -124,11 +191,22 @@ function getTranscriptSignature(
   return rawText !== undefined ? `text:${rawText}` : undefined;
 }
 
+function getV2TranscriptSignature(
+  items: readonly HerdrCoreConversationItem[],
+  sessionGeneration: number,
+  agent?: string,
+): string {
+  const last = items.length > 0 ? items[items.length - 1] : undefined;
+  const first = items.length > 0 ? items[0] : undefined;
+  return `v2:${sessionGeneration}:${agent ?? ""}:${items.length}:${first?.id ?? ""}:${last?.id ?? ""}:${last?.text.length ?? 0}:${last?.tool?.result?.length ?? 0}:${String(last?.tool?.done ?? "")}`;
+}
+
 const EMPTY_STAGED_QUOTES: readonly FileQuoteItem[] = [];
 
 interface TerminalLightViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
+  readonly status?: HerdrCoreStatusResponse | null;
   readonly canWrite: boolean;
   readonly onToggleWrite: (stayInConversation: boolean) => void;
   readonly onRefreshList: () => void;
@@ -140,6 +218,7 @@ interface TerminalLightViewProps {
   readonly onJumpToQuoteSource?: (item: FileQuoteItem) => void;
   readonly onSwitchToLiveTerminal?: () => void;
   readonly onReconnect?: () => void;
+  readonly onJumpToTerminal?: (address: string) => void;
 }
 
 interface ActionFeedback {
@@ -150,6 +229,7 @@ interface ActionFeedback {
 export const TerminalLightView = memo(function TerminalLightView({
   client,
   terminal,
+  status = null,
   onRefreshList,
   canWrite,
   onToggleWrite,
@@ -161,8 +241,10 @@ export const TerminalLightView = memo(function TerminalLightView({
   onJumpToQuoteSource,
   onSwitchToLiveTerminal,
   onReconnect,
+  onJumpToTerminal,
 }: TerminalLightViewProps) {
   const t = useT();
+  const simple = Boolean(useHerdrInterfaceMode()?.simple);
   const { active: portalActive, portalContainer } = useHerdrFullscreenPortal();
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   useEffect(() => {
@@ -171,6 +253,10 @@ export const TerminalLightView = memo(function TerminalLightView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const pendingPrependScrollRef = useRef<{
+    readonly prevHeight: number;
+    readonly prevTop: number;
+  } | null>(null);
   const isPinnedToBottomRef = useRef(true);
   const hasInitialScrollRef = useRef(false);
   const prevTranscriptSignatureRef = useRef<string | undefined>(undefined);
@@ -181,6 +267,28 @@ export const TerminalLightView = memo(function TerminalLightView({
   const [answered, setAnswered] = useState<string | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const busyActionRef = useRef<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImageState | null>(
+    null,
+  );
+  const [activeSubagent, setActiveSubagent] = useState<{
+    readonly toolId: string;
+    readonly role?: string;
+  } | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<{
+    readonly item: HerdrCoreConversationItem;
+    readonly triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [branchTarget, setBranchTarget] = useState<{
+    readonly item: HerdrCoreConversationItem;
+    readonly triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [createdBranch, setCreatedBranch] =
+    useState<HerdrCoreBranchResponse | null>(null);
+  const [scheduledSendState, setScheduledSendState] = useState<{
+    readonly open: boolean;
+    readonly triggerEl: HTMLElement | null;
+  }>({ open: false, triggerEl: null });
+  const [scheduledSendCount, setScheduledSendCount] = useState(0);
 
   const [lines, setLines] = useState(120);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -240,6 +348,141 @@ export const TerminalLightView = memo(function TerminalLightView({
     blockedIdentity,
   ]);
 
+  const v2Capable =
+    hasConversationV2Feature(status) &&
+    typeof client.getConversation === "function";
+  const v2 = useConversationV2Stream({
+    client,
+    address: terminal.address,
+    createdMs: terminal.created_ms,
+    enabled: v2Capable,
+    autoRefresh: autoRefresh && isLive,
+  });
+
+  const handleOpenLightbox = useCallback((payload: LightboxImageState) => {
+    setLightboxImage(payload);
+  }, []);
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxImage(null);
+  }, []);
+  const handleInspectSubagent = useCallback((toolId: string, role?: string) => {
+    setActiveSubagent({ toolId, role });
+  }, []);
+  const handleCloseSubagent = useCallback(() => {
+    setActiveSubagent(null);
+  }, []);
+
+  useEffect(() => {
+    setLightboxImage(null);
+    setActiveSubagent(null);
+    setRewindTarget(null);
+    setBranchTarget(null);
+    setCreatedBranch(null);
+    setScheduledSendState({ open: false, triggerEl: null });
+    setScheduledSendCount(0);
+    pendingPrependScrollRef.current = null;
+  }, [
+    client.computerId,
+    client.transportMode,
+    terminal.address,
+    terminal.created_ms,
+    v2.sessionGeneration,
+  ]);
+
+  const terminalCwd = terminalCurrentCwd(terminal);
+  const wave3BCapable = hasWave3BFeature(status);
+  const showPermissionPill = Boolean(
+    wave3BCapable && isLive && typeof client.setPermissionMode === "function",
+  );
+  const showModelCatalogPill = Boolean(
+    wave3BCapable && typeof client.listModels === "function",
+  );
+  const showScheduledSend = Boolean(
+    wave3BCapable &&
+    isLive &&
+    canWrite &&
+    typeof client.listScheduledSends === "function" &&
+    typeof client.putScheduledSend === "function",
+  );
+  const showRecapStrip = Boolean(
+    wave3BCapable && isLive && typeof client.getRecap === "function",
+  );
+  const showQuickReplies = Boolean(
+    wave3BCapable &&
+    isLive &&
+    canWrite &&
+    !isBlocked &&
+    !isWorking &&
+    (statusWord === "done" || statusWord === "idle") &&
+    typeof client.suggestReplies === "function",
+  );
+  const quickReplyTurnKey = `${terminal.address}:${String(terminal.created_ms ?? "")}:${String(terminal.turn ?? 0)}:${String(v2.items.length)}`;
+  const rewindCapable =
+    hasRewindFeature(status) && typeof client.listRewindPoints === "function";
+  const branchCapable =
+    hasRewindFeature(status) && typeof client.branchSession === "function";
+  const rewindPointsQuery = useQuery({
+    queryKey: [
+      "herdr-core",
+      "rewind-points",
+      client.computerId,
+      client.transportMode,
+      terminal.address,
+      terminalCwd,
+      v2.sessionGeneration,
+      v2.items.length,
+    ],
+    enabled: Boolean(v2.isV2Active && rewindCapable),
+    queryFn: ({ signal }) =>
+      client.listRewindPoints!(
+        {
+          address: terminal.address,
+          ...(terminalCwd ? { cwd: terminalCwd } : {}),
+        },
+        signal,
+      ),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const rewindPointMessageIdsKey = (rewindPointsQuery.data?.points ?? [])
+    .map((pt) => pt.message_id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0)
+    .join("\0");
+  const rewindPointMessageIds = useMemo(
+    () =>
+      rewindPointMessageIdsKey
+        ? new Set(rewindPointMessageIdsKey.split("\0"))
+        : undefined,
+    [rewindPointMessageIdsKey],
+  );
+
+  const handleRequestRewind = useCallback(
+    (item: HerdrCoreConversationItem, triggerEl: HTMLElement) => {
+      setBranchTarget(null);
+      setRewindTarget({ item, triggerEl });
+    },
+    [],
+  );
+  const handleRequestBranch = useCallback(
+    (item: HerdrCoreConversationItem, triggerEl: HTMLElement) => {
+      setRewindTarget(null);
+      setBranchTarget({ item, triggerEl });
+    },
+    [],
+  );
+
+  const pendingSubagentIdsKey = v2.pendingSubagents
+    .map((s) => s.tool_id)
+    .join("\0");
+  const pendingSubagentIds = useMemo(
+    () =>
+      pendingSubagentIdsKey
+        ? new Set(pendingSubagentIdsKey.split("\0"))
+        : undefined,
+    [pendingSubagentIdsKey],
+  );
+
   const assistant = reportsCodingAssistant(terminal);
   // Older relays omit the foreground hint. Keep discovery available for them.
   const conversationFor =
@@ -251,6 +494,10 @@ export const TerminalLightView = memo(function TerminalLightView({
         )))
       ? undefined
       : terminal.created_ms;
+  // When v2 is active and the terminal becomes blocked, issue a single
+  // on-demand screen read (no 2.5s/5s polling) so Wave 1's structured
+  // InteractivePromptCard remains available without losing v2 SSE streaming.
+  const needsOnDemandBlockedSnapshot = v2.isV2Active && isBlocked;
   const readQuery = useQuery({
     queryKey: [
       "herdr-core",
@@ -262,14 +509,16 @@ export const TerminalLightView = memo(function TerminalLightView({
       terminal.pid,
       conversationFor,
       lines,
+      needsOnDemandBlockedSnapshot ? blockedIdentity : "normal",
     ],
+    enabled: v2.shouldUseLegacyFallback || needsOnDemandBlockedSnapshot,
     queryFn: async ({ signal }) => {
       try {
         const res = await client.readTerminal(
           terminal.address,
           lines,
           signal,
-          conversationFor,
+          needsOnDemandBlockedSnapshot ? undefined : conversationFor,
         );
         consecutiveReadErrorsRef.current = 0;
         return res;
@@ -281,7 +530,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       }
     },
     refetchInterval: (query) => {
-      if (!autoRefresh || !isLive) return false;
+      if (!v2.shouldUseLegacyFallback || !autoRefresh || !isLive) return false;
       if (query.state.status === "error") {
         const status = readErrorStatus(query.state.error);
         // Pause automatic polling on HTTP 429 rate limits and non-retryable
@@ -321,7 +570,7 @@ export const TerminalLightView = memo(function TerminalLightView({
 
   useEffect(() => {
     setOptimisticBubbles([]);
-  }, [sessionKey]);
+  }, [sessionKey, v2.sessionGeneration]);
 
   useEffect(() => {
     return () => {
@@ -335,11 +584,13 @@ export const TerminalLightView = memo(function TerminalLightView({
   // to the bottom, and never pull the user down while reading earlier output
   // or expanded tool cards.
   const incomingConversation =
+    !v2.isV2Active &&
     Array.isArray(readQuery.data?.conversation?.entries) &&
     readQuery.data.conversation.entries.length > 0
       ? readQuery.data.conversation
       : null;
   const hasExplicitPlainTranscript = Boolean(
+    !v2.isV2Active &&
     readQuery.data &&
     readQuery.data.conversation === undefined &&
     typeof readQuery.data.text === "string" &&
@@ -351,16 +602,19 @@ export const TerminalLightView = memo(function TerminalLightView({
     hasExplicitPlainTranscript,
     isTransientError: readQuery.isError,
   });
-  const conversationEntries = conversation?.entries;
+  const activeConversationEntries = v2.isV2Active
+    ? v2.items
+    : conversation?.entries;
 
   useEffect(() => {
-    if (!conversationEntries || conversationEntries.length === 0) return;
+    if (!activeConversationEntries || activeConversationEntries.length === 0)
+      return;
     setOptimisticBubbles((prev) => {
       if (prev.length === 0) return prev;
-      const next = reconcileOptimisticBubbles(prev, conversationEntries);
+      const next = reconcileOptimisticBubbles(prev, activeConversationEntries);
       return next.length === prev.length ? prev : next;
     });
-  }, [conversationEntries]);
+  }, [activeConversationEntries]);
 
   useEffect(() => {
     if (optimisticBubbles.length === 0) return;
@@ -371,38 +625,57 @@ export const TerminalLightView = memo(function TerminalLightView({
     );
     const timer = window.setTimeout(() => {
       setOptimisticBubbles((prev) =>
-        reconcileOptimisticBubbles(prev, conversationEntries ?? []),
+        reconcileOptimisticBubbles(prev, activeConversationEntries ?? []),
       );
     }, remaining + 25);
     return () => window.clearTimeout(timer);
-  }, [conversationEntries, optimisticBubbles]);
+  }, [activeConversationEntries, optimisticBubbles]);
 
   const parsedScreenPrompt = useMemo(
-    () => (readQuery.data?.text ? parsePrompt(readQuery.data.text) : null),
-    [readQuery.data?.text],
+    () =>
+      readQuery.data?.text &&
+      (v2.shouldUseLegacyFallback || needsOnDemandBlockedSnapshot)
+        ? parsePrompt(readQuery.data.text)
+        : null,
+    [
+      needsOnDemandBlockedSnapshot,
+      readQuery.data?.text,
+      v2.shouldUseLegacyFallback,
+    ],
   );
   const hasStructuredPrompt = Boolean(parsedScreenPrompt && isLive);
-  const hasConversation = Boolean(conversation);
+  const hasConversation = v2.isV2Active || Boolean(conversation);
   const assistantPrompt =
     isBlocked &&
-    (conversation || assistant) &&
+    (hasConversation || assistant) &&
     (terminal.status?.kind === "question" ||
       terminal.status?.kind === "permission");
   const replyLocked = Boolean(
-    (conversation || assistantPrompt) && isBlocked && alreadyAnswered,
+    (hasConversation || assistantPrompt) && isBlocked && alreadyAnswered,
   );
-  const replyPlaceholder = conversation
+  const replyPlaceholder = hasConversation
     ? t(m.conversationReply)
     : isBlocked
       ? t(m.replyBlockedPlaceholder, { target: displayName })
       : t(m.promptPlaceholder, { target: displayName });
-  const transcriptSignature = getTranscriptSignature(
-    conversation,
-    readQuery.data?.text,
-  );
+  const transcriptSignature = v2.isV2Active
+    ? getV2TranscriptSignature(v2.items, v2.sessionGeneration, v2.agent)
+    : getTranscriptSignature(conversation, readQuery.data?.text);
   useLayoutEffect(() => {
     const el = transcriptRef.current;
     if (!el || transcriptSignature === undefined) return;
+
+    const pendingPrepend = pendingPrependScrollRef.current;
+    if (pendingPrepend) {
+      pendingPrependScrollRef.current = null;
+      const delta = el.scrollHeight - pendingPrepend.prevHeight;
+      if (delta > 0) {
+        el.scrollTop = pendingPrepend.prevTop + delta;
+      }
+      prevTranscriptSignatureRef.current = transcriptSignature;
+      prevLayoutStateRef.current = { canWrite, isBlocked };
+      return;
+    }
 
     const contentChanged =
       prevTranscriptSignatureRef.current !== transcriptSignature;
@@ -423,6 +696,17 @@ export const TerminalLightView = memo(function TerminalLightView({
     }
   }, [transcriptSignature, canWrite, isBlocked]);
 
+  async function handleLoadEarlier() {
+    await v2.loadEarlier(() => {
+      const el = transcriptRef.current;
+      if (!el) return;
+      pendingPrependScrollRef.current = {
+        prevHeight: el.scrollHeight,
+        prevTop: el.scrollTop,
+      };
+    });
+  }
+
   function handleTranscriptScroll() {
     const el = transcriptRef.current;
     if (!el) return;
@@ -434,7 +718,9 @@ export const TerminalLightView = memo(function TerminalLightView({
     }
   }
 
-  const hasTranscriptElement = !readQuery.isPending && !readQuery.isError;
+  const hasTranscriptElement = v2.isV2Active
+    ? true
+    : v2.mode !== "loading" && !readQuery.isPending && !readQuery.isError;
   useEffect(() => {
     const el = transcriptRef.current;
     if (!el || !hasTranscriptElement) return;
@@ -509,7 +795,14 @@ export const TerminalLightView = memo(function TerminalLightView({
           3_000,
         );
       }
-      await readQuery.refetch();
+      if (v2.isV2Active) {
+        await v2.refresh();
+        if (isBlocked) {
+          await readQuery.refetch();
+        }
+      } else {
+        await readQuery.refetch();
+      }
       onRefreshList();
     } catch (error) {
       if (
@@ -535,7 +828,7 @@ export const TerminalLightView = memo(function TerminalLightView({
   }
 
   async function verifyPrompt() {
-    if (!conversation && !assistantPrompt) return;
+    if (!hasConversation && !assistantPrompt) return;
     // A second prompt can appear in the same turn. Recheck here even
     // when a mixed-version bridge may not understand the full guard.
     const signal = promptCheck.current;
@@ -621,7 +914,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       blocked,
       ...(typeof terminal.turn === "number" ? { turn: terminal.turn } : {}),
     });
-    if (conversation || assistantPrompt) setAnswered(blockedIdentity);
+    if (hasConversation || assistantPrompt) setAnswered(blockedIdentity);
   }
 
   function handleSend(event: FormEvent<HTMLFormElement>) {
@@ -638,8 +931,8 @@ export const TerminalLightView = memo(function TerminalLightView({
       return;
     }
     const optimistic =
-      conversation || assistant
-        ? createOptimisticBubble(outgoingText, conversation?.entries ?? [])
+      hasConversation || assistant
+        ? createOptimisticBubble(outgoingText, activeConversationEntries ?? [])
         : null;
     if (optimistic) {
       setOptimisticBubbles((prev) => [...prev, optimistic]);
@@ -649,7 +942,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       async () => {
         try {
           if (isBlocked) {
-            if (!conversation && !assistantPrompt && bypassTurnCheck) {
+            if (!hasConversation && !assistantPrompt && bypassTurnCheck) {
               await client.sendPrompt({
                 address: terminal.address,
                 text: outgoingText,
@@ -785,6 +1078,30 @@ export const TerminalLightView = memo(function TerminalLightView({
       ) {
         return;
       }
+      if (lightboxImage) {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxImage(null);
+        return;
+      }
+      if (rewindTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRewindTarget(null);
+        return;
+      }
+      if (branchTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        setBranchTarget(null);
+        return;
+      }
+      if (activeSubagent) {
+        event.preventDefault();
+        event.stopPropagation();
+        setActiveSubagent(null);
+        return;
+      }
       if (confirmingKill) {
         event.preventDefault();
         event.stopPropagation();
@@ -809,7 +1126,14 @@ export const TerminalLightView = memo(function TerminalLightView({
     };
     rootEl.addEventListener("keydown", onKeyDown);
     return () => rootEl.removeEventListener("keydown", onKeyDown);
-  }, [actionsMenuOpen, confirmingKill]);
+  }, [
+    actionsMenuOpen,
+    activeSubagent,
+    branchTarget,
+    confirmingKill,
+    lightboxImage,
+    rewindTarget,
+  ]);
 
   return (
     <div
@@ -820,7 +1144,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          {!conversation ? (
+          {!hasConversation && v2.mode !== "loading" ? (
             <Select
               aria-label={t(m.transcriptTitle)}
               className="min-h-0 h-7 shrink-0 rounded-lg border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
@@ -859,14 +1183,22 @@ export const TerminalLightView = memo(function TerminalLightView({
               )}
             />
             <span>
-              {autoRefresh ? t(m.autoRefreshOn) : t(m.autoRefreshOff)}
+              {v2.isV2Active && autoRefresh
+                ? v2.streamStatus === "reconnecting"
+                  ? t(ux.convV2LiveStreamReconnecting)
+                  : t(ux.convV2LiveStreamActive)
+                : autoRefresh
+                  ? t(m.autoRefreshOn)
+                  : t(m.autoRefreshOff)}
             </span>
           </button>
 
           <Button
             aria-label={t(m.refresh)}
-            loading={readQuery.isFetching}
-            onClick={() => void readQuery.refetch()}
+            loading={v2.isV2Active ? v2.isRefreshing : readQuery.isFetching}
+            onClick={() =>
+              void (v2.isV2Active ? v2.refresh() : readQuery.refetch())
+            }
             size="compactIcon"
             title={t(m.refresh)}
             tone="secondary"
@@ -880,7 +1212,7 @@ export const TerminalLightView = memo(function TerminalLightView({
             data-voice-risk="confirm"
             onClick={() =>
               onToggleWrite(
-                Boolean(conversation || assistantPrompt || assistant),
+                Boolean(hasConversation || assistantPrompt || assistant),
               )
             }
             size="compact"
@@ -901,7 +1233,7 @@ export const TerminalLightView = memo(function TerminalLightView({
                 ref={fileInputRef}
                 type="file"
               />
-              {conversation && !confirmingKill ? (
+              {hasConversation && !confirmingKill ? (
                 <ActionMenu
                   label={t(m.conversationActions)}
                   onOpenChange={setActionsMenuOpen}
@@ -943,7 +1275,7 @@ export const TerminalLightView = memo(function TerminalLightView({
                   ]}
                 />
               ) : null}
-              {!conversation ? (
+              {!hasConversation ? (
                 <>
                   <Button
                     disabled={busyAction !== null && busyAction !== "put"}
@@ -994,7 +1326,7 @@ export const TerminalLightView = memo(function TerminalLightView({
                     {t(m.launchCancel)}
                   </Button>
                 </div>
-              ) : conversation ? null : (
+              ) : hasConversation ? null : (
                 <Button
                   data-voice-risk="never"
                   disabled={busyAction !== null}
@@ -1027,23 +1359,86 @@ export const TerminalLightView = memo(function TerminalLightView({
         </div>
       </div>
 
-      {/* Pane health banner (disconnected / usage_limit) */}
+      {/* v2 Context Usage + Wave 3B Permission Mode & Agent Model Catalog Pills */}
+      {(v2.isV2Active && v2.settings) ||
+      showPermissionPill ||
+      showModelCatalogPill ? (
+        <div
+          className="flex min-w-0 flex-wrap items-center gap-1.5"
+          data-testid="herdr-light-metadata-bar"
+        >
+          {showPermissionPill ? (
+            <Suspense fallback={null}>
+              <LazyPermissionModePill
+                canWrite={canWrite}
+                client={client}
+                onError={(errText) =>
+                  showTransientFeedback({ tone: "danger", text: errText })
+                }
+                settingsPermissionMode={v2.settings?.permission_mode}
+                simple={simple}
+                terminal={terminal}
+              />
+            </Suspense>
+          ) : null}
+          {showModelCatalogPill ? (
+            <Suspense fallback={null}>
+              <LazyAgentModelCatalogPill
+                client={client}
+                currentModel={v2.settings?.model}
+                cwd={terminalCwd || undefined}
+                onSwitchToLiveTerminal={onSwitchToLiveTerminal}
+                simple={simple}
+                terminal={terminal}
+                v2Agent={v2.agent}
+              />
+            </Suspense>
+          ) : null}
+          {v2.isV2Active && v2.settings ? (
+            <ConversationContextPill
+              hideModel={showModelCatalogPill}
+              hidePermission={showPermissionPill}
+              settings={v2.settings}
+              simple={simple}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Pane health banner (disconnected / usage_limit + opt-in auto-resume) */}
       {isLive ? (
         <PaneHealthBanner
+          address={terminal.address}
+          canWrite={canWrite}
+          client={client}
+          createdMs={terminal.created_ms}
           health={terminal.health}
           onReconnect={
             onReconnect ??
             onSwitchToLiveTerminal ??
             (() => {
-              void readQuery.refetch();
+              void (v2.isV2Active ? v2.refresh() : readQuery.refetch());
               onRefreshList();
             })
           }
+          status={status}
         />
       ) : null}
 
+      {/* Wave 3B quiet return recap strip (lazy GET /recap) */}
+      {showRecapStrip ? (
+        <Suspense fallback={null}>
+          <LazyRecapStrip
+            address={terminal.address}
+            client={client}
+            createdMs={terminal.created_ms}
+            enabled={showRecapStrip}
+          />
+        </Suspense>
+      ) : null}
+
       {/* Incomplete screen notice */}
-      {!conversation &&
+      {!hasConversation &&
       readQuery.data &&
       !readQuery.data.complete &&
       readQuery.data.why ? (
@@ -1056,10 +1451,11 @@ export const TerminalLightView = memo(function TerminalLightView({
       <div
         className={cn(
           "relative flex min-h-[120px] flex-1 flex-col overflow-hidden rounded-xl border border-border",
-          conversation ? "bg-background" : "bg-muted/35",
+          hasConversation ? "bg-background" : "bg-muted/35",
         )}
       >
-        {readQuery.isPending && !conversation ? (
+        {(v2.mode === "loading" && !v2.isV2Active) ||
+        (v2.shouldUseLegacyFallback && readQuery.isPending && !conversation) ? (
           <div
             aria-busy="true"
             aria-label={t(m.loadingTranscript)}
@@ -1071,7 +1467,9 @@ export const TerminalLightView = memo(function TerminalLightView({
             <Skeleton className="h-3.5 w-5/6 rounded" />
             <Skeleton className="h-3.5 w-2/3 rounded" />
           </div>
-        ) : readQuery.isError && !isRetainingEmptyGrace ? (
+        ) : v2.shouldUseLegacyFallback &&
+          readQuery.isError &&
+          !isRetainingEmptyGrace ? (
           <div
             className="m-2.5 flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-center text-xs text-[var(--app-status-danger-text)]"
             data-testid="herdr-transcript-error"
@@ -1100,17 +1498,81 @@ export const TerminalLightView = memo(function TerminalLightView({
         ) : (
           <div
             aria-label={t(
-              conversation ? m.conversationTitle : m.transcriptTitle,
+              hasConversation ? m.conversationTitle : m.transcriptTitle,
             )}
             className={cn(
-              "workspace-scrollbar min-w-0 flex-1 overflow-auto p-3 text-foreground",
-              !conversation && "font-mono text-xs leading-relaxed",
+              "workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-auto p-3 text-foreground",
+              !hasConversation && "font-mono text-xs leading-relaxed",
             )}
             data-testid="herdr-transcript"
             onScroll={handleTranscriptScroll}
             ref={transcriptRef}
           >
-            {conversation ? (
+            {v2.isV2Active ? (
+              <div className="flex flex-col gap-3">
+                {v2.hasMore ? (
+                  <div
+                    className="flex justify-center"
+                    data-testid="herdr-v2-load-earlier-bar"
+                  >
+                    <button
+                      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      data-testid="herdr-v2-load-earlier"
+                      disabled={v2.isLoadingEarlier}
+                      onClick={() => void handleLoadEarlier()}
+                      type="button"
+                    >
+                      <Icon icon={ArrowUp01Icon} size={12} />
+                      <span>
+                        {v2.isLoadingEarlier
+                          ? t(ux.convV2LoadingEarlier)
+                          : t(ux.convV2LoadEarlier)}
+                      </span>
+                    </button>
+                  </div>
+                ) : null}
+
+                {v2.items.length > 0 || optimisticBubbles.length > 0 ? (
+                  <ConversationV2Timeline
+                    agent={v2.agent}
+                    canBranchTurns={branchCapable}
+                    client={client}
+                    fallbackTimestampMs={
+                      terminal.status_ms ?? terminal.created_ms
+                    }
+                    items={v2.items}
+                    liveItems={v2.liveItems}
+                    liveStartIndex={v2.liveStartIndex}
+                    onInspectSubagent={handleInspectSubagent}
+                    onOpenLightbox={handleOpenLightbox}
+                    onRequestBranch={
+                      branchCapable ? handleRequestBranch : undefined
+                    }
+                    onRequestRewind={
+                      rewindCapable ? handleRequestRewind : undefined
+                    }
+                    optimisticBubbles={optimisticBubbles}
+                    pendingSubagentIds={pendingSubagentIds}
+                    rewindPointMessageIds={rewindPointMessageIds}
+                    settledItems={v2.settledItems}
+                    simple={simple}
+                  />
+                ) : isWorking ? (
+                  <div
+                    className="flex h-full min-h-24 items-center justify-center gap-2 text-xs text-muted-foreground"
+                    data-testid="herdr-conversation-working-empty"
+                    role="status"
+                  >
+                    <Spinner size={13} />
+                    <span>{t(ux.conversationWorkingQuiet)}</span>
+                  </div>
+                ) : (
+                  <pre className="m-0 whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
+                    {t(m.transcriptEmpty)}
+                  </pre>
+                )}
+              </div>
+            ) : conversation ? (
               <TerminalConversation
                 conversation={conversation}
                 fallbackTimestampMs={terminal.status_ms ?? terminal.created_ms}
@@ -1137,7 +1599,23 @@ export const TerminalLightView = memo(function TerminalLightView({
           </div>
         )}
 
-        {showJumpToLatest && !readQuery.isError ? (
+        {activeSubagent ? (
+          <SubagentDrillDownDrawer
+            address={terminal.address}
+            client={client}
+            createdMs={terminal.created_ms}
+            lightboxOpen={lightboxImage !== null}
+            onClose={handleCloseSubagent}
+            onOpenLightbox={handleOpenLightbox}
+            roleLabel={activeSubagent.role}
+            simple={simple}
+            toolId={activeSubagent.toolId}
+          />
+        ) : null}
+
+        {showJumpToLatest &&
+        (!v2.shouldUseLegacyFallback || !readQuery.isError) &&
+        !activeSubagent ? (
           <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
             <button
               className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-card/95 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1151,12 +1629,57 @@ export const TerminalLightView = memo(function TerminalLightView({
         ) : null}
       </div>
 
+      {/* v2 Background Subagents Capsule */}
+      {v2.isV2Active && v2.pendingSubagents.length > 0 ? (
+        <SubagentsCapsule
+          activeToolId={activeSubagent?.toolId ?? null}
+          onSelectSubagent={handleInspectSubagent}
+          simple={simple}
+          subagents={v2.pendingSubagents}
+        />
+      ) : null}
+
+      {/* v2 Plan / Todos Progress Capsule */}
+      {v2.isV2Active && v2.todos.length > 0 ? (
+        <TodosProgressCapsule todos={v2.todos} />
+      ) : null}
+
+      {/* v2 Queued Messages Strip */}
+      {v2.isV2Active && v2.queued.length > 0 ? (
+        <QueuedMessagesStrip
+          address={terminal.address}
+          agent={v2.agent}
+          canWrite={canWrite}
+          client={client}
+          isLive={isLive}
+          onError={(errText) =>
+            showTransientFeedback({ tone: "danger", text: errText })
+          }
+          onSentNow={() => {
+            showTransientFeedback(
+              {
+                tone: "success",
+                text: t(m.sentFeedback, { target: displayName }),
+              },
+              3_000,
+            );
+            void v2.refresh();
+            onRefreshList();
+          }}
+          queued={v2.queued}
+          simple={simple}
+        />
+      ) : null}
+
       {/* Structured Interactive Prompt / Approval Card (A1.2) or fallback Blocked Attention Banner */}
       {hasStructuredPrompt ? (
         <InteractivePromptCard
           canWrite={canWrite}
           client={client}
           onRefresh={() => {
+            if (v2.isV2Active) {
+              void v2.refresh();
+            }
             void readQuery.refetch();
             onRefreshList();
           }}
@@ -1262,6 +1785,46 @@ export const TerminalLightView = memo(function TerminalLightView({
         </div>
       ) : null}
 
+      {/* Branch created notification banner with 1-click jump */}
+      {createdBranch ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2.5 py-1.5 text-xs text-[var(--app-status-success-text)]"
+          data-testid="herdr-branch-created-banner"
+          role="status"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={13} />
+            <span className="truncate">{t(ux.branchSuccessFeedback)}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            {createdBranch.new_address && onJumpToTerminal ? (
+              <Button
+                data-testid="herdr-branch-jump-btn"
+                onClick={() => {
+                  const addr = createdBranch.new_address!;
+                  setCreatedBranch(null);
+                  onJumpToTerminal(addr);
+                }}
+                size="compact"
+                tone="primary"
+                type="button"
+              >
+                {t(ux.branchJumpAction)}
+              </Button>
+            ) : null}
+            <button
+              aria-label={t(m.dismissNotice)}
+              className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+              data-voice-close=""
+              onClick={() => setCreatedBranch(null)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Action delivery feedback / stale turn conflict / error */}
       {feedback ? (
         <div
@@ -1349,7 +1912,7 @@ export const TerminalLightView = memo(function TerminalLightView({
       {/* Quick approval key bar + prompt/reply sender */}
       {canWrite && isLive ? (
         <div className="flex shrink-0 flex-col gap-2">
-          {!conversation && !assistantPrompt && !hasStructuredPrompt ? (
+          {!hasConversation && !assistantPrompt && !hasStructuredPrompt ? (
             <div
               aria-label={t(m.quickKeysLabel)}
               className="flex flex-wrap items-center gap-1"
@@ -1384,6 +1947,23 @@ export const TerminalLightView = memo(function TerminalLightView({
                 </Button>
               ))}
             </div>
+          ) : null}
+
+          {/* Wave 3B Quick Reply Chips (idle/done turns only, never while blocked) */}
+          {showQuickReplies ? (
+            <Suspense fallback={null}>
+              <LazyQuickReplyChips
+                address={terminal.address}
+                client={client}
+                createdMs={terminal.created_ms}
+                enabled={showQuickReplies}
+                onFillDraft={(replyText) => {
+                  setPrompt(replyText);
+                  replyRef.current?.focus();
+                }}
+                turnKey={quickReplyTurnKey}
+              />
+            </Suspense>
           ) : null}
 
           <form className="flex flex-col gap-1.5" onSubmit={handleSend}>
@@ -1422,23 +2002,135 @@ export const TerminalLightView = memo(function TerminalLightView({
                 <span>{isBlocked ? t(m.sendReply) : t(m.sendPrompt)}</span>
               </Button>
             </div>
-            {conversation || assistantPrompt ? (
-              <p className="px-0.5 text-[11px] text-muted-foreground">
-                {t(m.conversationScope)}
-              </p>
-            ) : isBlocked ? (
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
-                <input
-                  checked={bypassTurnCheck}
-                  className="size-3 rounded border-border"
-                  onChange={(event) => setBypassTurnCheck(event.target.checked)}
-                  type="checkbox"
-                />
-                <span>{t(m.forceWhenBlocked)}</span>
-              </label>
+            {hasConversation ||
+            assistantPrompt ||
+            isBlocked ||
+            showScheduledSend ? (
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                {hasConversation || assistantPrompt ? (
+                  <p className="min-w-0 px-0.5 text-[11px] text-muted-foreground">
+                    {t(m.conversationScope)}
+                  </p>
+                ) : isBlocked ? (
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input
+                      checked={bypassTurnCheck}
+                      className="size-3 rounded border-border"
+                      onChange={(event) =>
+                        setBypassTurnCheck(event.target.checked)
+                      }
+                      type="checkbox"
+                    />
+                    <span>{t(m.forceWhenBlocked)}</span>
+                  </label>
+                ) : (
+                  <span />
+                )}
+                {showScheduledSend ? (
+                  <Button
+                    aria-label={t(ux.scheduledSendTrigger)}
+                    data-testid="herdr-scheduled-send-trigger"
+                    disabled={busyAction !== null}
+                    onClick={(event) =>
+                      setScheduledSendState({
+                        open: true,
+                        triggerEl: event.currentTarget,
+                      })
+                    }
+                    size="compact"
+                    title={t(ux.scheduledSendTrigger)}
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon icon={Clock01Icon} size={12} />
+                    <span>{t(ux.scheduledSendTrigger)}</span>
+                    {scheduledSendCount > 0 ? (
+                      <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
+                        {scheduledSendCount}
+                      </span>
+                    ) : null}
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </form>
         </div>
+      ) : null}
+
+      <ConversationImageLightbox
+        image={lightboxImage}
+        onClose={handleCloseLightbox}
+      />
+
+      {rewindTarget ? (
+        <Suspense fallback={null}>
+          <LazyRewindConfirmDialog
+            address={terminal.address}
+            client={client}
+            cwd={terminalCwd || undefined}
+            messageId={rewindTarget.item.id}
+            onClose={() => setRewindTarget(null)}
+            onRewound={(_result, rewoundPrompt) => {
+              if (rewoundPrompt) {
+                setPrompt(rewoundPrompt);
+              }
+              showTransientFeedback(
+                { tone: "success", text: t(ux.rewindSuccessFeedback) },
+                4_000,
+              );
+              void v2.refresh();
+              void rewindPointsQuery.refetch();
+              onRefreshList();
+              replyRef.current?.focus();
+            }}
+            open
+            promptText={rewindTarget.item.text}
+            simple={simple}
+            triggerEl={rewindTarget.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+
+      {branchTarget ? (
+        <Suspense fallback={null}>
+          <LazyBranchSessionDialog
+            address={terminal.address}
+            client={client}
+            messageId={branchTarget.item.id}
+            onBranched={(result) => {
+              setCreatedBranch(result);
+              onRefreshList();
+            }}
+            onClose={() => setBranchTarget(null)}
+            open
+            promptText={branchTarget.item.text}
+            simple={simple}
+            triggerEl={branchTarget.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+
+      {scheduledSendState.open ? (
+        <Suspense fallback={null}>
+          <LazyScheduledSendPopover
+            address={terminal.address}
+            client={client}
+            initialDraft={prompt}
+            onClose={() =>
+              setScheduledSendState({ open: false, triggerEl: null })
+            }
+            onQueueCountChange={setScheduledSendCount}
+            onScheduled={(item) => {
+              if (item.text.trim() === prompt.trim()) {
+                setPrompt("");
+              }
+              onRefreshList();
+            }}
+            open
+            simple={simple}
+            triggerEl={scheduledSendState.triggerEl}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

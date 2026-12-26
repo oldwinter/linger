@@ -120,6 +120,212 @@ func TestNormalizeWindowValidationAndTimezone(t *testing.T) {
 	})
 }
 
+func TestComputeSummaryDaysSinceInstallUsesLocalCalendarDays(t *testing.T) {
+	type testCase struct {
+		name              string
+		timeZone          string
+		installed         time.Time
+		now               time.Time
+		physicalDuration  time.Duration
+		wantDaysSinceInst int
+	}
+
+	cases := []testCase{
+		{
+			name:              "late evening to next local day in Shanghai without activity",
+			timeZone:          "Asia/Shanghai",
+			installed:         time.Date(2026, 1, 1, 23, 30, 0, 0, time.FixedZone("CST", 8*60*60)),
+			now:               time.Date(2026, 1, 2, 0, 30, 0, 0, time.FixedZone("CST", 8*60*60)),
+			physicalDuration:  time.Hour,
+			wantDaysSinceInst: 2,
+		},
+		{
+			name:              "spring forward 23 hour day in Los Angeles without activity",
+			timeZone:          "America/Los_Angeles",
+			installed:         time.Date(2026, 3, 8, 0, 30, 0, 0, time.FixedZone("PST", -8*60*60)),
+			now:               time.Date(2026, 3, 9, 0, 30, 0, 0, time.FixedZone("PDT", -7*60*60)),
+			physicalDuration:  23 * time.Hour,
+			wantDaysSinceInst: 2,
+		},
+		{
+			name:              "fall back 24.5 hours within one Los Angeles calendar day",
+			timeZone:          "America/Los_Angeles",
+			installed:         time.Date(2026, 11, 1, 0, 15, 0, 0, time.FixedZone("PDT", -7*60*60)),
+			now:               time.Date(2026, 11, 1, 23, 45, 0, 0, time.FixedZone("PST", -8*60*60)),
+			physicalDuration:  24*time.Hour + 30*time.Minute,
+			wantDaysSinceInst: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.timeZone)
+			if err != nil {
+				t.Fatalf("LoadLocation(%q): %v", tc.timeZone, err)
+			}
+			installedLocal := tc.installed.In(loc)
+			nowLocal := tc.now.In(loc)
+			if got := nowLocal.UTC().Sub(installedLocal.UTC()); got != tc.physicalDuration {
+				t.Fatalf("physical elapsed duration = %s, want %s", got, tc.physicalDuration)
+			}
+
+			snap := RawSnapshot{InstalledAt: &installedLocal}
+			svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return tc.now.UTC() })
+			sum, err := svc.GetSummary(context.Background(), QueryInput{
+				TenantID:        "ten_days",
+				HumanActorID:    "act_human",
+				Period:          PeriodYear,
+				Year:            nowLocal.Year(),
+				HasExplicitYear: true,
+				TimeZone:        tc.timeZone,
+			})
+			if err != nil {
+				t.Fatalf("GetSummary: %v", err)
+			}
+			if sum.Meta.ActiveDays != 0 {
+				t.Fatalf("ActiveDays = %d, want 0 for an empty snapshot", sum.Meta.ActiveDays)
+			}
+			if sum.Meta.DaysSinceInstall != tc.wantDaysSinceInst {
+				t.Fatalf("DaysSinceInstall = %d, want %d from local calendar dates", sum.Meta.DaysSinceInstall, tc.wantDaysSinceInst)
+			}
+		})
+	}
+}
+
+func TestComputeSummaryDaysSinceInstallMatchesActiveDays(t *testing.T) {
+	cases := []struct {
+		name      string
+		timeZone  string
+		installed time.Time
+		now       time.Time
+	}{
+		{
+			name:      "late evening to next local day in Shanghai",
+			timeZone:  "Asia/Shanghai",
+			installed: time.Date(2026, 1, 1, 23, 30, 0, 0, time.FixedZone("CST", 8*60*60)),
+			now:       time.Date(2026, 1, 2, 0, 30, 0, 0, time.FixedZone("CST", 8*60*60)),
+		},
+		{
+			name:      "spring forward 23 hour day in Los Angeles",
+			timeZone:  "America/Los_Angeles",
+			installed: time.Date(2026, 3, 8, 0, 30, 0, 0, time.FixedZone("PST", -8*60*60)),
+			now:       time.Date(2026, 3, 9, 0, 30, 0, 0, time.FixedZone("PDT", -7*60*60)),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.timeZone)
+			if err != nil {
+				t.Fatalf("LoadLocation(%q): %v", tc.timeZone, err)
+			}
+			installedLocal := tc.installed.In(loc)
+			nowLocal := tc.now.In(loc)
+			messages := []MessageFact{
+				{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: installedLocal.UTC()},
+				{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: nowLocal.UTC()},
+			}
+			snap := RawSnapshot{InstalledAt: &installedLocal, Messages: messages}
+			svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return tc.now.UTC() })
+			sum, err := svc.GetSummary(context.Background(), QueryInput{
+				TenantID:        "ten_days",
+				HumanActorID:    "act_human",
+				Period:          PeriodYear,
+				Year:            nowLocal.Year(),
+				HasExplicitYear: true,
+				TimeZone:        tc.timeZone,
+			})
+			if err != nil {
+				t.Fatalf("GetSummary: %v", err)
+			}
+			if sum.Meta.ActiveDays != 2 || sum.Meta.DaysSinceInstall != 2 {
+				t.Fatalf("ActiveDays=%d DaysSinceInstall=%d, want 2/2 with events inside the install-to-now window", sum.Meta.ActiveDays, sum.Meta.DaysSinceInstall)
+			}
+		})
+	}
+}
+
+func TestComputeSummaryDaysSinceInstallDefensiveBounds(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	nowLocal := time.Date(2026, 12, 19, 12, 0, 0, 0, loc)
+
+	t.Run("future installation is at least one day", func(t *testing.T) {
+		installed := time.Date(2026, 12, 20, 12, 0, 0, 0, loc)
+		svc := NewWithReader(&stubReader{snap: RawSnapshot{InstalledAt: &installed}}, nil, func() time.Time { return nowLocal.UTC() })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{
+			TenantID:        "ten_future",
+			Period:          PeriodYear,
+			Year:            nowLocal.Year(),
+			HasExplicitYear: true,
+			TimeZone:        "Asia/Shanghai",
+		})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		if sum.Meta.DaysSinceInstall != 1 {
+			t.Fatalf("DaysSinceInstall = %d, want 1 for a future installation", sum.Meta.DaysSinceInstall)
+		}
+	})
+
+	t.Run("active days keep the count from falling below observed activity", func(t *testing.T) {
+		installed := time.Date(2026, 12, 20, 12, 0, 0, 0, loc)
+		snap := RawSnapshot{
+			InstalledAt: &installed,
+			Messages: []MessageFact{
+				{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: time.Date(2026, 12, 18, 12, 0, 0, 0, loc)},
+				{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: time.Date(2026, 12, 19, 12, 0, 0, 0, loc)},
+			},
+		}
+		svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return nowLocal.UTC() })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{
+			TenantID:        "ten_future",
+			Period:          PeriodYear,
+			Year:            nowLocal.Year(),
+			HasExplicitYear: true,
+			TimeZone:        "Asia/Shanghai",
+		})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		if sum.Meta.ActiveDays != 2 || sum.Meta.DaysSinceInstall != 2 {
+			t.Fatalf("ActiveDays=%d DaysSinceInstall=%d, want 2/2", sum.Meta.ActiveDays, sum.Meta.DaysSinceInstall)
+		}
+	})
+
+	activeDayMessages := []MessageFact{
+		{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: time.Date(2026, 12, 18, 12, 0, 0, 0, loc)},
+		{RoomID: "room_1", AuthorActorID: "act_human", AuthorKind: "human", CreatedAt: time.Date(2026, 12, 19, 12, 0, 0, 0, loc)},
+	}
+	for _, tc := range []struct {
+		name        string
+		installedAt *time.Time
+	}{
+		{name: "missing installation timestamp", installedAt: nil},
+		{name: "zero installation timestamp", installedAt: func() *time.Time { zero := time.Time{}; return &zero }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := RawSnapshot{InstalledAt: tc.installedAt, Messages: activeDayMessages}
+			svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return nowLocal.UTC() })
+			sum, err := svc.GetSummary(context.Background(), QueryInput{
+				TenantID:        "ten_missing_install",
+				Period:          PeriodYear,
+				Year:            nowLocal.Year(),
+				HasExplicitYear: true,
+				TimeZone:        "Asia/Shanghai",
+			})
+			if err != nil {
+				t.Fatalf("GetSummary: %v", err)
+			}
+			if sum.Meta.ActiveDays != 2 || sum.Meta.DaysSinceInstall != 0 {
+				t.Fatalf("ActiveDays=%d DaysSinceInstall=%d, want 2/0 without an installation timestamp", sum.Meta.ActiveDays, sum.Meta.DaysSinceInstall)
+			}
+		})
+	}
+}
+
 func TestComputeSummaryEmptySparseZeroSafe(t *testing.T) {
 	nowUTC := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	svc := NewWithReader(&stubReader{}, nil, func() time.Time { return nowUTC })
@@ -515,5 +721,107 @@ func TestClassifyLocalModelAndArchetypes(t *testing.T) {
 				t.Fatalf("got (%s, %s), want (%s, %s)", arch, pal, tc.wantArch, tc.wantPalette)
 			}
 		})
+	}
+}
+
+func TestClassifyModelFamily(t *testing.T) {
+	cases := []struct {
+		provider string
+		model    string
+		isLocal  bool
+		want     string
+	}{
+		{"omlx", "omlx/qwen3-32b", true, ModelFamilyLocal},
+		{"anthropic", "claude-opus-4", false, ModelFamilyClaude},
+		{"openai", "gpt-5.3-codex", false, ModelFamilyOpenAI},
+		{"google", "gemini-2.5-pro", false, ModelFamilyGemini},
+		{"deepseek", "deepseek-r1", false, ModelFamilyOther},
+	}
+	for _, tc := range cases {
+		if got := ClassifyModelFamily(tc.provider, tc.model, tc.isLocal); got != tc.want {
+			t.Fatalf("ClassifyModelFamily(%q, %q, %v) = %q, want %q", tc.provider, tc.model, tc.isLocal, got, tc.want)
+		}
+	}
+}
+
+func TestComputeSummaryPopulatesStoryData(t *testing.T) {
+	nowUTC := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	bounds, err := NormalizeWindow(nowUTC, QueryInput{
+		Period:          PeriodYear,
+		Year:            2026,
+		HasExplicitYear: true,
+		HumanActorID:    "act_human",
+		TimeZone:        "UTC",
+	})
+	if err != nil {
+		t.Fatalf("NormalizeWindow failed: %v", err)
+	}
+
+	snap := RawSnapshot{
+		ActivityBuckets: []ActivityBucketFact{
+			{LocalDate: "2026-06-10", LocalHour: 14, TotalMessages: 12, UserMessages: 5, AgentMessages: 7, AgentRuns: 4, AutonomyEvents: 11},
+			{LocalDate: "2026-11-02", LocalHour: 23, TotalMessages: 28, UserMessages: 10, AgentMessages: 18, AgentRuns: 9, AutomationsExecuted: 3, AutonomyEvents: 30},
+		},
+		AgentCounts: []AgentActivityFact{
+			{AgentActorID: "ag_am", AgentName: "Another Me", AgentType: "anotherme", DirectCount: 20},
+			{AgentActorID: "ag_arch", AgentName: "System Architect", AgentType: "general", DelegatedCount: 14},
+		},
+		RoomSummaries: []RoomActivityFact{
+			{RoomID: "room_1", RoomTitle: "Release Council", MessageCount: 40},
+		},
+		RoomAgentCounts: []RoomAgentActivityFact{
+			{RoomID: "room_1", AgentActorID: "ag_am", AgentName: "Another Me", Count: 18},
+			{RoomID: "room_1", AgentActorID: "ag_arch", AgentName: "System Architect", Count: 12},
+		},
+		ModelUsage: []ModelUsageFact{
+			{BucketDay: "2026-06-10", Provider: "omlx", Model: "omlx/qwen3-32b", RunCount: 6, LocalTokens: 120000, TotalTokens: 120000},
+			{BucketDay: "2026-06-10", Provider: "anthropic", Model: "claude-sonnet-4", RunCount: 2, CloudTokens: 40000, TotalTokens: 40000, EstimatedCostMicroUSD: 1_500_000},
+			{BucketDay: "2026-11-02", Provider: "anthropic", Model: "claude-sonnet-4", RunCount: 8, CloudTokens: 200000, TotalTokens: 200000, EstimatedCostMicroUSD: 4_250_000},
+		},
+		Devices: []DeviceFact{
+			{ID: "comp_1", Label: "Mac Studio", Kind: DeviceKindDesktop, Status: "online"},
+			{ID: "paired_mobile", Label: "Mobile App", Kind: DeviceKindMobile, Status: "online"},
+		},
+		HighlightRoomDaily: []RoomDailyCountFact{
+			{LocalDate: "2026-06-10", Count: 12},
+			{LocalDate: "2026-11-02", Count: 28},
+		},
+		RunDurations: []RunDurationFact{
+			{LocalDate: "2026-11-02", Label: "Release Council", Hours: 18.5, Count: 9},
+			{LocalDate: "2026-11-02", Label: "Morning Brief", Hours: 8.2, Count: 4},
+		},
+	}
+
+	sum := ComputeSummary(nowUTC, bounds, snap)
+	if sum.Story == nil {
+		t.Fatal("expected Story to be populated")
+	}
+	if len(sum.Story.DailyActivity) != 2 || sum.Story.DailyActivity[0].Day != "2026-06-10" || sum.Story.DailyActivity[1].TotalEvents != 40 {
+		t.Fatalf("unexpected DailyActivity: %+v", sum.Story.DailyActivity)
+	}
+	if len(sum.Story.FamilyTimeline) != 2 || sum.Story.FamilyTimeline[0].Start != "2026-06" || sum.Story.FamilyTimeline[0].Local != 0.75 {
+		t.Fatalf("unexpected FamilyTimeline: %+v", sum.Story.FamilyTimeline)
+	}
+	if len(sum.Story.MainModelDays) != 2 || sum.Story.MainModelDays[0].Model != "omlx/qwen3-32b" || sum.Story.MainModelDays[1].Model != "claude-sonnet-4" {
+		t.Fatalf("unexpected MainModelDays: %+v", sum.Story.MainModelDays)
+	}
+	// Aggregated topModels must deduplicate claude-sonnet-4 across two bucket days (2+8 = 10 runs).
+	if len(sum.LocalAutonomy.TopModels) != 2 || sum.LocalAutonomy.TopModels[0].Name != "claude-sonnet-4" || sum.LocalAutonomy.TopModels[0].Count != 10 {
+		t.Fatalf("expected deduplicated TopModels, got %+v", sum.LocalAutonomy.TopModels)
+	}
+	if sum.Story.TotalTokens != 360000 || sum.Story.EstimatedCostUsd != 5.75 {
+		t.Fatalf("unexpected tokens/cost: tokens=%d cost=%.2f", sum.Story.TotalTokens, sum.Story.EstimatedCostUsd)
+	}
+	if len(sum.Story.Devices) != 2 || sum.Story.Devices[0].Label != "Mac Studio" {
+		t.Fatalf("unexpected Devices: %+v", sum.Story.Devices)
+	}
+	if len(sum.Story.AgentFlows) != 1 || sum.Story.AgentFlows[0].FromName != "Another Me" || sum.Story.AgentFlows[0].ToName != "System Architect" || sum.Story.AgentFlows[0].Count != 12 {
+		t.Fatalf("unexpected AgentFlows: %+v", sum.Story.AgentFlows)
+	}
+	if len(sum.Story.HighlightRoomDaily) != 2 || sum.Story.HighlightRoomDaily[1].Count != 28 {
+		t.Fatalf("unexpected HighlightRoomDaily: %+v", sum.Story.HighlightRoomDaily)
+	}
+	if sum.Story.PeakWorkday == nil || sum.Story.PeakWorkday.Day != "2026-11-02" || math.Abs(sum.Story.PeakWorkday.AgentHours-26.7) > 0.01 || len(sum.Story.PeakWorkday.Segments) != 2 {
+		t.Fatalf("unexpected PeakWorkday: %+v", sum.Story.PeakWorkday)
 	}
 }

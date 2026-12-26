@@ -29,7 +29,9 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxStateIsolationMessages as uxm } from "@/i18n/ux-state-isolation.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   teamBotKnowledgeQueryOptions,
@@ -829,6 +831,15 @@ function TeamBotsPanelBody({
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(mem.memory_key)
+                                        ? t(uxa.deletePrivateMemoryTarget, {
+                                            key: compactAriaTarget(
+                                              mem.memory_key,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateMemory.isPending
@@ -902,6 +913,19 @@ function TeamBotsPanelBody({
                                     </p>
                                   </div>
                                   <Button
+                                    aria-label={
+                                      compactAriaTarget(
+                                        conn.connector_label ||
+                                          conn.connector_id,
+                                      )
+                                        ? t(uxa.deletePrivateConnectorTarget, {
+                                            name: compactAriaTarget(
+                                              conn.connector_label ||
+                                                conn.connector_id,
+                                            ),
+                                          })
+                                        : undefined
+                                    }
                                     data-voice-risk="never"
                                     disabled={
                                       mutations.deletePrivateConnector.isPending
@@ -1141,6 +1165,13 @@ function TeamBotsPanelBody({
                             {canManage && item.status === "pending_approval" ? (
                               <div className="flex items-center gap-2 pt-1">
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.approveContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending
@@ -1161,6 +1192,13 @@ function TeamBotsPanelBody({
                                   {t(m.approveContribAction)}
                                 </Button>
                                 <Button
+                                  aria-label={
+                                    compactAriaTarget(item.title)
+                                      ? t(uxa.rejectContributionTarget, {
+                                          title: compactAriaTarget(item.title),
+                                        })
+                                      : undefined
+                                  }
                                   data-voice-risk="confirm"
                                   disabled={
                                     mutations.reviewContribution.isPending

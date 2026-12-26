@@ -14,6 +14,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ActorAvatar } from "../../members/actor-avatar";
+import { uxCoreChatW8bMessages as ux } from "../ux-core-chat-w8b.messages";
 import { VoiceCallAudioPopover } from "./voice-call-audio-popover";
 import { voiceCallMessages as m } from "./voice-call-experience.messages";
 import { HANG_UP_ICON as hangUpIcon } from "./voice-hang-up-icon";
@@ -58,7 +59,7 @@ export default function VoiceCallShellCapsule({
   const assistantName =
     recipient?.kind === "agent"
       ? recipient.display_name
-      : roomName || "Another Me";
+      : roomName || t(ux.voiceCallAssistantFallback);
   const startedMs = Date.parse(session.startedAt);
   const elapsedMs = Number.isFinite(startedMs)
     ? Math.max(0, nowMs - startedMs)

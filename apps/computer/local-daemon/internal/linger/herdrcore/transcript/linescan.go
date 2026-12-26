@@ -12,7 +12,8 @@ import (
 const (
 	lineScanBufSize         = 1 << 20  // 1 MiB pooled scan buffer
 	maxLineBytes            = 16 << 20 // 16 MiB single-line safety cap
-	largeFileScanThreshold  = 8 << 20  // >8 MiB files acquire a bounded background scan slot
+	maxRetainedCarryCap     = 256 << 10
+	largeFileScanThreshold  = 8 << 20 // >8 MiB files acquire a bounded background scan slot
 	maxConcurrentLargeScans = 4
 )
 
@@ -47,7 +48,8 @@ func AcquireLargeScanSlot(ctx context.Context, fileSize int64) (release func(), 
 // from f across [startOffset, endOffset) using a pooled 1 MiB read buffer.
 // Each callback receives the exact byte offset where the line starts, the byte
 // offset immediately after the line (including line ending), and the trimmed
-// line bytes without trailing \r\n. Returning false stops scanning early.
+// line bytes without trailing \r\n. Oversized rows produce one nil line to
+// keep physical row numbers aligned with companion files. Returning false stops early.
 func ScanLinesRange(
 	ctx context.Context,
 	f *os.File,
@@ -72,6 +74,7 @@ func ScanLinesRange(
 	defer lineBufPool.Put(bufPtr)
 
 	var carry []byte
+	var oversized bool
 	carryOffset := startOffset
 	pos := startOffset
 
@@ -93,14 +96,17 @@ func ScanLinesRange(
 			for len(chunk) > 0 {
 				nl := bytes.IndexByte(chunk, '\n')
 				if nl < 0 {
+					if oversized {
+						break
+					}
 					if len(carry) == 0 {
 						carryOffset = chunkPos
 					}
 					if len(carry)+len(chunk) <= maxLineBytes {
 						carry = append(carry, chunk...)
 					} else {
-						// Oversized single line: preserve cap and continue until next newline.
-						carry = carry[:0]
+						oversized = true
+						carry = nil
 					}
 					break
 				}
@@ -108,7 +114,10 @@ func ScanLinesRange(
 				nextPos := chunkPos + int64(len(segment))
 				var lineStart int64
 				var fullLine []byte
-				if len(carry) > 0 {
+				if oversized {
+					lineStart = carryOffset
+					oversized = false
+				} else if len(carry) > 0 {
 					lineStart = carryOffset
 					if len(carry)+len(segment) <= maxLineBytes {
 						carry = append(carry, segment...)
@@ -118,13 +127,14 @@ func ScanLinesRange(
 					lineStart = chunkPos
 					fullLine = segment
 				}
-				if len(fullLine) > 0 {
-					trimmed := bytes.TrimRight(fullLine, "\r\n")
-					if !onLine(lineStart, nextPos, trimmed) {
-						return bytesRead, nil
-					}
+				if !onLine(lineStart, nextPos, bytes.TrimRight(fullLine, "\r\n")) {
+					return bytesRead, nil
 				}
-				carry = carry[:0]
+				if cap(carry) > maxRetainedCarryCap {
+					carry = nil
+				} else {
+					carry = carry[:0]
+				}
 				chunk = chunk[nl+1:]
 				chunkPos = nextPos
 			}
@@ -137,7 +147,7 @@ func ScanLinesRange(
 		}
 	}
 
-	if len(carry) > 0 {
+	if oversized || len(carry) > 0 {
 		trimmed := bytes.TrimRight(carry, "\r\n")
 		onLine(carryOffset, pos, trimmed)
 	}

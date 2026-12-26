@@ -185,6 +185,9 @@ type Options struct {
 	// AntigravityEnv resolves the live host environment for read-only
 	// Antigravity status inspection.
 	AntigravityEnv func() map[string]string
+	// AntigravityCLIExecutable resolves the discovered official `agy` binary
+	// for proactive live quota refreshes when Orca's cached snapshot is stale.
+	AntigravityCLIExecutable func(ctx context.Context, env map[string]string) string
 	// OnAntigravityRefreshRequested notifies the runtime monitor to immediately
 	// re-probe Antigravity when an on-demand inspection observes a newer account
 	// or recovered state.
@@ -269,31 +272,35 @@ type computerUseController interface {
 }
 
 type Daemon struct {
-	controlPlane          transport.ControlPlane
-	identityStore         transport.IdentityStore
-	executor              provider.Executor
-	protocolVersion       string
-	computerID            string
-	operationResolver     OperationResolver
-	enabledRuntimes       []string
-	ledger                OperationLedgerStore
-	registrations         registration.Store
-	assignments           assignment.Store
-	contextViews          *lingercontext.ViewStore
-	localSkills           LocalSkillCatalog
-	localTools            LocalToolBinder
-	localVaults           *localVaultService
-	herdrPanes            HerdrPanes
-	herdrCoreMu           sync.Mutex
-	herdrCoreProbeFlight  *herdrCoreProbeFlight
-	herdrCoreLastProbe    time.Time
-	herdrCore             HerdrCoreClient
-	herdrCoreDiscover     func() (HerdrCoreClient, bool)
-	herdrCoreRepairer     *herdrcore.SessionRepairer
-	herdrCorePaneHealth   *herdrcore.PaneHealthEvaluator
-	herdrCoreTranscript   *transcript.Engine
-	herdrCorePTYUsage     func() (*lifecycle.PTYUsage, error)
-	herdrCoreStreamTarget HerdrCoreStreamTarget
+	controlPlane            transport.ControlPlane
+	identityStore           transport.IdentityStore
+	executor                provider.Executor
+	protocolVersion         string
+	computerID              string
+	operationResolver       OperationResolver
+	enabledRuntimes         []string
+	ledger                  OperationLedgerStore
+	idleSweeperMu           sync.Mutex
+	idleSweeper             *managedIdleMemorySweeper
+	registrations           registration.Store
+	assignments             assignment.Store
+	contextViews            *lingercontext.ViewStore
+	localSkills             LocalSkillCatalog
+	localTools              LocalToolBinder
+	localVaults             *localVaultService
+	herdrPanes              HerdrPanes
+	herdrCoreMu             sync.Mutex
+	herdrCoreProbeFlight    *herdrCoreProbeFlight
+	herdrCoreLastProbe      time.Time
+	herdrCore               HerdrCoreClient
+	herdrCoreDiscover       func() (HerdrCoreClient, bool)
+	herdrCoreRepairer       *herdrcore.SessionRepairer
+	herdrCorePaneHealth     *herdrcore.PaneHealthEvaluator
+	herdrCoreTranscript     *transcript.Engine
+	herdrCoreUX             *herdrCoreUXState
+	herdrCoreUXTickInterval time.Duration
+	herdrCorePTYUsage       func() (*lifecycle.PTYUsage, error)
+	herdrCoreStreamTarget   HerdrCoreStreamTarget
 	// gatewayOrigin is the Hub's HTTP(S) origin derived from a non-loopback
 	// Runner Gateway URL, used to rescue loopback URLs from older Hubs.
 	gatewayOrigin string
@@ -464,7 +471,8 @@ type Daemon struct {
 	runtimeIdentityDiagnostics atomic.Bool
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
-	runtimeHealth atomic.Bool
+	runtimeHealth   atomic.Bool
+	runtimeCommands atomic.Bool
 	// dshRuntime holds whether the current Agent Service declared
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.
@@ -551,7 +559,7 @@ type Daemon struct {
 	modelInvokes             map[string]*modelInvoke
 	localModels              LocalModelLibrary
 	defaultIdleUnloadTTL     time.Duration
-	resetDefaultsMu          sync.Mutex
+	resetDefaultsMu          cancellableMutex
 	piSessionCache           piSessionCache
 	localModelsStateDir      string
 	basePiAgentDir           string
@@ -759,6 +767,7 @@ func New(options Options) (*Daemon, error) {
 	if antigravityInspector == nil {
 		antigravityInspector = provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
 			Environment: options.AntigravityEnv,
+			ResolveCLI:  options.AntigravityCLIExecutable,
 		})
 	}
 	executor.AntigravityQuotaInspector = antigravityInspector
@@ -1115,6 +1124,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 		_, _ = native.StopAllParkedResidents()
 		_ = native.CloseAntigravitySharedHookEndpoint()
+		d.executor.QuotaCooldown.Close()
 		if d.stateDirectory != "" {
 			native.ConfigureAntigravityHookTempBase("")
 		}

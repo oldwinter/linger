@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Add01Icon,
   ArrowLeft01Icon,
+  BellIcon,
+  BellOffIcon,
   Cancel01Icon,
   ClipboardCopyIcon,
   ComputerTerminal01Icon,
@@ -12,6 +14,9 @@ import {
   Layers01Icon,
   MaximizeScreenIcon,
   MinimizeScreenIcon,
+  Moon02Icon,
+  PinIcon,
+  PinOffIcon,
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -66,6 +71,14 @@ import {
   PtyCapacityAlert,
   SessionRepairBar,
 } from "./alma-ux-lingerx/session-repair-bar";
+import { SleepingPaneBadge } from "./alma-ux-lingerx/sleep-settings-panel";
+import {
+  formatSafeUserError,
+  hasArchiveFeature,
+  hasSearchFeature,
+  hasSleepFeature,
+  isAbortError,
+} from "./alma-ux-lingerx/wave-3a-capabilities";
 import {
   createHerdrCoreClient,
   getDesktopHerdrCoreApi,
@@ -103,6 +116,7 @@ import type {
   HerdrCoreMachine,
   HerdrCoreTemplate,
   HerdrCoreTerminal,
+  HerdrCoreTerminalsResponse,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
 import {
@@ -114,6 +128,16 @@ import {
 const LazyXtermView = lazy(() =>
   import("./lazy-xterm-view").then((module) => ({
     default: module.LazyXtermView,
+  })),
+);
+const LazyArchiveSessionsDrawer = lazy(() =>
+  import("./alma-ux-lingerx/archive-sessions-drawer").then((module) => ({
+    default: module.ArchiveSessionsDrawer,
+  })),
+);
+const LazySleepSettingsPanel = lazy(() =>
+  import("./alma-ux-lingerx/sleep-settings-panel").then((module) => ({
+    default: module.SleepSettingsPanel,
   })),
 );
 
@@ -647,6 +671,25 @@ export function HerdrCoreWorkbench({
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchErrorPtyExhausted, setLaunchErrorPtyExhausted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [archiveDrawerState, setArchiveDrawerState] = useState<{
+    readonly open: boolean;
+    readonly initialEntryId: string | null;
+    readonly triggerEl: HTMLElement | null;
+  }>({ open: false, initialEntryId: null, triggerEl: null });
+  const [sleepSettingsState, setSleepSettingsState] = useState<{
+    readonly open: boolean;
+    readonly triggerEl: HTMLElement | null;
+  }>({ open: false, triggerEl: null });
+  const [pendingWorkspaceAttach, setPendingWorkspaceAttach] =
+    useState<HerdrCoreTerminal | null>(null);
+  const [mutatingMuteAddress, setMutatingMuteAddress] = useState<string | null>(
+    null,
+  );
+  const [mutatingPinAddress, setMutatingPinAddress] = useState<string | null>(
+    null,
+  );
+  const [archivingAddress, setArchivingAddress] = useState<string | null>(null);
   const [stagedQuotesByTerminal, setStagedQuotesByTerminal] = useState<
     Readonly<Record<string, readonly FileQuoteItem[]>>
   >({});
@@ -668,6 +711,12 @@ export function HerdrCoreWorkbench({
   const startingLocalCoreRef = useRef(false);
   const quickKeyLockRef = useRef(false);
   const syncingLockRef = useRef(false);
+  const muteBusyRef = useRef(false);
+  const muteAbortRef = useRef<AbortController | null>(null);
+  const pinBusyRef = useRef(false);
+  const pinAbortRef = useRef<AbortController | null>(null);
+  const archiveBusyRef = useRef(false);
+  const archiveAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -692,15 +741,35 @@ export function HerdrCoreWorkbench({
       startingLocalCoreRef.current = false;
       quickKeyLockRef.current = false;
       syncingLockRef.current = false;
+      muteAbortRef.current?.abort();
+      muteAbortRef.current = null;
+      muteBusyRef.current = false;
+      pinAbortRef.current?.abort();
+      pinAbortRef.current = null;
+      pinBusyRef.current = false;
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      archiveBusyRef.current = false;
       setStartingLocalCore(false);
       setLaunchOpen(false);
       setLaunching(false);
+      setArchiveDrawerState({
+        open: false,
+        initialEntryId: null,
+        triggerEl: null,
+      });
+      setSleepSettingsState({ open: false, triggerEl: null });
+      setPendingWorkspaceAttach(null);
+      setMutatingMuteAddress(null);
+      setMutatingPinAddress(null);
+      setArchivingAddress(null);
       setProjectCwd(readPreference(projectKey && projectKey + ".cwd") ?? "");
       setFilters((prev) => ({ ...prev, machine: "all" }));
       setLaunchError(null);
       setLaunchErrorPtyExhausted(false);
       setStartError(null);
       setActionError(null);
+      setActionNotice(null);
       setStagedQuotesByTerminal({});
       setDraftByTerminal({});
       setDiffFocusTarget(null);
@@ -709,6 +778,9 @@ export function HerdrCoreWorkbench({
     }
     return () => {
       targetEpochRef.current += 1;
+      muteAbortRef.current?.abort();
+      pinAbortRef.current?.abort();
+      archiveAbortRef.current?.abort();
     };
   }, [computerId, projectKey]);
 
@@ -940,6 +1012,18 @@ export function HerdrCoreWorkbench({
     changeWrite(!canWriteRef.current);
   }, [changeWrite]);
   const handleWorkbenchCancel = useCallback((): boolean => {
+    if (archiveDrawerState.open) {
+      setArchiveDrawerState({
+        open: false,
+        initialEntryId: null,
+        triggerEl: null,
+      });
+      return true;
+    }
+    if (sleepSettingsState.open) {
+      setSleepSettingsState({ open: false, triggerEl: null });
+      return true;
+    }
     if (launchOpen) {
       setLaunchOpen(false);
       return true;
@@ -968,10 +1052,12 @@ export function HerdrCoreWorkbench({
     return false;
   }, [
     allTerminals.length,
+    archiveDrawerState.open,
     directOpen,
     isAvailable,
     launchOpen,
     selectedTerminal,
+    sleepSettingsState.open,
   ]);
 
   useEffect(() => {
@@ -1260,6 +1346,311 @@ export function HerdrCoreWorkbench({
     }
   }
 
+  const terminalsQueryKey = useMemo(
+    () =>
+      [
+        "herdr-core",
+        "terminals",
+        computerId,
+        client.transportMode,
+        includeFinished,
+      ] as const,
+    [client.transportMode, computerId, includeFinished],
+  );
+
+  const canArchiveFeature = hasArchiveFeature(statusQuery.data);
+  const canSearchMutesPins = hasSearchFeature(statusQuery.data);
+  const canSleepFeature = hasSleepFeature(statusQuery.data);
+
+  const handleToggleMute = useCallback(
+    async (terminal: HerdrCoreTerminal) => {
+      if (
+        !canSearchMutesPins ||
+        muteBusyRef.current ||
+        typeof client.updateMutes !== "function"
+      ) {
+        return;
+      }
+      const epoch = targetEpochRef.current;
+      const prevMuted = Boolean(terminal.muted);
+      const nextMuted = !prevMuted;
+
+      muteBusyRef.current = true;
+      muteAbortRef.current?.abort();
+      const controller = new AbortController();
+      muteAbortRef.current = controller;
+      setMutatingMuteAddress(terminal.address);
+      setActionError(null);
+
+      // Surgical optimistic cache update (preserves concurrent SSE mutations)
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsQueryKey,
+        (curr) =>
+          curr
+            ? {
+                ...curr,
+                terminals: curr.terminals.map((item) =>
+                  item.address === terminal.address
+                    ? { ...item, muted: nextMuted }
+                    : item,
+                ),
+              }
+            : curr,
+      );
+
+      try {
+        const snap = await client.updateMutes(
+          { address: terminal.address, muted: nextMuted },
+          controller.signal,
+        );
+        if (!isEpochCurrent(epoch) || controller.signal.aborted) return;
+        const mutedSet = new Set(snap?.muted_panes ?? []);
+        queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+          terminalsQueryKey,
+          (curr) =>
+            curr
+              ? {
+                  ...curr,
+                  terminals: curr.terminals.map((item) =>
+                    item.address === terminal.address
+                      ? { ...item, muted: mutedSet.has(item.address) }
+                      : item,
+                  ),
+                }
+              : curr,
+        );
+      } catch (error: unknown) {
+        if (isAbortError(error)) return;
+        if (isEpochCurrent(epoch)) {
+          queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+            terminalsQueryKey,
+            (curr) =>
+              curr
+                ? {
+                    ...curr,
+                    terminals: curr.terminals.map((item) =>
+                      item.address === terminal.address
+                        ? { ...item, muted: prevMuted }
+                        : item,
+                    ),
+                  }
+                : curr,
+          );
+          setActionError(
+            formatSafeUserError(error, simple, t(ux.paneMuteError)),
+          );
+        }
+      } finally {
+        if (muteAbortRef.current === controller) {
+          muteAbortRef.current = null;
+          muteBusyRef.current = false;
+          setMutatingMuteAddress(null);
+        }
+      }
+    },
+    [
+      canSearchMutesPins,
+      client,
+      isEpochCurrent,
+      queryClient,
+      simple,
+      t,
+      terminalsQueryKey,
+    ],
+  );
+
+  const handleTogglePin = useCallback(
+    async (terminal: HerdrCoreTerminal) => {
+      if (
+        !canSearchMutesPins ||
+        pinBusyRef.current ||
+        typeof client.updatePins !== "function"
+      ) {
+        return;
+      }
+      const epoch = targetEpochRef.current;
+      const prevPinned = Boolean(terminal.pinned);
+      const nextPinned = !prevPinned;
+
+      pinBusyRef.current = true;
+      pinAbortRef.current?.abort();
+      const controller = new AbortController();
+      pinAbortRef.current = controller;
+      setMutatingPinAddress(terminal.address);
+      setActionError(null);
+
+      // Surgical optimistic cache update (preserves concurrent SSE mutations)
+      queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+        terminalsQueryKey,
+        (curr) =>
+          curr
+            ? {
+                ...curr,
+                terminals: curr.terminals.map((item) =>
+                  item.address === terminal.address
+                    ? { ...item, pinned: nextPinned }
+                    : item,
+                ),
+              }
+            : curr,
+      );
+
+      try {
+        const snap = await client.updatePins(
+          { address: terminal.address, pinned: nextPinned },
+          controller.signal,
+        );
+        if (!isEpochCurrent(epoch) || controller.signal.aborted) return;
+        const pinnedSet = new Set(snap?.pinned_panes ?? []);
+        queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+          terminalsQueryKey,
+          (curr) =>
+            curr
+              ? {
+                  ...curr,
+                  terminals: curr.terminals.map((item) =>
+                    item.address === terminal.address
+                      ? { ...item, pinned: pinnedSet.has(item.address) }
+                      : item,
+                  ),
+                }
+              : curr,
+        );
+      } catch (error: unknown) {
+        if (isAbortError(error)) return;
+        if (isEpochCurrent(epoch)) {
+          queryClient.setQueryData<HerdrCoreTerminalsResponse>(
+            terminalsQueryKey,
+            (curr) =>
+              curr
+                ? {
+                    ...curr,
+                    terminals: curr.terminals.map((item) =>
+                      item.address === terminal.address
+                        ? { ...item, pinned: prevPinned }
+                        : item,
+                    ),
+                  }
+                : curr,
+          );
+          setActionError(
+            formatSafeUserError(error, simple, t(ux.panePinError)),
+          );
+        }
+      } finally {
+        if (pinAbortRef.current === controller) {
+          pinAbortRef.current = null;
+          pinBusyRef.current = false;
+          setMutatingPinAddress(null);
+        }
+      }
+    },
+    [
+      canSearchMutesPins,
+      client,
+      isEpochCurrent,
+      queryClient,
+      simple,
+      t,
+      terminalsQueryKey,
+    ],
+  );
+
+  const handleArchiveTerminal = useCallback(
+    async (terminal: HerdrCoreTerminal) => {
+      if (
+        !canArchiveFeature ||
+        archiveBusyRef.current ||
+        typeof client.createArchive !== "function"
+      ) {
+        return;
+      }
+      const epoch = targetEpochRef.current;
+      archiveBusyRef.current = true;
+      archiveAbortRef.current?.abort();
+      const controller = new AbortController();
+      archiveAbortRef.current = controller;
+      setArchivingAddress(terminal.address);
+      setActionError(null);
+      setActionNotice(null);
+
+      try {
+        const cwd = terminalCurrentCwd(terminal);
+        await client.createArchive(
+          {
+            address: terminal.address,
+            ...(terminal.name ? { name: terminal.name } : {}),
+            ...(terminal.title ? { title: terminal.title } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(terminal.labels ? { labels: terminal.labels } : {}),
+          },
+          controller.signal,
+        );
+        if (!isEpochCurrent(epoch) || controller.signal.aborted) return;
+        setActionNotice(t(ux.archiveActiveSuccess));
+        refreshAll();
+      } catch (error: unknown) {
+        if (isAbortError(error)) return;
+        if (isEpochCurrent(epoch)) {
+          setActionError(
+            formatSafeUserError(error, simple, t(ux.archiveActiveError)),
+          );
+        }
+      } finally {
+        if (archiveAbortRef.current === controller) {
+          archiveAbortRef.current = null;
+          archiveBusyRef.current = false;
+          setArchivingAddress(null);
+        }
+      }
+    },
+    [canArchiveFeature, client, isEpochCurrent, refreshAll, simple, t],
+  );
+
+  const handleOpenArchiveDrawer = useCallback(
+    (triggerEl?: HTMLElement | null, entryId?: string | null) => {
+      setArchiveDrawerState({
+        open: true,
+        initialEntryId: entryId ?? null,
+        triggerEl: triggerEl ?? null,
+      });
+    },
+    [],
+  );
+
+  const handleOpenSleepSettings = useCallback(
+    (triggerEl?: HTMLElement | null) => {
+      setSleepSettingsState({ open: true, triggerEl: triggerEl ?? null });
+    },
+    [],
+  );
+
+  const handleJumpToTerminal = useCallback(
+    (address: string) => {
+      setFilters((prev) => ({
+        ...prev,
+        search: "",
+        status: "all",
+        machine: "all",
+        roomOnly: false,
+      }));
+      setSelectedAddress(address);
+      setNarrowPane("detail");
+      refreshAll();
+    },
+    [refreshAll],
+  );
+
+  const handleReopenedFromArchive = useCallback(
+    (terminal: HerdrCoreTerminal) => {
+      if (directOpen) {
+        setPendingWorkspaceAttach(terminal);
+      }
+      handleJumpToTerminal(terminal.address);
+    },
+    [directOpen, handleJumpToTerminal],
+  );
+
   function copyStartCommand() {
     startCmdCopy.copy(START_COMMAND);
   }
@@ -1330,20 +1721,32 @@ export function HerdrCoreWorkbench({
   const renderList = (selection: ListSelection) => (
     <TerminalSidebarList
       allTerminals={allTerminals}
+      archivingAddress={archivingAddress}
+      client={client}
       filters={filters}
       groupBySpace={groupBySpace}
       herdrAppDoc={herdrAppDoc}
       machines={machines}
+      mutatingMuteAddress={mutatingMuteAddress}
+      mutatingPinAddress={mutatingPinAddress}
+      onArchiveTerminal={canArchiveFeature ? handleArchiveTerminal : undefined}
       onFiltersChange={(patch) => setFilters((prev) => ({ ...prev, ...patch }))}
       onGroupBySpaceChange={setGroupBySpace}
+      onOpenArchiveDrawer={
+        canArchiveFeature ? handleOpenArchiveDrawer : undefined
+      }
       writableAddress={
         !directOpen && canWrite ? selectedTerminal?.address : undefined
       }
       onQuickKeys={handleQuickKeys}
       {...selection}
       onSyncToSpace={handleSyncToSpace}
+      onToggleMute={canSearchMutesPins ? handleToggleMute : undefined}
+      onTogglePin={canSearchMutesPins ? handleTogglePin : undefined}
       quickKeyBusyAddress={quickKeyBusyAddress}
       roomId={roomId}
+      simple={simple}
+      status={statusQuery.data}
       syncingAddress={syncingAddress}
       terminals={filteredTerminals}
     />
@@ -1466,6 +1869,85 @@ export function HerdrCoreWorkbench({
       </div>
     ) : null;
 
+  const wave3aOverlays = (
+    <>
+      {dialogOpen && archiveDrawerState.open && canArchiveFeature ? (
+        <Suspense fallback={null}>
+          <LazyArchiveSessionsDrawer
+            client={client}
+            initialEntryId={archiveDrawerState.initialEntryId}
+            onClose={() =>
+              setArchiveDrawerState({
+                open: false,
+                initialEntryId: null,
+                triggerEl: null,
+              })
+            }
+            onReopened={handleReopenedFromArchive}
+            open
+            simple={simple}
+            triggerEl={archiveDrawerState.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+      {dialogOpen && sleepSettingsState.open && canSleepFeature ? (
+        <Suspense fallback={null}>
+          <LazySleepSettingsPanel
+            client={client}
+            onClose={() =>
+              setSleepSettingsState({ open: false, triggerEl: null })
+            }
+            open
+            simple={simple}
+            triggerEl={sleepSettingsState.triggerEl}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  );
+
+  const actionFeedbackBanners = (
+    <>
+      {actionNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-1.5 text-xs text-[var(--app-status-success-text)]"
+          data-testid="herdr-action-notice"
+          role="status"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionNotice}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close=""
+            onClick={() => setActionNotice(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+          data-testid="herdr-action-error"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close=""
+            onClick={() => setActionError(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+
   if (directOpen && isAvailable) {
     if (
       !terminalsQuery.isFetchedAfterMount ||
@@ -1487,6 +1969,7 @@ export function HerdrCoreWorkbench({
     return wrapFullscreen(
       <div className="flex h-full min-h-0 flex-1 flex-col">
         {reconnectingBanner}
+        {actionFeedbackBanners}
         <div className="min-h-0 flex-1">
           <TerminalWorkspace
             key={JSON.stringify([projectKey, coreId])}
@@ -1507,11 +1990,20 @@ export function HerdrCoreWorkbench({
                 : undefined
             }
             isDesktopLocalComputer={isDesktopLocalComputer}
+            mutatingMuteAddress={mutatingMuteAddress}
+            mutatingPinAddress={mutatingPinAddress}
+            onConsumedPendingAttach={() => setPendingWorkspaceAttach(null)}
+            onOpenSleepSettings={
+              canSleepFeature ? handleOpenSleepSettings : undefined
+            }
             onRegisterCancelHandler={handleRegisterWorkspaceCancel}
             onSendToRoomChat={onSendToRoomChat}
             onShowAllRooms={() =>
               setFilters((prev) => ({ ...prev, roomOnly: false }))
             }
+            onToggleMute={canSearchMutesPins ? handleToggleMute : undefined}
+            onTogglePin={canSearchMutesPins ? handleTogglePin : undefined}
+            pendingAttachTerminal={pendingWorkspaceAttach}
             roomFiltered={filters.roomOnly}
             roomId={roomId}
             terminals={allTerminals}
@@ -1530,6 +2022,7 @@ export function HerdrCoreWorkbench({
             }}
           />
         </div>
+        {wave3aOverlays}
       </div>,
     );
   }
@@ -1602,6 +2095,19 @@ export function HerdrCoreWorkbench({
               ) : null}
             </Button>
           ) : null}
+          {isAvailable && canSleepFeature ? (
+            <Button
+              aria-label={t(ux.sleepSettingsTrigger)}
+              data-testid="herdr-sleep-settings-trigger"
+              onClick={(event) => handleOpenSleepSettings(event.currentTarget)}
+              size="compactIcon"
+              title={t(ux.sleepSettingsTrigger)}
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Moon02Icon} size={14} />
+            </Button>
+          ) : null}
           <Button
             aria-label={t(m.refresh)}
             loading={statusQuery.isFetching || terminalsQuery.isFetching}
@@ -1664,23 +2170,7 @@ export function HerdrCoreWorkbench({
         </>
       ) : null}
 
-      {actionError ? (
-        <div
-          className="flex items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
-          role="alert"
-        >
-          <span className="min-w-0 flex-1 break-words">{actionError}</span>
-          <Button
-            aria-label={t(m.dismissNotice)}
-            data-voice-close
-            onClick={() => setActionError(null)}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </Button>
-        </div>
-      ) : null}
+      {actionFeedbackBanners}
 
       {/* Initial loading skeleton (zero layout jump) */}
       {statusQuery.isLoading ? (
@@ -1942,7 +2432,90 @@ export function HerdrCoreWorkbench({
                     </div>
                   </div>
 
-                  <HerdrCoreStatusPill terminal={selectedTerminal} />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <HerdrCoreStatusPill terminal={selectedTerminal} />
+                    {selectedTerminal.sleeping ? <SleepingPaneBadge /> : null}
+                    {canSearchMutesPins ? (
+                      <div className="ml-auto flex items-center gap-1">
+                        <Button
+                          aria-label={t(
+                            selectedTerminal.pinned
+                              ? ux.paneUnpinTarget
+                              : ux.panePinTarget,
+                            { target: terminalDisplayName(selectedTerminal) },
+                          )}
+                          aria-pressed={Boolean(selectedTerminal.pinned)}
+                          data-testid="herdr-header-pin-btn"
+                          data-voice-risk="never"
+                          disabled={
+                            mutatingPinAddress === selectedTerminal.address
+                          }
+                          onClick={() => void handleTogglePin(selectedTerminal)}
+                          size="compact"
+                          title={t(
+                            selectedTerminal.pinned
+                              ? ux.paneUnpinAction
+                              : ux.panePinAction,
+                          )}
+                          tone={selectedTerminal.pinned ? "secondary" : "ghost"}
+                          type="button"
+                        >
+                          <Icon
+                            icon={
+                              selectedTerminal.pinned ? PinOffIcon : PinIcon
+                            }
+                            size={12}
+                          />
+                          <span>
+                            {t(
+                              selectedTerminal.pinned
+                                ? ux.paneUnpinAction
+                                : ux.panePinAction,
+                            )}
+                          </span>
+                        </Button>
+                        <Button
+                          aria-label={t(
+                            selectedTerminal.muted
+                              ? ux.paneUnmuteTarget
+                              : ux.paneMuteTarget,
+                            { target: terminalDisplayName(selectedTerminal) },
+                          )}
+                          aria-pressed={Boolean(selectedTerminal.muted)}
+                          data-testid="herdr-header-mute-btn"
+                          data-voice-risk="never"
+                          disabled={
+                            mutatingMuteAddress === selectedTerminal.address
+                          }
+                          onClick={() =>
+                            void handleToggleMute(selectedTerminal)
+                          }
+                          size="compact"
+                          title={t(
+                            selectedTerminal.muted
+                              ? ux.paneUnmuteAction
+                              : ux.paneMuteAction,
+                          )}
+                          tone={selectedTerminal.muted ? "secondary" : "ghost"}
+                          type="button"
+                        >
+                          <Icon
+                            icon={
+                              selectedTerminal.muted ? BellOffIcon : BellIcon
+                            }
+                            size={12}
+                          />
+                          <span>
+                            {t(
+                              selectedTerminal.muted
+                                ? ux.paneUnmuteAction
+                                : ux.paneMuteAction,
+                            )}
+                          </span>
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
 
                   {/* Compact live metadata ribbon */}
                   {selectedCwd ||
@@ -2000,6 +2573,7 @@ export function HerdrCoreWorkbench({
                   <WorktreeDiffStepInView
                     client={client}
                     desktopApi={desktopApi}
+                    status={statusQuery.data}
                     focusTarget={
                       diffFocusTarget &&
                       diffFocusTarget.terminalKey ===
@@ -2064,6 +2638,7 @@ export function HerdrCoreWorkbench({
                     client={client}
                     key={selectedId}
                     canWrite={canWrite}
+                    status={statusQuery.data}
                     draft={
                       draftByTerminal[selectedId ?? selectedTerminal.address] ??
                       ""
@@ -2124,6 +2699,7 @@ export function HerdrCoreWorkbench({
                         : undefined
                     }
                     onToggleWrite={handleToggleLightWrite}
+                    onJumpToTerminal={handleJumpToTerminal}
                     onRefreshList={refreshAll}
                     stagedQuotes={
                       stagedQuotesByTerminal[
@@ -2157,6 +2733,7 @@ export function HerdrCoreWorkbench({
                 : selectedCwd),
           )
         : null}
+      {wave3aOverlays}
     </div>
   );
 

@@ -58,6 +58,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/prompt-optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Refine one unsent draft prompt on the owner's Computer without persistence or model call logging */
+    post: operations["invokePromptOptimize"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/model-calls": {
     parameters: {
       query?: never;
@@ -784,6 +801,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/memory/meetings/{capture_session_id}/regenerate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Queue regeneration for one authorized Human owner's unavailable meeting summary. */
+    post: operations["regenerateMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/personal-knowledge-graph-visualization": {
     parameters: {
       query?: never;
@@ -1130,7 +1164,7 @@ export interface paths {
     put?: never;
     /**
      * Relay one WAV audio segment to an owned Local Computer's localmodels speech engine
-     * @description Voice Runtime calls this internal endpoint on node-services to transcribe a 16 kHz mono PCM WAV segment over the Runner Gateway WebSocket without direct container-to-host networking.
+     * @description Voice Runtime calls this internal endpoint on node-services to transcribe a 16 kHz mono PCM WAV segment over the Runner Gateway WebSocket without direct container-to-host networking. Voice Runtime may supply the X-Linger-ASR-Final header (1 for final, 0 for preview) to opt into final-only recovery and preview loop feedback.
      */
     post: operations["transcribeLocalAsr"];
     delete?: never;
@@ -1592,10 +1626,22 @@ export interface components {
       transcript_document_id: string;
       transcript_version_id: string;
       summary_ready: boolean;
+      /** @description Lifecycle state of the personal meeting summary: ready once readable, pending while Memory still expects to write it, or unavailable when no active work will produce it. */
+      summary_status?: components["schemas"]["MeetingSummaryStatus"];
+      /** @description True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary. */
+      can_regenerate?: boolean;
       /** @description Reader-facing Markdown path under timeline/meetings in the personal memory tree. */
       summary_path?: string;
       /** @description Generated meeting title from ready quick notes when available. */
       title?: string;
+    };
+    MeetingSummaryRegenerateRequest: {
+      tenant_id: components["schemas"]["AgentId"];
+      owner_actor_id: components["schemas"]["AgentId"];
+    };
+    MeetingSummaryRegenerateResult: {
+      capture_id: string;
+      summary_status: components["schemas"]["MeetingSummaryStatus"];
     };
     MemoryEntry: {
       id: string;
@@ -2389,6 +2435,29 @@ export interface components {
         label: string;
         local: boolean;
       }[];
+    };
+    /** @enum {string} */
+    PromptOptimizeMode: "chat" | "herdr";
+    PromptOptimizeRouteCandidate: {
+      computer_id: string;
+      local_runtime_type: string;
+      runtime_model?: string;
+    };
+    PromptOptimizeInvocation: {
+      tenant_id: string;
+      owner_actor_id: string;
+      agent_id: string;
+      computer_id: string;
+      local_runtime_type?: string;
+      runtime_model?: string;
+      prompt: string;
+      mode?: components["schemas"]["PromptOptimizeMode"];
+      local_only: boolean;
+      preferred_routes?: components["schemas"]["PromptOptimizeRouteCandidate"][];
+    };
+    PromptOptimizeResponse: {
+      prompt: string;
+      model: string;
     };
     LocalSkillScanCommandRequest: {
       request_id: components["schemas"]["Id"];
@@ -3638,7 +3707,32 @@ export interface components {
       | "worktree_tree"
       | "worktree_file"
       | "worktree_remove"
-      | "worktree_prune";
+      | "worktree_prune"
+      | "sleep_settings_get"
+      | "sleep_settings_set"
+      | "archive_list"
+      | "archive_create"
+      | "archive_conversation"
+      | "archive_reopen"
+      | "archive_delete"
+      | "rewind_points"
+      | "rewind_preview"
+      | "rewind"
+      | "branch"
+      | "search"
+      | "mutes_set"
+      | "pins_set"
+      | "scheduled_send_list"
+      | "scheduled_send_set"
+      | "scheduled_send_delete"
+      | "schedule_resume_set"
+      | "schedule_resume_delete"
+      | "models_list"
+      | "permission_mode_set"
+      | "recap_get"
+      | "recap_generate"
+      | "replies_generate"
+      | "landed_check";
     LocalComputerHerdrCoreCallRequest: {
       tool_name: components["schemas"]["HerdrCoreToolName"];
       arguments: {
@@ -3748,6 +3842,8 @@ export interface components {
       /** @enum {string} */
       status: "cancel_requested" | "canceled" | "already_terminal";
     };
+    /** @enum {string} */
+    MeetingSummaryStatus: "ready" | "pending" | "unavailable";
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
      * @enum {string}
@@ -4140,6 +4236,8 @@ export interface components {
     };
     LocalAsrTranscribeResponse: {
       text: string;
+      /** @description A guarded preview must be decoded again at finalization. */
+      loop_detected?: boolean;
       language?: string | null;
       duration?: number | null;
       model: string;
@@ -4593,6 +4691,34 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["EphemeralChatCatalog"];
           "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  invokePromptOptimize: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PromptOptimizeInvocation"];
+      };
+    };
+    responses: {
+      /** @description Refined prompt text and resolved model identifier. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PromptOptimizeResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -5922,6 +6048,37 @@ export interface operations {
       400: components["responses"]["MemoryError"];
       401: components["responses"]["MemoryError"];
       404: components["responses"]["MemoryError"];
+      503: components["responses"]["MemoryError"];
+    };
+  };
+  regenerateMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        capture_session_id: components["schemas"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["MeetingSummaryRegenerateRequest"];
+      };
+    };
+    responses: {
+      /** @description Current or newly queued meeting summary status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryRegenerateResult"];
+        };
+      };
+      400: components["responses"]["MemoryError"];
+      401: components["responses"]["MemoryError"];
+      404: components["responses"]["MemoryError"];
+      409: components["responses"]["MemoryError"];
       503: components["responses"]["MemoryError"];
     };
   };

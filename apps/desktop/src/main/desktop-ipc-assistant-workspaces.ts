@@ -33,11 +33,31 @@ const pickOverrideRequestSchema = z
   })
   .strict();
 
-const clearOverrideRequestSchema = z
+const agentRequestSchema = z
   .object({
     agentId: opaqueAgentIdSchema,
   })
   .strict();
+
+const configureDropInboxSchema = agentRequestSchema
+  .extend({
+    enabled: z.boolean().optional(),
+    scaffoldOnly: z.boolean().optional(),
+    rulesMarkdown: z
+      .string()
+      .refine(
+        (text) =>
+          text.trim().length > 0 &&
+          Buffer.byteLength(text, "utf8") <= 128 * 1024,
+        "Expected nonempty Inbox rules within 128 KiB",
+      )
+      .optional(),
+  })
+  .refine((req) =>
+    req.scaffoldOnly
+      ? req.enabled === undefined && req.rulesMarkdown === undefined
+      : req.enabled !== undefined,
+  );
 
 const openFolderRequestSchema = z
   .object({
@@ -93,6 +113,16 @@ export function registerAssistantWorkspacesIpcHandlers(
 ): () => void {
   if (!bridge) return () => {};
 
+  handleMainFrame(IPC.assistantWorkspacesGetDropInbox, (request) =>
+    bridge.getDropInbox(agentRequestSchema.parse(rejectForbiddenKeys(request))),
+  );
+
+  handleMainFrame(IPC.assistantWorkspacesConfigureDropInbox, (request) =>
+    bridge.configureDropInbox(
+      configureDropInboxSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+
   handleMainFrame(IPC.assistantWorkspacesGetSummary, (request) => {
     const parsed =
       request === undefined
@@ -123,9 +153,7 @@ export function registerAssistantWorkspacesIpcHandlers(
   });
 
   handleMainFrame(IPC.assistantWorkspacesClearOverride, (request) => {
-    const parsed = clearOverrideRequestSchema.parse(
-      rejectForbiddenKeys(request),
-    );
+    const parsed = agentRequestSchema.parse(rejectForbiddenKeys(request));
     return bridge.clearAssistantOverride(parsed);
   });
 

@@ -202,7 +202,7 @@ describe("desktop macOS traffic-light clearance", () => {
     ).toBe(false);
   });
 
-  it("reserves desktop traffic-light, caption, and drag regions for SimpleSettingsReturnBar, ActionCenterDrawer, Login, Route Error, and Wrapped", () => {
+  it("reserves desktop traffic-light, caption, and drag regions for ActionCenterDrawer, Login, Route Error, and Wrapped", () => {
     const actionCenterDesktop = matchingRules(
       ":root[data-desktop-shell] .action-center-backdrop",
     );
@@ -212,9 +212,6 @@ describe("desktop macOS traffic-light clearance", () => {
       ),
     ).toBe(true);
 
-    expect(appStyles).toMatch(
-      /\.olx-settings-return-bar[\s\S]*?-webkit-app-region:\s*drag;/u,
-    );
     expect(appStyles).toMatch(
       /\.route-error-mobile-header[\s\S]*?-webkit-app-region:\s*drag;/u,
     );
@@ -238,6 +235,12 @@ describe("desktop macOS traffic-light clearance", () => {
     );
     expect(wrappedStyles).toMatch(
       /:root\[data-desktop-chrome="overlay"\]\s+\.lxw-sample-strip\s*\{[^}]*padding-right:\s*var\(--caption-space,\s*154px\);/u,
+    );
+    expect(wrappedStyles).toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.lxw-root:not\(\.has-sample-strip\)\s+\.lxw-stage\s*\{[^}]*top:\s*var\(--desktop-inset-top,\s*38px\);[^}]*height:\s*calc\(100%\s*-\s*var\(--desktop-inset-top,\s*38px\)\);/u,
+    );
+    expect(wrappedStyles).not.toMatch(
+      /:root\[data-desktop-chrome="inset"\]\s+\.lxw-stage\s*\{/u,
     );
   });
 });

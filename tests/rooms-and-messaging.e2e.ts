@@ -88,12 +88,14 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       ),
     ).toBeVisible();
 
-    await pinsDialog.getByRole("button", "Go to message").tap();
+    await pinsDialog
+      .getByRole("button", "Go to message", { exact: false })
+      .tap();
     await expect(browser).toHaveURL(/message=msg-release-1/);
 
     await screen.getByRole("button", "Pinned messages", { exact: false }).tap();
     await expect(pinsDialog).toBeVisible();
-    await pinsDialog.getByRole("button", "Unpin").tap();
+    await pinsDialog.getByRole("button", "Unpin", { exact: false }).tap();
     await expect(pinsDialog.getByText("No pinned messages yet.")).toBeVisible();
     await pinsDialog.getByRole("button", "Close pinned messages").tap();
     await expect(pinsDialog).toBeHidden();
@@ -138,10 +140,10 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       /\/shared-room-history#room_share_/,
     );
 
-    const revokeButton = shareDialog.getByRole("button", "Revoke");
+    const revokeButton = shareDialog.getByRole("button", /^Revoke\b/);
     await revokeButton.scrollIntoView();
     await revokeButton.tap();
-    const confirmRevoke = shareDialog.getByRole("button", "Confirm revoke");
+    const confirmRevoke = shareDialog.getByRole("button", /^Confirm revoke\b/);
     await confirmRevoke.scrollIntoView();
     await confirmRevoke.tap();
     await expect(shareDialog.getByText("Revoked")).toBeVisible();

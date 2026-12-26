@@ -1517,3 +1517,40 @@ export function desktopDockVisibility():
     ? candidate
     : undefined;
 }
+
+export type DesktopHapticsMode = "edc" | "subtle" | "off";
+
+export interface DesktopHapticsStateSnapshot {
+  readonly supported: boolean;
+  readonly mode: DesktopHapticsMode;
+}
+
+export interface DesktopHapticsBridge {
+  getState(): Promise<DesktopHapticsStateSnapshot>;
+  setMode(mode: DesktopHapticsMode): Promise<DesktopHapticsStateSnapshot>;
+  tick(sequence: string): Promise<void> | void;
+  onState?(callback: (state: DesktopHapticsStateSnapshot) => void): () => void;
+}
+
+/**
+ * macOS-only trackpad haptics bridge exposed by LingerX Desktop.
+ * Returns `undefined` on Windows, Linux, pure Web browsers, and older shells.
+ */
+export function desktopHaptics(): DesktopHapticsBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const desktop = (
+    window as {
+      lingerDesktop?: {
+        platform?: string;
+        haptics?: DesktopHapticsBridge;
+      };
+    }
+  ).lingerDesktop;
+  if (desktop?.platform !== "darwin") return undefined;
+  const candidate = desktop.haptics;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.setMode === "function" &&
+    typeof candidate?.tick === "function"
+    ? candidate
+    : undefined;
+}

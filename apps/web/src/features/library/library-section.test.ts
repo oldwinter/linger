@@ -22,6 +22,9 @@ describe("workspaceSection", () => {
     expect(workspaceSection("/t/tenant-northstar/library/day")).toBe(
       "overview",
     );
+    expect(workspaceSection("/t/tenant-northstar/library/gallery")).toBe(
+      "overview",
+    );
     expect(workspaceSection("/t/tenant-northstar/library/wiki")).toBe("wiki");
     expect(workspaceSection("/t/tenant-northstar/library/remembered")).toBe(
       "wiki",

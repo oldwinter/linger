@@ -12,6 +12,7 @@ import {
   formatSelectionWatchRelocateHint,
   getDistinctSelectableRegions,
   normalizeSelectionWatchSelector,
+  resolveSelectionWatchPageUrl,
   resolveSelectionWatchPreviewRegions,
   resolveSelectionWatchRelocateGuidance,
   type SelectionWatchPreviewRegion,
@@ -27,10 +28,24 @@ describe("BrowserSelectionWatchPanel", () => {
     await setLanguage("en");
   });
 
-  it("previews only the selected region and carries cadence and silence into the scheduled Automation draft", async () => {
+  it("previews only the selected region and carries user target URL, cadence, and silence into the scheduled Automation draft", async () => {
     const onEnable = vi.fn();
     render(
       <BrowserSelectionWatchPanel onEnableScheduledAutomation={onEnable} />,
+    );
+
+    expect(screen.getByTestId("selection-watch-preview-url")).toHaveTextContent(
+      "No target page URL set",
+    );
+    expect(
+      screen.getByRole("button", { name: "Set up scheduled rechecks" }),
+    ).toBeDisabled();
+
+    fireEvent.change(screen.getByTestId("selection-watch-url"), {
+      target: { value: "https://ops.company.internal/status" },
+    });
+    expect(screen.getByTestId("selection-watch-preview-url")).toHaveTextContent(
+      "https://ops.company.internal/status",
     );
 
     fireEvent.click(screen.getByTestId("selection-watch-target"));
@@ -64,16 +79,48 @@ describe("BrowserSelectionWatchPanel", () => {
         mode: "recurring",
       }),
     );
-    expect(onEnable.mock.calls[0]?.[0].instruction).toContain(
-      "every 60 minutes",
-    );
+    const instruction = onEnable.mock.calls[0]?.[0].instruction ?? "";
+    expect(instruction).toContain("https://ops.company.internal/status");
+    expect(instruction).toContain("every 60 minutes");
+    expect(instruction).not.toContain("example.test");
   });
 
-  it("explains an invalid selector and keeps setup disabled until the selection is valid", () => {
+  it("explains invalid URLs, reserved .test hosts, and invalid selectors and keeps setup disabled until valid", async () => {
     const onEnable = vi.fn();
     render(
-      <BrowserSelectionWatchPanel onEnableScheduledAutomation={onEnable} />,
+      <BrowserSelectionWatchPanel
+        initialPageUrl="https://ops.company.internal/status"
+        onEnableScheduledAutomation={onEnable}
+      />,
     );
+
+    const urlInput = screen.getByTestId("selection-watch-url");
+    const setupButton = screen.getByRole("button", {
+      name: "Set up scheduled rechecks",
+    });
+    expect(setupButton).not.toBeDisabled();
+
+    // Reject reserved .test placeholder hosts
+    fireEvent.change(urlInput, {
+      target: { value: "https://status.example.test/overview" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/Reserved test hosts/u);
+    expect(setupButton).toBeDisabled();
+
+    // Reject non-http(s) or malformed URLs
+    fireEvent.change(urlInput, {
+      target: { value: "javascript:alert(1)" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /valid http:\/\/ or https:\/\//u,
+    );
+    expect(setupButton).toBeDisabled();
+
+    // Restore valid URL and test selector + pause/resume/delete flow
+    fireEvent.change(urlInput, {
+      target: { value: "https://ops.company.internal/status" },
+    });
+    expect(setupButton).not.toBeDisabled();
 
     fireEvent.change(screen.getByTestId("selection-watch-selector"), {
       target: { value: "#missing" },
@@ -83,27 +130,58 @@ describe("BrowserSelectionWatchPanel", () => {
         /This selector is not present in the controlled preview/u,
       ),
     ).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "Set up scheduled rechecks" }),
-    ).toBeDisabled();
+    expect(setupButton).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Pause preview" }));
     expect(
       screen.getByRole("button", { name: "Resume preview" }),
     ).toBeVisible();
     fireEvent.click(screen.getByTestId("selection-watch-target"));
-    expect(
-      screen.getByRole("button", { name: "Set up scheduled rechecks" }),
-    ).toBeDisabled();
+    expect(setupButton).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Resume preview" }));
-    expect(
-      screen.getByRole("button", { name: "Set up scheduled rechecks" }),
-    ).not.toBeDisabled();
+    expect(setupButton).not.toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Delete draft" }));
     expect(
       screen.getByText("The selected-region draft was deleted."),
     ).toBeVisible();
+
+    // Check zh-CN reserved host validation copy
+    await setLanguage("zh-CN");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.routinesHub.selectionWatchRestoreDraft,
+      }),
+    );
+    fireEvent.change(screen.getByTestId("selection-watch-url"), {
+      target: { value: "https://status.example.test/overview" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      selectionWatchZhCN.selectionWatchLingerx.targetUrlReservedError,
+    );
+  });
+
+  it("validates selection watch page URLs strictly and rejects synthetic test hosts", () => {
+    expect(resolveSelectionWatchPageUrl("")).toEqual({ kind: "empty" });
+    expect(resolveSelectionWatchPageUrl("   ")).toEqual({ kind: "empty" });
+    expect(resolveSelectionWatchPageUrl("not a url")).toEqual({
+      kind: "invalid",
+    });
+    expect(resolveSelectionWatchPageUrl("ftp://files.internal/a")).toEqual({
+      kind: "invalid",
+    });
+    expect(
+      resolveSelectionWatchPageUrl("https://status.example.test/overview"),
+    ).toEqual({ kind: "reserved_test_host" });
+    expect(resolveSelectionWatchPageUrl("https://demo.invalid/path")).toEqual({
+      kind: "reserved_test_host",
+    });
+    expect(
+      resolveSelectionWatchPageUrl("  https://ops.company.internal/status  "),
+    ).toEqual({
+      kind: "valid",
+      url: "https://ops.company.internal/status",
+    });
   });
 
   it("guides single-region confirmation truthfully in English without asking for another region, and keeps Release note ignored", () => {
@@ -620,5 +698,30 @@ describe("BrowserSelectionWatchPanel", () => {
       ),
     );
     expect(zhHint.textContent).not.toContain(ZH_ANOTHER);
+  });
+
+  it("rejects URLs containing embedded userinfo credentials and RFC 2606 example domains", () => {
+    expect(
+      resolveSelectionWatchPageUrl("https://user:secret@status.acme.io/board"),
+    ).toEqual({ kind: "invalid" });
+    expect(
+      resolveSelectionWatchPageUrl("https://token-only@status.acme.io/board"),
+    ).toEqual({ kind: "invalid" });
+    for (const placeholder of [
+      "https://status.example/board",
+      "https://example.com/status",
+      "https://api.example.net/health",
+      "https://docs.example.org/page",
+    ]) {
+      expect(resolveSelectionWatchPageUrl(placeholder)).toEqual({
+        kind: "reserved_test_host",
+      });
+    }
+    expect(
+      resolveSelectionWatchPageUrl("https://status.lingerx.dev/health"),
+    ).toEqual({
+      kind: "valid",
+      url: "https://status.lingerx.dev/health",
+    });
   });
 });

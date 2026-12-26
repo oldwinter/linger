@@ -21,6 +21,8 @@ import type {
   TeamHubWikiPageAnnotationKind,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { useWikiPageAnnotations } from "./wiki-annotations-queries";
@@ -434,7 +436,15 @@ function WikiCurationPanelContent({
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <button
-                      aria-label={t(m.curationEditItem)}
+                      aria-label={
+                        compactAriaTarget(item.target_section || item.content)
+                          ? t(uxa.editCurationItemTarget, {
+                              target: compactAriaTarget(
+                                item.target_section || item.content,
+                              ),
+                            })
+                          : t(m.curationEditItem)
+                      }
                       className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
                       disabled={annotations.mutating}
                       onClick={() => openEdit(item)}
@@ -443,7 +453,15 @@ function WikiCurationPanelContent({
                       <Icon icon={PencilEdit01Icon} size={14} />
                     </button>
                     <button
-                      aria-label={t(m.curationRemoveItem)}
+                      aria-label={
+                        compactAriaTarget(item.target_section || item.content)
+                          ? t(uxa.removeCurationItemTarget, {
+                              target: compactAriaTarget(
+                                item.target_section || item.content,
+                              ),
+                            })
+                          : t(m.curationRemoveItem)
+                      }
                       className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
                       data-voice-risk="never"
                       disabled={annotations.mutating}

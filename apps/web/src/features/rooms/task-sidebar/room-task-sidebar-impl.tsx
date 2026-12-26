@@ -39,6 +39,7 @@ import {
   restoreClosedPanelTab,
   retargetAgentInfoTab,
   setActivePanelTab,
+  updatePanelTabTitle,
 } from "./panel-tab-store";
 import {
   PANEL_COLLECTION_TAB_TITLES,
@@ -423,6 +424,13 @@ export function RoomTaskSidebarImpl({
       onReorderTab={(tabId, targetId) =>
         setTabState(movePanelTab(scope, tabId, targetId))
       }
+      onUpdateTabTitle={(tabId, title) =>
+        setTabState((previous) =>
+          previous.tabs[tabId]?.title === title
+            ? previous
+            : updatePanelTabTitle(scope, tabId, title),
+        )
+      }
       onCloseTab={(tabId) => {
         const closedTab = tabState.tabs[tabId];
         dismissedTabIdsRef.current.add(tabId);
@@ -448,6 +456,9 @@ export function RoomTaskSidebarImpl({
       onCreate={createChoice}
       onExitAnimationEnd={onExitAnimationEnd}
       onOpenDocument={(document) => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         recordPanelOpen(document.id);
         setTabState(
           openPanelTab(scope, {
@@ -459,6 +470,9 @@ export function RoomTaskSidebarImpl({
         onActiveMessageChange?.(null);
       }}
       onOpenAgentSettings={(actorId, initialSubTab) => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         const actor = actors.items.find(
           (candidate) => candidate.id === actorId,
         );
@@ -475,6 +489,9 @@ export function RoomTaskSidebarImpl({
       onOpenProfile={onOpenProfile}
       onOpenRoomSettings={onOpenRoomSettings}
       onRestoreClosed={() => {
+        if (layoutPolicy.layoutKind === "everyday") {
+          rememberedEngineeringTabIdRef.current = null;
+        }
         const { state: next, restored } = restoreClosedPanelTab(scope);
         if (restored?.kind === "file" && restored.documentId)
           recordPanelOpen(restored.documentId);

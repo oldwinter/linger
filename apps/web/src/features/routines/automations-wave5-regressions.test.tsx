@@ -514,7 +514,9 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
         tenantId={TENANT_ID}
       />,
     );
-    const pauseBtn = await screen.findByRole("button", { name: "Pause" });
+    const pauseBtn = await screen.findByRole("button", {
+      name: /^Pause automation:/,
+    });
     pauseBtn.click();
     pauseBtn.click();
     await waitFor(() => expect(patchCount).toBe(1));
@@ -531,7 +533,7 @@ describe("Wave 5 Automations & Routines regressions (#1354, #1355, #1540, #1366)
       />,
     );
     const switchBtn = await screen.findByRole("switch", {
-      name: "Pause automation",
+      name: /^Pause automation:/,
     });
     switchBtn.click();
     switchBtn.click();

@@ -207,6 +207,11 @@ export default defineConfig(({ command, mode }) => {
               // lightweight routes like room-chat never download editor,
               // terminal, WebRTC, PDF, emoji, motion, or Office bundles.
               {
+                name: "agent-tower-3d-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]three[\\/]/,
+              },
+              {
                 name: "mantine-vendor",
                 priority: 80,
                 test: /[\\/]node_modules[\\/]@mantine[\\/]/,

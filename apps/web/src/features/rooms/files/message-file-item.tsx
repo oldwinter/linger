@@ -387,7 +387,7 @@ export function MessageFileItem({
             aria-hidden="true"
             className="card-file-float-actions pointer-events-none"
           >
-            <span className="inline-flex size-7 items-center justify-center rounded-full bg-white/95 text-app-ink shadow-sm">
+            <span className="inline-flex size-7 items-center justify-center rounded-full border border-border bg-card/95 text-app-ink shadow-sm">
               <Icon icon={ArrowRight01Icon} size={14} />
             </span>
           </span>

@@ -105,6 +105,12 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 				Seed:               2.345,
 				RecommendedPalette: "crimson",
 			},
+			Story: &wrappedlingerx.StoryData{
+				DailyActivity: []wrappedlingerx.DailyActivity{{Day: "2026-12-10", TotalEvents: 14, UserMessages: 5, AgentEvents: 9}},
+				Devices:       []wrappedlingerx.Device{{ID: "comp_1", Label: "MacBook Pro", Kind: wrappedlingerx.DeviceKindLaptop, Status: "online"}},
+				AgentFlows:    []wrappedlingerx.AgentFlow{{FromName: "Another Me", ToName: "Reviewer", Count: 6}},
+				TotalTokens:   128000,
+			},
 		},
 	}
 	a := &App{wrappedLingerX: stub}
@@ -141,6 +147,9 @@ func TestGetTenantWrappedSummarySuccessAndHeaders(t *testing.T) {
 	}
 	if decoded.LocalAutonomy.EnabledSkillsCount != 5 {
 		t.Fatalf("enabledSkillsCount = %d, want 5", decoded.LocalAutonomy.EnabledSkillsCount)
+	}
+	if decoded.Story == nil || decoded.Story.TotalTokens != 128000 || len(decoded.Story.Devices) != 1 || len(decoded.Story.DailyActivity) != 1 {
+		t.Fatalf("unexpected decoded Story: %+v", decoded.Story)
 	}
 }
 

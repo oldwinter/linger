@@ -19,6 +19,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { TenantRunningTask } from "../use-room-activity";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
@@ -506,7 +507,8 @@ export function RoomChatTimelineSection({
       );
       if (!pending || !composerRef.current) return;
       await cancelMessage(clientId, () => {
-        composerRef.current?.restoreDraft({
+        if (!composerRef.current) return false;
+        composerRef.current.restoreDraft({
           body: pending.body,
           mentions: pending.mentions,
           mentionTokens: pending.mentionTokens,
@@ -514,6 +516,7 @@ export function RoomChatTimelineSection({
         if (pending.contextMessages.length) {
           holdReply(pending.contextMessages[0]!);
         }
+        return true;
       });
     },
     [cancelMessage, composerRef, conversation.pendingMessages, holdReply],
@@ -568,7 +571,7 @@ export function RoomChatTimelineSection({
         message.author.display_name;
       onSaveHelperSnippet({
         content: text,
-        initialTopic: text.slice(0, 36).trim(),
+        initialTopic: sliceUnicodeCodePoints(text, 36).trim(),
         sourceLabel: author || room.name,
         sourceMessageId: message.id,
         sourceRoomId: message.room_id,

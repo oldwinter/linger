@@ -55,7 +55,7 @@ describe("Copy Work Item as Markdown", () => {
     renderPage(runtime);
 
     fireEvent.click(
-      await screen.findByRole("link", { name: /Fix login failure/ }),
+      await screen.findByRole("link", { name: "Fix login failure" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",

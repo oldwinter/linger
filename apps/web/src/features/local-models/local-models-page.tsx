@@ -43,6 +43,8 @@ import {
   tenantAgentsQueryKey,
   tenantAgentsQueryOptions,
 } from "@/features/rooms/room-queries";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
   SettingsPage,
@@ -507,11 +509,20 @@ function ComputerModels({
   tenantId: string;
 }) {
   const t = useT();
+  const showModelEngineering =
+    resolveLayoutPolicyFromContext(
+      useInterfaceMode(),
+    ).showModelEngineeringTelemetry;
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   // Only the owner switches sources, and only their own Computers carry a
   // display name here.
   const hasOwnedSource = displayName !== undefined;
+  const moveViewer = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: false,
+    select: (identity) => identity.account.id,
+  });
   const source = useQuery({
     ...modelSourceQueryOptions(client, tenantId, computerId),
     enabled: hasOwnedSource,
@@ -895,7 +906,8 @@ function ComputerModels({
     }
   }
 
-  const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
+  const showHeaderUtilities =
+    showModelEngineering && Boolean(view?.available) && shownTab === "local";
   const showTabsSkeleton =
     !status && hasOwnedSource && !offline && source.isPending;
   const promoteGatewayBanner = Boolean(
@@ -1014,6 +1026,23 @@ function ComputerModels({
                   <ModelSourceTabs
                     active={status.mode}
                     computerId={computerId}
+                    moveDetailsScope={{
+                      id: JSON.stringify([
+                        tenantId,
+                        moveViewer.data,
+                        status.mode,
+                        shownTab,
+                      ]),
+                      allowed: Boolean(
+                        moveViewer.isSuccess &&
+                        moveViewer.data &&
+                        hasOwnedSource &&
+                        view?.viewer_is_owner &&
+                        !offline &&
+                        !query.isError &&
+                        !source.isError,
+                      ),
+                    }}
                     isLocalDesktop={isLocalDesktop}
                     activeSummary={
                       resolvedSubscription?.activeRuntimeReady
@@ -1390,6 +1419,10 @@ function Library({
   view: LocalModelsView;
 }) {
   const t = useT();
+  const showModelEngineering =
+    resolveLayoutPolicyFromContext(
+      useInterfaceMode(),
+    ).showModelEngineeringTelemetry;
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const computerId = view.computer?.computer_id ?? computer?.computer_id ?? "";
@@ -2113,11 +2146,19 @@ function Library({
         entry={entry}
         expanded={expandedKeys.has(group.key)}
         inSpotlight={inSpotlight}
+        isLocalDesktop={isLocalDesktop}
         key={group.key}
         onCancel={() => act({ action: "cancel", modelId })}
         onCancelEngineUpgrade={() => act({ action: "cancel", modelId })}
         onDownload={() => act({ action: "download", modelId })}
         onLoad={() => load(entry)}
+        onPresetApplied={(event) => {
+          if (event.appliedMode === "reloaded") {
+            void queryClient.invalidateQueries({
+              queryKey: localModelsQueryKey(tenantId, computerId),
+            });
+          }
+        }}
         onRemove={() => setDialog({ kind: "remove", modelId })}
         onSelectVariant={(nextModelId) => {
           if (
@@ -2304,9 +2345,12 @@ function Library({
       ? spotlightNode
       : null
     : spotlightNode;
-  const showAllOverview = selectedAngle === "all";
+  const effectiveAngle: LocalModelAngle = showModelEngineering
+    ? selectedAngle
+    : "all";
+  const showAllOverview = effectiveAngle === "all";
   const showChatList =
-    selectedAngle === "all" || selectedAngle === "chat_vision";
+    effectiveAngle === "all" || effectiveAngle === "chat_vision";
 
   return (
     <>
@@ -2367,47 +2411,51 @@ function Library({
         </EmptyState>
       ) : (
         <>
-          <div className="space-y-3">
-            <HardwareAccelCard
-              computerId={computerId}
-              offline={offline}
-              readOnly={readOnly}
-              tenantId={tenantId}
-              view={view}
-            />
-            <ModelAngleTabs
-              activeAngle={selectedAngle}
-              counts={angleCounts}
-              onSelectAngle={(nextAngle) => {
-                setSelectedAngle(nextAngle);
-                if (nextAngle !== "chat_vision") {
-                  setVisionOnly(false);
-                }
-              }}
-            />
-          </div>
-          {showChatList ? (
-            <LiveHardwareBudgetBar
-              client={client}
-              computerId={computerId}
-              liveMultimodalStatus={multimodalStatusQuery.data}
-              offline={offline}
-              tenantId={tenantId}
-              view={view}
-            />
+          {showModelEngineering ? (
+            <>
+              <div className="space-y-3">
+                <HardwareAccelCard
+                  computerId={computerId}
+                  offline={offline}
+                  readOnly={readOnly}
+                  tenantId={tenantId}
+                  view={view}
+                />
+                <ModelAngleTabs
+                  activeAngle={selectedAngle}
+                  counts={angleCounts}
+                  onSelectAngle={(nextAngle) => {
+                    setSelectedAngle(nextAngle);
+                    if (nextAngle !== "chat_vision") {
+                      setVisionOnly(false);
+                    }
+                  }}
+                />
+              </div>
+              {showChatList ? (
+                <LiveHardwareBudgetBar
+                  client={client}
+                  computerId={computerId}
+                  liveMultimodalStatus={multimodalStatusQuery.data}
+                  offline={offline}
+                  tenantId={tenantId}
+                  view={view}
+                />
+              ) : null}
+              <EngineLogsPanel
+                client={client}
+                computerId={computerId}
+                failedModelId={logsFailedModelId}
+                isLocalDesktop={isLocalDesktop}
+                offline={offline}
+                onClose={() => onCloseLogs?.()}
+                onResetComplete={onRefresh}
+                open={logsPanelOpen}
+                readOnly={readOnly}
+                tenantId={tenantId}
+              />
+            </>
           ) : null}
-          <EngineLogsPanel
-            client={client}
-            computerId={computerId}
-            failedModelId={logsFailedModelId}
-            isLocalDesktop={isLocalDesktop}
-            offline={offline}
-            onClose={() => onCloseLogs?.()}
-            onResetComplete={onRefresh}
-            open={logsPanelOpen}
-            readOnly={readOnly}
-            tenantId={tenantId}
-          />
           {showAllOverview &&
           (storage.diskFreeBytes !== undefined ||
             storage.downloadedCount > 0) ? (
@@ -2549,7 +2597,7 @@ function Library({
               ) : null}
             </section>
           ) : null}
-          {showAllOverview ? (
+          {showModelEngineering && showAllOverview ? (
             <>
               <MultimodalBudgetSection
                 actionError={multimodalError}
@@ -2613,7 +2661,7 @@ function Library({
               ) : null}
             </>
           ) : null}
-          {selectedAngle === "asr" ? (
+          {showModelEngineering && effectiveAngle === "asr" ? (
             <VoiceModelsUnifiedSection
               computerId={computerId}
               computerName={name}
@@ -2622,7 +2670,7 @@ function Library({
               tenantId={tenantId}
             />
           ) : null}
-          {selectedAngle === "tts" ? (
+          {showModelEngineering && effectiveAngle === "tts" ? (
             <VoiceModelsUnifiedSection
               computerId={computerId}
               computerName={name}
@@ -2631,7 +2679,7 @@ function Library({
               tenantId={tenantId}
             />
           ) : null}
-          {selectedAngle === "retrieval" ? (
+          {showModelEngineering && effectiveAngle === "retrieval" ? (
             <MultiAngleMultimodalPanel
               actionError={multimodalError}
               focus="retrieval"
@@ -2643,7 +2691,7 @@ function Library({
               readOnly={readOnly}
             />
           ) : null}
-          {selectedAngle === "ocr" ? (
+          {showModelEngineering && effectiveAngle === "ocr" ? (
             <OcrAnglePanel
               actionError={multimodalError}
               computerId={computerId}
@@ -2660,7 +2708,7 @@ function Library({
               tenantId={tenantId}
             />
           ) : null}
-          {selectedAngle === "media" ? (
+          {showModelEngineering && effectiveAngle === "media" ? (
             <MultiAngleMultimodalPanel
               actionError={multimodalError}
               focus="media"
@@ -2672,7 +2720,7 @@ function Library({
               readOnly={readOnly}
             />
           ) : null}
-          {selectedAngle === "custom" ? (
+          {showModelEngineering && effectiveAngle === "custom" ? (
             <CustomModelsAnglePanel
               computerId={computerId}
               offline={offline}
@@ -3086,7 +3134,7 @@ function Library({
         </>
       )}
 
-      {dialog?.kind === "advanced" ? (
+      {showModelEngineering && dialog?.kind === "advanced" ? (
         <AdvancedDialog
           footerSlot={
             !readOnly ? (

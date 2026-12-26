@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { towerShortcut } from "@/features/agent-tower-lingerx/shortcut.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
@@ -69,6 +70,7 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
+  "Toggle Agent Tower": towerShortcut.toggle,
   "Open Settings": m.actionOpenSettings,
   "Toggle sidebar": m.actionToggleSidebar,
   "Go back or forward": m.actionNavigateHistory,
@@ -88,7 +90,8 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
     m.actionRemoveRecentSearch,
   "Close the search dialog": m.actionCloseSearchDialog,
   "Send the message": m.actionSendMessage,
-  "Steer a running Agent immediately": m.actionSteerRunningAgent,
+  "Queue the message while an Agent is running": m.actionQueueRunningAgent,
+  "Expand writing": m.actionExpandWriting,
   "Start a new line": m.actionNewLine,
   "Move through mention and skill suggestions": m.actionMoveSuggestions,
   "Insert the highlighted suggestion": m.actionInsertSuggestion,

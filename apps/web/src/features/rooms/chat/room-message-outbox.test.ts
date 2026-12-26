@@ -73,6 +73,24 @@ describe("Browser Room Message Outbox recovery", () => {
     expect(await other.list(intent.scope)).toEqual([]);
   });
 
+  it("rolls back deletion when the editor declines the draft", async () => {
+    const { outbox } = setup();
+    const intent = failedIntent();
+    await outbox.put(intent);
+    const take = vi.fn(() => false);
+    const move = () =>
+      outbox.remove(intent.scope, intent.clientId, intent, take);
+    await expect(move()).rejects.toThrow();
+    expect(take).toHaveBeenCalledOnce();
+    const other = createBrowserRoomMessageOutbox();
+    expect(await other.list(intent.scope)).toEqual([intent]);
+    take.mockReturnValue(true);
+    await move();
+    await expect(move()).rejects.toBeInstanceOf(StaleRoomMessageIntent);
+    expect(take).toHaveBeenCalledTimes(2);
+    expect(await other.list(intent.scope)).toEqual([]);
+  });
+
   it("keeps local recovery working when the browser refuses a channel", async () => {
     setup();
     vi.stubGlobal("window", {

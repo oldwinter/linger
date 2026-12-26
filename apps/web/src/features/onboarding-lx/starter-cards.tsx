@@ -20,6 +20,7 @@ export type StarterCardId = "organize" | "folder" | "chat";
 interface StarterCardsProps {
   readonly variant: "modal" | "inline";
   readonly selectedIndex?: number;
+  readonly onSelectIndex?: (index: number) => void;
   readonly grantedFolderLabel?: string;
   readonly pickingFolder?: boolean;
   readonly onFillPrompt: (prompt?: string) => void;
@@ -28,6 +29,7 @@ interface StarterCardsProps {
 export function StarterCards({
   variant,
   selectedIndex,
+  onSelectIndex,
   grantedFolderLabel,
   pickingFolder = false,
   onFillPrompt,
@@ -122,7 +124,14 @@ export function StarterCards({
             disabled={card.busy}
             key={card.id}
             onClick={card.onClick}
+            onFocus={() => onSelectIndex?.(card.index)}
+            onMouseEnter={() => onSelectIndex?.(card.index)}
             type="button"
+            aria-pressed={
+              variant === "modal" && selectedIndex !== undefined
+                ? active
+                : undefined
+            }
           >
             <div className="flex w-full items-center justify-between gap-2">
               <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted text-foreground">

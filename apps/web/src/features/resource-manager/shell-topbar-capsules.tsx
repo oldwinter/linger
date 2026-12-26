@@ -3,9 +3,6 @@ import { lazy, Suspense } from "react";
 const LazyAirgapCapsule = lazy(
   () => import("@/features/airgap/airgap-capsule"),
 );
-const LazyPowerAwakeCapsule = lazy(
-  () => import("@/features/local-computer/desktop-power-awake-indicator"),
-);
 const LazyResourceHealthCapsule = lazy(
   () => import("./resource-health-capsule"),
 );
@@ -18,17 +15,9 @@ export function RoomResourceCapsule({
   readonly tenantId: string;
 }) {
   return (
-    <div
-      className="inline-flex shrink-0 items-center gap-1.5"
-      data-desktop-no-drag=""
-    >
-      <Suspense fallback={null}>
-        <LazyPowerAwakeCapsule compact={compact} tenantId={tenantId} />
-      </Suspense>
-      <Suspense fallback={null}>
-        <LazyResourceHealthCapsule compact={compact} tenantId={tenantId} />
-      </Suspense>
-    </div>
+    <Suspense fallback={null}>
+      <LazyResourceHealthCapsule compact={compact} tenantId={tenantId} />
+    </Suspense>
   );
 }
 
@@ -41,12 +30,9 @@ export function ShellTopbarCapsules({
 }) {
   return (
     <div
-      className="inline-flex shrink-0 items-center gap-1.5"
+      className="inline-flex shrink-0 items-center gap-1.5 empty:hidden"
       data-desktop-no-drag=""
     >
-      <Suspense fallback={null}>
-        <LazyPowerAwakeCapsule compact={compact} tenantId={tenantId} />
-      </Suspense>
       <Suspense fallback={null}>
         <LazyResourceHealthCapsule compact={compact} tenantId={tenantId} />
       </Suspense>

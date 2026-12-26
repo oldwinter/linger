@@ -1,0 +1,8 @@
+{
+  "localSkillsA11y": {
+    "bindSkillAction": "绑定 /{name}",
+    "sourceProjected": "投影目录",
+    "sourceRepository": "仓库",
+    "sourceUser": "用户目录"
+  }
+}

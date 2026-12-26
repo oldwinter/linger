@@ -20,38 +20,40 @@ import (
 // The test binary doubles as a fake `agy acp` when agyFakeEnv names a mode.
 // Every request it reads is appended to agyFakeRecordEnv as one JSON line.
 const (
-	agyFakeEnv                    = "NATIVE_AGY_FAKE"
-	agyFakeRecordEnv              = "AGY_FAKE_RECORD"
-	agyFakeMetaEnv                = "AGY_FAKE_META"
-	agyFakeCapabilitiesEnv        = "AGY_FAKE_CAPABILITIES"
-	agyFakeMCPCallEnv             = "AGY_FAKE_MCP_CALL"
-	agyFakePIDFileEnv             = "AGY_FAKE_PID_FILE"
-	agyFakeGateEnv                = "AGY_FAKE_GATE"
-	agyFakeNoDefaultsEnv          = "AGY_FAKE_NO_DEFAULTS"
-	agyFakeSessionIDEnv           = "AGY_FAKE_SESSION_ID"
-	agyFakeTranscriptEnv          = "AGY_FAKE_TRANSCRIPT"
-	agyFakeCompactTranscriptEnv   = "AGY_FAKE_COMPACT_TRANSCRIPT"
-	agyFakeCompactInitialStepsEnv = "AGY_FAKE_COMPACT_INITIAL_STEPS"
-	agyFakeCompactModeEnv         = "AGY_FAKE_COMPACT_MODE"
-	agyFakeCompactGateEnv         = "AGY_FAKE_COMPACT_GATE"
-	agyFakeCompactPermOutEnv      = "AGY_FAKE_COMPACT_PERM_OUT"
-	agyFakeCompactUsageEnv        = "AGY_FAKE_COMPACT_USAGE"
-	agyFakeUsageWindowsEnv        = "AGY_FAKE_USAGE_WINDOWS"
-	agyFakeExtraModelsEnv         = "AGY_FAKE_EXTRA_MODELS"
-	agyFakeExtraPairsEnv          = "AGY_FAKE_EXTRA_PAIRS"
-	agyFakeFailModelEnv           = "AGY_FAKE_FAIL_MODEL"
-	agyFakeSilentModelEnv         = "AGY_FAKE_SILENT_MODEL"
-	agyFakeInitialUsageDelayEnv   = "AGY_FAKE_INITIAL_USAGE_DELAY_MS"
-	agyFakeDelayedUsageEnv        = "AGY_FAKE_DELAYED_USAGE_MS"
-	agyFakeEmptySessionsEnv       = "AGY_FAKE_EMPTY_SESSIONS"
-	agyFakeConfigUpdateDelayEnv   = "AGY_FAKE_CONFIG_UPDATE_DELAY_MS"
-	agyFakeFailUntilConfigEnv     = "AGY_FAKE_FAIL_MODEL_UNTIL_CONFIG_UPDATE"
-	agyFakeTranscriptAppendEnv    = "AGY_FAKE_TRANSCRIPT_APPEND"
-	agyFakeCrashStderrEnv         = "AGY_FAKE_CRASH_STDERR"
-	agyFakeExitCodeEnv            = "AGY_FAKE_EXIT_CODE"
-	agyFakeInitErrCodeEnv         = "AGY_FAKE_INIT_ERR_CODE"
-	agyFakeInitErrMsgEnv          = "AGY_FAKE_INIT_ERR_MSG"
-	agyFakeProbeTargetsEnv        = "AGY_FAKE_PROBE_TARGETS"
+	agyFakeEnv                       = "NATIVE_AGY_FAKE"
+	agyFakeRecordEnv                 = "AGY_FAKE_RECORD"
+	agyFakeMetaEnv                   = "AGY_FAKE_META"
+	agyFakeCapabilitiesEnv           = "AGY_FAKE_CAPABILITIES"
+	agyFakeMCPCallEnv                = "AGY_FAKE_MCP_CALL"
+	agyFakePIDFileEnv                = "AGY_FAKE_PID_FILE"
+	agyFakeGateEnv                   = "AGY_FAKE_GATE"
+	agyFakeNoDefaultsEnv             = "AGY_FAKE_NO_DEFAULTS"
+	agyFakeSessionIDEnv              = "AGY_FAKE_SESSION_ID"
+	agyFakeTranscriptEnv             = "AGY_FAKE_TRANSCRIPT"
+	agyFakeCompactTranscriptEnv      = "AGY_FAKE_COMPACT_TRANSCRIPT"
+	agyFakeCompactInitialStepsEnv    = "AGY_FAKE_COMPACT_INITIAL_STEPS"
+	agyFakeCompactModeEnv            = "AGY_FAKE_COMPACT_MODE"
+	agyFakeCompactGateEnv            = "AGY_FAKE_COMPACT_GATE"
+	agyFakeCompactPermOutEnv         = "AGY_FAKE_COMPACT_PERM_OUT"
+	agyFakeCompactUsageEnv           = "AGY_FAKE_COMPACT_USAGE"
+	agyFakeUsageWindowsEnv           = "AGY_FAKE_USAGE_WINDOWS"
+	agyFakeExtraModelsEnv            = "AGY_FAKE_EXTRA_MODELS"
+	agyFakeExtraPairsEnv             = "AGY_FAKE_EXTRA_PAIRS"
+	agyFakeFailModelEnv              = "AGY_FAKE_FAIL_MODEL"
+	agyFakeSilentModelEnv            = "AGY_FAKE_SILENT_MODEL"
+	agyFakeInitialUsageDelayEnv      = "AGY_FAKE_INITIAL_USAGE_DELAY_MS"
+	agyFakeDelayedUsageEnv           = "AGY_FAKE_DELAYED_USAGE_MS"
+	agyFakeEmptySessionsEnv          = "AGY_FAKE_EMPTY_SESSIONS"
+	agyFakeConfigUpdateDelayEnv      = "AGY_FAKE_CONFIG_UPDATE_DELAY_MS"
+	agyFakeFailUntilConfigEnv        = "AGY_FAKE_FAIL_MODEL_UNTIL_CONFIG_UPDATE"
+	agyFakeTranscriptAppendEnv       = "AGY_FAKE_TRANSCRIPT_APPEND"
+	agyFakeCrashStderrEnv            = "AGY_FAKE_CRASH_STDERR"
+	agyFakeExitCodeEnv               = "AGY_FAKE_EXIT_CODE"
+	agyFakeInitErrCodeEnv            = "AGY_FAKE_INIT_ERR_CODE"
+	agyFakeInitErrMsgEnv             = "AGY_FAKE_INIT_ERR_MSG"
+	agyFakeProbeTargetsEnv           = "AGY_FAKE_PROBE_TARGETS"
+	agyFakeAvailableCommandsEnv      = "AGY_FAKE_AVAILABLE_COMMANDS"
+	agyFakeAvailableCommandsDelayEnv = "AGY_FAKE_AVAILABLE_COMMANDS_DELAY_MS"
 	// agyFakeCommandEnv names the command a permission request asks for.
 	agyFakeCommandEnv = "AGY_FAKE_COMMAND"
 )
@@ -621,8 +623,37 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				}
 			}
 		}
+		if method == "session/new" {
+			if rawCmds := strings.TrimSpace(os.Getenv(agyFakeAvailableCommandsEnv)); rawCmds != "" {
+				delayMs := 0
+				if rawDelay := strings.TrimSpace(os.Getenv(agyFakeAvailableCommandsDelayEnv)); rawDelay != "" {
+					if ms, err := strconv.Atoi(rawDelay); err == nil && ms > 0 {
+						delayMs = ms
+					}
+				}
+				if delayMs > 0 {
+					go func(sid, payload string, ms int) {
+						select {
+						case <-time.After(time.Duration(ms) * time.Millisecond):
+							f.update(sid, map[string]any{
+								"sessionUpdate":     "available_commands_update",
+								"availableCommands": json.RawMessage(payload),
+							})
+						case <-f.closed:
+						}
+					}(sessionID, rawCmds, delayMs)
+				} else {
+					f.update(sessionID, map[string]any{
+						"sessionUpdate":     "available_commands_update",
+						"availableCommands": json.RawMessage(rawCmds),
+					})
+				}
+			}
+		}
 		if method == "session/new" && len(f.usageWindows) > 0 {
-			f.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{}})
+			if strings.TrimSpace(os.Getenv(agyFakeAvailableCommandsEnv)) == "" {
+				f.update(sessionID, map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{}})
+			}
 			if rawDelay := strings.TrimSpace(os.Getenv(agyFakeInitialUsageDelayEnv)); rawDelay != "" {
 				if ms, err := strconv.Atoi(rawDelay); err == nil && ms > 0 {
 					time.Sleep(time.Duration(ms) * time.Millisecond)
@@ -816,6 +847,44 @@ func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string
 	}
 	if f.mode == "empty-end-turn" {
 		f.result(id, map[string]any{"stopReason": "end_turn"})
+		return
+	}
+	if f.mode == "directive-zero-token" {
+		f.update(sessionID, map[string]any{
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": []any{
+				map[string]any{"name": "compact", "description": "Compact conversation"},
+			},
+		})
+		f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Conversation compacted."}})
+		f.result(id, map[string]any{"stopReason": "end_turn"})
+		return
+	}
+	if f.mode == "goal-stop-hook" {
+		f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Goal work finished."}})
+		resp0 := f.callHook(map[string]any{
+			"hookEventName":      "Stop",
+			"conversationId":     sessionID,
+			"executionNum":       3,
+			"continuationActive": false,
+			"terminationReason":  "NO_TOOL_CALL",
+			"fullyIdle":          true,
+		})
+		if resp0.Decision == "continue" {
+			f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FinalGoalReply:" + resp0.Reason}})
+			resp1 := f.callHook(map[string]any{
+				"hookEventName":      "Stop",
+				"conversationId":     sessionID,
+				"executionNum":       4,
+				"continuationActive": false,
+				"terminationReason":  "NO_TOOL_CALL",
+				"fullyIdle":          true,
+			})
+			if resp1.Decision == "continue" {
+				f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "UNEXPECTED_SECOND_CONTINUE"}})
+			}
+		}
+		f.result(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 25, "outputTokens": 10}})
 		return
 	}
 	if os.Getenv(agyFakeMCPCallEnv) == "1" {

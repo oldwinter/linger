@@ -48,7 +48,7 @@ function JumpPageContent({ tenantId }: { readonly tenantId: string }) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
+  const optionRefs = useRef<Array<HTMLAnchorElement | null>>([]);
   const scrollActiveRef = useRef(false);
   useEffect(() => {
     inputRef.current?.focus();
@@ -214,23 +214,17 @@ function JumpPageContent({ tenantId }: { readonly tenantId: string }) {
             role="listbox"
           >
             {places.map((place, index) => (
-              <li
-                aria-selected={index === active}
-                className={
-                  index === active
-                    ? "min-w-0 rounded-xl bg-app-selected"
-                    : "min-w-0 rounded-xl"
-                }
-                id={`jump-place-${place.id}`}
-                key={place.id}
-                ref={(node) => {
-                  optionRefs.current[index] = node;
-                }}
-                role="option"
-              >
+              <li className="min-w-0 rounded-xl" key={place.id} role="none">
                 <Link
-                  className="flex min-w-0 items-baseline justify-between gap-3 overflow-hidden rounded-xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-selected={index === active}
+                  className={`flex min-w-0 items-baseline justify-between gap-3 overflow-hidden rounded-xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${index === active ? " bg-app-selected" : ""}`}
+                  id={`jump-place-${place.id}`}
                   onMouseMove={() => setActiveIndex(index)}
+                  ref={(node) => {
+                    optionRefs.current[index] = node;
+                  }}
+                  role="option"
+                  tabIndex={-1}
                   to={place.path}
                 >
                   <span className="min-w-0 flex-1 truncate" title={place.title}>
