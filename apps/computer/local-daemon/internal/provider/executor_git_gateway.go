@@ -3,7 +3,6 @@ package provider
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -59,18 +58,10 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		"GIT_SSH_VARIANT",
 		"GIT_PROXY_COMMAND",
 		"SSH_AUTH_SOCK",
-		"GIT_CONFIG",
 		"GIT_CONFIG_COUNT",
-		"GIT_CONFIG_GLOBAL",
 		"GIT_CONFIG_PARAMETERS",
-		"GIT_CONFIG_SYSTEM",
-		"GIT_TRACE",
-		"GIT_TRACE_CURL",
-		"GIT_CURL_VERBOSE",
 	)
 	deleteIndexedGitConfigEnvironment(env)
-	env["GIT_CONFIG_NOSYSTEM"] = "1"
-	env["GIT_CONFIG_GLOBAL"] = os.DevNull
 	env["GIT_TERMINAL_PROMPT"] = "0"
 
 	entries := []struct{ key, value string }{
