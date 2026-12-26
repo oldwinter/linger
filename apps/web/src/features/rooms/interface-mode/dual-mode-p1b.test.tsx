@@ -9,13 +9,22 @@ import {
   within,
 } from "@testing-library/react";
 import { Suspense } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { InteractivePromptCard } from "@/features/herdr-core/alma-ux-lingerx/interactive-prompt-card";
 import { parsePrompt } from "@/features/herdr-core/alma-ux-lingerx/prompt-parser";
 import { TerminalConversation } from "@/features/herdr-core/terminal-conversation";
+import { ModelsPage } from "@/features/local-models/local-models-page";
+import { macView } from "@/features/local-models/local-models-test-support";
+import { ResourcesSettingsPage } from "@/features/resource-manager/resources-settings-route";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
 import type {
   HerdrCoreConversation,
@@ -95,6 +104,131 @@ afterEach(async () => {
 });
 
 describe("Phase 1B: Everyday 3-group 8-item Settings & complete bilingual search", () => {
+  it.each(["system?tab=resources", "resources"])(
+    "opens the resource destination for %s in Everyday without showing engineering tabs",
+    async (path) => {
+      render(
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <MemoryRouter
+              initialEntries={[`/t/tenant-northstar/settings/${path}`]}
+            >
+              <InterfaceContext value={makeModeValue({ simple: true })}>
+                <Routes>
+                  <Route
+                    path="/t/:tenantId/settings"
+                    element={<SettingsLayout />}
+                  >
+                    <Route path="system" element={<SystemMonitorPage />} />
+                    <Route
+                      path="resources"
+                      element={<ResourcesSettingsPage />}
+                    />
+                  </Route>
+                </Routes>
+              </InterfaceContext>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      expect(
+        await screen.findByTestId("resource-manager-web-fallback"),
+      ).toBeVisible();
+      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(screen.queryByTestId("everyday-privacy-storage-page")).toBeNull();
+      expect(
+        screen.getByRole("link", { name: "Privacy & Storage" }),
+      ).toHaveAttribute("aria-current", "page");
+    },
+  );
+
+  it.each([
+    ["general", "everyday-settings-switch-engineering"],
+    ["tools/knowledge-vaults", "everyday-settings-banner-switch-btn"],
+    ["system?tab=network", "everyday-settings-banner-switch-btn"],
+  ])(
+    "moves keyboard focus to the active settings link after switching from %s",
+    (path, control) => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = createQueryClient();
+      const choose = vi.fn();
+      const tree = (simple: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter
+              initialEntries={[`/t/tenant-northstar/settings/${path}`]}
+            >
+              <InterfaceContext value={makeModeValue({ choose, simple })}>
+                <Routes>
+                  <Route
+                    path="/t/:tenantId/settings"
+                    element={<SettingsLayout />}
+                  >
+                    <Route path="*" element={<p>Section</p>} />
+                  </Route>
+                </Routes>
+              </InterfaceContext>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(tree(true));
+      const trigger = screen.getByTestId(control);
+      trigger.focus();
+      fireEvent.click(trigger);
+      expect(choose).toHaveBeenCalledWith("expert");
+      rerender(tree(false));
+      expect(screen.getByRole("link", { current: "page" })).toHaveFocus();
+    },
+  );
+
+  it("suspends the hidden vision filter and restores it when returning to Engineering", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const view = macView();
+    const path =
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models";
+    runtime.server
+      .on("GET", path, ({ params }) => ({
+        ...view,
+        computer: { ...view.computer, computer_id: params.computerId },
+      }))
+      .on("POST", path, ({ params }) =>
+        Response.json(
+          { action: "refresh", computer_id: params.computerId },
+          { status: 202 },
+        ),
+      );
+    const router = createMemoryRouter(
+      [{ path: "/t/:tenantId/settings/models", element: <ModelsPage /> }],
+      { initialEntries: ["/t/tenant-northstar/settings/models?tab=local"] },
+    );
+    const queryClient = createQueryClient();
+    const tree = (simple: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={makeModeValue({ simple })}>
+            <Suspense fallback={null}>
+              <RouterProvider router={router} />
+            </Suspense>
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+    const { container, rerender } = render(tree(false));
+    const models = await screen.findByRole("region", { name: "Models" });
+    expect(within(models).getAllByRole("article").length).toBeGreaterThan(0);
+    fireEvent.click(container.querySelector('[data-angle-tab="chat_vision"]')!);
+    fireEvent.click(container.querySelector("[data-vision-only-filter]")!);
+    expect(screen.queryByRole("region", { name: "Models" })).toBeNull();
+    rerender(tree(true));
+    expect(container.querySelector("[data-vision-only-filter]")).toBeNull();
+    expect(screen.getByRole("region", { name: "Models" })).toBeVisible();
+    rerender(tree(false));
+    expect(
+      container.querySelector("[data-vision-only-filter]"),
+    ).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("renders exactly 3 groups / 8 Everyday items, removes return bar, and hits all 8 items in EN and ZH search", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = createQueryClient();
