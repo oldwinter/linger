@@ -302,3 +302,52 @@ func TestAirgapInstanceIDAndMonotonicGeneration(t *testing.T) {
 		t.Fatalf("newInstanceID() must produce distinct boot UUIDs, got %q vs %q", other, id)
 	}
 }
+
+type countingCloser struct {
+	closed atomic.Int32
+}
+
+func (c *countingCloser) CloseIdleConnections() {
+	c.closed.Add(1)
+}
+
+func TestRegisterAndUnregisterTransportNoLeak(t *testing.T) {
+	resetAirgapForTest(t)
+
+	before := RegisteredTransportCount()
+	tr := &http.Transport{IdleConnTimeout: 5 * time.Second}
+	RegisterTransport(tr)
+	RegisterTransport(tr) // idempotent
+	if got := RegisteredTransportCount(); got != before+1 {
+		t.Fatalf("RegisteredTransportCount after duplicate register = %d, want %d", got, before+1)
+	}
+	UnregisterTransport(tr)
+	if got := RegisteredTransportCount(); got != before {
+		t.Fatalf("RegisteredTransportCount after unregister = %d, want %d", got, before)
+	}
+
+	cc := &countingCloser{}
+	RegisterTransport(cc)
+	if got := RegisteredTransportCount(); got != before+1 {
+		t.Fatalf("RegisteredTransportCount with closer = %d, want %d", got, before+1)
+	}
+	if _, err := SetEnabled(true, "test-evict", false); err != nil {
+		t.Fatal(err)
+	}
+	if cc.closed.Load() != 1 {
+		t.Fatalf("CloseIdleConnections calls = %d, want 1", cc.closed.Load())
+	}
+	UnregisterTransport(cc)
+	if _, err := SetEnabled(false, "test-reset", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetEnabled(true, "test-evict-2", false); err != nil {
+		t.Fatal(err)
+	}
+	if cc.closed.Load() != 1 {
+		t.Fatalf("CloseIdleConnections called after UnregisterTransport: got %d, want 1", cc.closed.Load())
+	}
+	if got := RegisteredTransportCount(); got != before {
+		t.Fatalf("RegisteredTransportCount final = %d, want %d", got, before)
+	}
+}

@@ -125,6 +125,18 @@ func NewHTTPClient(environment map[string]string) *http.Client {
 	return newHTTPClientWithDeps(environment, httpDialDeps{})
 }
 
+func cloneBaseTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		return dt.Clone()
+	}
+	return &http.Transport{
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
 func newHTTPClientWithDeps(
 	environment map[string]string,
 	deps httpDialDeps,
@@ -151,8 +163,11 @@ func newHTTPClientWithDeps(
 		rawPublicDial = deps.publicDial
 	}
 
-	base := netguard.NewHTTPClient(false, false, 0)
-	transport := base.Transport.(*http.Transport).Clone()
+	// Clone http.DefaultTransport directly rather than registering a throwaway
+	// netguard client, and disable keep-alives so ephemeral download clients
+	// never pool idle sockets or require permanent airgap transport tracking.
+	transport := cloneBaseTransport()
+	transport.DisableKeepAlives = true
 
 	var proxyHostsMu sync.RWMutex
 	proxyHosts := collectConfiguredProxyHosts(environment)
@@ -229,7 +244,6 @@ func newHTTPClientWithDeps(
 		}
 		return nil, lastErr
 	}
-	airgap.RegisterTransport(transport)
 
 	return &http.Client{
 		Transport: transport,

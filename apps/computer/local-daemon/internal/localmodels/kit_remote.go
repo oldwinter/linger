@@ -41,8 +41,11 @@ func remoteProvider(origin, id string) string {
 
 // Check the inference surface at connection time. Earlier HTTP Kits only
 // exposed runtime metadata.
-func (c *KitClient) offersChat(ctx context.Context, specs ...DirectPiModelSpec) bool {
+func (c *KitClient) offersChat(ctx context.Context, specs ...DirectPiModelSpec) (bool, error) {
 	raw, err := c.get(ctx, "/v1/models", "", maxStatusOutputBytes)
+	if err != nil {
+		return false, err
+	}
 	type model struct {
 		ID       string `json:"id"`
 		Instance string `json:"instance_id"`
@@ -50,20 +53,29 @@ func (c *KitClient) offersChat(ctx context.Context, specs ...DirectPiModelSpec) 
 	var doc struct {
 		Data []model `json:"data"`
 	}
-	if err != nil || json.Unmarshal(raw, &doc) != nil || doc.Data == nil {
-		return false
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false, err
+	}
+	if doc.Data == nil {
+		return false, nil
 	}
 	for _, spec := range specs {
 		if !slices.Contains(doc.Data, model{spec.libraryID, spec.runtime.instanceID}) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (c *KitClient) remoteSpec(ctx context.Context, id string, requireAudio, connecting bool) (DirectPiModelSpec, error) {
 	r, legacy, err := c.runtimeFor(ctx, id, requireAudio)
-	if err != nil || r.Inference.Protocol != "openai-chat" {
+	if err != nil {
+		if errors.Is(err, airgap.ErrBlocked) {
+			return DirectPiModelSpec{}, err
+		}
+		return DirectPiModelSpec{}, errors.New("no matching Kit chat model")
+	}
+	if r.Inference.Protocol != "openai-chat" {
 		return DirectPiModelSpec{}, errors.New("no matching Kit chat model")
 	}
 	provider := c.remoteProvider(id)
@@ -73,8 +85,14 @@ func (c *KitClient) remoteSpec(ctx context.Context, id string, requireAudio, con
 	}
 	spec.runtime = runtimeObservation{modelID: id, instanceID: r.InstanceID, piModel: spec.PiModel, baseURL: spec.BaseURL}
 	spec.applyRuntimeFacts(kitpolicy.Current(), r)
-	if legacy && connecting && !c.offersChat(ctx, spec) {
-		return DirectPiModelSpec{}, errors.New("no matching Kit chat endpoint")
+	if legacy && connecting {
+		ok, err := c.offersChat(ctx, spec)
+		if errors.Is(err, airgap.ErrBlocked) {
+			return DirectPiModelSpec{}, err
+		}
+		if err != nil || !ok {
+			return DirectPiModelSpec{}, errors.New("no matching Kit chat endpoint")
+		}
 	}
 	return spec, nil
 }

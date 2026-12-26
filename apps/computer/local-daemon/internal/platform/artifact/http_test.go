@@ -568,3 +568,45 @@ func TestNewHTTPClientAirgapBlocksPublicAndProxyDials(t *testing.T) {
 		t.Fatal("expected airgap.BlockedCount() > 0")
 	}
 }
+
+func TestNewHTTPClientDoesNotGrowAirgapTransportsAndBlocksUnderAirgap(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+	_, _ = airgap.SetEnabled(false, "test-off", false)
+
+	before := airgap.RegisteredTransportCount()
+	var lastClient *http.Client
+	for i := range 32 {
+		var env map[string]string
+		if i%2 == 1 {
+			env = map[string]string{"HTTPS_PROXY": "http://127.0.0.1:7890"}
+		}
+		client := NewHTTPClient(env)
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || !tr.DisableKeepAlives {
+			t.Fatalf("expected *http.Transport with DisableKeepAlives=true, got %T", client.Transport)
+		}
+		client.CloseIdleConnections()
+		lastClient = client
+	}
+	if got := airgap.RegisteredTransportCount(); got != before {
+		t.Fatalf("airgap.RegisteredTransportCount grew from %d to %d across 32 NewHTTPClient calls", before, got)
+	}
+
+	// Enabling Air-Gapped Mode must still block requests on an already-created client.
+	_, _ = airgap.SetEnabled(true, "test-on", false)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://registry.npmjs.org/@openai/codex", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, doErr := lastClient.Do(req); !errors.Is(doErr, airgap.ErrBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("lastClient.Do under airgap err = %v, want airgap.ErrBlocked", doErr)
+	}
+}

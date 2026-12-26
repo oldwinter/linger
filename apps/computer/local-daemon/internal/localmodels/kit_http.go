@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
@@ -33,6 +34,27 @@ var errKitRouteMissing = errors.New("unsupported Kit route")
 
 var kitToken = regexp.MustCompile(`^[A-Za-z0-9._~-]{32,256}$`)
 
+var (
+	sharedKitTransportOnce sync.Once
+	sharedKitTransport     *http.Transport
+)
+
+// kitTransport returns the single shared transport for all KitClient instances,
+// registered once with airgap so repeated client creation never grows the
+// process-wide transport registry.
+func kitTransport() *http.Transport {
+	sharedKitTransportOnce.Do(func() {
+		sharedKitTransport = &http.Transport{
+			Proxy:                  nil,
+			DialContext:            netguard.DialContext(false, 15*time.Second),
+			IdleConnTimeout:        10 * time.Second,
+			MaxResponseHeaderBytes: 16 << 10,
+		}
+		airgap.RegisterTransport(sharedKitTransport)
+	})
+	return sharedKitTransport
+}
+
 // NewKitClient connects to a supervised Kit or an explicitly configured deployment.
 func NewKitClient(origin, token string) (*KitClient, error) {
 	u, err := url.Parse(origin)
@@ -46,17 +68,10 @@ func NewKitClient(origin, token string) (*KitClient, error) {
 		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "remote_kit", u.Hostname())
 		return nil, airgap.ErrBlocked
 	}
-	transport := &http.Transport{
-		Proxy:                  nil,
-		DialContext:            netguard.DialContext(false, 15*time.Second),
-		IdleConnTimeout:        10 * time.Second,
-		MaxResponseHeaderBytes: 16 << 10,
-	}
-	airgap.RegisterTransport(transport)
 	return &KitClient{
 		origin: normalizedOrigin, token: token,
 		http: &http.Client{
-			Transport:     transport,
+			Transport:     kitTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil

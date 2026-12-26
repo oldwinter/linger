@@ -257,7 +257,8 @@ func verifyKitCandidate(ctx context.Context, tool *Tool, env map[string]string, 
 		if err != nil {
 			return snapshot, nil, err
 		}
-		if !child.client.offersChat(ctx, bound...) {
+		ok, err := child.client.offersChat(ctx, bound...)
+		if err != nil || !ok {
 			return snapshot, nil, errors.New("candidate Kit does not serve a loaded model")
 		}
 	}

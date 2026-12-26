@@ -138,14 +138,50 @@ func TestKitClientAndEnsureRemoteKitAirgapFailClosedAndLoopbackAllowed(t *testin
 		t.Fatal("expected IsLoadedHealthy(remoteSelector) == false under airgap")
 	}
 
-	// StartStartupRestore must complete cleanly without dialing the blocked remote Kit.
+	// StartStartupRestore must run asynchronously, record the blocked remote Kit
+	// attempt on a fresh counter/ledger, evict any cached remoteLoad, and make
+	// zero outbound requests.
+	var startupRestoreHits atomic.Int32
+	countingClient := &KitClient{
+		origin: remoteOrigin,
+		token:  token,
+		http: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				startupRestoreHits.Add(1)
+				return nil, errors.New("outbound request must not execute under airgap")
+			}),
+		},
+	}
+	lib.mu.Lock()
+	lib.remote[remoteSelector] = &remoteLoad{
+		spec:     DirectPiModelSpec{kit: countingClient, libraryID: testModel, Provider: remoteProv, PiModel: remoteSelector, BaseURL: remoteOrigin + "/v1"},
+		instance: &PiModelInstance{testModel, remoteSelector, remoteOrigin + "/v1"},
+	}
+	lib.mu.Unlock()
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
 	lib.StartStartupRestore(t.Context(), RestoreOptions{})
+	waitFor(t, "startup restore airgap block", func() bool {
+		return airgap.BlockedCount() > 0 && len(networkactivity.Device.Snapshot("")) > 0 && lib.remoteFor(remoteSelector) == nil
+	})
+	lib.Close()
+	if startupRestoreHits.Load() != 0 {
+		t.Fatalf("expected 0 outbound transport hits during StartStartupRestore, got %d", startupRestoreHits.Load())
+	}
 	if airgap.BlockedCount() == 0 {
-		t.Fatal("expected airgap.BlockedCount() > 0")
+		t.Fatal("expected StartStartupRestore to record blocked attempt in airgap.BlockedCount()")
 	}
 	events := networkactivity.Device.Snapshot("")
 	if len(events) == 0 {
-		t.Fatal("expected blocked_by_airgap events in networkactivity.Device")
+		t.Fatal("expected StartStartupRestore to record blocked_by_airgap event in networkactivity.Device")
+	}
+	for _, ev := range events {
+		if ev.State != "blocked" || ev.Boundary != "blocked" || ev.Reason != networkactivity.ReasonBlockedByAirgap || ev.Sent != 0 || ev.Received != 0 || ev.Source != "model" || ev.Kind != "remote_kit" {
+			t.Fatalf("unexpected networkactivity event during StartStartupRestore: %+v", ev)
+		}
+	}
+	if lib.remoteFor(remoteSelector) != nil {
+		t.Fatal("expected StartStartupRestore not to populate blocked remoteLoad")
 	}
 
 	// 4. Local loopback Kit must continue working normally under Air-Gapped Mode.
@@ -309,5 +345,171 @@ func TestRemoteKitIdleUnloadLeaseAndReadiness(t *testing.T) {
 	if leased, rel, ok := lib.AcquireUseChecked(selector); ok || leased != "" {
 		rel()
 		t.Fatalf("expected AcquireUseChecked == false after remote Kit went offline, got (%q, %v)", leased, ok)
+	}
+}
+
+func TestRemoteSpecAndOffersChatPreserveAirgapBlocked(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	token := strings.Repeat("s", 43)
+	remoteOrigin := "https://remote-kit.example.com"
+
+	_, _ = airgap.SetEnabled(false, "test-off", false)
+	c, err := NewKitClient(remoteOrigin, token)
+	if err != nil {
+		t.Fatalf("NewKitClient(remoteOrigin): %v", err)
+	}
+	defer c.Close()
+
+	// Toggle Air-Gapped Mode on after the client was constructed.
+	_, _ = airgap.SetEnabled(true, "test-on", false)
+
+	// 1. remoteSpec must preserve airgap.ErrBlocked rather than swallowing it.
+	if _, err := c.remoteSpec(t.Context(), testModel, false, false); !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("remoteSpec under airgap err = %v, want airgap.ErrBlocked", err)
+	}
+
+	// 2. offersChat must preserve airgap.ErrBlocked rather than returning (false, nil).
+	ok, err := c.offersChat(t.Context(), DirectPiModelSpec{libraryID: testModel})
+	if ok || !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("offersChat under airgap = (%v, %v), want (false, airgap.ErrBlocked)", ok, err)
+	}
+
+	// 3. Mid-flight toggle between remoteClient and remoteSpec inside ensureRemoteKit:
+	// seed a cached remote client whose transport simulates airgap turning on right
+	// as /v1/runtimes/<id> executes, and verify ensureRemoteKit surfaces
+	// LocalModelLoadError{Code: AIRGAP_CLOUD_MODEL_BLOCKED} and evicts the cache.
+	_, _ = airgap.SetEnabled(false, "test-off-midflight", false)
+	state := t.TempDir()
+	prov := remoteProvider(remoteOrigin, testModel)
+	selector := prov + "/" + testModel
+	if err := writePrivateJSON(connectionPath(state, prov), remoteConnection{Origin: remoteOrigin, Token: token}); err != nil {
+		t.Fatalf("write connection: %v", err)
+	}
+	midClient := &KitClient{
+		origin: remoteOrigin,
+		token:  token,
+		http: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				_, _ = airgap.SetEnabled(true, "test-midflight-on", false)
+				return nil, airgap.ErrBlocked
+			}),
+		},
+	}
+	lib := New(Options{StateDirectory: state})
+	defer lib.Close()
+	lib.mu.Lock()
+	lib.remote[selector] = &remoteLoad{
+		spec:     DirectPiModelSpec{kit: midClient, libraryID: testModel, Provider: prov, PiModel: selector, BaseURL: remoteOrigin + "/v1"},
+		instance: &PiModelInstance{testModel, selector, remoteOrigin + "/v1"},
+	}
+	lib.mu.Unlock()
+
+	err = lib.EnsureLoaded(t.Context(), selector)
+	if !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("mid-flight EnsureLoaded err = %v, want airgap.ErrBlocked", err)
+	}
+	var loadErr *LocalModelLoadError
+	if !errors.As(err, &loadErr) || loadErr.Code != airgap.ErrorCodeCloudModelBlocked {
+		t.Fatalf("mid-flight loadErr = %+v, want code %s", loadErr, airgap.ErrorCodeCloudModelBlocked)
+	}
+	if lib.remoteFor(selector) != nil {
+		t.Fatal("expected mid-flight airgap block to evict cached remoteLoad")
+	}
+}
+
+func TestNewKitClientAndRemoteAudioDoNotGrowAirgapTransports(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+	_, _ = airgap.SetEnabled(false, "test-off", false)
+
+	token := strings.Repeat("a", 43)
+	var audioHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == kitASR+"/status" {
+			audioHits.Add(1)
+			_, _ = w.Write([]byte(`{"schema":"localmodels.speech-status/v1","models":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// Warm the single shared KitClient transport once before measuring growth.
+	warm, err := NewKitClient(srv.URL, token)
+	if err != nil {
+		t.Fatalf("warm NewKitClient: %v", err)
+	}
+	warm.Close()
+
+	state := t.TempDir()
+	prov := remoteProvider(srv.URL, testModel)
+	selector := prov + "/" + testModel
+	if err := writePrivateJSON(connectionPath(state, prov), remoteConnection{Origin: srv.URL, Token: token}); err != nil {
+		t.Fatalf("write remote connection: %v", err)
+	}
+	if err := writePrivateJSON(filepath.Join(state, "model-source.json"), storedModelSourceFile{
+		Schema:       "localmodels.model-source/v1",
+		Mode:         "local",
+		Runtime:      "pi",
+		RuntimeModel: selector,
+		RemoteKit:    true,
+		RemoteAudio:  true,
+	}); err != nil {
+		t.Fatalf("write model-source.json: %v", err)
+	}
+	lib := New(Options{StateDirectory: state})
+	defer lib.Close()
+	transport := audioTransport{
+		library: lib,
+		failure: func(code, msg string) error { return fmt.Errorf("%s: %s", code, msg) },
+	}
+
+	before := airgap.RegisteredTransportCount()
+	for range 32 {
+		c, err := NewKitClient(srv.URL, token)
+		if err != nil {
+			t.Fatalf("NewKitClient loop: %v", err)
+		}
+		c.Close()
+
+		// Exercise remote audio-only paths where lib.remote[selector] is nil.
+		ac, err := transport.prepareAudio(t.Context())
+		if err != nil || ac == nil {
+			t.Fatalf("prepareAudio loop = (%v, %v)", ac, err)
+		}
+		if _, _, err := lib.remoteAudioStatus(t.Context(), selector, kitASR); err != nil {
+			t.Fatalf("remoteAudioStatus loop: %v", err)
+		}
+	}
+	if got := airgap.RegisteredTransportCount(); got != before {
+		t.Fatalf("airgap.RegisteredTransportCount grew from %d to %d across 32 KitClient/audio iterations", before, got)
+	}
+	if audioHits.Load() != 32 {
+		t.Fatalf("remoteAudioStatus hits = %d, want 32", audioHits.Load())
+	}
+
+	// Verify Air-Gapped Mode still blocks non-loopback KitClient created earlier.
+	remoteClient, err := NewKitClient("https://remote-kit.example.com", token)
+	if err != nil {
+		t.Fatalf("NewKitClient(remote): %v", err)
+	}
+	defer remoteClient.Close()
+	_, _ = airgap.SetEnabled(true, "test-on", false)
+	if _, err := remoteClient.Runtimes(t.Context()); !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("remoteClient.Runtimes under airgap = %v, want airgap.ErrBlocked", err)
 	}
 }

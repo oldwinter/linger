@@ -3028,6 +3028,18 @@ func newKitHTTPClient(environment map[string]string) *http.Client {
 	return newKitHTTPClientWithDeps(environment, kitDialDeps{})
 }
 
+func cloneBaseKitTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		return dt.Clone()
+	}
+	return &http.Transport{
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
 func newKitHTTPClientWithDeps(
 	environment map[string]string,
 	deps kitDialDeps,
@@ -3054,8 +3066,7 @@ func newKitHTTPClientWithDeps(
 		rawPublicDial = deps.publicDial
 	}
 
-	base := netguard.NewHTTPClient(false, false, 0)
-	transport := base.Transport.(*http.Transport).Clone()
+	transport := cloneBaseKitTransport()
 
 	var proxyHostsMu sync.RWMutex
 	proxyHosts := collectConfiguredProxyHosts(environment)

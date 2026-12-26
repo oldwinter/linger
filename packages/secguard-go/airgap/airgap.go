@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -113,6 +115,7 @@ var (
 	listeners       = map[uint64]func(bool){}
 	nextListener    uint64
 	transports      = map[closer]struct{}{}
+	weakTransports  = map[weak.Pointer[http.Transport]]struct{}{}
 	loopbackPool    = newLoopbackTransport()
 	defaultOnce     sync.Once
 )
@@ -414,9 +417,31 @@ func OnChange(fn func(enabled bool)) func() {
 }
 
 // RegisterTransport registers a transport whose idle connections are evicted
-// immediately whenever Air-Gapped Mode is enabled.
+// immediately whenever Air-Gapped Mode is enabled. Concrete *http.Transport
+// instances are tracked via weak pointers with GC cleanup so ephemeral clients
+// cannot pin transports indefinitely.
 func RegisterTransport(tr closer) {
 	if tr == nil {
+		return
+	}
+	if ht, ok := tr.(*http.Transport); ok {
+		if ht == nil {
+			return
+		}
+		wp := weak.Make(ht)
+		stateMu.Lock()
+		_, exists := weakTransports[wp]
+		if !exists {
+			weakTransports[wp] = struct{}{}
+		}
+		stateMu.Unlock()
+		if !exists {
+			runtime.AddCleanup(ht, func(p weak.Pointer[http.Transport]) {
+				stateMu.Lock()
+				delete(weakTransports, p)
+				stateMu.Unlock()
+			}, wp)
+		}
 		return
 	}
 	stateMu.Lock()
@@ -424,13 +449,55 @@ func RegisterTransport(tr closer) {
 	stateMu.Unlock()
 }
 
-func closeAllIdleConnections() {
+// UnregisterTransport removes a previously registered transport from the
+// Air-Gapped Mode idle-connection eviction set.
+func UnregisterTransport(tr closer) {
+	if tr == nil {
+		return
+	}
+	if ht, ok := tr.(*http.Transport); ok {
+		if ht == nil {
+			return
+		}
+		wp := weak.Make(ht)
+		stateMu.Lock()
+		delete(weakTransports, wp)
+		stateMu.Unlock()
+		return
+	}
+	stateMu.Lock()
+	delete(transports, tr)
+	stateMu.Unlock()
+}
+
+// RegisteredTransportCount returns the number of currently live registered
+// transports tracked for Air-Gapped Mode idle-connection eviction.
+func RegisteredTransportCount() int {
 	stateMu.RLock()
-	items := make([]closer, 0, len(transports))
+	count := len(transports)
+	for wp := range weakTransports {
+		if wp.Value() != nil {
+			count++
+		}
+	}
+	stateMu.RUnlock()
+	return count
+}
+
+func closeAllIdleConnections() {
+	stateMu.Lock()
+	items := make([]closer, 0, len(transports)+len(weakTransports))
 	for tr := range transports {
 		items = append(items, tr)
 	}
-	stateMu.RUnlock()
+	for wp := range weakTransports {
+		if ht := wp.Value(); ht != nil {
+			items = append(items, ht)
+		} else {
+			delete(weakTransports, wp)
+		}
+	}
+	stateMu.Unlock()
 	for _, tr := range items {
 		tr.CloseIdleConnections()
 	}
