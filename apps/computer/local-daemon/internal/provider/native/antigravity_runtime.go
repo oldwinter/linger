@@ -1270,9 +1270,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.mu.Unlock()
 
 		if spec.Model != "" && spec.Model != antigravityDefaultModel && spec.Model != defaultModel {
-			var options []acpConfigOption
-			var failOut *Outcome
-			options, defaultModel, failOut = t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
+			options, _, failOut := t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
 			if failOut != nil {
 				return *failOut
 			}
@@ -1391,9 +1389,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		}
 		modelChanged := false
 		if targetModel != "" && targetModel != appliedModel {
-			var options []acpConfigOption
-			var failOut *Outcome
-			options, defaultModel, failOut = t.configureModelOption(started, sessionID, targetModel, modelRequested, offeredModels, offeredPairs, defaultModel)
+			options, _, failOut := t.configureModelOption(started, sessionID, targetModel, modelRequested, offeredModels, offeredPairs, defaultModel)
 			if failOut != nil {
 				return *failOut
 			}

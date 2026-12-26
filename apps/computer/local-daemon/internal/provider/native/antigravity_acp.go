@@ -747,11 +747,11 @@ func antigravityConfigOptionValues(options []acpConfigOption, id string) []strin
 	return antigravityConfigOption(options, id).offeredValues()
 }
 
-func (opt *acpConfigOption) offeredValues() []string {
-	if opt == nil || len(opt.Options) == 0 {
+func (o *acpConfigOption) offeredValues() []string {
+	if o == nil || len(o.Options) == 0 {
 		return nil
 	}
-	choices := opt.flattenedChoices()
+	choices := o.flattenedChoices()
 	values := make([]string, 0, len(choices)+1)
 	for _, entry := range choices {
 		val := strings.TrimSpace(entry.Value)
@@ -759,7 +759,7 @@ func (opt *acpConfigOption) offeredValues() []string {
 			values = append(values, val)
 		}
 	}
-	if cur := strings.TrimSpace(opt.CurrentValue); cur != "" && !slices.Contains(values, cur) {
+	if cur := strings.TrimSpace(o.CurrentValue); cur != "" && !slices.Contains(values, cur) {
 		values = append(values, cur)
 	}
 	return values
