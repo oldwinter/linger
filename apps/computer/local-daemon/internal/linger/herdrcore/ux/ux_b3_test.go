@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,7 +151,7 @@ func TestShadowCheckpointsZeroMainIndexTouchUndoAndBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read main .git/HEAD: %v", err)
 	}
-	objBefore := countFilesUnder(t, filepath.Join(repo, ".git", "objects"))
+	objBefore := mainGitObjectIDs(t, repo)
 
 	// Write a >8 MiB file to verify hard bound skips it cleanly.
 	bigFile := filepath.Join(repo, "huge.bin")
@@ -229,7 +228,7 @@ func TestShadowCheckpointsZeroMainIndexTouchUndoAndBranch(t *testing.T) {
 	// ZERO writes to main repo .git/index, .git/HEAD, or .git/objects!
 	indexAfter, _ := os.ReadFile(mainIndexPath)
 	headAfter, _ := os.ReadFile(mainHeadPath)
-	objAfter := countFilesUnder(t, filepath.Join(repo, ".git", "objects"))
+	objAfter := mainGitObjectIDs(t, repo)
 	if !bytes.Equal(indexBefore, indexAfter) {
 		t.Fatal("shadow checkpoint mutated main repo .git/index")
 	}
@@ -237,7 +236,7 @@ func TestShadowCheckpointsZeroMainIndexTouchUndoAndBranch(t *testing.T) {
 		t.Fatal("shadow checkpoint mutated main repo .git/HEAD")
 	}
 	if objAfter != objBefore {
-		t.Fatalf("shadow checkpoint wrote %d objects into main .git/objects", objAfter-objBefore)
+		t.Fatalf("shadow checkpoint changed main Git objects: before=%q after=%q", objBefore, objAfter)
 	}
 
 	// Non-destructive branch test (after vs before + secret redaction).
@@ -578,8 +577,7 @@ func TestInvariantI5LandedZeroGitObjectWrites(t *testing.T) {
 	// Also pack refs so direct packed-refs resolution is exercised!
 	runGit(t, repo, "pack-refs", "--all")
 
-	objectsDir := filepath.Join(repo, ".git", "objects")
-	beforeCount := countFilesUnder(t, objectsDir)
+	objBefore := mainGitObjectIDs(t, repo)
 
 	detector := NewLandedDetector(stateDir, nil)
 	ctx := context.Background()
@@ -599,9 +597,9 @@ func TestInvariantI5LandedZeroGitObjectWrites(t *testing.T) {
 		t.Fatalf("expected feat/conflict landed=false status=diverged with conflict_files, got %+v err=%v", rConflict, err)
 	}
 
-	afterCount := countFilesUnder(t, objectsDir)
-	if afterCount != beforeCount {
-		t.Fatalf("Invariant I5 violated: Landed detection wrote %d new objects into .git/objects (before=%d after=%d)", afterCount-beforeCount, beforeCount, afterCount)
+	objAfter := mainGitObjectIDs(t, repo)
+	if objAfter != objBefore {
+		t.Fatalf("Invariant I5 violated: Landed detection changed main Git objects: before=%q after=%q", objBefore, objAfter)
 	}
 
 	// Verify atomic 0600 cache hit on reload.
@@ -738,20 +736,18 @@ func mustWriteFile(t *testing.T, path, content string) {
 	}
 }
 
-func countFilesUnder(t *testing.T, root string) int {
+// Git enumerates sorted object IDs, including unreachable objects, independent
+// of transient maintenance locks and how loose objects are packed.
+func mainGitObjectIDs(t *testing.T, repo string) string {
 	t.Helper()
-	count := 0
-	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			count++
-		}
-		return nil
-	})
+	cmd := exec.Command("git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")
+	cmd.Dir = repo
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("walk %s: %v", root, err)
+		t.Fatalf("list main Git objects: %v", err)
 	}
-	return count
+	if len(out) == 0 {
+		t.Fatal("expected objects in the committed test repository")
+	}
+	return string(out)
 }
