@@ -9,6 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useRef } from "react";
 import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -537,6 +538,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
     let composedOut = "";
 
     function Harness() {
+      const editorRef = useRef<HTMLTextAreaElement>(null);
       const mentions = useAtRearviewMentions({
         client,
         closePicker,
@@ -553,6 +555,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
       composedOut = mentions.appendPublicTrailToBody("Why did this fail?");
       return (
         <div>
+          <textarea aria-label="Draft composer" ref={editorRef} />
           <AtRearviewList
             state={{
               activeIndex: 0,
@@ -569,6 +572,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
             }}
           />
           <RearviewComposerChips
+            editorRef={editorRef}
             entries={mentions.attachedEntries}
             onJumpToRoom={mentions.jumpToSourceRoom}
             onRegisterNavigate={mentions.registerNavigate}
@@ -633,6 +637,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
     };
 
     function NoTenantHarness() {
+      const editorRef = useRef<HTMLTextAreaElement>(null);
       const mentions = useAtRearviewMentions({
         client,
         closePicker: () => {},
@@ -644,6 +649,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
       });
       return (
         <div>
+          <textarea aria-label="Draft composer" ref={editorRef} />
           <AtRearviewList
             state={{
               activeIndex: 0,
@@ -660,6 +666,7 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
             }}
           />
           <RearviewComposerChips
+            editorRef={editorRef}
             entries={mentions.attachedEntries}
             onJumpToRoom={mentions.jumpToSourceRoom}
             onRegisterNavigate={mentions.registerNavigate}

@@ -263,6 +263,7 @@ export function RearviewEntriesDrawer({
       })
       .catch(() => {
         if (requestSeqRef.current !== seq) return;
+        setLoadingMore(false);
         setPageState({
           key: requestKey,
           entries: EMPTY_DRAWER_ENTRIES,
