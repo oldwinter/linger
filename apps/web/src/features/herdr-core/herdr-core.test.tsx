@@ -497,10 +497,14 @@ describe("HerdrCoreWorkbench UI", () => {
     );
 
     // Adopt terminal into herdr-app Space updates docs/herdr-app AND syncs Space/Tab labels via relay.
-    fireEvent.click(screen.getByRole("button", { name: "Add to Space" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Sync terminal .+ to Space$/ }),
+    );
     const spaceInput = screen.getByPlaceholderText("Space name…");
     fireEvent.change(spaceInput, { target: { value: "Main Space" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sync" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Confirm Space sync for terminal / }),
+    );
     await waitFor(() =>
       expect(client.putDoc).toHaveBeenCalledWith(
         "herdr-app",

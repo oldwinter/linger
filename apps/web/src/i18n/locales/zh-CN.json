@@ -16529,7 +16529,9 @@
     "privacyNote": "<strong>绝不收集：</strong>聊天、录音、纪要、文件或任何个人信息。",
     "dismiss": "不了，谢谢",
     "share": "愿意分享一次",
-    "sharedToast": "感谢支持，已记录匿名装机配置"
+    "sharedToast": "感谢你选择分享",
+    "shareError": "暂时无法保存你的选择，请重试或关闭。",
+    "dismissError": "暂时无法保存你的选择。"
   },
   "sharedConversation": {
     "cardStatusAnswered": "已回复",

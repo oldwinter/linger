@@ -947,13 +947,13 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
       within(liveCard).getByRole("button", { name: /Sidebar/i }),
     ).toHaveAttribute("data-voice-risk", "never");
     expect(
-      within(liveCard).getByRole("button", { name: /floating/i }),
+      within(liveCard).getByRole("button", { name: /Float panel/i }),
     ).toHaveAttribute("data-voice-risk", "never");
 
     // Mutating rename save and size preset buttons on PinnedWidgetCardTile carry data-voice-risk="never".
     const htmlCard = screen.getByTestId("pinned-widget-card-wid_html_1");
     const renameBtn = within(htmlCard).getByRole("button", {
-      name: "Rename card",
+      name: /^Rename pinned card:/,
     });
     fireEvent.click(renameBtn);
     expect(

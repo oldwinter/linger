@@ -28,6 +28,7 @@ export interface AtlasVideosClearCacheResult {
   readonly removedFiles: number;
   readonly freedBytes: number;
   readonly cacheDirBytes: number;
+  readonly versions: AtlasVideosStatusResponse["versions"];
 }
 
 export type AtlasVideoPreflightCacheState = "hit" | "miss" | "unknown";
@@ -289,6 +290,7 @@ export async function clearAtlasVideosCache(
       freedBytes: typeof raw.freed_bytes === "number" ? raw.freed_bytes : 0,
       cacheDirBytes:
         typeof raw.cache_dir_bytes === "number" ? raw.cache_dir_bytes : 0,
+      versions: parseVersionsMap(raw.versions),
     };
   } catch {
     return null;

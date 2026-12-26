@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -12,6 +13,7 @@ import {
   setDesktopComputerOverrideForTest,
   type DesktopComputer,
 } from "@/features/local-computer/desktop-computer";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { getToastsSnapshot } from "@/components/ui/toast-store";
 import { translate } from "@/i18n/language";
 
@@ -684,6 +686,276 @@ describe("ModelStorageRelocateCard flow", () => {
       sameFilesystem: true,
     },
   };
+
+  it("keeps a cancelled move's recovery notice visible through a retry", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const warning = "Recovery folder: /DEMO_SAFE/staged";
+    let snapshot: ModelStorageSnapshot = {
+      ...baseSnapshot,
+      relocation: { ...baseSnapshot.relocation, phase: "cancelled", warning },
+    };
+    const api: DesktopModelStorageApi = {
+      ...fakeApi(baseSnapshot),
+      getModelStorage: async () => ({ ok: true, data: snapshot }),
+    };
+    render(
+      <InterfaceContext value={{ simple: false } as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={{ id: "viewer-a", allowed: true }}
+          embedded
+        />
+      </InterfaceContext>,
+    );
+    expect(await screen.findByText(warning)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Move models folder" }));
+    const start = await screen.findByRole("button", { name: "Start move" });
+    snapshot = {
+      ...baseSnapshot,
+      relocation: { ...baseSnapshot.relocation, phase: "copying" },
+    };
+    fireEvent.click(start);
+    expect(await screen.findByRole("progressbar")).toBeTruthy();
+    expect(screen.getByText(warning)).toBeTruthy();
+    expect(screen.getByText(/Earlier move/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
+  it("keeps failure details verbatim only on this computer in Engineering Mode", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const warning = "Recovery folder: /DEMO_SAFE/copy";
+    const errorMessage = "Write failed. Retained file: /DEMO_SAFE/target/a";
+    const api = fakeApi({
+      ...baseSnapshot,
+      relocation: {
+        ...baseSnapshot.relocation,
+        phase: "failed",
+        warning,
+        errorMessage,
+      },
+    });
+    const card = (simple: boolean, isLocalDesktop = true) => (
+      <InterfaceContext value={{ simple } as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={{ id: "viewer-a", allowed: true }}
+          isLocalDesktop={isLocalDesktop}
+        />
+      </InterfaceContext>
+    );
+    const view = render(card(true));
+    expect(await screen.findByText(/Switch to Engineering Mode/)).toBeTruthy();
+    expect(view.container.textContent).not.toContain("/DEMO_SAFE/");
+    view.rerender(card(false));
+    expect(await screen.findByText(warning)).toBeTruthy();
+    expect(screen.getByText(errorMessage)).toBeTruthy();
+    view.rerender(card(false, false));
+    expect(view.container.textContent).not.toContain("/DEMO_SAFE/");
+  });
+
+  it("keeps completed move paths out of global toasts", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const warning = "Files kept at /DEMO_SAFE/old";
+    let initial = true;
+    const api: DesktopModelStorageApi = {
+      ...fakeApi(baseSnapshot),
+      getModelStorage: async () => {
+        const phase = initial ? "cleaning" : "done";
+        initial = false;
+        return {
+          ok: true,
+          data: {
+            ...baseSnapshot,
+            relocation: { ...baseSnapshot.relocation, phase, warning },
+          },
+        };
+      },
+    };
+    render(
+      <InterfaceContext value={{ simple: true } as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={{ id: "viewer-a", allowed: true }}
+        />
+      </InterfaceContext>,
+    );
+    expect(await screen.findByRole("progressbar")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(
+      getToastsSnapshot().some((toast) => toast.message.includes(warning)),
+    ).toBe(false);
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
+  it("drops retained details when the viewer, source, mode or access changes", async () => {
+    const warning = "Recovery folder: /DEMO_SAFE/previous";
+    const api = fakeApi({
+      ...baseSnapshot,
+      relocation: { ...baseSnapshot.relocation, phase: "cancelled", warning },
+    });
+    const card = (scope?: string, computerId = "local", simple = false) => (
+      <InterfaceContext value={{ simple } as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={scope ? { id: scope, allowed: true } : undefined}
+          computerId={computerId}
+          isLocalDesktop
+        />
+      </InterfaceContext>
+    );
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const view = render(card("viewer-a/local"));
+    expect(await screen.findByText(warning)).toBeTruthy();
+    vi.mocked(api.getModelStorage!).mockResolvedValue({
+      ok: true,
+      data: baseSnapshot,
+    });
+    view.rerender(card("viewer-b/local"));
+    expect(view.container.textContent).not.toContain(warning);
+    vi.mocked(api.getModelStorage!).mockResolvedValue({
+      ok: true,
+      data: {
+        ...baseSnapshot,
+        relocation: { ...baseSnapshot.relocation, phase: "cancelled", warning },
+      },
+    });
+    for (const restricted of [
+      card(),
+      card("viewer-b/byok", "another"),
+      card("viewer-b/byok", "local", true),
+    ]) {
+      view.rerender(card("viewer-b/byok"));
+      expect(await screen.findByText(warning)).toBeTruthy();
+      view.rerender(restricted);
+      expect(
+        await screen.findByText(/Switch to Engineering Mode/),
+      ).toBeTruthy();
+      expect(view.container.textContent).not.toContain(warning);
+    }
+    vi.mocked(useDesktopComputer).mockReturnValue(undefined);
+    view.rerender(card("viewer-b/byok"));
+    expect(await screen.findByText(/Switch to Engineering Mode/)).toBeTruthy();
+    expect(view.container.textContent).not.toContain(warning);
+  });
+
+  it("resets even a redacted notice and respects unknown or restricted display modes", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const api = fakeApi({
+      ...baseSnapshot,
+      relocation: {
+        ...baseSnapshot.relocation,
+        phase: "cancelled",
+        warning: "/DEMO_SAFE/retained",
+      },
+    });
+    const card = (id: string, allowed: boolean, mode?: object) => (
+      <InterfaceContext value={mode as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={{ id, allowed }}
+        />
+      </InterfaceContext>
+    );
+    const view = render(card("viewer-a", true));
+    for (const restricted of [
+      card("viewer-a", true),
+      card("viewer-a", true, {
+        simple: false,
+        layoutPolicy: { showModelEngineeringTelemetry: false },
+      }),
+      card("viewer-a", false, { simple: false }),
+      card("viewer-a", false, { simple: true }),
+    ]) {
+      view.rerender(restricted);
+      expect(
+        await screen.findByText(/Switch to Engineering Mode/),
+      ).toBeTruthy();
+      expect(view.container.textContent).not.toContain("/DEMO_SAFE/");
+    }
+    vi.mocked(api.getModelStorage!).mockResolvedValue({
+      ok: true,
+      data: baseSnapshot,
+    });
+    view.rerender(card("viewer-b", false, { simple: true }));
+    expect(screen.queryByText(/Switch to Engineering Mode/)).toBeNull();
+  });
+
+  it("ignores a late response from a replaced Desktop bridge", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    let resolve!: (result: ModelStorageResult<ModelStorageSnapshot>) => void;
+    const promise = new Promise<ModelStorageResult<ModelStorageSnapshot>>(
+      (done) => {
+        resolve = done;
+      },
+    );
+    const pending = {
+      ...fakeApi(baseSnapshot),
+      getModelStorage: () => promise,
+    };
+    const card = (api: DesktopModelStorageApi) => (
+      <InterfaceContext value={{ simple: false } as never}>
+        <ModelStorageRelocateCard
+          apiOverride={api}
+          detailsScope={{ id: "viewer", allowed: true }}
+        />
+      </InterfaceContext>
+    );
+    const view = render(card(pending));
+    view.rerender(card(fakeApi(baseSnapshot)));
+    await act(async () =>
+      resolve({
+        ok: true,
+        data: {
+          ...baseSnapshot,
+          relocation: {
+            ...baseSnapshot.relocation,
+            phase: "failed",
+            errorMessage: "/DEMO_SAFE/stale",
+          },
+        },
+      }),
+    );
+    expect(view.container.textContent).not.toContain("/DEMO_SAFE/stale");
+  });
+
+  it("shows rollback details without a warning in the verified local shortcut", async () => {
+    vi.mocked(useDesktopComputer).mockReturnValue({
+      status: { computerId: "local" },
+    } as never);
+    const errorMessage = "Rollback retained files at: /DEMO_SAFE/target/a";
+    const api = fakeApi({
+      ...baseSnapshot,
+      relocation: { ...baseSnapshot.relocation, phase: "failed", errorMessage },
+    });
+    render(
+      <InterfaceContext value={{ simple: false } as never}>
+        <ModelStorageRelocateShortcut
+          computerId="local"
+          apiOverride={api}
+          detailsScope={{ id: "viewer", allowed: true }}
+        />
+      </InterfaceContext>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move models to another drive" }),
+    );
+    expect(await screen.findByText(errorMessage)).toBeTruthy();
+  });
 
   it("previews then starts the move and shows live progress + cancel", async () => {
     const api = fakeApi(baseSnapshot);

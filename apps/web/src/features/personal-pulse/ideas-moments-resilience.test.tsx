@@ -104,7 +104,9 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
     expect(await screen.findByText("Null-safe Spark Card")).toBeVisible();
 
     // Entering inline edit mode when tags/summary/why_now are null must not crash.
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit idea: Null-safe Spark Card" }),
+    );
     expect(screen.getByDisplayValue("Null-safe Spark Card")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
@@ -167,8 +169,8 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
     const article = heading.closest("article");
     expect(article).toHaveClass("min-w-0", "overflow-hidden");
 
-    const editButton = screen.getByRole("button", { name: "Edit" });
-    const deleteButton = screen.getByRole("button", { name: "Delete" });
+    const editButton = screen.getByRole("button", { name: /^Edit idea:/ });
+    const deleteButton = screen.getByRole("button", { name: /^Delete idea:/ });
     expect(editButton.parentElement).toHaveClass("shrink-0");
     expect(deleteButton).toBeVisible();
   });

@@ -13,6 +13,8 @@ import { formatDateTime } from "@/lib/date-format";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 
 import { documentCommentsMessages as m } from "./document-comments.messages";
@@ -195,6 +197,13 @@ export function RoomDocumentCommentThread({
           </p>
           {threadStore.auth.canUnresolveThread(thread) ? (
             <Button
+              aria-label={
+                !orphaned && compactAriaTarget(referenceText)
+                  ? t(uxa.reopenCommentThreadTarget, {
+                      reference: compactAriaTarget(referenceText),
+                    })
+                  : undefined
+              }
               loading={resolutionPending}
               onClick={() => void setResolution(false)}
               size="compact"
@@ -208,6 +217,13 @@ export function RoomDocumentCommentThread({
       ) : threadStore.auth.canResolveThread(thread) ? (
         <div className="mt-2 flex justify-end">
           <Button
+            aria-label={
+              !orphaned && compactAriaTarget(referenceText)
+                ? t(uxa.resolveCommentThreadTarget, {
+                    reference: compactAriaTarget(referenceText),
+                  })
+                : undefined
+            }
             loading={resolutionPending}
             onClick={() => void setResolution(true)}
             size="compact"

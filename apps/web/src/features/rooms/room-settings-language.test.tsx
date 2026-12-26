@@ -1,0 +1,153 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  formatLocale,
+  resetLanguageForTest,
+  setLanguage,
+} from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { formatDateTime } from "@/lib/date-format";
+import {
+  acceptRoomUpdates,
+  createTestTeamHubRuntime,
+} from "@/test/teamhub-test-runtime";
+
+import { PinnedMessagesCopyAction } from "./chat/message-pins/pinned-messages-copy";
+import { ThreadCopyAction } from "./chat/thread-copy";
+import { RoomCopyStatus } from "./room-copy-feedback";
+import { RoomSettingsPanel } from "./room-settings-panel";
+import { RoomHistoryShareDialog } from "./sharing/room-history-share-dialog";
+
+const words = zhCN.roomSettings;
+
+describe("Room settings in the language on screen", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
+  it("says in one sentence that a rename was not confirmed", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomUpdates(runtime);
+    runtime.server.on("PATCH", "/v0/rooms/{roomId}", () => {
+      throw new Error("Connection closed before confirmation.");
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomSettingsPanel roomId="room-all" tenantId="tenant-northstar" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: words.renameRoom.replace("{name}", "all"),
+      }),
+    );
+    const name = screen.getByRole("textbox", { name: words.name });
+    fireEvent.change(name, { target: { value: "release-room" } });
+    fireEvent.blur(name);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      words.saveUnconfirmed,
+    );
+  });
+
+  it("counts messages and dates a shared snapshot", async () => {
+    await setLanguage("zh-CN");
+    const createdAt = "2026-09-22T06:30:03.000Z";
+    const client = {
+      roomHistory: {
+        list: vi.fn().mockResolvedValue({
+          items: [
+            {
+              id: "share_1",
+              room_name: "Room",
+              created_at: createdAt,
+              message_count: 2,
+              snapshot_room_seq: 4,
+            },
+          ],
+        }),
+        create: vi.fn(),
+        link: vi.fn(),
+        revoke: vi.fn(),
+      },
+    } as unknown as TeamHubClient;
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={{ client } as never}>
+          <RoomHistoryShareDialog onClose={vi.fn()} roomId="room_1" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByRole("dialog", { name: words.shareConversation }),
+    ).toBeVisible();
+    expect(
+      await screen.findByText(words.messageCount.other.replace("{count}", "2")),
+    ).toBeVisible();
+    const date = formatDateTime(createdAt, undefined, formatLocale("zh-CN"));
+    expect(
+      screen.getByRole("button", {
+        name: uxA11yW2Zh.uxA11yW2.revokeSnapshotTarget.replace("{date}", date),
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: words.openSharedLinkFrom.replace("{date}", date),
+      }),
+    ).toBeVisible();
+  });
+
+  it("translates Routines action, Copy members, Copy pins, Copy thread, and copy feedback in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomSettingsPanel
+            onOpenRoutines={vi.fn()}
+            roomId="room-all"
+            tenantId="tenant-northstar"
+          />
+          <PinnedMessagesCopyAction
+            origin="https://linger.example"
+            pins={[]}
+            roomName="all"
+            tenantId="tenant-northstar"
+          />
+          <ThreadCopyAction actorDisplayNames={{}} messages={[]} />
+          <RoomCopyStatus state="copied" />
+          <RoomCopyStatus state="failed" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: zhCN.routines.routines }),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: words.copyMembers }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.chat.copyPins }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.chat.copyThread }),
+    ).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(zhCN.common.copied);
+    expect(screen.getByRole("alert")).toHaveTextContent(zhCN.common.copyFailed);
+  });
+});

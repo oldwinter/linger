@@ -213,6 +213,37 @@ function makeSeededInbox(
 }
 
 describe("ActionCenterDrawer", () => {
+  it("keeps keyboard focus in portaled filters until Escape restores the trigger", () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={onClose}
+          rooms={[]}
+          runningRoomIds={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+    const trigger = screen.getByTestId("live-center-filter-button");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const popup = screen.getByTestId("live-center-filter-popover");
+    const buttons = popup.querySelectorAll("button");
+    const first = buttons[0]!;
+    const last = buttons[buttons.length - 1]!;
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(popup).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("renders calm empty state when there are no active runs or alerts", () => {
     const onClose = vi.fn();
     render(

@@ -942,6 +942,7 @@ function useMessageComposer(
     handleKeyDown,
     handlePaste,
     highlightContentRef: draft.highlightContentRef,
+    sheetTextareaRef: draft.sheetTextareaRef,
     historyPosition: history.position,
     insertAtPickerItem: insertion.insertAtPickerItem,
     insertSkill: insertion.insertSkill,
@@ -1257,6 +1258,7 @@ function MessageComposerView({
             disabled={controller.disabled}
             documentContexts={documentContexts}
             fallbackReturnFocus={() => textareaRef.current}
+            sheetTextareaRef={controller.sheetTextareaRef}
             initialOpener={controller.focusSheetState.opener}
             initialSelection={controller.focusSheetState.selection}
             maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}

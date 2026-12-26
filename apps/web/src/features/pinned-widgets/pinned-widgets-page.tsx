@@ -34,6 +34,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import {
@@ -490,6 +492,13 @@ export function PinnedWidgetsPage() {
                   )}
                 </p>
                 <Button
+                  aria-label={
+                    compactAriaTarget(widget.title)
+                      ? t(uxa.openPinnedBriefingTarget, {
+                          title: compactAriaTarget(widget.title),
+                        })
+                      : undefined
+                  }
                   onClick={() => openTearOff({ tenantId, widgetId: widget.id })}
                 >
                   {t(tearOffMessages.open)}
@@ -986,7 +995,13 @@ function PinnedWidgetCardTile({
                 {widget.title}
               </h2>
               <button
-                aria-label={t(m.renameCard)}
+                aria-label={
+                  compactAriaTarget(widget.title)
+                    ? t(uxa.renamePinnedCardTarget, {
+                        title: compactAriaTarget(widget.title),
+                      })
+                    : t(m.renameCard)
+                }
                 className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:size-9"
                 onClick={() => {
                   setTitleDraft(widget.title);
@@ -1013,6 +1028,13 @@ function PinnedWidgetCardTile({
         </div>
 
         <Link
+          aria-label={
+            compactAriaTarget(widget.title)
+              ? t(uxa.openCardSourceChatTarget, {
+                  title: compactAriaTarget(widget.title),
+                })
+              : undefined
+          }
           className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={sourceChatHref}
         >
@@ -1097,8 +1119,17 @@ function PinnedWidgetCardTile({
         >
           {SIZE_PRESETS.map((preset) => {
             const active = widget.size_preset === preset;
+            const sizeLabel = t(sizePresetLabel(preset));
             return (
               <button
+                aria-label={
+                  compactAriaTarget(widget.title)
+                    ? t(uxa.resizePinnedCardTarget, {
+                        size: sizeLabel,
+                        title: compactAriaTarget(widget.title),
+                      })
+                    : undefined
+                }
                 aria-pressed={active}
                 className={cn(
                   "rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
@@ -1112,7 +1143,7 @@ function PinnedWidgetCardTile({
                 onClick={() => void handleChangeSize(preset)}
                 type="button"
               >
-                {t(sizePresetLabel(preset))}
+                {sizeLabel}
               </button>
             );
           })}
@@ -1121,6 +1152,16 @@ function PinnedWidgetCardTile({
         <div className="flex flex-wrap items-center gap-1.5">
           {desktopAvailable ? (
             <Button
+              aria-label={
+                compactAriaTarget(widget.title)
+                  ? t(
+                      isFloating
+                        ? uxa.closeFloatingCardTarget
+                        : uxa.floatCardOnDesktopTarget,
+                      { title: compactAriaTarget(widget.title) },
+                    )
+                  : undefined
+              }
               data-voice-close={isFloating ? "" : undefined}
               data-voice-risk="never"
               disabled={busy !== null}
@@ -1137,6 +1178,13 @@ function PinnedWidgetCardTile({
           {confirmingRemove ? (
             <div className="flex items-center gap-1">
               <Button
+                aria-label={
+                  compactAriaTarget(widget.title)
+                    ? t(uxa.confirmRemovePinnedCardTarget, {
+                        title: compactAriaTarget(widget.title),
+                      })
+                    : undefined
+                }
                 data-voice-risk="never"
                 disabled={busy !== null}
                 onClick={() => void handleRemove()}
@@ -1158,6 +1206,13 @@ function PinnedWidgetCardTile({
             </div>
           ) : (
             <Button
+              aria-label={
+                compactAriaTarget(widget.title)
+                  ? t(uxa.removePinnedCardTarget, {
+                      title: compactAriaTarget(widget.title),
+                    })
+                  : undefined
+              }
               data-voice-risk="never"
               disabled={busy !== null}
               onClick={() => setConfirmingRemove(true)}

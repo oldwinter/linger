@@ -140,10 +140,10 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       /\/shared-room-history#room_share_/,
     );
 
-    const revokeButton = shareDialog.getByRole("button", "Revoke");
+    const revokeButton = shareDialog.getByRole("button", /^Revoke\b/);
     await revokeButton.scrollIntoView();
     await revokeButton.tap();
-    const confirmRevoke = shareDialog.getByRole("button", "Confirm revoke");
+    const confirmRevoke = shareDialog.getByRole("button", /^Confirm revoke\b/);
     await confirmRevoke.scrollIntoView();
     await confirmRevoke.tap();
     await expect(shareDialog.getByText("Revoked")).toBeVisible();

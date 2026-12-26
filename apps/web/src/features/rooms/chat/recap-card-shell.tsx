@@ -6,6 +6,9 @@ import {
 import type { ReactNode } from "react";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { useT } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 export function RecapCardShell({
@@ -43,6 +46,9 @@ export function RecapCardShell({
   readonly title: string;
   readonly toggleTestId: string;
 }) {
+  const t = useT();
+  const safeTitle = compactAriaTarget(title);
+  const toggleActionLabel = expanded ? collapseLabel : expandLabel;
   return (
     <section
       aria-label={regionLabel}
@@ -71,7 +77,15 @@ export function RecapCardShell({
           </button>
 
           <button
-            aria-label={expanded ? collapseLabel : expandLabel}
+            aria-expanded={expanded}
+            aria-label={
+              safeTitle
+                ? t(uxa.recapToggleTarget, {
+                    action: toggleActionLabel,
+                    title: safeTitle,
+                  })
+                : toggleActionLabel
+            }
             className="grid size-7 shrink-0 place-items-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             onClick={onToggleExpanded}
             type="button"
@@ -123,9 +137,19 @@ export function RecapActionRow({
   readonly onToggle: () => void;
   readonly text: string;
 }) {
+  const t = useT();
+  const safeText = compactAriaTarget(text);
   return (
     <li className="flex items-start gap-2 rounded-xl border border-app-border bg-app-canvas px-2.5 py-2">
       <input
+        aria-label={
+          safeText
+            ? t(
+                checked ? uxa.recapUncheckItemTarget : uxa.recapCheckItemTarget,
+                { item: safeText },
+              )
+            : t(checked ? uxa.recapUncheckItem : uxa.recapCheckItem)
+        }
         checked={checked}
         className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-current"
         onChange={onToggle}
@@ -141,6 +165,14 @@ export function RecapActionRow({
       </span>
       {onFollowUp && followUpLabel ? (
         <button
+          aria-label={
+            safeText
+              ? t(uxa.recapFollowUpTarget, {
+                  action: followUpLabel,
+                  item: safeText,
+                })
+              : undefined
+          }
           className="inline-flex shrink-0 items-center gap-1 rounded-full border border-app-border bg-app-surface px-2 py-0.5 text-[11px] font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-testid={followUpTestId}
           onClick={onFollowUp}

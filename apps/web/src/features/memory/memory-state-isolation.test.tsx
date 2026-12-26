@@ -227,6 +227,64 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     ).toBeEnabled();
   });
 
+  it("preserves a new question typed during the previous answer refresh", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const refresh = deferred<{ items: [] }>();
+    const refreshing = deferred<void>();
+    let submitted = false;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [meetingA],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/voice-captures/{captureSessionId}/questions",
+      () => {
+        if (!submitted) return { items: [] };
+        refreshing.resolve();
+        return refresh.promise;
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/voice-captures/{captureSessionId}/questions",
+      () => {
+        submitted = true;
+        return {};
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <AskMeetingPage />,
+          path: "/t/:tenantId/library/meetings/ask",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/library/meetings/ask?entry=meeting_a",
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider client={createClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const input = await screen.findByRole("textbox");
+    const submit = screen.getByRole("button", { name: "Ask the recording" });
+    fireEvent.change(input, { target: { value: "First question" } });
+    fireEvent.click(submit);
+    await refreshing.promise;
+    fireEvent.change(input, { target: { value: "Second question" } });
+    await act(async () => {
+      refresh.resolve({ items: [] });
+    });
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(input).toHaveValue("Second question");
+  });
+
   it("AskMeetingPage clears question draft on meeting switch and discards late stale replies/errors", async () => {
     const runtime = createTestTeamHubRuntime();
     const meetings = [meetingA, meetingB];
@@ -347,7 +405,7 @@ describe("Memory subpages cross-entity and cross-tenant state isolation", () => 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     const tellButtons = screen.getAllByRole("button", {
-      name: "This is the part I would tell",
+      name: /^Pick this story beat:/,
     });
     fireEvent.click(tellButtons[0]!);
     expect(

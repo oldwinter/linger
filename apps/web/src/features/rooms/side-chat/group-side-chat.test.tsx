@@ -207,6 +207,22 @@ describe("Group Room Threads UI", () => {
     expect(onCreate).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the restore action reachable with only archived group threads", async () => {
+    renderGroupStrip({
+      currentRoom: makeGroupRoom(),
+      sideChats: [
+        makeGroupThread({
+          title: "Release prep",
+          archived_at: "2026-12-06T02:00:00Z",
+        }),
+      ],
+    });
+    fireEvent.click(await screen.findByTestId("side-chat-archived-toggle"));
+    expect(
+      screen.getByRole("button", { name: "Restore Release prep" }),
+    ).toBeVisible();
+  });
+
   it("switches between Group main tab and Group Threads, and closes a thread tab", async () => {
     const thread1 = makeGroupThread({
       id: "room_group_sc_1",

@@ -8,5 +8,7 @@ export const setupTelemetryMessages = defineMessages("setupTelemetry", {
     "<strong>Never sent:</strong> chats, audio, transcripts, files, or any personal info.",
   dismiss: "No thanks",
   share: "Share once",
-  sharedToast: "Thanks — anonymous setup shared",
+  sharedToast: "Thanks for choosing to share",
+  shareError: "Couldn't save your choice right now. Try again or dismiss.",
+  dismissError: "Couldn't save your choice right now.",
 });

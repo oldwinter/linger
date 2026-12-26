@@ -3,6 +3,7 @@ package webhook
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +39,9 @@ func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBod
 		return ErrSignatureInvalid
 	}
 	normalizedHeaders := canonicalizeHeaders(headers)
+	if hasOversizedSignatureHeader(adapter, normalizedHeaders) {
+		return ErrSignatureInvalid
+	}
 	err := webhookverify.VerifySignature(provider, secret, normalizedHeaders, rawBody, now, replayWindow)
 	if err == nil {
 		return nil
@@ -55,10 +59,19 @@ func canonicalizeHeaders(headers http.Header) http.Header {
 	if len(headers) == 0 {
 		return nil
 	}
-	out := make(http.Header, len(headers))
-	for name, values := range headers {
-		for _, v := range values {
-			out.Add(name, v)
+	keys := make([]string, 0, len(headers))
+	for name := range headers {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+	out := make(http.Header, len(keys))
+	for _, name := range keys {
+		trimmedName := strings.TrimSpace(name)
+		for _, v := range headers[name] {
+			out.Add(trimmedName, v)
 		}
 	}
 	return out

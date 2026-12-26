@@ -172,8 +172,10 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
           new DOMRect(360, 12, 36, 36),
         );
 
-        fireEvent.click(trigger);
+        trigger.focus();
+        fireEvent.click(trigger, { detail: 0 });
         const popover = await screen.findByTestId("voice-call-audio-popover");
+        expect(popover.contains(document.activeElement)).toBe(true);
 
         // Rendered via createPortal outside the overflow-hidden voice island.
         expect(
@@ -253,6 +255,7 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
         defaultOptions: { queries: { retry: false } },
       });
 
+      const staleClose: Array<() => void> = [];
       function Probe() {
         const data = useRoomChatData();
         return (
@@ -267,6 +270,7 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
             <button
               data-testid="open-modals"
               onClick={() => {
+                staleClose.push(() => data.setForwardMessage(null));
                 data.setForwardMessage(makeMessage({ id: "fwd-1" }));
                 data.setCreateIssueMessage(makeMessage({ id: "issue-1" }));
               }}
@@ -277,7 +281,11 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
             <button
               data-testid="switch-room"
               onClick={() =>
-                void data.navigate("/t/tenant-1/rooms/room-2/chat")
+                void data.navigate(
+                  data.roomId === "room-1"
+                    ? "/t/tenant-1/rooms/room-2/chat"
+                    : "/t/tenant-1/rooms/room-1/chat",
+                )
               }
               type="button"
             >
@@ -334,6 +342,15 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
       });
       expect(screen.getByTestId("probe-forward")).toHaveTextContent("none");
       expect(screen.getByTestId("probe-issue")).toHaveTextContent("none");
+      fireEvent.click(screen.getByTestId("switch-room"));
+      await waitFor(() => {
+        expect(screen.getByTestId("probe-room")).toHaveTextContent("room-1");
+      });
+      expect(screen.getByTestId("probe-forward")).toHaveTextContent("none");
+      expect(screen.getByTestId("probe-issue")).toHaveTextContent("none");
+      fireEvent.click(screen.getByTestId("open-modals"));
+      act(() => staleClose[0]!());
+      expect(screen.getByTestId("probe-forward")).toHaveTextContent("fwd-1");
     });
 
     it("collapses mobile RoomEventUpgradeBanner automatically when roomId changes", async () => {
@@ -414,6 +431,20 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
             screen.getByTestId("room-event-upgrade-banner-toggle"),
           ).toHaveAttribute("aria-expanded", "false");
         });
+        rerender(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <RoomEventUpgradeBanner
+                client={runtime.client}
+                roomId="room-1"
+                tenantId="tenant-1"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+        expect(
+          await screen.findByTestId("room-event-upgrade-banner-toggle"),
+        ).toHaveAttribute("aria-expanded", "false");
       } finally {
         defineGlobalProperty(window, "matchMedia", {
           configurable: true,
@@ -870,6 +901,10 @@ describe("UX Polish Wave 8B — Core Chat P1 & P2 regressions", () => {
 
       // Switching rooms immediately closes the expanded panel.
       rerender(view("room-2"));
+      expect(
+        screen.queryByRole("dialog", { name: "Pinned messages" }),
+      ).toBeNull();
+      rerender(view("room-1"));
       expect(
         screen.queryByRole("dialog", { name: "Pinned messages" }),
       ).toBeNull();

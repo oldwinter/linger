@@ -345,14 +345,17 @@ func (c *Collector) resolveModelEngineForRollup(modelID, explicitEngine, client 
 }
 
 func resolveModelEngineWithSnapshot(snap *wire.LocalModelsSnapshot, modelID, explicitEngine, client string) string {
-	if snap != nil && !isByokModelID(modelID) && !isExternalGatewayModelID(modelID) {
+	engine := normalizeRollupEngine(modelID, explicitEngine, client)
+	// Catalog aliases can overlap remote model names. Only fill gaps, never
+	// replace a resolved engine or a persisted proxy attribution on read.
+	if isConcreteRollupEngine(engine) || strings.EqualFold(strings.TrimSpace(explicitEngine), "proxy") {
+		return engine
+	}
+	if _, reserved := reservedNonLocalEngineFromModelID(modelID); snap != nil && !reserved {
 		needle := strings.TrimSpace(modelID)
 		targetKey := normalizeTelemetryModelKey(modelID)
 		for _, m := range snap.Models {
 			if matchesLocalModelForRollup(m, needle, targetKey) {
-				if localEng := canonicalizeKnownLocalEngine(explicitEngine); localEng != "" {
-					return localEng
-				}
 				if localEng := canonicalizeKnownLocalEngine(m.Engine); localEng != "" {
 					return localEng
 				}
@@ -360,7 +363,7 @@ func resolveModelEngineWithSnapshot(snap *wire.LocalModelsSnapshot, modelID, exp
 			}
 		}
 	}
-	return normalizeRollupEngine(modelID, explicitEngine, client)
+	return engine
 }
 
 func matchesLocalModelForRollup(m wire.LocalModel, rawNeedle, normalizedKey string) bool {

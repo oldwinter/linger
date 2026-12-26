@@ -62,7 +62,7 @@ function sanitizeSegment(segment: string): string {
   return cleaned;
 }
 
-function iterateGraphemes(value: string): Iterable<string> {
+export function iterateGraphemes(value: string): Iterable<string> {
   const segmenter = getGraphemeSegmenter();
   if (segmenter) {
     return {

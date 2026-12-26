@@ -20,7 +20,9 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
 
 import {
@@ -547,6 +549,13 @@ function LivePanelShareDialogContent({
                     </p>
                   </div>
                   <Button
+                    aria-label={
+                      compactAriaTarget(share.title)
+                        ? t(uxa.revokePanelShareTarget, {
+                            title: compactAriaTarget(share.title),
+                          })
+                        : undefined
+                    }
                     data-voice-risk="never"
                     disabled={revokingId === share.id}
                     onClick={() => void handleRevoke(share.id)}
