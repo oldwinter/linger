@@ -984,6 +984,39 @@ func TestRelayProxyErrorAndLogNeverLeakCredentials(t *testing.T) {
 	}
 }
 
+func TestRelaySystemProxyExceptionsRespectWSSPort(t *testing.T) {
+	t.Parallel()
+	resolver := newSystemProxyResolver(0, 0, nil, func(context.Context) (systemProxyConfig, error) {
+		return parseWindowsInternetSettingsProxy(true, "127.0.0.1:7890",
+			"relay.test.example:443;*.mesh.example:8443;all.test.example"), nil
+	})
+	for _, tc := range []struct {
+		authority string
+		wantProxy bool
+	}{
+		{"relay.test.example", false},
+		{"relay.test.example:443", false},
+		{"relay.test.example:8443", true},
+		{"relay.mesh.example", true},
+		{"relay.mesh.example:8443", false},
+		{"all.test.example:8443", false},
+	} {
+		t.Run(tc.authority, func(t *testing.T) {
+			target, err := validateProxyRelayTarget("wss://" + tc.authority + "/v1/host")
+			if err != nil {
+				t.Fatal(err)
+			}
+			choice, err := resolveRelayProxy(t.Context(), target, func(string) string { return "" }, resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := choice != nil; got != tc.wantProxy {
+				t.Errorf("using system proxy = %v, want %v", got, tc.wantProxy)
+			}
+		})
+	}
+}
+
 // Scenario F: macOS `scutil --proxy` and Windows Internet Settings parsing,
 // loopback-only enforcement, ExceptionsList matching, safe malformed fallback,
 // TTL caching, concurrent coalescing, and bounded timeout.
