@@ -781,12 +781,29 @@ func (b *batch) cleanupBatchMarker(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	opened, statErr := mf.Stat()
-	_, idErr := identity(mf)
-	data, readErr := io.ReadAll(io.LimitReader(mf, 513))
-	_ = mf.Close()
-	if statErr != nil || idErr != nil || readErr != nil || !os.SameFile(info, opened) {
+	opened, err := mf.Stat()
+	if err != nil {
+		_ = mf.Close()
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		_ = mf.Close()
 		return nil
+	}
+	_, err = identity(mf)
+	if errors.Is(err, errInvalid) {
+		_ = mf.Close()
+		b.CleanupToken = ""
+		return nil
+	}
+	if err != nil {
+		_ = mf.Close()
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(mf, 513))
+	_ = mf.Close()
+	if err != nil {
+		return err
 	}
 	if !b.proofPayloadMatchesBatch(string(data)) {
 		b.CleanupToken = ""

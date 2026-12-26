@@ -829,6 +829,21 @@ func TestHardeningOrphanedProofMarkerIsolatedPerBatchAndProtectsUserFiles(t *tes
 		crashed.CleanupToken = mismatchTok
 		must(t, crashed.cleanupBatchMarker(root))
 		contents(t, mismatchPath, mismatchBody)
+
+		// Verify a hard-linked marker (Nlink > 1) is refused without failing cleanup.
+		linkedTok := "0123456789abcdef0123456789abcdef"
+		linkedPath := filepath.Join(r.Root, creatingMarkerName(linkedTok))
+		linkedAlias := filepath.Join(r.Root, "linked-marker-alias")
+		linkedBody := proofMarkerPayload(crashed.ID, crashed.Items[0].DirID)
+		must(t, os.WriteFile(linkedPath, []byte(linkedBody), 0o600))
+		must(t, os.Link(linkedPath, linkedAlias))
+		crashed.CleanupToken = linkedTok
+		must(t, crashed.cleanupBatchMarker(root))
+		if crashed.CleanupToken != "" {
+			t.Fatalf("expected CleanupToken cleared after refusing hard-linked marker, got %q", crashed.CleanupToken)
+		}
+		contents(t, linkedPath, linkedBody)
+		contents(t, linkedAlias, linkedBody)
 	})
 }
 
