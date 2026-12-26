@@ -25,7 +25,7 @@ function createTestWorkItemEntry(
     roomId?: string;
     roomName?: string;
     runningTask?: TenantRunningTask;
-    state?: "in_progress" | "resolved";
+    state?: "in_progress" | "resolved" | "waiting";
     taskExecutionStatus?: "running" | "waiting_for_approval" | "idle";
     title?: string;
   } = {},
@@ -487,4 +487,114 @@ it("omits the hover action overlay and keeps the timestamp visible when a closed
   ).toBeNull();
   const timestamp = screen.getByText("8m");
   expect(timestamp.className).not.toContain("group-hover/item:invisible");
+});
+
+it("keeps work-item quick actions touch-visible without triggering row navigation and preserves desktop hover/focus-within", () => {
+  const onParentClick = vi.fn();
+  const onOpen = vi.fn();
+  const onResume = vi.fn();
+  const onDoneItem = vi.fn();
+  const onSnooze = vi.fn();
+  const onCloseItem = vi.fn();
+  const onJumpToRoom = vi.fn();
+  const { entry } = createTestWorkItemEntry({
+    id: "wi-touch-2551",
+    number: 2551,
+    roomId: "room-mobile",
+    state: "waiting",
+    title: "Touch quick-action visibility",
+  });
+
+  const wrapper = document.createElement("div");
+  document.body.appendChild(wrapper);
+  wrapper.addEventListener("click", onParentClick);
+  try {
+    render(
+      <LiveCenterWorkItemRow
+        entry={entry}
+        locale="en-US"
+        nowMs={Date.parse("2026-12-12T12:08:00Z")}
+        onCloseItem={onCloseItem}
+        onDoneItem={onDoneItem}
+        onJumpToRoom={onJumpToRoom}
+        onOpen={onOpen}
+        onResume={onResume}
+        onSnooze={onSnooze}
+        tenantId="tenant"
+      />,
+      { container: wrapper.appendChild(document.createElement("div")) },
+    );
+
+    const actions = screen.getByTestId(
+      "live-center-work-item-actions-wi-touch-2551",
+    );
+    // Desktop keeps hover and keyboard focus-within reveal.
+    expect(actions).toHaveClass(
+      "opacity-0",
+      "pointer-events-none",
+      "group-hover/item:opacity-100",
+      "group-hover/item:pointer-events-auto",
+      "group-focus-within/item:opacity-100",
+      "group-focus-within/item:pointer-events-auto",
+    );
+    // Touch devices reveal the cluster inline with clickable hit targets.
+    expect(actions).toHaveClass(
+      "[@media(hover:none),(pointer:coarse)]:opacity-100",
+      "[@media(hover:none),(pointer:coarse)]:pointer-events-auto",
+      "[@media(hover:none),(pointer:coarse)]:static",
+      "[@media(hover:none),(pointer:coarse)]:basis-full",
+      "[@media(hover:none),(pointer:coarse)]:bg-none",
+    );
+
+    const timestamp = screen.getByText("8m");
+    expect(timestamp).toHaveClass(
+      "group-hover/item:invisible",
+      "group-focus-within/item:invisible",
+      "[@media(hover:none),(pointer:coarse)]:visible!",
+    );
+
+    const buttons = within(actions).getAllByRole("button");
+    expect(buttons).toHaveLength(5);
+    for (const button of buttons) {
+      expect(button).toHaveClass(
+        "[@media(hover:none),(pointer:coarse)]:size-9",
+      );
+    }
+
+    fireEvent.click(
+      within(actions).getByRole("button", {
+        name: "Resume #2551 · Touch quick-action visibility",
+      }),
+    );
+    fireEvent.click(
+      within(actions).getByRole("button", {
+        name: "Mark completed #2551 · Touch quick-action visibility",
+      }),
+    );
+    fireEvent.click(
+      within(actions).getByRole("button", {
+        name: "Snooze #2551 · Touch quick-action visibility",
+      }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tomorrow" }));
+    fireEvent.click(
+      within(actions).getByRole("button", {
+        name: "Close as not planned #2551 · Touch quick-action visibility",
+      }),
+    );
+    fireEvent.click(
+      within(actions).getByRole("button", { name: /Open chat/i }),
+    );
+
+    expect(onResume).toHaveBeenCalledTimes(1);
+    expect(onDoneItem).toHaveBeenCalledTimes(1);
+    expect(onSnooze).toHaveBeenCalledWith("tomorrow");
+    expect(onCloseItem).toHaveBeenCalledTimes(1);
+    expect(onJumpToRoom).toHaveBeenCalledWith("room-mobile", undefined);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(onParentClick).not.toHaveBeenCalled();
+  } finally {
+    wrapper.removeEventListener("click", onParentClick);
+    wrapper.remove();
+  }
 });

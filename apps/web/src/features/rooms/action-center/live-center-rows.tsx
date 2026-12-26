@@ -74,6 +74,7 @@ import {
   LIVE_CENTER_HOVER_ACTION_TRAY,
   LIVE_CENTER_HOVER_ICON_BTN,
   LIVE_CENTER_MONO_META,
+  LIVE_CENTER_TOUCH_ACTION_CLUSTER,
   liveCenterRoomChatPath,
   sidebarMessages as tm,
 } from "./live-center-ui";
@@ -172,7 +173,7 @@ export function LiveCenterSectionHeader({
             "size-3 shrink-0 transition-opacity",
             collapsed
               ? "opacity-75"
-              : "opacity-0 group-hover/section:opacity-100",
+              : "opacity-0 group-hover/section:opacity-100 [@media(hover:none),(pointer:coarse)]:opacity-75",
           )}
           icon={collapsed ? ArrowRight01Icon : ArrowDown01Icon}
           size={12}
@@ -448,7 +449,7 @@ export function LiveCenterWorkItemRow({
       data-testid={`live-center-work-item-${item.id}`}
       role="listitem"
     >
-      <div className="relative flex min-w-0 items-start gap-2">
+      <div className="relative flex min-w-0 items-start gap-x-2 gap-y-1.5 [@media(hover:none),(pointer:coarse)]:flex-wrap">
         <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
           <AgentTaskStatusIcon
             group={group}
@@ -486,7 +487,7 @@ export function LiveCenterWorkItemRow({
               className={cn(
                 "shrink-0 text-[11px] tabular-nums text-muted-foreground/80",
                 hasQuickActions &&
-                  "group-hover/item:invisible group-focus-within/item:invisible group-has-[[aria-expanded=true]]/item:invisible",
+                  "group-hover/item:invisible group-focus-within/item:invisible group-has-[[aria-expanded=true]]/item:invisible [@media(hover:none),(pointer:coarse)]:visible!",
               )}
             >
               {entry.snoozedUntil
@@ -651,7 +652,7 @@ export function LiveCenterWorkItemRow({
         </button>
 
         {hasQuickActions ? (
-          /* Opaque hover/focus quick-action cluster */
+          /* Opaque hover/focus quick-action cluster (inline row on touch devices) */
           <span
             className={cn(
               "pointer-events-none absolute -top-[3px] right-0 z-10 flex items-center opacity-0 transition-opacity duration-150 motion-reduce:transition-none",
@@ -659,6 +660,7 @@ export function LiveCenterWorkItemRow({
               "group-hover/item:pointer-events-auto group-hover/item:opacity-100",
               "group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100",
               "group-has-[[aria-expanded=true]]/item:pointer-events-auto group-has-[[aria-expanded=true]]/item:opacity-100",
+              LIVE_CENTER_TOUCH_ACTION_CLUSTER,
             )}
             data-testid={`live-center-work-item-actions-${item.id}`}
           >
@@ -668,7 +670,10 @@ export function LiveCenterWorkItemRow({
                   aria-label={actionLabel(t(m.resumeWorkItem))}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   disabled={pending}
-                  onClick={onResume}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onResume?.();
+                  }}
                   title={t(m.resumeWorkItem)}
                   type="button"
                 >
@@ -680,7 +685,8 @@ export function LiveCenterWorkItemRow({
                   aria-label={actionLabel(t(tm.rowActionDone))}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   disabled={pending || isTaskRunning}
-                  onClick={() => {
+                  onClick={(event) => {
+                    event.stopPropagation();
                     if (isTaskRunning) return;
                     onDoneItem();
                   }}
@@ -705,7 +711,8 @@ export function LiveCenterWorkItemRow({
                   className={LIVE_CENTER_HOVER_ICON_BTN}
                   data-voice-close="true"
                   disabled={pending || isTaskRunning}
-                  onClick={() => {
+                  onClick={(event) => {
+                    event.stopPropagation();
                     if (isTaskRunning) return;
                     onCloseItem();
                   }}
@@ -723,7 +730,8 @@ export function LiveCenterWorkItemRow({
                       : t(m.openChatAction),
                   )}
                   className={LIVE_CENTER_HOVER_ICON_BTN}
-                  onClick={() => {
+                  onClick={(event) => {
+                    event.stopPropagation();
                     const targetMessageId =
                       primaryDecision?.room_id === roomId
                         ? primaryDecision.message_id
