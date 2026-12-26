@@ -1,5 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -361,6 +363,305 @@ function hookFixture(cwd: string) {
 
   return { git, commit, run };
 }
+
+function isolatedHookFixture(
+  root: string,
+  pnpmScript: string,
+): {
+  bin: string;
+  calls: string;
+  repo: string;
+  git: (cwd: string, ...args: string[]) => string;
+  commit: (cwd: string, message?: string) => string;
+  run: (event: object, worktreeCwd?: string) => Record<string, unknown>;
+} {
+  const script = resolve("scripts/verification/hook.mjs");
+  const bin = join(root, "bin");
+  const calls = join(bin, "calls");
+  const repo = join(root, "repo");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(join(bin, "pnpm"), pnpmScript, { mode: 0o755 });
+
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" });
+  const commit = (cwd: string, message = "baseline") =>
+    git(
+      cwd,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "-qm",
+      message,
+      "--allow-empty",
+    );
+
+  git(repo, "init", "-q", "-b", "main");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  writeFileSync(join(repo, "src/app.ts"), "export const value = 'base';\n");
+  git(repo, "add", "src/app.ts");
+  commit(repo, "initial");
+
+  const run = (event: object, worktreeCwd = repo) => {
+    const result = spawnSync(process.execPath, [script], {
+      cwd: worktreeCwd,
+      encoding: "utf8",
+      input: JSON.stringify({
+        session_id: "readonly-test",
+        cwd: worktreeCwd,
+        ...event,
+      }),
+      env: {
+        ...process.env,
+        PATH: bin + ":" + process.env.PATH,
+        LINGER_VERIFY_ACTIVE: "0",
+        MOCK_PNPM_CALLS: calls,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return JSON.parse(result.stdout) as Record<string, unknown>;
+  };
+
+  return { bin, calls, repo, git, commit, run };
+}
+
+it(
+  "allows Stop on a clean worktree without node_modules when SessionStart state is missing",
+  { timeout: 15000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-missing-state-"));
+    try {
+      const { calls, repo, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\nif [ ! -d node_modules ]; then\n  echo "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\n  exit 1\nfi\n',
+      );
+      expect(existsSync(join(repo, "node_modules"))).toBe(false);
+      expect(
+        readdirSync(join(repo, ".git")).some((file) =>
+          /^linger-verify-[a-f0-9]+$/.test(file),
+        ),
+      ).toBe(false);
+
+      expect(run({ hook_event_name: "Stop" })).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(repo, "node_modules"))).toBe(false);
+
+      // A subsequent real source edit in the same session must still be gated.
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'dirty';\n",
+      );
+      expect(run({ hook_event_name: "Stop" })).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "allows Stop on a clean worktree without node_modules after read-only HEAD switches",
+  { timeout: 15000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-head-switch-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\nif [ ! -d node_modules ]; then\n  echo "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\n  exit 1\nfi\n',
+      );
+      git(repo, "checkout", "-qb", "pr-review");
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'pr';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "pr change");
+      git(repo, "checkout", "-q", "main");
+
+      // Exercise a linked worktree without node_modules, matching review worktrees.
+      const worktree = join(root, "review-wt");
+      git(repo, "worktree", "add", "-q", "--detach", worktree, "main");
+      expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+      expect(run({ hook_event_name: "SessionStart" }, worktree)).toEqual({});
+      git(worktree, "checkout", "-q", "pr-review");
+      expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+      // Additional read-only navigation commands keep the clean worktree unblocked.
+      git(worktree, "switch", "-q", "--detach", "main");
+      git(worktree, "reset", "-q", "--hard", "pr-review");
+      expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+      expect(existsSync(join(worktree, "node_modules"))).toBe(false);
+
+      // Backward compatibility: a legacy state file without reflogCount also allows clean checkout.
+      const gitDir = git(worktree, "rev-parse", "--absolute-git-dir").trim();
+      const stateFile = readdirSync(gitDir).find((file) =>
+        /^linger-verify-[a-f0-9]+$/.test(file),
+      )!;
+      const legacyHead = git(worktree, "rev-parse", "pr-review").trim();
+      writeFileSync(
+        join(gitDir, stateFile),
+        JSON.stringify({
+          initial: { head: legacyHead, dirty: false, digest: "legacy-digest" },
+        }),
+      );
+      git(worktree, "checkout", "-q", "--detach", "main");
+      expect(run({ hook_event_name: "Stop" }, worktree)).toEqual({});
+      expect(existsSync(calls)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "blocks Stop on unverified dirty source changes and agent-committed changes",
+  { timeout: 15000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-dirty-and-commit-"));
+    try {
+      const { calls, repo, git, commit, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\necho "ERR_PNPM_VERIFY_DEPS_BEFORE_RUN" >&2\nexit 1\n',
+      );
+
+      // 1. Dirty tracked modification with missing SessionStart state must block.
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'edit';\n");
+      expect(
+        run({ session_id: "dirty-tracked", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      // 2. Untracked source file must block even after SessionStart.
+      git(repo, "restore", "src/app.ts");
+      expect(
+        run({ session_id: "dirty-untracked", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/untracked.ts"),
+        "export const added = 1;\n",
+      );
+      expect(
+        run({ session_id: "dirty-untracked", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      rmSync(join(repo, "src/untracked.ts"));
+
+      // 3. Staged-only change (index differs from HEAD while worktree matches HEAD) must block.
+      expect(
+        run({ session_id: "staged-only", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'staged';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'base';\n");
+      expect(
+        run({ session_id: "staged-only", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+      git(repo, "reset", "-q", "HEAD", "src/app.ts");
+
+      // 4. Agent edits and commits before first Stop must still block on the clean tree.
+      expect(
+        run({ session_id: "agent-commit", hook_event_name: "SessionStart" }),
+      ).toEqual({});
+      writeFileSync(join(repo, "src/app.ts"), "export const value = 'fix';\n");
+      git(repo, "add", "src/app.ts");
+      commit(repo, "agent commit");
+      expect(
+        run({ session_id: "agent-commit", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      // 5. Detaching HEAD after committing inside the same session must not hide the commit.
+      expect(
+        run({
+          session_id: "commit-then-checkout",
+          hook_event_name: "SessionStart",
+        }),
+      ).toEqual({});
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'fix-2';\n",
+      );
+      git(repo, "add", "src/app.ts");
+      commit(repo, "agent commit 2");
+      git(repo, "checkout", "-q", "--detach", "HEAD");
+      expect(
+        run({ session_id: "commit-then-checkout", hook_event_name: "Stop" }),
+      ).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("ERR_PNPM_VERIFY_DEPS_BEFORE_RUN"),
+      });
+
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(5));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it(
+  "allows Stop on a modified worktree once verification passes and deduplicates repeats",
+  { timeout: 15000 },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "linger-hook-verified-edit-"));
+    try {
+      const { calls, repo, run } = isolatedHookFixture(
+        root,
+        '#!/bin/sh\necho "$1" >>"$MOCK_PNPM_CALLS"\ngrep -q "verified" src/app.ts || { echo "verification failed" >&2; exit 1; }\n',
+      );
+      expect(run({ hook_event_name: "SessionStart" })).toEqual({});
+
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'verified';\n",
+      );
+      expect(run({ hook_event_name: "Stop" })).toEqual({});
+      expect(run({ hook_event_name: "Stop" })).toEqual({});
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n");
+
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'broken';\n",
+      );
+      expect(run({ hook_event_name: "Stop" })).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("verification failed"),
+      });
+
+      writeFileSync(
+        join(repo, "src/app.ts"),
+        "export const value = 'verified';\n",
+      );
+      expect(run({ hook_event_name: "Stop", stop_hook_active: true })).toEqual(
+        {},
+      );
+      expect(readFileSync(calls, "utf8")).toBe("verify:quick\n".repeat(3));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 it(
   "drives the configured hooks through stdin, deduplicates checks and invalidates stale results",

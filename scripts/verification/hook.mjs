@@ -18,6 +18,64 @@ const git = (...args) =>
 const root = git("rev-parse", "--show-toplevel").trim();
 process.chdir(root);
 
+function reflogCount() {
+  const count = Number(git("rev-list", "-g", "--count", "HEAD").trim());
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+function parseReflogEntries(raw) {
+  return raw
+    .split("\0")
+    .filter(Boolean)
+    .map((entry) => {
+      const tab = entry.indexOf("\t");
+      return {
+        head: tab === -1 ? entry : entry.slice(0, tab),
+        subject: tab === -1 ? "" : entry.slice(tab + 1),
+      };
+    });
+}
+
+function isReadOnlyReflogAction(subject) {
+  return (
+    subject.startsWith("checkout: moving from ") ||
+    subject.startsWith("reset: moving to ") ||
+    /^(?:pull|merge)\b.*: Fast-forward$/.test(subject)
+  );
+}
+
+function isReadOnlyHeadMove(initial, current) {
+  if (Number.isSafeInteger(initial.reflogCount) && initial.reflogCount >= 0) {
+    const delta = current.reflogCount - initial.reflogCount;
+    if (delta === 0) return current.head === initial.head;
+    if (delta < 0) return false;
+    const limit = initial.reflogCount > 0 ? delta + 1 : delta;
+    const entries = parseReflogEntries(
+      git("log", "-z", "-g", "-n", String(limit), "--format=%H%x09%gs", "HEAD"),
+    );
+    if (entries.length !== limit || entries[0].head !== current.head)
+      return false;
+    if (initial.reflogCount > 0 && entries[delta].head !== initial.head)
+      return false;
+    return entries
+      .slice(0, delta)
+      .every((entry) => isReadOnlyReflogAction(entry.subject));
+  }
+  // Support state files persisted before reflogCount was recorded.
+  if (current.head === initial.head) return true;
+  const entries = parseReflogEntries(
+    git("log", "-z", "-g", "-n", "64", "--format=%H%x09%gs", "HEAD"),
+  );
+  if (entries[0]?.head !== current.head) return false;
+  const anchor = entries.findIndex(
+    (entry, index) => index > 0 && entry.head === initial.head,
+  );
+  if (anchor < 1) return false;
+  return entries
+    .slice(0, anchor)
+    .every((entry) => isReadOnlyReflogAction(entry.subject));
+}
+
 function snapshot() {
   const head = git("rev-parse", "HEAD").trim();
   const diff = git(
@@ -27,10 +85,23 @@ function snapshot() {
     "--binary",
     "HEAD",
   );
+  const staged = git(
+    "diff",
+    "--cached",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--binary",
+    "HEAD",
+  );
   const files = git("ls-files", "-zo", "--exclude-standard")
     .split("\0")
     .filter(Boolean);
-  const hash = createHash("sha256").update(head).update(diff);
+  const hash = createHash("sha256")
+    .update(head)
+    .update("\0")
+    .update(diff)
+    .update("\0")
+    .update(staged);
   for (const file of files) {
     const stat = lstatSync(file);
     hash.update(JSON.stringify([file, stat.mode, stat.size]));
@@ -40,8 +111,9 @@ function snapshot() {
   }
   return {
     head,
-    dirty: Boolean(diff || files.length),
+    dirty: Boolean(diff || staged || files.length),
     digest: hash.digest("hex"),
+    reflogCount: reflogCount(),
   };
 }
 
@@ -95,12 +167,17 @@ function stop(event) {
       if (!existsSync(path)) save({ initial: before });
       return {};
     }
-    if (
-      !before.dirty &&
-      !previous.attempt &&
-      previous.initial?.digest === before.digest
-    )
-      return {};
+    if (!before.dirty && !previous.attempt) {
+      if (!previous.initial) {
+        save({ initial: before });
+        return {};
+      }
+      if (
+        previous.initial.digest === before.digest ||
+        isReadOnlyHeadMove(previous.initial, before)
+      )
+        return {};
+    }
     if (
       previous.passed === before.digest ||
       (event.stop_hook_active && previous.failed === before.digest)
