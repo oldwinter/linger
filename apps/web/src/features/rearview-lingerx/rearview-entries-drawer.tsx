@@ -12,6 +12,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -210,7 +211,9 @@ export function RearviewEntriesDrawer({
     readonly key: string;
     readonly entries: readonly RearviewEntry[];
     readonly hasMore: boolean;
+    readonly failed?: boolean;
   }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, hasMore: false });
+  const [reload, setReload] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
 
@@ -239,7 +242,7 @@ export function RearviewEntriesDrawer({
   );
   const effectiveSearch = trimmedSearch ? debouncedSearch : "";
   const ipcQuery = resolveRearviewSearchQuery(effectiveSearch, t);
-  const requestKey = `${filter}:${ipcQuery}`;
+  const requestKey = `${reload}:${filter}:${ipcQuery}`;
 
   useEffect(() => {
     if (awaitingDebounce) return;
@@ -268,11 +271,13 @@ export function RearviewEntriesDrawer({
           key: requestKey,
           entries: EMPTY_DRAWER_ENTRIES,
           hasMore: false,
+          failed: true,
         });
       });
   }, [awaitingDebounce, client, filter, ipcQuery, pageSize, requestKey]);
 
   const loading = awaitingDebounce || pageState.key !== requestKey;
+  const loadFailed = !loading && !loadingMore && pageState.failed;
   const entries = pageState.entries;
   const hasMore = pageState.key === requestKey && pageState.hasMore;
 
@@ -312,7 +317,7 @@ export function RearviewEntriesDrawer({
       .catch(() => {
         if (requestSeqRef.current !== seq) return;
         setPageState((current) =>
-          current.key === requestKey ? { ...current, hasMore: false } : current,
+          current.key === requestKey ? { ...current, failed: true } : current,
         );
       })
       .finally(() => {
@@ -429,20 +434,20 @@ export function RearviewEntriesDrawer({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
-          {loading && entries.length === 0 ? (
+          {loading ? (
             <p
               className="py-8 text-center text-xs text-muted-foreground"
               role="status"
             >
               {t(m.drawerLoadingMoreAction)}
             </p>
-          ) : entries.length === 0 ? (
+          ) : entries.length === 0 && !loadFailed ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               {t(m.drawerEmptyMatch)}
             </p>
           ) : (
             <>
-              <ul className="flex flex-col gap-2">
+              <ul className="flex flex-col gap-2" hidden={entries.length === 0}>
                 {entries.map((entry) => {
                   const human = formatHumanRearviewChain(entry.c, t);
                   return (
@@ -506,18 +511,32 @@ export function RearviewEntriesDrawer({
                   );
                 })}
               </ul>
-              {hasMore ? (
+              {loadFailed ? (
+                <p
+                  className="mt-3 text-center text-xs text-muted-foreground"
+                  role="alert"
+                >
+                  {t(m.loadError)}
+                </p>
+              ) : null}
+              {hasMore || loadFailed ? (
                 <div className="mt-3 flex justify-center">
                   <Button
                     data-testid="rearview-drawer-load-more"
                     disabled={loadingMore}
-                    onClick={handleLoadMore}
+                    onClick={
+                      hasMore
+                        ? handleLoadMore
+                        : () => setReload((value) => value + 1)
+                    }
                     size="compact"
                     tone="secondary"
                   >
                     {loadingMore
                       ? t(m.drawerLoadingMoreAction)
-                      : t(m.drawerLoadMoreAction)}
+                      : loadFailed
+                        ? t(commonMessages.retry)
+                        : t(m.drawerLoadMoreAction)}
                   </Button>
                 </div>
               ) : null}

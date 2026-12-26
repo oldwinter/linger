@@ -382,6 +382,149 @@ describe("RearviewLedgerCard", () => {
     expect(screen.getByTestId("rearview-drawer-load-more")).toBeEnabled();
   });
 
+  it("distinguishes a failed first page from an empty ledger and retries in place", async () => {
+    const askInChat = vi.fn();
+    const entries = vi
+      .fn<RearviewClient["entries"]>()
+      .mockResolvedValueOnce([...SAMPLE_ENTRIES].reverse())
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockRejectedValueOnce(new Error("Synthetic read failure"))
+      .mockResolvedValueOnce([]);
+    render(
+      <RearviewEntriesDrawer
+        client={createMockClient({ entries })}
+        onAskInChat={askInChat}
+        onClose={vi.fn()}
+        onFreeze={vi.fn()}
+        pageSize={1}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("rearview-drawer-load-more"));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Issues (! ?)" }));
+    });
+    expect(
+      screen.queryByText("No trail entries match this filter."),
+    ).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't read the local Rearview ledger.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("No trail entries match this filter."),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(askInChat).not.toHaveBeenCalled();
+    expect(entries.mock.calls[2]?.[0]).toEqual({
+      filter: "issues",
+      offset: 0,
+      limit: 2,
+    });
+    expect(entries.mock.calls[3]).toEqual(entries.mock.calls[2]);
+  });
+
+  it("retains existing rows and retries the same offset after a page error", async () => {
+    const askInChat = vi.fn();
+    const send = vi.fn();
+    const entries = vi
+      .fn<RearviewClient["entries"]>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(SAMPLE_ENTRIES.slice(0, 2))
+      .mockRejectedValueOnce(new Error("Synthetic page failure"))
+      .mockResolvedValueOnce(SAMPLE_ENTRIES.slice(1, 2));
+    render(
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          send();
+        }}
+      >
+        <RearviewEntriesDrawer
+          initialFilter="issues"
+          client={createMockClient({ entries })}
+          onAskInChat={askInChat}
+          onClose={vi.fn()}
+          onFreeze={vi.fn()}
+          pageSize={1}
+        />
+      </form>,
+    );
+    fireEvent.change(screen.getByTestId("rearview-drawer-search"), {
+      target: { value: "rv_" },
+    });
+    const more = await screen.findByTestId("rearview-drawer-load-more");
+    await act(async () => {
+      fireEvent.click(more);
+    });
+    expect(screen.getByTestId("rearview-drawer-row-rv_err12345")).toBeVisible();
+    expect(screen.getByRole("alert")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByTestId("rearview-drawer-row-rv_unk67890"),
+    ).toBeVisible();
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(entries.mock.calls[2]?.[0]).toEqual({
+      filter: "issues",
+      query: "rv_",
+      offset: 1,
+      limit: 2,
+    });
+    expect(entries.mock.calls[3]).toEqual(entries.mock.calls[2]);
+    expect(entries).toHaveBeenCalledTimes(4);
+    expect(askInChat).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "failure"] as const)(
+    "hides stale rows during a filter change and ignores a late page %s",
+    async (result) => {
+      let settlePage!: () => void;
+      let finishFilter!: (rows: readonly RearviewEntry[]) => void;
+      const entries = vi
+        .fn<RearviewClient["entries"]>()
+        .mockResolvedValueOnce([...SAMPLE_ENTRIES].reverse())
+        .mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            settlePage = () =>
+              result === "success"
+                ? resolve([SAMPLE_ENTRIES[2]!])
+                : reject(new Error("Obsolete page"));
+          }),
+        )
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishFilter = resolve;
+          }),
+        );
+      render(
+        <RearviewEntriesDrawer
+          client={createMockClient({ entries })}
+          onAskInChat={vi.fn()}
+          onClose={vi.fn()}
+          onFreeze={vi.fn()}
+          pageSize={1}
+        />,
+      );
+      fireEvent.click(await screen.findByTestId("rearview-drawer-load-more"));
+      fireEvent.click(screen.getByRole("button", { name: "Issues (! ?)" }));
+      expect(
+        screen.queryByTestId("rearview-drawer-row-rv_ok111111"),
+      ).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("Loading");
+      await act(async () => finishFilter(SAMPLE_ENTRIES.slice(0, 2)));
+      await act(async () => settlePage());
+      expect(
+        screen.queryByTestId("rearview-drawer-row-rv_ok111111"),
+      ).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(
+        screen.getByTestId("rearview-drawer-row-rv_err12345"),
+      ).toBeVisible();
+      expect(screen.getByTestId("rearview-drawer-load-more")).toBeEnabled();
+    },
+  );
+
   it("degrades quietly with zero network calls when Desktop IPC is unavailable", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     render(
