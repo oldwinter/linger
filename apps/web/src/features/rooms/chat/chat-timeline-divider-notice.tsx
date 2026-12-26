@@ -10,7 +10,11 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
-import { formatDateTime, formatShortTime } from "@/lib/date-format";
+import {
+  formatAdaptiveTimestamp,
+  formatDateTime,
+  parseValidTimestamp,
+} from "@/lib/date-format";
 
 import { runtimeModelLabel } from "../members/runtime-model-label";
 import { reasoningEffortLabel } from "../members/use-agent-model-selection";
@@ -179,18 +183,17 @@ function formatDividerClock(
   createdAt: string,
   locale: string,
 ): string | undefined {
-  const parsed = Date.parse(createdAt);
-  if (!Number.isFinite(parsed)) return undefined;
-  return formatShortTime(parsed, locale);
+  const formatted = formatAdaptiveTimestamp(createdAt, { locale });
+  return formatted || undefined;
 }
 
 function formatDividerFullTimestamp(
   createdAt: string,
   locale: string,
 ): string | undefined {
-  const parsed = Date.parse(createdAt);
-  if (!Number.isFinite(parsed)) return undefined;
-  return formatDateTime(parsed, undefined, locale);
+  const parsed = parseValidTimestamp(createdAt);
+  if (!parsed) return undefined;
+  return formatDateTime(parsed, undefined, locale) || undefined;
 }
 
 function positiveTokens(value: number | undefined): number | undefined {
