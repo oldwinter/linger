@@ -12,12 +12,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { browserRecords } from "@/features/teamhub/network-observation";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
-import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import {
+  getTranslation,
+  resetLanguageForTest,
+  setLanguage,
+} from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import NetworkActivityPanel from "./network-activity-panel";
 import type {
   OptionalPackPlanView,
   OptionalPacksSnapshotView,
+} from "./optional-packs-audit-section";
+import {
+  formatOptionalPackDuration,
+  OptionalPacksAuditSection,
 } from "./optional-packs-audit-section";
 
 interface TestDesktopWindow {
@@ -46,6 +54,100 @@ afterEach(() => {
 });
 
 describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
+  it("formats optional pack durations across all ranges in English and Chinese", async () => {
+    const english = getTranslation().t;
+    expect(formatOptionalPackDuration(0, english)).toBe("0 ms");
+    expect(formatOptionalPackDuration(-1, english)).toBe("0 ms");
+    expect(formatOptionalPackDuration(Number.NaN, english)).toBe("0 ms");
+    expect(formatOptionalPackDuration(350, english)).toBe("350 ms");
+    expect(formatOptionalPackDuration(1000, english)).toBe("1s");
+    expect(formatOptionalPackDuration(12400, english)).toBe("12.4s");
+    expect(formatOptionalPackDuration(60000, english)).toBe("1m");
+    expect(formatOptionalPackDuration(160782, english)).toBe("2m 41s");
+    expect(formatOptionalPackDuration(3900000, english)).toBe("1h 5m");
+
+    await setLanguage("zh-CN");
+    const chinese = getTranslation().t;
+    expect(formatOptionalPackDuration(0, chinese)).toBe("0 ms");
+    expect(formatOptionalPackDuration(-1, chinese)).toBe("0 ms");
+    expect(formatOptionalPackDuration(Number.NaN, chinese)).toBe("0 ms");
+    expect(formatOptionalPackDuration(350, chinese)).toBe("350 ms");
+    expect(formatOptionalPackDuration(1000, chinese)).toBe("1 \u79d2");
+    expect(formatOptionalPackDuration(12400, chinese)).toBe("12.4 \u79d2");
+    expect(formatOptionalPackDuration(60000, chinese)).toBe("1 \u5206\u949f");
+    expect(formatOptionalPackDuration(160782, chinese)).toBe(
+      "2 \u5206 41 \u79d2",
+    );
+    expect(formatOptionalPackDuration(3900000, chinese)).toBe(
+      "1 \u5c0f\u65f6 5 \u5206\u949f",
+    );
+  });
+
+  it("scopes optional pack actions to their localized pack names", async () => {
+    const snapshot: OptionalPacksSnapshotView = {
+      profile: "slim",
+      target: "darwin-arm64",
+      packs: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          description: "Voice runtime",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/voice",
+          requiresCodesignVerification: false,
+        },
+        {
+          id: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          description: "Browser agent",
+          mode: "expert",
+          required: false,
+          state: "downloading",
+          supported: true,
+          extractTo: "extensions/computer-use",
+          requiresCodesignVerification: true,
+        },
+      ],
+      installAudit: null,
+      downloadHistory: [],
+    };
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => snapshot),
+        previewInstall: vi.fn(async () => null),
+        install: vi.fn(async () => ({})),
+        cancel: vi.fn(async () => true),
+      },
+    };
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OptionalPacksAuditSection local />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByTestId("optional-packs-audit");
+    const voiceCard = within(section).getByTestId("optional-pack-voice");
+    const computerCard = within(section).getByTestId(
+      "optional-pack-computer-use",
+    );
+    const reviewButton = within(voiceCard).getByRole("button", {
+      name: "Review and install Voice Calls & Meeting Recorder",
+    });
+    const cancelButton = within(computerCard).getByRole("button", {
+      name: "Cancel installing Computer-Use & Browser Agent",
+    });
+    expect(reviewButton.textContent).toBe("Review & install");
+    expect(cancelButton.textContent).toBe("Cancel");
+    expect(reviewButton.getAttribute("data-voice-risk")).toBe("never");
+    expect(cancelButton.getAttribute("data-voice-risk")).toBe("never");
+  });
+
   it("renders slim profile, pack statuses, Wave 3 install-audit.json, and pre-download transparency confirmation", async () => {
     const voicePlan: OptionalPackPlanView = {
       packId: "voice",
@@ -124,7 +226,7 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
           actualSha256: "c".repeat(64),
           sha256Verified: true,
           codesignVerified: true,
-          durationMs: 1420,
+          durationMs: 160782,
           status: "completed",
         },
       ],
@@ -212,11 +314,11 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     ).toContain("LingerX Desktop Shell (Simple Mode)");
     expect(
       within(section).getByTestId("pack-download-history").textContent,
-    ).toContain("1420 ms");
+    ).toContain("2m 41s");
 
     // Clicking Review & install reveals source domain, URL, size, and SHA-256 before downloading.
     const reviewButton = within(section).getByRole("button", {
-      name: "Review & install",
+      name: "Review and install Voice Calls & Meeting Recorder",
     });
     expect(reviewButton.getAttribute("data-voice-risk")).toBe("never");
     fireEvent.click(reviewButton);
