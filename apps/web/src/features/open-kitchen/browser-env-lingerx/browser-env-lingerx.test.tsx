@@ -246,7 +246,8 @@ describe("browser-env-lingerx", () => {
   });
 
   it.each([
-    ["PREVIEW_PARTITION_CLEAR_FAILED", "default"],
+    ["BROWSER_ENV_NOT_FOUND", "default"],
+    ["PREVIEW_PARTITION_CLEAR_FAILED", "work"],
     ["ENV_STOP_FAILED", "work"],
   ] as const)(
     "keeps the selected tab and sites in sync on %s",
@@ -256,7 +257,7 @@ describe("browser-env-lingerx", () => {
       vi.mocked(bridge.deleteEnvironment!).mockResolvedValueOnce({
         ok: false,
         code,
-        ...(code === "PREVIEW_PARTITION_CLEAR_FAILED"
+        ...(code === "BROWSER_ENV_NOT_FOUND"
           ? {
               snapshot: {
                 ...snapshot,

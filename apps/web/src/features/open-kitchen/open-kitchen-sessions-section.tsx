@@ -302,7 +302,7 @@ export function OpenKitchenSessionsSection({
     const snapshot = res.snapshot;
     if (snapshot) {
       setEnvironments(snapshot.environments);
-      // The environment may be gone even when preview cleanup failed.
+      // The pre-delete check may report an environment that was already removed.
       if (!snapshot.environments.some((env) => env.id === envId)) {
         setSelectedEnvId((current) =>
           current === envId ? snapshot.defaultEnvId : current,

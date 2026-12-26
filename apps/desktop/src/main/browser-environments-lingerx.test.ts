@@ -355,7 +355,43 @@ describe("browser-environments-lingerx", () => {
   });
 
   it("propagates Electron partition clear and cookie write failures instead of swallowing them", async () => {
+    let workDeleted = false;
+    let deleteCallCount = 0;
     const requestDaemon = vi.fn(async (method: string, reqPath: string) => {
+      if (method === "GET" && reqPath === "/open-kitchen/environments") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              default_env_id: "default",
+              environments: workDeleted
+                ? [
+                    {
+                      id: "default",
+                      name: "Default",
+                      color: "neutral",
+                      is_default: true,
+                    },
+                  ]
+                : [
+                    {
+                      id: "default",
+                      name: "Default",
+                      color: "neutral",
+                      is_default: true,
+                    },
+                    {
+                      id: "work",
+                      name: "Work",
+                      color: "blue",
+                      is_default: false,
+                    },
+                  ],
+            },
+          },
+        };
+      }
       if (
         method === "POST" &&
         reqPath === "/open-kitchen/profiles/sites/clear"
@@ -372,6 +408,8 @@ describe("browser-environments-lingerx", () => {
         method === "POST" &&
         reqPath === "/open-kitchen/environments/work/delete"
       ) {
+        deleteCallCount += 1;
+        workDeleted = true;
         return {
           status: 200,
           body: {
@@ -438,13 +476,33 @@ describe("browser-environments-lingerx", () => {
     expect(clearAllRes.ok).toBe(false);
     expect(clearAllRes.code).toBe("PREVIEW_PARTITION_CLEAR_FAILED");
 
+    // Deleting an unknown env fails fast before touching Electron partitions.
+    const missingRes = await bridge.deleteEnvironment("nonexistent");
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.code).toBe("BROWSER_ENV_NOT_FOUND");
+    expect(
+      createdPartitions.has("persist:linger-preview-env-nonexistent"),
+    ).toBe(false);
+
+    // If Electron partition clear fails during deleteEnvironment, the daemon
+    // delete route MUST NOT be called so the environment remains listed and
+    // retryable by the user.
     workSession!.clearStorageData.mockRejectedValueOnce(
       new Error("delete wipe failed"),
     );
     const delRes = await bridge.deleteEnvironment("work");
     expect(delRes.ok).toBe(false);
     expect(delRes.code).toBe("PREVIEW_PARTITION_CLEAR_FAILED");
-    expect(delRes.snapshot?.environments).toHaveLength(1);
+    expect(delRes.error).toContain("delete wipe failed");
+    expect(delRes.snapshot).toBeUndefined();
+    expect(deleteCallCount).toBe(0);
+    expect(workDeleted).toBe(false);
+
+    const stillListed = await bridge.listEnvironments();
+    expect(stillListed.environments.map((e) => e.id)).toEqual([
+      "default",
+      "work",
+    ]);
 
     workSession!.cookies.set.mockRejectedValueOnce(
       new Error("cookie db read-only"),
@@ -457,6 +515,111 @@ describe("browser-environments-lingerx", () => {
     expect(importRes.ok).toBe(false);
     expect(importRes.code).toBe("PREVIEW_COOKIE_WRITE_FAILED");
     expect(importRes.error).toContain("cookie db read-only");
+
+    // Retrying deleteEnvironment after the Electron partition error clears
+    // wipes the partition and then deletes the environment from the daemon.
+    const retryDelRes = await bridge.deleteEnvironment("work");
+    expect(retryDelRes.ok).toBe(true);
+    expect(deleteCallCount).toBe(1);
+    expect(workDeleted).toBe(true);
+    expect(retryDelRes.snapshot?.environments.map((e) => e.id)).toEqual([
+      "default",
+    ]);
+  });
+
+  it("keeps environment retryable when daemon delete fails after Electron partition clear", async () => {
+    let failDeleteOnce = true;
+    let deleted = false;
+    const requestDaemon = vi.fn(async (method: string, reqPath: string) => {
+      if (method === "GET" && reqPath === "/open-kitchen/environments") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              default_env_id: "default",
+              environments: deleted
+                ? [
+                    {
+                      id: "default",
+                      name: "Default",
+                      color: "neutral",
+                      is_default: true,
+                    },
+                  ]
+                : [
+                    {
+                      id: "default",
+                      name: "Default",
+                      color: "neutral",
+                      is_default: true,
+                    },
+                    {
+                      id: "staging",
+                      name: "Staging",
+                      color: "orange",
+                      is_default: false,
+                    },
+                  ],
+            },
+          },
+        };
+      }
+      if (
+        method === "POST" &&
+        reqPath === "/open-kitchen/environments/staging/delete"
+      ) {
+        if (failDeleteOnce) {
+          failDeleteOnce = false;
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: {
+                code: "ENV_STOP_FAILED",
+                message: "active browser process did not exit",
+              },
+            },
+          };
+        }
+        deleted = true;
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              default_env_id: "default",
+              environments: [
+                {
+                  id: "default",
+                  name: "Default",
+                  color: "neutral",
+                  is_default: true,
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+
+    const bridge = new OpenKitchenBridge({ requestDaemon });
+    const first = await bridge.deleteEnvironment("staging");
+    expect(first.ok).toBe(false);
+    expect(first.code).toBe("ENV_STOP_FAILED");
+    expect(deleted).toBe(false);
+
+    const listed = await bridge.listEnvironments();
+    expect(listed.environments.map((e) => e.id)).toEqual([
+      "default",
+      "staging",
+    ]);
+
+    const second = await bridge.deleteEnvironment("staging");
+    expect(second.ok).toBe(true);
+    expect(deleted).toBe(true);
+    expect(second.snapshot?.environments.map((e) => e.id)).toEqual(["default"]);
   });
 
   it("enforces Go/TS parity for IPC Zod schemas, rejectedDomains bounds, cookie edge cases, and subdomain clearing", async () => {

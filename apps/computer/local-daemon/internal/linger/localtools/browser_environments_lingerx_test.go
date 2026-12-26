@@ -515,12 +515,20 @@ func TestBrowserEnvironmentsMissingStickyIDIgnoresDisplayNames(t *testing.T) {
 	}
 	op := &operation{manager: m}
 	op.setBrowserEnvID("team-space")
+	op.setUserChrome(&browserConnection{Profile: "Default"})
 	err = op.ensureBrowserEnvForCallLocked(t.Context(), "")
 	if err == nil || !strings.Contains(err.Error(), "BROWSER_ENV_NOT_FOUND") || op.hasExplicitBrowserEnvID() {
 		t.Fatalf("missing ID selected %q, err=%v", op.getBrowserEnvID(), err)
 	}
+	if op.getUserChrome() != nil {
+		t.Fatal("stale connection survived a missing environment")
+	}
 	if err := op.ensureBrowserEnvForCallLocked(t.Context(), label); err != nil || op.getBrowserEnvID() != env.ID {
 		t.Fatalf("explicit label selected %q, err=%v", op.getBrowserEnvID(), err)
+	}
+	op.setUserChrome(&browserConnection{Profile: "Default"})
+	if err := op.ensureBrowserEnvForCallLocked(t.Context(), ""); err != nil || op.getBrowserEnvID() != env.ID || op.getUserChrome() != nil {
+		t.Fatalf("sticky selection should keep %q and clear the stale connection, err=%v", env.ID, err)
 	}
 }
 
@@ -1172,5 +1180,198 @@ func TestBrowserEnvironmentsSwitchClearsLastBrowserURL(t *testing.T) {
 	}
 	if got := op.getLastBrowserURL(); got != "" {
 		t.Fatalf("expected lastBrowserURL cleared after env switch, got %q", got)
+	}
+}
+
+func TestOpenKitchenDefaultUserChromeToWorkSwitchMetadataAndEarlyError(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("Work", "purple")
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+
+	// 1. Default (with active userChrome) -> Work switch MUST clear op.userChrome
+	// inside ensureBrowserEnvForCallLocked BEFORE TryRecordStepStart runs so
+	// step-start session metadata immediately reports isolated=true and Work.
+	seatReleased := false
+	op := &operation{
+		manager:            m,
+		spec:               provider.OperationSpec{AgentID: "agent-1", ScopeID: "room-1"},
+		identity:           mcpproxy.OperationIdentity{OperationID: "op-userchrome-to-work"},
+		ctx:                t.Context(),
+		userChromeVerified: true,
+		releaseProfile:     func() { seatReleased = true },
+		chromeSeat:         "Default",
+	}
+	op.setUserChrome(&browserConnection{Profile: "Default"})
+
+	h1, mustWait := m.openKitchen.TryRecordStepStart(op, "browser_snapshot", json.RawMessage(`{}`))
+	if mustWait || h1.rec == nil {
+		t.Fatalf("expected initial Default userChrome step handle, mustWait=%v", mustWait)
+	}
+	snapDefault := m.openKitchen.Snapshot(true, 0)
+	if len(snapDefault.Sessions) != 1 || snapDefault.Sessions[0].Isolated || snapDefault.Sessions[0].BrowserEnvID != "" {
+		t.Fatalf("expected Default userChrome step to record isolated=false and empty env, got %+v", snapDefault.Sessions)
+	}
+
+	// Switch Default(userChrome) -> Work via prepareBrowserEnvBeforeStep (before
+	// nativeBrowserCallUnchecked / resolveUserChrome ever executes).
+	workArgs := json.RawMessage(`{"url":"https://work.example","browser_env":"work"}`)
+	if err := op.prepareBrowserEnvBeforeStep(t.Context(), "browser_navigate", workArgs); err != nil {
+		t.Fatalf("prepareBrowserEnvBeforeStep(work): %v", err)
+	}
+	if op.getUserChrome() != nil {
+		t.Fatal("op.userChrome remained set after switching from Default to Work")
+	}
+	if op.userChromeVerified {
+		t.Fatal("op.userChromeVerified remained true after switching from Default to Work")
+	}
+	if !seatReleased {
+		t.Fatal("expected everyday Chrome profile seat to be released on switch to Work")
+	}
+	if got := op.getBrowserEnvID(); got != work.ID {
+		t.Fatalf("expected active env %q, got %q", work.ID, got)
+	}
+
+	h2, mustWait := m.openKitchen.TryRecordStepStart(op, "browser_navigate", workArgs)
+	if mustWait || h2.rec == nil {
+		t.Fatalf("expected Work step handle, mustWait=%v", mustWait)
+	}
+	snapWork := m.openKitchen.Snapshot(true, 0)
+	if len(snapWork.Sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(snapWork.Sessions))
+	}
+	gotSession := snapWork.Sessions[0]
+	if !gotSession.Isolated || gotSession.BrowserEnvID != work.ID || gotSession.BrowserEnvName != "Work" || gotSession.BrowserEnvColor != "purple" {
+		t.Fatalf("step start after Default(userChrome)->Work misclassified session metadata: %+v", gotSession)
+	}
+
+	// 2. Error path strictly BEFORE resolveUserChrome (rewriteWorkspaceFileNavigate
+	// rejects file:// without WorkingDirectory before browser.go reaches resolveUserChrome):
+	// op.userChrome must already be cleared and Open Kitchen metadata must stay
+	// isolated=true with Work env metadata rather than retaining stale userChrome.
+	opEarlyErr := &operation{
+		manager:            m,
+		spec:               provider.OperationSpec{AgentID: "agent-2", ScopeID: "room-2"},
+		identity:           mcpproxy.OperationIdentity{OperationID: "op-userchrome-early-err"},
+		ctx:                t.Context(),
+		userChromeVerified: true,
+	}
+	opEarlyErr.setUserChrome(&browserConnection{Profile: "Default"})
+
+	earlyErrArgs := json.RawMessage(`{"url":"file:///etc/passwd","browser_env":"work"}`)
+	if err := opEarlyErr.prepareBrowserEnvBeforeStep(t.Context(), "browser_navigate", earlyErrArgs); err != nil {
+		t.Fatalf("prepareBrowserEnvBeforeStep(work, earlyErr): %v", err)
+	}
+	hErr, mustWait := m.openKitchen.TryRecordStepStart(opEarlyErr, "browser_navigate", earlyErrArgs)
+	if mustWait || hErr.rec == nil {
+		t.Fatalf("expected early-error step handle, mustWait=%v", mustWait)
+	}
+	_, callErr := opEarlyErr.nativeBrowserCallUnchecked(t.Context(), "browser_navigate", earlyErrArgs)
+	if callErr == nil || !strings.Contains(callErr.Error(), "FILE_URL_OUTSIDE_WORKSPACE") {
+		t.Fatalf("expected FILE_URL_OUTSIDE_WORKSPACE before resolveUserChrome, got %v", callErr)
+	}
+	if opEarlyErr.getUserChrome() != nil || opEarlyErr.userChromeVerified {
+		t.Fatalf("stale userChrome survived early error path: userChrome=%v verified=%v", opEarlyErr.getUserChrome(), opEarlyErr.userChromeVerified)
+	}
+	snapAfterErr := m.openKitchen.Snapshot(true, 0)
+	var earlyView *OpenKitchenSessionView
+	for i := range snapAfterErr.Sessions {
+		if snapAfterErr.Sessions[i].SessionID == "op-userchrome-early-err" {
+			earlyView = &snapAfterErr.Sessions[i]
+			break
+		}
+	}
+	if earlyView == nil {
+		t.Fatal("expected op-userchrome-early-err session in snapshot")
+	}
+	if !earlyView.Isolated || earlyView.BrowserEnvID != work.ID || earlyView.BrowserEnvName != "Work" || earlyView.BrowserEnvColor != "purple" {
+		t.Fatalf("early error path left stale non-isolated metadata: %+v", *earlyView)
+	}
+}
+
+func TestBrowserEnvironmentsConcurrentDeleteAndClearSiteNoEmptySitesResurrection(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+
+	// 1. Deterministic check: when deletingBrowserEnvs tombstone is active,
+	// ClearOpenKitchenSiteSessionForEnv must fail with BROWSER_ENV_NOT_FOUND
+	// and never write or resurrect an empty sites file.
+	tombstoneEnv, _, err := m.CreateBrowserEnvironment("Tombstone", "red")
+	if err != nil {
+		t.Fatalf("create tombstone env: %v", err)
+	}
+	m.browserEnvMu.Lock()
+	if m.deletingBrowserEnvs == nil {
+		m.deletingBrowserEnvs = map[string]bool{}
+	}
+	m.deletingBrowserEnvs[tombstoneEnv.ID] = true
+	m.browserEnvMu.Unlock()
+
+	err = m.ClearOpenKitchenSiteSessionForEnv(t.Context(), tombstoneEnv.ID, "github.com")
+	if err == nil || !strings.Contains(err.Error(), "BROWSER_ENV_NOT_FOUND") {
+		t.Fatalf("expected BROWSER_ENV_NOT_FOUND while env is deleting, got %v", err)
+	}
+	if _, statErr := os.Stat(m.openKitchenSitesPathForEnv(tombstoneEnv.ID)); !os.IsNotExist(statErr) {
+		t.Fatalf("ClearOpenKitchenSiteSessionForEnv created sites file while env was deleting: %v", statErr)
+	}
+	m.browserEnvMu.Lock()
+	delete(m.deletingBrowserEnvs, tombstoneEnv.ID)
+	m.browserEnvMu.Unlock()
+	if _, delErr := m.DeleteBrowserEnvironment(t.Context(), tombstoneEnv.ID); delErr != nil {
+		t.Fatalf("cleanup delete tombstone env: %v", delErr)
+	}
+
+	// 2. Concurrent -race stress: ClearOpenKitchenSiteSessionForEnv +
+	// recordOpenKitchenVisitedSiteForEnv racing against DeleteBrowserEnvironment
+	// must NEVER resurrect an empty open-kitchen-sites-<env>.json or cookie jar.
+	for iter := 0; iter < 16; iter++ {
+		env, _, err := m.CreateBrowserEnvironment(fmt.Sprintf("ClearRace %d", iter), "green")
+		if err != nil {
+			t.Fatalf("create iter %d: %v", iter, err)
+		}
+		if _, err := m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "sid=abc"); err != nil {
+			t.Fatalf("import github iter %d: %v", iter, err)
+		}
+		if _, err := m.ImportBrowserEnvCookies(t.Context(), env.ID, "linear.app", "tok=def"); err != nil {
+			t.Fatalf("import linear iter %d: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var delErr error
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, delErr = m.DeleteBrowserEnvironment(t.Context(), env.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = m.ClearOpenKitchenSiteSessionForEnv(t.Context(), env.ID, "github.com")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			m.recordOpenKitchenVisitedSiteForEnv(env.ID, "https://docs.github.com/")
+		}()
+		close(start)
+		wg.Wait()
+
+		if delErr != nil {
+			t.Fatalf("iter %d: DeleteBrowserEnvironment failed: %v", iter, delErr)
+		}
+		if _, statErr := os.Stat(m.openKitchenSitesPathForEnv(env.ID)); !os.IsNotExist(statErr) {
+			t.Fatalf("iter %d: empty or stale sites file resurrected after delete: %v", iter, statErr)
+		}
+		if _, statErr := os.Stat(m.browserEnvCookieJarPath(env.ID)); !os.IsNotExist(statErr) {
+			t.Fatalf("iter %d: cookie jar resurrected after delete: %v", iter, statErr)
+		}
+		if postErr := m.ClearOpenKitchenSiteSessionForEnv(t.Context(), env.ID, "github.com"); postErr == nil || !strings.Contains(postErr.Error(), "BROWSER_ENV_NOT_FOUND") {
+			t.Fatalf("iter %d: expected BROWSER_ENV_NOT_FOUND after delete, got %v", iter, postErr)
+		}
+		if _, statErr := os.Stat(m.openKitchenSitesPathForEnv(env.ID)); !os.IsNotExist(statErr) {
+			t.Fatalf("iter %d: post-delete clear recreated sites file: %v", iter, statErr)
+		}
 	}
 }

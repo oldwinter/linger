@@ -432,6 +432,13 @@ func (m *Manager) ClearOpenKitchenSiteSessionForEnv(ctx context.Context, rawEnvI
 		return err
 	}
 
+	envLock := m.browserEnvLifecycleLock(env.ID)
+	envLock.RLock()
+	defer envLock.RUnlock()
+	if !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
+	}
+
 	m.mu.Lock()
 	running := make([]*nativeBrowser, 0, len(m.browsers))
 	runningProfiles := map[string]bool{}
@@ -477,6 +484,9 @@ func (m *Manager) ClearOpenKitchenSiteSessionForEnv(ctx context.Context, rawEnvI
 
 	if err := errors.Join(errs...); err != nil {
 		return err
+	}
+	if !m.isBrowserEnvActive(env.ID) {
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", env.ID)
 	}
 	m.openKitchenSitesMu.Lock()
 	sites := m.loadPersistedSitesForEnvLocked(env.ID)
