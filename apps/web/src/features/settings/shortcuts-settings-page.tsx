@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { useSendShortcutMode } from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
@@ -20,6 +21,7 @@ import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import {
   filterKeyboardShortcutGroups,
   keyboardShortcutGroups,
+  modEnterShortcutGroups,
   type KeyboardShortcutGroup,
 } from "./keyboard-shortcuts";
 import { PointChatSettingsCard } from "./point-chat-settings-card";
@@ -271,6 +273,10 @@ function acceleratorKeyFromEvent(
 
 export function ShortcutsSettingsPage() {
   const t = useT();
+  const catalog =
+    useSendShortcutMode() === "mod-enter"
+      ? modEnterShortcutGroups
+      : keyboardShortcutGroups;
   const desktopBridge = desktopShortcuts();
   const [desktopShortcutState, setDesktopShortcutState] =
     useState<DesktopQuickNoteShortcutState | null>(null);
@@ -305,8 +311,8 @@ export function ShortcutsSettingsPage() {
   const liveQuickNoteKeys = desktopShortcutState
     ? formatAcceleratorKeys(desktopShortcutState.accelerator)
     : undefined;
-  const localizedGroups: readonly KeyboardShortcutGroup[] =
-    keyboardShortcutGroups.map((group) => ({
+  const localizedGroups: readonly KeyboardShortcutGroup[] = catalog.map(
+    (group) => ({
       description: translateShortcutText(group.description),
       shortcuts: group.shortcuts.map((shortcut) => ({
         ...shortcut,
@@ -320,7 +326,8 @@ export function ShortcutsSettingsPage() {
         note: shortcut.note ? translateShortcutText(shortcut.note) : undefined,
       })),
       title: translateShortcutText(group.title),
-    }));
+    }),
+  );
   const [query, setQuery] = useState("");
   const [played, setPlayed] = useState<PlayedShortcut[]>([]);
   const groups = filterKeyboardShortcutGroups(query, localizedGroups);
@@ -345,7 +352,7 @@ export function ShortcutsSettingsPage() {
       ) {
         return;
       }
-      const matches = playedShortcuts(event);
+      const matches = playedShortcuts(event, catalog);
       if (matches.length === 0) return;
       if (event.key !== "Tab") {
         event.preventDefault();
@@ -355,7 +362,7 @@ export function ShortcutsSettingsPage() {
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingTarget]);
+  }, [catalog, recordingTarget]);
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">

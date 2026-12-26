@@ -1,3 +1,5 @@
+import type { SendShortcutMode } from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
+
 /**
  * The shortcuts this app answers to. Every entry names keys that a handler in
  * the Web client reads; add one only after that handler exists.
@@ -23,6 +25,56 @@ export interface KeyboardShortcutGroup {
   shortcuts: readonly KeyboardShortcut[];
   title: string;
 }
+
+function composerGroup(mode: SendShortcutMode): KeyboardShortcutGroup {
+  const modEnterKeys = { mac: "⌘↵", other: "Ctrl ↵" };
+  return {
+    description: "Works while the message field has focus.",
+    shortcuts: [
+      {
+        action: "Send the message",
+        keys: mode === "enter" ? { mac: "Enter" } : modEnterKeys,
+      },
+      ...(mode === "enter"
+        ? [
+            {
+              action: "Queue the message while an Agent is running",
+              keys: modEnterKeys,
+            },
+          ]
+        : []),
+      {
+        action: "Expand writing",
+        keys: { mac: "⌘⇧E", other: "Ctrl Shift E" },
+      },
+      {
+        action: "Start a new line",
+        keys:
+          mode === "enter"
+            ? { mac: "Shift + Enter" }
+            : {
+                mac: "Enter / Shift + Enter",
+                alternatives: ["Enter", "Shift + Enter"],
+              },
+      },
+      {
+        action: "Move through mention and skill suggestions",
+        keys: { mac: "↑ / ↓" },
+      },
+      {
+        action: "Insert the highlighted suggestion",
+        keys: { alternatives: ["Enter", "Tab"], mac: "Enter / Tab" },
+      },
+      {
+        action: "Dismiss the suggestions",
+        keys: { mac: "Escape" },
+      },
+    ],
+    title: "Chat composer",
+  };
+}
+
+const defaultComposer = composerGroup("enter");
 
 export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
   {
@@ -126,40 +178,7 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
     ],
     title: "Search dialog",
   },
-  {
-    description: "Works while the message field has focus.",
-    shortcuts: [
-      {
-        action: "Send the message",
-        keys: { mac: "Enter" },
-      },
-      {
-        action: "Queue the message while an Agent is running",
-        keys: { mac: "⌘↵", other: "Ctrl ↵" },
-      },
-      {
-        action: "Expand writing",
-        keys: { mac: "⌘⇧E", other: "Ctrl Shift E" },
-      },
-      {
-        action: "Start a new line",
-        keys: { mac: "Shift + Enter" },
-      },
-      {
-        action: "Move through mention and skill suggestions",
-        keys: { mac: "↑ / ↓" },
-      },
-      {
-        action: "Insert the highlighted suggestion",
-        keys: { alternatives: ["Enter", "Tab"], mac: "Enter / Tab" },
-      },
-      {
-        action: "Dismiss the suggestions",
-        keys: { mac: "Escape" },
-      },
-    ],
-    title: "Chat composer",
-  },
+  defaultComposer,
   {
     description: "Works while the Room Document editor has focus.",
     shortcuts: [
@@ -230,6 +249,10 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
     title: "Meeting audio player",
   },
 ];
+
+export const modEnterShortcutGroups = keyboardShortcutGroups.map((group) =>
+  group === defaultComposer ? composerGroup("mod-enter") : group,
+);
 
 /**
  * Filter shortcut groups by matching group title, description, action, or key label.
