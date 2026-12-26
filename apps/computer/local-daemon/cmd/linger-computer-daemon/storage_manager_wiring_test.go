@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
@@ -18,6 +20,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/sqlitedb"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 func TestNewDaemonStorageManagerAllowsSandboxHomeWithoutWeakeningProtection(t *testing.T) {
@@ -516,5 +519,209 @@ func TestDaemonWiringUpgradeAdoptsOwnLegacyViewsWithoutLeakingForeignInstances(t
 	}
 	if migB.Status != storagemanager.MigrationStatusCompleted || migB.CopiedFiles != 1 {
 		t.Fatalf("expected Home B to migrate 1 legacy file, got %+v", migB)
+	}
+}
+
+func TestNewDaemonStorageManagerWiresDropWatcherLifecycleAndTriggerQueue(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := computerconfig.Config{
+		StateDirectory:                stateDir,
+		AssistantWorkspacesInstanceID: "inst-drop-e2e",
+	}
+
+	svc := newDaemonStorageManager(
+		cfg,
+		"",
+		homeDir,
+		nil,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.StartDropWatcher(ctx)
+	t.Cleanup(svc.StopDropWatcher)
+
+	// Enable drop-inbox via HTTP PUT with debounce_sec: 1 so the live wired
+	// watcher activates immediately and dispatches real files to the queue.
+	const rulesDoc = "---\nenabled: true\ndebounce_sec: 1\nairgap_only: false\nauto_ocr: local\noutput_format: markdown\nmax_budget_usd: 1\nmove_to_processed: true\n---\n\nSummarize dropped receipts into Outbox/.\n"
+	putBody, err := json.Marshal(map[string]any{
+		"agent_id":       "agent-drop-wired",
+		"enabled":        true,
+		"rules_markdown": rulesDoc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq := httptest.NewRequest(http.MethodPut, "/v1/storage/assistant-workspaces/drop-inbox", strings.NewReader(string(putBody)))
+	putReq.Header.Set("X-Linger-Assistant-Instance-ID", cfg.AssistantWorkspacesInstanceID)
+	putRec := httptest.NewRecorder()
+	svc.HTTPHandler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT drop-inbox status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	var putStatus storagemanager.DropInboxStatus
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !putStatus.Enabled || !putStatus.WatcherRunning || !putStatus.WatcherActive {
+		t.Fatalf("expected live watcher_running=true and watcher_active=true, got %+v", putStatus)
+	}
+
+	// Drop a real file into Inbox/ and wait for the live polling loop to queue
+	// a durable trigger envelope and archive the file to _processed/.
+	dropFile := filepath.Join(putStatus.InboxPath, "receipt.txt")
+	if err := os.WriteFile(dropFile, []byte("receipt-total=42.00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	queueDir, err := daemonDropInboxQueueDir(stateDir, cfg.AssistantWorkspacesInstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queuedEntries []os.DirEntry
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if entries, readErr := os.ReadDir(queueDir); readErr == nil && len(entries) > 0 {
+			queuedEntries = entries
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(queuedEntries) != 1 {
+		t.Fatalf("expected 1 queued drop batch trigger in %q, got %d", queueDir, len(queuedEntries))
+	}
+	rawTrigger, err := os.ReadFile(filepath.Join(queueDir, queuedEntries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trigger dropInboxQueuedTrigger
+	if err := json.Unmarshal(rawTrigger, &trigger); err != nil {
+		t.Fatal(err)
+	}
+	if trigger.SchemaVersion != dropInboxQueueSchemaVersion ||
+		trigger.AgentID != "agent-drop-wired" ||
+		trigger.InstanceID != cfg.AssistantWorkspacesInstanceID ||
+		trigger.PolicyGuard.TrustClassification != storagemanager.TrustClassificationExternalUntrustedFile ||
+		!trigger.PolicyGuard.RequireTierCForWrites ||
+		!trigger.PolicyGuard.ForbidConfigMutation ||
+		!trigger.PolicyGuard.ForbidBypassApproval ||
+		len(trigger.Files) != 1 || trigger.Files[0].Name != "receipt.txt" ||
+		!strings.Contains(trigger.PromptEnvelope, `classification="ExternalUntrustedFile"`) {
+		t.Fatalf("unexpected queued trigger envelope: %+v", trigger)
+	}
+	// Verify file moved to _processed/ after successful queue commit.
+	processedDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(processedDeadline) {
+		if _, err := os.Stat(filepath.Join(putStatus.InboxPath, storagemanager.DropProcessedDirName, "receipt.txt")); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(putStatus.InboxPath, storagemanager.DropProcessedDirName, "receipt.txt")); err != nil {
+		t.Fatalf("expected receipt.txt archived into _processed/: %v", err)
+	}
+
+	// Simulate daemon restart: stop svc, construct a fresh wired storage manager,
+	// start it, and confirm persisted enabled: true rehydrates automatically.
+	svc.StopDropWatcher()
+	svc2 := newDaemonStorageManager(
+		cfg,
+		"",
+		homeDir,
+		nil,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	svc2.StartDropWatcher(ctx2)
+	t.Cleanup(svc2.StopDropWatcher)
+
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces/drop-inbox?agent_id=agent-drop-wired", nil)
+	getReq.Header.Set("X-Linger-Assistant-Instance-ID", cfg.AssistantWorkspacesInstanceID)
+	getRec := httptest.NewRecorder()
+	svc2.HTTPHandler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET after restart status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	var afterRestart storagemanager.DropInboxStatus
+	if err := json.Unmarshal(getRec.Body.Bytes(), &afterRestart); err != nil {
+		t.Fatal(err)
+	}
+	if !afterRestart.Enabled || !afterRestart.WatcherRunning || !afterRestart.WatcherActive {
+		t.Fatalf("expected rehydrated watcher_active=true after restart, got %+v", afterRestart)
+	}
+}
+
+func TestDaemonDropBatchDispatcherEnforcesPolicyGuardAirgapAndErrors(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := computerconfig.Config{StateDirectory: stateDir}
+	dispatch := newDaemonDropBatchDispatcher(cfg, func() *daemon.Daemon { return nil }, nil)
+
+	validSHA := strings.Repeat("a", 64)
+	validBatch := storagemanager.DropBatchEvent{
+		AgentID:      "agent-guard",
+		WorkspaceDir: filepath.Join(t.TempDir(), "ws"),
+		InboxDir:     filepath.Join(t.TempDir(), "ws", "Inbox"),
+		OutboxDir:    filepath.Join(t.TempDir(), "ws", "Outbox"),
+		Rules:        storagemanager.DefaultDropRules(),
+		PolicyGuard: storagemanager.DropPolicyGuard{
+			TrustClassification:   storagemanager.TrustClassificationExternalUntrustedFile,
+			RequireTierCForWrites: true,
+			ForbidConfigMutation:  true,
+			ForbidBypassApproval:  true,
+		},
+		Files: []storagemanager.DroppedFileItem{{
+			Name:                "doc.txt",
+			RelativeInboxPath:   "Inbox/doc.txt",
+			SizeBytes:           4,
+			SHA256:              validSHA,
+			TrustClassification: storagemanager.TrustClassificationExternalUntrustedFile,
+		}},
+		BatchSHA256:  validSHA,
+		DispatchedAt: time.Now().UTC(),
+	}
+
+	// 1. Missing ExternalUntrustedFile guard must fail closed.
+	badGuard := validBatch
+	badGuard.PolicyGuard.ForbidBypassApproval = false
+	if err := dispatch(context.Background(), badGuard); err == nil {
+		t.Fatal("expected policy guard violation to return error")
+	}
+
+	// 2. Host-level airgap must propagate into the queued trigger envelope.
+	prevAirgap := airgap.Enabled()
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(prevAirgap, "drop-dispatch-test-restore", false) })
+	if _, err := airgap.SetEnabled(true, "drop-dispatch-test", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatch(context.Background(), validBatch); err != nil {
+		t.Fatalf("expected valid airgapped batch to queue: %v", err)
+	}
+	queueDir, err := daemonDropInboxQueueDir(stateDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(queueDir, "agent-guard-"+validSHA[:16]+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trigger dropInboxQueuedTrigger
+	if err := json.Unmarshal(raw, &trigger); err != nil {
+		t.Fatal(err)
+	}
+	if !trigger.PolicyGuard.AirgapOnly || !strings.Contains(trigger.PromptEnvelope, "AIR-GAP REQUIREMENT") {
+		t.Fatalf("expected host airgap propagated into queued trigger, got %+v", trigger.PolicyGuard)
+	}
+
+	// 3. Missing StateDirectory must return error rather than faking success.
+	brokenDispatch := newDaemonDropBatchDispatcher(computerconfig.Config{}, func() *daemon.Daemon { return nil }, nil)
+	if err := brokenDispatch(context.Background(), validBatch); !errors.Is(err, storagemanager.ErrStateDirectoryMissing) {
+		t.Fatalf("expected ErrStateDirectoryMissing, got %v", err)
 	}
 }
