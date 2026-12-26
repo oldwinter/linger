@@ -28,8 +28,7 @@ import { setThemePreference, useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import {
-  focusRovingElement,
-  resolveNextRovingIndex,
+  handleRovingKeyDown,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
 import { Spinner } from "@/components/ui/spinner";
@@ -927,24 +926,16 @@ export function RemoteConnectPage({
                               key={value}
                               onClick={() => setRoutePreference(value)}
                               onKeyDown={(event) => {
-                                const nextIndex = resolveNextRovingIndex(
-                                  routeOptions,
-                                  index,
-                                  event.key,
-                                  () => routeDisabled,
-                                  { vertical: true },
-                                );
-                                if (nextIndex === null) return;
-                                event.preventDefault();
-                                const nextOption = routeOptions[nextIndex];
-                                if (!nextOption) return;
-                                setRoutePreference(nextOption[0]);
-                                focusRovingElement(
-                                  event,
-                                  '[role="radiogroup"]',
-                                  '[role="radio"]',
-                                  nextIndex,
-                                );
+                                handleRovingKeyDown(event, {
+                                  containerSelector: '[role="radiogroup"]',
+                                  currentIndex: index,
+                                  isDisabled: () => routeDisabled,
+                                  itemSelector: '[role="radio"]',
+                                  items: routeOptions,
+                                  onSelect: (nextOption) =>
+                                    setRoutePreference(nextOption[0]),
+                                  vertical: true,
+                                });
                               }}
                               role="radio"
                               tabIndex={index === routeTabStop ? 0 : -1}
@@ -1065,22 +1056,13 @@ export function RemoteConnectPage({
                       key={panelId}
                       onClick={() => setActivePanel(panelId)}
                       onKeyDown={(event) => {
-                        const nextIndex = resolveNextRovingIndex(
-                          panelIds,
-                          index,
-                          event.key,
-                        );
-                        if (nextIndex === null) return;
-                        event.preventDefault();
-                        const nextPanel = panelIds[nextIndex];
-                        if (!nextPanel) return;
-                        setActivePanel(nextPanel);
-                        focusRovingElement(
-                          event,
-                          '[role="tablist"]',
-                          '[role="tab"]',
-                          nextIndex,
-                        );
+                        handleRovingKeyDown(event, {
+                          containerSelector: '[role="tablist"]',
+                          currentIndex: index,
+                          itemSelector: '[role="tab"]',
+                          items: panelIds,
+                          onSelect: (nextPanel) => setActivePanel(nextPanel),
+                        });
                       }}
                       role="tab"
                       tabIndex={index === tabStop ? 0 : -1}

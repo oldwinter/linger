@@ -11,8 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import {
-  focusRovingElement,
-  resolveNextRovingIndex,
+  handleRovingKeyDown,
   resolveRovingTabStopIndex,
 } from "@/components/ui/roving-focus";
 import { showToast } from "@/components/ui/toast-store";
@@ -337,22 +336,13 @@ export function ApiDocsDrawer({
                   key={preset.id}
                   onClick={() => setActivePreset(preset.id)}
                   onKeyDown={(event) => {
-                    const nextIndex = resolveNextRovingIndex(
-                      presets,
-                      index,
-                      event.key,
-                    );
-                    if (nextIndex === null) return;
-                    event.preventDefault();
-                    const nextPreset = presets[nextIndex];
-                    if (!nextPreset) return;
-                    setActivePreset(nextPreset.id);
-                    focusRovingElement(
-                      event,
-                      '[role="tablist"]',
-                      '[role="tab"]',
-                      nextIndex,
-                    );
+                    handleRovingKeyDown(event, {
+                      containerSelector: '[role="tablist"]',
+                      currentIndex: index,
+                      itemSelector: '[role="tab"]',
+                      items: presets,
+                      onSelect: (nextPreset) => setActivePreset(nextPreset.id),
+                    });
                   }}
                   role="tab"
                   tabIndex={index === tabStopIndex ? 0 : -1}
