@@ -17,6 +17,7 @@ import { needsYouInboxQueryKey } from "@/features/rooms/action-center/use-needs-
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -57,7 +58,7 @@ let mobileMatchMedia = false;
 
 function mockMatchMedia(isMobile: boolean) {
   mobileMatchMedia = isMobile;
-  Object.defineProperty(window, "matchMedia", {
+  defineGlobalProperty(window, "matchMedia", {
     configurable: true,
     value: vi.fn((query: string) => ({
       addEventListener: vi.fn(),
@@ -319,7 +320,7 @@ function renderCanvas(options?: {
 describe("Agent Ops Canvas (Track A Wave A1)", () => {
   beforeEach(() => {
     visibilityStateValue = "visible";
-    Object.defineProperty(document, "visibilityState", {
+    defineGlobalProperty(document, "visibilityState", {
       configurable: true,
       get: () => visibilityStateValue,
     });
