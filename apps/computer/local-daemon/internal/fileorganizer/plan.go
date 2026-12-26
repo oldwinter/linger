@@ -200,6 +200,9 @@ func previewWithPolicy(root *os.Root, id string, rules []rule, exclude []string,
 	folderNames := map[string]string{}
 	remaining := int64(maxBytes)
 	for _, name := range names {
+		if isInternalArtifactName(name) {
+			continue
+		}
 		if !leaf(name) || len(p.Items) >= maxFiles {
 			p.Skipped++
 			continue

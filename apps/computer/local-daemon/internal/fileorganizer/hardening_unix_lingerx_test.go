@@ -145,4 +145,22 @@ func TestHardeningStorageSymlinkRejection(t *testing.T) {
 			t.Fatalf("in-flight symlink swap escaped pinned storageRoot: %v", outEntries)
 		}
 	})
+
+	t.Run("nested_storage_through_symlinked_parent_rejected_without_mkdir", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		outside := t.TempDir()
+		linkParent := filepath.Join(t.TempDir(), "link-parent")
+		must(t, os.Symlink(outside, linkParent))
+
+		nestedStorage := filepath.Join(linkParent, "nested", "state")
+		req := request{Action: "pick", Root: r.Root, Storage: nestedStorage}
+		if _, err := dispatch(req); err == nil {
+			t.Fatal("expected nested storage under symlinked parent to be rejected")
+		}
+		outEntries, err := os.ReadDir(outside)
+		must(t, err)
+		if len(outEntries) != 0 {
+			t.Fatalf("nested Mkdir followed symlinked parent into outside: %v", outEntries)
+		}
+	})
 }

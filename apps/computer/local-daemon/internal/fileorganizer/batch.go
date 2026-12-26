@@ -145,7 +145,7 @@ func (b *batch) bindDirectory(folder, id string) {
 
 // An interrupted mkdir can leave a directory with no recorded identity.
 // Accept only a real child carrying this batch's sole ownership marker.
-func (b *batch) recoverDirectory(root *os.Root) error {
+func (b *batch) recoverDirectory(root *os.Root) (string, error) {
 	return b.recoverOwnedDirectory(root)
 }
 
@@ -153,14 +153,17 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 	if !undo && (b.Undoing || b.Stale) {
 		return errInvalid
 	}
-	if err := validateBatchWithPolicy(b, false, detectNamePolicy(root)); err != nil {
+	if err := validateBatchWithPolicy(b, false, resolveBatchNamePolicy(root, b)); err != nil {
 		return err
 	}
 	for i := range b.Items {
 		reconcile(root, &b.Items[i])
 	}
+	var settledMarker string
 	if !undo {
-		if err := b.recoverDirectory(root); err != nil {
+		var err error
+		settledMarker, err = b.recoverDirectory(root)
+		if err != nil {
 			return err
 		}
 		// No partial forward progress when a later item is already stale.
@@ -177,10 +180,16 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 			}
 		}
 	} else {
-		b.retireCreating(root)
+		settledMarker = b.retireCreating()
 	}
 	b.Undoing = undo
 	if err := save(); err != nil {
+		return err
+	}
+	if err := cleanupCreatingMarker(root, settledMarker); err != nil {
+		return err
+	}
+	if err := sweepOrphanedCreatingMarkers(root, ""); err != nil {
 		return err
 	}
 	for _, i := range batchIndices(len(b.Items), undo) {
@@ -205,8 +214,8 @@ func (b *batch) apply(root *os.Root, undo bool, save func() error) error {
 		if err := save(); err != nil {
 			return err
 		}
-		if createdMarker != "" {
-			_ = root.Remove(createdMarker)
+		if err := cleanupCreatingMarker(root, createdMarker); err != nil {
+			return err
 		}
 		err := move(root, *it, undo)
 		if err == nil {

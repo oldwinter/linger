@@ -503,8 +503,11 @@ func TestHardeningCrashRecoveryRefusesForeignEmptyDirectory(t *testing.T) {
 
 		must(t, os.Mkdir(filepath.Join(r.Root, "Documents"), 0o700))
 		b := batch{RootID: r.RootID, Creating: "Documents", Items: r.Plan.Items}
-		if err := b.apply(root, false, func() error { return nil }); !errors.Is(err, errChanged) {
-			t.Fatalf("expected errChanged for unverified Creating dir, got %v", err)
+		if err := b.apply(root, false, func() error { return nil }); !errors.Is(err, errInvalid) {
+			t.Fatalf("expected errInvalid for Creating without ownership token, got %v", err)
+		}
+		if _, err := b.recoverOwnedDirectory(root); !errors.Is(err, errChanged) {
+			t.Fatalf("expected defense-in-depth errChanged in recoverOwnedDirectory, got %v", err)
 		}
 		contents(t, filepath.Join(r.Root, "a.txt"), "a.txt")
 	})
@@ -619,6 +622,105 @@ func TestHardeningJournalSemanticValidation(t *testing.T) {
 		b.Creating = b.Items[0].Folder
 		b.CreatingToken = "not-hex"
 	})
+	mutate("creating_with_empty_token", func(b *batch) {
+		b.Items[0].State = "pending"
+		b.Items[0].DirID = ""
+		b.Creating = b.Items[0].Folder
+		b.CreatingToken = ""
+	})
+	mutate("restored_item_with_nonempty_issue", func(b *batch) {
+		b.Undoing = true
+		b.Items[0].State = "restored"
+		b.Items[0].Issue = "failed"
+	})
+	mutate("moved_item_with_issue_when_not_undoing", func(b *batch) {
+		b.Undoing = false
+		b.Items[0].State = "moved"
+		b.Items[0].Issue = "occupied"
+	})
+	mutate("moving_item_with_occupied_issue", func(b *batch) {
+		b.Items[0].State = "moving"
+		b.Items[0].Issue = "occupied"
+	})
+	mutate("restoring_item_with_failed_issue", func(b *batch) {
+		b.Undoing = true
+		b.Items[0].State = "restoring"
+		b.Items[0].Issue = "failed"
+	})
+}
+
+func TestHardeningRecoveryKeepsProofMarkerIfSaveFails(t *testing.T) {
+	r := fixture(t, "a.txt")
+	root, err := os.OpenRoot(r.Root)
+	must(t, err)
+	defer root.Close()
+
+	// Interrupt right after Mkdir + proof marker creation (save #3 fails).
+	b := batch{RootID: r.RootID, Items: r.Plan.Items}
+	var snapshot []byte
+	count := 0
+	interrupted := errors.New("crash before save 3")
+	err = b.apply(root, false, func() error {
+		count++
+		if count == 3 {
+			return interrupted
+		}
+		var mErr error
+		snapshot, mErr = json.Marshal(b)
+		return mErr
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatalf("expected interrupted at save 3, got %v", err)
+	}
+
+	var firstRetry batch
+	must(t, json.Unmarshal(snapshot, &firstRetry))
+	marker := creatingMarkerName(firstRetry.CreatingToken)
+	if _, err := os.Lstat(filepath.Join(r.Root, marker)); err != nil {
+		t.Fatalf("expected proof marker on disk before recovery: %v", err)
+	}
+
+	// Simulate crash during recovery's save(): marker must remain on disk.
+	saveErr := errors.New("disk full during recovery save")
+	if err := firstRetry.apply(root, false, func() error { return saveErr }); !errors.Is(err, saveErr) {
+		t.Fatalf("expected recovery save error, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(r.Root, marker)); err != nil {
+		t.Fatalf("proof marker was prematurely deleted before durable save: %v", err)
+	}
+
+	// Second retry with healthy save must recover cleanly and remove the marker.
+	var secondRetry batch
+	must(t, json.Unmarshal(snapshot, &secondRetry))
+	must(t, secondRetry.apply(root, false, func() error { return nil }))
+	contents(t, filepath.Join(r.Root, "Documents", "a.txt"), "a.txt")
+	if _, err := os.Lstat(filepath.Join(r.Root, marker)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proof marker was not cleaned up after successful recovery: %v", err)
+	}
+}
+
+func TestHardeningOrphanedProofMarkerIgnoredByPreviewAndSweptOnApply(t *testing.T) {
+	r := fixture(t, "a.txt")
+	orphan := creatingMarkerName("abcdef0123456789abcdef0123456789")
+	orphanPath := filepath.Join(r.Root, orphan)
+	must(t, os.WriteFile(orphanPath, []byte("1:2"), 0o600))
+
+	r.Action = "pick"
+	got := call(t, r)
+	if len(got.Plan.Items) != 1 || got.Plan.Items[0].Source != "a.txt" {
+		t.Fatalf("expected only a.txt in preview, got %+v", got.Plan.Items)
+	}
+	if got.Plan.Skipped != 0 {
+		t.Fatalf("internal proof marker must be ignored without incrementing Skipped, got Skipped=%d", got.Plan.Skipped)
+	}
+
+	r.Action = "run"
+	r.Plan = got.Plan
+	_ = call(t, r)
+	contents(t, filepath.Join(r.Root, "Documents", "a.txt"), "a.txt")
+	if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphaned proof marker was not swept during apply: %v", err)
+	}
 }
 
 func TestHardeningFilesystemAwareNameFoldingPolicy(t *testing.T) {
@@ -719,6 +821,55 @@ func TestHardeningFilesystemAwareNameFoldingPolicy(t *testing.T) {
 		must(t, err)
 		if len(entries) != 1 || entries[0].Name() != "probe.txt" {
 			t.Fatalf("detectNamePolicy mutated root: %v", entries)
+		}
+	})
+
+	t.Run("no_probeable_names_fails_safe_in_preview_and_temp_probes_cleanly", func(t *testing.T) {
+		r := fixture(t, "123", "456")
+		root, err := os.OpenRoot(r.Root)
+		must(t, err)
+		defer root.Close()
+
+		ro := probeNamePolicyReadOnly(root)
+		if ro.caseProbed {
+			t.Fatalf("expected caseProbed=false for digits-only directory, got %+v", ro)
+		}
+		// Read-only detectNamePolicy fails safe to case-insensitive without writing files.
+		if !detectNamePolicy(root).caseInsensitive {
+			t.Fatal("expected conservative caseInsensitive=true when no alphabetic entry exists")
+		}
+		entries, err := os.ReadDir(r.Root)
+		must(t, err)
+		if len(entries) != 2 {
+			t.Fatalf("read-only probe mutated root: %v", entries)
+		}
+
+		// Temp probe on an empty root deterministically probes both dimensions
+		// and leaves zero leftover probe artifacts behind.
+		emptyPath, err := filepath.EvalSymlinks(t.TempDir())
+		must(t, err)
+		emptyRoot, err := os.OpenRoot(emptyPath)
+		must(t, err)
+		defer emptyRoot.Close()
+
+		probed := probeNamePolicyWithTemp(emptyRoot, probeNamePolicyReadOnly(emptyRoot), true, true)
+		if !probed.caseProbed || !probed.normProbed {
+			t.Fatalf("expected temp probe to resolve both dimensions, got %+v", probed)
+		}
+		afterEntries, err := os.ReadDir(emptyPath)
+		must(t, err)
+		if len(afterEntries) != 0 {
+			t.Fatalf("temp probe left artifacts in root: %v", afterEntries)
+		}
+	})
+
+	t.Run("nested_nonexistent_storage_created_via_pinned_root", func(t *testing.T) {
+		r := fixture(t, "a.txt")
+		nestedStorage := filepath.Join(t.TempDir(), "nested", "level2", "storage")
+		pickReq := request{Action: "pick", Root: r.Root, Storage: nestedStorage}
+		got := call(t, pickReq)
+		if got.Plan == nil || len(got.Plan.Items) != 1 {
+			t.Fatalf("expected valid plan with nested storage, got %+v", got)
 		}
 	})
 }
