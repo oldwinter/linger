@@ -1492,11 +1492,13 @@ export class RunLoop {
         execution.removeAbortListener?.();
         await this.#settleRuntimeStatusEvents(execution);
         controller.signal.throwIfAborted();
-        // Persist the yielded native session before deciding whether to
-        // continue, requeue, or terminate on an exhausted retry budget.
-        await this.#commitDurably(() =>
-          this.#state.setRuntimeSession(this.#runtimeSession),
-        );
+        // A fresh Routine resumes its own ephemeral session. The Room may
+        // still have a pending native identity that cannot be checkpointed.
+        if (!execution.freshSession) {
+          await this.#commitDurably(() =>
+            this.#state.setRuntimeSession(this.#runtimeSession),
+          );
+        }
         if (
           this.#isBackgroundOnly(execution) &&
           execution.yieldCount > MAX_BACKGROUND_RUN_YIELDS_PER_ATTEMPT
