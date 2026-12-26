@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
+import dev.oldwinter.lingerx.core.NativePackInstallSource
+import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.ondevice.AcceleratorPreference
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
@@ -42,6 +44,7 @@ import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.TermuxCommandTemplates
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
 import dev.oldwinter.lingerx.ui.components.DownloadPreflightSheet
+import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.OnDeviceHardwareHealthCard
 import dev.oldwinter.lingerx.ui.components.OnDeviceModelCenterCard
@@ -56,6 +59,10 @@ import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 
 /**
  * On-Device Models & Settings screen (Item 717 Phase 1 Track A):
@@ -77,16 +84,46 @@ fun OnDeviceSettingsScreen(
     val state by controller.state.collectAsState()
     val colors = TownTheme.colors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val modeControls = LocalModes.current
     val interfaceMode = interfaceModeOverride
         ?: if (modeControls?.session?.simple == false) InterfaceMode.EXPERT else InterfaceMode.SIMPLE
 
     var deleteTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var cancelDownloadTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
-    var preflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
+    var preflightRequest by remember { mutableStateOf<Pair<OnDeviceModelSpec, Boolean>?>(null) }
     var preflightEval by remember { mutableStateOf<Pair<DownloadPreflightResult, Boolean>?>(null) }
     var preflightLoading by remember { mutableStateOf(false) }
+    var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
+    var externalHighlightModelId by remember { mutableStateOf<String?>(null) }
+    var pendingUpgradeAfterRemove by rememberSaveable { mutableStateOf(false) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
+    fun triggerInferPackUpgrade() {
+        if (packGuidance.needsUpgrade &&
+            state.inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED
+        ) {
+            pendingUpgradeAfterRemove = true
+            controller.removeInferPackBase()
+        } else {
+            controller.installInferPackBase()
+        }
+    }
+
+    LaunchedEffect(state.inferPack.phase, pendingUpgradeAfterRemove) {
+        if (!pendingUpgradeAfterRemove) return@LaunchedEffect
+        when (state.inferPack.phase) {
+            NativePackPhase.NOT_INSTALLED -> {
+                pendingUpgradeAfterRemove = false
+                controller.installInferPackBase()
+            }
+            NativePackPhase.ERROR -> {
+                pendingUpgradeAfterRemove = false
+            }
+            else -> Unit
+        }
+    }
 
     var extUrlDraft by rememberSaveable { mutableStateOf(state.config.localServerUrl) }
     var extModelDraft by rememberSaveable { mutableStateOf(state.config.localServerModel) }
@@ -122,19 +159,22 @@ fun OnDeviceSettingsScreen(
             extModelDraft = state.config.localServerModel
         }
     }
-    LaunchedEffect(preflightTarget, state.hardware, state.config) {
-        val target = preflightTarget
-        if (target == null) {
+    LaunchedEffect(preflightRequest, state.hardware, state.config) {
+        val req = preflightRequest
+        if (req == null) {
             preflightEval = null
             preflightLoading = false
         } else {
+            val (target, explicitOptIn) = req
             preflightLoading = true
             preflightEval = null
-            val res = controller.evaluateDownloadPreflightAsync(target.id)
-            if (preflightTarget?.id == target.id) {
+            val res = withContext(Dispatchers.IO) {
+                controller.evaluateDownloadPreflight(target.id, explicitStorageSaverOptIn = explicitOptIn)
+            }
+            if (preflightRequest?.first?.id == target.id) {
                 preflightEval = res
                 preflightLoading = false
-                if (res == null) preflightTarget = null
+                if (res == null) preflightRequest = null
             }
         }
     }
@@ -168,6 +208,7 @@ fun OnDeviceSettingsScreen(
             state = state,
             interfaceMode = interfaceMode,
             onInstallInferPack = { controller.installInferPackBase() },
+            onUpgradeInferPack = { triggerInferPackUpgrade() },
             onInstallStagedInferPack = { controller.installStagedInferPackBase() },
             onCancelInferPack = { controller.cancelInferPackBaseDownload() },
             onRemoveInferPack = { controller.removeInferPackBase() },
@@ -182,20 +223,39 @@ fun OnDeviceSettingsScreen(
             state = state,
             interfaceMode = interfaceMode,
             onSelectMirror = { mirror -> controller.setDownloadMirror(mirror) },
-            onRequestDownload = { spec -> preflightTarget = spec },
+            onRequestDownload = { spec, explicitOptIn -> preflightRequest = spec to explicitOptIn },
             onRetryWithMirror = { spec, mirror ->
                 controller.setDownloadMirror(mirror)
-                controller.startDownload(spec.id)
+                controller.startDownload(spec.id, explicitStorageSaverOptIn = spec.manualOptInOnly)
             },
             onPauseDownload = { modelId -> controller.cancelDownload(modelId) },
             onCancelDownload = { spec -> cancelDownloadTarget = spec },
-            onLoadModel = { modelId ->
-                controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
-                controller.loadModel(modelId)
+            onLoadModel = { spec ->
+                val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
+                val launchProj = OnDeviceUiProjections.projectLaunchPreflight(
+                    spec = spec,
+                    hardware = state.hardware,
+                    inferPack = state.inferPack,
+                    loadedModelSpec = loadedSpec,
+                    isElasticMoeCurrentlyLoaded = OnDeviceUiProjections.isElasticMoeActive(state),
+                )
+                if (launchProj.requiresConfirmation) {
+                    launchPreflightTarget = spec
+                } else {
+                    controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                    controller.selectModel(spec.id, explicitStorageSaverOptIn = spec.manualOptInOnly)
+                    controller.loadModel(spec.id)
+                }
             },
             onDeleteModel = { spec -> deleteTarget = spec },
             onImportSingleFile = { importFileLauncher.launch(arrayOf("*/*")) },
             onImportBundleFolder = { importFolderLauncher.launch(null) },
+            onUpgradeInferPack = { triggerInferPackUpgrade() },
+            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onInstallStagedInferPack = { controller.installStagedInferPackBase() },
+            onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+            highlightedModelIdExternal = externalHighlightModelId,
+            onClearExternalHighlight = { externalHighlightModelId = null },
         )
 
         // 3. Inference Preferences & Download Guardrails
@@ -689,7 +749,7 @@ fun OnDeviceSettingsScreen(
     }
 
     // Async Pre-Download Preflight Sheet (zero synchronous disk/network I/O on main thread)
-    preflightTarget?.let { target ->
+    preflightRequest?.let { (target, explicitOptIn) ->
         val projection = if (!preflightLoading && preflightEval != null) {
             val (result, isMetered) = preflightEval!!
             OnDeviceUiProjections.projectPreflight(
@@ -698,6 +758,8 @@ fun OnDeviceSettingsScreen(
                 isMeteredNetwork = isMetered,
                 wifiOnlyEnabled = state.config.wifiOnlyDownloads,
                 spec = target,
+                inferPack = state.inferPack,
+                manualOptInConfirmed = !target.manualOptInOnly || explicitOptIn,
             )
         } else {
             null
@@ -706,16 +768,79 @@ fun OnDeviceSettingsScreen(
             spec = target,
             preflight = projection,
             hardwareUfsReadMbPerSec = state.hardware.ufsSequentialReadMbPerSec,
+            inferPack = state.inferPack,
             interfaceMode = interfaceMode,
             onConfirmDownload = {
-                preflightTarget = null
-                controller.startDownload(target.id, allowMeteredOnce = false)
+                preflightRequest = null
+                controller.startDownload(
+                    modelId = target.id,
+                    allowMeteredOnce = false,
+                    explicitStorageSaverOptIn = explicitOptIn,
+                )
             },
             onDownloadMeteredOnce = {
-                preflightTarget = null
-                controller.startDownload(target.id, allowMeteredOnce = true)
+                preflightRequest = null
+                controller.startDownload(
+                    modelId = target.id,
+                    allowMeteredOnce = true,
+                    explicitStorageSaverOptIn = explicitOptIn,
+                )
             },
-            onDismiss = { preflightTarget = null },
+            onUpgradeInferPack = { triggerInferPackUpgrade() },
+            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onInstallStagedInferPack = { controller.installStagedInferPackBase() },
+            onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+            onRunUfsBenchmark = { controller.runUfsReadBenchmark(forceRefresh = true) },
+            onJumpToRecommended = { recommendedId ->
+                preflightRequest = null
+                externalHighlightModelId = recommendedId
+            },
+            onDismiss = { preflightRequest = null },
+        )
+    }
+
+    // Pre-Launch Preflight Sheet (UFS read speed / tight RAM / 8 GB block / v0.2.0 pack check)
+    launchPreflightTarget?.let { target ->
+        val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
+        val elasticLoaded = OnDeviceUiProjections.isElasticMoeActive(state)
+        val launchProj = OnDeviceUiProjections.projectLaunchPreflight(
+            spec = target,
+            hardware = state.hardware,
+            inferPack = state.inferPack,
+            loadedModelSpec = loadedSpec,
+            isElasticMoeCurrentlyLoaded = elasticLoaded,
+        )
+        LaunchPreflightSheet(
+            projection = launchProj,
+            hardwareUfsReadMbPerSec = state.hardware.ufsSequentialReadMbPerSec,
+            inferPack = state.inferPack,
+            interfaceMode = interfaceMode,
+            onContinueLoad = {
+                launchPreflightTarget = null
+                controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                controller.selectModel(target.id, explicitStorageSaverOptIn = target.manualOptInOnly)
+                controller.loadModel(target.id)
+            },
+            onFreeMemory = {
+                if (elasticLoaded) {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { controller.parkExpertMemory(0L) }
+                        controller.refreshHardwareAndDisk()
+                    }
+                } else {
+                    controller.unloadModel()
+                    controller.refreshHardwareAndDisk()
+                }
+            },
+            onChooseLighterModel = { altId ->
+                launchPreflightTarget = null
+                externalHighlightModelId = altId
+            },
+            onUpgradeInferPack = { triggerInferPackUpgrade() },
+            onCancelInferPack = { controller.cancelInferPackBaseDownload() },
+            onInstallStagedInferPack = { controller.installStagedInferPackBase() },
+            onOpenInstallPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+            onDismiss = { launchPreflightTarget = null },
         )
     }
 

@@ -1,23 +1,31 @@
 package dev.oldwinter.lingerx.ui.components
 
+import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
 import dev.oldwinter.lingerx.core.InterfaceMode
+import dev.oldwinter.lingerx.core.NATIVE_PACK_MIN_PAGE_ALIGN_BYTES
+import dev.oldwinter.lingerx.core.NativePackInstallSource
 import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.ondevice.DeviceHardwareProfile
 import dev.oldwinter.lingerx.ondevice.DownloadPhase
 import dev.oldwinter.lingerx.ondevice.DownloadPreflightResult
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
+import dev.oldwinter.lingerx.ondevice.ExpertMemoryParkResult
 import dev.oldwinter.lingerx.ondevice.HudSamplePhase
 import dev.oldwinter.lingerx.ondevice.LiveInferenceHudSample
 import dev.oldwinter.lingerx.ondevice.LocalChatSession
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
 import dev.oldwinter.lingerx.ondevice.LocalImageAttachment
 import dev.oldwinter.lingerx.ondevice.LocalInferenceMetrics
+import dev.oldwinter.lingerx.ondevice.ModelArtifactFormat
+import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
+import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ondevice.ThinkingEffort
+import dev.oldwinter.lingerx.ondevice.UfsReadSpeedTier
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -25,17 +33,24 @@ import kotlin.math.roundToInt
 /**
  * Pure JVM-testable UI projections and Simple-mode jargon guardrails for
  * Android On-Device Model Center, Hardware Health Card, Live Performance HUD,
- * and Thinking / VLM Composer controls.
+ * Engine Pack upgrade guidance, and Thinking / VLM Composer controls.
  */
 object OnDeviceUiProjections {
 
     /**
-     * Technical engine jargon strictly banned from `InterfaceMode.SIMPLE` copy
-     * across Hardware Card, Model Center, Live HUD, and Composer surfaces.
+     * Technical engine & developer jargon strictly banned from `InterfaceMode.SIMPLE` copy
+     * across Hardware Card, Model Center, Preflight Sheets, Live HUD, and Composer surfaces.
      */
     val FORBIDDEN_SIMPLE_JARGON: List<Regex> = listOf(
         Regex("""\bGGUF\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bMoE\b""", RegexOption.IGNORE_CASE),
+        Regex("""Flash-MoE""", RegexOption.IGNORE_CASE),
+        Regex("""\bRAM\b"""),
+        Regex("""\bSlab\b""", RegexOption.IGNORE_CASE),
         Regex("""\bQ4_K_M\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bIQ4_NL\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bQ3_K(_XL)?\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bI?Q2(_[A-Z0-9]+)?\b""", RegexOption.IGNORE_CASE),
         Regex("""\bQ4_0\b""", RegexOption.IGNORE_CASE),
         Regex("""\bQ8_0\b""", RegexOption.IGNORE_CASE),
         Regex("""\bKV\s*Cache\b""", RegexOption.IGNORE_CASE),
@@ -52,16 +67,25 @@ object OnDeviceUiProjections {
         Regex("""\bMTP\b""", RegexOption.IGNORE_CASE),
         Regex("""\bUFS\b""", RegexOption.IGNORE_CASE),
         Regex("""\bSplit\s*APK\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bAPK\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bELF\b"""),
         Regex("""\bmmproj\b""", RegexOption.IGNORE_CASE),
         Regex("""\bPrefill\b""", RegexOption.IGNORE_CASE),
         Regex("""\bDecode\b""", RegexOption.IGNORE_CASE),
         Regex("""MB/s""", RegexOption.IGNORE_CASE),
+        Regex("""GB/s""", RegexOption.IGNORE_CASE),
+        Regex("""\bMB\b"""),
+        Regex("""\bms\b"""),
+        Regex("""\bgit\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bworktree\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdaemon\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bproject\b""", RegexOption.IGNORE_CASE),
     )
 
     fun findForbiddenSimpleJargon(text: String): List<String> =
         FORBIDDEN_SIMPLE_JARGON.mapNotNull { pattern -> pattern.find(text)?.value }
 
-    // --- Module 1: Hardware Health Card ---
+    // --- Module 1: Hardware Health Card & Engine Pack v0.1.0 -> v0.2.0 Guidance ---
 
     enum class HardwareHealthTier {
         FLAGSHIP,
@@ -74,7 +98,16 @@ object OnDeviceUiProjections {
         UNTESTED,
         FAST_UFS4,
         GOOD_UFS3,
-        MODERATE,
+        MODERATE;
+
+        companion object {
+            fun fromB4Tier(tier: UfsReadSpeedTier): UfsSpeedTier = when (tier) {
+                UfsReadSpeedTier.UNTESTED -> UNTESTED
+                UfsReadSpeedTier.FAST_UFS4 -> FAST_UFS4
+                UfsReadSpeedTier.GOOD_UFS3 -> GOOD_UFS3
+                UfsReadSpeedTier.SLOW_UFS2 -> MODERATE
+            }
+        }
     }
 
     enum class ThermalHealthTone {
@@ -82,6 +115,28 @@ object OnDeviceUiProjections {
         WARM,
         THROTTLED,
     }
+
+    enum class InferPackUpgradeStatus {
+        UP_TO_DATE,
+        UPGRADE_AVAILABLE,
+        NOT_INSTALLED,
+        IN_PROGRESS,
+        ACTION_REQUIRED,
+        ERROR,
+        UNSUPPORTED,
+    }
+
+    data class InferPackGuidanceProjection(
+        val status: InferPackUpgradeStatus,
+        val installedEngineVersion: String,
+        val targetEngineVersion: String,
+        val splitName: String,
+        val needsUpgrade: Boolean,
+        val needsInstallOrUpgradeForPhase2Moe: Boolean,
+        val pageAlignKb: Int,
+        val signatureVerified: Boolean,
+        val canReplaceSplitInPlace: Boolean,
+    )
 
     data class HardwareHealthProjection(
         val tier: HardwareHealthTier,
@@ -98,8 +153,84 @@ object OnDeviceUiProjections {
         val vulkanSafeFallbackNotice: Boolean,
         val apiBelowMinNotice: Boolean,
         val showInferPackCtaInSimple: Boolean,
+        val showInferPackUpgradeInSimple: Boolean,
         val inferPackReady: Boolean,
+        val inferPackGuidance: InferPackGuidanceProjection,
     )
+
+    /**
+     * Compares dotted semantic versions (e.g. `"0.1.0"` vs `"0.2.0"`), stripping any leading `v`.
+     */
+    fun compareSemver(a: String, b: String): Int {
+        fun parse(raw: String): List<Int> =
+            raw.trim()
+                .removePrefix("v")
+                .removePrefix("V")
+                .substringBefore('-')
+                .substringBefore('+')
+                .split('.')
+                .map { it.toIntOrNull() ?: 0 }
+
+        val pa = parse(a)
+        val pb = parse(b)
+        val len = maxOf(pa.size, pb.size)
+        for (i in 0 until len) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+
+    fun projectInferPackGuidance(
+        hardware: DeviceHardwareProfile,
+        inferPack: NativePackUiState,
+        targetEngineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+    ): InferPackGuidanceProjection {
+        val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
+            (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
+        val installedVer = inferPack.engineVersion.trim().removePrefix("v").removePrefix("V")
+        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+
+        val status = when {
+            apiBelowMin || inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
+                InferPackUpgradeStatus.UNSUPPORTED
+            inferPack.isBusy ->
+                InferPackUpgradeStatus.IN_PROGRESS
+            inferPack.phase == NativePackPhase.PERMISSION_REQUIRED ||
+                inferPack.phase == NativePackPhase.READY_TO_INSTALL ->
+                InferPackUpgradeStatus.ACTION_REQUIRED
+            inferPack.phase == NativePackPhase.ERROR ->
+                InferPackUpgradeStatus.ERROR
+            inferPack.isReady -> {
+                val effectiveInstalled = installedVer.ifBlank { "0.1.0" }
+                if (compareSemver(effectiveInstalled, targetVer) < 0) {
+                    InferPackUpgradeStatus.UPGRADE_AVAILABLE
+                } else {
+                    InferPackUpgradeStatus.UP_TO_DATE
+                }
+            }
+            else -> InferPackUpgradeStatus.NOT_INSTALLED
+        }
+
+        val needsUpgrade = status == InferPackUpgradeStatus.UPGRADE_AVAILABLE
+        val needsForMoe = status == InferPackUpgradeStatus.UPGRADE_AVAILABLE ||
+            status == InferPackUpgradeStatus.NOT_INSTALLED ||
+            status == InferPackUpgradeStatus.ACTION_REQUIRED ||
+            status == InferPackUpgradeStatus.ERROR
+
+        return InferPackGuidanceProjection(
+            status = status,
+            installedEngineVersion = if (inferPack.isReady) installedVer.ifBlank { "0.1.0" } else "",
+            targetEngineVersion = targetVer,
+            splitName = inferPack.splitName,
+            needsUpgrade = needsUpgrade,
+            needsInstallOrUpgradeForPhase2Moe = needsForMoe,
+            pageAlignKb = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES / 1024,
+            signatureVerified = inferPack.isReady && !inferPack.installedSha256.isNullOrBlank(),
+            canReplaceSplitInPlace = inferPack.installSource == NativePackInstallSource.SPLIT_INSTALLED,
+        )
+    }
 
     fun projectHardwareHealth(
         hardware: DeviceHardwareProfile,
@@ -151,12 +282,7 @@ object OnDeviceUiProjections {
             if (hardware.hexagonHtpGeneration.isNotBlank()) add("HTP ${hardware.hexagonHtpGeneration}")
         }
 
-        val ufsTier = when {
-            hardware.ufsSequentialReadMbPerSec <= 0.0 -> UfsSpeedTier.UNTESTED
-            hardware.ufsSequentialReadMbPerSec >= 2500.0 -> UfsSpeedTier.FAST_UFS4
-            hardware.ufsSequentialReadMbPerSec >= 1200.0 -> UfsSpeedTier.GOOD_UFS3
-            else -> UfsSpeedTier.MODERATE
-        }
+        val ufsTier = UfsSpeedTier.fromB4Tier(hardware.ufsReadSpeedTier)
 
         val thermalTone = when (hardware.thermalStatus.lowercase(Locale.US)) {
             "serious", "critical" -> ThermalHealthTone.THROTTLED
@@ -166,12 +292,16 @@ object OnDeviceUiProjections {
 
         val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
-        val inferPackReady = inferPack.isReady
+        val inferPackGuidance = projectInferPackGuidance(hardware, inferPack)
+        val inferPackReady = inferPack.isReady && !inferPackGuidance.needsUpgrade
         val showSimpleCta = !apiBelowMin &&
             hardware.supportsFastGgmlEngine &&
-            !inferPackReady &&
+            !inferPack.isReady &&
             inferPack.phase != NativePackPhase.COMING_SOON &&
             inferPack.phase != NativePackPhase.UNSUPPORTED_DEVICE
+        val showSimpleUpgrade = !apiBelowMin &&
+            hardware.supportsFastGgmlEngine &&
+            inferPackGuidance.needsUpgrade
 
         return HardwareHealthProjection(
             tier = tier,
@@ -188,11 +318,13 @@ object OnDeviceUiProjections {
             vulkanSafeFallbackNotice = hardware.vulkanBlacklisted,
             apiBelowMinNotice = apiBelowMin,
             showInferPackCtaInSimple = showSimpleCta,
+            showInferPackUpgradeInSimple = showSimpleUpgrade,
             inferPackReady = inferPackReady,
+            inferPackGuidance = inferPackGuidance,
         )
     }
 
-    // --- Module 2: Model Center Catalog, Fluency, Honesty & Downloads ---
+    // --- Module 2: Model Center Catalog, Fluency, Honesty, Q3_K Opt-In & Preflight ---
 
     enum class ModelScenarioGroup {
         FAST_LIGHT,
@@ -220,6 +352,8 @@ object OnDeviceUiProjections {
 
     enum class FidelityBadgeKind {
         HIGH_FIDELITY_PICK,
+        DAILY_FLAGSHIP_PICK,
+        FLAGSHIP_MOE_Q4,
         MULTIMODAL_PICK,
         ULTRA_Q4_PREVIEW,
         IMPORTED_LOCAL,
@@ -252,6 +386,22 @@ object OnDeviceUiProjections {
         val recommendedFreeStorageGb: Int,
         val show12GbElasticStreamingNotice: Boolean,
         val blockOnLowRam8Gb: Boolean,
+        val isPhase2MoeFlagship: Boolean = false,
+        val storageSaverVariant: OnDeviceModelSpec? = null,
+        val recommendedAlternativeModelId: String? = null,
+        val requiredArtifactCount: Int = 1,
+        val optionalArtifactCount: Int = 0,
+    )
+
+    data class Q3kOptInProjection(
+        val variantSpec: OnDeviceModelSpec,
+        val parentSpecId: String,
+        val storageSummaryGb: String,
+        val savingsApproxGb: String,
+        val blockedByDeviceRam: Boolean,
+        val blockedByForbiddenQuant: Boolean,
+        val confirmedByUser: Boolean,
+        val canProceed: Boolean,
     )
 
     data class DownloadProgressProjection(
@@ -269,6 +419,7 @@ object OnDeviceUiProjections {
         val requiredFreeBytes: Long,
         val availableFreeBytes: Long,
         val ufsTier: UfsSpeedTier,
+        val b4UfsTier: UfsReadSpeedTier,
         val ufsAdvisory: String?,
         val isMeteredNetwork: Boolean,
         val wifiOnlyEnabled: Boolean,
@@ -279,32 +430,66 @@ object OnDeviceUiProjections {
         val thermalStatus: String,
         val canOverrideMeteredOnce: Boolean,
         val isTooLargeForRam: Boolean,
+        val ramOk: Boolean,
         val estimatedRamMb: Int,
         val deviceTotalRamBytes: Long,
+        val recommendedAlternativeModelId: String?,
+        val requires40GbNotice: Boolean,
+        val show12GbElasticStreamingNotice: Boolean,
+        val isManualOptInVariant: Boolean,
+        val manualOptInConfirmed: Boolean,
+        val inferPackGuidance: InferPackGuidanceProjection?,
         val allowed: Boolean,
         val blockReason: String?,
     )
 
+    data class LaunchPreflightProjection(
+        val spec: OnDeviceModelSpec,
+        val allowed: Boolean,
+        val requiresConfirmation: Boolean,
+        val blockedByLowRam8Gb: Boolean,
+        val blockedByForbiddenQuant: Boolean,
+        val ufsTier: UfsReadSpeedTier,
+        val ufsWarning: Boolean,
+        val tightMemoryWarning: Boolean,
+        val availableRamMb: Long,
+        val estimatedRamMb: Int,
+        val inferPackGuidance: InferPackGuidanceProjection?,
+        val needsInferPackUpgrade: Boolean,
+        val canFreeMemoryAction: Boolean,
+        val isElasticMoeCurrentlyLoaded: Boolean,
+        val recommendedAlternativeModelId: String?,
+    )
+
     /**
-     * Strips quantization and artifact suffixes (e.g. `Q4_K_M`, `Q4`, `GGUF`, `+ mmproj`)
+     * Strips quantization and artifact suffixes (e.g. `Q4_K_M`, `Q3_K`, `Q4`, `GGUF`, `+ mmproj`, `MoE`)
      * so `InterfaceMode.SIMPLE` model cards remain 100% free of engine jargon.
      */
     fun sanitizeSimpleModelName(rawName: String): String {
         val cleaned = rawName
-            .replace(Regex("""\bQ[0-9]+(_K_[MSL]|_[0-9]+)?\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\b(UD-)?I?Q[0-9]+(_[A-Z0-9]+)*\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\bGGUF\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\+\s*mmproj""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\bMoE\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\(\s*\)"""), "")
             .replace(Regex("""\s+"""), " ")
             .trim()
         return cleaned.ifBlank { rawName.trim() }
     }
 
+    fun isQwen435bSpec(spec: OnDeviceModelSpec): Boolean =
+        spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID ||
+            spec.modelFamilyHint.equals("qwen4", ignoreCase = true)
+
+    fun isPhase2MoeFlagshipSpec(spec: OnDeviceModelSpec): Boolean =
+        spec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID || isQwen435bSpec(spec)
+
     fun classifyScenario(spec: OnDeviceModelSpec): ModelScenarioGroup = when {
-        spec.id == "qwen4-35b-a3b-q4" || spec.modelFamilyHint == "qwen4" -> ModelScenarioGroup.ULTRA_35B
+        isQwen435bSpec(spec) -> ModelScenarioGroup.ULTRA_35B
         spec.supportsVision -> ModelScenarioGroup.VISION_OCR
-        spec.id == "minicpm5-15b-a2.5b-q4" ||
-            spec.id == "spark-x2.6-4b-q4km" ||
+        spec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.SPARK_X2_6_4B_ID ||
             spec.id == "qwen3-4b-instruct-2507" ||
             spec.id == "gemma-4-e4b" -> ModelScenarioGroup.FLAGSHIP_REASONING
         else -> ModelScenarioGroup.FAST_LIGHT
@@ -313,10 +498,10 @@ object OnDeviceUiProjections {
     /**
      * Evaluates 5-tier fluency based on real device RAM, UFS speed, and model footprint.
      * Enforces honest Q4-first expectations for 35B MoE:
-     * - < 10.5 GB (8 GB class): `TOO_LARGE` (guide user to Spark-X2.6-4B Q4)
-     * - 10.5..14.5 GB (12 GB class): `SLOW` with explicit 12 GB elastic streaming window advisory
-     *   (and never silently degrades to Q2)
-     * - >= 14.5 GB (16 GB+ flagship): `SMOOTH` (fast UFS) or `USABLE` (moderate/untested UFS)
+     * - < 10.5 GB (8 GB class): `TOO_LARGE` (gentle hardware gate + jump to Spark-X2.6-4B)
+     * - 10.5..14.5 GB (12 GB class): `SLOW` with explicit >=40 GB & 12 GB elastic streaming window advisory
+     *   (never silently degrades to Q2 or unconfirmed Q3_K)
+     * - >= 14.5 GB (16 GB+ flagship): `SMOOTH` (fast UFS4) or `USABLE` (moderate/untested UFS)
      */
     fun evaluateFluency(
         spec: OnDeviceModelSpec,
@@ -326,23 +511,23 @@ object OnDeviceUiProjections {
         val isUnknownRam = totalRamGb <= 0.1
         if (isUnknownRam) {
             return when {
-                spec.id == "qwen4-35b-a3b-q4" -> FluencyTier.SLOW
+                isQwen435bSpec(spec) -> FluencyTier.SLOW
                 spec.estimatedRamMb <= 2600 -> FluencyTier.SILKY
                 spec.estimatedRamMb <= 4500 -> FluencyTier.SMOOTH
                 else -> FluencyTier.USABLE
             }
         }
 
-        if (spec.id == "qwen4-35b-a3b-q4") {
+        if (isQwen435bSpec(spec)) {
             return when {
-                totalRamGb < 10.5 -> FluencyTier.TOO_LARGE
+                hardware.isLowRam8GbClass -> FluencyTier.TOO_LARGE
                 totalRamGb < 14.5 -> FluencyTier.SLOW
-                hardware.ufsSequentialReadMbPerSec >= 2500.0 -> FluencyTier.SMOOTH
+                hardware.ufsReadSpeedTier == UfsReadSpeedTier.FAST_UFS4 -> FluencyTier.SMOOTH
                 else -> FluencyTier.USABLE
             }
         }
 
-        if (spec.id == "minicpm5-15b-a2.5b-q4") {
+        if (spec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID) {
             return when {
                 totalRamGb < 7.5 -> FluencyTier.TOO_LARGE
                 totalRamGb < 10.5 -> FluencyTier.SLOW
@@ -367,13 +552,16 @@ object OnDeviceUiProjections {
     fun projectModelCard(
         spec: OnDeviceModelSpec,
         hardware: DeviceHardwareProfile,
+        allModels: List<OnDeviceModelSpec> = OnDeviceModelCatalog.curatedModels,
     ): ModelCardProjection {
         val scenario = classifyScenario(spec)
         val fluency = evaluateFluency(spec, hardware)
         val fits = fluency != FluencyTier.TOO_LARGE
-        val is35b = spec.id == "qwen4-35b-a3b-q4"
+        val is35b = isQwen435bSpec(spec)
+        val isMiniCpm5 = spec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
+        val isPhase2Moe = isPhase2MoeFlagshipSpec(spec)
         val is12GbClass = hardware.totalRamBytes in DeviceHardwareProfile.TEN_POINT_FIVE_GB until DeviceHardwareProfile.FOURTEEN_POINT_FIVE_GB
-        val isLowRam8Gb = hardware.totalRamBytes in 1L until DeviceHardwareProfile.TEN_POINT_FIVE_GB
+        val isLowRam8Gb = hardware.isLowRam8GbClass
 
         val isPrimary = spec.id in PRIMARY_RECOMMENDED_IDS || spec.isImported
         val isSecondary = !isPrimary && !spec.comingSoon
@@ -381,17 +569,20 @@ object OnDeviceUiProjections {
         val fidelity = when {
             spec.isImported -> FidelityBadgeKind.IMPORTED_LOCAL
             spec.supportsVision -> FidelityBadgeKind.MULTIMODAL_PICK
-            is35b || spec.id == "minicpm5-15b-a2.5b-q4" -> FidelityBadgeKind.ULTRA_Q4_PREVIEW
-            spec.id == "spark-x2.6-4b-q4km" || spec.id == "qwen3-4b-instruct-2507" ->
+            spec.comingSoon -> FidelityBadgeKind.ULTRA_Q4_PREVIEW
+            isMiniCpm5 && hardware.isHighMemoryTier -> FidelityBadgeKind.DAILY_FLAGSHIP_PICK
+            is35b || isMiniCpm5 -> FidelityBadgeKind.FLAGSHIP_MOE_Q4
+            spec.id == OnDeviceModelCatalog.SPARK_X2_6_4B_ID || spec.id == "qwen3-4b-instruct-2507" ->
                 FidelityBadgeKind.HIGH_FIDELITY_PICK
             else -> FidelityBadgeKind.STANDARD_OPTION
         }
 
         val (arch, params) = when (spec.id) {
-            "spark-x2.6-4b-q4km" -> "spark2_5" to "4B dense"
+            OnDeviceModelCatalog.SPARK_X2_6_4B_ID -> "spark2_5" to "4B dense"
             "minicpm-v-4.7-1b-q4km" -> "MiniCPM-V" to "1B + Vision"
-            "minicpm5-15b-a2.5b-q4" -> "MoE" to "15B / 2.5B active"
-            "qwen4-35b-a3b-q4" -> "MoE + Engram" to "35B / 3B active"
+            OnDeviceModelCatalog.MINICPM5_15B_Q4_ID -> "MoE single GGUF" to "15B / 2.5B active"
+            OnDeviceModelCatalog.QWEN4_35B_Q4_ID -> "MoE 2-split" to "35B / 3B active"
+            OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID -> "MoE 2-split opt-in" to "35B / 3B active"
             "qwen3-4b-instruct-2507" -> "Qwen3" to "4B dense"
             "qwen3-1.7b" -> "Qwen3" to "1.7B dense"
             "qwen3-0.6b" -> "Qwen3" to "0.6B dense"
@@ -406,19 +597,42 @@ object OnDeviceUiProjections {
             OnDeviceEngineFamily.AUTO -> "Auto"
         }
 
-        // Honest ~33-36 GB full Q4 bundle footprint + >=40 GB storage requirement for Qwen4-35B-A3B Q4.
-        val expectedGbText = if (is35b) {
-            "~33–36 GB"
-        } else {
-            val gb = spec.expectedSizeBytes.toDouble() / BYTES_PER_GIB
-            if (gb >= 1.0) String.format(Locale.US, "%.1f GB", gb)
-            else String.format(Locale.US, "%.0f MB", spec.expectedSizeBytes.toDouble() / (1024.0 * 1024.0))
+        val expectedGbText = when (spec.id) {
+            OnDeviceModelCatalog.QWEN4_35B_Q4_ID -> "~35.2 GB"
+            OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID -> "~30.9 GB"
+            OnDeviceModelCatalog.MINICPM5_15B_Q4_ID -> "~9.1 GB"
+            else -> {
+                val gb = spec.expectedSizeBytes.toDouble() / BYTES_PER_GIB
+                if (gb >= 1.0) String.format(Locale.US, "%.1f GB", gb)
+                else String.format(Locale.US, "%.0f MB", spec.expectedSizeBytes.toDouble() / (1024.0 * 1024.0))
+            }
         }
-        val recommendedFreeGb = if (is35b) {
+        val recommendedFreeGb = if (spec.minRequiredFreeStorageBytes >= OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES || is35b) {
             40
         } else {
             ((spec.expectedSizeBytes * 2L) / BYTES_PER_GIB.toLong()).toInt().coerceAtLeast(2)
         }
+
+        val storageSaver = if (!spec.manualOptInOnly && !isLowRam8Gb) {
+            allModels.firstOrNull { candidate ->
+                candidate.manualOptInOnly &&
+                    candidate.storageSaverVariantOf == spec.id &&
+                    !OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(candidate.quantization) &&
+                    !OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(candidate.fileName)
+            }
+        } else {
+            null
+        }
+
+        val recommendedAlt = when {
+            is35b && isLowRam8Gb -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
+            is35b && is12GbClass -> OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
+            else -> null
+        }
+
+        val resolved = spec.resolvedArtifacts()
+        val reqCount = resolved.count { !it.optional }
+        val optCount = resolved.count { it.optional }
 
         return ModelCardProjection(
             spec = spec,
@@ -436,7 +650,72 @@ object OnDeviceUiProjections {
             recommendedFreeStorageGb = recommendedFreeGb,
             show12GbElasticStreamingNotice = is35b && is12GbClass,
             blockOnLowRam8Gb = is35b && isLowRam8Gb,
+            isPhase2MoeFlagship = isPhase2Moe,
+            storageSaverVariant = storageSaver,
+            recommendedAlternativeModelId = recommendedAlt,
+            requiredArtifactCount = reqCount,
+            optionalArtifactCount = optCount,
         )
+    }
+
+    /**
+     * Projects the folded manual opt-in `Qwen4-35B-A3B Q3_K` storage-saver state.
+     * Enforces:
+     * - Explicit user checkbox confirmation (`confirmedByUser`) before download/select
+     * - Hardware block on 8 GB devices
+     * - Zero forbidden `Q2`/`IQ2` quantization allowance
+     */
+    fun projectQ3kManualOptIn(
+        variantSpec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        confirmedByUser: Boolean,
+    ): Q3kOptInProjection {
+        val forbidden = !variantSpec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(variantSpec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(variantSpec.fileName)
+            )
+        val ramBlocked = hardware.isLowRam8GbClass
+        val summaryGb = when (variantSpec.id) {
+            OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID -> "~30.9 GB"
+            else -> String.format(Locale.US, "~%.1f GB", variantSpec.expectedSizeBytes.toDouble() / 1_000_000_000.0)
+        }
+        return Q3kOptInProjection(
+            variantSpec = variantSpec,
+            parentSpecId = variantSpec.storageSaverVariantOf,
+            storageSummaryGb = summaryGb,
+            savingsApproxGb = "~4.3 GB",
+            blockedByDeviceRam = ramBlocked,
+            blockedByForbiddenQuant = forbidden,
+            confirmedByUser = confirmedByUser,
+            canProceed = confirmedByUser && !ramBlocked && !forbidden,
+        )
+    }
+
+    /**
+     * Resolves a user download/selection request strictly honoring B4's Q4-first & manual-opt-in
+     * policy: never silently downgrades to Q2, and never resolves a `manualOptInOnly` Q3_K variant
+     * unless [explicitOptInConfirmed] is true.
+     */
+    fun resolveDownloadRequestSpec(
+        requestedModelId: String,
+        explicitOptInConfirmed: Boolean,
+        imported: List<OnDeviceModelSpec> = emptyList(),
+    ): OnDeviceModelSpec? {
+        if (OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(requestedModelId)) return null
+        val direct = OnDeviceModelCatalog.findById(requestedModelId, imported)
+        if (direct != null && direct.manualOptInOnly && !explicitOptInConfirmed) {
+            return null
+        }
+        val resolved = OnDeviceModelCatalog.resolveRequestedVariant(
+            requestedModelId = requestedModelId,
+            explicitQ3StorageSaverOptIn = explicitOptInConfirmed && requestedModelId == OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+            imported = imported,
+        ) ?: return null
+        if (resolved.manualOptInOnly && !explicitOptInConfirmed) return null
+        if (!resolved.isImported && OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(resolved.quantization)) {
+            return null
+        }
+        return resolved
     }
 
     fun filterAndGroupModels(
@@ -446,7 +725,10 @@ object OnDeviceUiProjections {
         showSecondaryInSimple: Boolean,
         interfaceMode: InterfaceMode,
     ): List<Pair<ModelScenarioGroup, List<ModelCardProjection>>> {
-        val projected = models.map { projectModelCard(it, hardware) }
+        // Fold manualOptInOnly storage-saver variants (e.g. Qwen4-35B-A3B Q3_K) inside their
+        // parent flagship card's "More versions" drawer rather than listing them as top-level cards.
+        val topLevelModels = models.filterNot { it.manualOptInOnly && it.storageSaverVariantOf.isNotBlank() }
+        val projected = topLevelModels.map { projectModelCard(it, hardware, models) }
         val filtered = projected.filter { card ->
             val passesFilter = when (filter) {
                 ModelCatalogFilter.FITS_PHONE -> card.fitsThisPhone
@@ -464,9 +746,9 @@ object OnDeviceUiProjections {
 
         val scenarioOrder = listOf(
             ModelScenarioGroup.FLAGSHIP_REASONING,
+            ModelScenarioGroup.ULTRA_35B,
             ModelScenarioGroup.VISION_OCR,
             ModelScenarioGroup.FAST_LIGHT,
-            ModelScenarioGroup.ULTRA_35B,
         )
         return scenarioOrder.mapNotNull { group ->
             val items = filtered
@@ -485,7 +767,8 @@ object OnDeviceUiProjections {
         hardware: DeviceHardwareProfile,
         filter: ModelCatalogFilter,
     ): Int = models
-        .map { projectModelCard(it, hardware) }
+        .filterNot { it.manualOptInOnly && it.storageSaverVariantOf.isNotBlank() }
+        .map { projectModelCard(it, hardware, models) }
         .count { card ->
             card.isSecondaryVariant && when (filter) {
                 ModelCatalogFilter.FITS_PHONE -> card.fitsThisPhone
@@ -536,6 +819,8 @@ object OnDeviceUiProjections {
         isMeteredNetwork: Boolean,
         wifiOnlyEnabled: Boolean,
         spec: OnDeviceModelSpec? = null,
+        inferPack: NativePackUiState? = null,
+        manualOptInConfirmed: Boolean = true,
     ): PreflightCheckProjection {
         val storageOk = result.storageOk && (
             result.availableFreeBytes == Long.MAX_VALUE ||
@@ -545,19 +830,44 @@ object OnDeviceUiProjections {
         val wifiBlocked = result.wifiBlocked || (wifiOnlyEnabled && isMeteredNetwork)
         val batteryOk = result.batteryOk
         val thermalOk = result.thermalOk
-        val canOverrideMeteredOnce = wifiBlocked && storageOk && batteryOk && thermalOk && (spec?.comingSoon != true)
-        val isTooLarge = spec != null && evaluateFluency(spec, hardware) == FluencyTier.TOO_LARGE
-        val ufsTier = when {
-            hardware.ufsSequentialReadMbPerSec <= 0.0 -> UfsSpeedTier.UNTESTED
-            hardware.ufsSequentialReadMbPerSec >= 2500.0 -> UfsSpeedTier.FAST_UFS4
-            hardware.ufsSequentialReadMbPerSec >= 1200.0 -> UfsSpeedTier.GOOD_UFS3
-            else -> UfsSpeedTier.MODERATE
+        val ramOk = result.ramOk
+        val isManualOptIn = spec?.manualOptInOnly == true
+        val optInOk = !isManualOptIn || manualOptInConfirmed
+        val canOverrideMeteredOnce = wifiBlocked &&
+            storageOk &&
+            batteryOk &&
+            thermalOk &&
+            ramOk &&
+            optInOk &&
+            (spec?.comingSoon != true)
+        val isTooLarge = !ramOk || (spec != null && evaluateFluency(spec, hardware) == FluencyTier.TOO_LARGE)
+        val b4UfsTier = if (result.ufsTier != UfsReadSpeedTier.UNTESTED || hardware.ufsSequentialReadMbPerSec <= 0.0) {
+            result.ufsTier
+        } else {
+            hardware.ufsReadSpeedTier
         }
+        val ufsTier = UfsSpeedTier.fromB4Tier(b4UfsTier)
+        val is35b = spec != null && isQwen435bSpec(spec)
+        val is12GbClass = hardware.totalRamBytes in DeviceHardwareProfile.TEN_POINT_FIVE_GB until DeviceHardwareProfile.FOURTEEN_POINT_FIVE_GB
+        val requires40Gb = (spec?.minRequiredFreeStorageBytes ?: 0L) >= OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES ||
+            is35b
+        val packGuidance = if (inferPack != null && spec?.engineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
+            projectInferPackGuidance(hardware, inferPack)
+        } else {
+            null
+        }
+        val recAlt = result.recommendedAlternativeModelId ?: when {
+            is35b && hardware.isLowRam8GbClass -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
+            is35b && is12GbClass -> OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
+            else -> null
+        }
+
         return PreflightCheckProjection(
             storageOk = storageOk,
             requiredFreeBytes = result.requiredFreeBytes,
             availableFreeBytes = result.availableFreeBytes,
             ufsTier = ufsTier,
+            b4UfsTier = b4UfsTier,
             ufsAdvisory = result.ufsAdvisory,
             isMeteredNetwork = isMeteredNetwork,
             wifiOnlyEnabled = wifiOnlyEnabled,
@@ -568,10 +878,77 @@ object OnDeviceUiProjections {
             thermalStatus = hardware.thermalStatus,
             canOverrideMeteredOnce = canOverrideMeteredOnce,
             isTooLargeForRam = isTooLarge,
+            ramOk = ramOk,
             estimatedRamMb = spec?.estimatedRamMb ?: 0,
             deviceTotalRamBytes = hardware.totalRamBytes,
-            allowed = result.allowed,
+            recommendedAlternativeModelId = recAlt,
+            requires40GbNotice = requires40Gb,
+            show12GbElasticStreamingNotice = is35b && is12GbClass,
+            isManualOptInVariant = isManualOptIn,
+            manualOptInConfirmed = optInOk,
+            inferPackGuidance = packGuidance,
+            allowed = result.allowed && optInOk,
             blockReason = result.blockReason,
+        )
+    }
+
+    /**
+     * Evaluates pre-launch guardrails before loading a downloaded model into memory, mirroring B4
+     * `evaluateLaunchPreflight` (8 GB 35B block, Q2 quant block, UFS read speed tier) plus tight
+     * available-RAM and `infer_pack_base_arm64` v0.2.0 readiness checks.
+     */
+    fun projectLaunchPreflight(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        inferPack: NativePackUiState,
+        loadedModelSpec: OnDeviceModelSpec? = null,
+        isElasticMoeCurrentlyLoaded: Boolean = false,
+    ): LaunchPreflightProjection {
+        val is35b = isQwen435bSpec(spec)
+        val blockedBy8Gb = is35b && hardware.isLowRam8GbClass
+        val blockedByQ2 = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsWarning = spec.requiresFastUfs && ufsTier != UfsReadSpeedTier.FAST_UFS4
+        val availRamMb = hardware.availableRamMb
+        val tightRamWarning = hardware.lowMemory || (
+            hardware.availableRamBytes > 0L &&
+                spec.estimatedRamMb > 0 &&
+                availRamMb < (spec.estimatedRamMb * 0.85).toLong()
+            )
+        val packGuidance = if (spec.engineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
+            projectInferPackGuidance(hardware, inferPack)
+        } else {
+            null
+        }
+        val needsPackUpgrade = packGuidance?.needsInstallOrUpgradeForPhase2Moe == true &&
+            isPhase2MoeFlagshipSpec(spec)
+        val allowed = !blockedBy8Gb && !blockedByQ2
+        val recAlt = when {
+            blockedBy8Gb -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
+            is35b -> OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
+            spec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
+            else -> null
+        }
+
+        return LaunchPreflightProjection(
+            spec = spec,
+            allowed = allowed,
+            requiresConfirmation = !allowed || ufsWarning || tightRamWarning || needsPackUpgrade,
+            blockedByLowRam8Gb = blockedBy8Gb,
+            blockedByForbiddenQuant = blockedByQ2,
+            ufsTier = ufsTier,
+            ufsWarning = ufsWarning,
+            tightMemoryWarning = tightRamWarning,
+            availableRamMb = availRamMb,
+            estimatedRamMb = spec.estimatedRamMb,
+            inferPackGuidance = packGuidance,
+            needsInferPackUpgrade = needsPackUpgrade,
+            canFreeMemoryAction = loadedModelSpec != null,
+            isElasticMoeCurrentlyLoaded = isElasticMoeCurrentlyLoaded,
+            recommendedAlternativeModelId = recAlt,
         )
     }
 
@@ -642,11 +1019,12 @@ object OnDeviceUiProjections {
         }
     }
 
-    // --- Module 3: Live Performance HUD & Staged Loading ---
+    // --- Module 3: Live Performance HUD, Elastic MoE Honesty & Staged Loading ---
 
     enum class LiveHudSimpleStatus {
         OFFLINE_READY,
         THERMAL_PACING,
+        MEMORY_SELF_PROTECTED,
         LOADING_MODEL,
         GENERATING,
         NO_MODEL,
@@ -657,6 +1035,22 @@ object OnDeviceUiProjections {
         INITIALIZING_ACCELERATOR,
         PREPARING_MEMORY,
     }
+
+    enum class ManualParkFeedbackKind {
+        IDLE,
+        PARKING,
+        SUCCESS,
+        ERROR,
+    }
+
+    data class ManualParkFeedbackProjection(
+        val kind: ManualParkFeedbackKind,
+        val freedMb: Int = 0,
+        val remainingResidentMb: Int = 0,
+        val elapsedMs: Long = 0L,
+        val evictedSlabs: Int = 0,
+        val errorMessage: String? = null,
+    )
 
     data class LiveHudExpertProjection(
         val phase: HudSamplePhase,
@@ -670,15 +1064,94 @@ object OnDeviceUiProjections {
         val kvUsageFraction: Float,
         val contextUsedTokens: Int,
         val contextCapacityTokens: Int,
+        val isElasticMoeActive: Boolean,
         val flashMoeHitRatePct: Int?,
+        val ioStallMs: Double?,
+        val residentExpertsMb: Int?,
+        val parkedExpertsMb: Int?,
+        val specAcceptRatePct: Int?,
+        val memoryTrimState: String,
+        val lastParkElapsedMs: Long?,
+        val canManualParkExpertMemory: Boolean,
         val thermalStatus: String,
         val hasTelemetrySample: Boolean,
     )
 
+    fun isParkedMemoryTrimState(trimState: String?): Boolean {
+        if (trimState.isNullOrBlank()) return false
+        return trimState.trim().lowercase(Locale.US).contains("parked")
+    }
+
+    fun isActiveMemoryTrimProtection(trimState: String?): Boolean {
+        if (trimState.isNullOrBlank()) return false
+        val norm = trimState.trim().lowercase(Locale.US)
+        return norm.isNotEmpty() && norm != "normal"
+    }
+
+    /**
+     * Mirrors B4 `LingerFastEngineManager.isElasticMoeLoaded()` honest classification:
+     * - Single-file dense models (`GGUF_SINGLE`, `LITERTLM`) and `MiniCPM5-15B-A2.5B` are NEVER
+     *   classified as elastic MoE and must NEVER fabricate `"parked"` states or expert-slab metrics.
+     * - Dedicated Flash-MoE bundles (`GGUF_FLASH_MOE_BUNDLE` or specs with `EXPERTS_INDEX`/`ENGRAM_PLE`)
+     *   or sharded MoE bundles emitting real native elastic telemetry are classified as elastic MoE.
+     */
+    fun isElasticMoeActive(state: OnDeviceUiState): Boolean {
+        val loadedId = state.loadedModelId ?: return false
+        val loadedSpec = state.allModels.firstOrNull { it.id == loadedId }
+        if (loadedSpec != null) {
+            if (loadedSpec.id == OnDeviceModelCatalog.MINICPM5_15B_Q4_ID ||
+                loadedSpec.modelFamilyHint.equals("minicpm5_moe", ignoreCase = true) ||
+                loadedSpec.artifactFormat == ModelArtifactFormat.LITERTLM ||
+                loadedSpec.artifactFormat == ModelArtifactFormat.GGUF_SINGLE
+            ) {
+                return false
+            }
+            val hasElasticArtifact = loadedSpec.isFlashMoeBundle || loadedSpec.artifacts.any {
+                it.role == ModelArtifactRole.EXPERTS_INDEX || it.role == ModelArtifactRole.ENGRAM_PLE
+            }
+            if (hasElasticArtifact) return true
+        }
+        val sample = state.liveHud ?: return false
+        return sample.residentExpertsMb > 0 ||
+            sample.parkedExpertsMb > 0 ||
+            (sample.flashMoeCacheHitRate.isFinite() && sample.flashMoeCacheHitRate > 0.0) ||
+            sample.lastParkElapsedMs > 0L ||
+            isParkedMemoryTrimState(sample.memoryTrimState)
+    }
+
+    fun sanitizeMemoryTrimState(rawTrimState: String?, elasticMoeActive: Boolean): String {
+        val norm = rawTrimState?.trim()?.lowercase(Locale.US).orEmpty()
+        if (norm.isEmpty() || norm == "normal") return "normal"
+        if (!elasticMoeActive && isParkedMemoryTrimState(norm)) return "normal"
+        return norm
+    }
+
+    fun projectManualParkFeedback(
+        result: ExpertMemoryParkResult?,
+        inProgress: Boolean,
+    ): ManualParkFeedbackProjection = when {
+        inProgress -> ManualParkFeedbackProjection(kind = ManualParkFeedbackKind.PARKING)
+        result == null -> ManualParkFeedbackProjection(kind = ManualParkFeedbackKind.IDLE)
+        result.ok -> ManualParkFeedbackProjection(
+            kind = ManualParkFeedbackKind.SUCCESS,
+            freedMb = result.freedMb.coerceAtLeast(0),
+            remainingResidentMb = result.remainingResidentMb.coerceAtLeast(0),
+            elapsedMs = result.elapsedMs.coerceAtLeast(0L),
+            evictedSlabs = result.evictedSlabs.coerceAtLeast(0),
+        )
+        else -> ManualParkFeedbackProjection(
+            kind = ManualParkFeedbackKind.ERROR,
+            errorMessage = result.error,
+        )
+    }
+
     fun projectLiveHudSimple(state: OnDeviceUiState): LiveHudSimpleStatus {
         val thermal = (state.liveHud?.thermalStatus ?: state.hardware.thermalStatus).lowercase(Locale.US)
+        val elasticMoe = isElasticMoeActive(state)
+        val safeTrim = sanitizeMemoryTrimState(state.liveHud?.memoryTrimState, elasticMoe)
         return when {
             state.enginePhase == EngineRuntimePhase.LOADING -> LiveHudSimpleStatus.LOADING_MODEL
+            isActiveMemoryTrimProtection(safeTrim) -> LiveHudSimpleStatus.MEMORY_SELF_PROTECTED
             thermal == "fair" || thermal == "serious" || thermal == "critical" ->
                 LiveHudSimpleStatus.THERMAL_PACING
             state.isGenerating || state.enginePhase == EngineRuntimePhase.GENERATING ->
@@ -734,9 +1207,47 @@ object OnDeviceUiProjections {
         val usedTokens = (sample?.promptTokens ?: fallbackMetrics?.promptTokens ?: 0) +
             (sample?.generatedTokens ?: fallbackMetrics?.generatedTokens ?: 0)
         val capTokens = sample?.contextCapacityTokens?.takeIf { it > 0 } ?: state.config.maxContextTokens
-        val moeHitPct = sample?.flashMoeCacheHitRate
-            ?.takeIf { it > 0.0 && it.isFinite() }
-            ?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
+
+        val elasticMoe = isElasticMoeActive(state)
+        val moeHitPct = if (elasticMoe) {
+            val raw = sample?.flashMoeCacheHitRate?.takeIf { it > 0.0 && it.isFinite() }
+                ?: fallbackMetrics?.flashMoeCacheHitRate?.takeIf { it > 0.0 && it.isFinite() }
+            raw?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
+        } else {
+            null
+        }
+        val ioStall = if (elasticMoe) {
+            val raw = sample?.ioStallMs?.takeIf { it.isFinite() && it >= 0.0 }
+                ?: fallbackMetrics?.ioStallMs?.takeIf { it.isFinite() && it > 0.0 }
+            raw
+        } else {
+            null
+        }
+        val residentMb = if (elasticMoe) {
+            (sample?.residentExpertsMb ?: fallbackMetrics?.residentExpertsMb ?: 0).coerceAtLeast(0)
+        } else {
+            null
+        }
+        val parkedMb = if (elasticMoe) {
+            (sample?.parkedExpertsMb ?: fallbackMetrics?.lastParkFreedMb ?: 0).coerceAtLeast(0)
+        } else {
+            null
+        }
+        val specPct = (
+            if (sample != null) {
+                sample.specAcceptRate.takeIf { it.isFinite() && it > 0.0 }
+            } else {
+                fallbackMetrics?.specAcceptRate?.takeIf { it.isFinite() && it > 0.0 }
+            }
+            )?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
+        val trimState = sanitizeMemoryTrimState(sample?.memoryTrimState, elasticMoe)
+        val lastParkMs = if (elasticMoe) {
+            val raw = sample?.lastParkElapsedMs?.takeIf { it > 0L }
+                ?: fallbackMetrics?.lastParkElapsedMs?.takeIf { it > 0L }
+            raw
+        } else {
+            null
+        }
 
         val hasSample = sample != null || fallbackMetrics != null
 
@@ -752,7 +1263,15 @@ object OnDeviceUiProjections {
             kvUsageFraction = kvFrac,
             contextUsedTokens = usedTokens,
             contextCapacityTokens = capTokens,
+            isElasticMoeActive = elasticMoe,
             flashMoeHitRatePct = moeHitPct,
+            ioStallMs = ioStall,
+            residentExpertsMb = residentMb,
+            parkedExpertsMb = parkedMb,
+            specAcceptRatePct = specPct,
+            memoryTrimState = trimState,
+            lastParkElapsedMs = lastParkMs,
+            canManualParkExpertMemory = elasticMoe && state.loadedModelId != null,
             thermalStatus = sample?.thermalStatus?.ifBlank { state.hardware.thermalStatus }
                 ?: state.hardware.thermalStatus,
             hasTelemetrySample = hasSample,
@@ -831,11 +1350,11 @@ object OnDeviceUiProjections {
     const val MAX_PENDING_VLM_ATTACHMENTS: Int = 4
 
     private val PRIMARY_RECOMMENDED_IDS: Set<String> = setOf(
-        "spark-x2.6-4b-q4km",
+        OnDeviceModelCatalog.SPARK_X2_6_4B_ID,
         "minicpm-v-4.7-1b-q4km",
         "qwen3-1.7b",
         "qwen3-0.6b",
-        "minicpm5-15b-a2.5b-q4",
-        "qwen4-35b-a3b-q4",
+        OnDeviceModelCatalog.MINICPM5_15B_Q4_ID,
+        OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
     )
 }

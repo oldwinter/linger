@@ -343,7 +343,7 @@
     <string name="ondevice_vlm_res_1024">高清 OCR (1024)</string>
     <string name="ondevice_vlm_res_label">图像清晰度</string>
     <string name="ondevice_vlm_image_copy_error">无法读取所选图片。</string>
-    <string name="ondevice_vlm_image_too_large">图片体积超过 16 MB 上限，请选择更小的图片。</string>
+    <string name="ondevice_vlm_image_too_large">图片体积过大，请选择更小的图片。</string>
     <string name="ondevice_vlm_image_invalid">所选文件不是受支持的图片格式。</string>
 
     <!-- Round 2 Rework Strings -->
@@ -362,4 +362,95 @@
     <string name="ondevice_engine_routing_value">按模型格式自动路由（GGUF 走 LingerFast，LiteRT 包走 LiteRT-LM）</string>
     <string name="ondevice_status_notice_storage_simple">本机存储读写速度运行超大模型可能偏慢，优先选用轻量或主力模型会更流畅。</string>
     <string name="ondevice_chat_source_switch_stopped">已停止当前生成并切换运行方式。</string>
+
+    <!-- Phase 2 Track A: Flagship MoE Activation, Q3_K Opt-In, Launch Preflight, Elastic HUD & v0.2.0 Pack Upgrade -->
+    <string name="ondevice_catalog_sub_simple">按需下载 · 当前已占用存储：%1$s</string>
+    <string name="ondevice_fidelity_daily_flagship_simple">日常主力推荐</string>
+    <string name="ondevice_fidelity_daily_flagship_expert">Q4 日常主力推荐</string>
+    <string name="ondevice_fidelity_flagship_moe_simple">高保真旗舰</string>
+    <string name="ondevice_fidelity_flagship_moe_expert">Q4 高保真 MoE</string>
+    <string name="ondevice_model_recommended_highlight_badge">适合本机推荐</string>
+
+    <!-- 8 GB gentle gate + one-tap jump CTA -->
+    <string name="ondevice_model_8gb_gate_title">需要更大内存机型</string>
+    <string name="ondevice_model_8gb_gate_simple_body">该大型模型需要 12 GB 及以上运行内存与至少 40 GB 可用空间。本机推荐使用 Spark-X2.6-4B，离线回复更流畅。</string>
+    <string name="ondevice_model_8gb_gate_expert_body">Qwen4-35B-A3B 需要 12 GB+ RAM 与 >=40 GB 空余存储（坚持 Q4 优先，不静默降质至 Q2）。8 GB 机型推荐改选 Spark-X2.6-4B Q4_K_M。</string>
+    <string name="ondevice_model_8gb_jump_spark_simple">一键查看推荐 Spark-X2.6-4B</string>
+    <string name="ondevice_model_8gb_jump_spark_expert">一键跳转推荐 Spark-X2.6-4B Q4_K_M</string>
+
+    <!-- 12 GB honest Q4 primary lock + MiniCPM5 daily recommendation + Q3_K folded manual opt-in -->
+    <string name="ondevice_model_12gb_q4_simple_note">默认高保真版本（约 35.2 GB，需预留至少 40 GB 可用空间）。12 GB 机型上以省内存流式运行，速度偏慢以守住回答质量；日常主力优先推荐 MiniCPM5-15B。</string>
+    <string name="ondevice_model_12gb_q4_expert_note">默认锁定 Q4 高保真双分片主推档（约 35.2 GB，需 >=40 GB 可用空间），12 GB 机型走弹性流式读取，速度偏慢但绝不静默降质至 Q2；日常主力优先推荐 MiniCPM5-15B Q4。</string>
+    <string name="ondevice_model_12gb_jump_minicpm5_simple">查看 MiniCPM5-15B</string>
+    <string name="ondevice_model_12gb_jump_minicpm5_expert">跳转 MiniCPM5-15B Q4</string>
+    <string name="ondevice_model_q3k_drawer_show_simple">更多版本（省空间可选版）</string>
+    <string name="ondevice_model_q3k_drawer_show_expert">更多版本（手动可选 Q3_K 省空间版）</string>
+    <string name="ondevice_model_q3k_drawer_hide">收起更多版本</string>
+    <string name="ondevice_model_q3k_title_simple">省空间可选版（%1$s）</string>
+    <string name="ondevice_model_q3k_title_expert">Qwen4-35B-A3B Q3_K · UD-Q3_K_XL 双分片（%1$s）</string>
+    <string name="ondevice_model_q3k_tradeoff_simple">相比标准高保真版节省约 %1$s 存储空间，回答精细度会略有下降；仍需预留至少 40 GB 可用空间。</string>
+    <string name="ondevice_model_q3k_tradeoff_expert">需手动勾选确认：相比 Q4_K_M（~35.2 GB）节省约 %1$s 体积，存在小幅精度权衡；仍需 >=40 GB 空余空间，且绝不静默降质至 Q2。</string>
+    <string name="ondevice_model_q3k_confirm_checkbox_simple">我已了解精度权衡，手动确认选用省空间版</string>
+    <string name="ondevice_model_q3k_confirm_checkbox_expert">我已了解精度/体积权衡，手动确认选用 Q3_K（UD-Q3_K_XL）</string>
+    <string name="ondevice_model_q3k_download_btn">下载省空间版</string>
+    <string name="ondevice_model_q3k_download_expert_btn">下载 Q3_K 版本</string>
+
+    <!-- Multi-file manifest display -->
+    <string name="ondevice_model_simple_parts_fmt">包含 %1$d 个主文件</string>
+    <string name="ondevice_model_simple_parts_with_opt_fmt">包含 %1$d 个主文件 · %2$d 个可选提速组件</string>
+    <string name="ondevice_artifact_role_weights">主权重</string>
+    <string name="ondevice_artifact_role_shard">分片</string>
+    <string name="ondevice_artifact_role_draft">投机草稿 · 可选</string>
+    <string name="ondevice_artifact_role_mmproj">视觉投影</string>
+    <string name="ondevice_artifact_role_engram">ENGRAM</string>
+    <string name="ondevice_artifact_role_experts">专家索引</string>
+
+    <!-- Preflight extensions (Download & Launch) -->
+    <string name="ondevice_preflight_40gb_simple_note">需要至少 40 GB 可用存储空间；在 12 GB 手机上将以省内存流式运行以守住回答质量，回复速度偏慢。</string>
+    <string name="ondevice_preflight_40gb_expert_note">需 >=40 GB 可用存储空间支持双分片 Q4 流式运行；12 GB 机型走弹性流式窗口，绝不静默降质至 Q2。</string>
+    <string name="ondevice_preflight_test_speed_btn">立即测速</string>
+    <string name="ondevice_launch_preflight_title">启动前检查 · %1$s</string>
+    <string name="ondevice_launch_preflight_subtitle_simple">加载前先确认当前内存与存储读取状态，避免手机卡顿或闪退。</string>
+    <string name="ondevice_launch_preflight_subtitle_expert">加载大模型前核对可用 RAM、UFS 读速档位与 v0.2.0 加速包状态。</string>
+    <string name="ondevice_launch_preflight_ram_title">当前可用内存</string>
+    <string name="ondevice_launch_preflight_ram_ok_simple">当前可用内存充裕，可直接加载</string>
+    <string name="ondevice_launch_preflight_ram_tight_simple">当前可用内存偏紧，直接加载可能变慢或触发后台应用清理。</string>
+    <string name="ondevice_launch_preflight_ram_expert_fmt">当前可用 %1$d MB · 预计占用约 %2$d MB</string>
+    <string name="ondevice_launch_preflight_ufs_slow_simple">当前存储读取速度运行大型模型偏慢，首条回复等待时间会更长。</string>
+    <string name="ondevice_launch_preflight_ufs_untested_simple">尚未检测存储速度，仍可继续加载使用。</string>
+    <string name="ondevice_launch_preflight_ufs_expert_fmt">UFS 档位：%1$s（%2$d MB/s）</string>
+    <string name="ondevice_launch_preflight_ufs_untested_expert">UFS 档位：未测速（建议先测速以评估流式读速预期）</string>
+    <string name="ondevice_launch_preflight_continue_btn">知情并继续加载</string>
+    <string name="ondevice_launch_preflight_free_cache_simple">先释放当前模型内存</string>
+    <string name="ondevice_launch_preflight_free_cache_expert">释放缓存 / 卸载当前模型</string>
+    <string name="ondevice_launch_preflight_lighter_simple">改选更轻模型</string>
+    <string name="ondevice_launch_preflight_lighter_expert">改选 %1$s</string>
+
+    <!-- Engine Pack v0.1.0 -> v0.2.0 Upgrade Guidance -->
+    <string name="ondevice_pack_upgrade_simple_title">可升级离线加速组件</string>
+    <string name="ondevice_pack_upgrade_simple_body">升级离线加速组件以启用大型模型。</string>
+    <string name="ondevice_pack_upgrade_simple_btn">升级加速组件</string>
+    <string name="ondevice_pack_upgrade_simple_busy">正在升级离线加速组件…</string>
+    <string name="ondevice_pack_upgrade_expert_title">加速引擎包有新版本</string>
+    <string name="ondevice_pack_upgrade_expert_body">%1$s · v%2$s → v%3$s · %4$d KB 页对齐</string>
+    <string name="ondevice_pack_upgrade_expert_btn">升级至 v%1$s</string>
+    <string name="ondevice_pack_upgrade_expert_busy">正在升级至 v%1$s…</string>
+    <string name="ondevice_pack_sig_verified_fmt">%1$d KB 页对齐 · 签名已校验</string>
+    <string name="ondevice_pack_sig_pending_fmt">安装时校验 %1$d KB 页对齐与签名</string>
+    <string name="ondevice_pack_missing_moe_simple">启用离线加速组件后，即可更流畅地运行大型离线模型。</string>
+    <string name="ondevice_pack_missing_moe_expert">运行二期 MoE 模型需安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
+
+    <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
+    <string name="ondevice_hud_simple_memory_protected">已自动释放部分缓存 · 保持手机流畅</string>
+    <string name="ondevice_hud_expert_moe_section">弹性 Flash-MoE 遥测</string>
+    <string name="ondevice_hud_expert_experts_mem_fmt">驻留 %1$d MB · 已回收 %2$d MB</string>
+    <string name="ondevice_hud_expert_io_stall_fmt">闪存等待 %1$.1f ms</string>
+    <string name="ondevice_hud_expert_spec_accept_fmt">投机接受率 %1$d%%</string>
+    <string name="ondevice_hud_expert_trim_state_fmt">弹性状态：%1$s</string>
+    <string name="ondevice_hud_expert_last_park_fmt">上次回收 %1$d ms</string>
+    <string name="ondevice_hud_expert_park_btn">立即释放专家缓存</string>
+    <string name="ondevice_hud_expert_parking_btn">正在释放专家缓存…</string>
+    <string name="ondevice_hud_expert_park_done_fmt">已释放 %1$d MB · 耗时 %2$d ms（剩余驻留 %3$d MB）</string>
+    <string name="ondevice_hud_expert_park_noop_fmt">当前已在预算内（耗时 %1$d ms · 驻留 %2$d MB）</string>
+    <string name="ondevice_hud_expert_park_error_fmt">释放失败：%1$s</string>
 </resources>
