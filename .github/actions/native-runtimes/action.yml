@@ -56,6 +56,7 @@ runs:
     # scheduled runs save.
     - id: cache
       uses: actions/cache/restore@v6
+      if: runner.environment != 'self-hosted'
       with:
         path: ~/.cache/linger-native-runtimes
         key: native-runtimes-${{ runner.os }}-codex-${{ steps.resolve.outputs.codex }}-claude-${{ steps.resolve.outputs.claude }}
@@ -71,7 +72,7 @@ runs:
         npm_config_fetch_timeout: "120000"
       run: |
         set -euo pipefail
-        cache="$HOME/.cache/linger-native-runtimes"
+        cache="${XDG_CACHE_HOME:-$HOME/.cache}/linger-native-runtimes"
         if [ -n "$CODEX" ]; then
           dir="$cache/codex/$CODEX"
           executable="$dir/package/vendor/x86_64-unknown-linux-musl/bin/codex"
@@ -98,7 +99,7 @@ runs:
           "$dir/claude" --version | grep -q "^$CLAUDE " || { echo "::error::Claude Code does not report $CLAUDE"; exit 1; }
           echo "claude=$dir/claude" >>"$GITHUB_OUTPUT"
         fi
-    - if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+    - if: runner.environment != 'self-hosted' && steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
       uses: actions/cache/save@v6
       with:
         path: ~/.cache/linger-native-runtimes

@@ -94,16 +94,33 @@ resolve_actionlint() {
 }
 
 resolve_shellcheck() {
-  local sc
+  local sc candidate
   sc="$(command -v shellcheck || true)"
+  if [[ -z "$sc" ]]; then
+    for candidate in \
+      "$HOME/.local/bin/shellcheck" \
+      /home/linuxbrew/.linuxbrew/bin/shellcheck \
+      /opt/homebrew/bin/shellcheck; do
+      if [[ -x "$candidate" ]]; then
+        sc="$candidate"
+        break
+      fi
+    done
+  fi
   if [[ -n "$sc" ]]; then
     printf '%s\n' "$sc"
     return 0
   fi
   if [[ "${CI:-}" == "true" ]] && command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -q >&2
-    sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q shellcheck >&2
-    sc="$(command -v shellcheck || true)"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -q >&2
+      apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q shellcheck >&2
+      sc="$(command -v shellcheck || true)"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -q >&2
+      sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q shellcheck >&2
+      sc="$(command -v shellcheck || true)"
+    fi
   fi
   if [[ -z "$sc" ]]; then
     echo "check-workflows: shellcheck is required alongside actionlint (install via brew install shellcheck or apt-get install shellcheck)" >&2

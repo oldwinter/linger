@@ -34,7 +34,7 @@ env:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     outputs:
       mobile: ${{ steps.filter.outputs.mobile }}
@@ -85,10 +85,22 @@ jobs:
     name: Mobile Go Vet, Race Tests & Builds
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Isolate self-hosted Go caches per runner slot
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          slot_id="$(printf '%s' "${RUNNER_NAME:-slot}" | tr -c 'A-Za-z0-9._-' '_')"
+          slot_root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.linger-slot-cache/$slot_id"
+          mkdir -p "$slot_root/mobile-go-mod" "$slot_root/mobile-go-build"
+          {
+            echo "GOMODCACHE=$slot_root/mobile-go-mod"
+            echo "GOCACHE=$slot_root/mobile-go-build"
+          } >>"$GITHUB_ENV"
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
@@ -98,13 +110,14 @@ jobs:
       # runner image), eliminating ubuntu24/ubuntu26 splits and parallel races.
       - id: mobile-go-cache
         uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
           key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
           restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
-      - if: github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+      - if: runner.environment != 'self-hosted' && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         run: |
           if [ -d ~/.cache/go-build ]; then
             find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
@@ -122,7 +135,7 @@ jobs:
           bash -n mobile/scripts/check-hybrid-v2.sh
           bash mobile/scripts/check-hybrid-v2.sh --all-go
       - name: Populate full mobile Go module cache and prune stale build entries
-        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         working-directory: mobile
         run: |
           set -euo pipefail
@@ -131,7 +144,7 @@ jobs:
             find ~/.cache/go-build -type f -mmin +60 -delete
           fi
       - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        if: runner.environment != 'self-hosted' && success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/go/pkg/mod
@@ -142,15 +155,29 @@ jobs:
     name: Mobile Android Debug Unit Tests & APKs
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+      - name: Isolate self-hosted Go and Gradle caches per runner slot
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          slot_id="$(printf '%s' "${RUNNER_NAME:-slot}" | tr -c 'A-Za-z0-9._-' '_')"
+          slot_root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.linger-slot-cache/$slot_id"
+          mkdir -p "$slot_root/mobile-go-mod" "$slot_root/mobile-go-build" "$slot_root/gradle"
+          {
+            echo "GOMODCACHE=$slot_root/mobile-go-mod"
+            echo "GOCACHE=$slot_root/mobile-go-build"
+            echo "GRADLE_USER_HOME=$slot_root/gradle"
+          } >>"$GITHUB_ENV"
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache: false
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: |
             ~/go/pkg/mod
@@ -168,19 +195,35 @@ jobs:
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ]; then
+            for candidate in /usr/local/lib/android/sdk "$HOME/Android/Sdk" /opt/android-sdk; do
+              if [ -x "$candidate/cmdline-tools/latest/bin/sdkmanager" ]; then
+                sdk="$candidate"
+                break
+              fi
+            done
+          fi
+          sdk="${sdk:-/usr/local/lib/android/sdk}"
           sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
           echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
           echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
+          if [ ! -d "$sdk/platform-tools" ] || [ ! -d "$sdk/platforms/android-36" ] || [ ! -d "$sdk/build-tools/36.0.0" ] || [ ! -d "$sdk/ndk/27.2.12479018" ] || [ ! -d "$sdk/cmake/3.22.1" ]; then
+            if command -v flock >/dev/null 2>&1; then
+              mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+              exec 9>"${XDG_CACHE_HOME:-$HOME/.cache}/linger-android-sdkmanager.lock"
+              flock 9
+            fi
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" \
+              "platform-tools" \
+              "platforms;android-36" \
+              "build-tools;36.0.0" \
+              "ndk;27.2.12479018" \
+              "cmake;3.22.1"
+          fi
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
       - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
         run: |
@@ -193,8 +236,9 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          # Deterministic path so Gradle configuration cache hits across runs.
-          init_script="/tmp/linger-gradle-mirror.gradle"
+          # Per-slot deterministic path so Gradle configuration cache hits without
+          # colliding across concurrent self-hosted runner slots on /tmp.
+          init_script="$RUNNER_TEMP/linger-gradle-mirror.gradle"
           trap 'rm -f "$init_script"' EXIT
           cat >"$init_script" <<'EOF'
           beforeSettings { settings ->
@@ -266,15 +310,29 @@ jobs:
     name: Mobile Android Release APK & Voice Pack
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+      - name: Isolate self-hosted Go and Gradle caches per runner slot
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          slot_id="$(printf '%s' "${RUNNER_NAME:-slot}" | tr -c 'A-Za-z0-9._-' '_')"
+          slot_root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.linger-slot-cache/$slot_id"
+          mkdir -p "$slot_root/mobile-go-mod" "$slot_root/mobile-go-build" "$slot_root/gradle"
+          {
+            echo "GOMODCACHE=$slot_root/mobile-go-mod"
+            echo "GOCACHE=$slot_root/mobile-go-build"
+            echo "GRADLE_USER_HOME=$slot_root/gradle"
+          } >>"$GITHUB_ENV"
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache: false
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: |
             ~/go/pkg/mod
@@ -292,19 +350,35 @@ jobs:
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ]; then
+            for candidate in /usr/local/lib/android/sdk "$HOME/Android/Sdk" /opt/android-sdk; do
+              if [ -x "$candidate/cmdline-tools/latest/bin/sdkmanager" ]; then
+                sdk="$candidate"
+                break
+              fi
+            done
+          fi
+          sdk="${sdk:-/usr/local/lib/android/sdk}"
           sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
           echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
           echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
+          if [ ! -d "$sdk/platform-tools" ] || [ ! -d "$sdk/platforms/android-36" ] || [ ! -d "$sdk/build-tools/36.0.0" ] || [ ! -d "$sdk/ndk/27.2.12479018" ] || [ ! -d "$sdk/cmake/3.22.1" ]; then
+            if command -v flock >/dev/null 2>&1; then
+              mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+              exec 9>"${XDG_CACHE_HOME:-$HOME/.cache}/linger-android-sdkmanager.lock"
+              flock 9
+            fi
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" \
+              "platform-tools" \
+              "platforms;android-36" \
+              "build-tools;36.0.0" \
+              "ndk;27.2.12479018" \
+              "cmake;3.22.1"
+          fi
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
       - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
         run: |
@@ -317,8 +391,9 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          # Deterministic path so Gradle configuration cache hits across runs.
-          init_script="/tmp/linger-gradle-mirror.gradle"
+          # Per-slot deterministic path so Gradle configuration cache hits without
+          # colliding across concurrent self-hosted runner slots on /tmp.
+          init_script="$RUNNER_TEMP/linger-gradle-mirror.gradle"
           trap 'rm -f "$init_script"' EXIT
           cat >"$init_script" <<'EOF'
           beforeSettings { settings ->
@@ -429,7 +504,7 @@ jobs:
     name: Desktop Companion Gateway Tests & Typecheck
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -448,7 +523,7 @@ jobs:
     name: Cross-Stack Mobile + Companion Gateway TLS 1.3 E2E
     needs: changes
     if: needs.changes.outputs.cross_stack == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -462,6 +537,7 @@ jobs:
       # Restore-only: never let this fast (~57s) E2E job write a partial Go
       # cache ahead of mobile-go-test.
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: |
             ~/go/pkg/mod

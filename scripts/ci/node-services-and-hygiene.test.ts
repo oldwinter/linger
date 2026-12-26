@@ -52,7 +52,11 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     expect(staticJob).toBeDefined();
     expect(staticJob?.needs).toBe("changes");
     expect(staticJob?.if).toContain("needs.changes.outputs['node-services']");
-    expect(staticJob?.["runs-on"]).toBe("ubuntu-latest");
+    expect(staticJob?.["runs-on"]).toContain("vars.CI_LINUX_RUNNER");
+    expect(staticJob?.["runs-on"]).toContain("'ubuntu-latest'");
+    expect(staticJob?.["runs-on"]).toContain(
+      "github.event.pull_request.head.repo.full_name == github.repository",
+    );
     const staticRun = (staticJob?.steps ?? [])
       .map((step) => step.run ?? "")
       .join("\n");
@@ -62,7 +66,11 @@ describe("CI node-services split and build/test hygiene invariants", () => {
     expect(testsJob).toBeDefined();
     expect(testsJob?.needs).toBe("changes");
     expect(testsJob?.if).toContain("needs.changes.outputs['node-services']");
-    expect(testsJob?.["runs-on"]).toBe("ubuntu-latest");
+    expect(testsJob?.["runs-on"]).toContain("vars.CI_LINUX_RUNNER");
+    expect(testsJob?.["runs-on"]).toContain("'ubuntu-latest'");
+    expect(testsJob?.["runs-on"]).toContain(
+      "github.event.pull_request.head.repo.full_name == github.repository",
+    );
     expect(testsJob?.strategy?.["fail-fast"]).toBe(false);
     expect(testsJob?.strategy?.matrix?.include).toEqual([
       { group: "roles", projects: "roles" },

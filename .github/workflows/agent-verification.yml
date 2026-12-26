@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
@@ -30,24 +30,109 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: classify
+        name: Classify verification tier
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if ! node scripts/ci/classify-agent-verification.mjs \
+            --event "$EVENT_NAME" \
+            --base "$BASE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            --format summary; then
+            echo "::warning::Verification classifier failed; failing closed to full verification."
+            {
+              echo "mode=full"
+              echo "reason=Fail-closed fallback: classifier exited non-zero."
+              echo "files_count=0"
+            } >>"$GITHUB_OUTPUT"
+          fi
+      - name: Fast-track skip
+        if: steps.classify.outputs.mode == 'skip'
+        shell: bash
+        env:
+          SKIP_REASON: ${{ steps.classify.outputs.reason }}
+        run: |
+          echo "Agent verification fast-track skip: $SKIP_REASON"
       - uses: ./.github/actions/setup
+        if: steps.classify.outputs.mode != 'skip'
       - name: Install the e2e web engine browser
-        run: pnpm exec e2e-web install chromium --with-deps
+        if: steps.classify.outputs.mode != 'skip'
+        shell: bash
+        run: |
+          set -euo pipefail
+          browsers_dir="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+          mkdir -p "$browsers_dir"
+          export PLAYWRIGHT_BROWSERS_PATH="$browsers_dir"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers_dir" >>"$GITHUB_ENV"
+          install_browser() {
+            if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
+              pnpm exec e2e-web install chromium --with-deps
+              return 0
+            fi
+            # Reuse cached browser binaries on self-hosted runners without
+            # invoking interactive sudo; only install OS libs if missing and
+            # root or passwordless sudo is available.
+            pnpm exec e2e-web install chromium
+            missing_deps=false
+            for bin in \
+              "$browsers_dir"/chromium-*/chrome-linux*/chrome \
+              "$browsers_dir"/chromium_headless_shell-*/chrome-linux*/headless_shell; do
+              if [ -x "$bin" ] && command -v ldd >/dev/null 2>&1; then
+                if ldd "$bin" 2>/dev/null | grep -Fq "not found"; then
+                  missing_deps=true
+                  break
+                fi
+              fi
+            done
+            if [ "$missing_deps" = true ]; then
+              if [ "$(id -u)" -eq 0 ] || (command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null); then
+                pnpm exec e2e-web install chromium --with-deps
+              else
+                echo "::warning::Missing Chromium shared libraries on self-hosted runner without passwordless sudo; preinstall Playwright OS dependencies on the runner host."
+              fi
+            fi
+          }
+          if command -v flock >/dev/null 2>&1; then
+            exec 9>"$browsers_dir/.linger-browser-install.lock"
+            flock 9
+          fi
+          install_browser
       - name: Quick checks
+        if: steps.classify.outputs.mode != 'skip'
         run: pnpm verify:quick
       - uses: actions/setup-java@v5
+        if: steps.classify.outputs.mode != 'skip' && steps.classify.outputs.mode != 'quick'
         with:
           distribution: temurin
           java-version: "21"
       - uses: oven-sh/setup-bun@v2
+        if: steps.classify.outputs.mode != 'skip' && steps.classify.outputs.mode != 'quick'
         with:
           bun-version: "1.4.4"
       - name: Install the Playwright suite browser
-        run: pnpm exec playwright install --only-shell chromium
+        if: steps.classify.outputs.mode != 'skip' && steps.classify.outputs.mode != 'quick'
+        shell: bash
+        run: |
+          set -euo pipefail
+          browsers_dir="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+          mkdir -p "$browsers_dir"
+          export PLAYWRIGHT_BROWSERS_PATH="$browsers_dir"
+          if command -v flock >/dev/null 2>&1; then
+            exec 9>"$browsers_dir/.linger-browser-install.lock"
+            flock 9
+          fi
+          pnpm exec playwright install --only-shell chromium
       - name: Full verification
+        if: steps.classify.outputs.mode != 'skip' && steps.classify.outputs.mode != 'quick'
         run: pnpm verify:full
-      - name: Require complete evidence from both entry points
-        if: always()
+      - name: Require complete evidence from executed entry points
+        if: always() && steps.classify.outputs.mode != 'skip'
+        env:
+          VERIFY_MODE: ${{ steps.classify.outputs.mode }}
         run: |
           node --input-type=module <<'JS'
           import { globSync, readFileSync } from "node:fs";
@@ -56,10 +141,14 @@ jobs:
             .map(path => JSON.parse(readFileSync(path, "utf8")));
           const cases = JSON.parse(readFileSync("scripts/verification/accepted-cases.json", "utf8"));
           cases.smoke = cases.web.filter(id => id.startsWith("web › tests/web-smoke.e2e.ts › "));
-          for (const [mode, required] of Object.entries({
-            quick: "static harness unit smoke",
-            full: "static harness unit build property document reconnect privacy integration web real playwright-1 playwright-2 playwright-3 counterexample durability lifecycle tear"
-          })) {
+          const isQuickOnly = process.env.VERIFY_MODE === "quick";
+          const expectedModes = isQuickOnly
+            ? { quick: "static harness unit smoke" }
+            : {
+                quick: "static harness unit smoke",
+                full: "static harness unit build property document reconnect privacy integration web real playwright-1 playwright-2 playwright-3 counterexample durability lifecycle tear"
+              };
+          for (const [mode, required] of Object.entries(expectedModes)) {
             const run = reports.find(report => report.mode === mode);
             assert.equal(run?.status, "passed", mode + " incomplete");
             assert.deepEqual(run.results.filter(r => r.status === "passed").map(r => r.name), required.split(" "));
@@ -71,21 +160,23 @@ jobs:
               assert.deepEqual(layer.cases.sort(), accepted.sort(), layer.name);
             }
           }
-          const inventory = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
-          assert.deepEqual(inventory.map(shard => shard.length), [20, 12, 17]);
-          const full = reports.find(report => report.mode === "full");
-          for (const [i, accepted] of inventory.entries()) {
-            const { scenarios } = full.results.find(r => r.name === "playwright-" + (i + 1));
-            assert.deepEqual(scenarios.map(test => test.name).sort(), accepted.sort());
-            for (const test of scenarios) {
-              assert.equal(test.expected, "passed", test.name);
-              assert.equal(test.outcome, "expected", test.name);
-              assert.deepEqual(test.attempts, ["passed"], test.name);
+          if (!isQuickOnly) {
+            const inventory = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
+            assert.deepEqual(inventory.map(shard => shard.length), [20, 12, 17]);
+            const full = reports.find(report => report.mode === "full");
+            for (const [i, accepted] of inventory.entries()) {
+              const { scenarios } = full.results.find(r => r.name === "playwright-" + (i + 1));
+              assert.deepEqual(scenarios.map(test => test.name).sort(), accepted.sort());
+              for (const test of scenarios) {
+                assert.equal(test.expected, "passed", test.name);
+                assert.equal(test.outcome, "expected", test.name);
+                assert.deepEqual(test.attempts, ["passed"], test.name);
+              }
             }
           }
           JS
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && steps.classify.outputs.mode != 'skip'
         with:
           name: agent-verification-${{ github.run_attempt }}
           path: |

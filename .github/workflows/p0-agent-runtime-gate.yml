@@ -227,7 +227,7 @@ jobs:
 
   p0-agent-runtime-linux:
     name: P0 agent runtime & E2E (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_DOCKER_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     services:
       # The image apps/teamhub/deployments/compose/docker-compose.test.yml pins; keep them equal.
@@ -238,27 +238,33 @@ jobs:
           POSTGRES_USER: teamhub
           POSTGRES_PASSWORD: teamhub
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -h 127.0.0.1 -U teamhub -d postgres"
           --health-interval 2s
           --health-timeout 3s
           --health-retries 30
-    env:
-      LINGER_P0_POSTGRES_ADMIN_URL: postgres://teamhub:teamhub@127.0.0.1:5432/postgres?sslmode=disable
     steps:
+      - name: Export PostgreSQL service connection URL
+        shell: bash
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          echo "LINGER_P0_POSTGRES_ADMIN_URL=postgres://teamhub:teamhub@127.0.0.1:${POSTGRES_PORT}/postgres?sslmode=disable" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-Linux-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-Linux-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/go-build
           key: go-teamhub-Linux-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}

@@ -63,13 +63,13 @@ runs:
     # go.sum so main pushes do not duplicate ~350 MB of modules per app and SHA.
     - id: gomod
       uses: actions/cache/restore@v6
-      if: steps.plan.outputs.is_go == 'true'
+      if: steps.plan.outputs.is_go == 'true' && runner.environment != 'self-hosted'
       with:
         path: ~/go/pkg/mod
         key: gomod-${{ runner.os }}-${{ runner.arch }}-${{ steps.plan.outputs.go_sum_hash }}
         restore-keys: gomod-${{ runner.os }}-${{ runner.arch }}-
     - uses: actions/cache/restore@v6
-      if: steps.plan.outputs.is_go == 'true'
+      if: steps.plan.outputs.is_go == 'true' && runner.environment != 'self-hosted'
       with:
         path: ~/.cache/go-build
         key: ${{ steps.plan.outputs.prefix }}${{ github.sha }}
@@ -80,7 +80,7 @@ runs:
     # backdating everything makes the entries this run uses the only recent
     # ones. The cache is content-addressed: pruning can only cause misses,
     # never wrong results.
-    - if: github.event_name == 'push' && steps.plan.outputs.is_go == 'true'
+    - if: github.event_name == 'push' && steps.plan.outputs.is_go == 'true' && runner.environment != 'self-hosted'
       shell: bash
       run: |
         if [ -d ~/.cache/go-build ]; then
@@ -105,14 +105,14 @@ runs:
     # A cold golangci-lint analysis cache costs about 115 s. Pull requests
     # restore main's latest entry; only pushes save, so they never write one.
     - uses: actions/cache/restore@v6
-      if: inputs.app == 'teamhub'
+      if: inputs.app == 'teamhub' && runner.environment != 'self-hosted'
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
         restore-keys: |
           golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-
     - uses: actions/cache/restore@v6
-      if: inputs.app == 'computer-go'
+      if: inputs.app == 'computer-go' && runner.environment != 'self-hosted'
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
@@ -122,7 +122,7 @@ runs:
     # pushes build and save it only when migration inputs changed.
     - id: migrate-bin
       uses: actions/cache/restore@v6
-      if: github.event_name == 'push' && inputs.app == 'teamhub'
+      if: github.event_name == 'push' && inputs.app == 'teamhub' && runner.environment != 'self-hosted'
       with:
         path: ~/.cache/linger-teamhub-migrate
         key: teamhub-migrate-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.mod', 'apps/teamhub/go.sum', 'apps/teamhub/cmd/migrate/**', 'apps/teamhub/migrations/**', 'apps/teamhub/internal/**') }}
@@ -133,7 +133,7 @@ runs:
         APP: ${{ inputs.app }}
       run: make "check-$APP" BASE="$BASE"
     # A failed run saves unpruned; the next successful push prunes.
-    - if: success() && github.event_name == 'push' && steps.plan.outputs.is_go == 'true'
+    - if: success() && github.event_name == 'push' && steps.plan.outputs.is_go == 'true' && runner.environment != 'self-hosted'
       shell: bash
       run: |
         if [ -d ~/.cache/go-build ]; then
@@ -143,7 +143,7 @@ runs:
     # push job (which always runs on main) after downloading the remaining Go
     # modules so desktop, computer-go, contracts and desktop-release share it.
     - name: Populate shared Go module cache
-      if: success() && github.event_name == 'push' && inputs.app == 'teamhub' && steps.gomod.outputs.cache-hit != 'true'
+      if: success() && github.event_name == 'push' && inputs.app == 'teamhub' && runner.environment != 'self-hosted' && steps.gomod.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -155,22 +155,22 @@ runs:
         path: apps/teamhub/.tools/bin
         key: ${{ steps.teamhub-tools.outputs.cache-primary-key }}
     - uses: actions/cache/save@v6
-      if: success() && github.event_name == 'push' && inputs.app == 'teamhub' && steps.gomod.outputs.cache-hit != 'true'
+      if: success() && github.event_name == 'push' && inputs.app == 'teamhub' && runner.environment != 'self-hosted' && steps.gomod.outputs.cache-hit != 'true'
       with:
         path: ~/go/pkg/mod
         key: ${{ steps.gomod.outputs.cache-primary-key }}
     - uses: actions/cache/save@v6
-      if: ${{ !cancelled() && github.event_name == 'push' && inputs.app == 'teamhub' }}
+      if: ${{ !cancelled() && github.event_name == 'push' && inputs.app == 'teamhub' && runner.environment != 'self-hosted' }}
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', '.golangci.yml') }}-${{ github.sha }}
     - uses: actions/cache/save@v6
-      if: ${{ !cancelled() && github.event_name == 'push' && inputs.app == 'computer-go' }}
+      if: ${{ !cancelled() && github.event_name == 'push' && inputs.app == 'computer-go' && runner.environment != 'self-hosted' }}
       with:
         path: ~/.cache/golangci-lint
         key: golangci-lint-daemon-${{ runner.os }}-${{ hashFiles('apps/computer/local-daemon/go.sum', '.golangci.yml') }}-${{ github.sha }}
     - uses: actions/cache/save@v6
-      if: ${{ !cancelled() && github.event_name == 'push' && steps.plan.outputs.is_go == 'true' }}
+      if: ${{ !cancelled() && github.event_name == 'push' && steps.plan.outputs.is_go == 'true' && runner.environment != 'self-hosted' }}
       with:
         path: ~/.cache/go-build
         key: ${{ steps.plan.outputs.prefix }}${{ github.sha }}
