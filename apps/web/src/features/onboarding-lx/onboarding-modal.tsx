@@ -264,6 +264,14 @@ export function OnboardingLxModal({
       }
 
       if (step === 2) {
+        if (
+          event.defaultPrevented ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey
+        )
+          return;
         if (event.key === "1") {
           event.preventDefault();
           handleAdvanceStarter(0);

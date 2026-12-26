@@ -584,6 +584,16 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
     expect(chatStarter).toHaveClass("olx-starter-card--active");
 
     chatStarter.focus();
+    for (const shortcut of [
+      { key: "ArrowLeft", altKey: true },
+      { key: "ArrowRight", metaKey: true },
+      { key: "1", ctrlKey: true },
+    ]) {
+      expect(fireEvent.keyDown(chatStarter, shortcut)).toBe(true);
+      expect(chatStarter).toHaveFocus();
+      expect(chatStarter).toHaveAttribute("aria-pressed", "true");
+    }
+    expect(onFill).not.toHaveBeenCalled();
     fireEvent.keyDown(chatStarter, { key: "ArrowRight" });
     expect(document.activeElement).toBe(organizeStarter);
     expect(organizeStarter).toHaveAttribute("aria-pressed", "true");
