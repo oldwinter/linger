@@ -18,13 +18,23 @@ export const LIVE_CENTER_ACTION_HEIGHT =
 export const LIVE_CENTER_HOVER_ACTION_FADE =
   "bg-[linear-gradient(to_right,transparent,hsl(var(--town-accent))_18px)] pl-6";
 
+export const LIVE_CENTER_TOUCH_ACTION_CLUSTER = [
+  "[@media(hover:none),(pointer:coarse)]:pointer-events-auto",
+  "[@media(hover:none),(pointer:coarse)]:static",
+  "[@media(hover:none),(pointer:coarse)]:basis-full",
+  "[@media(hover:none),(pointer:coarse)]:bg-none",
+  "[@media(hover:none),(pointer:coarse)]:pr-0",
+  "[@media(hover:none),(pointer:coarse)]:opacity-100",
+].join(" ");
+
 export const LIVE_CENTER_HOVER_ACTION_TRAY = [
-  "inline-flex items-center gap-0.5 rounded-md bg-popover p-px",
+  "inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-md bg-popover p-px",
   "shadow-sm ring-1 ring-border",
 ].join(" ");
 
 export const LIVE_CENTER_HOVER_ICON_BTN = [
   "flex size-6 items-center justify-center rounded-[5px] text-muted-foreground",
+  "[@media(hover:none),(pointer:coarse)]:size-9",
   "transition-colors hover:bg-secondary hover:text-foreground",
   "focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
   "disabled:opacity-40",

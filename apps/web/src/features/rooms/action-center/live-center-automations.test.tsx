@@ -1066,4 +1066,113 @@ describe("LiveCenterAutomationsSection", () => {
       zhCN.actionCenter.viewMoreItems.replace("{count}", "4"),
     );
   });
+
+  it("keeps routine quick actions touch-visible without triggering row selection and preserves desktop hover/focus-within", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(tenantId, owner, "room-rt", "Atlas", "agent-atlas");
+    const routine = makeRoutine(tenantId, owner.id, {
+      id: "rt-touch-2551",
+      name: "Morning PR digest",
+      room_id: room.id,
+    });
+    const runCalls = vi.fn();
+    const toggleCalls = vi.fn();
+    const onSelectRoutine = vi.fn();
+    const onJumpToRoom = vi.fn();
+    const onParentClick = vi.fn();
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [routine],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/routines/{routineId}/run", ({ params }) => {
+        runCalls(params.routineId);
+        return routine;
+      })
+      .on("PATCH", "/v0/routines/{routineId}", ({ params, body }) => {
+        toggleCalls(params.routineId, body);
+        return { ...routine, enabled: false };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const wrapper = document.createElement("div");
+    document.body.appendChild(wrapper);
+    wrapper.addEventListener("click", onParentClick);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveCenterAutomationsSection
+              agentActorId={null}
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onJumpToRoom={onJumpToRoom}
+              onSelectRoutine={onSelectRoutine}
+              query=""
+              rooms={[room]}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+        { container: wrapper.appendChild(document.createElement("div")) },
+      );
+
+      const actions = await screen.findByTestId(
+        "live-center-routine-actions-rt-touch-2551",
+      );
+      expect(actions).toHaveClass(
+        "opacity-0",
+        "pointer-events-none",
+        "group-hover/routine:opacity-100",
+        "group-hover/routine:pointer-events-auto",
+        "group-focus-within/routine:opacity-100",
+        "group-focus-within/routine:pointer-events-auto",
+        "[@media(hover:none),(pointer:coarse)]:opacity-100",
+        "[@media(hover:none),(pointer:coarse)]:pointer-events-auto",
+        "[@media(hover:none),(pointer:coarse)]:static",
+        "[@media(hover:none),(pointer:coarse)]:basis-full",
+        "[@media(hover:none),(pointer:coarse)]:bg-none",
+      );
+
+      const buttons = within(actions).getAllByRole("button");
+      expect(buttons).toHaveLength(3);
+      for (const button of buttons) {
+        expect(button).toHaveClass(
+          "[@media(hover:none),(pointer:coarse)]:size-9",
+        );
+      }
+
+      fireEvent.click(
+        within(actions).getByRole("button", { name: /^Run now / }),
+      );
+      await waitFor(() =>
+        expect(runCalls).toHaveBeenCalledWith("rt-touch-2551"),
+      );
+
+      const pauseBtn = within(actions).getByRole("button", { name: /^Pause / });
+      await waitFor(() => expect(pauseBtn).toBeEnabled());
+      fireEvent.click(pauseBtn);
+      await waitFor(() =>
+        expect(toggleCalls).toHaveBeenCalledWith("rt-touch-2551", {
+          enabled: false,
+          expected_revision: 3,
+        }),
+      );
+
+      fireEvent.click(
+        within(actions).getByRole("button", { name: /^Open in room / }),
+      );
+      expect(onJumpToRoom).toHaveBeenCalledWith("room-rt");
+      expect(onSelectRoutine).not.toHaveBeenCalled();
+      expect(onParentClick).not.toHaveBeenCalled();
+    } finally {
+      wrapper.removeEventListener("click", onParentClick);
+      wrapper.remove();
+    }
+  });
 });

@@ -57,6 +57,7 @@ import {
   LIVE_CENTER_HOVER_ACTION_FADE,
   LIVE_CENTER_HOVER_ACTION_TRAY,
   LIVE_CENTER_HOVER_ICON_BTN,
+  LIVE_CENTER_TOUCH_ACTION_CLUSTER,
   sidebarMessages as tm,
 } from "./live-center-ui";
 import { isExplicitJumpClick } from "./popover-lingerx/activity-popover-types";
@@ -568,7 +569,7 @@ function LiveCenterAutomationsSectionConnected({
             return (
               <div
                 className={cn(
-                  "group/routine relative flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-colors",
+                  "group/routine relative flex min-w-0 items-center gap-x-2 gap-y-1.5 rounded-lg px-2 py-1.5 transition-colors [@media(hover:none),(pointer:coarse)]:flex-wrap",
                   selected
                     ? "bg-accent ring-1 ring-inset ring-border-hover"
                     : "hover:bg-accent focus-within:bg-accent",
@@ -581,7 +582,7 @@ function LiveCenterAutomationsSectionConnected({
                 <button
                   aria-label={needsLabel ? target : undefined}
                   className={cn(
-                    "flex min-w-0 flex-1 items-center gap-2 text-left",
+                    "flex min-w-0 flex-1 items-center gap-2 text-left [@media(hover:none),(pointer:coarse)]:basis-full",
                     "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   )}
                   disabled={!editable && !onSelectRoutine}
@@ -652,7 +653,7 @@ function LiveCenterAutomationsSectionConnected({
                     </p>
                   </div>
                   {nextLabel ? (
-                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground group-hover/routine:invisible group-focus-within/routine:invisible">
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground group-hover/routine:invisible group-focus-within/routine:invisible [@media(hover:none),(pointer:coarse)]:visible!">
                       {nextLabel}
                     </span>
                   ) : null}
@@ -664,6 +665,7 @@ function LiveCenterAutomationsSectionConnected({
                     LIVE_CENTER_HOVER_ACTION_FADE,
                     "group-hover/routine:pointer-events-auto group-hover/routine:opacity-100",
                     "group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100",
+                    LIVE_CENTER_TOUCH_ACTION_CLUSTER,
                   )}
                   data-testid={`live-center-routine-actions-${routine.id}`}
                 >
@@ -676,7 +678,10 @@ function LiveCenterAutomationsSectionConnected({
                         })}
                         className={LIVE_CENTER_HOVER_ICON_BTN}
                         disabled={isBusy}
-                        onClick={() => handleRunRoutineNow(entry)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleRunRoutineNow(entry);
+                        }}
                         title={t(tm.routineRunNow)}
                         type="button"
                       >
@@ -691,7 +696,10 @@ function LiveCenterAutomationsSectionConnected({
                         })}
                         className={LIVE_CENTER_HOVER_ICON_BTN}
                         disabled={isBusy}
-                        onClick={() => handleToggleRoutine(entry)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleToggleRoutine(entry);
+                        }}
                         title={toggleLabel}
                         type="button"
                       >
@@ -707,7 +715,10 @@ function LiveCenterAutomationsSectionConnected({
                         target,
                       })}
                       className={LIVE_CENTER_HOVER_ICON_BTN}
-                      onClick={() => onJumpToRoom(roomId)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onJumpToRoom(roomId);
+                      }}
                       title={t(m.openRoomAria, { name: roomName })}
                       type="button"
                     >
