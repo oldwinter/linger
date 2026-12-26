@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { registerAirgapCloudBlockedCard } from "@/features/rooms/runtime-status/airgap-blocked-slot";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
 import { label as networkActivityLabel } from "@/features/system-monitor/network-activity-shared";
 import { networkMessages } from "@/features/system-monitor/network-activity.messages";
@@ -346,5 +347,67 @@ describe("Air-Gapped Mode Web UI", () => {
         value: prevHeight,
       });
     }
+  });
+
+  it("hides the Engineering-only network activity link and collapses technical details in Everyday Mode", async () => {
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <InterfaceContext.Provider value={everydayValue}>
+          <AirgapProvider
+            initialState={{
+              available: true,
+              enabled: false,
+              blockedCount: 0,
+              enforcement: {
+                teamhub: "inactive",
+                nodeServices: "inactive",
+              },
+            }}
+          >
+            <AirgapCapsule tenantId="tenant_1" />
+          </AirgapProvider>
+        </InterfaceContext.Provider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(screen.queryByTestId("airgap-open-network-activity")).toBeNull();
+    const details = screen.getByTestId<HTMLDetailsElement>(
+      "airgap-tech-details",
+    );
+    expect(details.open).toBe(false);
+    unmount();
+
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: false,
+      blockedCount: 0,
+      enforcement: {
+        teamhub: "inactive",
+        nodeServices: "inactive",
+      },
+    });
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("airgap-open-network-activity"),
+    ).toBeInTheDocument();
   });
 });
