@@ -187,13 +187,32 @@ export function useRoomRuntimeSlashCommands({
 }: UseRoomRuntimeSlashCommandsInput) {
   const t = useT();
   const [notice, setNotice] = useState<RuntimeSlashNotice | null>(null);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const activeScopeRef = useRef({ roomId, tenantId });
   const compactInFlightRef = useRef(false);
   const freshChatInFlightRef = useRef(false);
 
-  // Clear notices when switching rooms.
+  // Track mount lifecycle (StrictMode-safe) and invalidate in-flight scopes on unmount.
   useEffect(() => {
-    setNotice(null);
-  }, [roomId]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+    };
+  }, []);
+
+  // Reset scope epoch, in-flight locks, and notices whenever tenant or room changes.
+  useEffect(() => {
+    const prev = activeScopeRef.current;
+    if (prev.tenantId !== tenantId || prev.roomId !== roomId) {
+      activeScopeRef.current = { roomId, tenantId };
+      scopeEpochRef.current += 1;
+      compactInFlightRef.current = false;
+      freshChatInFlightRef.current = false;
+      setNotice(null);
+    }
+  }, [roomId, tenantId]);
 
   const targetRuntime = useMemo(
     () =>
@@ -241,11 +260,20 @@ export function useRoomRuntimeSlashCommands({
       setNotice({ kind: "info", message: t(m.compactUnavailable) });
       return;
     }
+    const originTenantId = tenantId;
+    const originRoomId = roomId;
+    const originEpoch = scopeEpochRef.current;
+    const isScopeCurrent = () =>
+      mountedRef.current &&
+      scopeEpochRef.current === originEpoch &&
+      activeScopeRef.current.tenantId === originTenantId &&
+      activeScopeRef.current.roomId === originRoomId;
+
     compactInFlightRef.current = true;
     showToast({ message: t(m.compactStarted), tone: "neutral" });
     void teamHubData(
       client.api.POST("/v0/rooms/{roomId}/context-compact", {
-        params: { path: { roomId } },
+        params: { path: { roomId: originRoomId } },
         body: {
           action: "compact",
           agent_actor_id: targetAgent.actor.id,
@@ -256,23 +284,31 @@ export function useRoomRuntimeSlashCommands({
         if (result.status === "compacted") {
           await Promise.all([
             queryClient.invalidateQueries({
-              queryKey: roomContextTelemetryQueryKey(tenantId, roomId),
+              queryKey: roomContextTelemetryQueryKey(
+                originTenantId,
+                originRoomId,
+              ),
             }),
             queryClient.invalidateQueries({
-              queryKey: roomMessagesQueryKey(tenantId, roomId),
+              queryKey: roomMessagesQueryKey(originTenantId, originRoomId),
             }),
           ]);
+          if (!isScopeCurrent()) return;
           setNotice(null);
           showToast({ message: t(m.compactDone), tone: "success" });
         } else if (result.status === "nothing_to_compact") {
+          if (!isScopeCurrent()) return;
           setNotice({ kind: "info", message: t(m.compactNothing) });
         } else if (result.status === "busy") {
+          if (!isScopeCurrent()) return;
           setNotice({ kind: "info", message: t(m.compactBusy) });
         } else {
+          if (!isScopeCurrent()) return;
           setNotice({ kind: "info", message: t(m.compactUnavailable) });
         }
       })
       .catch((error) => {
+        if (!isScopeCurrent()) return;
         const message =
           error instanceof TeamHubError && error.message.trim()
             ? error.message
@@ -280,7 +316,9 @@ export function useRoomRuntimeSlashCommands({
         setNotice({ kind: "info", message });
       })
       .finally(() => {
-        compactInFlightRef.current = false;
+        if (scopeEpochRef.current === originEpoch) {
+          compactInFlightRef.current = false;
+        }
       });
   }, [
     agentWorking,
@@ -386,22 +424,40 @@ export function useRoomRuntimeSlashCommands({
 
   const confirmFreshChat = useCallback(() => {
     if (!canStartFreshChat || freshChatInFlightRef.current) return;
+    const originTenantId = tenantId;
+    const originRoomId = roomId;
+    const originParentRoomId = freshChatParentRoomId;
+    const originEpoch = scopeEpochRef.current;
+    const isScopeCurrent = () =>
+      mountedRef.current &&
+      scopeEpochRef.current === originEpoch &&
+      activeScopeRef.current.tenantId === originTenantId &&
+      activeScopeRef.current.roomId === originRoomId;
+
     freshChatInFlightRef.current = true;
     setNotice({ kind: "confirm_fresh_chat", pending: true });
-    void createRoomSideChat(client, freshChatParentRoomId)
+    void createRoomSideChat(client, originParentRoomId)
       .then((created) => {
-        invalidateRoomSideChats(queryClient, tenantId, freshChatParentRoomId);
+        invalidateRoomSideChats(
+          queryClient,
+          originTenantId,
+          originParentRoomId,
+        );
+        if (!isScopeCurrent()) return;
         setNotice(null);
         void navigate(
-          `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(created.id)}/chat`,
+          `/t/${encodeURIComponent(originTenantId)}/rooms/${encodeURIComponent(created.id)}/chat`,
           { state: { focusComposer: true } },
         );
       })
       .catch(() => {
+        if (!isScopeCurrent()) return;
         setNotice({ kind: "info", message: t(m.freshChatFailed) });
       })
       .finally(() => {
-        freshChatInFlightRef.current = false;
+        if (scopeEpochRef.current === originEpoch) {
+          freshChatInFlightRef.current = false;
+        }
       });
   }, [
     canStartFreshChat,
@@ -409,6 +465,7 @@ export function useRoomRuntimeSlashCommands({
     freshChatParentRoomId,
     navigate,
     queryClient,
+    roomId,
     t,
     tenantId,
   ]);

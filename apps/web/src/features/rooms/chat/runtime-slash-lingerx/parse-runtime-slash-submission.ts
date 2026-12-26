@@ -83,26 +83,21 @@ export function parseRuntimeSlashSubmission(
 
   // Special routing for `/compact`:
   // - Bare `/compact` (no args) always routes to Layer 2 unified LingerX compaction.
-  // - `/compact <instructions>` routes to Layer 1 passthrough when the target
-  //   runtime supports Layer 1 `compact` (e.g. Antigravity); otherwise Layer 2.
+  // - `/compact <instructions>` (including chained commands like `/compact /plan ...`)
+  //   falls through into the Layer 1 chained-command loop when the target runtime
+  //   supports Layer 1 `compact` (e.g. Antigravity); otherwise routes to Layer 2.
   if (firstCmd === "compact") {
-    if (
+    const canPassthroughCompact =
       remainder.length > 0 &&
-      input.targetRuntime &&
-      input.allowedLayer1Commands.has("compact")
-    ) {
+      Boolean(input.targetRuntime) &&
+      input.allowedLayer1Commands.has("compact");
+    if (!canPassthroughCompact) {
       return {
-        kind: "layer1_passthrough",
-        runtime: input.targetRuntime,
-        commands: ["compact"],
-        promptBody: remainder,
+        kind: "layer2_action",
+        command: "compact",
+        remainder,
       };
     }
-    return {
-      kind: "layer2_action",
-      command: "compact",
-      remainder,
-    };
   }
 
   // Layer 2 native LingerX actions (never forwarded as Layer 1).

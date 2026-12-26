@@ -9,6 +9,8 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import runtimeSlashZhCn from "@/i18n/locales/lingerx/runtime-slash.zh-CN.json";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -119,6 +121,7 @@ function makeComputer(
 }
 
 afterEach(() => {
+  clearToasts();
   resetLanguageForTest();
 });
 
@@ -404,7 +407,7 @@ describe("parseRuntimeSlashSubmission", () => {
     });
   });
 
-  it("splits /compact between Layer 2 (bare) and Layer 1 (with instructions on Antigravity)", () => {
+  it("splits /compact between Layer 2 (bare) and Layer 1 chained passthrough (with args on Antigravity)", () => {
     expect(
       parseRuntimeSlashSubmission({
         allowedLayer1Commands: allowed,
@@ -420,27 +423,108 @@ describe("parseRuntimeSlashSubmission", () => {
     expect(
       parseRuntimeSlashSubmission({
         allowedLayer1Commands: allowed,
-        body: "/compact keep auth schema decisions",
+        body: "  /compact   ",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer2_action",
+      command: "compact",
+      remainder: "",
+    });
+
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact Keep API findings",
         targetRuntime: "antigravity",
       }),
     ).toEqual({
       kind: "layer1_passthrough",
       runtime: "antigravity",
       commands: ["compact"],
-      promptBody: "keep auth schema decisions",
+      promptBody: "Keep API findings",
     });
 
-    // Non-Antigravity runtime without Layer 1 compact keeps `/compact` on Layer 2.
+    // Chained commands starting with `/compact` preserve all valid Layer 1 commands.
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact /plan Keep API findings",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer1_passthrough",
+      runtime: "antigravity",
+      commands: ["compact", "plan"],
+      promptBody: "Keep API findings",
+    });
+
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact /plan /grill-me Design auth",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer1_passthrough",
+      runtime: "antigravity",
+      commands: ["compact", "plan", "grill-me"],
+      promptBody: "Design auth",
+    });
+
+    // Deduplicates repeated `/compact` while preserving subsequent chained commands.
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact /compact /plan Design auth",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer1_passthrough",
+      runtime: "antigravity",
+      commands: ["compact", "plan"],
+      promptBody: "Design auth",
+    });
+
+    // Real filesystem paths after `/compact` are preserved in promptBody.
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact /etc/hosts check file",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer1_passthrough",
+      runtime: "antigravity",
+      commands: ["compact"],
+      promptBody: "/etc/hosts check file",
+    });
+
+    // Excluded commands like `/usage` are never chained into Layer 1 commands.
+    expect(
+      parseRuntimeSlashSubmission({
+        allowedLayer1Commands: allowed,
+        body: "/compact /usage foo",
+        targetRuntime: "antigravity",
+      }),
+    ).toEqual({
+      kind: "layer1_passthrough",
+      runtime: "antigravity",
+      commands: ["compact"],
+      promptBody: "/usage foo",
+    });
+
+    // Non-Antigravity runtime without Layer 1 compact keeps `/compact ...` on Layer 2.
     expect(
       parseRuntimeSlashSubmission({
         allowedLayer1Commands: new Set(),
-        body: "/compact keep auth schema decisions",
+        body: "/compact /plan keep auth schema decisions",
         targetRuntime: "codex",
       }),
     ).toEqual({
       kind: "layer2_action",
       command: "compact",
-      remainder: "keep auth schema decisions",
+      remainder: "/plan keep auth schema decisions",
     });
   });
 
@@ -809,5 +893,313 @@ describe("useRoomRuntimeSlashCommands & RoomMessageSender wire integration", () 
       { name: "goal" },
       { name: "plan" },
     ]);
+  });
+
+  it("clears notices and pending confirmation when tenantId changes even with the same roomId", () => {
+    const queryClient = new QueryClient();
+    const agyAgent = makeAntigravityAgent();
+    const room = makeRoom();
+    const client = {
+      api: { POST: vi.fn() },
+    } as unknown as TeamHubClient;
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>{children}</MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ roomId, tenantId }: { roomId: string; tenantId: string }) =>
+        useRoomRuntimeSlashCommands({
+          activeSteerableAgentId: null,
+          agentRegistrations: new Map([[agyAgent.actor.id, agyAgent]]),
+          agentWorking: false,
+          client,
+          currentActorId: "human-1",
+          directAgentRegistration: agyAgent,
+          focusComposer: vi.fn(),
+          localComputers: [makeComputer()],
+          localJuryEnabled: false,
+          navigate: vi.fn(),
+          openJuryDialog: vi.fn(),
+          openManageSkills: vi.fn(),
+          openModelSwitcher: vi.fn(),
+          queryClient,
+          room: { ...room, id: roomId, tenant_id: tenantId },
+          roomId,
+          roomMembers: [{ actor: agyAgent.actor }],
+          simpleMode: false,
+          tenantId,
+        }),
+      {
+        initialProps: { roomId: "room-shared", tenantId: "tenant-1" },
+        wrapper,
+      },
+    );
+
+    act(() => {
+      result.current.executeLayer2Action("clear", "");
+    });
+    expect(result.current.notice).toEqual({
+      kind: "confirm_fresh_chat",
+      pending: false,
+    });
+
+    // Switch tenant with the same roomId -> clears pending fresh-chat confirmation.
+    rerender({ roomId: "room-shared", tenantId: "tenant-2" });
+    expect(result.current.notice).toBeNull();
+
+    // Also clears Layer 3 info notices on tenant switch.
+    act(() => {
+      result.current.showLayer3Guidance("config", "settings");
+    });
+    expect(result.current.notice?.kind).toBe("info");
+    rerender({ roomId: "room-shared", tenantId: "tenant-3" });
+    expect(result.current.notice).toBeNull();
+  });
+
+  it("suppresses stale confirmFreshChat navigation and error notices across room/tenant switches and unmount", async () => {
+    const queryClient = new QueryClient();
+    const agyAgent = makeAntigravityAgent();
+    const room = makeRoom();
+    const navigate = vi.fn();
+
+    let resolveFirst!: (val: {
+      data: { id: string };
+      error: undefined;
+    }) => void;
+    let rejectSecond!: (err: unknown) => void;
+    let resolveThird!: (val: {
+      data: { id: string };
+      error: undefined;
+    }) => void;
+
+    const postMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: { id: string }; error: undefined }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: { id: string }; error: undefined }>((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+
+    const client = {
+      api: { POST: postMock },
+    } as unknown as TeamHubClient;
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>{children}</MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ roomId, tenantId }: { roomId: string; tenantId: string }) =>
+        useRoomRuntimeSlashCommands({
+          activeSteerableAgentId: null,
+          agentRegistrations: new Map([[agyAgent.actor.id, agyAgent]]),
+          agentWorking: false,
+          client,
+          currentActorId: "human-1",
+          directAgentRegistration: agyAgent,
+          focusComposer: vi.fn(),
+          localComputers: [makeComputer()],
+          localJuryEnabled: false,
+          navigate,
+          openJuryDialog: vi.fn(),
+          openManageSkills: vi.fn(),
+          openModelSwitcher: vi.fn(),
+          queryClient,
+          room: { ...room, id: roomId, tenant_id: tenantId },
+          roomId,
+          roomMembers: [{ actor: agyAgent.actor }],
+          simpleMode: false,
+          tenantId,
+        }),
+      {
+        initialProps: { roomId: "room-a", tenantId: "tenant-1" },
+        wrapper,
+      },
+    );
+
+    // 1. Start fresh chat in Room A, switch to Room B before resolve -> no navigate hijack.
+    act(() => {
+      result.current.confirmFreshChat();
+    });
+    expect(result.current.notice).toEqual({
+      kind: "confirm_fresh_chat",
+      pending: true,
+    });
+    rerender({ roomId: "room-b", tenantId: "tenant-1" });
+    expect(result.current.notice).toBeNull();
+
+    await act(async () => {
+      resolveFirst({ data: { id: "side-chat-a" }, error: undefined });
+      await Promise.resolve();
+    });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(result.current.notice).toBeNull();
+
+    // 2. Start fresh chat in Tenant 1, switch to Tenant 2 before reject -> no error bleed.
+    act(() => {
+      result.current.confirmFreshChat();
+    });
+    rerender({ roomId: "room-b", tenantId: "tenant-2" });
+    await act(async () => {
+      rejectSecond(new Error("boom"));
+      await Promise.resolve();
+    });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(result.current.notice).toBeNull();
+
+    // 3. Start fresh chat then unmount before resolve -> no navigate call after unmount.
+    act(() => {
+      result.current.confirmFreshChat();
+    });
+    unmount();
+    await act(async () => {
+      resolveThird({ data: { id: "side-chat-unmounted" }, error: undefined });
+      await Promise.resolve();
+    });
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("suppresses stale handleCompact notices and completion toasts across room/tenant switches", async () => {
+    const queryClient = new QueryClient();
+    const agyAgent = makeAntigravityAgent();
+    const room = makeRoom();
+
+    let resolveFirst!: (val: {
+      data: { status: "compacted" };
+      error: undefined;
+    }) => void;
+    let rejectSecond!: (err: unknown) => void;
+    let resolveThird!: (val: {
+      data: { status: "nothing_to_compact" };
+      error: undefined;
+    }) => void;
+
+    const postMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: { status: "compacted" }; error: undefined }>(
+            (resolve) => {
+              resolveFirst = resolve;
+            },
+          ),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{
+            data: { status: "nothing_to_compact" };
+            error: undefined;
+          }>((resolve) => {
+            resolveThird = resolve;
+          }),
+      );
+
+    const client = {
+      api: { POST: postMock },
+    } as unknown as TeamHubClient;
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>{children}</MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ roomId, tenantId }: { roomId: string; tenantId: string }) =>
+        useRoomRuntimeSlashCommands({
+          activeSteerableAgentId: null,
+          agentRegistrations: new Map([[agyAgent.actor.id, agyAgent]]),
+          agentWorking: false,
+          client,
+          currentActorId: "human-1",
+          directAgentRegistration: agyAgent,
+          focusComposer: vi.fn(),
+          localComputers: [makeComputer()],
+          localJuryEnabled: false,
+          navigate: vi.fn(),
+          openJuryDialog: vi.fn(),
+          openManageSkills: vi.fn(),
+          openModelSwitcher: vi.fn(),
+          queryClient,
+          room: { ...room, id: roomId, tenant_id: tenantId },
+          roomId,
+          roomMembers: [{ actor: agyAgent.actor }],
+          simpleMode: false,
+          tenantId,
+        }),
+      {
+        initialProps: { roomId: "room-a", tenantId: "tenant-1" },
+        wrapper,
+      },
+    );
+
+    // 1. Compact in Room A, switch to Room B before resolve -> no stale completion toast.
+    act(() => {
+      result.current.executeLayer2Action("compact", "");
+    });
+    clearToasts();
+    rerender({ roomId: "room-b", tenantId: "tenant-1" });
+
+    await act(async () => {
+      resolveFirst({ data: { status: "compacted" }, error: undefined });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.notice).toBeNull();
+    expect(getToastsSnapshot()).toEqual([]);
+
+    // 2. Compact in Tenant 1, switch to Tenant 2 before reject -> no raw error bleed.
+    act(() => {
+      result.current.executeLayer2Action("compact", "");
+    });
+    rerender({ roomId: "room-b", tenantId: "tenant-2" });
+
+    await act(async () => {
+      rejectSecond(
+        new TeamHubError({
+          code: "COMPACT_FAILED",
+          message: "Room A private error",
+          status: 500,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(result.current.notice).toBeNull();
+
+    // 3. Compact in Room B, switch to Room C before nothing_to_compact -> no notice bleed.
+    act(() => {
+      result.current.executeLayer2Action("compact", "");
+    });
+    rerender({ roomId: "room-c", tenantId: "tenant-2" });
+
+    await act(async () => {
+      resolveThird({
+        data: { status: "nothing_to_compact" },
+        error: undefined,
+      });
+      await Promise.resolve();
+    });
+    expect(result.current.notice).toBeNull();
   });
 });
