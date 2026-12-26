@@ -108,10 +108,10 @@ export function receiptBadgeLabel(
 
 export function receiptBadgeClassName(mark: RearviewMark): string {
   if (mark === REARVIEW_MARK_OK) {
-    return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    return "border-app-success/30 bg-app-success/10 text-app-success";
   }
   if (mark === REARVIEW_MARK_ERROR) {
-    return "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    return "border-app-danger/30 bg-app-danger/10 text-app-danger";
   }
-  return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  return "border-app-warning/30 bg-app-warning/10 text-app-warning";
 }

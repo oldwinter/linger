@@ -250,14 +250,14 @@ export function RearviewLedgerCard({
                 aria-label={t(m.milestoneDismissAria, {
                   milestone: String(status.lastMilestone),
                 })}
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-300"
+                className="inline-flex items-center gap-1.5 rounded-full border border-app-warning/30 bg-app-warning/10 px-2 py-0.5 text-[11px] font-medium text-app-warning transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 data-testid="rearview-milestone-dot"
                 onClick={() => void handleAckMilestone()}
                 type="button"
               >
                 <span
                   aria-hidden="true"
-                  className="size-1.5 rounded-full bg-amber-500"
+                  className="size-1.5 rounded-full bg-app-warning"
                 />
                 <span>
                   {t(m.milestoneBadge, {
@@ -331,27 +331,27 @@ export function RearviewLedgerCard({
                 {status?.count ?? 0}
               </p>
             </div>
-            <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2">
-              <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+            <div className="rounded-xl border border-app-success/30 bg-app-status-success-surface px-3 py-2">
+              <p className="text-[11px] text-app-success">
                 {"\u2713"} {t(m.receiptOkLabel)}
               </p>
-              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-app-success">
                 {status?.okCount ?? 0}
               </p>
             </div>
-            <div className="rounded-xl border border-rose-500/20 bg-rose-500/5 px-3 py-2">
-              <p className="text-[11px] text-rose-700 dark:text-rose-300">
+            <div className="rounded-xl border border-app-danger/30 bg-app-danger/5 px-3 py-2">
+              <p className="text-[11px] text-app-danger">
                 ! {t(m.receiptErrorLabel)}
               </p>
-              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-app-danger">
                 {status?.errorCount ?? 0}
               </p>
             </div>
-            <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-3 py-2">
-              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+            <div className="rounded-xl border border-app-warning/25 bg-app-warning/10 px-3 py-2">
+              <p className="text-[11px] text-app-warning">
                 ? {t(m.receiptUnknownLabel)}
               </p>
-              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-amber-700 dark:text-amber-300">
+              <p className="mt-0.5 font-mono text-base font-semibold tabular-nums text-app-warning">
                 {status?.unknownCount ?? 0}
               </p>
             </div>

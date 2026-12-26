@@ -101,6 +101,7 @@ export function RearviewComposerChips({
               aria-label={t(m.chipRemoveAria, { id: entry.i })}
               className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid={`rearview-composer-chip-remove-${entry.i}`}
+              data-voice-risk="never"
               onClick={() => onRemove(entry.i)}
               type="button"
             >

@@ -97,7 +97,7 @@ export function RearviewSnapshotDialog({
               >
                 {t(m.snapshotModalTitle)}
               </h2>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+              <span className="inline-flex items-center gap-1 rounded-full border border-app-success/30 bg-app-success/10 px-2 py-0.5 text-[11px] font-medium text-app-success">
                 <Icon icon={ShieldCheckIcon} size={12} />
                 <span>{t(m.snapshotPublicOnlyBadge)}</span>
               </span>
@@ -352,6 +352,7 @@ export function RearviewEntriesDrawer({
       <button
         aria-label={t(m.drawerCloseAria)}
         className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+        data-voice-close=""
         onClick={onClose}
         tabIndex={-1}
         type="button"
@@ -372,6 +373,7 @@ export function RearviewEntriesDrawer({
           <button
             aria-label={t(m.drawerCloseAria)}
             className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-close=""
             onClick={onClose}
             type="button"
           >
@@ -383,7 +385,7 @@ export function RearviewEntriesDrawer({
           <div className="flex flex-wrap items-center gap-2">
             <input
               aria-label={t(m.drawerSearchPlaceholder)}
-              className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="rearview-drawer-search"
               onChange={(event) => {
                 const next = event.target.value;
