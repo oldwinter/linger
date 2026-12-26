@@ -9,6 +9,14 @@ import {
   commandManifest,
   legacyConfirmExitZeroCommands,
 } from "../../apps/teamhub-cli/src/command-manifest.js";
+import {
+  auditAgentApiOrphans,
+  collectAgentOpenApiNormalizedOps,
+  collectCliReferencedAgentPaths,
+  collectMountedGoAgentRoutes,
+  DAEMON_OR_INTERNAL_AGENT_ROUTES,
+  NON_OPENAPI_DIRECT_AGENT_ROUTES,
+} from "./agent-api-orphan-gate.js";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const publicOpenApiPath = path.join(
@@ -982,6 +990,17 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       mapped_cli: ["system", "status"],
       server_action: "system_status",
     });
+
+    // Personal Pulse Goals read query is wired to `teamhub pulse goals` (Tier A)
+    // while goal creation, contract edits, and deletion stay human-only.
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/personal-pulse/goals"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["pulse", "goals"],
+      server_action: "get_personal_goals",
+    });
     expect(
       byKey.get(
         "GET /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream",
@@ -1180,6 +1199,76 @@ var actionPolicyTable = map[string]ActionPolicy{
       expect.stringContaining(
         'Hard DENY human-only action "submit_privacy_router_decision"',
       ),
+    ]);
+  });
+
+  it("enforces zero untracked orphaned Agent API routes and audits non-OpenAPI local-media routes", () => {
+    const mountedRoutes = collectMountedGoAgentRoutes(repoRoot);
+    const openApiOps = collectAgentOpenApiNormalizedOps(repoRoot);
+    const cliReferencedPaths = collectCliReferencedAgentPaths(repoRoot);
+
+    expect(mountedRoutes.length).toBeGreaterThan(200);
+    expect(openApiOps.size).toBeGreaterThan(200);
+    expect(
+      cliReferencedPaths.has("/api/agent/v1/personal-pulse/goals/query"),
+    ).toBe(true);
+
+    const audit = auditAgentApiOrphans({
+      mountedRoutes,
+      openApiOps,
+      cliReferencedPaths,
+      daemonOrInternalAllowlist: DAEMON_OR_INTERNAL_AGENT_ROUTES,
+      nonOpenApiAllowlist: NON_OPENAPI_DIRECT_AGENT_ROUTES,
+    });
+
+    expect(
+      audit.untrackedOrphans,
+      "Mounted /api/agent/v1/* routes missing both live teamhub-cli wiring and DAEMON_OR_INTERNAL_AGENT_ROUTES allowlist",
+    ).toEqual([]);
+    expect(
+      audit.staleDaemonAllowlist,
+      "Stale entries in DAEMON_OR_INTERNAL_AGENT_ROUTES not mounted in TeamHub",
+    ).toEqual([]);
+    expect(
+      audit.cliWiredDaemonAllowlist,
+      "Routes in DAEMON_OR_INTERNAL_AGENT_ROUTES are already wired in teamhub-cli; remove from allowlist",
+    ).toEqual([]);
+    expect(audit.emptyReasons).toEqual([]);
+    expect(
+      audit.undocumentedNonOpenApi,
+      "Mounted /api/agent/v1/* routes missing from teamhub-agent-api/openapi.yaml and NON_OPENAPI_DIRECT_AGENT_ROUTES",
+    ).toEqual([]);
+    expect(
+      audit.staleNonOpenApiAllowlist,
+      "Stale entries in NON_OPENAPI_DIRECT_AGENT_ROUTES",
+    ).toEqual([]);
+
+    // Synthetic drift verification: catches untracked orphan routes, stale
+    // allowlist entries, and undocumented off-spec routes.
+    const synthetic = auditAgentApiOrphans({
+      mountedRoutes: [
+        {
+          method: "POST",
+          path: "/api/agent/v1/example/orphan",
+          key: "POST /api/agent/v1/example/orphan",
+          sourceFile: "routes_agent_api.go",
+        },
+      ],
+      openApiOps: new Set(),
+      cliReferencedPaths: new Set(),
+      daemonOrInternalAllowlist: {
+        "POST /api/agent/v1/deleted/route": "stale entry",
+      },
+      nonOpenApiAllowlist: {},
+    });
+    expect(synthetic.untrackedOrphans).toEqual([
+      "POST /api/agent/v1/example/orphan (routes_agent_api.go)",
+    ]);
+    expect(synthetic.staleDaemonAllowlist).toEqual([
+      "POST /api/agent/v1/deleted/route",
+    ]);
+    expect(synthetic.undocumentedNonOpenApi).toEqual([
+      "POST /api/agent/v1/example/orphan (routes_agent_api.go)",
     ]);
   });
 });

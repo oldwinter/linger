@@ -165,77 +165,11 @@ func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
 	if routePath == "" {
 		routePath = rawPath
 	}
-	switch method + " " + routePath {
-	case http.MethodGet + " /api/agent/v1/files",
-		http.MethodGet + " /api/agent/v1/files/:documentId/content",
-		http.MethodGet + " /api/agent/v1/files/:documentId/assets/:assetId/content",
-		http.MethodGet + " /api/agent/v1/skills/packages/:manifestId",
-		http.MethodGet + " /api/agent/v1/mcp-servers",
-		http.MethodGet + " /api/agent/v1/look-around/config",
-		http.MethodGet + " /api/agent/v1/look-around/suggestions",
-		http.MethodPost + " /api/agent/v1/look-around/suggestions",
-		http.MethodGet + " /api/agent/v1/crew/overview",
-		http.MethodPost + " /api/agent/v1/crew/dry-run",
-		http.MethodPost + " /api/agent/v1/crew/resolve",
-		http.MethodGet + " /api/agent/v1/sidebar",
-		http.MethodGet + " /api/agent/v1/inbox/needs-you",
-		http.MethodPost + " /api/agent/v1/rooms/get",
-		http.MethodPost + " /api/agent/v1/messages/pins/list",
-		http.MethodPost + " /api/agent/v1/side-chats/list",
-		http.MethodPost + " /api/agent/v1/side-chats/compare",
-		http.MethodGet + " /api/agent/v1/wiki/status",
-		http.MethodGet + " /api/agent/v1/wiki/preview",
-		http.MethodGet + " /api/agent/v1/wiki/graph",
-		http.MethodPost + " /api/agent/v1/wiki/related",
-		http.MethodGet + " /api/agent/v1/wiki/annotations",
-		http.MethodGet + " /api/agent/v1/wiki/memory",
-		http.MethodPost + " /api/agent/v1/wiki/memory/get",
-		http.MethodGet + " /api/agent/v1/studio/snapshot",
-		http.MethodGet + " /api/agent/v1/studio/timelapse",
-		http.MethodGet + " /api/agent/v1/alchemy/status",
-		http.MethodGet + " /api/agent/v1/widgets",
-		http.MethodGet + " /api/agent/v1/briefing/asr/status",
-		http.MethodGet + " /api/agent/v1/briefing/tts/status",
-		http.MethodGet + " /api/agent/v1/computer/local-media/artifacts/:artifactId",
-		http.MethodPost + " /api/agent/v1/messages/read",
-		http.MethodPost + " /api/agent/v1/messages/search",
-		http.MethodPost + " /api/agent/v1/knowledge/read",
-		http.MethodPost + " /api/agent/v1/knowledge/search",
-		http.MethodPost + " /api/agent/v1/tracking-items/list",
-		http.MethodPost + " /api/agent/v1/room-members/query",
-		http.MethodPost + " /api/agent/v1/team-md/query",
-		http.MethodPost + " /api/agent/v1/routines/query",
-		http.MethodPost + " /api/agent/v1/routines/get",
-		http.MethodPost + " /api/agent/v1/routines/runs/query",
-		http.MethodPost + " /api/agent/v1/agents/get",
-		http.MethodPost + " /api/agent/v1/agents/templates",
-		http.MethodPost + " /api/agent/v1/available-agents",
-		http.MethodPost + " /api/agent/v1/apps/connections",
-		http.MethodPost + " /api/agent/v1/apps/tools/search",
-		http.MethodPost + " /api/agent/v1/apps/auto-reminders/list",
-		http.MethodPost + " /api/agent/v1/personal-profile/query",
-		http.MethodPost + " /api/agent/v1/personal-pulse/goals/query",
-		http.MethodPost + " /api/agent/v1/account-profile/query",
-		http.MethodPost + " /api/agent/v1/computer/permissions/status",
-		// callAgentHerdrCore enforces the strict read-only tool allowlist.
-		http.MethodPost + " /api/agent/v1/computer/herdr-core/call",
-		http.MethodPost + " /api/agent/v1/computer/local-media/models",
-		http.MethodPost + " /api/agent/v1/computer/local-media/jobs/:jobId",
-		http.MethodPost + " /api/agent/v1/computer/local-ocr",
-		http.MethodPost + " /api/agent/v1/proactive/subscriptions/list",
-		http.MethodPost + " /api/agent/v1/webhooks/query",
-		http.MethodPost + " /api/agent/v1/webhooks/get",
-		http.MethodPost + " /api/agent/v1/webhooks/deliveries",
-		http.MethodPost + " /api/agent/v1/external-channels/askers/query",
-		http.MethodPost + " /api/agent/v1/external-channels/bindings/query",
-		http.MethodPost + " /api/agent/v1/external-channels/threads/query",
-		http.MethodPost + " /api/agent/v1/document-comments/thread",
-		http.MethodPost + " /api/agent/v1/web/backends/query",
-		http.MethodPost + " /api/agent/v1/web/search",
-		http.MethodPost + " /api/agent/v1/web/open":
-		return true
+	entry, ok := agentAPIRoutePolicyTable[method+" "+routePath]
+	if !ok {
+		return false
 	}
-	return false
+	return entry.allowsReadOnlySweep()
 }
 
 // rejectEmptyAgentBodyExecutionClaims runs after authentication on POST Agent

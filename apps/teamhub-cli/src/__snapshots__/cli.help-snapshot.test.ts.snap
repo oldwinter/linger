@@ -6325,6 +6325,27 @@ Options:
 {"command":["profile","skill","publish"],"description":"Publish a deterministic Skill package from an existing folder.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["folder_path"],"properties":{"folder_path":{"type":"string","minLength":1,"description":"Local skill folder containing SKILL.md."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["status","skill_id","name","manifest_version","binding_version","replayed"],"properties":{"status":{"enum":["published","unchanged"]},"skill_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"manifest_version":{"type":"string","minLength":1},"binding_version":{"type":"integer","minimum":1},"replayed":{"type":"boolean"}}},"cli":{"usage":["teamhub profile skill publish [flags]"],"arguments":["<folder>"],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "pulse goals": {
+    "help": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
+",
+    "schema": "exit 0
+{"command":["pulse","goals"],"description":"Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["all","active","paused","achieved","archived"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["goals"],"properties":{"goals":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","outcome","status","health","cadence","contract_locked","contract_revision","progress_percent","checkpoints","boundaries","linked_work_item_ids"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"outcome":{"type":"string"},"status":{"type":"string"},"health":{"type":"string"},"health_reason":{"type":"string"},"cadence":{"type":"string"},"target_date":{"type":"string"},"contract_locked":{"type":"boolean"},"contract_revision":{"type":"integer"},"progress_percent":{"type":"integer"},"checkpoints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","kind","verified"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string"},"verified":{"type":"boolean"},"ready_to_verify":{"type":"boolean"},"work_item_id":{"type":"string"},"evidence_note":{"type":"string"}}}},"boundaries":{"type":"object","additionalProperties":false,"properties":{"write_policy":{"type":"string"},"budget_cap":{"type":"string"},"quiet_hours":{"type":"string"},"notes":{"type":"string"}}},"linked_work_item_ids":{"type":"array","items":{"type":"string"}}}}}}},"cli":{"usage":["[--status <all|active|paused|achieved|archived>] [flags]"],"arguments":[],"options":{"--status":{"description":"Filter goals by status: all, active (default), paused, achieved, or archived."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).","Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI."]}}
+",
+  },
   "room archive": {
     "help": "exit 0
 teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
@@ -8778,6 +8799,7 @@ Commands:
   privacy
   proactive
   profile
+  pulse
   room
   routine
   side-chat
@@ -11816,6 +11838,22 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+",
+  "pulse": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
 ",
   "room": "exit 0
 teamhub room create [flags]
