@@ -82,7 +82,14 @@ import {
   type WatchPipWindowHandle,
 } from "./module.js";
 import {
+  WatchPipPolicySyncer,
+  type WatchPipPolicySyncInput,
+} from "./policy-sync.js";
+import {
+  WATCH_PIP_MAX_FRAME_BASE64_LENGTH,
+  WATCH_PIP_MAX_FRAME_BYTES,
   resolveAntiOverlapWatchPipBounds,
+  sanitizeWatchPipFrameDataUrl,
   type WatchPipRect,
 } from "./window-geometry.js";
 
@@ -161,8 +168,11 @@ function makeFakeWindow(initial: WatchPipRect) {
 
 function makeHarness(options?: {
   readonly platform?: "darwin" | "win32" | "linux";
-  readonly systemVersion?: string;
+  readonly systemVersion?: string | null;
   readonly workArea?: WatchPipRect;
+  readonly syncWatchPipPolicy?: (
+    patch: WatchPipDaemonPolicyPatch,
+  ) => Promise<boolean>;
 }) {
   let nowMs = 1_700_000_000_000;
   let configData: Record<string, unknown> = {
@@ -205,6 +215,9 @@ function makeHarness(options?: {
     },
     syncWatchPipPolicy: async (patch) => {
       syncedPolicies.push(patch);
+      if (options?.syncWatchPipPolicy) {
+        return options.syncWatchPipPolicy(patch);
+      }
       return true;
     },
   };
@@ -259,7 +272,10 @@ function makeHarness(options?: {
       }),
     },
     platform: options?.platform ?? "darwin",
-    systemVersion: () => options?.systemVersion ?? "14.6.1",
+    systemVersion: () =>
+      options?.systemVersion === null
+        ? undefined
+        : (options?.systemVersion ?? "14.6.1"),
     headless: () => false,
     now: () => nowMs,
     isDarkTheme: () => true,
@@ -390,12 +406,154 @@ describe("Alma A9 Phase 2: geometry anti-overlap & platform gating", () => {
     );
   });
 
-  it("gates native macOS FloatingPIP strictly to darwin >= 14.0", () => {
+  it("gates native macOS FloatingPIP strictly to darwin >= 14.0 and fails closed on unknown versions", () => {
     expect(isMacOSNativePipCapable("darwin", "14.0")).toBe(true);
     expect(isMacOSNativePipCapable("darwin", "15.3.1")).toBe(true);
+    expect(isMacOSNativePipCapable("darwin", "13.6")).toBe(false);
     expect(isMacOSNativePipCapable("darwin", "13.6.7")).toBe(false);
+    expect(isMacOSNativePipCapable("darwin", undefined)).toBe(false);
+    expect(isMacOSNativePipCapable("darwin", "")).toBe(false);
+    expect(isMacOSNativePipCapable("darwin", "   ")).toBe(false);
+    expect(isMacOSNativePipCapable("darwin", "unknown")).toBe(false);
+    expect(isMacOSNativePipCapable("darwin", "14-beta")).toBe(false);
     expect(isMacOSNativePipCapable("win32", "10.0.22631")).toBe(false);
     expect(isMacOSNativePipCapable("linux", "6.8.0")).toBe(false);
+  });
+
+  it("handles vertically offset negative-Y secondary displays in anti-overlap geometry", () => {
+    const upperSecondaryWorkArea: WatchPipRect = {
+      x: 0,
+      y: -1080,
+      width: 1920,
+      height: 1080,
+    };
+    const nativeCard: WatchPipRect = {
+      x: 1540,
+      y: -250,
+      width: 340,
+      height: 226,
+    };
+    const desired: WatchPipRect = {
+      x: 1520,
+      y: -270,
+      width: 380,
+      height: 250,
+    };
+    const res = resolveAntiOverlapWatchPipBounds(
+      desired,
+      upperSecondaryWorkArea,
+      [nativeCard],
+    );
+    expect(res.shifted).toBe(true);
+    expect(res.bounds.y).toBeGreaterThanOrEqual(upperSecondaryWorkArea.y);
+    expect(res.bounds.y + res.bounds.height + 14).toBeLessThanOrEqual(
+      nativeCard.y,
+    );
+  });
+
+  it("enforces the 192 KiB decoded frame size hard cap in sanitizeWatchPipFrameDataUrl", () => {
+    const exactLimitBase64 = Buffer.alloc(
+      WATCH_PIP_MAX_FRAME_BYTES,
+      0x41,
+    ).toString("base64");
+    expect(exactLimitBase64.length).toBe(WATCH_PIP_MAX_FRAME_BASE64_LENGTH);
+    const exactJpegUrl = `data:image/jpeg;base64,${exactLimitBase64}`;
+    const exactPngUrl = `data:image/png;base64,${exactLimitBase64}`;
+    expect(sanitizeWatchPipFrameDataUrl(exactJpegUrl)).toBe(exactJpegUrl);
+    expect(sanitizeWatchPipFrameDataUrl(exactPngUrl)).toBe(exactPngUrl);
+
+    // 1 byte over the 192 KiB limit must be rejected.
+    const oneByteOverBase64 = Buffer.alloc(
+      WATCH_PIP_MAX_FRAME_BYTES + 1,
+      0x41,
+    ).toString("base64");
+    expect(
+      sanitizeWatchPipFrameDataUrl(
+        `data:image/jpeg;base64,${oneByteOverBase64}`,
+      ),
+    ).toBeUndefined();
+    expect(
+      sanitizeWatchPipFrameDataUrl(
+        `data:image/png;base64,${oneByteOverBase64}`,
+      ),
+    ).toBeUndefined();
+
+    // PNG prefix is 1 char shorter than JPEG, so verify base64 length cap also
+    // rejects payloads that fit total JPEG URL length but exceed base64 cap.
+    const pngBase64OverByOne = `data:image/png;base64,${"A".repeat(WATCH_PIP_MAX_FRAME_BASE64_LENGTH + 1)}`;
+    expect(sanitizeWatchPipFrameDataUrl(pngBase64OverByOne)).toBeUndefined();
+
+    // Multi-megabyte payloads must be rejected immediately.
+    const hugeFrame = `data:image/jpeg;base64,${"A".repeat(2 * 1024 * 1024)}`;
+    expect(sanitizeWatchPipFrameDataUrl(hugeFrame)).toBeUndefined();
+  });
+});
+
+describe("Alma A9 Phase 2: WatchPipPolicySyncer failure replay & concurrency", () => {
+  const baseInput: WatchPipPolicySyncInput = {
+    preferences: {
+      autoShow: true,
+      alwaysOnTop: true,
+      hideInFullscreen: false,
+      contentProtection: true,
+    },
+    locked: false,
+    privacyVeil: false,
+    airgapPaused: false,
+    watchPipVisible: false,
+    nativePipCapable: true,
+  };
+
+  it("clears cached signature when sender resolves false so identical payload replays on daemon recovery", async () => {
+    let daemonOnline = false;
+    const sent: WatchPipDaemonPolicyPatch[] = [];
+    const syncer = new WatchPipPolicySyncer(async (patch) => {
+      sent.push(patch);
+      return daemonOnline;
+    });
+
+    // Initial sync while daemon is offline resolves false.
+    expect(syncer.sync(baseInput)).toBe(true);
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+
+    // Daemon comes back online: identical payload MUST replay instead of being skipped.
+    daemonOnline = true;
+    expect(syncer.sync(baseInput)).toBe(true);
+    await Promise.resolve();
+    expect(sent).toHaveLength(2);
+
+    // Once delivered (resolved true), identical payload is deduplicated.
+    expect(syncer.sync(baseInput)).toBe(false);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("does not clear a newer concurrent request signature when an earlier request resolves false", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const syncer = new WatchPipPolicySyncer(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const lockedInput: WatchPipPolicySyncInput = {
+      ...baseInput,
+      locked: true,
+    };
+
+    // Request 1 (unlocked) is in flight; Request 2 (locked) overtakes and succeeds.
+    expect(syncer.sync(baseInput)).toBe(true);
+    expect(syncer.sync(lockedInput)).toBe(true);
+    expect(resolvers).toHaveLength(2);
+
+    resolvers[1]!(true);
+    await Promise.resolve();
+    // Request 1 settles late with false -> must NOT wipe Request 2's cached signature.
+    resolvers[0]!(false);
+    await Promise.resolve();
+
+    expect(syncer.sync(lockedInput)).toBe(false);
   });
 });
 
@@ -498,6 +656,87 @@ describe("Alma A9 Phase 2: CuaPipFeedGovernor (3fps + 1200ms yield + 4s watchdog
     expect(rRecovered.frameAccepted).toBe(true);
     expect(rRecovered.feedDegraded).toBe(false);
     expect(rRecovered.feedStatus).toBe("live");
+  });
+
+  it("enforces a strict frame sequence purge barrier across lock/privacy clears", () => {
+    const gov = new CuaPipFeedGovernor();
+    const sid = "cua-watch:barrier-1";
+    let t = 20_000;
+    gov.onWatchStarted(sid, t);
+
+    const initial = gov.evaluate(
+      {
+        sessionId: sid,
+        incomingFrameSeq: 1,
+        incomingFrameDataUrl: VALID_FRAME_A,
+        watching: true,
+        privacySuppressed: false,
+      },
+      t,
+    );
+    expect(initial.frameAccepted).toBe(true);
+    expect(initial.frameDataUrl).toBe(VALID_FRAME_A);
+
+    // Purge frames (lock screen) establishes barrier at frameSeq=1.
+    gov.purgeFrames(sid);
+
+    // Late packet arriving while still suppressed with frameSeq=2 raises barrier to 2.
+    t += CUA_PIP_MIN_FRAME_INTERVAL_MS;
+    const whileLocked = gov.evaluate(
+      {
+        sessionId: sid,
+        incomingFrameSeq: 2,
+        incomingFrameDataUrl: VALID_FRAME_B,
+        watching: true,
+        privacySuppressed: true,
+      },
+      t,
+    );
+    expect(whileLocked.frameAccepted).toBe(false);
+    expect(whileLocked.frameDataUrl).toBeUndefined();
+
+    // After unlock, stale frameSeq=1 and frameSeq=2 must both be rejected.
+    t += CUA_PIP_MIN_FRAME_INTERVAL_MS;
+    const stale1 = gov.evaluate(
+      {
+        sessionId: sid,
+        incomingFrameSeq: 1,
+        incomingFrameDataUrl: VALID_FRAME_A,
+        watching: true,
+        privacySuppressed: false,
+      },
+      t,
+    );
+    expect(stale1.frameAccepted).toBe(false);
+    expect(stale1.frameDataUrl).toBeUndefined();
+
+    const stale2 = gov.evaluate(
+      {
+        sessionId: sid,
+        incomingFrameSeq: 2,
+        incomingFrameDataUrl: VALID_FRAME_B,
+        watching: true,
+        privacySuppressed: false,
+      },
+      t + 10,
+    );
+    expect(stale2.frameAccepted).toBe(false);
+    expect(stale2.frameDataUrl).toBeUndefined();
+
+    // Strictly newer frameSeq=3 recovers cleanly.
+    t += CUA_PIP_MIN_FRAME_INTERVAL_MS;
+    const fresh = gov.evaluate(
+      {
+        sessionId: sid,
+        incomingFrameSeq: 3,
+        incomingFrameDataUrl: VALID_FRAME_C,
+        watching: true,
+        privacySuppressed: false,
+      },
+      t,
+    );
+    expect(fresh.frameAccepted).toBe(true);
+    expect(fresh.frameDataUrl).toBe(VALID_FRAME_C);
   });
 });
 
@@ -721,6 +960,178 @@ describe("Alma A9 Phase 2: WatchPipModule sync, anti-overlap, and cross-platform
       updatedAt: "2026-12-26T12:00:10.000Z",
     });
     expect(h.mod.isWindowAlive()).toBe(false);
+
+    await h.mod.stop();
+  });
+
+  it("replays identical policy payload after daemon offline returns false and then recovers", async () => {
+    let daemonOnline = false;
+    const h = makeHarness({
+      platform: "darwin",
+      systemVersion: null,
+      syncWatchPipPolicy: async () => daemonOnline,
+    });
+    await h.mod.start(h.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.syncedPolicies).toHaveLength(1);
+    // Unknown macOS version fails closed to nativePipCapable: false.
+    expect(h.syncedPolicies[0]?.nativePipCapable).toBe(false);
+
+    // Daemon recovers and emits a snapshot without changing WatchPiP preferences.
+    daemonOnline = true;
+    h.pushSnapshot({
+      daemonInstanceId: "daemon-2",
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [],
+      updatedAt: "2026-12-26T12:00:05.000Z",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(h.syncedPolicies).toHaveLength(2);
+    expect(h.syncedPolicies[1]).toEqual(h.syncedPolicies[0]);
+
+    // Once delivered (resolved true), another snapshot with identical policy is deduplicated.
+    h.pushSnapshot({
+      daemonInstanceId: "daemon-2",
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [],
+      updatedAt: "2026-12-26T12:00:06.000Z",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.syncedPolicies).toHaveLength(2);
+
+    await h.mod.stop();
+  });
+
+  it("blocks pre-lock same-seq frames after unlock for browser sessions until a strictly newer frameSeq arrives", async () => {
+    const h = makeHarness({ platform: "darwin", systemVersion: "14.6.1" });
+    await h.mod.start(h.ctx);
+
+    const makeBrowser = (
+      overrides: Partial<OpenKitchenSessionView> = {},
+    ): OpenKitchenSessionView => ({
+      sessionId: "browser-lock-1",
+      roomId: "r-lock",
+      state: "browsing",
+      domain: "app.example",
+      frameSeq: 1,
+      frameDataUrl: VALID_FRAME_A,
+      canTakeOver: true,
+      interactive: false,
+      isolated: true,
+      updatedAt: "2026-12-26T12:00:00.000Z",
+      ...overrides,
+    });
+
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeBrowser()],
+      updatedAt: "2026-12-26T12:00:00.000Z",
+    });
+    h.window()?.triggerReady();
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBe(VALID_FRAME_A);
+
+    // Screen locks: frames are purged immediately.
+    h.bus.emit("pocket-handoff.lock-changed", { locked: true });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    // Late snapshot with same frameSeq=1 arrives while locked.
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeBrowser({ frameSeq: 1, frameDataUrl: VALID_FRAME_A })],
+      updatedAt: "2026-12-26T12:00:01.000Z",
+    });
+
+    // Screen unlocks: cached pre-lock frame must NOT repaint.
+    h.bus.emit("pocket-handoff.lock-changed", { locked: false });
+    expect(h.mod.windowSnapshot().items[0]?.privacyVeil).toBe(false);
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    // Another late/duplicate frameSeq=1 packet after unlock must stay rejected.
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeBrowser({ frameSeq: 1, frameDataUrl: VALID_FRAME_A })],
+      updatedAt: "2026-12-26T12:00:02.000Z",
+    });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    // Strictly newer frameSeq=2 recovers the browser preview.
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeBrowser({ frameSeq: 2, frameDataUrl: VALID_FRAME_B })],
+      updatedAt: "2026-12-26T12:00:03.000Z",
+    });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBe(VALID_FRAME_B);
+
+    await h.mod.stop();
+  });
+
+  it("blocks pre-lock same-seq frames after unlock for CUA sessions until a strictly newer frameSeq arrives", async () => {
+    const h = makeHarness({ platform: "linux", systemVersion: "6.8.0" });
+    await h.mod.start(h.ctx);
+
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeCuaSession({ frameSeq: 1, frameDataUrl: VALID_FRAME_A })],
+      updatedAt: "2026-12-26T12:00:00.000Z",
+    });
+    h.window()?.triggerReady();
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBe(VALID_FRAME_A);
+
+    // Screen locks and late same-seq snapshot arrives.
+    h.bus.emit("pocket-handoff.lock-changed", { locked: true });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    h.advanceNow(CUA_PIP_MIN_FRAME_INTERVAL_MS);
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeCuaSession({ frameSeq: 1, frameDataUrl: VALID_FRAME_A })],
+      updatedAt: "2026-12-26T12:00:01.000Z",
+    });
+
+    // Screen unlocks: stale frameSeq=1 must remain purged.
+    h.advanceNow(CUA_PIP_MIN_FRAME_INTERVAL_MS);
+    h.bus.emit("pocket-handoff.lock-changed", { locked: false });
+    expect(h.mod.windowSnapshot().items[0]?.privacyVeil).toBe(false);
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    // Post-unlock late duplicate frameSeq=1 must stay rejected.
+    h.advanceNow(CUA_PIP_MIN_FRAME_INTERVAL_MS);
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeCuaSession({ frameSeq: 1, frameDataUrl: VALID_FRAME_A })],
+      updatedAt: "2026-12-26T12:00:02.000Z",
+    });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBeUndefined();
+
+    // Strictly newer post-unlock frameSeq=2 recovers the CUA feed.
+    h.advanceNow(CUA_PIP_MIN_FRAME_INTERVAL_MS);
+    h.pushSnapshot({
+      available: true,
+      packInstalled: true,
+      airgapEnabled: false,
+      sessions: [makeCuaSession({ frameSeq: 2, frameDataUrl: VALID_FRAME_B })],
+      updatedAt: "2026-12-26T12:00:03.000Z",
+    });
+    expect(h.mod.windowSnapshot().items[0]?.frameDataUrl).toBe(VALID_FRAME_B);
 
     await h.mod.stop();
   });

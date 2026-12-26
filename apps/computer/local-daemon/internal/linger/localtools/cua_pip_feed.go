@@ -6,10 +6,15 @@
 package localtools
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,12 +25,17 @@ import (
 )
 
 const (
-	cuaPipSessionPrefix      = "cua-watch:"
-	cuaPipMaxFPS             = 3
-	cuaPipMinFrameInterval   = 334 * time.Millisecond
-	cuaPipInputYieldDuration = 1200 * time.Millisecond
-	cuaPipWatchdogTimeout    = 4 * time.Second
-	cuaPipCaptureTimeout     = 1500 * time.Millisecond
+	cuaPipSessionPrefix       = "cua-watch:"
+	cuaPipMaxFPS              = 3
+	cuaPipMinFrameInterval    = 334 * time.Millisecond
+	cuaPipInputYieldDuration  = 1200 * time.Millisecond
+	cuaPipWatchdogTimeout     = 4 * time.Second
+	cuaPipCaptureTimeout      = 1500 * time.Millisecond
+	cuaPipMaxFrameBytes       = maxOpenKitchenFrameBytes
+	cuaPipMaxFrameBase64Len   = ((cuaPipMaxFrameBytes + 2) / 3) * 4
+	cuaPipMaxFrameDataURLLen  = len("data:image/jpeg;base64,") + cuaPipMaxFrameBase64Len
+	cuaPipMinFrameBase64Len   = 16
+	cuaPipMaxReencodeB64Bytes = 12 * 1024 * 1024
 )
 
 var cuaPipInputTools = map[string]bool{
@@ -578,10 +588,14 @@ func (c *cuaPipController) NoteInputActivity(op *operation, kind string) {
 }
 
 // PublishOpportunisticFrame updates a cross-platform CUA session with an image
-// already captured by a CUA tool call, honoring the 3 fps ceiling and all
-// privacy/lock/airgap suppression rules.
+// already captured by a CUA tool call, honoring the 3 fps ceiling, the 192 KiB
+// frame size hard cap, and all privacy/lock/airgap suppression rules.
 func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL string, width, height int) bool {
-	if c == nil || op == nil || strings.TrimSpace(dataURL) == "" {
+	if c == nil || op == nil {
+		return false
+	}
+	boundedURL, ok := sanitizeCuaPipFrameDataURL(dataURL)
+	if !ok {
 		return false
 	}
 	if op.isVaultScreenshotSuppressed() {
@@ -606,7 +620,7 @@ func (c *cuaPipController) PublishOpportunisticFrame(op *operation, dataURL stri
 		return false
 	}
 	rec.frameSeq++
-	rec.frameDataURL = dataURL
+	rec.frameDataURL = boundedURL
 	rec.frameWidth = width
 	rec.frameHeight = height
 	rec.lastFrameAt = now
@@ -961,7 +975,11 @@ func (c *cuaPipController) captureAndPublish(
 		captureFn = captureCuaWindowFrame
 	}
 	frame, err := captureFn(captureCtx, op, pid, windowID)
-	if err != nil || frame == nil || frame.DataURL == "" {
+	if err != nil || frame == nil {
+		return
+	}
+	boundedURL, ok := sanitizeCuaPipFrameDataURL(frame.DataURL)
+	if !ok {
 		return
 	}
 	now := c.now()
@@ -986,7 +1004,7 @@ func (c *cuaPipController) captureAndPublish(
 		return
 	}
 	rec.frameSeq++
-	rec.frameDataURL = frame.DataURL
+	rec.frameDataURL = boundedURL
 	rec.frameWidth = frame.Width
 	rec.frameHeight = frame.Height
 	rec.lastFrameAt = now
@@ -998,6 +1016,119 @@ func (c *cuaPipController) captureAndPublish(
 	if c.manager != nil && c.manager.openKitchen != nil {
 		c.manager.openKitchen.NotifyCuaPipChanged()
 	}
+}
+
+func isValidBase64Byte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '+' || b == '/' || b == '='
+}
+
+func cuaPipBase64DecodedLenWithinLimit(payload string) bool {
+	n := len(payload)
+	if n < cuaPipMinFrameBase64Len || n > cuaPipMaxFrameBase64Len {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if !isValidBase64Byte(payload[i]) {
+			return false
+		}
+	}
+	padding := 0
+	if strings.HasSuffix(payload, "==") {
+		padding = 2
+	} else if strings.HasSuffix(payload, "=") {
+		padding = 1
+	}
+	decoded := (n*3)/4 - padding
+	return decoded >= 0 && decoded <= cuaPipMaxFrameBytes
+}
+
+func sanitizeCuaPipFrameDataURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > cuaPipMaxFrameDataURLLen {
+		return "", false
+	}
+	commaIdx := strings.IndexByte(trimmed, ',')
+	if commaIdx <= 0 {
+		return "", false
+	}
+	prefix := strings.ToLower(trimmed[:commaIdx+1])
+	switch prefix {
+	case "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,":
+	default:
+		return "", false
+	}
+	payload := trimmed[commaIdx+1:]
+	if !cuaPipBase64DecodedLenWithinLimit(payload) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func encodeCuaPipJPEGWithinLimit(img image.Image, quality int) (string, bool) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return "", false
+	}
+	if buf.Len() == 0 || buf.Len() > cuaPipMaxFrameBytes {
+		return "", false
+	}
+	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
+	return sanitizeCuaPipFrameDataURL("data:image/jpeg;base64," + encoded)
+}
+
+func reencodeCuaPipFrameWithinLimit(encoded string, width, height int) (*openKitchenCapturedFrame, error) {
+	if len(encoded) > cuaPipMaxReencodeB64Bytes {
+		return nil, errors.New("CUA frame exceeds size limit")
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, errors.New("CUA frame exceeds size limit")
+	}
+	decoded, _, err := decodeImageBounded(rawBytes)
+	if err != nil {
+		return nil, errors.New("CUA frame exceeds size limit")
+	}
+	bounds := decoded.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	outW, outH := width, height
+	if outW <= 0 || outH <= 0 {
+		outW, outH = srcW, srcH
+	}
+	for _, quality := range []int{openKitchenJPEGQuality, openKitchenJPEGQualityLow} {
+		if url, ok := encodeCuaPipJPEGWithinLimit(decoded, quality); ok {
+			return &openKitchenCapturedFrame{
+				DataURL: url,
+				Width:   outW,
+				Height:  outH,
+			}, nil
+		}
+	}
+	if srcW <= 0 || srcH <= 0 {
+		return nil, errors.New("CUA frame exceeds size limit")
+	}
+	maxSide := max(srcW, srcH)
+	for _, targetMax := range []int{960, 640, 480} {
+		if maxSide <= targetMax {
+			continue
+		}
+		scale := float64(targetMax) / float64(maxSide)
+		dstW := max(1, int(math.Round(float64(srcW)*scale)))
+		dstH := max(1, int(math.Round(float64(srcH)*scale)))
+		resized := downscaleImage(decoded, dstW, dstH)
+		for _, quality := range []int{50, openKitchenJPEGQualityLow} {
+			if url, ok := encodeCuaPipJPEGWithinLimit(resized, quality); ok {
+				return &openKitchenCapturedFrame{
+					DataURL: url,
+					Width:   dstW,
+					Height:  dstH,
+				}, nil
+			}
+		}
+	}
+	return nil, errors.New("CUA frame exceeds size limit")
 }
 
 func captureCuaWindowFrame(ctx context.Context, op *operation, pid int, windowID uint32) (*openKitchenCapturedFrame, error) {
@@ -1047,6 +1178,7 @@ func extractCapturedFrameFromToolResult(raw json.RawMessage) (*openKitchenCaptur
 	if err := json.Unmarshal(compacted, &reply); err != nil || reply.IsError {
 		return nil, errors.New("invalid CUA frame response")
 	}
+	sawOversized := false
 	for _, item := range reply.Content {
 		if item.Type != "image" || strings.TrimSpace(item.Data) == "" {
 			continue
@@ -1055,11 +1187,28 @@ func extractCapturedFrameFromToolResult(raw json.RawMessage) (*openKitchenCaptur
 		if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
 			continue
 		}
-		return &openKitchenCapturedFrame{
-			DataURL: "data:" + mime + ";base64," + strings.TrimSpace(item.Data),
-			Width:   reply.Structured.ScreenshotWidth,
-			Height:  reply.Structured.ScreenshotHeight,
-		}, nil
+		encoded := strings.TrimSpace(item.Data)
+		if url, ok := sanitizeCuaPipFrameDataURL("data:" + mime + ";base64," + encoded); ok {
+			return &openKitchenCapturedFrame{
+				DataURL: url,
+				Width:   reply.Structured.ScreenshotWidth,
+				Height:  reply.Structured.ScreenshotHeight,
+			}, nil
+		}
+		if len(encoded) > cuaPipMaxFrameBase64Len {
+			reencoded, rErr := reencodeCuaPipFrameWithinLimit(
+				encoded,
+				reply.Structured.ScreenshotWidth,
+				reply.Structured.ScreenshotHeight,
+			)
+			if rErr == nil && reencoded != nil {
+				return reencoded, nil
+			}
+			sawOversized = true
+		}
+	}
+	if sawOversized {
+		return nil, errors.New("CUA frame exceeds size limit")
 	}
 	return nil, errors.New("no image frame in CUA response")
 }

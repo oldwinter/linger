@@ -14,22 +14,24 @@ export const CUA_PIP_WATCHDOG_TIMEOUT_MS = 4_000;
 
 export function parseMacOSMajorVersion(version: string | undefined): number {
   if (!version) return 0;
-  const head = version.trim().split(".")[0] ?? "";
+  const trimmed = version.trim();
+  if (!/^\d+(?:\.\d+)*$/u.test(trimmed)) return 0;
+  const head = trimmed.split(".")[0] ?? "";
   const parsed = Number.parseInt(head, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
  * Returns true only on macOS 14.0+ where native ScreenCaptureKit
- * FloatingPIP.swift is supported. Windows, Linux, and macOS < 14 automatically
- * route CUA sessions into the throttled WatchPipModule stack.
+ * FloatingPIP.swift is supported. Windows, Linux, macOS < 14, and unknown or
+ * unparseable versions fail closed to false so CUA sessions route into the
+ * throttled WatchPipModule stack.
  */
 export function isMacOSNativePipCapable(
   platform: string,
   systemVersion?: string,
 ): boolean {
   if (platform !== "darwin") return false;
-  if (!systemVersion) return true;
   return parseMacOSMajorVersion(systemVersion) >= 14;
 }
 
@@ -57,6 +59,7 @@ export interface CuaFeedEvaluateResult {
 interface CuaSessionFeedState {
   lastAcceptedFrameAt?: number;
   lastAcceptedFrameSeq: number;
+  minAcceptedFrameSeq?: number;
   lastAcceptedFrameDataUrl?: string;
   watchStartedAt?: number;
   inputYieldUntil: number;
@@ -104,15 +107,25 @@ export class CuaPipFeedGovernor {
     );
   }
 
-  purgeFrames(sessionId?: string): void {
+  purgeFrames(sessionId?: string, floorSeq?: number): void {
     if (sessionId) {
-      const state = this.#sessions.get(sessionId);
-      if (state) {
-        state.lastAcceptedFrameDataUrl = undefined;
-      }
+      const state = this.#ensure(sessionId);
+      const barrier = Math.max(
+        state.minAcceptedFrameSeq ?? 0,
+        state.lastAcceptedFrameSeq,
+        floorSeq ?? 0,
+      );
+      state.minAcceptedFrameSeq = barrier;
+      state.lastAcceptedFrameDataUrl = undefined;
       return;
     }
     for (const state of this.#sessions.values()) {
+      const barrier = Math.max(
+        state.minAcceptedFrameSeq ?? 0,
+        state.lastAcceptedFrameSeq,
+        floorSeq ?? 0,
+      );
+      state.minAcceptedFrameSeq = barrier;
       state.lastAcceptedFrameDataUrl = undefined;
     }
   }
@@ -134,6 +147,11 @@ export class CuaPipFeedGovernor {
     }
 
     if (input.privacySuppressed) {
+      state.minAcceptedFrameSeq = Math.max(
+        state.minAcceptedFrameSeq ?? 0,
+        state.lastAcceptedFrameSeq,
+        input.incomingFrameSeq,
+      );
       state.lastAcceptedFrameDataUrl = undefined;
       return {
         frameAccepted: false,
@@ -154,11 +172,18 @@ export class CuaPipFeedGovernor {
     let frameAccepted = false;
     let throttled = false;
 
+    const passesPurgeBarrier =
+      state.minAcceptedFrameSeq === undefined ||
+      input.incomingFrameSeq > state.minAcceptedFrameSeq;
+    const isFreshFrame =
+      input.incomingFrameSeq > state.lastAcceptedFrameSeq ||
+      state.lastAcceptedFrameDataUrl === undefined;
+
     if (
       input.incomingFrameDataUrl &&
       !inputYieldActive &&
-      (input.incomingFrameSeq > state.lastAcceptedFrameSeq ||
-        state.lastAcceptedFrameDataUrl === undefined)
+      passesPurgeBarrier &&
+      isFreshFrame
     ) {
       const elapsedSinceLast =
         state.lastAcceptedFrameAt !== undefined

@@ -9,9 +9,14 @@ package localtools
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,5 +269,146 @@ func TestOpenKitchenWatchPipPolicyHTTPEndpoint(t *testing.T) {
 	handler.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on unknown field, got %d", recBad.Code)
+	}
+}
+
+func TestCuaPipFrameSizeHardCapBoundaryAndDownscale(t *testing.T) {
+	m, clockMu, now := newCrossPlatformTestManager(t)
+	op := &operation{manager: m, label: "cua-task-cap"}
+	m.recordComputerUseWindow(op, 804, "com.example.Viewer", "Viewer", 9004)
+	sessionID := cuaPipSessionIDForOp(op)
+
+	// Exact 192 KiB decoded boundary must be accepted across PublishOpportunisticFrame
+	// and extractCapturedFrameFromToolResult.
+	exactBytes := bytes.Repeat([]byte{0x41}, cuaPipMaxFrameBytes)
+	exactB64 := base64.StdEncoding.EncodeToString(exactBytes)
+	exactURL := "data:image/jpeg;base64," + exactB64
+	if got, ok := sanitizeCuaPipFrameDataURL(exactURL); !ok || got != exactURL {
+		t.Fatalf("expected exact 192 KiB data URL to be accepted (len=%d)", len(exactURL))
+	}
+	if !m.cuaPip.PublishOpportunisticFrame(op, exactURL, 1280, 800) {
+		t.Fatal("PublishOpportunisticFrame must accept exact 192 KiB frame")
+	}
+
+	// 1 byte over 192 KiB must be rejected without advancing frameSeq or storing pixels.
+	clockMu.Lock()
+	*now = now.Add(400 * time.Millisecond)
+	clockMu.Unlock()
+	overBytes := bytes.Repeat([]byte{0x42}, cuaPipMaxFrameBytes+1)
+	overB64 := base64.StdEncoding.EncodeToString(overBytes)
+	overURL := "data:image/jpeg;base64," + overB64
+	if _, ok := sanitizeCuaPipFrameDataURL(overURL); ok {
+		t.Fatal("sanitizeCuaPipFrameDataURL must reject 192 KiB + 1 byte frame")
+	}
+	if m.cuaPip.PublishOpportunisticFrame(op, overURL, 1280, 800) {
+		t.Fatal("PublishOpportunisticFrame must reject oversized frame")
+	}
+	snap := m.openKitchen.Snapshot(true, 0)
+	if len(snap.Sessions) != 1 || snap.Sessions[0].FrameSeq != 1 || snap.Sessions[0].FrameDataURL != exactURL {
+		t.Fatalf("oversized opportunistic frame must not mutate stored frame: seq=%d len=%d",
+			snap.Sessions[0].FrameSeq, len(snap.Sessions[0].FrameDataURL))
+	}
+
+	// PNG prefix is shorter than JPEG prefix; payload exceeding base64 cap must still be rejected.
+	pngOverByOne := "data:image/png;base64," + strings.Repeat("A", cuaPipMaxFrameBase64Len+1)
+	if _, ok := sanitizeCuaPipFrameDataURL(pngOverByOne); ok {
+		t.Fatal("sanitizeCuaPipFrameDataURL must reject PNG exceeding base64 cap")
+	}
+
+	// captureAndPublish must drop an oversized frame returned by captureFn.
+	clockMu.Lock()
+	*now = now.Add(400 * time.Millisecond)
+	clockMu.Unlock()
+	if _, err := m.openKitchen.SetWatching(sessionID, true); err != nil {
+		t.Fatalf("SetWatching(true): %v", err)
+	}
+	defer func() { _, _ = m.openKitchen.SetWatching(sessionID, false) }()
+	m.cuaPip.captureAndPublish(context.Background(), sessionID, op, 804, 9004, func(_ context.Context, _ *operation, _ int, _ uint32) (*openKitchenCapturedFrame, error) {
+		return &openKitchenCapturedFrame{
+			DataURL: overURL,
+			Width:   3840,
+			Height:  2160,
+		}, nil
+	})
+	snapAfterCapture := m.openKitchen.Snapshot(true, 0)
+	if snapAfterCapture.Sessions[0].FrameSeq != 1 || snapAfterCapture.Sessions[0].FrameDataURL != exactURL {
+		t.Fatalf("captureAndPublish must drop oversized frame, got seq=%d", snapAfterCapture.Sessions[0].FrameSeq)
+	}
+
+	// extractCapturedFrameFromToolResult rejects undecodable oversized payloads.
+	rawOversized, err := json.Marshal(map[string]any{
+		"content": []map[string]any{
+			{"type": "image", "mimeType": "image/jpeg", "data": overB64},
+		},
+		"structuredContent": map[string]any{
+			"screenshot_width":  1920,
+			"screenshot_height": 1080,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractCapturedFrameFromToolResult(rawOversized); err == nil {
+		t.Fatal("extractCapturedFrameFromToolResult must reject undecodable oversized payload")
+	}
+
+	// extractCapturedFrameFromToolResult accepts exact-limit raw payloads.
+	rawExact, err := json.Marshal(map[string]any{
+		"content": []map[string]any{
+			{"type": "image", "mimeType": "image/jpeg", "data": exactB64},
+		},
+		"structuredContent": map[string]any{
+			"screenshot_width":  1280,
+			"screenshot_height": 800,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotExact, err := extractCapturedFrameFromToolResult(rawExact)
+	if err != nil || gotExact == nil || gotExact.DataURL != exactURL {
+		t.Fatalf("extractCapturedFrameFromToolResult exact boundary failed: got=%+v err=%v", gotExact, err)
+	}
+
+	// extractCapturedFrameFromToolResult downscales/re-encodes a real oversized
+	// noisy PNG (> 192 KiB even after quality-72 JPEG) into <= 192 KiB JPEG.
+	noisy := image.NewRGBA(image.Rect(0, 0, 1400, 900))
+	var state uint32 = 0x12345678
+	for y := 0; y < 900; y++ {
+		for x := 0; x < 1400; x++ {
+			state = state*1664525 + 1013904223
+			noisy.SetRGBA(x, y, color.RGBA{
+				R: uint8(state >> 24),
+				G: uint8(state >> 16),
+				B: uint8(state >> 8),
+				A: 255,
+			})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, noisy); err != nil {
+		t.Fatal(err)
+	}
+	if pngBuf.Len() <= cuaPipMaxFrameBytes {
+		t.Fatalf("test fixture PNG must exceed %d bytes, got %d", cuaPipMaxFrameBytes, pngBuf.Len())
+	}
+	rawNoisy, err := json.Marshal(map[string]any{
+		"content": []map[string]any{
+			{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBuf.Bytes())},
+		},
+		"structuredContent": map[string]any{
+			"screenshot_width":  1400,
+			"screenshot_height": 900,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBounded, err := extractCapturedFrameFromToolResult(rawNoisy)
+	if err != nil || gotBounded == nil {
+		t.Fatalf("expected oversized real PNG to be downscaled within 192 KiB, err=%v", err)
+	}
+	if _, ok := sanitizeCuaPipFrameDataURL(gotBounded.DataURL); !ok {
+		t.Fatalf("re-encoded frame must satisfy sanitizeCuaPipFrameDataURL, len=%d", len(gotBounded.DataURL))
 	}
 }

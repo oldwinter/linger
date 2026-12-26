@@ -1391,4 +1391,26 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       },
     });
   });
+
+  it("returns false from syncWatchPipPolicy on non-2xx or daemon error so policy syncer replays on reconnect", async () => {
+    let mode: "offline" | "error" | "ok" = "offline";
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async () => {
+        if (mode === "offline") {
+          throw new Error("ENOENT");
+        }
+        if (mode === "error") {
+          return { status: 503, body: { ok: false } };
+        }
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+      isAirgapEnabled: () => false,
+    });
+
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(false);
+    mode = "error";
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(false);
+    mode = "ok";
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(true);
+  });
 });

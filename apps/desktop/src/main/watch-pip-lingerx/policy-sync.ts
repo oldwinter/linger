@@ -57,13 +57,16 @@ export function buildWatchPipPolicyPayload(
   };
 }
 
-export class WatchPipPolicySyncer {
-  readonly #send: (patch: WatchPipDaemonPolicyPatch) => Promise<unknown> | void;
-  #lastSignature: string | undefined;
+export type WatchPipPolicySender = (
+  patch: WatchPipDaemonPolicyPatch,
+) => Promise<boolean>;
 
-  constructor(
-    send: (patch: WatchPipDaemonPolicyPatch) => Promise<unknown> | void,
-  ) {
+export class WatchPipPolicySyncer {
+  readonly #send: WatchPipPolicySender;
+  #lastSignature: string | undefined;
+  #sendSeq = 0;
+
+  constructor(send: WatchPipPolicySender) {
     this.#send = send;
   }
 
@@ -73,27 +76,35 @@ export class WatchPipPolicySyncer {
     if (!force && signature === this.#lastSignature) {
       return false;
     }
+    const seq = ++this.#sendSeq;
     this.#lastSignature = signature;
-    try {
-      const result = this.#send(payload);
-      if (result && typeof (result as Promise<void>).catch === "function") {
-        void (result as Promise<void>).catch(() => {
-          // Clear cached signature on transient daemon errors so the next
-          // reconcile retries delivery.
-          if (this.#lastSignature === signature) {
-            this.#lastSignature = undefined;
-          }
-        });
-      }
-    } catch {
-      if (this.#lastSignature === signature) {
+    const clearIfCurrent = (): void => {
+      if (this.#sendSeq === seq && this.#lastSignature === signature) {
         this.#lastSignature = undefined;
       }
+    };
+    try {
+      const result = this.#send(payload);
+      void Promise.resolve(result).then(
+        (delivered) => {
+          // Clear cached signature when the daemon is offline or rejects the
+          // update (resolved false) so the next reconcile or reconnect replays.
+          if (delivered !== true) {
+            clearIfCurrent();
+          }
+        },
+        () => {
+          clearIfCurrent();
+        },
+      );
+    } catch {
+      clearIfCurrent();
     }
     return true;
   }
 
   reset(): void {
+    this.#sendSeq += 1;
     this.#lastSignature = undefined;
   }
 }

@@ -145,9 +145,7 @@ export interface WatchPipOpenKitchenLike {
   ): Promise<OpenKitchenActionResult>;
   startTakeover(sessionId: string): Promise<OpenKitchenActionResult>;
   stopSession(sessionId: string): Promise<OpenKitchenActionResult>;
-  syncWatchPipPolicy?(
-    patch: WatchPipDaemonPolicyPatch,
-  ): Promise<boolean> | void;
+  syncWatchPipPolicy?(patch: WatchPipDaemonPolicyPatch): Promise<boolean>;
 }
 
 export interface WatchPipWindowHandle {
@@ -331,8 +329,11 @@ export class WatchPipModule implements Module {
 
   readonly #stack = new Map<string, StackEntry>();
   readonly #lastSafeFrames = new Map<string, string>();
+  readonly #minAcceptedFrameSeq = new Map<string, number>();
   readonly #dismissedUntil = new Map<string, number>();
   readonly #knownSessions = new Map<string, OpenKitchenSessionView>();
+  #lastDaemonInstanceId: string | undefined;
+  #lastDaemonAvailable: boolean | undefined;
   #selectedSessionId: string | undefined;
   #watchedSessionId: string | undefined;
   #watchKeepaliveTimer: ReturnType<typeof setInterval> | undefined;
@@ -352,9 +353,11 @@ export class WatchPipModule implements Module {
     this.#options = options;
     this.#platform = options.platform ?? process.platform;
     this.#now = options.now ?? (() => Date.now());
-    this.#policySyncer = new WatchPipPolicySyncer((patch) =>
-      this.#options.openKitchen?.syncWatchPipPolicy?.(patch),
-    );
+    this.#policySyncer = new WatchPipPolicySyncer((patch) => {
+      const syncFn = this.#options.openKitchen?.syncWatchPipPolicy;
+      if (!syncFn) return Promise.resolve(false);
+      return syncFn(patch);
+    });
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -451,8 +454,11 @@ export class WatchPipModule implements Module {
     });
     this.#cuaFeed.clear();
     this.#lastSafeFrames.clear();
+    this.#minAcceptedFrameSeq.clear();
     this.#stack.clear();
     this.#knownSessions.clear();
+    this.#lastDaemonInstanceId = undefined;
+    this.#lastDaemonAvailable = undefined;
     this.#shiftedForNativePip = false;
     this.#preAvoidBounds = undefined;
     this.#destroyWindow();
@@ -672,6 +678,7 @@ export class WatchPipModule implements Module {
       }
       this.#stack.delete(id);
       this.#lastSafeFrames.delete(id);
+      this.#minAcceptedFrameSeq.delete(id);
       this.#cuaFeed.removeSession(id);
     }
 
@@ -749,17 +756,59 @@ export class WatchPipModule implements Module {
     this.#observeMainWindow();
     this.#pruneExpiredCooldowns();
 
+    const daemonRecovered =
+      snapshot.available && this.#lastDaemonAvailable === false;
+    const daemonRestarted =
+      snapshot.available &&
+      Boolean(snapshot.daemonInstanceId) &&
+      this.#lastDaemonInstanceId !== undefined &&
+      snapshot.daemonInstanceId !== this.#lastDaemonInstanceId;
+    if (daemonRecovered || daemonRestarted) {
+      this.#policySyncer.reset();
+    }
+    this.#lastDaemonAvailable = snapshot.available;
+    if (snapshot.daemonInstanceId) {
+      this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
+    }
+
     this.#nativeCuaPip = snapshot.nativeCuaPip;
+
+    const hasActiveIncoming = snapshot.sessions.some(
+      isActiveOpenKitchenSession,
+    );
+    if (hasActiveIncoming && this.#airgapPaused) {
+      this.#clearAirgapCloseTimer();
+      this.#airgapPaused = false;
+    }
 
     this.#knownSessions.clear();
     const activeIncoming = new Map<string, OpenKitchenSessionView>();
     let hasAirgapBlocked = false;
 
     for (const sessionView of snapshot.sessions) {
-      this.#knownSessions.set(sessionView.sessionId, sessionView);
-      if (isActiveOpenKitchenSession(sessionView)) {
-        activeIncoming.set(sessionView.sessionId, sessionView);
-      } else if (sessionView.state === "airgap_blocked") {
+      const privacy = resolveWatchPipPrivacyState(sessionView, this.#locked);
+      const suppressed =
+        this.#locked ||
+        this.#airgapPaused ||
+        privacy.privacyVeil ||
+        sessionView.state === "airgap_blocked";
+      if (suppressed) {
+        this.#recordFramePurgeBarrier(
+          sessionView.sessionId,
+          sessionView.frameSeq,
+        );
+      }
+      const minSeq = this.#minAcceptedFrameSeq.get(sessionView.sessionId);
+      const blockedByBarrier =
+        minSeq !== undefined && sessionView.frameSeq <= minSeq;
+      const storedView =
+        suppressed || blockedByBarrier
+          ? this.#stripSessionFrame(sessionView)
+          : sessionView;
+      this.#knownSessions.set(storedView.sessionId, storedView);
+      if (isActiveOpenKitchenSession(storedView)) {
+        activeIncoming.set(storedView.sessionId, storedView);
+      } else if (storedView.state === "airgap_blocked") {
         hasAirgapBlocked = true;
       }
     }
@@ -778,11 +827,6 @@ export class WatchPipModule implements Module {
     ) {
       this.#enterAirgapPausedState();
       return;
-    }
-
-    if (activeIncoming.size > 0 && this.#airgapPaused) {
-      this.#clearAirgapCloseTimer();
-      this.#airgapPaused = false;
     }
 
     // Reconcile existing stack entries that are no longer active.
@@ -968,10 +1012,22 @@ export class WatchPipModule implements Module {
     }
 
     const privacy = resolveWatchPipPrivacyState(sessionView, this.#locked);
+    const privacySuppressed =
+      privacy.privacyVeil || this.#locked || this.#airgapPaused;
+    if (privacySuppressed) {
+      this.#recordFramePurgeBarrier(
+        sessionView.sessionId,
+        sessionView.frameSeq,
+      );
+    }
+    const minAcceptedSeq = this.#minAcceptedFrameSeq.get(sessionView.sessionId);
+    const blockedByPurgeBarrier =
+      minAcceptedSeq !== undefined && sessionView.frameSeq <= minAcceptedSeq;
     const isCuaFeed = sessionView.sourceKind === "cua";
-    const incomingFrame = sanitizeWatchPipFrameDataUrl(
-      sessionView.frameDataUrl,
-    );
+    const incomingFrame =
+      privacySuppressed || blockedByPurgeBarrier
+        ? undefined
+        : sanitizeWatchPipFrameDataUrl(sessionView.frameDataUrl);
     let safeFrame: string | undefined;
     let feedStatus = sessionView.feedStatus;
     let feedDegraded = sessionView.feedDegraded;
@@ -993,8 +1049,7 @@ export class WatchPipModule implements Module {
             ? { daemonInputYieldUntil: sessionView.inputYieldUntil }
             : {}),
           watching: this.#watchedSessionId === sessionView.sessionId,
-          privacySuppressed:
-            privacy.privacyVeil || this.#locked || this.#airgapPaused,
+          privacySuppressed,
         },
         this.#now(),
       );
@@ -1002,12 +1057,12 @@ export class WatchPipModule implements Module {
       feedStatus = evaluated.feedStatus;
       feedDegraded = evaluated.feedDegraded;
       inputYieldActive = evaluated.inputYieldActive;
-      if (privacy.privacyVeil) {
+      if (privacySuppressed) {
         this.#lastSafeFrames.delete(sessionView.sessionId);
       } else if (safeFrame) {
         this.#lastSafeFrames.set(sessionView.sessionId, safeFrame);
       }
-    } else if (privacy.privacyVeil) {
+    } else if (privacySuppressed) {
       // Immediately erase cached sensitive image data so it never lingers in RAM
       // or paints behind the frosted privacy veil.
       this.#lastSafeFrames.delete(sessionView.sessionId);
@@ -1102,6 +1157,9 @@ export class WatchPipModule implements Module {
       if (!current || !current.item.completing) return;
       this.#stack.delete(sessionId);
       this.#lastSafeFrames.delete(sessionId);
+      if (!this.#knownSessions.has(sessionId)) {
+        this.#minAcceptedFrameSeq.delete(sessionId);
+      }
       if (this.#selectedSessionId === sessionId) {
         this.#selectedSessionId = this.#stack.keys().next().value;
       }
@@ -1113,15 +1171,50 @@ export class WatchPipModule implements Module {
     entry.completingTimer.unref?.();
   }
 
+  #stripSessionFrame(
+    sessionView: OpenKitchenSessionView,
+  ): OpenKitchenSessionView {
+    if (sessionView.frameDataUrl === undefined) return sessionView;
+    const { frameDataUrl: _omitted, ...stripped } = sessionView;
+    return stripped;
+  }
+
+  #recordFramePurgeBarrier(sessionId: string, observedSeq?: number): void {
+    const prev = this.#minAcceptedFrameSeq.get(sessionId) ?? 0;
+    const stackSeq = this.#stack.get(sessionId)?.item.frameSeq ?? 0;
+    const knownSeq = this.#knownSessions.get(sessionId)?.frameSeq ?? 0;
+    const nextFloor = Math.max(prev, stackSeq, knownSeq, observedSeq ?? 0);
+    this.#minAcceptedFrameSeq.set(sessionId, nextFloor);
+    this.#lastSafeFrames.delete(sessionId);
+    const known = this.#knownSessions.get(sessionId);
+    if (known?.frameDataUrl !== undefined) {
+      this.#knownSessions.set(sessionId, this.#stripSessionFrame(known));
+    }
+    this.#cuaFeed.purgeFrames(sessionId, nextFloor);
+  }
+
+  #purgeAllSessionFrames(): void {
+    const ids = new Set<string>([
+      ...this.#stack.keys(),
+      ...this.#knownSessions.keys(),
+      ...this.#lastSafeFrames.keys(),
+      ...this.#minAcceptedFrameSeq.keys(),
+    ]);
+    for (const id of ids) {
+      this.#recordFramePurgeBarrier(id);
+    }
+    this.#lastSafeFrames.clear();
+    this.#cuaFeed.purgeFrames();
+  }
+
   #enterAirgapPausedState(): void {
+    this.#purgeAllSessionFrames();
     for (const entry of this.#stack.values()) {
       if (entry.completingTimer) {
         clearTimeout(entry.completingTimer);
       }
     }
     this.#stack.clear();
-    this.#lastSafeFrames.clear();
-    this.#cuaFeed.clear();
     this.#selectedSessionId = undefined;
     this.#manualOpen = false;
     this.#airgapPaused = true;
@@ -1155,8 +1248,7 @@ export class WatchPipModule implements Module {
     if (this.#stopping) return;
     this.#locked = locked;
     if (locked) {
-      this.#lastSafeFrames.clear();
-      this.#cuaFeed.purgeFrames();
+      this.#purgeAllSessionFrames();
       this.#releaseWatchingLease();
       this.#syncDaemonPolicy(true);
       for (const [id, entry] of this.#stack.entries()) {
@@ -1187,7 +1279,8 @@ export class WatchPipModule implements Module {
     }
 
     this.#clearLockHideTimer();
-    // Re-evaluate privacy states on unlock from known session snapshots.
+    // Re-evaluate privacy states on unlock from stripped session metadata.
+    // Pre-lock frames remain blocked until a strictly newer frameSeq arrives.
     for (const [id, entry] of this.#stack.entries()) {
       const latest = this.#knownSessions.get(id);
       if (latest && isActiveOpenKitchenSession(latest)) {
@@ -1195,6 +1288,7 @@ export class WatchPipModule implements Module {
       } else {
         entry.item = {
           ...entry.item,
+          frameDataUrl: undefined,
           privacyVeil:
             entry.item.privacyReason !== "locked" && entry.item.privacyVeil,
         };

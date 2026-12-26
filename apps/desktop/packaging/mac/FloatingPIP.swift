@@ -438,6 +438,326 @@ private struct TaskCardState {
     }
 }
 
+/// Thread-safe monotonic generation barrier used to reject stale
+/// ScreenCaptureKit sample buffers captured before or during a lock,
+/// privacy veil, Flight Mode pause, visibility suppression, or stream stop.
+@available(macOS 14.0, *)
+final class PIPSampleGenerationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    @discardableResult
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    func shouldAccept(
+        capturedGeneration: UInt64,
+        suppressed: Bool,
+        privacyVeiled: Bool
+    ) -> Bool {
+        guard !suppressed, !privacyVeiled else {
+            return false
+        }
+        return capturedGeneration == currentGeneration
+    }
+}
+
+/// Pure multi-display geometry snapshot for CoreGraphics (top-left primary
+/// origin) to AppKit (bottom-left primary origin) coordinate conversion and
+/// per-display target matching/clamping across negative-origin, vertically
+/// offset, and mixed Retina scale displays.
+@available(macOS 14.0, *)
+struct PIPDisplayDescriptor: Equatable {
+    let displayID: UInt32
+    let frame: CGRect
+    let visibleFrame: CGRect
+    let backingScaleFactor: CGFloat
+    let isPrimary: Bool
+}
+
+@available(macOS 14.0, *)
+enum PIPDisplayGeometry {
+    static func currentDisplays() -> [PIPDisplayDescriptor] {
+        let mainDisplayID = CGMainDisplayID()
+        return NSScreen.screens.map { screen in
+            let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            let isPrimary = screenID != 0
+                ? (screenID == mainDisplayID)
+                : (abs(screen.frame.origin.x) < 0.5 && abs(screen.frame.origin.y) < 0.5)
+            return PIPDisplayDescriptor(
+                displayID: screenID,
+                frame: screen.frame,
+                visibleFrame: screen.visibleFrame,
+                backingScaleFactor: screen.backingScaleFactor,
+                isPrimary: isPrimary
+            )
+        }
+    }
+
+    static func displayID(for screen: NSScreen?) -> UInt32? {
+        guard let screen,
+              let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+              id != 0 else {
+            return nil
+        }
+        return id
+    }
+
+    static func primaryDisplay(in displays: [PIPDisplayDescriptor]) -> PIPDisplayDescriptor? {
+        if let marked = displays.first(where: { $0.isPrimary }) {
+            return marked
+        }
+        if let originZero = displays.first(where: { abs($0.frame.origin.x) < 0.5 && abs($0.frame.origin.y) < 0.5 }) {
+            return originZero
+        }
+        return displays.first
+    }
+
+    /// Converts a global CoreGraphics / Electron top-left rectangle (in
+    /// logical display points) to global AppKit coordinates using the primary
+    /// display's `frame.maxY` as the sole global vertical flip axis.
+    static func appKitRect(fromCGRect cgRect: CGRect, displays: [PIPDisplayDescriptor]) -> CGRect? {
+        guard cgRect.width > 0, cgRect.height > 0,
+              let primary = primaryDisplay(in: displays),
+              primary.frame.height > 0 else {
+            return nil
+        }
+        return CGRect(
+            x: cgRect.origin.x,
+            y: primary.frame.maxY - cgRect.origin.y - cgRect.height,
+            width: cgRect.width,
+            height: cgRect.height
+        )
+    }
+
+    /// Converts a global AppKit rectangle (in logical display points) back
+    /// to CoreGraphics / Electron top-left coordinates.
+    static func cgRect(fromAppKitRect appKitRect: CGRect, displays: [PIPDisplayDescriptor]) -> CGRect {
+        guard let primary = primaryDisplay(in: displays),
+              primary.frame.height > 0 else {
+            return .zero
+        }
+        return CGRect(
+            x: appKitRect.origin.x.rounded(),
+            y: (primary.frame.maxY - appKitRect.maxY).rounded(),
+            width: appKitRect.width.rounded(),
+            height: appKitRect.height.rounded()
+        )
+    }
+
+    /// Converts a global CoreGraphics top-left point to global AppKit space.
+    static func appKitPoint(fromCGPoint cgPoint: CGPoint, displays: [PIPDisplayDescriptor]) -> CGPoint? {
+        guard let primary = primaryDisplay(in: displays),
+              primary.frame.height > 0 else {
+            return nil
+        }
+        return CGPoint(
+            x: cgPoint.x,
+            y: primary.frame.maxY - cgPoint.y
+        )
+    }
+
+    /// Selects the display owning `rect` by largest intersection area (falling
+    /// back to nearest display if off-screen), then `preferredDisplayID`, then
+    /// the primary display.
+    static func bestDisplay(
+        for rect: CGRect?,
+        preferredDisplayID: UInt32? = nil,
+        displays: [PIPDisplayDescriptor]
+    ) -> PIPDisplayDescriptor? {
+        guard !displays.isEmpty else { return nil }
+        if let rect, rect.width > 0, rect.height > 0 {
+            var bestMatch: PIPDisplayDescriptor?
+            var bestArea: CGFloat = 0
+            for display in displays {
+                let overlap = display.frame.intersection(rect)
+                if !overlap.isNull && !overlap.isEmpty {
+                    let area = overlap.width * overlap.height
+                    if area > bestArea {
+                        bestArea = area
+                        bestMatch = display
+                    }
+                }
+            }
+            if let bestMatch {
+                return bestMatch
+            }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            var nearest: PIPDisplayDescriptor?
+            var bestDistSq: CGFloat = .greatestFiniteMagnitude
+            for display in displays {
+                let clampedX = max(display.frame.minX, min(display.frame.maxX, center.x))
+                let clampedY = max(display.frame.minY, min(display.frame.maxY, center.y))
+                let dx = center.x - clampedX
+                let dy = center.y - clampedY
+                let distSq = dx * dx + dy * dy
+                if distSq < bestDistSq {
+                    bestDistSq = distSq
+                    nearest = display
+                }
+            }
+            if let nearest {
+                return nearest
+            }
+        }
+        if let preferredDisplayID,
+           let preferred = displays.first(where: { $0.displayID == preferredDisplayID }) {
+            return preferred
+        }
+        return primaryDisplay(in: displays)
+    }
+
+    static func clampedOrigin(_ origin: CGPoint, size: CGSize, visibleFrame: CGRect) -> CGPoint {
+        let minX = visibleFrame.minX + 4
+        let maxX = max(minX, visibleFrame.maxX - size.width - 4)
+        let minY = visibleFrame.minY + 4
+        let maxY = max(minY, visibleFrame.maxY - size.height - 4)
+        return CGPoint(
+            x: max(minX, min(maxX, origin.x)),
+            y: max(minY, min(maxY, origin.y))
+        )
+    }
+}
+
+/// Tracks temporary anti-overlap avoidance separately from prior user dragging
+/// so a panel repositioned by the user restores to its dragged home position
+/// when the companion overlay closes, unless the user manually drags it again
+/// while avoidance is active.
+@available(macOS 14.0, *)
+struct PIPAvoidanceCoordinator {
+    var userDraggedPanel = false
+    var shiftedForExternalAvoid = false
+    var userDraggedDuringAvoidance = false
+    var preAvoidOrigin: CGPoint? = nil
+
+    mutating func noteUserDrag() {
+        userDraggedPanel = true
+        if shiftedForExternalAvoid {
+            userDraggedDuringAvoidance = true
+            shiftedForExternalAvoid = false
+            preAvoidOrigin = nil
+        }
+    }
+
+    mutating func noteCornerDodge() {
+        userDraggedPanel = false
+        shiftedForExternalAvoid = false
+        userDraggedDuringAvoidance = false
+        preAvoidOrigin = nil
+    }
+
+    mutating func resolveFrame(
+        currentFrame: CGRect,
+        avoidRect: CGRect?,
+        visibleFrame: CGRect,
+        restoreVisibleFrame: CGRect? = nil,
+        fallbackOrigin: CGPoint,
+        gap: CGFloat,
+        cornerFrames: [CGRect]
+    ) -> CGRect {
+        let targetRestoreVisible = restoreVisibleFrame ?? visibleFrame
+        guard let avoidRect, avoidRect.width > 0, avoidRect.height > 0 else {
+            if shiftedForExternalAvoid {
+                shiftedForExternalAvoid = false
+                let shouldRestore = !userDraggedDuringAvoidance
+                let savedOrigin = preAvoidOrigin
+                preAvoidOrigin = nil
+                userDraggedDuringAvoidance = false
+                if shouldRestore {
+                    let restoredOrigin = savedOrigin ?? fallbackOrigin
+                    return CGRect(
+                        origin: PIPDisplayGeometry.clampedOrigin(
+                            restoredOrigin,
+                            size: currentFrame.size,
+                            visibleFrame: targetRestoreVisible
+                        ),
+                        size: currentFrame.size
+                    )
+                }
+            }
+            userDraggedDuringAvoidance = false
+            return currentFrame
+        }
+
+        if userDraggedDuringAvoidance {
+            return currentFrame
+        }
+
+        let paddedAvoid = avoidRect.insetBy(dx: -gap, dy: -gap)
+        let homeRect: CGRect
+        if shiftedForExternalAvoid, let saved = preAvoidOrigin {
+            homeRect = CGRect(
+                origin: PIPDisplayGeometry.clampedOrigin(
+                    saved,
+                    size: currentFrame.size,
+                    visibleFrame: targetRestoreVisible
+                ),
+                size: currentFrame.size
+            )
+        } else {
+            homeRect = currentFrame
+        }
+
+        if !homeRect.intersects(paddedAvoid) {
+            if shiftedForExternalAvoid {
+                shiftedForExternalAvoid = false
+                preAvoidOrigin = nil
+                userDraggedDuringAvoidance = false
+                return homeRect
+            }
+            return currentFrame
+        }
+
+        if shiftedForExternalAvoid, !currentFrame.intersects(paddedAvoid) {
+            return currentFrame
+        }
+
+        if !shiftedForExternalAvoid {
+            preAvoidOrigin = currentFrame.origin
+            shiftedForExternalAvoid = true
+            userDraggedDuringAvoidance = false
+        }
+
+        let candidates: [CGPoint] = [
+            // 1. Stack directly above the companion Watch PiP window (AppKit +Y is up).
+            CGPoint(x: homeRect.origin.x, y: avoidRect.maxY + gap),
+            // 2. Stack directly below the companion Watch PiP window.
+            CGPoint(x: homeRect.origin.x, y: avoidRect.minY - homeRect.size.height - gap),
+            // 3. Shift horizontally left of the companion window.
+            CGPoint(x: avoidRect.minX - homeRect.size.width - gap, y: homeRect.origin.y),
+            // 4. Shift horizontally right of the companion window.
+            CGPoint(x: avoidRect.maxX + gap, y: homeRect.origin.y),
+        ]
+        for origin in candidates {
+            let clamped = PIPDisplayGeometry.clampedOrigin(
+                origin,
+                size: homeRect.size,
+                visibleFrame: visibleFrame
+            )
+            let rect = CGRect(origin: clamped, size: homeRect.size)
+            if !rect.intersects(paddedAvoid) {
+                return rect
+            }
+        }
+        for rect in cornerFrames {
+            if !rect.intersects(paddedAvoid) {
+                return rect
+            }
+        }
+        return currentFrame
+    }
+}
+
 @available(macOS 14.0, *)
 final class FloatingPIPController: NSObject {
     private let baseCardSize = NSSize(width: 320, height: 210)
@@ -463,11 +783,10 @@ final class FloatingPIPController: NSObject {
     private var isVisibleOverride = true
     private var policy = FloatingPIPPolicy()
     private var osScreenLocked = false
+    private let privacyGate = PIPSampleGenerationGate()
     private var cornerIndex = 3 // 0: topLeft, 1: topRight, 2: bottomLeft, 3: bottomRight
     private var hasPositionedPanel = false
-    private var userDraggedPanel = false
-    private var shiftedForExternalAvoid = false
-    private var preAvoidOrigin: NSPoint?
+    private var avoidance = PIPAvoidanceCoordinator()
     private var programmaticFrameUpdate = false
     private var lastReportedVisible: Bool?
     private var lastReportedBoundsCG: CGRect = .zero
@@ -507,6 +826,7 @@ final class FloatingPIPController: NSObject {
         ) { [weak self] _ in
             guard let self else { return }
             self.osScreenLocked = false
+            self.privacyGate.advance()
             self.layoutStack(animated: false)
         }
     }
@@ -539,18 +859,26 @@ final class FloatingPIPController: NSObject {
     }
 
     private func flushAllSampleBuffers() {
+        privacyGate.advance()
         for (_, card) in cardViews {
             card.canvasView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
     }
 
     func applyPolicy(_ next: FloatingPIPPolicy) {
+        if next.locked || next.airgapPaused || next.privacyVeil || !next.autoShow {
+            privacyGate.advance()
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let wasSuppressedOrVeiled = self.isEffectivelySuppressed || self.isPrivacyVeiled
             let previous = self.policy
             self.policy = next
-            if self.isEffectivelySuppressed || self.isPrivacyVeiled {
+            let nowSuppressedOrVeiled = self.isEffectivelySuppressed || self.isPrivacyVeiled
+            if nowSuppressedOrVeiled {
                 self.flushAllSampleBuffers()
+            } else if wasSuppressedOrVeiled {
+                self.privacyGate.advance()
             }
             self.applyPanelPolicyAttributes()
             let animateShift = previous.avoidRectCG != next.avoidRectCG && self.panel?.isVisible == true
@@ -574,8 +902,16 @@ final class FloatingPIPController: NSObject {
     }
 
     func enqueueSampleBuffer(windowID: UInt32, sampleBuffer: CMSampleBuffer) {
+        let capturedGeneration = privacyGate.currentGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isEffectivelySuppressed, !self.isPrivacyVeiled else { return }
+            guard let self,
+                  self.privacyGate.shouldAccept(
+                      capturedGeneration: capturedGeneration,
+                      suppressed: self.isEffectivelySuppressed,
+                      privacyVeiled: self.isPrivacyVeiled
+                  ) else {
+                return
+            }
             let shown = Array(self.visibleTaskOrder().prefix(self.maxVisibleCards))
             for tid in shown {
                 guard self.tasks[tid]?.activeWindowID == windowID,
@@ -637,8 +973,10 @@ final class FloatingPIPController: NSObject {
     func removeTask(_ taskID: String) {
         let trimmed = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
         let tid = trimmed.isEmpty ? "default" : trimmed
+        privacyGate.advance()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.privacyGate.advance()
             self.tasks.removeValue(forKey: tid)
             self.taskOrder.removeAll { $0 == tid }
             if self.hoveredBackTaskID == tid {
@@ -653,8 +991,10 @@ final class FloatingPIPController: NSObject {
     }
 
     func removeWindow(windowID: UInt32, token: UUID? = nil) {
+        privacyGate.advance()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.privacyGate.advance()
             if let token {
                 if self.cancelledTokens.count > 128 {
                     self.cancelledTokens.removeAll()
@@ -699,8 +1039,10 @@ final class FloatingPIPController: NSObject {
     }
 
     func removeAll(tokens: [UUID] = []) {
+        privacyGate.advance()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.privacyGate.advance()
             for token in tokens {
                 if self.cancelledTokens.count > 128 {
                     self.cancelledTokens.removeAll()
@@ -725,9 +1067,18 @@ final class FloatingPIPController: NSObject {
     }
 
     func setVisible(_ visible: Bool) {
+        if !visible {
+            privacyGate.advance()
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let wasSuppressed = self.isEffectivelySuppressed
             self.isVisibleOverride = visible
+            if self.isEffectivelySuppressed {
+                self.flushAllSampleBuffers()
+            } else if wasSuppressed {
+                self.privacyGate.advance()
+            }
             self.layoutStack(animated: false)
         }
     }
@@ -831,7 +1182,14 @@ final class FloatingPIPController: NSObject {
             return
         }
         let initialSize = containerSize(forShownCount: 1)
-        let initialRect = frameForCorner(cornerIndex, size: initialSize)
+        let displays = PIPDisplayGeometry.currentDisplays()
+        let initialDisplay = PIPDisplayGeometry.bestDisplay(
+            for: nil,
+            preferredDisplayID: PIPDisplayGeometry.displayID(for: NSScreen.main),
+            displays: displays
+        )
+        let initialVisible = initialDisplay?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initialRect = frameForCorner(cornerIndex, size: initialSize, visibleFrame: initialVisible)
         let p = FloatingPIPPanel(
             contentRect: initialRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -863,9 +1221,7 @@ final class FloatingPIPController: NSObject {
             queue: .main
         ) { [weak self] _ in
             guard let self, !self.programmaticFrameUpdate else { return }
-            self.userDraggedPanel = true
-            self.shiftedForExternalAvoid = false
-            self.preAvoidOrigin = nil
+            self.avoidance.noteUserDrag()
             self.emitBoundsIfChanged(visible: p.isVisible)
         }
     }
@@ -924,35 +1280,13 @@ final class FloatingPIPController: NSObject {
         programmaticFrameUpdate = false
     }
 
-    private func appKitRect(fromCGRect cgRect: CGRect) -> NSRect? {
-        guard cgRect.width > 0, cgRect.height > 0,
-              let primaryHeight = NSScreen.screens.first?.frame.height, primaryHeight > 0 else {
-            return nil
-        }
-        return NSRect(
-            x: cgRect.origin.x,
-            y: primaryHeight - cgRect.origin.y - cgRect.height,
-            width: cgRect.width,
-            height: cgRect.height
-        )
-    }
-
-    private func cgRect(fromAppKitRect appKitRect: NSRect) -> CGRect {
-        guard let primaryHeight = NSScreen.screens.first?.frame.height, primaryHeight > 0 else {
-            return .zero
-        }
-        return CGRect(
-            x: appKitRect.origin.x.rounded(),
-            y: (primaryHeight - appKitRect.maxY).rounded(),
-            width: appKitRect.width.rounded(),
-            height: appKitRect.height.rounded()
-        )
-    }
-
     private func emitBoundsIfChanged(visible: Bool) {
         let currentCG: CGRect
         if visible, let frame = panel?.frame {
-            currentCG = cgRect(fromAppKitRect: frame)
+            currentCG = PIPDisplayGeometry.cgRect(
+                fromAppKitRect: frame,
+                displays: PIPDisplayGeometry.currentDisplays()
+            )
         } else {
             currentCG = .zero
         }
@@ -967,55 +1301,41 @@ final class FloatingPIPController: NSObject {
         onBoundsChanged?(visible, currentCG, cornerIndex)
     }
 
-    private func resolveAntiOverlapFrame(desired: NSRect, screen: NSScreen?) -> NSRect {
-        guard let avoidCG = policy.avoidRectCG,
-              let avoidRect = appKitRect(fromCGRect: avoidCG) else {
-            if shiftedForExternalAvoid {
-                shiftedForExternalAvoid = false
-                if !userDraggedPanel {
-                    let restoredOrigin = preAvoidOrigin ?? frameForCorner(cornerIndex, size: desired.size, screen: screen).origin
-                    preAvoidOrigin = nil
-                    return NSRect(origin: clampedOrigin(restoredOrigin, for: desired.size, screen: screen), size: desired.size)
-                }
-                preAvoidOrigin = nil
-            }
-            return desired
+    private func resolveAntiOverlapFrame(
+        desired: NSRect,
+        visibleFrame: CGRect,
+        displays: [PIPDisplayDescriptor]
+    ) -> NSRect {
+        let avoidRect = policy.avoidRectCG.flatMap {
+            PIPDisplayGeometry.appKitRect(fromCGRect: $0, displays: displays)
         }
-
-        let paddedAvoid = avoidRect.insetBy(dx: -externalAvoidGap, dy: -externalAvoidGap)
-        if !desired.intersects(paddedAvoid) {
-            return desired
+        let restoreVisibleFrame: CGRect
+        if let saved = avoidance.preAvoidOrigin,
+           let savedDisplay = PIPDisplayGeometry.bestDisplay(
+               for: CGRect(origin: saved, size: desired.size),
+               displays: displays
+           ) {
+            restoreVisibleFrame = savedDisplay.visibleFrame
+        } else {
+            restoreVisibleFrame = visibleFrame
         }
-
-        if !shiftedForExternalAvoid {
-            preAvoidOrigin = desired.origin
-            shiftedForExternalAvoid = true
+        let fallbackOrigin = frameForCorner(
+            cornerIndex,
+            size: desired.size,
+            visibleFrame: restoreVisibleFrame
+        ).origin
+        let cornerFrames = [2, 1, 0, 3].map {
+            frameForCorner($0, size: desired.size, visibleFrame: visibleFrame)
         }
-
-        let candidates: [NSPoint] = [
-            // 1. Stack directly above the companion Watch PiP window (AppKit +Y is up).
-            NSPoint(x: desired.origin.x, y: avoidRect.maxY + externalAvoidGap),
-            // 2. Stack directly below the companion Watch PiP window.
-            NSPoint(x: desired.origin.x, y: avoidRect.minY - desired.size.height - externalAvoidGap),
-            // 3. Shift horizontally left of the companion window.
-            NSPoint(x: avoidRect.minX - desired.size.width - externalAvoidGap, y: desired.origin.y),
-            // 4. Shift horizontally right of the companion window.
-            NSPoint(x: avoidRect.maxX + externalAvoidGap, y: desired.origin.y),
-        ]
-        for origin in candidates {
-            let clamped = clampedOrigin(origin, for: desired.size, screen: screen)
-            let rect = NSRect(origin: clamped, size: desired.size)
-            if !rect.intersects(paddedAvoid) {
-                return rect
-            }
-        }
-        for candidateCorner in [2, 1, 0, 3] {
-            let rect = frameForCorner(candidateCorner, size: desired.size, screen: screen)
-            if !rect.intersects(paddedAvoid) {
-                return rect
-            }
-        }
-        return desired
+        return avoidance.resolveFrame(
+            currentFrame: desired,
+            avoidRect: avoidRect,
+            visibleFrame: visibleFrame,
+            restoreVisibleFrame: restoreVisibleFrame,
+            fallbackOrigin: fallbackOrigin,
+            gap: externalAvoidGap,
+            cornerFrames: cornerFrames
+        )
     }
 
     private func layoutStack(animated: Bool) {
@@ -1041,17 +1361,32 @@ final class FloatingPIPController: NSObject {
         }
 
         let targetSize = containerSize(forShownCount: shownIDs.count)
-        let targetScreen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let displays = PIPDisplayGeometry.currentDisplays()
+        let preferredID = PIPDisplayGeometry.displayID(for: panel.screen ?? NSScreen.main)
+        let targetDisplay = PIPDisplayGeometry.bestDisplay(
+            for: hasPositionedPanel ? panel.frame : nil,
+            preferredDisplayID: preferredID,
+            displays: displays
+        )
+        let targetVisibleFrame = targetDisplay?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let desiredPanelFrame: NSRect
         if !hasPositionedPanel {
-            desiredPanelFrame = frameForCorner(cornerIndex, size: targetSize, screen: targetScreen)
+            desiredPanelFrame = frameForCorner(cornerIndex, size: targetSize, visibleFrame: targetVisibleFrame)
             hasPositionedPanel = true
         } else {
             // Preserve the bottom edge of the front card as tasks stack/unstack above it.
-            let origin = clampedOrigin(panel.frame.origin, for: targetSize, screen: targetScreen)
+            let origin = PIPDisplayGeometry.clampedOrigin(
+                panel.frame.origin,
+                size: targetSize,
+                visibleFrame: targetVisibleFrame
+            )
             desiredPanelFrame = NSRect(origin: origin, size: targetSize)
         }
-        let targetPanelFrame = resolveAntiOverlapFrame(desired: desiredPanelFrame, screen: targetScreen)
+        let targetPanelFrame = resolveAntiOverlapFrame(
+            desired: desiredPanelFrame,
+            visibleFrame: targetVisibleFrame,
+            displays: displays
+        )
         if abs(panel.frame.width - targetPanelFrame.width) > 0.5
             || abs(panel.frame.height - targetPanelFrame.height) > 0.5
             || abs(panel.frame.origin.x - targetPanelFrame.origin.x) > 0.5
@@ -1133,34 +1468,31 @@ final class FloatingPIPController: NSObject {
         emitBoundsIfChanged(visible: panel.isVisible)
     }
 
-    private func clampedOrigin(_ origin: NSPoint, for size: NSSize, screen: NSScreen? = nil) -> NSPoint {
-        let resolvedScreen = screen ?? panel?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let visible = resolvedScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let minX = visible.minX + 4
-        let maxX = max(minX, visible.maxX - size.width - 4)
-        let minY = visible.minY + 4
-        let maxY = max(minY, visible.maxY - size.height - 4)
-        return NSPoint(
-            x: max(minX, min(maxX, origin.x)),
-            y: max(minY, min(maxY, origin.y))
-        )
-    }
-
     private func dodgeIfOccluding(cgScreenPoint: CGPoint) {
         guard let panel, panel.isVisible else { return }
-        guard let primaryHeight = NSScreen.screens.first?.frame.height, primaryHeight > 0 else { return }
-        let appKitPoint = CGPoint(x: cgScreenPoint.x, y: primaryHeight - cgScreenPoint.y)
+        let displays = PIPDisplayGeometry.currentDisplays()
+        guard let appKitPoint = PIPDisplayGeometry.appKitPoint(fromCGPoint: cgScreenPoint, displays: displays) else {
+            return
+        }
         let guarded = panel.frame.insetBy(dx: -24, dy: -24)
         guard guarded.contains(appKitPoint) else { return }
-        // Pick the corner on the panel's current screen farthest from the click
+        // Pick the corner on the panel's current display farthest from the click
         // point while staying clear of any external Watch PiP avoid rect.
-        let targetScreen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let avoidRect = policy.avoidRectCG.flatMap { appKitRect(fromCGRect: $0)?.insetBy(dx: -externalAvoidGap, dy: -externalAvoidGap) }
+        let preferredID = PIPDisplayGeometry.displayID(for: panel.screen ?? NSScreen.main)
+        let targetDisplay = PIPDisplayGeometry.bestDisplay(
+            for: panel.frame,
+            preferredDisplayID: preferredID,
+            displays: displays
+        )
+        let targetVisibleFrame = targetDisplay?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let avoidRect = policy.avoidRectCG.flatMap {
+            PIPDisplayGeometry.appKitRect(fromCGRect: $0, displays: displays)?.insetBy(dx: -externalAvoidGap, dy: -externalAvoidGap)
+        }
         var bestCorner = 3 - cornerIndex
-        var bestFrame = frameForCorner(bestCorner, size: panel.frame.size, screen: targetScreen)
+        var bestFrame = frameForCorner(bestCorner, size: panel.frame.size, visibleFrame: targetVisibleFrame)
         var bestDistSq: CGFloat = -1
         for candidate in 0..<4 {
-            let candidateFrame = frameForCorner(candidate, size: panel.frame.size, screen: targetScreen)
+            let candidateFrame = frameForCorner(candidate, size: panel.frame.size, visibleFrame: targetVisibleFrame)
             if candidateFrame.insetBy(dx: -24, dy: -24).contains(appKitPoint) {
                 continue
             }
@@ -1177,16 +1509,17 @@ final class FloatingPIPController: NSObject {
             }
         }
         cornerIndex = bestCorner
-        userDraggedPanel = false
-        shiftedForExternalAvoid = false
-        preAvoidOrigin = nil
-        let finalFrame = resolveAntiOverlapFrame(desired: bestFrame, screen: targetScreen)
+        avoidance.noteCornerDodge()
+        let finalFrame = resolveAntiOverlapFrame(
+            desired: bestFrame,
+            visibleFrame: targetVisibleFrame,
+            displays: displays
+        )
         setPanelFrameProgrammatically(finalFrame, animate: false)
         emitBoundsIfChanged(visible: panel.isVisible)
     }
 
-    private func frameForCorner(_ corner: Int, size: NSSize, screen: NSScreen? = nil) -> NSRect {
-        let visible = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private func frameForCorner(_ corner: Int, size: NSSize, visibleFrame visible: CGRect) -> NSRect {
         let x: CGFloat
         let y: CGFloat
         switch corner {
