@@ -203,10 +203,14 @@ func filterDialAddrs(host string, ips []netip.Addr) ([]netip.Addr, error) {
 			continue
 		}
 		unmapped := ip.Unmap()
+		if isFakeIPProxyAddr(unmapped) {
+			allowed = append(allowed, unmapped)
+			continue
+		}
 		if netguard.IsDisallowedIP(unmapped) {
 			continue
 		}
-		if isPublicIP(unmapped) || isFakeIPProxyAddr(unmapped) {
+		if isPublicIP(unmapped) {
 			allowed = append(allowed, unmapped)
 		}
 	}
