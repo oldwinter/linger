@@ -91,20 +91,18 @@ func (op *operation) ensureBrowserEnvForCallLocked(ctx context.Context, requeste
 			op.resetBrowserEnvID()
 			return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
 		}
-		env, resolveErr := op.manager.ResolveBrowserEnvironment(prevEnvID)
-		if resolveErr != nil {
-			// Clear stale sticky environment state and drop any orphaned
-			// handle, then hard-fail without falling back to default.
-			if op.getNativeBrowser() != nil || op.browser != nil {
-				_ = op.dropBrowserSession()
-				op.setNativeBrowser(nil)
-			}
-			op.pages.forgetBeforeReturn()
-			op.clearLastBrowserURL()
-			op.resetBrowserEnvID()
-			return resolveErr
+		// A remembered ID must never be resolved as another environment's display name.
+		if op.manager.isBrowserEnvActive(prevEnvID) {
+			return nil
 		}
-		resolvedEnv = env
+		if op.getNativeBrowser() != nil || op.browser != nil {
+			_ = op.dropBrowserSession()
+			op.setNativeBrowser(nil)
+		}
+		op.pages.forgetBeforeReturn()
+		op.clearLastBrowserURL()
+		op.resetBrowserEnvID()
+		return codedErrorf("BROWSER_ENV_NOT_FOUND", "browser environment %q not found", prevEnvID)
 	} else {
 		resolvedEnv = defaultBrowserEnvironment()
 	}
