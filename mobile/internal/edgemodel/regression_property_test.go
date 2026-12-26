@@ -413,6 +413,13 @@ func TestProperty_BridgeGenerationLifecycleAndEmbedFallback_5179c6399(t *testing
 		var bridgeCalls atomic.Int32
 		badEmbedBridge := &fakeBridgeEngine{
 			name: BackendLlamaCpp,
+			probeFn: func(_ context.Context) (ProbeResult, error) {
+				return ProbeResult{
+					Reachable: true,
+					Backend:   BackendLlamaCpp,
+					Models:    []string{string(ModelTinyText05B), string(ModelEmbedMultilingual)},
+				}, nil
+			},
 			embedFn: func(_ context.Context, texts []string) ([][]float32, error) {
 				bridgeCalls.Add(1)
 				vecs := make([][]float32, len(texts))
