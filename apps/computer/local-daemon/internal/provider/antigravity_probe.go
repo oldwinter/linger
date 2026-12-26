@@ -105,7 +105,7 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 			logFailure("runner.runtime_auth.airgap_blocked")
 			return runtimeProbeOutcome{
 				Status:  "error",
-				Code:    airgap.ErrorCodeCloudModelBlocked,
+				Code:    RuntimeErrorCodeDiagnosticFailed,
 				Message: err.Error(),
 			}
 		}
