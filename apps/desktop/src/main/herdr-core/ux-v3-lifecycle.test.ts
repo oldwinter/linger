@@ -1,0 +1,167 @@
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { HerdrCoreLocalBridge } from "./local-bridge.js";
+import { HerdrCoreUxV3Service } from "./ux-v3.js";
+
+const dirs: string[] = [];
+function setup() {
+  const stateDir = mkdtempSync(path.join(tmpdir(), "linger-ux-state-"));
+  dirs.push(stateDir);
+  const make = () => new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+  return { stateDir, make, service: make() };
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0))
+    rmSync(dir, { recursive: true, force: true });
+});
+
+it("shares cold archive load, indexes saved entries and forgets deleted entries", async () => {
+  const { make, service } = setup();
+  const arc = await service.createArchive({ address: "a", title: "Cobalt" });
+  if (!arc.ok) throw new Error(arc.message);
+  const cold = make();
+  const results = await Promise.all([
+    cold.getArchiveEntry(arc.entry.id),
+    cold.getArchiveEntry(arc.entry.id),
+  ]);
+  expect.soft(results.every(Boolean)).toBe(true);
+  expect.soft((await cold.searchSessions("cobalt")).hits).toHaveLength(1);
+  await cold.listArchive();
+  await cold.deleteArchive(arc.entry.id);
+  expect((await cold.searchSessions("cobalt")).hits).toHaveLength(0);
+});
+it("keeps failed archive writes out of memory", async () => {
+  const { stateDir, service } = setup();
+  mkdirSync(path.join(stateDir, "archive.json"));
+  await expect(
+    service.createArchive({ address: "a", title: "Cobalt" }),
+  ).rejects.toThrow();
+  expect((await service.listArchive()).entries).toHaveLength(0);
+});
+it("does not sleep on a failed exit or stay asleep after input", async () => {
+  const { service } = setup();
+  await service.updateSleepSettings({ auto_sleep_enabled: true });
+  const candidates = [
+    {
+      address: "a",
+      workspace: "w",
+      cwd: "",
+      agent: "claude",
+      lastActivityMs: 1,
+      isWorking: false,
+      isViewed: false,
+      hasChildProcess: false,
+    },
+  ];
+  await service.evaluateIdleSleepTick(candidates, {
+    sendGracefulExit: async () => {
+      throw new Error("busy");
+    },
+  });
+  expect.soft(service.isSleeping("a")).toBe(false);
+  await service.evaluateIdleSleepTick(candidates, {
+    sendGracefulExit: async () => {},
+  });
+  expect(service.isSleeping("a")).toBe(true);
+  service.recordTypedInto("a");
+  expect(service.isSleeping("a")).toBe(false);
+});
+it("does not dispatch a cancelled send or overwrite a replacement during dispatch", async () => {
+  const { service, make } = setup();
+  const dispatch = vi.fn(async () => true);
+  await service.putScheduledSend({ id: "id", address: "a", text: "first" });
+  await service.tickScheduledSends(async () => {
+    await service.deleteScheduledSend("id");
+    return "idle";
+  }, dispatch);
+  expect.soft(dispatch).not.toHaveBeenCalled();
+  expect.soft((await make().listScheduledSends()).items).toHaveLength(0);
+  await service.putScheduledSend({ id: "id", address: "a", text: "first" });
+  await service.tickScheduledSends(
+    async () => "idle",
+    async () => {
+      await service.putScheduledSend({ id: "id", address: "b", text: "next" });
+      return true;
+    },
+  );
+  expect((await make().listScheduledSends()).items[0]).toMatchObject({
+    text: "next",
+    status: "pending",
+  });
+});
+it("round trips Unicode paths in preview, rewind, and undo", async () => {
+  const { service } = setup();
+  const repo = mkdtempSync(path.join(tmpdir(), "linger-ux-repo-"));
+  dirs.push(repo);
+  execFileSync("git", ["init", "-q", repo]);
+  const point = await service.createCheckpoint(repo, "a", "turn");
+  const name = "\u6d4b\u8bd5.txt";
+  const file = path.join(repo, name);
+  writeFileSync(file, "extra");
+  expect
+    .soft((await service.previewRewind(repo, "a", point.id))?.files)
+    .toEqual([name]);
+  const input = { repo_root: repo, address: "a", mode: "code" as const };
+  const undo = await service.executeRewind({ ...input, message_id: point.id });
+  expect.soft(existsSync(file)).toBe(false);
+  await service.executeRewind({
+    ...input,
+    message_id: String(undo?.undo_checkpoint_id),
+  });
+  expect(readFileSync(file, "utf8")).toBe("extra");
+});
+
+it("keeps the same scheduled PUT idempotent across restart", async () => {
+  const { service, make } = setup();
+  const input = {
+    id: "job",
+    address: "a",
+    text: "once",
+    scheduled_for: "2026-01-01T00:00:00Z",
+  };
+  const dispatch = vi.fn(async () => true);
+  for (const current of [service, make()]) {
+    await current.putScheduledSend(input);
+    await current.tickScheduledSends(async () => "idle", dispatch);
+  }
+  expect(dispatch).toHaveBeenCalledTimes(1);
+});
+
+it("reports branch launch failure when the core is unavailable", async () => {
+  const { stateDir } = setup();
+  const bridge = new HerdrCoreLocalBridge({
+    uxStateDir: stateDir,
+    uxHomeDir: stateDir,
+    detectorDeps: {
+      platform: process.platform,
+      env: {},
+      isExecutable: () => false,
+      isSocket: () => false,
+      readFile: () => null,
+    },
+  });
+  try {
+    const port = await bridge.start();
+    const response = await fetch(`http://127.0.0.1:${port}/herdr-core/branch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bridge.token()}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ address: "a", message_id: "m1", mode: "after" }),
+    });
+    expect(response.ok).toBe(false);
+  } finally {
+    await bridge.stop();
+  }
+});

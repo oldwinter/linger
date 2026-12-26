@@ -81,7 +81,7 @@ func BuildBranchPlan(req BranchRequest, now time.Time) (BranchPlan, error) {
 		now = time.Now()
 	}
 
-	cutoff := len(req.Items)
+	cutoff := -1
 	for i, item := range req.Items {
 		if item.ID == msgID {
 			if req.Mode == BranchModeBefore {
@@ -91,6 +91,9 @@ func BuildBranchPlan(req BranchRequest, now time.Time) (BranchPlan, error) {
 			}
 			break
 		}
+	}
+	if cutoff < 0 {
+		return BranchPlan{}, errors.New("branch anchor not found in conversation")
 	}
 	seed := req.Items[:cutoff]
 

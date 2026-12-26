@@ -43,6 +43,7 @@ import {
   FEATURE_HERDR_CORE_SEARCH_V1,
   FEATURE_HERDR_CORE_SLEEP_V1,
   HerdrCoreUxV3Service,
+  hasActiveTerminalChild,
   resolveReopenArgv,
   VALID_ARCHIVE_ID_RE,
 } from "./ux-v3.js";
@@ -1608,7 +1609,7 @@ export class HerdrCoreLocalBridge {
         const terminals = filterTerminalsList(enrichedTerminals, query).map(
           (term) => this.#uxV3.enrichTerminal(term),
         );
-        this.#uxV3.indexLiveTerminals(terminals);
+        this.#uxV3.indexLiveTerminals(enrichedTerminals);
         writeJson(
           res,
           200,
@@ -3228,25 +3229,21 @@ export class HerdrCoreLocalBridge {
         return true;
       }
       const branchId = `br-${randomBytes(8).toString("hex")}`;
-      let newAddress = "";
-      try {
-        const { target } = await this.#resolveDialTarget();
-        const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
-          target,
-          "terminal.run",
-          {
-            labels: {
-              "linger.branch_id": branchId,
-              "linger.branch_source": address,
-              "linger.branch_message": messageId,
-              "linger.branch_mode": mode,
-            },
+
+      const { target } = await this.#resolveDialTarget();
+      const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+        target,
+        "terminal.run",
+        {
+          labels: {
+            "linger.branch_id": branchId,
+            "linger.branch_source": address,
+            "linger.branch_message": messageId,
+            "linger.branch_mode": mode,
           },
-        );
-        newAddress = created.address;
-      } catch {
-        // Allow non-destructive metadata response when hc server is not running in isolated tests.
-      }
+        },
+      );
+      const newAddress = created.address;
       writeJson(
         res,
         200,
@@ -3642,24 +3639,11 @@ export class HerdrCoreLocalBridge {
             cwd: t.cwd,
             agent: t.status?.app ?? "",
             lastActivityMs: t.status_ms ?? t.created_ms ?? 0,
-            isWorking: terminalStatusWord(t) === "working",
-            isViewed: this.#uxV3.isViewed(t.address),
-            hasChildProcess: Boolean(
-              t.foreground?.pid &&
-              t.pid &&
-              t.foreground.pid !== t.pid &&
-              t.foreground.name &&
-              ![
-                "sh",
-                "zsh",
-                "bash",
-                "fish",
-                "claude",
-                "codex",
-                "pi",
-                "omp",
-              ].includes(t.foreground.name.toLowerCase()),
+            isWorking: ["working", "blocked"].includes(
+              terminalStatusWord(t) ?? "",
             ),
+            isViewed: this.#uxV3.isViewed(t.address),
+            hasChildProcess: hasActiveTerminalChild(t),
           }));
         await this.#uxV3.evaluateIdleSleepTick(candidates, {
           sendGracefulExit: async (address, agent) => {
@@ -3690,19 +3674,46 @@ export class HerdrCoreLocalBridge {
           terminals,
         );
         if (victim) {
-          await this.#uxV3.createArchive({
+          const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: victim.address },
+            2000,
+          );
+          if (
+            current.address !== victim.address ||
+            current.created_ms !== victim.created_ms ||
+            current.state !== "live" ||
+            ["working", "blocked"].includes(
+              terminalStatusWord(current) ?? "",
+            ) ||
+            hasActiveTerminalChild(current) ||
+            !this.#uxV3.isSleeping(victim.address) ||
+            this.#uxV3.isViewed(victim.address)
+          )
+            return;
+          const saved = await this.#uxV3.createArchive({
             address: victim.address,
             ...(victim.name ? { name: victim.name } : {}),
             ...(victim.title ? { title: victim.title } : {}),
             cwd: victim.cwd,
             labels: victim.labels,
           });
+          if (
+            !saved.ok ||
+            !this.#server ||
+            !(await this.#uxV3.getSleepSettings())
+              .pty_emergency_archive_enabled ||
+            !this.#uxV3.isSleeping(victim.address) ||
+            this.#uxV3.isViewed(victim.address)
+          )
+            return;
           await callHerdrCoreRpc(
             target,
             "terminal.kill",
             { terminal: victim.address },
             2_000,
-          ).catch(() => undefined);
+          );
           await callHerdrCoreRpc(
             target,
             "terminal.rm",

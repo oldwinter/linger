@@ -62,13 +62,14 @@ type ScheduledResume struct {
 // quota auto-resume timers (reset_at + 30s / window backoff, 60s anti-bounce,
 // snooze) with atomic 0600 persistence under $XDG_STATE_HOME/linger/herdr-core/.
 type SchedulerStore struct {
-	mu          sync.Mutex
-	sendsPath   string
-	resumesPath string
-	now         func() time.Time
-	sends       map[string]ScheduledSend
-	resumes     map[string]ScheduledResume
-	lastResume  map[string]time.Time
+	mu                   sync.Mutex
+	sendTick, resumeTick sync.Mutex
+	sendsPath            string
+	resumesPath          string
+	now                  func() time.Time
+	sends                map[string]ScheduledSend
+	resumes              map[string]ScheduledResume
+	lastResume           map[string]time.Time
 }
 
 // NewSchedulerStore constructs a SchedulerStore and loads persisted state.
@@ -114,6 +115,9 @@ func (s *SchedulerStore) loadLocked() {
 				for _, item := range list {
 					if item.Address != "" {
 						s.resumes[item.Address] = item
+						if last, err := time.Parse(time.RFC3339, item.LastFiredAt); err == nil {
+							s.lastResume[item.Address] = last
+						}
 					}
 				}
 			}
@@ -191,7 +195,8 @@ func (s *SchedulerStore) PutScheduledSend(id, address, text string, sendAt time.
 		return ScheduledSend{}, errors.New("address and text are required")
 	}
 	now := s.now().UTC()
-	if sendAt.IsZero() {
+	immediate := sendAt.IsZero()
+	if immediate {
 		sendAt = now
 	}
 	id = strings.TrimSpace(id)
@@ -210,7 +215,10 @@ func (s *SchedulerStore) PutScheduledSend(id, address, text string, sendAt time.
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.sends) >= MaxScheduledSends {
+	if old, ok := s.sends[id]; ok && old.Address == addr && old.Text == text && (immediate || old.ScheduledFor == item.ScheduledFor) {
+		return old, nil
+	}
+	if _, exists := s.sends[id]; !exists && len(s.sends) >= MaxScheduledSends {
 		// Evict oldest single entry.
 		oldestID := ""
 		oldestAt := ""
@@ -276,8 +284,11 @@ func (s *SchedulerStore) TickScheduledSends(
 	if s == nil || getStatus == nil || dispatch == nil {
 		return nil
 	}
+	if !s.sendTick.TryLock() {
+		return nil
+	}
+	defer s.sendTick.Unlock()
 	now := s.now().UTC()
-
 	s.mu.Lock()
 	due := make([]ScheduledSend, 0)
 	for _, item := range s.sends {
@@ -296,22 +307,29 @@ func (s *SchedulerStore) TickScheduledSends(
 
 	var dispatched []ScheduledSend
 	for _, item := range due {
+		if ctx.Err() != nil {
+			break
+		}
 		status, ok := getStatus(ctx, item.Address)
-		if !ok {
+		// The status RPC can outlive cancellation, deletion, or replacement.
+		s.mu.Lock()
+		current := s.sends[item.ID]
+		s.mu.Unlock()
+		if !ok || current != item || ctx.Err() != nil {
 			continue
 		}
 		switch status {
 		case herdrcore.StatusBlocked:
-			s.deferSend(item.ID, "deferred_blocked", now.Add(ScheduledSendRecheckInterval))
+			s.deferSend(item, "deferred_blocked", now.Add(ScheduledSendRecheckInterval))
 		case herdrcore.StatusWorking:
-			s.deferSend(item.ID, "deferred_busy", now.Add(ScheduledSendRecheckInterval))
+			s.deferSend(item, "deferred_busy", now.Add(ScheduledSendRecheckInterval))
 		case herdrcore.StatusIdle, herdrcore.StatusDone, "":
 			if err := dispatch(ctx, item.Address, item.Text); err != nil {
-				s.deferSend(item.ID, "deferred_busy", now.Add(ScheduledSendRecheckInterval))
+				s.deferSend(item, "deferred_busy", now.Add(ScheduledSendRecheckInterval))
 				continue
 			}
 			s.mu.Lock()
-			if cur, exists := s.sends[item.ID]; exists {
+			if cur := s.sends[item.ID]; cur == item {
 				cur.Status = "sent"
 				cur.Attempts++
 				cur.LastCheckedAt = now.Format(time.RFC3339)
@@ -325,11 +343,12 @@ func (s *SchedulerStore) TickScheduledSends(
 	return dispatched
 }
 
-func (s *SchedulerStore) deferSend(id, status string, nextCheck time.Time) {
+func (s *SchedulerStore) deferSend(item ScheduledSend, status string, nextCheck time.Time) {
+	id := item.ID
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur, ok := s.sends[id]
-	if !ok {
+	cur := s.sends[id]
+	if cur != item {
 		return
 	}
 	cur.Status = status
@@ -389,6 +408,9 @@ func (s *SchedulerStore) ScheduleResume(
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if last, ok := s.lastResume[addr]; ok {
+		entry.LastFiredAt = last.UTC().Format(time.RFC3339)
+	}
 	s.resumes[addr] = entry
 	if err := s.saveResumesLocked(); err != nil {
 		return ScheduledResume{}, err
@@ -423,8 +445,11 @@ func (s *SchedulerStore) TickScheduledResumes(
 	if s == nil || dispatch == nil {
 		return nil
 	}
+	if !s.resumeTick.TryLock() {
+		return nil
+	}
+	defer s.resumeTick.Unlock()
 	now := s.now().UTC()
-
 	s.mu.Lock()
 	due := make([]ScheduledResume, 0)
 	for _, item := range s.resumes {
@@ -444,12 +469,18 @@ func (s *SchedulerStore) TickScheduledResumes(
 
 	var fired []ScheduledResume
 	for _, item := range due {
+		s.mu.Lock()
+		current := s.resumes[item.Address]
+		s.mu.Unlock()
+		if current != item || ctx.Err() != nil {
+			continue
+		}
 		if err := dispatch(ctx, item.Address, item.ResumeCmd); err != nil {
 			continue
 		}
 		s.mu.Lock()
 		s.lastResume[item.Address] = now
-		if cur, exists := s.resumes[item.Address]; exists {
+		if cur := s.resumes[item.Address]; cur == item {
 			cur.Status = "resumed"
 			cur.LastFiredAt = now.Format(time.RFC3339)
 			s.resumes[item.Address] = cur

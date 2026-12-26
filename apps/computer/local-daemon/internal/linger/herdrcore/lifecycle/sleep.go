@@ -248,7 +248,14 @@ func (m *SleepManager) RecordTypedInto(address string) {
 		return
 	}
 	m.mu.Lock()
-	m.lastTypedAt[address] = m.now()
+	now := m.now()
+	m.lastTypedAt[address] = now
+	if st := m.panes[address]; st != nil && (st.Sleeping || st.RestingShell) {
+		st.Sleeping = false
+		st.RestingShell = false
+		st.Tier = 0
+		st.WakeCarryEnds = now.Add(WakeCarryDuration)
+	}
 	m.mu.Unlock()
 }
 
@@ -380,6 +387,10 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 		Agent:        candidate.Agent,
 	}
 	m.mu.Lock()
+	if m.lastTypedAt[addr] != typedAt || ctx.Err() != nil {
+		m.mu.Unlock()
+		return SleepPaneState{}, false, ctx.Err()
+	}
 	m.panes[addr] = &state
 	m.mu.Unlock()
 	return state, true, nil

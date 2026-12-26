@@ -22,7 +22,11 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import type { HerdrCorePtyUsage, HerdrCoreTerminal } from "./types.js";
+import {
+  terminalStatusWord,
+  type HerdrCorePtyUsage,
+  type HerdrCoreTerminal,
+} from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -456,13 +460,26 @@ interface SleepPaneRuntime {
   wakeCarryEndsMs: number;
 }
 
+export function hasActiveTerminalChild(t: HerdrCoreTerminal): boolean {
+  const child = t.foreground;
+  return Boolean(
+    child?.pid &&
+    child.pid !== t.pid &&
+    child.name &&
+    !["sh", "zsh", "bash", "fish", "claude", "codex", "pi", "omp"].includes(
+      child.name.toLowerCase(),
+    ),
+  );
+}
 export class HerdrCoreUxV3Service {
   readonly #stateDir: string;
   readonly #homeDir: string;
   readonly #agyHomeDir: string;
   readonly #now: () => number;
   readonly #hmacKey: Buffer;
-  #loaded = false;
+  #loading?: Promise<void>;
+  #archiveWrite = Promise.resolve();
+  #scheduleWrite = Promise.resolve();
   #disposed = false;
 
   #sleepSettings: HerdrCoreSleepSettings = defaultSleepSettings();
@@ -477,7 +494,7 @@ export class HerdrCoreUxV3Service {
   readonly #pinnedPanes = new Map<string, number>();
   #mutesUpdatedAt = new Date().toISOString();
   readonly #permissionModes = new Map<string, "ask" | "auto" | "bypass">();
-  readonly #archives = new Map<string, InternalArchiveRecord>();
+  #archives = new Map<string, InternalArchiveRecord>();
   readonly #pastSessions = new Map<string, InternalArchiveRecord>();
   readonly #pastSessionMetaCache = new Map<string, PastSessionMetaCacheEntry>();
   readonly #scheduledSends = new Map<string, HerdrCoreScheduledSendItem>();
@@ -591,7 +608,14 @@ export class HerdrCoreUxV3Service {
   recordTypedInto(address: string): void {
     const addr = address.trim();
     if (!addr) return;
-    this.#lastTypedAt.set(addr, this.#now());
+    const now = this.#now();
+    this.#lastTypedAt.set(addr, now);
+    const st = this.#sleepPanes.get(addr);
+    if (st) {
+      st.sleeping = false;
+      st.restingShell = false;
+      st.wakeCarryEndsMs = now + USER_TYPED_GRACE_MS;
+    }
   }
 
   isSleeping(address: string): boolean {
@@ -739,7 +763,17 @@ export class HerdrCoreUxV3Service {
       if (existing && existing.wakeCarryEndsMs > nowMs) continue;
 
       if (ops.sendGracefulExit) {
-        await ops.sendGracefulExit(c.address, c.agent).catch(() => undefined);
+        try {
+          await ops.sendGracefulExit(c.address, c.agent);
+        } catch {
+          continue;
+        }
+        if (
+          this.#disposed ||
+          this.isViewed(c.address) ||
+          (this.#lastTypedAt.get(c.address) ?? 0) !== typedAt
+        )
+          continue;
       }
       this.#sleepPanes.set(c.address, {
         sleeping: true,
@@ -782,7 +816,12 @@ export class HerdrCoreUxV3Service {
     for (const t of liveTerminals) {
       const st = this.#sleepPanes.get(t.address);
       if (!st || !st.sleeping) continue;
-      if (this.isViewed(t.address)) continue;
+      if (
+        this.isViewed(t.address) ||
+        ["working", "blocked"].includes(terminalStatusWord(t) ?? "") ||
+        hasActiveTerminalChild(t)
+      )
+        continue;
       const ws =
         t.labels?.["herdr.space"] ||
         t.labels?.["linger.room"] ||
@@ -798,10 +837,10 @@ export class HerdrCoreUxV3Service {
     return oldest;
   }
 
-  async #ensureLoaded(): Promise<void> {
-    if (this.#loaded) return;
-    this.#loaded = true;
-
+  #ensureLoaded(): Promise<void> {
+    return (this.#loading ??= this.#load());
+  }
+  async #load(): Promise<void> {
     const sleep = await readJsonFile<Partial<HerdrCoreSleepSettings>>(
       path.join(this.#stateDir, "sleep-settings.json"),
     );
@@ -856,6 +895,7 @@ export class HerdrCoreUxV3Service {
       for (const item of arcs) {
         if (item?.id && item.source === "archive") {
           this.#archives.set(item.id, { ...item, read_only: false });
+          this.#indexArchive(item);
         }
       }
     }
@@ -874,7 +914,14 @@ export class HerdrCoreUxV3Service {
     );
     if (Array.isArray(resumes)) {
       for (const item of resumes) {
-        if (item?.address) this.#scheduledResumes.set(item.address, item);
+        if (item?.address) {
+          this.#scheduledResumes.set(item.address, item);
+          if (item.last_fired_at)
+            this.#lastResumeFiredAt.set(
+              item.address,
+              Date.parse(item.last_fired_at),
+            );
+        }
       }
     }
 
@@ -964,33 +1011,61 @@ export class HerdrCoreUxV3Service {
         a.updated_at ?? a.archived_at,
       ),
     );
-    for (const entry of entries) {
-      this.#upsertSearchSession({
-        session_key: `archive:${entry.id}`,
-        archive_id: entry.id,
-        address: entry.address,
-        title: redactSensitiveText(entry.title ?? entry.name ?? ""),
-        agent: entry.agent,
-        cwd: entry.cwd,
-        updated_at: entry.updated_at ?? entry.archived_at,
-        docs: [
-          {
-            message_id: "preview",
-            text: redactSensitiveText(
-              `${entry.title ?? ""} ${entry.preview ?? ""}`.trim(),
-            ),
-            folded: foldAccentNfd(
-              redactSensitiveText(
-                `${entry.title ?? ""} ${entry.preview ?? ""}`,
-              ),
-            ),
-          },
-        ],
-      });
+    const keys = new Set(past.map((entry) => "archive:" + entry.id));
+    for (const key of this.#searchLru.keys()) {
+      if (key.startsWith("archive:ps-") && !keys.has(key))
+        this.#searchLru.delete(key);
     }
+    for (const entry of [...entries].reverse()) this.#indexArchive(entry);
     return { entries };
   }
+  #indexArchive(entry: HerdrCoreArchiveEntry): void {
+    this.#upsertSearchSession({
+      session_key: `archive:${entry.id}`,
+      archive_id: entry.id,
+      address: entry.address,
+      title: redactSensitiveText(entry.title ?? entry.name ?? ""),
+      agent: entry.agent,
+      cwd: entry.cwd,
+      updated_at: entry.updated_at ?? entry.archived_at,
+      docs: [
+        {
+          message_id: "preview",
+          text: redactSensitiveText(
+            `${entry.title ?? ""} ${entry.preview ?? ""}`.trim(),
+          ),
+          folded: foldAccentNfd(
+            redactSensitiveText(`${entry.title ?? ""} ${entry.preview ?? ""}`),
+          ),
+        },
+      ],
+    });
+  }
 
+  // Commit changes in order and publish them only after the atomic rename.
+  #updateArchives(
+    change: (next: Map<string, InternalArchiveRecord>) => boolean,
+  ): Promise<boolean> {
+    const operation = this.#archiveWrite.then(async () => {
+      const next = new Map(this.#archives);
+      if (!change(next)) return false;
+      await writeFileAtomic0600(
+        path.join(this.#stateDir, "archive.json"),
+        JSON.stringify([...next.values()], null, 2) + "\n",
+      );
+      for (const id of this.#archives.keys())
+        if (!next.has(id)) this.#searchLru.delete("archive:" + id);
+      for (const [id, entry] of next)
+        if (this.#archives.get(id) !== entry) this.#indexArchive(entry);
+      this.#archives = next;
+      return true;
+    });
+    this.#archiveWrite = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
   async createArchive(input: {
     readonly address: string;
     readonly name?: string;
@@ -1051,15 +1126,16 @@ export class HerdrCoreUxV3Service {
       read_only: false,
       ...(input.labels ? { labels: input.labels } : {}),
     };
-    if (this.#archives.size >= MAX_ARCHIVE_ENTRIES) {
-      const oldestKey = this.#archives.keys().next().value;
-      if (oldestKey) this.#archives.delete(oldestKey);
-    }
-    this.#archives.set(id, record);
-    await writeFileAtomic0600(
-      path.join(this.#stateDir, "archive.json"),
-      `${JSON.stringify([...this.#archives.values()], null, 2)}\n`,
-    );
+    await this.#updateArchives((next) => {
+      if (!next.has(id) && next.size >= MAX_ARCHIVE_ENTRIES) {
+        const oldest = [...next.values()].sort(
+          (a, b) => Date.parse(a.archived_at) - Date.parse(b.archived_at),
+        )[0];
+        if (oldest) next.delete(oldest.id);
+      }
+      next.set(id, record);
+      return true;
+    });
     return { ok: true, entry: stripInternalArchive(record) };
   }
 
@@ -1160,7 +1236,7 @@ export class HerdrCoreUxV3Service {
         message: "External past sessions are read-only and cannot be deleted.",
       };
     }
-    if (!this.#archives.delete(id)) {
+    if (!(await this.#updateArchives((next) => next.delete(id)))) {
       return {
         ok: false,
         status: 404,
@@ -1168,10 +1244,6 @@ export class HerdrCoreUxV3Service {
         message: "Archive entry not found.",
       };
     }
-    await writeFileAtomic0600(
-      path.join(this.#stateDir, "archive.json"),
-      `${JSON.stringify([...this.#archives.values()], null, 2)}\n`,
-    );
     return { ok: true, deleted: true, id };
   }
 
@@ -1462,13 +1534,21 @@ export class HerdrCoreUxV3Service {
   }
 
   indexLiveTerminals(terminals: readonly HerdrCoreTerminal[]): void {
-    for (const t of terminals) {
+    const live = terminals.filter((t) => t.state === "live");
+    const liveKeys = new Set(live.map((t) => "pane:" + t.address));
+    for (const key of this.#searchLru.keys()) {
+      if (key.startsWith("pane:") && !liveKeys.has(key))
+        this.#searchLru.delete(key);
+    }
+    for (const t of live) {
       const key = `pane:${t.address}`;
-      if (this.#searchLru.has(key)) continue;
       const text = redactSensitiveText(
         `${t.title ?? ""} ${t.name ?? ""} ${t.status?.msg ?? ""}`.trim(),
       );
-      if (!text) continue;
+      if (!text) {
+        this.#searchLru.delete(key);
+        continue;
+      }
       this.#upsertSearchSession({
         session_key: key,
         address: t.address,
@@ -1579,6 +1659,14 @@ export class HerdrCoreUxV3Service {
     return snap;
   }
 
+  #saveSchedule(file: string, items: Iterable<unknown>): Promise<void> {
+    const content = JSON.stringify([...items], null, 2) + "\n";
+    const result = this.#scheduleWrite.then(() =>
+      writeFileAtomic0600(path.join(this.#stateDir, file), content),
+    );
+    this.#scheduleWrite = result.catch(() => undefined);
+    return result;
+  }
   async listScheduledSends(address?: string): Promise<{
     readonly items: readonly HerdrCoreScheduledSendItem[];
   }> {
@@ -1606,6 +1694,14 @@ export class HerdrCoreUxV3Service {
         .update(`${input.address}|${input.text}|${this.#now()}`)
         .digest("hex")
         .slice(0, 16)}`;
+    const old = this.#scheduledSends.get(id);
+    if (
+      old &&
+      old.address === input.address.trim() &&
+      old.text === input.text &&
+      (!input.scheduled_for?.trim() || old.scheduled_for === scheduledFor)
+    )
+      return { item: old };
     const item: HerdrCoreScheduledSendItem = {
       id,
       address: input.address.trim(),
@@ -1617,9 +1713,9 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledSends.set(id, item);
-    await writeFileAtomic0600(
-      path.join(this.#stateDir, "scheduled-sends.json"),
-      `${JSON.stringify([...this.#scheduledSends.values()], null, 2)}\n`,
+    await this.#saveSchedule(
+      "scheduled-sends.json",
+      this.#scheduledSends.values(),
     );
     return { item };
   }
@@ -1642,9 +1738,9 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (removed > 0) {
-      await writeFileAtomic0600(
-        path.join(this.#stateDir, "scheduled-sends.json"),
-        `${JSON.stringify([...this.#scheduledSends.values()], null, 2)}\n`,
+      await this.#saveSchedule(
+        "scheduled-sends.json",
+        this.#scheduledSends.values(),
       );
     }
     return { deleted: removed > 0, removed_count: removed };
@@ -1669,7 +1765,12 @@ export class HerdrCoreUxV3Service {
       if (Number.isFinite(nextMs) && nowMs < nextMs) continue;
 
       const state = await getStatus(item.address).catch(() => null);
-      if (state === null) continue;
+      if (
+        state === null ||
+        this.#disposed ||
+        this.#scheduledSends.get(item.id) !== item
+      )
+        continue;
       const norm = state.trim().toLowerCase();
       if (norm === "blocked" || norm === "working") {
         const nextStatus =
@@ -1686,6 +1787,7 @@ export class HerdrCoreUxV3Service {
       }
       if (norm === "idle" || norm === "done" || norm === "") {
         const ok = await dispatch(item.address, item.text).catch(() => false);
+        if (this.#scheduledSends.get(item.id) !== item) continue;
         if (!ok) {
           this.#scheduledSends.set(item.id, {
             ...item,
@@ -1709,9 +1811,9 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (dirty && !this.#disposed) {
-      await writeFileAtomic0600(
-        path.join(this.#stateDir, "scheduled-sends.json"),
-        `${JSON.stringify([...this.#scheduledSends.values()], null, 2)}\n`,
+      await this.#saveSchedule(
+        "scheduled-sends.json",
+        this.#scheduledSends.values(),
       ).catch(() => undefined);
     }
     return dispatched;
@@ -1741,7 +1843,9 @@ export class HerdrCoreUxV3Service {
         resumeMs = parsed + RESUME_RESET_BUFFER_MS;
       }
     }
+    const last = this.#lastResumeFiredAt.get(input.address.trim());
     const resume: HerdrCoreScheduledResumeItem = {
+      ...(last ? { last_fired_at: new Date(last).toISOString() } : {}),
       address: input.address.trim(),
       resume_cmd: input.resume_cmd?.trim() || "continue",
       ...(input.window_kind ? { window_kind: input.window_kind.trim() } : {}),
@@ -1752,9 +1856,9 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledResumes.set(resume.address, resume);
-    await writeFileAtomic0600(
-      path.join(this.#stateDir, "scheduled-resumes.json"),
-      `${JSON.stringify([...this.#scheduledResumes.values()], null, 2)}\n`,
+    await this.#saveSchedule(
+      "scheduled-resumes.json",
+      this.#scheduledResumes.values(),
     );
     return { resume };
   }
@@ -1765,9 +1869,9 @@ export class HerdrCoreUxV3Service {
     await this.#ensureLoaded();
     const deleted = this.#scheduledResumes.delete(address.trim());
     if (deleted) {
-      await writeFileAtomic0600(
-        path.join(this.#stateDir, "scheduled-resumes.json"),
-        `${JSON.stringify([...this.#scheduledResumes.values()], null, 2)}\n`,
+      await this.#saveSchedule(
+        "scheduled-resumes.json",
+        this.#scheduledResumes.values(),
       );
     }
     return { deleted };
@@ -1785,7 +1889,11 @@ export class HerdrCoreUxV3Service {
 
     for (const item of [...this.#scheduledResumes.values()]) {
       if (this.#disposed) break;
-      if (item.status === "resumed") continue;
+      if (
+        item.status === "resumed" ||
+        this.#scheduledResumes.get(item.address) !== item
+      )
+        continue;
       const targetMs = Date.parse(item.resume_at);
       if (!Number.isFinite(targetMs) || nowMs < targetMs) continue;
       const lastFired = this.#lastResumeFiredAt.get(item.address) ?? 0;
@@ -1796,6 +1904,7 @@ export class HerdrCoreUxV3Service {
       );
       if (!ok) continue;
       this.#lastResumeFiredAt.set(item.address, nowMs);
+      if (this.#scheduledResumes.get(item.address) !== item) continue;
       const updated: HerdrCoreScheduledResumeItem = {
         ...item,
         status: "resumed",
@@ -1806,9 +1915,9 @@ export class HerdrCoreUxV3Service {
       dirty = true;
     }
     if (dirty && !this.#disposed) {
-      await writeFileAtomic0600(
-        path.join(this.#stateDir, "scheduled-resumes.json"),
-        `${JSON.stringify([...this.#scheduledResumes.values()], null, 2)}\n`,
+      await this.#saveSchedule(
+        "scheduled-resumes.json",
+        this.#scheduledResumes.values(),
       ).catch(() => undefined);
     }
     return fired;
@@ -2092,6 +2201,7 @@ export class HerdrCoreUxV3Service {
       "diff-tree",
       "-r",
       "--numstat",
+      "-z",
       currentTree,
       target.tree_oid,
     ]);
@@ -2143,6 +2253,7 @@ export class HerdrCoreUxV3Service {
       "diff-tree",
       "-r",
       "--numstat",
+      "-z",
       undoPoint.tree_oid,
       target.tree_oid,
     ]);
@@ -2154,12 +2265,12 @@ export class HerdrCoreUxV3Service {
       "diff-tree",
       "-r",
       "--name-only",
+      "-z",
       "--diff-filter=D",
       undoPoint.tree_oid,
       target.tree_oid,
     ]);
-    for (const rawRel of delOut.split("\n")) {
-      const rel = rawRel.trim();
+    for (const rel of delOut.split("\0")) {
       if (!rel) continue;
       const safeFull = await resolveContainedRepoPath(absRepo, rel);
       if (safeFull) {
@@ -2172,10 +2283,10 @@ export class HerdrCoreUxV3Service {
       "ls-tree",
       "-r",
       "--name-only",
+      "-z",
       target.tree_oid,
     ]);
-    for (const rawRel of targetList.split("\n")) {
-      const rel = rawRel.trim();
+    for (const rel of targetList.split("\0")) {
       if (!rel) continue;
       const okPath = await resolveContainedRepoPath(absRepo, rel);
       if (!okPath) {
@@ -2568,16 +2679,14 @@ function parseNumstatDiff(
   const files: string[] = [];
   let linesAdded = 0;
   let linesRemoved = 0;
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split("\t");
+  for (const line of raw.split("\0")) {
+    const parts = line.split("\t");
     if (parts.length < 3) continue;
     const add = Number.parseInt(parts[0]!, 10);
     const del = Number.parseInt(parts[1]!, 10);
     if (Number.isFinite(add)) linesAdded += add;
     if (Number.isFinite(del)) linesRemoved += del;
-    files.push(parts[2]!);
+    files.push(parts.slice(2).join("\t"));
   }
   return {
     checkpoint_id: checkpointId,

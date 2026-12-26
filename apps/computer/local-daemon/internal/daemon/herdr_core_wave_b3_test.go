@@ -493,3 +493,83 @@ func TestHerdrCoreUXBackgroundLoopOptInSleepHMACAndParkedHolds(t *testing.T) {
 		t.Fatal("expected parked hold released upon re-attach")
 	}
 }
+
+func TestHerdrCoreEmergencyArchiveRequiresDurableSave(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	srv := newFakeHerdrCoreServer(t)
+	for _, addr := range []string{"a", "b"} {
+		srv.terminals[addr] = herdrcore.Terminal{Address: addr, State: herdrcore.TerminalStateLive, Cwd: dir, CreatedMS: 1, Status: &herdrcore.Status{State: herdrcore.StatusIdle, App: "claude"}}
+	}
+	d := &Daemon{herdrCore: srv.client(), stateDirectory: dir, herdrCorePTYUsage: func() (*lifecycle.PTYUsage, error) { return &lifecycle.PTYUsage{Used: 500, Max: 512, Reserve: 96}, nil }}
+	d.herdrCoreV1.Store(true)
+	st := d.getHerdrCoreUX()
+	if _, err := st.sleep.UpdateSettings(lifecycle.SleepSettings{AutoSleepEnabled: true, PTYEmergencyArchiveEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(st.stateDir, "archive.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	d.runHerdrCoreUXTick(t.Context())
+	if !st.sleep.IsSleeping("a") {
+		t.Fatal("expected sleeping candidate")
+	}
+	d.runHerdrCoreUXTick(t.Context())
+	for _, req := range srv.recordedRequests() {
+		if req.Method == "terminal.kill" || req.Method == "terminal.rm" {
+			t.Errorf("archive failed yet sent %s", req.Method)
+		}
+	}
+	st.sleep.RecordTypedInto("a")
+	if st.sleep.IsSleeping("a") {
+		t.Error("input left terminal eligible for emergency archive")
+	}
+}
+
+func TestHerdrCoreSearchTracksArchiveLifetime(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	d := &Daemon{stateDirectory: dir}
+	ctx := t.Context()
+	res := d.herdrCoreArchiveCreate(ctx, json.RawMessage(`{"address":"t","title":"cobalt"}`))
+	id := res["entry"].(map[string]any)["id"].(string)
+	search := func() int { return len(d.herdrCoreSearch(ctx, json.RawMessage(`{"q":"cobalt"}`))["hits"].([]any)) }
+	if search() != 1 {
+		t.Error("new archive missing before opening list")
+	}
+	d.herdrCoreArchiveList(ctx)
+	if search() != 1 {
+		t.Fatal("archive not indexed")
+	}
+	d.herdrCoreArchiveDelete(json.RawMessage(`{"id":"` + id + `"}`))
+	if search() != 0 {
+		t.Error("deleted archive still returned")
+	}
+}
+
+func TestHerdrCoreSearchReusedAddress(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
+	srv := newFakeHerdrCoreServer(t)
+	d := &Daemon{herdrCore: srv.client(), stateDirectory: dir}
+	d.herdrCoreV1.Store(true)
+	set := func(created uint64, title string) {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		srv.terminals["a"] = herdrcore.Terminal{Address: "a", State: herdrcore.TerminalStateLive, Cwd: dir, CreatedMS: created, Title: title}
+	}
+	search := func() int {
+		return len(d.herdrCoreSearch(t.Context(), json.RawMessage(`{"q":"cobalt"}`))["hits"].([]any))
+	}
+	set(10, "cobalt")
+	if search() != 1 {
+		t.Fatal("live title not indexed")
+	}
+	set(20, "amber")
+	if search() != 0 {
+		t.Error("previous session matched at reused address")
+	}
+}

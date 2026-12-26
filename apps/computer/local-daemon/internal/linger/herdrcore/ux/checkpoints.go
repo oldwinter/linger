@@ -87,6 +87,9 @@ func NewShadowCheckpointStore(stateDir string, now func() time.Time) *ShadowChec
 }
 
 func (s *ShadowCheckpointStore) shadowDirForRepo(repoRoot string) (string, string, error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return "", "", ErrNotGitRepo
+	}
 	absRepo, err := filepath.Abs(strings.TrimSpace(repoRoot))
 	if err != nil {
 		return "", "", ErrNotGitRepo
@@ -227,6 +230,9 @@ func (s *ShadowCheckpointStore) CreateCheckpoint(
 		return CheckpointPoint{}, err
 	}
 
+	return s.createLocked(ctx, shadowDir, absRepo, address, messageID, label, isUndoBefore)
+}
+func (s *ShadowCheckpointStore) createLocked(ctx context.Context, shadowDir, absRepo, address, messageID, label string, isUndoBefore bool) (CheckpointPoint, error) {
 	// Reset shadow index cleanly so each checkpoint is an exact snapshot.
 	shadowIndex := filepath.Join(shadowDir, "shadow.index")
 	_ = os.Remove(shadowIndex)
@@ -333,7 +339,7 @@ func (s *ShadowCheckpointStore) PreviewDiff(ctx context.Context, repoRoot, addre
 	if err != nil {
 		return CheckpointDiffSummary{}, err
 	}
-	out, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", currentTree, target.TreeOID)
+	out, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", "-z", currentTree, target.TreeOID)
 	if err != nil {
 		return CheckpointDiffSummary{}, err
 	}
@@ -350,12 +356,6 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 	if s == nil {
 		return CheckpointPoint{}, CheckpointPoint{}, CheckpointDiffSummary{}, ErrCheckpointNotFound
 	}
-	// Step 1: Mandatory undo safety — capture a "before" checkpoint BEFORE mutating any working tree files.
-	undoPoint, err = s.CreateCheckpoint(ctx, repoRoot, address, "before-"+messageID, "before-rewind", true)
-	if err != nil {
-		return CheckpointPoint{}, CheckpointPoint{}, CheckpointDiffSummary{}, err
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -368,23 +368,29 @@ func (s *ShadowCheckpointStore) RestoreToMessage(
 		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, ErrCheckpointNotFound
 	}
 
-	diffOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", undoPoint.TreeOID, target.TreeOID)
+	// Resolve the target before appending the undo point, which can evict it at capacity.
+	undoPoint, err = s.createLocked(ctx, shadowDir, absRepo, address, "before-"+messageID, "before-rewind", true)
+	if err != nil {
+		return CheckpointPoint{}, CheckpointPoint{}, CheckpointDiffSummary{}, err
+	}
+	diffOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--numstat", "-z", undoPoint.TreeOID, target.TreeOID)
 	if err != nil {
 		return CheckpointPoint{}, undoPoint, CheckpointDiffSummary{}, err
 	}
 	diff = parseNumstatDiff(string(diffOut), target.ID, target.MessageID)
 
 	// Find files present in undoPoint.TreeOID that were NOT in target.TreeOID so we remove newly added files cleanly.
-	delOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--name-only", "--diff-filter=D", undoPoint.TreeOID, target.TreeOID)
+	delOut, err := s.runShadowGit(ctx, shadowDir, absRepo, "diff-tree", "-r", "--name-only", "-z", "--diff-filter=D", undoPoint.TreeOID, target.TreeOID)
 	if err != nil {
 		return CheckpointPoint{}, undoPoint, diff, err
 	}
-	for _, rel := range strings.Split(strings.TrimSpace(string(delOut)), "\n") {
-		rel = strings.TrimSpace(rel)
+	for _, rel := range strings.Split(string(delOut), "\x00") {
 		if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
 			continue
 		}
-		_ = os.Remove(filepath.Join(absRepo, filepath.FromSlash(rel)))
+		if err := os.Remove(filepath.Join(absRepo, filepath.FromSlash(rel))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return CheckpointPoint{}, undoPoint, diff, err
+		}
 	}
 
 	// Restore target tree files using the SHADOW index only — zero writes to main .git/index!
@@ -538,11 +544,11 @@ func parseNumstatDiff(raw, checkpointID, messageID string) CheckpointDiffSummary
 		MessageID:    messageID,
 		Files:        []string{},
 	}
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+	for _, line := range strings.Split(raw, "\x00") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
+		parts := strings.SplitN(line, "\t", 3)
 		if len(parts) < 3 {
 			continue
 		}

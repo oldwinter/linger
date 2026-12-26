@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,7 +188,7 @@ func (d *Daemon) runHerdrCoreUXTick(ctx context.Context) {
 		}
 		liveSet[term.Address] = struct{}{}
 		workspace := herdrCoreTerminalWorkspace(term)
-		isWorking := term.Status != nil && term.Status.State == herdrcore.StatusWorking
+		isWorking := herdrCoreBusy(term)
 		isViewed := st.isViewed(term.Address)
 		hasChild := hasActiveChildProcess(term)
 		lastAct := time.UnixMilli(int64(term.CreatedMS))
@@ -212,7 +213,7 @@ func (d *Daemon) runHerdrCoreUXTick(ctx context.Context) {
 		emergencyCandidates = append(emergencyCandidates, lifecycle.EmergencyArchiveCandidate{
 			Address:   term.Address,
 			Workspace: workspace,
-			Sleeping:  paneState.Sleeping || paneState.RestingShell,
+			Sleeping:  (paneState.Sleeping || paneState.RestingShell) && !isWorking && !hasChild,
 			Viewed:    isViewed,
 			SleptAt:   paneState.SleptAt,
 			CreatedAt: time.UnixMilli(int64(term.CreatedMS)),
@@ -239,19 +240,29 @@ func (d *Daemon) runHerdrCoreUXTick(ctx context.Context) {
 		decision := lifecycle.EvaluatePTYEmergencyArchive(settings, usage, emergencyCandidates)
 		if decision.ShouldArchive && decision.Candidate.Address != "" {
 			addr := decision.Candidate.Address
-			if term, getErr := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: addr}); getErr == nil {
-				_, _ = st.archive.Archive(ux.ArchiveCreateInput{
-					Address: term.Address,
-					Name:    derefString(term.Name),
-					Title:   term.Title,
-					Cwd:     term.Cwd,
-					Labels:  term.Labels,
-				})
+			term, getErr := client.TerminalGet(ctx, herdrcore.TerminalGetParams{Terminal: addr})
+			eligible := func() bool {
+				return ctx.Err() == nil && !st.isViewed(addr) && st.sleep.IsSleeping(addr) && st.sleep.Settings().PTYEmergencyArchiveEnabled
 			}
-			_, _ = client.TerminalKill(ctx, herdrcore.TerminalKillParams{Terminal: addr})
-			_, _ = client.TerminalRemove(ctx, herdrcore.TerminalRemoveParams{Terminal: addr})
+			if getErr != nil || term.State != herdrcore.TerminalStateLive || term.Address != addr ||
+				term.CreatedMS != uint64(decision.Candidate.CreatedAt.UnixMilli()) || herdrCoreTerminalWorkspace(term) != decision.Candidate.Workspace ||
+				herdrCoreBusy(term) || hasActiveChildProcess(term) || !eligible() {
+				return
+			}
+			if _, err := st.archive.Archive(ux.ArchiveCreateInput{
+				Address: term.Address, Name: derefString(term.Name), Title: term.Title, Cwd: term.Cwd, Labels: term.Labels,
+			}); err != nil || !eligible() {
+				return
+			}
+			if _, err := client.TerminalKill(ctx, herdrcore.TerminalKillParams{Terminal: addr}); err == nil {
+				_, _ = client.TerminalRemove(ctx, herdrcore.TerminalRemoveParams{Terminal: addr})
+			}
 		}
 	}
+}
+
+func herdrCoreBusy(term herdrcore.Terminal) bool {
+	return term.Status != nil && (term.Status.State == herdrcore.StatusWorking || term.Status.State == herdrcore.StatusBlocked)
 }
 
 func herdrCoreTerminalWorkspace(term herdrcore.Terminal) string {
@@ -450,8 +461,22 @@ func (d *Daemon) herdrCoreSleepSettingsSet(arguments json.RawMessage) map[string
 func (d *Daemon) herdrCoreArchiveList(ctx context.Context) map[string]any {
 	st := d.getHerdrCoreUX()
 	entries := st.archive.List(ctx)
-	for _, entry := range entries {
-		if !st.search.Has("archive:" + entry.ID) {
+	if ctx.Err() == nil {
+		st.indexArchives(entries, true)
+	}
+	return uxStructToMap(map[string]any{"entries": entries})
+}
+
+func (st *herdrCoreUXState) indexArchives(entries []ux.ArchiveEntry, past bool) {
+	keep := make(map[string]bool, len(entries))
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if entry.ReadOnly != past {
+			continue
+		}
+		key := "archive:" + entry.ID
+		keep[key] = true
+		if past || !st.search.Has(key) {
 			st.search.Upsert(ux.IndexedSession{
 				SessionKey: "archive:" + entry.ID,
 				ArchiveID:  entry.ID,
@@ -465,7 +490,12 @@ func (d *Daemon) herdrCoreArchiveList(ctx context.Context) map[string]any {
 			})
 		}
 	}
-	return uxStructToMap(map[string]any{"entries": entries})
+
+	prefix := "archive:arc-"
+	if past {
+		prefix = "archive:ps-"
+	}
+	st.search.Prune(prefix, keep)
 }
 
 func (d *Daemon) herdrCoreArchiveCreate(ctx context.Context, arguments json.RawMessage) map[string]any {
@@ -797,7 +827,7 @@ func (d *Daemon) herdrCoreBranchExecute(ctx context.Context, arguments json.RawM
 	}, d.daemonClock(), func(launchCtx context.Context, plan ux.BranchPlan) (string, error) {
 		client := d.resolveHerdrCoreClient(false)
 		if client == nil {
-			return "", nil
+			return "", errors.New("herdr core unavailable")
 		}
 		params := herdrcore.TerminalRunParams{
 			Labels: plan.Labels,
@@ -832,13 +862,24 @@ func (d *Daemon) herdrCoreSearch(ctx context.Context, arguments json.RawMessage)
 		return map[string]any{"query": "", "hits": []ux.SearchHit{}}
 	}
 	st := d.getHerdrCoreUX()
+	st.indexArchives(st.archive.Saved(), false)
 	// Ensure live panes not yet in ChatTextIndex are lazily indexed without
 	// re-reading already-indexed panes from disk.
 	if client := d.resolveHerdrCoreClient(false); client != nil {
 		if listed, err := client.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); err == nil {
+			keep := make(map[string]bool)
 			for _, term := range listed.Terminals {
+				if term.State != herdrcore.TerminalStateLive {
+					continue
+				}
 				key := "pane:" + term.Address
-				if st.search.Has(key) {
+				keep[key] = true
+				var statusMS uint64
+				if term.StatusMS != nil {
+					statusMS = *term.StatusMS
+				}
+				revision := fmt.Sprintf("%d/%d/%d/%q/%q/%q", term.CreatedMS, term.Turn, statusMS, term.Identity, term.Cwd, term.Title)
+				if st.search.HasRevision(key, revision) {
 					continue
 				}
 				var docs []ux.SearchDocument
@@ -855,13 +896,14 @@ func (d *Daemon) herdrCoreSearch(ctx context.Context, arguments json.RawMessage)
 					docs = append(docs, ux.SearchDocument{MessageID: "title", RawText: term.Title})
 				}
 				st.search.Upsert(ux.IndexedSession{
-					SessionKey: key,
-					Address:    term.Address,
-					Title:      term.Title,
-					Cwd:        term.Cwd,
-					Docs:       docs,
+					Revision: revision, SessionKey: key,
+					Address: term.Address,
+					Title:   term.Title,
+					Cwd:     term.Cwd,
+					Docs:    docs,
 				})
 			}
+			st.search.Prune("pane:", keep)
 		}
 	}
 	hits := st.search.Search(q, req.Limit)
