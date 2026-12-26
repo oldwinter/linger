@@ -54,6 +54,7 @@ import { studioCommandDefinitions } from "./studio-commands.js";
 import { alchemyCommandDefinitions } from "./alchemy-commands.js";
 import { widgetsCommandDefinitions } from "./widgets-commands.js";
 import { briefingCommandDefinitions } from "./briefing-commands.js";
+import { pulseCommandDefinitions } from "./pulse-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -102,6 +103,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...alchemyCommandDefinitions,
   ...widgetsCommandDefinitions,
   ...briefingCommandDefinitions,
+  ...pulseCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

@@ -38,34 +38,25 @@ func (a *App) registerLocalMedia(cfg config.Config, deps Deps) {
 	})
 }
 
+func (a *App) localMediaAgentRoutes() []contractRoute {
+	return []contractRoute{
+		route(http.MethodPost, "/api/agent/v1/computer/local-media/models", nil, a.listAgentLocalMediaModels),
+		route(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", nil, a.generateAgentLocalMediaImage),
+		route(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", nil, a.generateAgentLocalMediaVideo),
+		route(http.MethodPost, "/api/agent/v1/computer/local-media/jobs/:jobId", nil, a.getAgentLocalMediaJob),
+		route(http.MethodGet, "/api/agent/v1/computer/local-media/artifacts/:artifactId", nil, a.downloadAgentLocalMediaArtifact),
+	}
+}
+
 // registerLocalMediaRoutes mounts the authenticated Agent API routes for zero-cost
 // local image and video generation backed by the co-located Local Computer Daemon.
 func (a *App) registerLocalMediaRoutes(engine *gin.Engine) {
-	engine.POST(
-		"/api/agent/v1/computer/local-media/models",
-		a.agentAPITarget,
-		a.listAgentLocalMediaModels,
-	)
-	engine.POST(
-		"/api/agent/v1/computer/local-media/images/generations",
-		a.agentAPITarget,
-		a.generateAgentLocalMediaImage,
-	)
-	engine.POST(
-		"/api/agent/v1/computer/local-media/videos/generations",
-		a.agentAPITarget,
-		a.generateAgentLocalMediaVideo,
-	)
-	engine.POST(
-		"/api/agent/v1/computer/local-media/jobs/:jobId",
-		a.agentAPITarget,
-		a.getAgentLocalMediaJob,
-	)
-	engine.GET(
-		"/api/agent/v1/computer/local-media/artifacts/:artifactId",
-		a.agentAPITarget,
-		a.downloadAgentLocalMediaArtifact,
-	)
+	for _, r := range a.localMediaAgentRoutes() {
+		handlers := make([]gin.HandlerFunc, 0, 1+len(r.handlers))
+		handlers = append(handlers, a.agentAPITarget)
+		handlers = append(handlers, r.handlers...)
+		engine.Handle(r.method, r.path, handlers...)
+	}
 }
 
 func (a *App) localMediaService() *localmedia.Service {
