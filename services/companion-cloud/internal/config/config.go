@@ -122,47 +122,51 @@ type BillingConfig struct {
 
 // Config contains runtime settings for companion-cloud.
 type Config struct {
-	Mode              string
-	ListenAddr        string
-	PublicURL         string
-	DataDir           string
-	DatabaseURL       string
-	BlobBackend       string
-	S3                S3Config
-	Issuer            string
-	SigningKeyFile    string
-	SigningKeysEnv    string
-	RelayKeyFile      string
-	RelayKeyEnv       string
-	RelayPublicHost   string
-	RelayPublicURL    string
-	RelaySPKIPins     []string
-	RelayRequireToken bool
-	GardenBaseDomain  string
-	DNSResolverAddr   string
-	MaxBlobBytes      int64
-	MaxGardenZipBytes int64
-	GracePeriod       time.Duration
-	TokenTTL          time.Duration
-	TrustProxyHeaders bool
-	Quotas            map[string]PlanQuota
-	Billing           BillingConfig
+	Mode               string
+	ListenAddr         string
+	PublicURL          string
+	DataDir            string
+	DatabaseURL        string
+	BlobBackend        string
+	S3                 S3Config
+	Issuer             string
+	SigningKeyFile     string
+	SigningKeysEnv     string
+	RelayKeyFile       string
+	RelayKeyEnv        string
+	RelayPublicHost    string
+	RelayPublicURL     string
+	RelaySPKIPins      []string
+	RelayRequireToken  bool
+	GardenBaseDomain   string
+	DNSResolverAddr    string
+	MaxBlobBytes       int64
+	MaxGardenZipBytes  int64
+	MaxGardenFiles     int
+	MaxGardenFileBytes int64
+	GracePeriod        time.Duration
+	TokenTTL           time.Duration
+	TrustProxyHeaders  bool
+	Quotas             map[string]PlanQuota
+	Billing            BillingConfig
 }
 
 // DefaultConfig returns sensible defaults for local self-hosted execution.
 func DefaultConfig() Config {
 	return Config{
-		Mode:              ModeSelfHosted,
-		ListenAddr:        ":8080",
-		PublicURL:         "http://localhost:8080",
-		DataDir:           "./data",
-		BlobBackend:       BlobBackendLocal,
-		Issuer:            "companion-cloud",
-		MaxBlobBytes:      64 * 1024 * 1024,
-		MaxGardenZipBytes: 64 * 1024 * 1024,
-		GracePeriod:       DefaultGraceDays * 24 * time.Hour,
-		TokenTTL:          24 * time.Hour,
-		Quotas:            DefaultQuotas(),
+		Mode:               ModeSelfHosted,
+		ListenAddr:         ":8080",
+		PublicURL:          "http://localhost:8080",
+		DataDir:            "./data",
+		BlobBackend:        BlobBackendLocal,
+		Issuer:             "companion-cloud",
+		MaxBlobBytes:       64 * 1024 * 1024,
+		MaxGardenZipBytes:  64 * 1024 * 1024,
+		MaxGardenFiles:     1000,
+		MaxGardenFileBytes: 16 * 1024 * 1024,
+		GracePeriod:        DefaultGraceDays * 24 * time.Hour,
+		TokenTTL:           24 * time.Hour,
+		Quotas:             DefaultQuotas(),
 		Billing: BillingConfig{
 			DefaultProvider:          "self_hosted",
 			LemonSqueezyVariantPlans: map[string]string{},
@@ -302,6 +306,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxGardenZipBytes <= 0 {
 		c.MaxGardenZipBytes = 64 * 1024 * 1024
+	}
+	if c.MaxGardenFiles <= 0 {
+		c.MaxGardenFiles = 1000
+	}
+	if c.MaxGardenFileBytes <= 0 {
+		c.MaxGardenFileBytes = 16 * 1024 * 1024
 	}
 	if c.Billing.DefaultProvider == "" {
 		c.Billing.DefaultProvider = defaultBillingProviderForMode(c.Mode)

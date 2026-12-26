@@ -35,6 +35,9 @@ func TestConfigValidate(t *testing.T) {
 	if cfg.DatabaseURL == "" {
 		t.Fatal("expected default SQLite database URL")
 	}
+	if cfg.MaxGardenFiles != 1000 || cfg.MaxGardenFileBytes != 16*1024*1024 {
+		t.Fatalf("unexpected default garden limits: files=%d file_bytes=%d", cfg.MaxGardenFiles, cfg.MaxGardenFileBytes)
+	}
 
 	cloudCfg := DefaultConfig()
 	cloudCfg.Mode = ModeCloud
