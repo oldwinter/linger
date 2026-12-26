@@ -104,9 +104,19 @@ export function AgentPackageImportCompleteView({
   const importedItems: AgentPackageImportedAgent[] = [];
   if (Array.isArray(completed.agents) && completed.agents.length > 0) {
     for (const item of completed.agents) {
-      if (item.imported_agent) importedItems.push(item.imported_agent);
+      if (
+        item &&
+        typeof item === "object" &&
+        item.imported_agent &&
+        typeof item.imported_agent === "object"
+      ) {
+        importedItems.push(item.imported_agent);
+      }
     }
-  } else if (completed.imported_agent) {
+  } else if (
+    completed.imported_agent &&
+    typeof completed.imported_agent === "object"
+  ) {
     importedItems.push(completed.imported_agent);
   }
 
@@ -122,7 +132,10 @@ export function AgentPackageImportCompleteView({
   );
 
   const checklist = Array.isArray(completed.post_import_checklist)
-    ? completed.post_import_checklist
+    ? completed.post_import_checklist.filter(
+        (item): item is AgentPackageChecklistItem =>
+          Boolean(item && typeof item === "object"),
+      )
     : [];
   const groupedChecklist: readonly (readonly [
     AgentPackageChecklistSeverity,
@@ -249,10 +262,10 @@ export function AgentPackageImportCompleteView({
                       </div>
                       <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
                         {t(m.importedAgentStats, {
-                          skills: agent.skills_imported,
+                          skills: agent.skills_imported ?? 0,
                           reused: agent.skills_reused ?? 0,
-                          schedules: agent.schedules_imported,
-                          mcps: agent.mcp_servers_imported,
+                          schedules: agent.schedules_imported ?? 0,
+                          mcps: agent.mcp_servers_imported ?? 0,
                         })}
                       </p>
                     </div>

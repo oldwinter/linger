@@ -180,4 +180,187 @@ describe("AgentPackageImport null runtime_resolution resilience (#1284)", () => 
       ).toBeEnabled(),
     );
   });
+
+  it("handles dry-run preview response with manifest: null and all nullable sub-fields null without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      () =>
+        new Response(
+          JSON.stringify({
+            package_kind: "linger-agent",
+            manifest: null,
+            agents: null,
+            available_computers: null,
+            plan: null,
+            workspace_preview: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/data`]}>
+            <Routes>
+              <Route
+                element={<AgentPackageImportView tenantId={tenantId} />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "null-manifest.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [file] },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-import-plan"),
+    ).toBeVisible();
+    expect(screen.getByTestId("agent-package-empty-preview")).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+    expect(screen.queryByTestId("agent-package-blind-box-card")).toBeNull();
+  });
+
+  it("handles empty object dry-run preview response with omitted manifest and schema_version", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      () =>
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/data`]}>
+            <Routes>
+              <Route
+                element={<AgentPackageImportView tenantId={tenantId} />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "empty-preview.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [file] },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-import-plan"),
+    ).toBeVisible();
+    expect(screen.getByTestId("agent-package-empty-preview")).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+  });
+
+  it("renders agent card safely when an item in agents has manifest: null and malformed arrays", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      () =>
+        new Response(
+          JSON.stringify({
+            dry_run: true,
+            package_kind: "linger-agent-bundle",
+            manifest: null,
+            available_computers: [null, readyComputer],
+            plan: {
+              stripped: [null],
+              warnings: [null, "", "Verify connector credentials"],
+            },
+            agents: [
+              null,
+              {
+                slug: "malformed-agent",
+                agent_type: "general",
+                conflict_detected: true,
+                effective_conflict_policy: "rename",
+                runtime_resolution: null,
+                manifest: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/data`]}>
+            <Routes>
+              <Route
+                element={<AgentPackageImportView tenantId={tenantId} />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "malformed-agents.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [file] },
+    });
+
+    const card = await screen.findByTestId("import-agent-card-malformed-agent");
+    expect(card).toBeVisible();
+    expect(card).toHaveTextContent("malformed-agent");
+    expect(screen.getByText("Verify connector credentials")).toBeVisible();
+
+    const nameInput = screen.getByPlaceholderText("Keep package name");
+    expect(() =>
+      fireEvent.change(nameInput, { target: { value: "Recovered Agent" } }),
+    ).not.toThrow();
+  });
 });

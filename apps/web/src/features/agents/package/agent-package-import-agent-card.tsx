@@ -55,7 +55,18 @@ export function AgentPackageImportAgentCard({
   useGlobalRuntimeOverride: boolean;
 }) {
   const t = useT();
-  const resolution = item.runtime_resolution ?? undefined;
+  const manifest =
+    item.manifest && typeof item.manifest === "object"
+      ? item.manifest
+      : undefined;
+  const displayName =
+    (typeof manifest?.name === "string" && manifest.name.trim()) ||
+    item.slug ||
+    "Agent";
+  const resolution =
+    item.runtime_resolution && typeof item.runtime_resolution === "object"
+      ? item.runtime_resolution
+      : undefined;
   const activeRuntimeSummary = draft.useCustomRuntime
     ? formatRuntimeSummary({
         computerName: availableComputers.find(
@@ -80,13 +91,14 @@ export function AgentPackageImportAgentCard({
           model: resolution?.model,
           effort: effortDisplayLabel(resolution?.reasoning_effort, t),
         });
-  const suggestedSummary = resolution?.suggested
-    ? formatRuntimeSummary({
-        runtimeType: resolution.suggested.runtime_type,
-        model: resolution.suggested.model,
-        effort: effortDisplayLabel(resolution.suggested.reasoning_effort, t),
-      })
-    : "";
+  const suggestedSummary =
+    resolution?.suggested && typeof resolution.suggested === "object"
+      ? formatRuntimeSummary({
+          runtimeType: resolution.suggested.runtime_type,
+          model: resolution.suggested.model,
+          effort: effortDisplayLabel(resolution.suggested.reasoning_effort, t),
+        })
+      : "";
   const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
     draft.useCustomRuntime || useGlobalRuntimeOverride
       ? "explicit"
@@ -107,12 +119,10 @@ export function AgentPackageImportAgentCard({
           ["skip", m.conflictPolicySkip],
         ];
 
-  const journalMonths = Array.isArray(item.manifest?.journal_months)
-    ? item.manifest.journal_months
+  const journalMonths = Array.isArray(manifest?.journal_months)
+    ? manifest.journal_months
     : [];
-  const itemSkills = Array.isArray(item.manifest?.skills)
-    ? item.manifest.skills
-    : [];
+  const itemSkills = Array.isArray(manifest?.skills) ? manifest.skills : [];
 
   return (
     <div
@@ -126,7 +136,7 @@ export function AgentPackageImportAgentCard({
         <div className="flex min-w-0 flex-1 items-start gap-3">
           {isMultiAgentBundle ? (
             <input
-              aria-label={item.manifest.name}
+              aria-label={displayName}
               checked={draft.include}
               className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) =>
@@ -140,16 +150,16 @@ export function AgentPackageImportAgentCard({
           ) : null}
           <ActorAvatar
             actorId={`import:${item.slug}`}
-            avatarKey={item.manifest.avatar_key}
+            avatarKey={manifest?.avatar_key}
             kind="agent"
-            name={item.manifest.name}
+            name={displayName}
             showTitle={false}
             size="sm"
           />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <p className="truncate text-sm font-semibold text-foreground">
-                {item.manifest.name}
+                {displayName}
               </p>
               {item.agent_type === "anotherme" ? (
                 <span className={PACKAGE_ANOTHER_ME_BADGE_CLASS}>
@@ -165,18 +175,18 @@ export function AgentPackageImportAgentCard({
                 </span>
               ) : null}
             </div>
-            {item.manifest.tagline || item.manifest.description ? (
+            {manifest?.tagline || manifest?.description ? (
               <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                {item.manifest.tagline || item.manifest.description}
+                {manifest.tagline || manifest.description}
               </p>
             ) : null}
             <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-              {item.manifest.has_avatar_image ? (
+              {manifest?.has_avatar_image ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {t(m.agentSummaryAvatar)}
                 </span>
               ) : null}
-              {item.manifest.has_memory ? (
+              {manifest?.has_memory ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {journalMonths.length > 0
                     ? t(m.agentSummaryMemoryJournal, {
@@ -192,22 +202,22 @@ export function AgentPackageImportAgentCard({
                   })}
                 </span>
               ) : null}
-              {item.manifest.schedules_count > 0 ? (
+              {(manifest?.schedules_count ?? 0) > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.routinesCountBadge, {
-                    count: item.manifest.schedules_count,
+                    count: manifest?.schedules_count ?? 0,
                   })}
                 </span>
               ) : null}
-              {item.manifest.has_look_around ? (
+              {manifest?.has_look_around ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {t(m.agentSummaryLookAround)}
                 </span>
               ) : null}
-              {item.manifest.mcp_servers_count > 0 ? (
+              {(manifest?.mcp_servers_count ?? 0) > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.agentSummaryMcps, {
-                    count: item.manifest.mcp_servers_count,
+                    count: manifest?.mcp_servers_count ?? 0,
                   })}
                 </span>
               ) : null}
@@ -259,7 +269,7 @@ export function AgentPackageImportAgentCard({
               ) : null}
             </span>
             <Select
-              aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
+              aria-label={`${displayName} ${t(m.conflictPolicyLabel)}`}
               className={PACKAGE_SELECT_FIELD_CLASS}
               onValueChange={(value) =>
                 onUpdateDraft(item.slug, (current) => ({

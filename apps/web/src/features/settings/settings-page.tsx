@@ -1,6 +1,7 @@
 import {
   AiChipIcon,
   BubbleChatIcon,
+  DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
   KeyboardIcon,
@@ -498,7 +499,30 @@ export function SettingsLayout() {
   const everydayItems = everydayGroups
     .flatMap((group) => group.items)
     .filter(visible);
-  const searchableItems = isEverydaySettings ? everydayItems : engineeringItems;
+  const everydaySearchExtras: readonly SettingsNavItem[] = [
+    {
+      icon: <Icon icon={DatabaseSync01Icon} size={14} />,
+      keywords: [
+        "data",
+        "migration",
+        "export",
+        "import",
+        "backup",
+        "transfer",
+        "\u6570\u636e",
+        "\u8fc1\u79fb",
+        "\u5bfc\u51fa",
+        "\u5bfc\u5165",
+        "\u5907\u4efd",
+        "\u6362\u673a",
+      ],
+      label: t(settingsMessages.dataMigration),
+      to: "data",
+    },
+  ].filter(visible);
+  const searchableItems = isEverydaySettings
+    ? [...everydayItems, ...everydaySearchExtras]
+    : engineeringItems;
   const results = searchSettings(searchableItems, term, t, {
     includeNestedSystemRoutes: !isEverydaySettings,
     isToolVisible: (tool) =>
@@ -532,6 +556,9 @@ export function SettingsLayout() {
   const isPhoneChannelsActive =
     isEverydaySettings &&
     (sectionSegment === "channels" || sectionSegment === "phones");
+  const isAboutSectionActive =
+    isEverydaySettings &&
+    (sectionSegment === "about" || sectionSegment === "data");
 
   const link = (
     item: SettingsNavItem,
@@ -544,7 +571,8 @@ export function SettingsLayout() {
     <SettingsLink
       forceActive={
         (item.to === "system" && isSystemSectionActive) ||
-        (item.to === "channels" && isPhoneChannelsActive)
+        (item.to === "channels" && isPhoneChannelsActive) ||
+        (item.to === "about" && isAboutSectionActive)
       }
       highlighted={options?.highlighted}
       key={item.to}

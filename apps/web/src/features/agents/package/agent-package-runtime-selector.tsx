@@ -49,7 +49,7 @@ export function effortDisplayLabel(
   effort: string | undefined,
   t: ReturnType<typeof useT>,
 ): string | undefined {
-  if (!effort) return undefined;
+  if (typeof effort !== "string" || !effort) return undefined;
   switch (effort.toLowerCase()) {
     case "low":
       return t(m.runtimeEffortLow);
@@ -78,13 +78,21 @@ export function formatRuntimeSummary(parts: {
     .join(" · ");
 }
 
-function isComputerReady(computer: AgentPackageTargetComputer): boolean {
+function isComputerReady(
+  computer: AgentPackageTargetComputer | null | undefined,
+): boolean {
+  if (!computer || typeof computer !== "object") return false;
   return (
     Array.isArray(computer.workspace_grants) &&
-    computer.workspace_grants.length > 0 &&
+    computer.workspace_grants.some((grant) =>
+      Boolean(grant && typeof grant === "object"),
+    ) &&
     Array.isArray(computer.runtimes) &&
     computer.runtimes.some(
-      (runtime) => Array.isArray(runtime.models) && runtime.models.length > 0,
+      (runtime) =>
+        Boolean(runtime && typeof runtime === "object") &&
+        Array.isArray(runtime.models) &&
+        runtime.models.length > 0,
     )
   );
 }
@@ -105,7 +113,9 @@ export function resolveDraftForComputer(
   const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
     computers,
   )
-    ? computers
+    ? computers.filter((c): c is AgentPackageTargetComputer =>
+        Boolean(c && typeof c === "object"),
+      )
     : [];
   const computer =
     safeComputers.find((c) => c.computer_id === draft.computerId) ??
@@ -114,9 +124,13 @@ export function resolveDraftForComputer(
     safeComputers[0];
   if (!computer) return {};
   const grants = Array.isArray(computer.workspace_grants)
-    ? computer.workspace_grants
+    ? computer.workspace_grants.filter((g) =>
+        Boolean(g && typeof g === "object"),
+      )
     : [];
-  const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
+  const runtimes = Array.isArray(computer.runtimes)
+    ? computer.runtimes.filter((r) => Boolean(r && typeof r === "object"))
+    : [];
   const grant =
     grants.find((g) => g.grant_id === draft.workspaceGrantId) ?? grants[0];
   const runtime =
@@ -146,7 +160,9 @@ export function hasReadyComputerRuntime(
   const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
     computers,
   )
-    ? computers
+    ? computers.filter((c): c is AgentPackageTargetComputer =>
+        Boolean(c && typeof c === "object"),
+      )
     : [];
   return safeComputers.some((computer) => isComputerReady(computer));
 }
@@ -210,17 +226,23 @@ export function InlineRuntimeSelector({
   const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
     computers,
   )
-    ? computers
+    ? computers.filter((c): c is AgentPackageTargetComputer =>
+        Boolean(c && typeof c === "object"),
+      )
     : [];
   const resolved = resolveDraftForComputer(safeComputers, value);
   const selectedComputer = safeComputers.find(
     (c) => c.computer_id === resolved.computerId,
   );
   const grants = Array.isArray(selectedComputer?.workspace_grants)
-    ? selectedComputer.workspace_grants
+    ? selectedComputer.workspace_grants.filter((g) =>
+        Boolean(g && typeof g === "object"),
+      )
     : [];
   const runtimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
+    ? selectedComputer.runtimes.filter((r) =>
+        Boolean(r && typeof r === "object"),
+      )
     : [];
   const selectedRuntime = runtimes.find((r) => r.type === resolved.runtimeType);
   const models = Array.isArray(selectedRuntime?.models)

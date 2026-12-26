@@ -282,6 +282,8 @@ describe("interface layout policy", () => {
     expect(isEngineeringOnlySettingsSegment("phones")).toBe(false);
     expect(isEngineeringOnlySettingsSegment("resources")).toBe(false);
     expect(isEngineeringOnlySettingsSegment("privacy-router")).toBe(false);
+    expect(EVERYDAY_SETTINGS_ALLOWED_SEGMENTS.has("data")).toBe(true);
+    expect(isEngineeringOnlySettingsSegment("data")).toBe(false);
     for (const engSeg of [
       "mcp",
       "skills",
@@ -290,7 +292,6 @@ describe("interface layout policy", () => {
       "computers",
       "labs",
       "recovery",
-      "data",
       "modules",
     ]) {
       expect(isEngineeringOnlySettingsSegment(engSeg)).toBe(true);

@@ -11,7 +11,8 @@ function resolveFindingSeverityLabel(
   severity: string | undefined,
   t: ReturnType<typeof useT>,
 ): string {
-  switch (severity?.toLowerCase()) {
+  if (typeof severity !== "string") return "";
+  switch (severity.toLowerCase()) {
     case "critical":
       return t(m.findingSeverityCritical);
     case "high":
@@ -37,7 +38,11 @@ export function AgentPackageBlockedAlert({
   response: AgentPackageBlockedResponse;
 }) {
   const t = useT();
-  const findings = Array.isArray(response.findings) ? response.findings : [];
+  const findings = Array.isArray(response?.findings)
+    ? response.findings.filter((finding) =>
+        Boolean(finding && typeof finding === "object"),
+      )
+    : [];
   return (
     <div
       className="space-y-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"

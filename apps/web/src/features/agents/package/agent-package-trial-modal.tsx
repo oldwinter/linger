@@ -120,9 +120,15 @@ export function AgentPackageTrialModal({
     }
   }, [messages.length, busy]);
 
+  const validDemoPrompts = Array.isArray(manifest?.demo_prompts)
+    ? manifest.demo_prompts.filter(
+        (prompt): prompt is string =>
+          typeof prompt === "string" && prompt.trim().length > 0,
+      )
+    : [];
   const starterPrompts =
-    Array.isArray(manifest?.demo_prompts) && manifest.demo_prompts.length > 0
-      ? manifest.demo_prompts.slice(0, 3)
+    validDemoPrompts.length > 0
+      ? validDemoPrompts.slice(0, 3)
       : [
           t(m.trialDefaultPrompt1),
           t(m.trialDefaultPrompt2),
@@ -131,7 +137,8 @@ export function AgentPackageTrialModal({
 
   const remainingTurns = Math.max(0, maxTurns - turnsUsed);
   const trialComplete = turnsUsed >= maxTurns;
-  const displayName = manifest?.name?.trim() || file.name;
+  const displayName =
+    (typeof manifest?.name === "string" && manifest.name.trim()) || file.name;
 
   function resolvePreviewError(error: unknown): {
     text: string;
@@ -238,18 +245,30 @@ export function AgentPackageTrialModal({
       }
 
       const { response } = outcome;
-      setManifest(response.manifest_summary);
-      setMaxTurns(response.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
-      setTurnsUsed(response.turn_index);
+      setManifest(
+        response?.manifest_summary &&
+          typeof response.manifest_summary === "object"
+          ? response.manifest_summary
+          : null,
+      );
+      setMaxTurns(response?.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
+      setTurnsUsed(
+        typeof response?.turn_index === "number"
+          ? response.turn_index
+          : turnsUsed + 1,
+      );
       if (
-        Array.isArray(response.sandbox_guarantees) &&
+        Array.isArray(response?.sandbox_guarantees) &&
         response.sandbox_guarantees.length > 0
       ) {
         setGuarantees(response.sandbox_guarantees);
       }
       setMessages([
         ...nextPayload,
-        { role: "assistant", content: response.reply },
+        {
+          role: "assistant",
+          content: typeof response?.reply === "string" ? response.reply : "",
+        },
       ]);
     } catch (error) {
       if (

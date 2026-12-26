@@ -230,6 +230,9 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   importingAction: "Importing…",
   importNothingSelected:
     "Select at least one Agent or workspace setting to import.",
+  importEmptyPreviewTitle: "No importable data found in this preview",
+  importEmptyPreviewBody:
+    "This archive did not include a valid Agent manifest or workspace configuration. Choose another package or re-export from the source device.",
 
   // Import: Completed summary & Post-import Checklist
   importCompleteTitle: "Import complete",

@@ -61,32 +61,62 @@ import {
 } from "./client-preferences";
 
 function normalizePreviewAgents(
-  response: AgentPackageImportResponse,
+  response: AgentPackageImportResponse | null | undefined,
 ): AgentPackageImportAgentItem[] {
+  if (!response || typeof response !== "object") {
+    return [];
+  }
   if (Array.isArray(response.agents)) {
+    const validAgents = response.agents
+      .filter((item): item is AgentPackageImportAgentItem =>
+        Boolean(item && typeof item === "object"),
+      )
+      .map((item, idx) => {
+        const manifestName =
+          item.manifest && typeof item.manifest.name === "string"
+            ? item.manifest.name
+            : "";
+        const slug =
+          typeof item.slug === "string" && item.slug.trim()
+            ? item.slug
+            : manifestName.toLowerCase().replace(/[^a-z0-9]+/gu, "-") ||
+              `agent-${idx + 1}`;
+        const agentType =
+          item.agent_type ?? item.manifest?.agent_type ?? "general";
+        return {
+          ...item,
+          slug,
+          agent_type: agentType,
+          effective_conflict_policy:
+            item.effective_conflict_policy ??
+            (agentType === "anotherme" ? "merge_into_another_me" : "rename"),
+        };
+      });
     if (
-      response.agents.length > 0 ||
+      validAgents.length > 0 ||
       response.package_kind === "linger-agent-bundle"
     ) {
-      return response.agents;
+      return validAgents;
     }
   }
+  if (!response.manifest || typeof response.manifest !== "object") {
+    return [];
+  }
+  const manifestName =
+    typeof response.manifest.name === "string" ? response.manifest.name : "";
   return [
     {
-      slug:
-        (response.manifest?.name ?? "")
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/gu, "-") || "agent",
-      agent_type: response.manifest?.agent_type ?? "general",
+      slug: manifestName.toLowerCase().replace(/[^a-z0-9]+/gu, "-") || "agent",
+      agent_type: response.manifest.agent_type ?? "general",
       conflict_detected: false,
       effective_conflict_policy:
-        response.manifest?.agent_type === "anotherme"
+        response.manifest.agent_type === "anotherme"
           ? "merge_into_another_me"
           : "rename",
       runtime_resolution: {
         status: "needs_setup",
         match_kind: "needs_setup",
-        suggested: response.manifest?.suggested_runtime,
+        suggested: response.manifest.suggested_runtime,
       },
       manifest: response.manifest,
       plan: response.plan,
@@ -96,20 +126,20 @@ function normalizePreviewAgents(
 }
 
 function hasWorkspacePreviewContent(
-  preview: AgentPackageWorkspacePreview | undefined,
+  preview: AgentPackageWorkspacePreview | null | undefined,
 ): boolean {
-  if (!preview) return false;
+  if (!preview || typeof preview !== "object") return false;
   return Boolean(
     preview.has_personal_profile ||
     preview.has_user_memory ||
     preview.has_my_rules ||
-    preview.my_rules_count > 0 ||
+    (preview.my_rules_count ?? 0) > 0 ||
     preview.has_account_profile ||
     preview.has_voice_settings ||
-    preview.system_model_routes_count > 0 ||
+    (preview.system_model_routes_count ?? 0) > 0 ||
     preview.has_privacy_router ||
     preview.has_client_preferences ||
-    preview.shared_mcps_count > 0,
+    (preview.shared_mcps_count ?? 0) > 0,
   );
 }
 
@@ -212,7 +242,10 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const availableComputers = useMemo(
     () =>
       Array.isArray(preview?.available_computers)
-        ? preview.available_computers
+        ? preview.available_computers.filter(
+            (computer): computer is AgentPackageTargetComputer =>
+              Boolean(computer && typeof computer === "object"),
+          )
         : [],
     [preview?.available_computers],
   );
@@ -227,11 +260,28 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const hasWorkspaceModule = hasWorkspacePreviewContent(
     preview?.workspace_preview,
   );
+  const previewSchemaVersion =
+    (typeof preview?.schema_version === "string" &&
+      preview.schema_version.trim()) ||
+    (typeof preview?.manifest?.schema_version === "string" &&
+      preview.manifest.schema_version.trim()) ||
+    "";
+  const previewDemoPrompts = Array.isArray(preview?.manifest?.demo_prompts)
+    ? preview.manifest.demo_prompts.filter(
+        (prompt): prompt is string =>
+          typeof prompt === "string" && prompt.trim().length > 0,
+      )
+    : [];
   const planStripped = Array.isArray(preview?.plan?.stripped)
-    ? preview.plan.stripped
+    ? preview.plan.stripped.filter((item) =>
+        Boolean(item && typeof item === "object"),
+      )
     : [];
   const planWarnings = Array.isArray(preview?.plan?.warnings)
-    ? preview.plan.warnings
+    ? preview.plan.warnings.filter(
+        (warning): warning is string =>
+          typeof warning === "string" && warning.trim().length > 0,
+      )
     : [];
 
   function seedDraftsFromPreview(response: AgentPackageImportResponse) {
@@ -348,6 +398,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         return;
       }
 
+      if (!outcome.response || typeof outcome.response !== "object") {
+        setPreview(null);
+        setPassphrasePrompt(null);
+        setErrorMessage(t(m.genericError));
+        return;
+      }
+
       setPassphrasePrompt(null);
       setPreview(outcome.response);
       if (!preserveDrafts) {
@@ -422,7 +479,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     const renamedAwayFromExisting =
       Boolean(draft?.name.trim()) &&
       draft!.name.trim().toLowerCase() !==
-        (item.existing_agent_name || item.manifest.name).trim().toLowerCase();
+        (item.existing_agent_name || item.manifest?.name || "")
+          .trim()
+          .toLowerCase();
     if (
       item.conflict_detected &&
       !renamedAwayFromExisting &&
@@ -471,6 +530,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const canTrySandbox =
     Boolean(file) &&
     Boolean(preview) &&
+    Boolean(preview?.manifest && typeof preview.manifest === "object") &&
     !preview?.encrypted &&
     preview?.package_kind !== "linger-agent-bundle" &&
     previewAgents.length === 1;
@@ -560,6 +620,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       }
       if (outcome.passphraseError) {
         setPassphrasePrompt(outcome.passphraseError);
+        return;
+      }
+
+      if (!outcome.response || typeof outcome.response !== "object") {
+        setErrorMessage(t(m.genericError));
         return;
       }
 
@@ -837,12 +902,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     : m.packageKindSingle,
                 )}
               </span>
-              <span className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {t(m.schemaVersionBadge, {
-                  version:
-                    preview.schema_version || preview.manifest.schema_version,
-                })}
-              </span>
+              {previewSchemaVersion ? (
+                <span className="rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  {t(m.schemaVersionBadge, {
+                    version: previewSchemaVersion,
+                  })}
+                </span>
+              ) : null}
               {preview.encrypted ? (
                 <span className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
                   <Icon icon={LockPasswordIcon} size={11} />
@@ -854,6 +920,29 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
               </span>
             </div>
           </div>
+
+          {/* Empty / Malformed Preview Notice */}
+          {previewAgents.length === 0 && !hasWorkspaceModule ? (
+            <div
+              className="flex items-start gap-2.5 rounded-2xl border border-border bg-card p-4 text-xs shadow-outline"
+              data-testid="agent-package-empty-preview"
+              role="status"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-muted-foreground"
+                icon={Alert02Icon}
+                size={15}
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-medium text-foreground">
+                  {t(m.importEmptyPreviewTitle)}
+                </p>
+                <p className="leading-relaxed text-muted-foreground">
+                  {t(m.importEmptyPreviewBody)}
+                </p>
+              </div>
+            </div>
+          ) : null}
 
           {/* Zero-Computer Recovery Banner */}
           {!hasReadyComputerRuntime(availableComputers) &&
@@ -1015,9 +1104,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                   {t(m.blindBoxStarterHeading)}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(Array.isArray(preview.manifest?.demo_prompts) &&
-                  preview.manifest.demo_prompts.length > 0
-                    ? preview.manifest.demo_prompts.slice(
+                  {(previewDemoPrompts.length > 0
+                    ? previewDemoPrompts.slice(
                         0,
                         MAX_AGENT_PACKAGE_DEMO_PROMPTS,
                       )
@@ -1077,7 +1165,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     ) : null}
 
                     {preview.workspace_preview.has_my_rules ||
-                    preview.workspace_preview.my_rules_count > 0 ? (
+                    (preview.workspace_preview.my_rules_count ?? 0) > 0 ? (
                       <label className="flex cursor-pointer items-center gap-2.5 text-foreground">
                         <input
                           checked={importMyRules}
@@ -1090,7 +1178,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                         />
                         <span className="font-medium">
                           {t(m.workspaceItemRules, {
-                            count: preview.workspace_preview.my_rules_count,
+                            count:
+                              preview.workspace_preview.my_rules_count ?? 0,
                           })}
                         </span>
                       </label>
@@ -1098,7 +1187,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
                     {preview.workspace_preview.has_account_profile ||
                     preview.workspace_preview.has_voice_settings ||
-                    preview.workspace_preview.system_model_routes_count > 0 ||
+                    (preview.workspace_preview.system_model_routes_count ?? 0) >
+                      0 ||
                     preview.workspace_preview.has_privacy_router ||
                     preview.workspace_preview.has_client_preferences ||
                     (preview.workspace_preview.shared_mcps_count ?? 0) > 0 ? (
@@ -1128,13 +1218,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                               {t(m.workspaceBadgeVoice)}
                             </span>
                           ) : null}
-                          {preview.workspace_preview.system_model_routes_count >
-                          0 ? (
+                          {(preview.workspace_preview
+                            .system_model_routes_count ?? 0) > 0 ? (
                             <span className="rounded-md bg-muted/65 px-2 py-0.5 tabular-nums">
                               {t(m.workspaceBadgeSystemModels, {
                                 count:
                                   preview.workspace_preview
-                                    .system_model_routes_count,
+                                    .system_model_routes_count ?? 0,
                               })}
                             </span>
                           ) : null}
