@@ -130,6 +130,23 @@ export function WikiRollbackConfirmDialog({
 
   const loadingDiff =
     latestContentQuery.isPending || targetContentQuery.isPending;
+  const hasDiffLoadError =
+    latestContentQuery.isError || targetContentQuery.isError;
+  const diffLoadError = latestContentQuery.error ?? targetContentQuery.error;
+
+  async function handleRetryDiffLoad() {
+    const tasks: Array<Promise<unknown>> = [];
+    if (latestContentQuery.isError) {
+      tasks.push(latestContentQuery.refetch());
+    }
+    if (targetContentQuery.isError) {
+      tasks.push(targetContentQuery.refetch());
+    }
+    if (tasks.length === 0) {
+      tasks.push(latestContentQuery.refetch(), targetContentQuery.refetch());
+    }
+    await Promise.all(tasks);
+  }
 
   return (
     <ModalDialog
@@ -151,7 +168,7 @@ export function WikiRollbackConfirmDialog({
             {t(m.cancelAction)}
           </Button>
           <Button
-            disabled={loadingDiff || conflict !== null}
+            disabled={loadingDiff || hasDiffLoadError || conflict !== null}
             loading={rollback.isPending}
             onClick={() => void handleConfirm()}
             tone="primary"
@@ -286,6 +303,35 @@ export function WikiRollbackConfirmDialog({
           >
             <Spinner size={16} />
             <span>{t(m.loadingDiff)}</span>
+          </div>
+        ) : hasDiffLoadError ? (
+          <div
+            className="flex flex-col gap-2 rounded-lg border border-[var(--app-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-xs text-[var(--app-status-danger-text)] sm:flex-row sm:items-center sm:justify-between"
+            role="alert"
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <span className="mt-0.5 shrink-0">
+                <Icon icon={Alert02Icon} size={15} />
+              </span>
+              <div className="min-w-0">
+                <p className="font-semibold">{t(m.diffLoadFailed)}</p>
+                {diffLoadError instanceof Error && diffLoadError.message ? (
+                  <p className="mt-0.5 opacity-90">{diffLoadError.message}</p>
+                ) : null}
+              </div>
+            </div>
+            <Button
+              className="shrink-0"
+              loading={
+                latestContentQuery.isFetching || targetContentQuery.isFetching
+              }
+              onClick={() => void handleRetryDiffLoad()}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={RefreshIcon} size={13} />
+              {t(m.retryLoadDiff)}
+            </Button>
           </div>
         ) : (
           <WikiMarkdownDiffView

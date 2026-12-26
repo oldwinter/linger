@@ -31,7 +31,7 @@ const (
 var wikiRollbackInvocationPattern = regexp.MustCompile(`^wiki_rollback_v([1-9][0-9]*)$`)
 
 // ErrWikiRefreshInProgress reports that a Personal Wiki has a staging refresh
-// running and cannot accept a concurrent page rollback.
+// or queued follow-up running and cannot accept a concurrent page rollback.
 var ErrWikiRefreshInProgress = errors.New("Personal Wiki refresh is in progress")
 
 // WikiVersionConflictError reports that the Document's current Version no
@@ -171,14 +171,18 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 	input RollbackWikiDocumentVersionInput,
 	requestHash [sha256.Size]byte,
 ) (RollbackWikiDocumentVersionResult, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	// Use ReadCommitted so every query executed after acquiring
+	// personal_wikis FOR UPDATE observes the latest committed staging refresh
+	// and pending wiki.refresh_followup River jobs from any concurrent refresh
+	// transaction that held the row lock.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order:
-	// 1) idempotency.Lock -> 2) personal_wikis FOR UPDATE -> 3) documents FOR UPDATE -> 4) artifact object verification.
+	// 1) idempotency.Lock -> 2) personal_wikis FOR UPDATE -> 3) documents FOR UPDATE -> 4) lockArtifactObjectTx.
 	idemKey := idempotency.AccountKey(input.AccountID, wikiRollbackOperation, input.IdempotencyKey)
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
@@ -203,14 +207,11 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 		return RollbackWikiDocumentVersionResult{}, err
 	}
 
-	var stagingActive bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM document_wiki_refreshes
-		WHERE wiki_id=$1 AND tenant_id=$2 AND status='staging'
-	)`, wiki.ID, input.TenantID).Scan(&stagingActive); err != nil {
+	refreshActive, err := hasActiveWikiRefreshTx(ctx, tx, input.TenantID, wiki.ID)
+	if err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
-	if stagingActive {
+	if refreshActive {
 		return RollbackWikiDocumentVersionResult{}, ErrWikiRefreshInProgress
 	}
 
@@ -235,6 +236,9 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 		}
 	}
 
+	if err := lockArtifactObjectTx(ctx, tx, targetRow.ObjectKey); err != nil {
+		return RollbackWikiDocumentVersionResult{}, err
+	}
 	if err := verifyWikiRollbackObject(ctx, s.objects, targetRow); err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
@@ -267,6 +271,20 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 		return RollbackWikiDocumentVersionResult{}, err
 	}
 	return result, nil
+}
+
+func hasActiveWikiRefreshTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, wikiID string,
+) (bool, error) {
+	var active bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM document_wiki_refreshes refresh
+		WHERE refresh.wiki_id=$1 AND refresh.tenant_id=$2
+		  AND (refresh.status='staging' OR `+wikiRefreshFollowupPendingSQL+`)
+	)`, wikiID, tenantID).Scan(&active)
+	return active, err
 }
 
 func lockPersonalWikiForRollbackTx(
@@ -452,15 +470,10 @@ func lookupWikiRollbackReplayTx(
 	if err != nil || !found {
 		return RollbackWikiDocumentVersionResult{}, false, err
 	}
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
-	if err != nil {
-		return RollbackWikiDocumentVersionResult{}, true, err
-	}
-	wiki, err := lockPersonalWikiForRollbackTx(ctx, tx, input.TenantID, actorID)
-	if err != nil {
-		return RollbackWikiDocumentVersionResult{}, true, err
-	}
-	if _, err := lockWikiPageDocumentForRollbackTx(ctx, tx, input.TenantID, wiki.ID, input.DocumentID); err != nil {
+	// Verify caller still has an active human actor in the tenant without
+	// re-requiring the document or wiki binding to remain active, so retries
+	// after page retirement or trash still replay the committed receipt.
+	if _, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return RollbackWikiDocumentVersionResult{}, true, err
 	}
 	var result RollbackWikiDocumentVersionResult

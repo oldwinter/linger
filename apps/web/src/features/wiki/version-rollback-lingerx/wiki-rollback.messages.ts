@@ -26,6 +26,8 @@ export const wikiRollbackMessages = defineMessages("wikiRollback", {
   diffBeforeLabel: "Current (v{version})",
   diffAfterLabel: "Restoring (v{version})",
   loadingDiff: "Loading version comparison...",
+  diffLoadFailed: "Could not load version content for comparison.",
+  retryLoadDiff: "Retry",
   confirmAction: "Restore version",
   restoringAction: "Restoring...",
   cancelAction: "Cancel",

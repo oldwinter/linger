@@ -4,7 +4,7 @@ import {
   RotateLeft01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -38,6 +38,17 @@ export interface WikiRollbackUndoBarProps {
   tenantId: string;
 }
 
+function getNoticeIdentity(notice: WikiRollbackNotice | null): string {
+  if (!notice) return "none";
+  if (notice.kind === "restored") {
+    return `restored:${notice.outcome.newVersionId}:${notice.outcome.previousVersionId}`;
+  }
+  if (notice.kind === "undone") {
+    return `undone:${notice.restoredVersionNumber}`;
+  }
+  return "already_current";
+}
+
 /**
  * Post-restore floating confirmation bar with a one-click Undo action that
  * rolls back cleanly to the immediately preceding version via the same
@@ -51,34 +62,50 @@ export function WikiRollbackUndoBar({
 }: WikiRollbackUndoBarProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
-  const [undoError, setUndoError] = useState<string | null>(null);
-  const [undoKey, setUndoKey] = useState<string>(() =>
-    createRollbackIdempotencyKey(),
-  );
+  const noticeIdentity = getNoticeIdentity(notice);
+  const [undoErrorState, setUndoErrorState] = useState<{
+    identity: string;
+    message: string;
+  } | null>(null);
+  const undoKeyRef = useRef<{ identity: string; key: string } | null>(null);
   const rollback = useWikiVersionRollback({ client, tenantId, documentId });
+
+  const undoError =
+    undoErrorState && undoErrorState.identity === noticeIdentity
+      ? undoErrorState.message
+      : null;
 
   if (!notice) return null;
 
   async function handleUndo() {
     if (notice?.kind !== "restored") return;
-    setUndoError(null);
+    setUndoErrorState(null);
+    if (undoKeyRef.current?.identity !== noticeIdentity) {
+      undoKeyRef.current = {
+        identity: noticeIdentity,
+        key: createRollbackIdempotencyKey(),
+      };
+    }
+    const idempotencyKey = undoKeyRef.current.key;
     try {
       const result = await rollback.mutateAsync({
         targetVersionId: notice.outcome.previousVersionId,
         expectedCurrentVersionId: notice.outcome.newVersionId,
-        idempotencyKey: undoKey,
+        idempotencyKey,
       });
-      setUndoKey(createRollbackIdempotencyKey());
+      undoKeyRef.current = null;
       onNoticeChange({
         kind: "undone",
         restoredVersionNumber: result.version.version_number,
       });
     } catch (error) {
-      setUndoError(
-        error instanceof Error && error.message
-          ? error.message
-          : t(m.undoFailedToast),
-      );
+      setUndoErrorState({
+        identity: noticeIdentity,
+        message:
+          error instanceof Error && error.message
+            ? error.message
+            : t(m.undoFailedToast),
+      });
     }
   }
 
@@ -135,7 +162,7 @@ export function WikiRollbackUndoBar({
               aria-label={t(m.dismissNotice)}
               data-voice-close
               onClick={() => {
-                setUndoError(null);
+                setUndoErrorState(null);
                 onNoticeChange(null);
               }}
               size="compactIcon"

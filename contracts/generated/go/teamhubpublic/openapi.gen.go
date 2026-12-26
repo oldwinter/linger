@@ -23185,8 +23185,11 @@ type Document struct {
 	AccessV2 *DocumentAccessEnvelopeV2 `json:"access_v2,omitempty"`
 
 	// CanEditNativeContent TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization.
-	CanEditNativeContent bool                        `json:"can_edit_native_content"`
-	Capabilities         UnifiedDocumentCapabilities `json:"capabilities"`
+	CanEditNativeContent bool `json:"can_edit_native_content"`
+
+	// CanRollbackWikiVersion True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version.
+	CanRollbackWikiVersion *bool                       `json:"can_rollback_wiki_version,omitempty"`
+	Capabilities           UnifiedDocumentCapabilities `json:"capabilities"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt       Timestamp                         `json:"created_at"`

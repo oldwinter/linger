@@ -39,7 +39,7 @@ type ActiveLivingDialog = "ask" | "dispatch" | "timeline" | null;
  * the page's retained version Evolution Timeline.
  */
 export function WikiLivingActions({
-  canRestore = true,
+  canRestore = false,
   documentId,
   pageKey,
   tenantId,

@@ -417,7 +417,7 @@ function UnifiedDocumentHeader({
         <WikiLivingActions
           canRestore={
             document.status === "active" &&
-            (document.capabilities.write || document.capabilities.read)
+            document.can_rollback_wiki_version === true
           }
           documentId={document.id}
           onTimelineOpenExternalChange={setWikiTimelineOpen}

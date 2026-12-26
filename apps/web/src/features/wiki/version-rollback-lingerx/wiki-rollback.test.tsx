@@ -25,6 +25,10 @@ import {
   parseRollbackProvenance,
   shortContentDigest,
 } from "./wiki-rollback-model";
+import {
+  WikiRollbackUndoBar,
+  type WikiRollbackNotice,
+} from "./wiki-rollback-undo-bar";
 
 const TENANT_ID = "tenant-northstar";
 const DOC_ID = "doc-wiki-overview";
@@ -514,5 +518,207 @@ describe("WikiEvolutionTimeline rollback flow & WikiRollbackUndoBar", () => {
     expect(
       screen.queryByRole("button", { name: zh.restoreThisVersion }),
     ).toBeNull();
+  });
+
+  it("defaults canRestore to false on WikiLivingActions and WikiEvolutionTimeline", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v1 = makeVersion({ id: "ver-1", version_number: 1 });
+    const v2 = makeVersion({ id: "ver-2", version_number: 2 });
+
+    runtime.server.on("GET", "/v0/documents/{documentId}/versions", () => ({
+      items: [v2, v1],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/document-versions/{documentVersionId}/content",
+      () =>
+        new Response("# Wiki\n", {
+          headers: { "content-type": "text/markdown; charset=utf-8" },
+        }),
+    );
+
+    renderWithProviders(
+      runtime,
+      <WikiLivingActions
+        documentId={DOC_ID}
+        tenantId={TENANT_ID}
+        title="Overview"
+        updatedAt={v2.created_at}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Version history" }));
+    expect(
+      await screen.findByRole("heading", { name: "Evolution timeline" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Restore this version" }),
+    ).toBeNull();
+  });
+
+  it("surfaces content download errors in confirm dialog, disables Restore, and recovers on Retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v1 = makeVersion({ id: "ver-1", version_number: 1 });
+    const v2 = makeVersion({ id: "ver-2", version_number: 2 });
+
+    let failTargetFetch = true;
+
+    runtime.server.on("GET", "/v0/documents/{documentId}/versions", () => ({
+      items: [v2, v1],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/document-versions/{documentVersionId}/content",
+      ({ params }) => {
+        if (params.documentVersionId === v1.id && failTargetFetch) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "SERVICE_UNAVAILABLE",
+                message: "Artifact store temporarily unavailable",
+                request_id: "req-content-503",
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          params.documentVersionId === v1.id
+            ? "# Overview\n\nRecovered baseline.\n"
+            : "# Overview\n\nLatest content.\n",
+          { headers: { "content-type": "text/markdown; charset=utf-8" } },
+        );
+      },
+    );
+
+    renderWithProviders(
+      runtime,
+      <WikiEvolutionTimeline
+        canRestore
+        documentId={DOC_ID}
+        onClose={vi.fn()}
+        onRollbackSettled={vi.fn()}
+        tenantId={TENANT_ID}
+        title="Overview"
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Restore this version" }),
+    );
+    const confirmHeading = await screen.findByRole("heading", {
+      name: "Restore version v1?",
+    });
+    const confirmDialog = confirmHeading.closest("dialog")!;
+
+    const alert = await within(confirmDialog).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not load version content for comparison.",
+    );
+    expect(
+      within(confirmDialog).getByRole("button", { name: "Restore version" }),
+    ).toBeDisabled();
+
+    failTargetFetch = false;
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Retry" }),
+    );
+
+    await waitFor(() => {
+      expect(within(confirmDialog).queryByRole("alert")).toBeNull();
+    });
+    expect(await within(confirmDialog).findByText(/Recovered/)).toBeVisible();
+    expect(
+      within(confirmDialog).getByRole("button", { name: "Restore version" }),
+    ).toBeEnabled();
+  });
+
+  it("clears stale undoError when a new rollbackNotice arrives", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback",
+      () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "DOCUMENT_VERSION_CONFLICT",
+              message: "Concurrent update prevented undo",
+              request_id: "req-undo-fail",
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    const firstNotice: WikiRollbackNotice = {
+      kind: "restored",
+      outcome: {
+        status: "restored",
+        previousVersionId: "ver-2",
+        previousVersionNumber: 2,
+        restoredFromVersionId: "ver-1",
+        restoredFromVersionNumber: 1,
+        newVersionId: "ver-3",
+        newVersionNumber: 3,
+        wikiRevisionId: "rev-3",
+      },
+    };
+    const secondNotice: WikiRollbackNotice = {
+      kind: "restored",
+      outcome: {
+        status: "restored",
+        previousVersionId: "ver-4",
+        previousVersionNumber: 4,
+        restoredFromVersionId: "ver-1",
+        restoredFromVersionNumber: 1,
+        newVersionId: "ver-5",
+        newVersionNumber: 5,
+        wikiRevisionId: "rev-5",
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const onNoticeChange = vi.fn();
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiRollbackUndoBar
+            documentId={DOC_ID}
+            notice={firstNotice}
+            onNoticeChange={onNoticeChange}
+            tenantId={TENANT_ID}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    const undoAlert = await screen.findByRole("alert");
+    expect(undoAlert).toHaveTextContent("Concurrent update prevented undo");
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiRollbackUndoBar
+            documentId={DOC_ID}
+            notice={secondNotice}
+            onNoticeChange={onNoticeChange}
+            tenantId={TENANT_ID}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("Restored v1 as v5")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

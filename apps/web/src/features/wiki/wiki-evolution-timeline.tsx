@@ -53,7 +53,7 @@ function versionLabel(
  * lets the user compare any two versions side-by-side or inline.
  */
 export function WikiEvolutionTimeline({
-  canRestore = true,
+  canRestore = false,
   documentId,
   tenantId,
   title,

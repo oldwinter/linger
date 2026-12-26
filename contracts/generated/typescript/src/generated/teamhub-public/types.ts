@@ -13062,6 +13062,8 @@ export interface components {
       draft_capability: "none" | "read" | "write";
       /** @description TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization. */
       can_edit_native_content: boolean;
+      /** @description True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version. */
+      can_rollback_wiki_version?: boolean;
       from: components["schemas"]["UnifiedDocumentFrom"][];
       capabilities: components["schemas"]["UnifiedDocumentCapabilities"];
       /** @description Additive V2 access projection. Legacy capabilities and from remain separate compatibility fields during the rolling window and are not duplicated as V2 aliases. */
