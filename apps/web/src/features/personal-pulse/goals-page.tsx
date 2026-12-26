@@ -18,7 +18,14 @@ import {
   TaskAdd01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -55,6 +62,10 @@ import {
   type PersonalGoalLinkedWorkItem,
   type PersonalGoalRecommendation,
 } from "./queries";
+
+const MONOCHROME_TAB_INDICATOR_STYLE = {
+  "--app-focus": "var(--app-ink)",
+} as CSSProperties;
 
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
 
@@ -248,13 +259,37 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     [goalsQuery.data?.recommendations],
   );
   const rawSummary = goalsQuery.data?.summary;
-  const summary = {
-    achieved: rawSummary?.achieved ?? 0,
-    active: rawSummary?.active ?? 0,
-    locked_contracts: rawSummary?.locked_contracts ?? 0,
-    total_checkpoints: rawSummary?.total_checkpoints ?? 0,
-    verified_checkpoints: rawSummary?.verified_checkpoints ?? 0,
-  };
+  const summary = useMemo(() => {
+    let active = 0;
+    let achieved = 0;
+    let lockedContracts = 0;
+    let totalCheckpoints = 0;
+    let verifiedCheckpoints = 0;
+    for (const goal of goals) {
+      if (goal.status === "achieved") achieved += 1;
+      else if (goal.status === "active") active += 1;
+      if (goal.contract_locked) lockedContracts += 1;
+      const checkpoints = safeList(goal.checkpoints);
+      totalCheckpoints += checkpoints.length;
+      verifiedCheckpoints += checkpoints.filter((cp) => cp.verified).length;
+    }
+    return {
+      achieved: Math.max(rawSummary?.achieved ?? 0, achieved),
+      active: Math.max(rawSummary?.active ?? 0, active),
+      locked_contracts: Math.max(
+        rawSummary?.locked_contracts ?? 0,
+        lockedContracts,
+      ),
+      total_checkpoints: Math.max(
+        rawSummary?.total_checkpoints ?? 0,
+        totalCheckpoints,
+      ),
+      verified_checkpoints: Math.max(
+        rawSummary?.verified_checkpoints ?? 0,
+        verifiedCheckpoints,
+      ),
+    };
+  }, [goals, rawSummary]);
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);
@@ -460,12 +495,14 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           </div>
         ) : null}
 
-        <UnderlineTabs
-          items={statusTabs}
-          label={t(m.goalsTitle)}
-          onChange={setStatusFilter}
-          value={statusFilter}
-        />
+        <div style={MONOCHROME_TAB_INDICATOR_STYLE}>
+          <UnderlineTabs
+            items={statusTabs}
+            label={t(m.goalsTitle)}
+            onChange={setStatusFilter}
+            value={statusFilter}
+          />
+        </div>
 
         {/* Master-Detail Command Deck */}
         {goalsQuery.isError ? (

@@ -281,14 +281,19 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(capturedDay).toBe(dayKey(new Date()));
     expect(screen.getByText("Morning Edition")).toBeVisible();
     expect(screen.getByText("Vendor invoices -> Tell now")).toBeVisible();
-    expect(screen.getByText("sha256:9f3c21ab45de")).toBeVisible();
+    // Raw sha256 digest stays hidden from the collapsed card face until proof is expanded.
+    expect(screen.queryByText("sha256:9f3c21ab45de")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Inspect proof" }));
     expect(
       screen.getByText("Verified local digest saved in Library."),
     ).toBeVisible();
+    expect(screen.getByText("sha256:9f3c21ab45de")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Tell sooner" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preference evolution" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tell sooner" }));
     await waitFor(() => expect(feedbackSpy).toHaveBeenCalledTimes(1));
     const status = await screen.findByRole("status");
     expect(status).toHaveTextContent(/Updated preference:/i);
@@ -334,7 +339,10 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       screen.getByRole("button", { name: "Review in Action Center" }),
     ).toHaveClass("rounded-lg");
 
-    fireEvent.click(screen.getByRole("button", { name: "Tell sooner" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preference evolution" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tell sooner" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Could not save feedback.");
@@ -426,9 +434,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(screen.getByRole("button", { name: "Capture spark" })).toHaveClass(
       "rounded-lg",
     );
-    expect(
-      screen.getByRole("button", { name: "Wiki connection" }),
-    ).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "All sources" })).toBeVisible();
 
     fireEvent.click(
       screen.getByRole("button", { name: /^Show why now for idea:/ }),
@@ -849,9 +855,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(screen.getByRole("button", { name: "Capture spark" })).toHaveClass(
       "rounded-lg",
     );
-    expect(
-      screen.getByRole("button", { name: "Wiki connection" }),
-    ).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "All sources" })).toBeVisible();
     const ideasNav = screen.getByRole("navigation", {
       name: "Pulse navigation",
     });
@@ -954,7 +958,10 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     await waitFor(() => expect(seenSpy).toHaveBeenCalledTimes(1));
 
     // Default Follow up later snoozes + logs clue WITHOUT promoting a permanent rule
-    fireEvent.click(screen.getByRole("button", { name: "Follow up later" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preference evolution" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Follow up later" }));
     await waitFor(() => expect(feedbackCalls).toHaveLength(1));
     expect(feedbackCalls[0]?.promote_to_rule).toBe(false);
     expect(await screen.findByRole("status")).toHaveTextContent(
@@ -1466,5 +1473,120 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     await waitFor(() => expect(promoteBody).toBeDefined());
     expect(promoteBody?.locale).toBe("zh-CN");
     expect(promoteBody?.title).toBe(zhRecTitle);
+  });
+
+  it("hides EditionAudioStrip and zero KPI ledger when Moments is empty and localizes raw waiting status", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let emptyMode = true;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (): PersonalMomentsEdition =>
+        emptyMode
+          ? makeMomentsEdition(tenantId, {
+              focus_priorities: [],
+              metrics: {
+                active_goals: 0,
+                active_proactive_rules: 0,
+                completed_work_items: 0,
+                fresh_ideas: 0,
+                locked_contracts: 0,
+                verified_checkpoints: 0,
+              },
+              moments: [],
+            })
+          : makeMomentsEdition(tenantId, {
+              focus_priorities: [
+                {
+                  kind: "work_item",
+                  rank: 1,
+                  route_path: `/t/${tenantId}/dashboard`,
+                  status_label: "waiting",
+                  subtitle: "Waiting for approval",
+                  title: "Release cut signoff",
+                },
+              ],
+            }),
+    );
+
+    const view = renderPulseRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByText("Quiet local edition")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Listen to edition" }),
+    ).toBeNull();
+    expect(screen.queryByText("Active goals")).toBeNull();
+    expect(screen.queryByText("Clear runway today")).toBeNull();
+    view.unmount();
+
+    emptyMode = false;
+    renderPulseRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByText("Release cut signoff")).toBeVisible();
+    expect(screen.getByText("Waiting on you")).toBeVisible();
+    expect(screen.queryByText("waiting")).toBeNull();
+  });
+
+  it("falls back to loaded items when server counts/summary are omitted or zero on Ideas and Goals", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 0, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, { id: "idea_a", status: "fresh" }),
+          makeIdea(tenantId, { id: "idea_b", status: "fresh" }),
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            checkpoints: [
+              {
+                id: "cp_1",
+                kind: "manual",
+                title: "Done check",
+                verified: true,
+              },
+              {
+                id: "cp_2",
+                kind: "manual",
+                title: "Pending check",
+                verified: false,
+              },
+            ],
+            contract_locked: true,
+            id: "goal_fallback",
+            status: "active",
+          }),
+        ],
+        summary: {
+          achieved: 0,
+          active: 0,
+          locked_contracts: 0,
+          total_checkpoints: 0,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+
+    const ideasView = renderPulseRoute(runtime, `/t/${tenantId}/ideas`);
+    expect(await screen.findByRole("tab", { name: "Fresh (2)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "All (2)" })).toBeVisible();
+    ideasView.unmount();
+
+    renderPulseRoute(runtime, `/t/${tenantId}/goals`);
+    expect(
+      await screen.findByRole("tab", { name: "Active (1)" }),
+    ).toBeVisible();
+    expect(screen.getByText("1 / 2")).toBeVisible();
   });
 });

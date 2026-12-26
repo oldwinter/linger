@@ -14,7 +14,14 @@ import {
   RefreshIcon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -120,6 +127,10 @@ function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   );
 }
 
+const MONOCHROME_TAB_INDICATOR_STYLE = {
+  "--app-focus": "var(--app-ink)",
+} as CSSProperties;
+
 const ORIGIN_DOT_COLORS: Record<PersonalIdeaOriginKind, string> = {
   local_pattern: "bg-rain-500",
   manual: "bg-foreground",
@@ -221,13 +232,29 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
+  const rawItems = useMemo(
+    () => (Array.isArray(ideasQuery.data?.items) ? ideasQuery.data.items : []),
+    [ideasQuery.data?.items],
+  );
   const rawCounts = ideasQuery.data?.counts;
-  const counts = {
-    dismissed: rawCounts?.dismissed ?? 0,
-    fresh: rawCounts?.fresh ?? 0,
-    incubating: rawCounts?.incubating ?? 0,
-    promoted: rawCounts?.promoted ?? 0,
-  };
+  const counts = useMemo(() => {
+    let fresh = 0;
+    let incubating = 0;
+    let promoted = 0;
+    let dismissed = 0;
+    for (const item of rawItems) {
+      if (item.status === "incubating") incubating += 1;
+      else if (item.status === "promoted") promoted += 1;
+      else if (item.status === "dismissed") dismissed += 1;
+      else fresh += 1;
+    }
+    return {
+      dismissed: Math.max(rawCounts?.dismissed ?? 0, dismissed),
+      fresh: Math.max(rawCounts?.fresh ?? 0, fresh),
+      incubating: Math.max(rawCounts?.incubating ?? 0, incubating),
+      promoted: Math.max(rawCounts?.promoted ?? 0, promoted),
+    };
+  }, [rawCounts, rawItems]);
 
   const totalIdeasCount =
     counts.fresh + counts.incubating + counts.promoted + counts.dismissed;
@@ -261,12 +288,9 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     );
 
   const visibleIdeas = useMemo(() => {
-    const items = Array.isArray(ideasQuery.data?.items)
-      ? ideasQuery.data.items
-      : [];
-    if (originFilter === "all") return items;
-    return items.filter((item) => item.origin_kind === originFilter);
-  }, [ideasQuery.data?.items, originFilter]);
+    if (originFilter === "all") return rawItems;
+    return rawItems.filter((item) => item.origin_kind === originFilter);
+  }, [originFilter, rawItems]);
 
   function toggleEvidence(ideaId: string) {
     setExpandedIds((current) => {
@@ -743,39 +767,30 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
         ) : null}
 
         {/* Filter Bar */}
-        <div className="flex flex-col gap-3">
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-1"
+          style={MONOCHROME_TAB_INDICATOR_STYLE}
+        >
           <UnderlineTabs
             items={statusTabs}
             label={t(m.ideasTitle)}
             onChange={setStatusFilter}
             value={statusFilter}
           />
-          <div className="flex flex-wrap items-center gap-1.5">
-            {originFilters.map((origin) => {
-              const active = originFilter === origin;
-              return (
-                <button
-                  aria-pressed={active}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    active
-                      ? "border-foreground bg-foreground text-background"
-                      : "border-transparent bg-muted/55 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  }`}
-                  key={origin}
-                  onClick={() => setOriginFilter(origin)}
-                  type="button"
-                >
-                  {origin !== "all" ? (
-                    <span
-                      aria-hidden="true"
-                      className={`size-1.5 rounded-full ${active ? "bg-background" : ORIGIN_DOT_COLORS[origin]}`}
-                    />
-                  ) : null}
-                  {t(origin === "all" ? m.originAll : originLabel(origin))}
-                </button>
-              );
-            })}
-          </div>
+          <Select
+            aria-label={t(m.originAll)}
+            onValueChange={(value) =>
+              setOriginFilter(value as "all" | PersonalIdeaOriginKind)
+            }
+            value={originFilter}
+            variant="pill"
+          >
+            {originFilters.map((origin) => (
+              <SelectItem key={origin} value={origin}>
+                {t(origin === "all" ? m.originAll : originLabel(origin))}
+              </SelectItem>
+            ))}
+          </Select>
         </div>
 
         {/* Ideas Index Card Grid */}

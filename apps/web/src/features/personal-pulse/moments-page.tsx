@@ -13,6 +13,7 @@ import {
   Clock01Icon,
   Flag01Icon,
   Idea01Icon,
+  MoreHorizontalIcon,
   Note01Icon,
   RefreshIcon,
   ShieldCheckIcon,
@@ -23,6 +24,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -280,6 +282,7 @@ function localizeFocusStatus(
       return t(m.focusStatusOnTrack);
     case "drifting":
       return t(m.focusStatusDrifting);
+    case "waiting":
     case "waiting_on_you":
       return t(m.focusStatusWaiting);
     case "open":
@@ -616,6 +619,12 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   const localEditionSlot = edition
     ? resolveLocalEditionSlot(edition.generated_at, edition.edition_slot)
     : editionSlotForDate(new Date());
+  const isEditionEmpty =
+    Boolean(edition) &&
+    momentsList.length === 0 &&
+    focusPriorities.length === 0;
+  const showEmptyQuietEdition =
+    isEditionEmpty && category === "all" && !includeHidden;
 
   return (
     <main
@@ -860,7 +869,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
               ) : null}
             </div>
 
-            {edition ? (
+            {edition && !showEmptyQuietEdition ? (
               <EditionAudioStrip
                 narration={localizeEditionNarration(
                   edition,
@@ -874,7 +883,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
             ) : null}
 
             {/* Architectural Stationery Telemetry Ledger */}
-            {edition ? (
+            {edition && !showEmptyQuietEdition ? (
               <dl className="grid grid-cols-2 divide-y divide-border/70 border-y border-border sm:grid-cols-3 sm:divide-x sm:divide-y-0 lg:grid-cols-6">
                 <LedgerMetric
                   label={t(m.metricActiveGoals)}
@@ -937,91 +946,96 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         ) : null}
 
         {/* Today's Top 3 Focus Strip */}
-        <section aria-label={t(m.focusEyebrow)} className="flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-medium text-muted-foreground">
-              {t(m.focusEyebrow)}
-            </h2>
-          </div>
+        {!showEmptyQuietEdition ? (
+          <section
+            aria-label={t(m.focusEyebrow)}
+            className="flex flex-col gap-3"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-medium text-muted-foreground">
+                {t(m.focusEyebrow)}
+              </h2>
+            </div>
 
-          {editionQuery.isPending && !edition ? (
-            <div className="grid gap-3 md:grid-cols-3">
-              <Skeleton className="h-28 rounded-xl" />
-              <Skeleton className="h-28 rounded-xl" />
-              <Skeleton className="h-28 rounded-xl" />
-            </div>
-          ) : edition && focusPriorities.length > 0 ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              {focusPriorities.map((item, idx) => (
-                <Link
-                  className="group relative flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  key={`${item.kind}-${item.rank}`}
-                  to={
-                    canOpenRoutePath(item.route_path) && item.route_path
-                      ? item.route_path
-                      : `/t/${encodeURIComponent(tenantId)}/goals`
-                  }
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`absolute inset-y-0 left-0 w-[3px] ${FOCUS_ACCENT_BARS[idx % FOCUS_ACCENT_BARS.length]}`}
-                  />
-                  <div className="flex items-start justify-between gap-2 pl-1">
-                    <span className="font-mono text-[11px] font-medium text-muted-foreground">
-                      0{item.rank}
-                    </span>
-                    <StatusPill tone={proofBadgeTone(item.status_label)}>
-                      {localizeFocusStatus(item.status_label, t)}
-                    </StatusPill>
-                  </div>
-                  <div className="min-w-0 pl-1">
-                    <h3 className="text-[15px] font-medium leading-snug text-foreground group-hover:underline [overflow-wrap:anywhere]">
-                      {item.title}
-                    </h3>
-                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                      {item.subtitle}
-                    </p>
-                  </div>
-                </Link>
-              ))}
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/25 px-5 py-4">
-              <div>
-                <p className="text-sm font-medium text-foreground">
-                  {t(m.focusEmptyTitle)}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {t(m.focusEmptyBody)}
-                </p>
+            {editionQuery.isPending && !edition ? (
+              <div className="grid gap-3 md:grid-cols-3">
+                <Skeleton className="h-28 rounded-xl" />
+                <Skeleton className="h-28 rounded-xl" />
+                <Skeleton className="h-28 rounded-xl" />
               </div>
-              <div className="flex items-center gap-2">
-                <Link
-                  className={buttonClassName({
-                    className: "rounded-lg",
-                    size: "compact",
-                    tone: "secondary",
-                  })}
-                  to={`/t/${encodeURIComponent(tenantId)}/ideas`}
-                >
-                  <Icon icon={Idea01Icon} size={13} />
-                  {t(m.momentsEmptyCtaIdeas)}
-                </Link>
-                <Link
-                  className={buttonClassName({
-                    className: "rounded-lg",
-                    size: "compact",
-                    tone: pendingNeedsYouCount > 0 ? "secondary" : "primary",
-                  })}
-                  to={`/t/${encodeURIComponent(tenantId)}/goals`}
-                >
-                  <Icon icon={Flag01Icon} size={13} />
-                  {t(m.momentsEmptyCtaGoals)}
-                </Link>
+            ) : edition && focusPriorities.length > 0 ? (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                {focusPriorities.map((item, idx) => (
+                  <Link
+                    className="group relative flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    key={`${item.kind}-${item.rank}`}
+                    to={
+                      canOpenRoutePath(item.route_path) && item.route_path
+                        ? item.route_path
+                        : `/t/${encodeURIComponent(tenantId)}/goals`
+                    }
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`absolute inset-y-0 left-0 w-[3px] ${FOCUS_ACCENT_BARS[idx % FOCUS_ACCENT_BARS.length]}`}
+                    />
+                    <div className="flex items-start justify-between gap-2 pl-1">
+                      <span className="font-mono text-[11px] font-medium text-muted-foreground">
+                        0{item.rank}
+                      </span>
+                      <StatusPill tone={proofBadgeTone(item.status_label)}>
+                        {localizeFocusStatus(item.status_label, t)}
+                      </StatusPill>
+                    </div>
+                    <div className="min-w-0 pl-1">
+                      <h3 className="text-[15px] font-medium leading-snug text-foreground group-hover:underline [overflow-wrap:anywhere]">
+                        {item.title}
+                      </h3>
+                      <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                        {item.subtitle}
+                      </p>
+                    </div>
+                  </Link>
+                ))}
               </div>
-            </div>
-          )}
-        </section>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/25 px-5 py-4">
+                <div>
+                  <p className="text-sm font-medium text-foreground">
+                    {t(m.focusEmptyTitle)}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {t(m.focusEmptyBody)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Link
+                    className={buttonClassName({
+                      className: "rounded-lg",
+                      size: "compact",
+                      tone: "secondary",
+                    })}
+                    to={`/t/${encodeURIComponent(tenantId)}/ideas`}
+                  >
+                    <Icon icon={Idea01Icon} size={13} />
+                    {t(m.momentsEmptyCtaIdeas)}
+                  </Link>
+                  <Link
+                    className={buttonClassName({
+                      className: "rounded-lg",
+                      size: "compact",
+                      tone: pendingNeedsYouCount > 0 ? "secondary" : "primary",
+                    })}
+                    to={`/t/${encodeURIComponent(tenantId)}/goals`}
+                  >
+                    <Icon icon={Flag01Icon} size={13} />
+                    {t(m.momentsEmptyCtaGoals)}
+                  </Link>
+                </div>
+              </div>
+            )}
+          </section>
+        ) : null}
 
         {/* Two-column Editorial Stream & Dreaming Margin */}
         <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_310px]">
@@ -1168,13 +1182,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                               <span className="font-medium text-foreground [overflow-wrap:anywhere]">
                                 {localizeProofLabel(item.proof.label, t)}
                               </span>
-                              {item.proof.digest ? (
-                                <span className="max-w-full rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                                  {item.proof.digest}
-                                </span>
-                              ) : null}
                             </div>
-                            {item.proof.detail ? (
+                            {item.proof.detail || item.proof.digest ? (
                               <button
                                 aria-expanded={proofOpen}
                                 className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1191,56 +1200,31 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                               </button>
                             ) : null}
                           </div>
-                          {proofOpen && item.proof.detail ? (
-                            <p className="mt-2 border-t border-border/70 pt-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                              {item.proof.detail}
-                            </p>
+                          {proofOpen &&
+                          (item.proof.detail || item.proof.digest) ? (
+                            <div className="mt-2 space-y-1.5 border-t border-border/70 pt-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                              {item.proof.detail ? (
+                                <p>{item.proof.detail}</p>
+                              ) : null}
+                              {item.proof.digest ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[11px] text-muted-foreground">
+                                    {t(m.proofDigestLabel)}
+                                  </span>
+                                  <span className="max-w-full rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                                    {item.proof.digest}
+                                  </span>
+                                </div>
+                              ) : null}
+                            </div>
                           ) : null}
                         </div>
                       ) : null}
 
-                      {/* Inline Preference Tuning Bar (Logs quiet Dreaming Clues + Snooze/Mute; Permanent Rule only on explicit promotion) */}
+                      {/* Compact Preference Tuning Bar: primary Done/Restore pill + overflow menu for tuning */}
                       <div className="mt-3.5 flex flex-col gap-2 border-t border-border/70 pt-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <FeedbackPill
-                              active={item.feedback_action === "tell_sooner"}
-                              disabled={isFeedbackPending}
-                              icon={BellIcon}
-                              label={t(m.feedbackTellSooner)}
-                              onClick={() =>
-                                void handleFeedback(item, "tell_sooner")
-                              }
-                            />
-                            <FeedbackPill
-                              active={
-                                item.feedback_action === "follow_up_later"
-                              }
-                              disabled={isFeedbackPending}
-                              icon={Clock01Icon}
-                              label={t(m.feedbackLater)}
-                              onClick={() =>
-                                void handleFeedback(item, "follow_up_later")
-                              }
-                            />
-                            <FeedbackPill
-                              active={item.feedback_action === "stay_silent"}
-                              disabled={isFeedbackPending}
-                              icon={BellOffIcon}
-                              label={t(m.feedbackSilent)}
-                              onClick={() =>
-                                void handleFeedback(item, "stay_silent")
-                              }
-                            />
-                            <FeedbackPill
-                              active={item.feedback_action === "keep_note"}
-                              disabled={isFeedbackPending}
-                              icon={Note01Icon}
-                              label={t(m.feedbackKeepNote)}
-                              onClick={() =>
-                                void handleFeedback(item, "keep_note")
-                              }
-                            />
                             <FeedbackPill
                               active={item.feedback_action === "acknowledge"}
                               disabled={isFeedbackPending}
@@ -1252,6 +1236,13 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                               }
                               onClick={() =>
                                 void handleFeedback(item, "acknowledge")
+                              }
+                            />
+                            <MomentFeedbackMenu
+                              disabled={isFeedbackPending}
+                              item={item}
+                              onSelect={(action) =>
+                                void handleFeedback(item, action)
                               }
                             />
                           </div>
@@ -1359,7 +1350,9 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                 <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
                   {t(m.momentsEmptyBody)}
                 </p>
-                {focusPriorities.length > 0 || category !== "all" ? (
+                {showEmptyQuietEdition ||
+                focusPriorities.length > 0 ||
+                category !== "all" ? (
                   <div className="flex flex-wrap gap-2 pt-1">
                     <Link
                       className={buttonClassName({
@@ -1376,7 +1369,10 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                       className={buttonClassName({
                         className: "rounded-lg",
                         size: "compact",
-                        tone: "secondary",
+                        tone:
+                          showEmptyQuietEdition && pendingNeedsYouCount === 0
+                            ? "primary"
+                            : "secondary",
                       })}
                       to={`/t/${encodeURIComponent(tenantId)}/goals`}
                     >
@@ -1542,6 +1538,57 @@ function FeedbackPill({
       <Icon icon={icon} size={12} />
       {label}
     </button>
+  );
+}
+
+function MomentFeedbackMenu({
+  disabled,
+  item,
+  onSelect,
+}: {
+  readonly disabled: boolean;
+  readonly item: PersonalMomentItem;
+  readonly onSelect: (action: PersonalMomentFeedbackAction) => void;
+}) {
+  const { t } = useTranslation();
+  const items: ActionMenuItem[] = [
+    {
+      disabled,
+      icon: <Icon icon={BellIcon} size={13} />,
+      id: `${item.key}:tell_sooner`,
+      label: t(m.feedbackTellSooner),
+      onSelect: () => onSelect("tell_sooner"),
+    },
+    {
+      disabled,
+      icon: <Icon icon={Clock01Icon} size={13} />,
+      id: `${item.key}:follow_up_later`,
+      label: t(m.feedbackLater),
+      onSelect: () => onSelect("follow_up_later"),
+    },
+    {
+      disabled,
+      icon: <Icon icon={BellOffIcon} size={13} />,
+      id: `${item.key}:stay_silent`,
+      label: t(m.feedbackSilent),
+      onSelect: () => onSelect("stay_silent"),
+    },
+    {
+      disabled,
+      icon: <Icon icon={Note01Icon} size={13} />,
+      id: `${item.key}:keep_note`,
+      label: t(m.feedbackKeepNote),
+      onSelect: () => onSelect("keep_note"),
+    },
+  ];
+  return (
+    <ActionMenu
+      buttonClassName="inline-flex size-7 items-center justify-center rounded-md border border-border bg-muted/50 text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      items={items}
+      label={t(m.dreamingSidebarTitle)}
+      placement="bottom-start"
+      trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+    />
   );
 }
 
