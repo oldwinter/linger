@@ -707,11 +707,11 @@
   `think_gears`, `micro_prefix`, `app_hints`, `pip`, `human_page_bg`).
   Prefix any flag with `-` to disable it individually (for example
   `"-pip,-think_gears"`), or set `"off"` to restore legacy pre-overhaul
-  behavior across Daemon, QuickJS runtime, and Pi
-  extension (note: `micro_prefix` reverts the Daemon's local Pi skill-index
-  cutoff from 32K (64K for managed local and BYOK models) to 16K; Agent
-  Service's server-side minimal tier — 32K general, 64K for managed local and
-  BYOK models — remains a static cross-service baseline).
+  behavior across Daemon, QuickJS runtime, and Pi extension. During Pi
+  warm-up, the Daemon can pin the skill index for contexts up to 32K
+  (64K for managed Pi models, including local and BYOK models). Disabling
+  `micro_prefix` lowers both limits to 16K. The Agent Service keeps its
+  64K minimal instruction threshold for all models.
 - Pi UI masking preserves cached prefixes until 85% of the context window
   after the compaction reserve. Use Pi's current usage for this decision and
   check the estimated post-edit history against the compaction threshold.
