@@ -126,14 +126,14 @@ type PiModelSessions struct {
 }
 
 type piModelSession struct {
-	opTemp            *localworkspace.OperationTemp
-	proc              *piProcess
-	requestedModel    string
-	model             string
-	localEngine       string
-	contextWindow     int
-	maxTokens         int
-	turns             int
+	opTemp         *localworkspace.OperationTemp
+	proc           *piProcess
+	requestedModel string
+	model          string
+	localEngine    string
+	contextWindow  int
+	maxTokens      int
+	turns          int
 	// readOnlyWarmup marks the first turn as a warm-up whose reply is cut to
 	// one token: reading the prompt is all it is for.
 	readOnlyWarmup    bool

@@ -28,6 +28,7 @@ func wireProtocolForByok(protocol string) privacy.WireProtocol {
 		return privacy.ProtocolOpenAIChat
 	}
 }
+
 // DirectPiByokTarget determines whether Pi can call creds directly without an
 // intermediate path-rewriting proxy. Standard OpenAI and Anthropic paths map
 // directly; non-standard custom endpoints (for example a custom chat path or

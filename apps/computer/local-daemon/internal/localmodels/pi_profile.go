@@ -81,19 +81,19 @@ type DirectPiModelSpec struct {
 	libraryID           string
 	kit                 *KitClient
 	runtime             runtimeObservation
-	Provider            string             `json:"provider"`
-	Model               string             `json:"model"`
-	ModelID             string             `json:"model_id,omitempty"`
-	PiModel             string             `json:"pi_model"`
-	Name                string             `json:"name"`
-	API                 string             `json:"api"`
-	BaseURL             string             `json:"base_url"`
-	ContextTokens       uint64             `json:"context_tokens"`
-	NativeContextTokens uint64             `json:"native_context_tokens,omitempty"`
-	Vision              bool               `json:"vision"`
-	Efforts             []string           `json:"efforts"`
-	DefaultEffort       string             `json:"default_effort"`
-	APIKeyFile          string             `json:"api_key_file"`
+	Provider            string   `json:"provider"`
+	Model               string   `json:"model"`
+	ModelID             string   `json:"model_id,omitempty"`
+	PiModel             string   `json:"pi_model"`
+	Name                string   `json:"name"`
+	API                 string   `json:"api"`
+	BaseURL             string   `json:"base_url"`
+	ContextTokens       uint64   `json:"context_tokens"`
+	NativeContextTokens uint64   `json:"native_context_tokens,omitempty"`
+	Vision              bool     `json:"vision"`
+	Efforts             []string `json:"efforts"`
+	DefaultEffort       string   `json:"default_effort"`
+	APIKeyFile          string   `json:"api_key_file"`
 	// APIKey carries an optional in-memory bearer key (for example from an
 	// attached loopback oMLX server) and is never serialized to public JSON.
 	APIKey          string             `json:"-"`

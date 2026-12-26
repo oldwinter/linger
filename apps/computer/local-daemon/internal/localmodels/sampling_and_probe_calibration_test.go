@@ -538,7 +538,6 @@ func TestStrictTripleMatchingAcrossProbeLookupOMLXAndTelemetryKeyPath(t *testing
 	}
 }
 
-
 func TestProbeAuthCallbackKeyPathBindingAndEmptyBaseHostTelemetryMismatch(t *testing.T) {
 	t.Parallel()
 

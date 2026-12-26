@@ -1740,6 +1740,7 @@ func canonicalExecutable(path string) (string, error) {
 	}
 	return resolved, nil
 }
+
 var (
 	// ErrRuntimeExecutableUnavailable means the entry no longer resolves to a usable executable.
 	ErrRuntimeExecutableUnavailable = errors.New("Runtime executable entry is unavailable; waiting for full Runtime discovery")

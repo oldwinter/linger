@@ -197,7 +197,10 @@ func byokReasoningEfforts(model provider.RuntimeModel, caps PiCapabilities) ([]s
 	return append([]string{"none"}, allowed...), "none"
 }
 
-// Add remembered library entries after applying the current endpoint.
+// MergeWithContext adds remembered library entries after applying the current
+// endpoint, extending Merge with the localmodels state directory, the
+// un-overlaid base environment, and whether Pi discovery ran against the
+// Daemon-managed pi-home profile.
 // diagnostics must hold Pi's own catalog, not an earlier merge. snapshot is
 // the Library's last read; until one succeeds, the remembered entries stand
 // in for it, since each was a library model. Library models are always merged
@@ -205,9 +208,6 @@ func byokReasoningEfforts(model provider.RuntimeModel, caps PiCapabilities) ([]s
 // coexist alongside any saved BYOK or subscription runtime. A Pi that reports
 // authentication_required only because its own catalog was empty is ready once
 // library models fill it.
-// MergeWithContext extends Merge with the localmodels state directory, the
-// un-overlaid base environment, and whether Pi discovery ran against the
-// Daemon-managed pi-home profile.
 //   - When managedProbe is false (Pi probed the user's personal ~/.pi/agent),
 //     it supplements active models materialized in pi-home/.pi/agent/models.json
 //     (loaded localmodels-lib-* entries with full reasoning effort metadata,

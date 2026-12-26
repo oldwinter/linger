@@ -68,11 +68,6 @@ type activePrefixWarmup struct {
 	done   chan struct{}
 }
 
-func isPolyStrataEngine(engine string) bool {
-	norm := strings.ToLower(strings.TrimSpace(engine))
-	return norm == "polystrata" || norm == "strata"
-}
-
 func (l *Library) broadcastLeaseIdleLocked() {
 	if l.leaseChanged != nil {
 		close(l.leaseChanged)

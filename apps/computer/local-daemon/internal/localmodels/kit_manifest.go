@@ -303,15 +303,15 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 	}
 
-	nat64WellKnownPrefix   = netip.MustParsePrefix("64:ff9b::/96")
-	ipv6DocPrefix          = netip.MustParsePrefix("2001:db8::/32")
-	ipv6TeredoPrefix       = netip.MustParsePrefix("2001::/32")
-	ipv6BenchmarkingPrefix = netip.MustParsePrefix("2001:2::/48")
-	ipv6OrchidV1Prefix     = netip.MustParsePrefix("2001:10::/28")
-	ipv6OrchidV2Prefix     = netip.MustParsePrefix("2001:20::/28")
-	ipv66to4Prefix         = netip.MustParsePrefix("2002::/16")
-	ipv6GlobalUnicast      = netip.MustParsePrefix("2000::/3")
-	ipv6SiteLocalPrefix    = netip.MustParsePrefix("fec0::/10")
+	nat64WellKnownPrefix             = netip.MustParsePrefix("64:ff9b::/96")
+	ipv6DocPrefix                    = netip.MustParsePrefix("2001:db8::/32")
+	ipv6TeredoPrefix                 = netip.MustParsePrefix("2001::/32")
+	ipv6BenchmarkingPrefix           = netip.MustParsePrefix("2001:2::/48")
+	ipv6OrchidV1Prefix               = netip.MustParsePrefix("2001:10::/28")
+	ipv6OrchidV2Prefix               = netip.MustParsePrefix("2001:20::/28")
+	ipv66to4Prefix                   = netip.MustParsePrefix("2002::/16")
+	ipv6GlobalUnicast                = netip.MustParsePrefix("2000::/3")
+	ipv6SiteLocalPrefix              = netip.MustParsePrefix("fec0::/10")
 	productionKitPublicKeys          = mustBuildProductionKitPublicKeys()
 	productionDesktopUpdatePublicKey = mustBuildProductionDesktopUpdatePublicKey()
 )
@@ -864,6 +864,7 @@ func isFakeIPProxyAddr(addr netip.Addr) bool {
 	ip := addr.Unmap()
 	return ip.Is4() && tunFakeIPv4Prefix.Contains(ip)
 }
+
 // ValidateKitManifestCompatibility checks a verified Schema v2 manifest against
 // this Linger release's CLI, schema, HTTP, catalog, and target
 // compatibility gates, returning the target's kit metadata on success.

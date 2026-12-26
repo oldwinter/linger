@@ -923,26 +923,6 @@ func (rec diskModelRecord) resolvePrimaryEndpointAuth() (baseURL, apiKeyFile str
 	return bindings[0].baseURL, bindings[0].apiKeyFile
 }
 
-// resolveAuthBindingForEndpoint returns the same-layer atomic binding matching
-// BOTH targetBaseURL and exact model ID or registered alias on that layer.
-func (rec diskModelRecord) resolveAuthBindingForEndpoint(targetBaseURL, targetModel string) (endpointKeyBinding, bool) {
-	trimmedModel := strings.TrimSpace(targetModel)
-	if trimmedModel == "" {
-		return endpointKeyBinding{}, false
-	}
-	for _, binding := range rec.resolveEndpointKeyBindings() {
-		if !sameEndpointRoot(binding.baseURL, targetBaseURL) {
-			continue
-		}
-		for _, alias := range binding.aliases {
-			if alias == trimmedModel {
-				return binding, true
-			}
-		}
-	}
-	return endpointKeyBinding{}, false
-}
-
 // toDirectPiSpec extracts a DirectPiModelSpec from a persisted pi_spec (when
 // emitted by newer simplex-localmodels kits) or synthesizes one from the record
 // fields and deploy_dir/api-key for kits <= 0.1.0.dev103. Non-loopback

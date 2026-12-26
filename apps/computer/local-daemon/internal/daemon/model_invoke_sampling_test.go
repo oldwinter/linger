@@ -27,11 +27,11 @@ func (f *fakeLocalModelPiSpecProvider) Act(context.Context, localmodels.Action, 
 func (f *fakeLocalModelPiSpecProvider) Refresh(context.Context) wire.LocalModelsSnapshot {
 	return wire.LocalModelsSnapshot{Available: true}
 }
-func (f *fakeLocalModelPiSpecProvider) EnsureLoaded(context.Context, string) error { return nil }
+func (f *fakeLocalModelPiSpecProvider) EnsureLoaded(context.Context, string) error   { return nil }
 func (f *fakeLocalModelPiSpecProvider) IsLoadedHealthy(context.Context, string) bool { return true }
-func (f *fakeLocalModelPiSpecProvider) WillLoad(string) bool                        { return false }
-func (f *fakeLocalModelPiSpecProvider) IsStandbyModel(string) bool                  { return false }
-func (f *fakeLocalModelPiSpecProvider) AcquireUse(string) func()                    { return func() {} }
+func (f *fakeLocalModelPiSpecProvider) WillLoad(string) bool                         { return false }
+func (f *fakeLocalModelPiSpecProvider) IsStandbyModel(string) bool                   { return false }
+func (f *fakeLocalModelPiSpecProvider) AcquireUse(string) func()                     { return func() {} }
 func (f *fakeLocalModelPiSpecProvider) ResolvePiModel(piModel string) localmodels.PiModelBinding {
 	if spec, ok := f.specs[localmodels.NormalizeLocalPiModel(piModel)]; ok {
 		return localmodels.PiModelBinding{Directory: f.piDir, PiCapabilities: spec.PiCapabilities()}

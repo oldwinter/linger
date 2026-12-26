@@ -384,13 +384,13 @@ func New(options Options) *Library {
 		warmupOMLXPrefix:          options.WarmupOMLXPrefix,
 		beforeModelTeardown:       options.BeforeModelTeardown,
 		onPrefixWarmupInvalidated: options.OnPrefixWarmupInvalidated,
-		idleUnloadTTL:            idleUnloadTTL,
-		idleSweepInterval:        idleSweepInterval,
-		hostTotalMemoryBytes:     options.HostTotalMemoryBytes,
-		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
-		managedPiRoots:           options.ManagedPiRoots,
-		withPiSettingsSync:       options.WithPiSettingsSync,
-		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeAttempts: make(map[string]probeTarget),
+		idleUnloadTTL:             idleUnloadTTL,
+		idleSweepInterval:         idleSweepInterval,
+		hostTotalMemoryBytes:      options.HostTotalMemoryBytes,
+		hostMetalWorkingSetBytes:  options.HostMetalWorkingSetBytes,
+		managedPiRoots:            options.ManagedPiRoots,
+		withPiSettingsSync:        options.WithPiSettingsSync,
+		now:                       nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeAttempts: make(map[string]probeTarget),
 		prefixWarmups: make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
@@ -699,16 +699,6 @@ func (l *Library) leavePreLaunch() {
 		l.preLaunchZero = nil
 	}
 	l.mu.Unlock()
-}
-
-func (l *Library) reserveLaunch(gen uint64) *wire.LocalModelActionRefusal {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if refusal := l.launchRefusalLocked(gen); refusal != nil {
-		return refusal
-	}
-	l.wg.Add(2)
-	return nil
 }
 
 // beginStopAll cancels any in-flight startup restore and fences all in-flight
@@ -1620,7 +1610,9 @@ func (l *Library) finishRefreshLocked(
 				if err != nil {
 					return l.commit(unavailable(CodeToolFailed, "Kit chat binding is unavailable", l.now()), readAfterSettle, startedJobs)
 				}
-				rawSpecs = append(kitSpecs, backendSpecs...)
+				rawSpecs = make([]DirectPiModelSpec, 0, len(kitSpecs)+len(backendSpecs))
+				rawSpecs = append(rawSpecs, kitSpecs...)
+				rawSpecs = append(rawSpecs, backendSpecs...)
 			}
 		}
 		l.mu.Lock()
@@ -4019,12 +4011,6 @@ func (l *Library) launchJobWithOptions(
 		})
 	})
 	return true
-}
-
-func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pendingAnswer, refreshOnRefusal bool, gen uint64) {
-	l.launchJobWithOptions(launchCtx, action, answer, gen, jobLaunchOptions{
-		refreshOnRefusal: refreshOnRefusal,
-	})
 }
 
 type jobTailResult struct {

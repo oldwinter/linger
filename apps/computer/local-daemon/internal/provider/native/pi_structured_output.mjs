@@ -1,5 +1,21 @@
 import { readFileSync } from "node:fs";
 
+const rawConfig = JSON.parse(
+  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
+);
+const isPlainObject =
+  rawConfig !== null &&
+  typeof rawConfig === "object" &&
+  !Array.isArray(rawConfig);
+const isEnvelope =
+  isPlainObject &&
+  (Object.keys(rawConfig).length === 0 ||
+    "schema" in rawConfig ||
+    "messages" in rawConfig ||
+    "reasoning_budget_tokens" in rawConfig ||
+    "temperature" in rawConfig ||
+    "max_tokens" in rawConfig ||
+    "disable_thinking" in rawConfig);
 const {
   schema,
   messages,
@@ -7,9 +23,7 @@ const {
   temperature,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
-} = JSON.parse(
-  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
-);
+} = isEnvelope ? rawConfig : { schema: rawConfig };
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 

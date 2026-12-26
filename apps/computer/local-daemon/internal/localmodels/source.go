@@ -121,6 +121,7 @@ func IsSupportedSubscriptionRuntime(runtimeName string) bool {
 func isSupportedModelSourceMode(mode string) bool {
 	return slices.Contains([]string{"local", "subscription", "byok"}, mode)
 }
+
 // ReadOverlay reads the persisted model-source.json from stateDir, returning
 // nil when absent or invalid so callers preserve existing behavior. Only
 // PI_CODING_AGENT_DIR is loaded into Environment; legacy CODEX_HOME and

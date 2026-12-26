@@ -1400,7 +1400,6 @@ export const TOOL_CALLING_REGRESSION_CASES = [
         turnIndex: 0,
         provider: "omlx-server",
         model: "Qwen3.5-9B-oQ4e",
-        strataPinActive: false,
         inputTokens: 600,
         cacheReadTokens: 3400,
         cacheWriteTokens: 0,
