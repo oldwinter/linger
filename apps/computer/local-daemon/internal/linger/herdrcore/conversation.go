@@ -6,16 +6,14 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/osprobe"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
 )
 
 // Conversation is a bounded display projection. Native records, instructions,
@@ -146,8 +144,11 @@ func ReadConversation(ctx context.Context, home string, term Terminal) *Conversa
 // ReportsCodingAssistant gives relay clients the launch/foreground hint
 // without exposing the command line or session ID.
 func ReportsCodingAssistant(term Terminal) bool {
-	agent, _ := terminalAgent(term)
-	return agent == "claude" || agent == "codex" || agent == "pi"
+	if agent, _ := terminalAgent(term); agent == "claude" || agent == "codex" || agent == "pi" {
+		return true
+	}
+	agent, _ := transcript.DetectAgent(TerminalContextFromTerminal(term), nil)
+	return agent != ""
 }
 
 func terminalAgent(term Terminal) (string, string) {
@@ -282,33 +283,11 @@ func uniqueSessionFile(root *os.Root, project, suffix string) string {
 }
 
 // The Codex CLI keeps its JSONL writer open. Match exactly one file held by
-// the foreground PID instead of guessing from timestamps or scanning history.
+// the foreground PID via zero-fork OS probing (no lsof/ps/pgrep subprocesses).
 func openRollout(ctx context.Context, dir string, pid int32) string {
-	var paths []string
-	pidText := strconv.Itoa(int(pid))
-	switch runtime.GOOS {
-	case "darwin":
-		cmd := exec.Command("/usr/sbin/lsof", "-nP", "-p", pidText, "-F0n")
-		var output bytes.Buffer
-		cmd.Stdout = &output
-		if process.Run(ctx, cmd, 250*time.Millisecond) != nil {
-			return ""
-		}
-		paths = lsofPaths(output.String())
-	case "linux":
-		fdDir := filepath.Join("/proc", pidText, "fd")
-		files, err := os.ReadDir(fdDir)
-		if err != nil || len(files) > 4096 {
-			return ""
-		}
-		for _, file := range files {
-			if ctx.Err() != nil {
-				return ""
-			}
-			if name, err := os.Readlink(filepath.Join(fdDir, file.Name())); err == nil {
-				paths = append(paths, name)
-			}
-		}
+	paths, err := osprobe.OpenFilePaths(ctx, pid)
+	if err != nil || len(paths) == 0 {
+		return ""
 	}
 	match := ""
 	for _, path := range paths {
@@ -325,14 +304,4 @@ func openRollout(ctx context.Context, dir string, pid int32) string {
 		match = name
 	}
 	return match
-}
-
-func lsofPaths(output string) []string {
-	var paths []string
-	for field := range strings.SplitSeq(output, "\x00") {
-		if name, ok := strings.CutPrefix(field, "n/"); ok {
-			paths = append(paths, "/"+name)
-		}
-	}
-	return paths
 }

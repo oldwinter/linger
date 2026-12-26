@@ -377,6 +377,7 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 		UseGPU:            request.UseGpu,
 		KeepLoadedSeconds: request.KeepLoadedSeconds,
 		AudioWavBase64:    request.AudioWavBase64,
+		IsFinal:           request.IsFinal,
 	}
 	var result localmodels.SpeechTranscribeResult
 	if useAudioProvider {
@@ -413,6 +414,10 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 		EffectiveDevice: result.EffectiveDevice,
 		FallbackReason:  result.FallbackReason,
 		Segments:        result.Segments,
+	}
+	// A legacy Agent has a strict envelope decoder and never sends is_final.
+	if request.IsFinal != nil && !*request.IsFinal && result.LoopDetected {
+		frame.LoopDetected = &result.LoopDetected
 	}
 	payload, err := json.Marshal(frame)
 	if err != nil {

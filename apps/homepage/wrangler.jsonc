@@ -1,0 +1,29 @@
+{
+  // Cloudflare Workers + Static Assets configuration for https://lingerx.oldwinter.top
+  // Compatible with `wrangler deploy` and Cloudflare `cf deploy` / `cf migrate`.
+  "name": "lingerx-homepage",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+  },
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.sh", "**/*.ps1"],
+      "fallthrough": true,
+    },
+  ],
+  "routes": [
+    {
+      "pattern": "lingerx.oldwinter.top",
+      "custom_domain": true,
+    },
+  ],
+  "observability": {
+    "enabled": true,
+  },
+}

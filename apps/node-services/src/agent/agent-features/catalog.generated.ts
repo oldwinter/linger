@@ -7,9 +7,11 @@ import * as flashback from "./flashback/feature.js";
 import * as inboxSource from "./inbox-source/feature.js";
 import * as notificationContext from "./notification-context/feature.js";
 import * as proactive from "./proactive/feature.js";
+import * as rearviewLingerx from "./rearview-lingerx/feature.js";
 import * as replyRhythm from "./reply-rhythm/feature.js";
 import * as roomReplyGuard from "./room-reply-guard/feature.js";
 import * as runStatus from "./run-status/feature.js";
+import * as soulGrowthLingerx from "./soul-growth-lingerx/feature.js";
 import * as taskInput from "./task-input/feature.js";
 import * as taskProgress from "./task-progress/feature.js";
 import * as toolApproval from "./tool-approval/feature.js";
@@ -31,9 +33,11 @@ export const AGENT_FEATURE_MODULES = {
   "inbox-source": inboxSource,
   "notification-context": notificationContext,
   proactive: proactive,
+  "rearview-lingerx": rearviewLingerx,
   "reply-rhythm": replyRhythm,
   "room-reply-guard": roomReplyGuard,
   "run-status": runStatus,
+  "soul-growth-lingerx": soulGrowthLingerx,
   "task-input": taskInput,
   "task-progress": taskProgress,
   "tool-approval": toolApproval,

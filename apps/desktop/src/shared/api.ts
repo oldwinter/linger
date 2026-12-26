@@ -28,6 +28,7 @@ import {
   OPEN_KITCHEN_IPC,
   type DesktopOpenKitchenApi,
 } from "./open-kitchen-api.js";
+import { WATCH_PIP_IPC, type DesktopWatchPipApi } from "./watch-pip-api.js";
 import {
   RESOURCE_MANAGER_IPC,
   type DesktopResourcesApi,
@@ -51,6 +52,7 @@ import {
 import { type DesktopGatewayModeApi } from "./gateway-mode-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
+export type * from "./watch-pip-api.js";
 export type * from "./resource-manager-api.js";
 export type * from "./assistant-workspaces-api.js";
 export type * from "./storage-manager-api.js";
@@ -141,6 +143,8 @@ import {
   type DesktopDockVisibilityApi,
 } from "./dock-visibility-api.js";
 export * from "./dock-visibility-api.js";
+import { HAPTICS_IPC, type DesktopHapticsApi } from "./haptics-api.js";
+export * from "./haptics-api.js";
 import {
   POWER_AWAKE_IPC,
   type DesktopPowerAwakeApi,
@@ -599,13 +603,30 @@ export type LocalImagePreview =
   | { readonly ok: true; readonly dataUrl: string }
   | { readonly ok: false };
 
-// Reported after each navigation of a view. The page learns the address,
-// which may carry a site's tokens, but never the view's content.
+export type PreviewLoadErrorKind =
+  | "network"
+  | "dns"
+  | "certificate"
+  | "timeout"
+  | "unknown";
+
+export interface PreviewLoadError {
+  readonly code: number;
+  readonly description: string;
+  readonly kind: PreviewLoadErrorKind;
+  readonly url: string;
+}
+
+// Reported after each navigation, loading state change, or main-frame load
+// failure of a view. The page learns the address, loading flag, and error
+// classification, never the view's content.
 export interface PreviewViewState {
   readonly zoomFactor?: number;
   readonly url: string;
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
+  readonly loading?: boolean;
+  readonly error?: PreviewLoadError | null;
 }
 
 export type PreviewCommand = "back" | "forward" | "reload";
@@ -1125,6 +1146,7 @@ export interface LingerDesktopApi {
   readonly atlasVideos?: DesktopAtlasVideosApi;
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
+  readonly watchPip?: DesktopWatchPipApi;
   readonly resources?: DesktopResourcesApi;
   readonly storageManager?: DesktopStorageManagerApi;
   readonly assistantWorkspaces?: DesktopAssistantWorkspacesApi;
@@ -1133,9 +1155,12 @@ export interface LingerDesktopApi {
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly rearview?: import("./rearview-lingerx.js").DesktopRearviewApi;
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
+  readonly haptics?: DesktopHapticsApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
+  readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1292,11 +1317,13 @@ export interface DesktopCompanionSettings {
   readonly vaultId?: string;
   readonly updatedAt?: string;
   readonly degradedReason?: string;
+  readonly manualVirtualNetHosts?: readonly string[];
 }
 
 export interface DesktopCompanionSettingsPatch {
   readonly companionEndpoint?: string | null;
   readonly companionAutoSync?: boolean;
+  readonly manualVirtualNetHosts?: readonly string[] | string | null;
 }
 
 export interface DesktopCompanionApi {
@@ -1569,6 +1596,7 @@ export const IPC = {
   deepLinkConsumePending: "deep-link.consume-pending",
   deepLinkEvent: "deep-link.event",
   ...OPEN_KITCHEN_IPC,
+  ...WATCH_PIP_IPC,
   credentialVaultStatus: "credential-vault.status",
   credentialVaultList: "credential-vault.list",
   credentialVaultSave: "credential-vault.save",
@@ -1583,6 +1611,7 @@ export const IPC = {
   ...LOCAL_MODELS_UX_IPC,
   ...DEVELOPER_MODE_IPC,
   ...DOCK_VISIBILITY_IPC,
+  ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",

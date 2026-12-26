@@ -19,6 +19,8 @@ import {
   WrappedExportError,
   renderFlutedWallpaperDataURL,
 } from "./wrapped-shaders";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
+import { getLoadedTranslation, isLanguage } from "@/i18n/language";
 
 export { WrappedExportError } from "./wrapped-shaders";
 
@@ -34,7 +36,9 @@ export interface SummaryExportLabels {
   readonly peakHourLabel: string;
   readonly peakDayLabel: string;
   readonly topAgentEyebrow: string;
+  readonly topAgentName?: string;
   readonly topRoomShort: string;
+  readonly topRoomTitle?: string;
   readonly activeDaysLabel: string;
   readonly localPurityLabel: string;
   readonly streakLabel: string;
@@ -352,7 +356,13 @@ export async function exportSummarySnapshot({
   );
 
   // Mid-left Top Agent & Highlight Thread
-  const topAgentName = summary.crew.topAgents[0]?.name ?? "—";
+  const translation = isLanguage(labels.locale)
+    ? getLoadedTranslation(labels.locale)
+    : undefined;
+  const localizeName = (name: string): string =>
+    translation ? agentDisplayName(name, translation.t) : name;
+  const topAgentName =
+    labels.topAgentName ?? localizeName(summary.crew.topAgents[0]?.name ?? "—");
   ctx.fillStyle = "#7A7C84";
   ctx.font = "600 20px ui-monospace, SFMono-Regular, monospace";
   ctx.fillText(labels.topAgentEyebrow, 48, rowH * 3 - 156);
@@ -368,7 +378,7 @@ export async function exportSummarySnapshot({
   if (summary.crew.highlightRoom) {
     const roomTitle = privacy
       ? labels.redactedRoom
-      : summary.crew.highlightRoom.title;
+      : (labels.topRoomTitle ?? localizeName(summary.crew.highlightRoom.title));
     ctx.fillStyle = "#8E9098";
     ctx.font =
       '400 22px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
@@ -412,7 +422,10 @@ export async function exportSummarySnapshot({
     ctx,
     colW * 3 + 40,
     rowH * 4 - 80,
-    redactText(String(summary.rhythm.afterHoursAutonomyCount), privacy),
+    redactText(
+      summary.rhythm.afterHoursAutonomyCount.toLocaleString(),
+      privacy,
+    ),
     labels.nightWatchLabel,
     colW - 80,
   );

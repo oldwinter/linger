@@ -1,0 +1,13 @@
+{
+  "stopRetryLingerx": {
+    "retryStop": "重试停止",
+    "retryStopAria": "重试停止 {name} 的任务",
+    "stop": "停止",
+    "stopNotDelivered": "尚未收到停止确认，可以重试停止",
+    "stopTimedOut": "超过 8 秒还没收到停止确认，可以重试停止",
+    "stopped": "已停止",
+    "stoppedAnnouncement": "已停止 {name} 的任务。",
+    "stopping": "正在停止…",
+    "stoppingAnnouncement": "正在停止 {name} 的任务…"
+  }
+}

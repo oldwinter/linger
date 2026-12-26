@@ -1254,8 +1254,9 @@ func (m *ModelSource) SupportsByokReasoningEffortControl(piModel string, nativeS
 
 // SupportsByokThinkingDisable reports whether the saved BYOK credentials for
 // piModel (or the active BYOK model when piModel is empty) target a probed
-// llama.cpp-compatible openai-chat endpoint whose thinking mode can be disabled
-// explicitly via reasoning_effort="none" or Qwen chat-template kwargs.
+// llama.cpp-compatible openai-chat endpoint or a private openai-chat gateway
+// that explicitly lists "none" in SupportedEfforts, so thinking mode can be
+// disabled explicitly via reasoning_effort="none" or Qwen chat-template kwargs.
 func (m *ModelSource) SupportsByokThinkingDisable(piModel string) bool {
 	creds := m.byokChatCredentials(piModel)
 	if creds == nil || !byokAllowsEffort(creds.SupportedEfforts, "none") {
@@ -1264,16 +1265,31 @@ func (m *ModelSource) SupportsByokThinkingDisable(piModel string) bool {
 	switch creds.ThinkingControl {
 	case piThinkingControlReasoningEffortNone, piThinkingControlQwenChatTemplate:
 		return true
+	case piThinkingControlNone:
+		if !slices.Contains(creds.SupportedEfforts, "none") {
+			return false
+		}
+		_, private, err := ValidateByokURL(creds.BaseURL)
+		return err == nil && private
 	default:
 		return false
 	}
+}
+
+func (m *ModelSource) activeLoadedPresetsSnapshot() map[string]*ModelPreset {
+	if m == nil || m.library == nil {
+		return nil
+	}
+	return m.library.activeLoadedPresetsSnapshot()
 }
 
 func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceStatus, error)) (wire.ModelSourceStatus, error) {
 	m.settingsSyncMu.Lock()
 	defer func() {
 		if m.settingsSyncMissed.Swap(false) && m.library != nil {
-			_, _, _ = SyncLocalPiProfileWithUserHome(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "")
+			if _, _, err := syncLocalPiProfileWithActivePresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), m.library.Specs(), "", m.activeLoadedPresetsSnapshot()); err != nil {
+				slog.Warn("local_models.deferred_pi_profile_sync_failed", "error", err)
+			}
 		}
 		m.settingsSyncMu.Unlock()
 	}()
@@ -1545,7 +1561,7 @@ func (m *ModelSource) applySubscriptionLocked(ctx context.Context, runtimeName s
 		if m.library != nil {
 			remainingSpecs = m.library.Specs()
 		}
-		_, _, _ = syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false)
+		_, _, _ = syncLocalPiProfileInternalWithPresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), remainingSpecs, "", false, true, m.activeLoadedPresetsSnapshot())
 		creds, _ := LoadByokCredentials(m.stateDir)
 		return wire.ModelSourceStatus{
 			Mode:    "subscription",
@@ -1778,7 +1794,7 @@ func (m *ModelSource) applyLocalLocked(ctx context.Context, localModelID string,
 			_, _, _ = SyncByokProviderOnly(m.stateDir, *creds, piBaseURL, piAPI)
 		}
 	}
-	piDir, activePiModel, err := syncLocalPiProfileWithOptions(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false)
+	piDir, activePiModel, err := syncLocalPiProfileInternalWithPresets(m.stateDir, localworkspace.EnvLookup(m.environment, "HOME"), specs, preferredPiModel, false, true, m.activeLoadedPresetsSnapshot())
 	if err != nil {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:      CodeToolFailed,

@@ -744,11 +744,14 @@ func antigravityConfigOption(options []acpConfigOption, id string) *acpConfigOpt
 }
 
 func antigravityConfigOptionValues(options []acpConfigOption, id string) []string {
-	opt := antigravityConfigOption(options, id)
-	if opt == nil || len(opt.Options) == 0 {
+	return antigravityConfigOption(options, id).offeredValues()
+}
+
+func (o *acpConfigOption) offeredValues() []string {
+	if o == nil || len(o.Options) == 0 {
 		return nil
 	}
-	choices := opt.flattenedChoices()
+	choices := o.flattenedChoices()
 	values := make([]string, 0, len(choices)+1)
 	for _, entry := range choices {
 		val := strings.TrimSpace(entry.Value)
@@ -756,18 +759,16 @@ func antigravityConfigOptionValues(options []acpConfigOption, id string) []strin
 			values = append(values, val)
 		}
 	}
-	if cur := strings.TrimSpace(opt.CurrentValue); cur != "" && !slices.Contains(values, cur) {
+	if cur := strings.TrimSpace(o.CurrentValue); cur != "" && !slices.Contains(values, cur) {
 		values = append(values, cur)
 	}
 	return values
 }
 
-// antigravitySessionOfferedOptions extracts the live offered model families,
-// available family-effort model IDs, and thinking levels advertised by an ACP
-// session response. Empty lists mean the server did not enumerate options.
-func antigravitySessionOfferedOptions(session acpSession) (models, pairs, efforts []string) {
+// antigravitySessionModels extracts the live model families and family-effort
+// pairs. Empty lists mean the server did not enumerate options.
+func antigravitySessionModels(session acpSession) (models, pairs []string) {
 	models = antigravityConfigOptionValues(session.ConfigOptions, "model")
-	efforts = antigravityConfigOptionValues(session.ConfigOptions, "thought_level")
 	if session.Models != nil && len(session.Models.AvailableModels) > 0 {
 		pairs = make([]string, 0, len(session.Models.AvailableModels)+1)
 		for _, m := range session.Models.AvailableModels {
@@ -780,7 +781,7 @@ func antigravitySessionOfferedOptions(session acpSession) (models, pairs, effort
 			pairs = append(pairs, cur)
 		}
 	}
-	return models, pairs, efforts
+	return models, pairs
 }
 
 // antigravitySessionOffersModel reports whether model is permitted against the

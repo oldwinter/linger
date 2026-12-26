@@ -1,6 +1,12 @@
 import type { KeyboardEvent } from "react";
 
 import { isImeComposition } from "@/lib/ime";
+import {
+  DEFAULT_SEND_SHORTCUT_MODE,
+  hasOpenForegroundModal,
+  resolveComposerEnterAction,
+  type SendShortcutMode,
+} from "./composer-writing-ux-lingerx/send-shortcut-preference";
 import type { ComposerSlashCommand } from "./message-composer-references";
 import type { ComposerDraft } from "./use-composer-draft";
 import type { ComposerHistory } from "./use-composer-history";
@@ -19,9 +25,11 @@ export interface ComposerKeyDownInput {
   draft: ComposerDraft;
   history: ComposerHistory;
   insertion: ComposerReferenceInsertion;
+  onOpenFocusSheet?: () => void;
   onSelectSlashCommand?: (command: ComposerSlashCommand) => void;
   picker: ComposerPicker;
   quoteReply: ComposerQuoteReply;
+  sendShortcutMode?: SendShortcutMode;
   sending: ComposerSend;
 }
 
@@ -36,6 +44,7 @@ export function useComposerKeyDown({
   draft: { isComposing },
   history: { step },
   insertion: { insertAtPickerItem, insertSkill },
+  onOpenFocusSheet,
   onSelectSlashCommand,
   picker: {
     activeMentionIndex,
@@ -45,6 +54,7 @@ export function useComposerKeyDown({
     closePicker,
     mentionQuery,
     mentionTab,
+    rearviewMentions,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,
@@ -52,12 +62,28 @@ export function useComposerKeyDown({
     slashPickerOpen,
   },
   quoteReply: { dismissQuoteReply, stagedQuoteReply },
+  sendShortcutMode = DEFAULT_SEND_SHORTCUT_MODE,
   sending: { send },
 }: ComposerKeyDownInput) {
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     // Defer Enter, picker navigation, and history while an IME owns the key,
     // including Safari's post-compositionend key code 229.
     if (isComposing.current || isImeComposition(event)) {
+      return;
+    }
+
+    if (
+      onOpenFocusSheet &&
+      (event.metaKey || event.ctrlKey) &&
+      event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "e"
+    ) {
+      if (!hasOpenForegroundModal()) {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenFocusSheet();
+      }
       return;
     }
 
@@ -175,20 +201,24 @@ export function useComposerKeyDown({
       return;
     }
 
-    if (event.key !== "Enter") {
-      return;
-    }
-    if (event.shiftKey) {
-      return;
-    }
-    // While an Agent is working, Cmd+Enter or Ctrl+Enter queues the message
-    // behind the active run; plain Enter steers immediately (the default).
-    if (agentWorking && (event.metaKey || event.ctrlKey) && !event.altKey) {
+    const enterAction = resolveComposerEnterAction(
+      event,
+      sendShortcutMode,
+      agentWorking,
+    );
+    // The open trail picker owns send shortcuts even without a selectable row.
+    if (rearviewMentions && enterAction !== "ignore") {
       event.preventDefault();
-      void send("queue");
+      return;
+    }
+    if (enterAction === "ignore") {
       return;
     }
     event.preventDefault();
+    if (enterAction === "queue") {
+      void send("queue");
+      return;
+    }
     void send();
   }
 

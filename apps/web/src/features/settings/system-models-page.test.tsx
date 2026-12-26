@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { resolveTieredPresetPlan } from "@linger/service-kit/local-model-sampling";
 import {
   fireEvent,
   render,
@@ -26,6 +27,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { TOKEN_SAVING_BACKGROUND_WORKLOADS } from "./system-model-routes-queries";
 import { SystemModelsPage } from "./system-models-page";
+import { RUNTIME_DEFAULT_SENTINEL } from "./system-models-shared";
+import { isTokenSavingPresetActive } from "./token-saving-preset-card";
 
 const computersFixture: TeamHubLocalComputerPage = {
   items: [
@@ -374,6 +377,169 @@ describe("SystemModelsPage", () => {
     resetLanguageForTest();
   });
 
+  it("only marks a token-saving preset active when every route matches its target and plan", () => {
+    const target = {
+      computerId: "comp_pi",
+      model: "localmodels/nanbeige4.3-3b",
+      runtimeType: "pi" as const,
+    };
+    const smartPlan = resolveTieredPresetPlan({
+      isLocalModel: true,
+      modelId: target.model,
+      modelLabel: "Nanbeige4.3 3B",
+      strategy: "smart_tiered",
+    });
+    const routesForPlan = (
+      plan: typeof smartPlan,
+      model = target.model,
+      computerId = target.computerId,
+    ): TeamHubSystemModelRouteItem[] =>
+      TOKEN_SAVING_BACKGROUND_WORKLOADS.map((workload_kind) => {
+        const routed = plan.routedWorkloads.includes(workload_kind);
+        return routed
+          ? {
+              configured: {
+                computer_id: computerId,
+                local_runtime_type: "pi",
+                runtime_model: model,
+              },
+              effective: {
+                computer_id: computerId,
+                local_runtime_type: "pi",
+                runtime_model: model,
+                source: "custom",
+              },
+              mode: "custom",
+              workload_kind,
+            }
+          : {
+              mode: "follow_another_me",
+              workload_kind,
+            };
+      });
+
+    const unrelatedCloudRoutes = routesForPlan(
+      resolveTieredPresetPlan({
+        isLocalModel: false,
+        modelId: "gemini-helium",
+        strategy: "all_local",
+      }),
+      "gemini-helium",
+      "comp_cloud",
+    );
+    expect(
+      isTokenSavingPresetActive(
+        unrelatedCloudRoutes,
+        target,
+        target.model,
+        smartPlan,
+      ),
+    ).toBe(false);
+
+    expect(
+      isTokenSavingPresetActive(
+        routesForPlan(smartPlan),
+        target,
+        target.model,
+        smartPlan,
+      ),
+    ).toBe(true);
+
+    const allLocalPlan = resolveTieredPresetPlan({
+      isLocalModel: true,
+      modelId: target.model,
+      modelLabel: "Nanbeige4.3 3B",
+      strategy: "all_local",
+    });
+    expect(
+      isTokenSavingPresetActive(
+        routesForPlan(allLocalPlan),
+        target,
+        target.model,
+        allLocalPlan,
+      ),
+    ).toBe(true);
+    const runtimeDefaultRoutes = routesForPlan(allLocalPlan).map((item) =>
+      item.mode === "custom" && item.configured && item.effective
+        ? {
+            ...item,
+            configured: {
+              computer_id: item.configured.computer_id,
+              local_runtime_type: item.configured.local_runtime_type,
+              runtime_model: undefined,
+            },
+            effective: {
+              computer_id: item.effective.computer_id,
+              computer_name: item.effective.computer_name,
+              local_runtime_type: item.effective.local_runtime_type,
+              runtime_model: undefined,
+              source: item.effective.source,
+            },
+          }
+        : item,
+    );
+    expect(
+      isTokenSavingPresetActive(
+        runtimeDefaultRoutes,
+        { ...target, model: RUNTIME_DEFAULT_SENTINEL },
+        target.model,
+        allLocalPlan,
+      ),
+    ).toBe(true);
+    expect(
+      isTokenSavingPresetActive(
+        routesForPlan(allLocalPlan),
+        { ...target, model: "other-model" },
+        "other-model",
+        allLocalPlan,
+      ),
+    ).toBe(false);
+  });
+
+  it("includes each workload name in custom route save and reset button labels", async () => {
+    const routes = allTenRoutesFixture();
+    const customRoutes: TeamHubSystemModelRouteList = {
+      ...routes,
+      items: routes.items.map((item) => ({
+        ...item,
+        configured: {
+          computer_id: "comp_studio",
+          local_runtime_type: "antigravity",
+          runtime_model: "gemini-4-neon",
+        },
+        effective: {
+          computer_id: "comp_studio",
+          computer_name: "Mac Studio",
+          local_runtime_type: "antigravity",
+          runtime_model: "gemini-4-neon",
+          source: "custom",
+        },
+        mode: "custom",
+      })),
+    };
+    renderSystemModelsPage(undefined, { routes: customRoutes });
+
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    for (const card of workloadsRegion.querySelectorAll(
+      "article[data-workload-kind]",
+    )) {
+      const workload = card.querySelector("h3")?.textContent;
+      expect(workload).toBeTruthy();
+      expect(
+        within(card as HTMLElement).getByRole("button", {
+          name: `Save route for ${workload}`,
+        }),
+      ).toBeVisible();
+      expect(
+        within(card as HTMLElement).getByRole("button", {
+          name: `Restore ${workload} to Follow Another Me`,
+        }),
+      ).toBeVisible();
+    }
+  });
+
   it("lists all six system workloads, displays Another Me default and fallback state, and saves a custom Wiki route", async () => {
     const putSpy = vi.fn(
       (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
@@ -491,7 +657,9 @@ describe("SystemModelsPage", () => {
     await selectOption("Model for Wiki compiler", "GPT-5.4");
     await selectOption("Thinking effort for Wiki compiler", "Medium");
 
-    fireEvent.click(within(wikiCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(wikiCard).getByRole("button", { name: /Save route for/ }),
+    );
 
     expect(
       await within(wikiCard).findByText("Saved route for Wiki compiler."),
@@ -512,7 +680,9 @@ describe("SystemModelsPage", () => {
 
     // Reset back to Follow Another Me: redundant badge, Active target, and accent tint disappear.
     fireEvent.click(
-      within(wikiCard).getByRole("button", { name: "Follow Another Me" }),
+      within(wikiCard).getByRole("button", {
+        name: /Restore .*Follow Another Me/,
+      }),
     );
     await vi.waitFor(() =>
       expect(putSpy).toHaveBeenLastCalledWith("wiki", {
@@ -588,7 +758,9 @@ describe("SystemModelsPage", () => {
     // Card must roll back to confirmed server state instead of wedging.
     expect(modeSelect).toHaveValue("custom");
     expect(
-      within(profileCard).getByRole("button", { name: "Follow Another Me" }),
+      within(profileCard).getByRole("button", {
+        name: /Restore .*Follow Another Me/,
+      }),
     ).toBeEnabled();
     expect(
       within(profileCard).getByRole("combobox", {
@@ -932,7 +1104,7 @@ describe("SystemModelsPage", () => {
         ],
       }),
     );
-    expect(within(presetCard).getByText("6/9 routed")).toBeVisible();
+    expect(within(presetCard).getByText("Preset active")).toBeVisible();
     expect(resetBtn).toBeEnabled();
 
     // Switch strategy to All Local (all 9 tasks) and apply -> all 9 routed.
@@ -952,6 +1124,7 @@ describe("SystemModelsPage", () => {
     // Switch to a low-cost cloud model (Codex + GPT-5.4 Mini), simulate error first, then succeed.
     await selectOption("Runtime for token-saving preset", "Codex");
     await selectOption("Target model for token-saving preset", "GPT-5.4 Mini");
+    expect(within(presetCard).queryByText("Preset active")).toBeNull();
     failNextPreset = true;
     fireEvent.click(
       within(presetCard).getByTestId("apply-token-saving-preset-btn"),
@@ -968,6 +1141,7 @@ describe("SystemModelsPage", () => {
         /Routed 9 background workloads to Mac Studio · Codex · gpt-5\.4-mini\./u,
       ),
     ).toBeVisible();
+    expect(within(presetCard).getByText("Preset active")).toBeVisible();
 
     // Reset back to Follow Another Me in one click (explicitly scoped to the 9 background workloads).
     fireEvent.click(resetBtn);
@@ -1059,7 +1233,9 @@ describe("SystemModelsPage", () => {
       "Routing mode for Future Quantum Workload",
       "Custom Runtime & model",
     );
-    fireEvent.click(within(unknownCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(unknownCard).getByRole("button", { name: /Save route for/ }),
+    );
 
     expect(
       await within(unknownCard).findByText(
@@ -1131,7 +1307,7 @@ describe("SystemModelsPage", () => {
       .closest("article") as HTMLElement;
 
     const resetButton = within(wikiCard).getByRole("button", {
-      name: "Follow Another Me",
+      name: /Restore .*Follow Another Me/,
     });
     fireEvent.click(resetButton);
     fireEvent.click(resetButton);
@@ -1318,7 +1494,9 @@ describe("SystemModelsPage", () => {
       within(triageCard).getByTestId("workload-temperature-reset"),
     ).toBeVisible();
 
-    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(triageCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() =>
       expect(putSpy).toHaveBeenCalledWith(
         "triage",
@@ -1335,7 +1513,9 @@ describe("SystemModelsPage", () => {
     fireEvent.click(
       within(triageCard).getByTestId("workload-temperature-reset"),
     );
-    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(triageCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(2));
     expect(putSpy.mock.calls[1]![1]).not.toHaveProperty("runtime_temperature");
   });
@@ -1719,7 +1899,9 @@ describe("SystemModelsPage", () => {
 
     // P2-7: While a single background save is in flight, bulk preset buttons are disabled (mutual exclusion).
     holdNextPut = true;
-    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(triageCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() =>
       expect(
         within(presetCard).getByTestId("reset-token-saving-preset-btn"),
@@ -1967,7 +2149,9 @@ describe("SystemModelsPage", () => {
     const triageCard = workloadsRegion.querySelector(
       '[data-workload-kind="triage"]',
     ) as HTMLElement;
-    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(triageCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
     expect(putSpy.mock.calls[0]![1]).not.toHaveProperty("runtime_temperature");
 
@@ -1986,7 +2170,9 @@ describe("SystemModelsPage", () => {
       "Routing mode for Voice & meeting notes",
       "Custom Runtime & model",
     );
-    fireEvent.click(within(voiceCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(voiceCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() =>
       expect(putSpy).toHaveBeenCalledWith(
         "voice",
@@ -2250,7 +2436,9 @@ describe("SystemModelsPage", () => {
       // P2-3: Unsupported cloud models (o3, Claude Opus 4.7, Sonnet 4.6, etc.)
       // hide the range slider so no misleading 0.3/0.4 thumb is rendered.
       expect(within(card).queryByRole("slider")).toBeNull();
-      fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+      fireEvent.click(
+        within(card).getByRole("button", { name: /Save route for/ }),
+      );
     }
 
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(5));
@@ -2294,7 +2482,9 @@ describe("SystemModelsPage", () => {
     expect(tempInput).toHaveAttribute("max", "1");
     expect(tempInput).toHaveValue(null);
     expect(tempInput).toHaveAttribute("placeholder", "Model default");
-    fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(wikiLintCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(6));
     expect(putSpy.mock.calls[5]![1]).not.toHaveProperty("runtime_temperature");
 
@@ -2307,7 +2497,9 @@ describe("SystemModelsPage", () => {
     expect(
       within(wikiLintCard).getByTestId("workload-temperature-reset"),
     ).toHaveTextContent("Reset to model default");
-    fireEvent.click(within(wikiLintCard).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(wikiLintCard).getByRole("button", { name: /Save route for/ }),
+    );
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(7));
     expect(putSpy.mock.calls[6]![1]).toEqual(
       expect.objectContaining({ runtime_temperature: 0.8 }),

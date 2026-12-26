@@ -3,13 +3,23 @@ import {
   formatMeetingWhen,
   meetingWhen,
 } from "@/features/memory/meetings-calendar";
+import {
+  channelDisplayName,
+  normalizeChannelProvider,
+} from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type {
   TeamHubMemoryEntry,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { wikiCollections } from "@/features/wiki/wiki-display-state";
-import { type Translate, formatLocale, translate } from "@/i18n/language";
+import {
+  sourceTranslation,
+  type Translate,
+  formatLocale,
+  translate,
+} from "@/i18n/language";
 
 import { jumpMessages as m } from "./jump.messages";
 
@@ -32,15 +42,41 @@ function tenantPath(tenantId: string, suffix: string) {
   return `/t/${encodeURIComponent(tenantId)}${suffix}`;
 }
 
+function safeTrim(value: string | null | undefined): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function roomTitle(
   room: TeamHubRoomListItem,
   anotherMeRoomId?: string,
-): string {
-  if (room.id === anotherMeRoomId) return "Another Me";
-  if (typeof room.direct_peer?.display_name === "string") {
-    return room.direct_peer.display_name;
+  t: Translate = translate,
+): { keywords?: readonly string[]; title: string } {
+  if (room.id === anotherMeRoomId) return { title: "Another Me" };
+  const directPeerName = safeTrim(room.direct_peer?.display_name);
+  if (directPeerName) {
+    const title = actorDisplayName(room.direct_peer, t);
+    return {
+      keywords: title !== directPeerName ? [directPeerName] : undefined,
+      title,
+    };
   }
-  return typeof room.name === "string" ? room.name : "";
+  const name = safeTrim(room.name);
+  const provider = normalizeChannelProvider(room.channel);
+  if (provider) {
+    const sourceName = channelDisplayName(provider, sourceTranslation.t);
+    if (
+      !name ||
+      name === sourceName ||
+      (provider === "feishu" && name === "Feishu / Lark")
+    ) {
+      const title = channelDisplayName(provider, t);
+      return {
+        keywords: name && title !== name ? [name] : undefined,
+        title,
+      };
+    }
+  }
+  return { title: name };
 }
 
 /** Recorded meetings formatted as navigable places, newest first. */
@@ -441,15 +477,22 @@ export function buildJumpPlaces({
         !room.direct_peer_archived &&
         !(room.kind === "direct" && room.direct_peer_active === false),
     )
-    .map((room) => ({
-      detail:
-        room.id === anotherMeRoomId
-          ? t(m.placeAnotherMeDetail)
-          : t(m.placeRoomDetail),
-      id: `room-${room.id}`,
-      path: tenantPath(tenantId, `/rooms/${encodeURIComponent(room.id)}/chat`),
-      title: roomTitle(room, anotherMeRoomId),
-    }))
+    .map((room) => {
+      const { keywords, title } = roomTitle(room, anotherMeRoomId, t);
+      return {
+        detail:
+          room.id === anotherMeRoomId
+            ? t(m.placeAnotherMeDetail)
+            : t(m.placeRoomDetail),
+        id: `room-${room.id}`,
+        keywords,
+        path: tenantPath(
+          tenantId,
+          `/rooms/${encodeURIComponent(room.id)}/chat`,
+        ),
+        title,
+      };
+    })
     .sort((left, right) => {
       if (left.title === "Another Me") return -1;
       if (right.title === "Another Me") return 1;

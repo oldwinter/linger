@@ -32,6 +32,7 @@ func (s *AppStore) advanceWorkspaceLocked() {
 func (s *AppStore) resetWorkspaceLocked() {
 	s.advanceWorkspaceLocked()
 	if s.workspaceScope != "" {
+		s.statusMessage = ""
 		if s.workspaceDrafts == nil {
 			s.workspaceDrafts = make(map[string]map[string]string)
 		}
@@ -80,6 +81,9 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.roomNextCursor = map[string]string{}
 	s.roomDrafts = map[string]string{}
 	s.roomDraftSeq = map[string]uint64{}
+	s.cancelAttemptSeq = map[string]uint64{}
+	s.runMutationSeq = map[string]uint64{}
+	s.recentTerminalRuns = map[string]terminalRunWatermark{}
 	s.runPresEvents = map[string][]api.RuntimePresentationEvent{}
 	s.pendingDecisions = nil
 	s.workingRoomIDs = map[string]bool{}
@@ -438,6 +442,23 @@ func sessionFor(ctx context.Context, current OutboxSession) OutboxSession {
 }
 
 func (s *AppStore) CacheFor(ctx context.Context) *cache.Store { return s.SessionFor(ctx).Cache }
+
+// RefreshCacheStats publishes queue counts only for the visit that changed them.
+// Callers notify their own observers after the rest of the mutation is complete.
+func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession) {
+	if session.Cache == nil || s.SessionFor(ctx) != session {
+		return
+	}
+	stats, err := session.Cache.Stats(ctx)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sameWorkspaceSessionLocked(session) {
+		s.cacheStats = stats
+	}
+}
 
 func (s *AppStore) expireWorkspaceLocked() {
 	s.phase = PhaseExpired

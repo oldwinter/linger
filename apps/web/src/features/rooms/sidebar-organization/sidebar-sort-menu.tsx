@@ -44,7 +44,6 @@ const FILTER_OPTIONS: readonly {
     | typeof m.filterMentions
     | typeof m.filterRunning;
   readonly mode: RoomFilterMode;
-  readonly shortcut: "1" | "2" | "3" | "4";
   readonly title:
     | typeof m.showAllRooms
     | typeof m.showUnreadRooms
@@ -54,25 +53,21 @@ const FILTER_OPTIONS: readonly {
   {
     label: m.filterAll,
     mode: "all",
-    shortcut: "1",
     title: m.showAllRooms,
   },
   {
     label: m.filterUnread,
     mode: "unread",
-    shortcut: "2",
     title: m.showUnreadRooms,
   },
   {
     label: m.filterMentions,
     mode: "mentions",
-    shortcut: "3",
     title: m.showMentionRooms,
   },
   {
     label: m.filterRunning,
     mode: "running",
-    shortcut: "4",
     title: m.showRunningRooms,
   },
 ];
@@ -100,13 +95,6 @@ const HELPER_GROUPINGS: readonly {
   { grouping: "purpose", label: helperUiMsg.groupByPurpose },
   { grouping: "computer", label: helperUiMsg.groupByComputer },
 ];
-
-const SHORTCUT_TO_FILTER: Readonly<Record<string, RoomFilterMode>> = {
-  "1": "all",
-  "2": "unread",
-  "3": "mentions",
-  "4": "running",
-};
 
 const ACTIVE_CHIP_TONE_CLASS: Readonly<Record<"info" | "running", string>> = {
   info: cn(
@@ -154,6 +142,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 export function SidebarFilterSortMenu({
   counts,
+  everyday = false,
   filterMode,
   helperGrouping = "default",
   hiddenSectionCount = 0,
@@ -168,6 +157,7 @@ export function SidebarFilterSortMenu({
   viewMode = "default",
 }: {
   counts: SidebarFilterCounts;
+  everyday?: boolean;
   filterMode: RoomFilterMode;
   helperGrouping?: HelperSidebarGrouping;
   hiddenSectionCount?: number;
@@ -213,6 +203,25 @@ export function SidebarFilterSortMenu({
           : null
       : null;
 
+  const visibleFilterOptions = useMemo(
+    () =>
+      (everyday
+        ? FILTER_OPTIONS.filter((option) => option.mode !== "mentions")
+        : FILTER_OPTIONS
+      ).map((option, index) => ({
+        ...option,
+        shortcut: String(index + 1),
+      })),
+    [everyday],
+  );
+  const shortcutToFilter = useMemo<Readonly<Record<string, RoomFilterMode>>>(
+    () =>
+      Object.fromEntries(
+        visibleFilterOptions.map((option) => [option.shortcut, option.mode]),
+      ),
+    [visibleFilterOptions],
+  );
+
   const selectFilterShortcut = useEffectEvent((mode: RoomFilterMode) => {
     onChangeFilterMode(mode);
     setOpen(false);
@@ -232,7 +241,7 @@ export function SidebarFilterSortMenu({
       ) {
         return;
       }
-      const shortcutFilter = SHORTCUT_TO_FILTER[event.key];
+      const shortcutFilter = shortcutToFilter[event.key];
       if (shortcutFilter) {
         event.preventDefault();
         event.stopPropagation();
@@ -241,14 +250,14 @@ export function SidebarFilterSortMenu({
     };
     document.addEventListener("keydown", handleDocumentKeyDown);
     return () => document.removeEventListener("keydown", handleDocumentKeyDown);
-  }, [open]);
+  }, [open, shortcutToFilter]);
 
   function handleMenuKeyDown(
     event: KeyboardEvent<HTMLDivElement>,
     close: (restoreFocus?: boolean) => void,
   ): boolean | void {
     if (!event.metaKey && !event.ctrlKey && !event.altKey) {
-      const shortcutFilter = SHORTCUT_TO_FILTER[event.key];
+      const shortcutFilter = shortcutToFilter[event.key];
       if (shortcutFilter) {
         event.preventDefault();
         event.stopPropagation();
@@ -261,7 +270,7 @@ export function SidebarFilterSortMenu({
   }
 
   const sections = useMemo<MenuSection[]>(() => {
-    const filterItems: ActionMenuItem[] = FILTER_OPTIONS.map((option) => {
+    const filterItems: ActionMenuItem[] = visibleFilterOptions.map((option) => {
       const selected = option.mode === filterMode;
       const count = countForFilterMode(option.mode, counts);
       const showCount = option.mode !== "all" && count > 0;
@@ -332,7 +341,7 @@ export function SidebarFilterSortMenu({
 
     const result: MenuSection[] = [
       { items: filterItems, label: t(m.filterSectionLabel) },
-      { items: sortItems, label: t(m.sortSectionLabel) },
+      ...(everyday ? [] : [{ items: sortItems, label: t(m.sortSectionLabel) }]),
     ];
 
     if (onChangeViewMode || onOpenCustomizeSections) {
@@ -407,6 +416,7 @@ export function SidebarFilterSortMenu({
     return result;
   }, [
     counts,
+    everyday,
     filterMode,
     helperGrouping,
     hiddenSectionCount,
@@ -418,6 +428,7 @@ export function SidebarFilterSortMenu({
     sortMode,
     t,
     viewMode,
+    visibleFilterOptions,
   ]);
 
   return (

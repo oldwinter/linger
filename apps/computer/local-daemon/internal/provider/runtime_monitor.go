@@ -1490,7 +1490,7 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 }
 
 func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int, urgent bool) runtimeProbeOutcome {
-	budget := boundedAuthTimeout(options.Timeout)
+	budget := boundedAuthTimeoutForRuntime(diagnostic.Type, options.Timeout)
 	probeOpts := probeOptions{
 		runtimeHomeRoot:               options.RuntimeHomeRoot,
 		tempBase:                      options.TempBase,
@@ -1553,20 +1553,21 @@ func changedInstallations(ctx context.Context, diagnostics []RuntimeDiagnostic, 
 			})
 		if len(candidates) == 0 {
 			// A removed executable turns a Runtime that was too old into one
-			// that is not installed.
-			if diagnostic.Status == "incompatible" {
+			// that is not installed, and removing the last tracked skipped
+			// candidate must clear stale candidatePaths.
+			if diagnostic.Status == "incompatible" || len(diagnostic.candidatePaths) > 0 {
 				changed = append(changed, diagnostic.Type)
 			}
-			continue
-		}
-		if diagnostic.Status == "not_installed" {
-			changed = append(changed, diagnostic.Type)
 			continue
 		}
 		if len(diagnostic.candidatePaths) > 0 {
 			if candidateSetChanged(candidates, diagnostic.candidatePaths, diagnostic.candidateInfos) {
 				changed = append(changed, diagnostic.Type)
 			}
+			continue
+		}
+		if diagnostic.Status == "not_installed" {
+			changed = append(changed, diagnostic.Type)
 			continue
 		}
 		canonical := candidates[0].canonical

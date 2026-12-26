@@ -688,7 +688,8 @@ export type TeamHubInvalidationResource =
   | "local-models"
   | "local-speech"
   | "local-tts"
-  | "sidebar-organization";
+  | "sidebar-organization"
+  | "ops-canvas";
 export interface TeamHubResourceInvalidation {
   id: string;
   resource: TeamHubInvalidationResource;
@@ -826,3 +827,17 @@ export type TeamHubHelperFromConversationRequest =
   components["schemas"]["HelperFromConversationRequest"];
 export type TeamHubHelperFromConversationResponse =
   components["schemas"]["HelperFromConversationResponse"];
+export type TeamHubLibraryGalleryOriginFilter =
+  components["schemas"]["LibraryGalleryOriginFilter"];
+export type TeamHubLibraryGalleryItemOrigin =
+  components["schemas"]["LibraryGalleryItemOrigin"];
+export type TeamHubLibraryGalleryRoomSummary =
+  components["schemas"]["LibraryGalleryRoomSummary"];
+export type TeamHubLibraryGalleryItem =
+  components["schemas"]["LibraryGalleryItem"];
+export type TeamHubLibraryGalleryPage =
+  components["schemas"]["LibraryGalleryPage"];
+export type TeamHubLibraryGalleryClearRequest =
+  components["schemas"]["LibraryGalleryClearRequest"];
+export type TeamHubLibraryGalleryClearResult =
+  components["schemas"]["LibraryGalleryClearResult"];

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -53,11 +54,16 @@ func scanConfig(file string, match func([]byte) bool) bool {
 	return false
 }
 func fileLogin(home, id string) bool {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
 	check := func(pattern *regexp.Regexp, paths ...string) bool {
+		match := func(line []byte) bool {
+			return pattern.Match(line) && !bytes.Contains(line, []byte("keyring:")) && !bytes.Contains(line, []byte("keychain:"))
+		}
 		for _, p := range paths {
-			if scanConfig(filepath.Join(home, p), func(line []byte) bool {
-				return pattern.Match(line) && !bytes.Contains(line, []byte("keyring:")) && !bytes.Contains(line, []byte("keychain:"))
-			}) {
+			if scanConfig(filepath.Join(home, p), match) {
+				return true
+			}
+			if rel, ok := strings.CutPrefix(p, ".config/"); ok && filepath.IsAbs(xdg) && scanConfig(filepath.Join(xdg, rel), match) {
 				return true
 			}
 		}
@@ -143,7 +149,8 @@ func (m *Manager) authenticate(ctx context.Context, path, home string, r recipe,
 		e.AuthState = loginState(strings.Contains(doctor, "[OK] Extension installed") && strings.Contains(doctor, "[OK] Extension token"))
 	default:
 		if r.host != "" {
-			_, linearEnv := os.LookupEnv("LINEAR_API_KEY")
+			val, ok := os.LookupEnv("LINEAR_API_KEY")
+			linearEnv := ok && strings.TrimSpace(val) != ""
 			if blocked("auth_probe", r.host) || offline {
 				e.AuthState = "airgap_skipped"
 				if plain || (r.id == "linear" && linearEnv) {
@@ -170,10 +177,14 @@ func loginState(ok bool) string {
 	return "logged_out"
 }
 
+// Older CLI parsers reject the JSON option before making a request. Only
+// retry a diagnostic naming the specific output option passed in argv.
+var rejectedAuthOption = regexp.MustCompile(`(?im)^(?:error:\s*)?(?:unknown(?: or unexpected)?|unrecognized|unsupported|unexpected) (?:flag|option|argument):?\s+['"]?(--json|--format)['"]?(?:\s|$)`)
+
 func (m *Manager) online(parent context.Context, path string, r recipe, e *Entry) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
-	for _, args := range [][]string{r.auth, r.fallback} {
+	for i, args := range [][]string{r.auth, r.fallback} {
 		if len(args) == 0 || ctx.Err() != nil {
 			return
 		}
@@ -181,14 +192,21 @@ func (m *Manager) online(parent context.Context, path string, r recipe, e *Entry
 			e.AuthState = "airgap_skipped"
 			return
 		}
-		out, err := m.probe(ctx, command{path: e.BinaryPath, searchPath: path, args: args})
+		canFallback := i == 0 && len(r.fallback) > 0
+		out, err := m.probe(ctx, command{path: e.BinaryPath, searchPath: path, args: args, captureStderr: canFallback})
 		record("auth_probe", r.host, err)
 		if err != nil {
 			var exit *exec.ExitError
-			if errors.As(err, &exit) && ctx.Err() == nil {
-				e.AuthState = "logged_out"
+			if !errors.As(err, &exit) || ctx.Err() != nil {
+				return
 			}
-			continue
+			if canFallback {
+				if match := rejectedAuthOption.FindStringSubmatch(out); match != nil && slices.Contains(args, match[1]) {
+					continue
+				}
+			}
+			e.AuthState = "logged_out"
+			return
 		}
 		// gh returns exit zero even when every host is logged out in JSON mode.
 		if r.id == "gh" && len(args) > 2 {
@@ -199,7 +217,7 @@ func (m *Manager) online(parent context.Context, path string, r recipe, e *Entry
 				}
 			}
 			if json.Unmarshal([]byte(out), &data) != nil || data.Hosts == nil {
-				continue
+				return
 			}
 			e.AuthState = "logged_out"
 			for host, accounts := range data.Hosts {
@@ -219,9 +237,10 @@ func (m *Manager) online(parent context.Context, path string, r recipe, e *Entry
 		var meta struct {
 			Username, Login string
 			Authenticated   *bool
+			LoggedIn        *bool `json:"loggedIn"`
 		}
 		if json.Unmarshal([]byte(out), &meta) == nil {
-			if meta.Authenticated != nil && !*meta.Authenticated {
+			if (meta.Authenticated != nil && !*meta.Authenticated) || (meta.LoggedIn != nil && !*meta.LoggedIn) {
 				e.AuthState = "logged_out"
 				return
 			}

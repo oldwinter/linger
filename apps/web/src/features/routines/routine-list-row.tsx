@@ -244,14 +244,20 @@ function webhookProvisioningPresentation(
   return { label: `${provider}: ${status}`, tone };
 }
 
-function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
+function CompactRoomAvatar({
+  room,
+  roomName,
+}: {
+  room?: TeamHubRoomListItem;
+  roomName?: string;
+}) {
   if (!room) return null;
   if (room.kind === "direct" && room.direct_peer) {
     return (
       <ActorAvatar
         actorId={room.direct_peer.id}
         kind={room.direct_peer.kind}
-        name={room.direct_peer.display_name ?? ""}
+        name={roomName || room.direct_peer.display_name || ""}
         showTitle={false}
         size="micro"
       />
@@ -701,7 +707,10 @@ export function RoutineListRow({
                   className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:max-w-56"
                   to={roomChatHref}
                 >
-                  <CompactRoomAvatar room={context.room} />
+                  <CompactRoomAvatar
+                    room={context.room}
+                    roomName={context.roomName}
+                  />
                   <span className="min-w-0 truncate">{context.roomName}</span>
                   <Icon
                     className="shrink-0 text-muted-foreground"
@@ -923,6 +932,7 @@ export function RoutineListRow({
           appsSettingsHref={appsSettingsHref}
           diagnostic={missingSourceDiagnostic}
           routineId={routine.id}
+          routineName={target}
         />
       ) : null}
 

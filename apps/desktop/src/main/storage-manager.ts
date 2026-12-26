@@ -25,6 +25,11 @@ import {
   DaemonControlRequestError,
   type DaemonControlRequester,
 } from "./local-vaults.js";
+import {
+  executeDaemonHistoryReclaim,
+  fetchDaemonHistoryReclaimPreview,
+  updateDaemonHistoryReclaimPolicy,
+} from "./storage-history-reclaim-lingerx.js";
 import { LOCAL_INSTANCE } from "./modules.js";
 import type {
   UpdaterScanBudget,
@@ -718,11 +723,30 @@ export class StorageManagerBridge {
     request?: DesktopStorageGetSummaryRequest,
   ): Promise<DesktopStorageSummary> {
     const forceRefresh = request?.forceRefresh === true;
+    const historyIdleDays = request?.historyReclaimIdleDays;
+    const historyReclaimOnly = request?.historyReclaimOnly === true;
     const lingerHomeDir = await this.#resolveLingerHomeDir();
     const currentNow = this.#now();
 
     if (
+      historyReclaimOnly &&
+      this.#cachedSummary &&
+      this.#cachedLingerHomeDir === lingerHomeDir
+    ) {
+      const historyReclaim = await fetchDaemonHistoryReclaimPreview(
+        this.#options.requestDaemon,
+        historyIdleDays,
+      );
+      return {
+        ...this.#cachedSummary,
+        cached: true,
+        ...(historyReclaim ? { historyReclaim } : {}),
+      };
+    }
+
+    if (
       !forceRefresh &&
+      !historyIdleDays &&
       this.#cachedSummary &&
       !this.#cachedSummary.truncated &&
       this.#cachedLingerHomeDir === lingerHomeDir &&
@@ -736,6 +760,7 @@ export class StorageManagerBridge {
 
     if (
       !forceRefresh &&
+      !historyIdleDays &&
       this.#inFlight &&
       this.#inFlightHomeDir === lingerHomeDir
     ) {
@@ -747,8 +772,12 @@ export class StorageManagerBridge {
     }
 
     const startGeneration = this.#generation;
-    const scanPromise = this.#scanFresh(forceRefresh, lingerHomeDir);
-    if (!forceRefresh) {
+    const scanPromise = this.#scanFresh(
+      forceRefresh,
+      lingerHomeDir,
+      historyIdleDays,
+    );
+    if (!forceRefresh && !historyIdleDays) {
       this.#inFlight = scanPromise;
       this.#inFlightHomeDir = lingerHomeDir;
     }
@@ -778,11 +807,106 @@ export class StorageManagerBridge {
   async cleanup(
     request: DesktopStorageCleanupRequest,
   ): Promise<DesktopStorageCleanupResult> {
-    if (
-      !request ||
-      !Array.isArray(request.categories) ||
-      request.categories.length === 0
-    ) {
+    if (!request) {
+      throw new Error("Cleanup request is required");
+    }
+    if (request.historyReclaimPolicyUpdate) {
+      const policy = await updateDaemonHistoryReclaimPolicy(
+        this.#options.requestDaemon,
+        request.historyReclaimPolicyUpdate,
+      );
+      const historyReclaim = await fetchDaemonHistoryReclaimPreview(
+        this.#options.requestDaemon,
+        policy.idleDays,
+      );
+      const baseSummary =
+        this.#cachedSummary ?? (await this.getSummary({ forceRefresh: false }));
+      const nextSummary: DesktopStorageSummary = {
+        ...baseSummary,
+        ...(historyReclaim ? { historyReclaim } : {}),
+      };
+      return {
+        beforeBytes: nextSummary.totalLingerBytes,
+        afterBytes: nextSummary.totalLingerBytes,
+        freedBytes: 0,
+        incomplete: false,
+        cleanedItems: 0,
+        skippedItems: 0,
+        skippedActiveItems: 0,
+        errors: [],
+        items: [],
+        daemonOfflineSkippedCategories: [],
+        daemonOutcomeUnknownCategories: [],
+        daemonOutdatedCategories: [],
+        summary: nextSummary,
+        historyReclaimPolicy: policy,
+      };
+    }
+    if (request.historyReclaimExecute) {
+      let releaseQueue!: () => void;
+      const previous = this.#cleanupChain;
+      this.#cleanupChain = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+      await previous;
+      try {
+        const lingerHomeDir = await this.#resolveLingerHomeDir();
+        const beforeBytes = this.#cachedSummary?.totalLingerBytes ?? 0;
+        const historyReclaimResult = await executeDaemonHistoryReclaim(
+          this.#options.requestDaemon,
+          request.historyReclaimExecute,
+        );
+        this.#generation += 1;
+        this.#cachedSummary = undefined;
+        this.#cachedLingerHomeDir = undefined;
+        this.#inFlight = undefined;
+        this.#inFlightHomeDir = undefined;
+
+        const afterSummary = await this.#scanFresh(
+          true,
+          lingerHomeDir,
+          request.historyReclaimExecute.idleDays,
+        );
+        const mergedSummary: DesktopStorageSummary =
+          historyReclaimResult.preview
+            ? {
+                ...afterSummary,
+                historyReclaim: historyReclaimResult.preview,
+              }
+            : afterSummary;
+        if (!mergedSummary.truncated) {
+          this.#cachedSummary = mergedSummary;
+          this.#cachedLingerHomeDir = lingerHomeDir;
+          this.#cachedAtMs = this.#now();
+        }
+        return {
+          beforeBytes,
+          afterBytes: mergedSummary.totalLingerBytes,
+          freedBytes: historyReclaimResult.freedBytes,
+          incomplete:
+            mergedSummary.truncated || historyReclaimResult.incomplete,
+          cleanedItems:
+            historyReclaimResult.cleanedItems +
+            historyReclaimResult.trashedItems +
+            historyReclaimResult.quarantinedItems,
+          skippedItems: historyReclaimResult.skippedItems,
+          skippedActiveItems: historyReclaimResult.skippedActiveItems,
+          errors: historyReclaimResult.errors,
+          items: [],
+          daemonOfflineSkippedCategories: [],
+          daemonOutcomeUnknownCategories: [],
+          daemonOutdatedCategories: [],
+          summary: mergedSummary,
+          historyReclaimResult,
+          ...(historyReclaimResult.policy
+            ? { historyReclaimPolicy: historyReclaimResult.policy }
+            : {}),
+        };
+      } finally {
+        releaseQueue();
+      }
+    }
+    if (!Array.isArray(request.categories) || request.categories.length === 0) {
       throw new Error("At least one cleanup category is required");
     }
     const deduped: StorageCleanupCategory[] = [];
@@ -1144,6 +1268,7 @@ export class StorageManagerBridge {
   async #scanFresh(
     forceRefresh: boolean,
     lingerHomeDir: string,
+    historyIdleDays?: 7 | 14 | 30,
   ): Promise<DesktopStorageSummary> {
     this.#options.onScanExecuted?.();
     const scanGeneration = ++this.#scanSequence;
@@ -1195,6 +1320,7 @@ export class StorageManagerBridge {
       cleanableDesktopLogs,
       cleanableNativeLogs,
       staleUpdatesInspection,
+      historyReclaim,
     ] = await Promise.all([
       this.#readDiskSpace(lingerHomeDir),
       this.#fetchDaemonSummary(forceRefresh),
@@ -1242,6 +1368,10 @@ export class StorageManagerBridge {
             protectedItems: 0,
             truncated: false,
           }),
+      fetchDaemonHistoryReclaimPreview(
+        this.#options.requestDaemon,
+        historyIdleDays,
+      ),
     ]);
 
     // P0-1: artifact-files & artifact-folders hold locally opened/in-place
@@ -1470,6 +1600,7 @@ export class StorageManagerBridge {
       },
       entries,
       daemonContexts: daemon.contexts,
+      ...(historyReclaim ? { historyReclaim } : {}),
     };
   }
 

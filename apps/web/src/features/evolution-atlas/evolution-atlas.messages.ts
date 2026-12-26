@@ -759,6 +759,118 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
 
 // New milestones live in the fork catalog, separate from the original atlas namespace.
 export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
+  node_temporary_chat_v014_title: "Ask in a temporary chat",
+  node_temporary_chat_v014_summary:
+    "Leave or refresh the page to clear the conversation. It stays out of history, search and memory.",
+  node_temporary_chat_v014_before:
+    "A quick question could leave a chat to clean up later.",
+  node_temporary_chat_v014_after:
+    "Check where your message goes before sending. A cloud provider still receives it if you choose its model. Air-Gapped Mode blocks cloud models.",
+  node_quote_block_v014_title: "Quote just one block",
+  node_quote_block_v014_summary:
+    "Pick a table, code block or diagram from a longer reply and ask about that part.",
+  node_quote_block_v014_before:
+    "Quoting the whole answer made it hard to tell which table you meant.",
+  node_quote_block_v014_after:
+    "Copy a table into a spreadsheet or turn on line wrapping to read long code without scrolling sideways.",
+  node_context_gauge_v014_title: "Compact a long chat",
+  node_context_gauge_v014_summary:
+    "Open the context gauge to see how much room is left for the conversation.",
+  node_context_gauge_v014_before:
+    "The gauge showed usage, but you couldn’t start compaction from there.",
+  node_context_gauge_v014_after:
+    "Once a reply finishes, compact the context in a supported chat. Where available, adjust the threshold for automatic compaction.",
+  node_glance_v014_title: "Preview at a glance",
+  node_glance_v014_summary:
+    "Hover over a chat link to check its destination or a pinned conversation to see a snippet.",
+  node_glance_v014_before:
+    "Checking a destination or reading tiny text could take you away from the conversation.",
+  node_glance_v014_after:
+    "Glance closes when you move away. Zoom in on a webpage or HTML preview without leaving the panel.",
+  node_shared_cli_v014_title: "Shared CLI Tools",
+  node_shared_cli_v014_summary:
+    "Open Settings to see which command-line tools are ready on this computer and which need an update.",
+  node_shared_cli_v014_before:
+    "You had to check tools individually and work out which ones your assistants could use.",
+  node_shared_cli_v014_after:
+    "The computer owner can install, update or remove supported tools and review the log. Install a tool once for all assistants on that computer.",
+  node_terminal_health_v014_title: "Check terminal activity",
+  node_terminal_health_v014_summary:
+    "Review what a terminal is waiting for and see which files changed during a turn.",
+  node_terminal_health_v014_before:
+    "A terminal could still look blocked after it had returned to the prompt.",
+  node_terminal_health_v014_after:
+    "The built-in terminal checks for disconnections and usage limits. A fresh prompt can clear an outdated waiting status.",
+  node_sharing_review_v014_title: "Review who can see a message",
+  node_sharing_review_v014_summary:
+    "Pending messages pause when someone joins a group chat. Check the audience before you continue.",
+  node_sharing_review_v014_before:
+    "The people in a group could change while a message was waiting to go out.",
+  node_sharing_review_v014_after:
+    "Send, edit or cancel the held message. Before sharing outside the chat, review the recipient and the content they will see.",
+  node_safe_cleanup_v014_title: "Tidy up without losing chats",
+  node_safe_cleanup_v014_summary:
+    "Preview which idle side chats will be archived. Reopen them later from the archive.",
+  node_safe_cleanup_v014_before:
+    "Clearing a busy list meant checking each conversation for unfinished work.",
+  node_safe_cleanup_v014_after:
+    "Chats with drafts, unread messages or active work stay put. You can also disable an automation and keep its history.",
+  node_assistant_background_v014_title: "Give an assistant background",
+  node_assistant_background_v014_summary:
+    "Write the project goal, audience and shared conventions on the assistant’s background card.",
+  node_assistant_background_v014_before:
+    "You had to repeat the same project details in different chats.",
+  node_assistant_background_v014_after:
+    "The assistant can refer to the card across conversations. Everyone who chats directly with it can read the card, so leave private details out.",
+  node_skill_versions_v014_title: "Restore a skill with its files",
+  node_skill_versions_v014_summary:
+    "Keep templates, examples and images with a skill and review earlier versions.",
+  node_skill_versions_v014_before:
+    "Going back to an earlier approach meant finding the right instructions and matching files.",
+  node_skill_versions_v014_after:
+    "Restoring a version creates a new one with the earlier instructions and files. The other versions remain available.",
+  node_thinking_depth_v014_title: "Adjust thinking depth",
+  node_thinking_depth_v014_summary:
+    "Use the pill beside the model in supported direct chats to see and change thinking depth.",
+  node_thinking_depth_v014_before:
+    "Similar model names made it easy to miss which tool and thinking level were active.",
+  node_thinking_depth_v014_after:
+    "Recognize nine tools by their official icons. When you switch Antigravity models, the available levels follow the model family.",
+  node_mac_dock_v014_title: "Hide the Dock icon on close",
+  node_mac_dock_v014_summary:
+    "On macOS, keep LingerX in the menu bar when you close the window.",
+  node_mac_dock_v014_before:
+    "The Dock icon stayed visible even when you only needed the menu bar.",
+  node_mac_dock_v014_after:
+    "Enable the option in General settings. Reopen the window from the menu bar whenever you need it.",
+  node_edit_recovery_v014_title: "Recover an interrupted edit",
+  node_edit_recovery_v014_summary:
+    "Keep your changes if the original message disappears or a pending draft can no longer be edited.",
+  node_edit_recovery_v014_before:
+    "An edit could be stranded when the original message changed elsewhere.",
+  node_edit_recovery_v014_after:
+    "Your text returns to the composer if it is empty. If a draft is already there, copy or append the recovered text without replacing it.",
+  node_browser_choice_v014_title: "Choose how assistants browse",
+  node_browser_choice_v014_summary:
+    "Keep assistant tabs together in a supported Chrome connection, or use the built-in browser for separate sign-ins.",
+  node_browser_choice_v014_before:
+    "It was easy to lose assistant tabs among your own or overlook which account was signed in.",
+  node_browser_choice_v014_after:
+    "Chrome tab groups still share your sign-ins and site permissions. The built-in browser keeps its own sign-ins and needs no extension.",
+  node_message_receipts_v014_title: "Check where a message went",
+  node_message_receipts_v014_summary:
+    "Command-line receipts distinguish the current Room or task from a specific thread.",
+  node_message_receipts_v014_before:
+    "A receipt could make the current destination look like an option you had to type.",
+  node_message_receipts_v014_after:
+    "Use the configured Room or task by default. To reply in a thread, choose that thread and check it on the receipt.",
+  node_companion_connection_v014_title: "Keep a paired phone connected",
+  node_companion_connection_v014_summary:
+    "Companion allows a short overlap as it refreshes a connection token.",
+  node_companion_connection_v014_before:
+    "A request already on its way could fail just as the token changed.",
+  node_companion_connection_v014_after:
+    "The previous token works briefly during the switch. Remote browsers now detect interrupted connections as Relay starts. Pairing on a local network still works without a Relay.",
   node_model_storage_v014_title: "Move models and use Trash",
   node_model_storage_v014_summary:
     "Move the models folder to a different drive from the desktop app. LingerX checks the copies before switching locations.",
@@ -787,13 +899,13 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Fractions and other expressions could appear as raw formatting instructions in the middle of a reply.",
   node_offline_math_v014_after:
     "Inline and display equations render locally. Examples in code blocks stay as written.",
-  node_codex_follow_up_v014_title: "Follow up after a Codex update",
+  node_codex_follow_up_v014_title: "Codex updates and Antigravity sign-in",
   node_codex_follow_up_v014_summary:
-    "LingerX checks for the new Codex installation even when another task is running.",
+    "LingerX finds updated Codex installations and keeps old sign-in files out of Antigravity sessions that use macOS Keychain.",
   node_codex_follow_up_v014_before:
-    "If an update changed where Codex launched from, a follow-up could fail while LingerX waited for other work to finish.",
+    "A follow-up could fail after a Codex update. Antigravity could pick up an old file login even when you used Keychain.",
   node_codex_follow_up_v014_after:
-    "The current turn keeps running. Once the new location is verified, your next message can use it.",
+    "LingerX keeps your Codex session if its service is unavailable. Antigravity checks for updated sign-in details, finds a replaced launcher when idle and rechecks your quota before blocking a request.",
   node_mobile_outbox_v014_title: "Keep unsent messages queued",
   node_mobile_outbox_v014_summary:
     "On Android, a connection change stops the old connection from sending the next queued message.",
@@ -815,6 +927,34 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Asking for an email, a checklist or a comparison meant writing out the instructions each time.",
   node_draft_templates_v014_after:
     "Type to fill the first blank, then edit the draft. Your assistant only gets it when you send it.",
+  node_sidebar_status_v014_title: "Group conversations by status",
+  node_sidebar_status_v014_summary:
+    "Find conversations that need your attention and keep the current chat visible when you hide a section.",
+  node_sidebar_status_v014_before:
+    "You had to scan several sidebar sections to see which conversations needed a reply.",
+  node_sidebar_status_v014_after:
+    "Choose Group by status to see what needs attention, what is in progress and what is done. In Default sections, hide the groups you rarely use. The collapsed sidebar shows one indicator at a time.",
+  node_command_palette_v014_title: "Pin commands and find settings",
+  node_command_palette_v014_summary:
+    "Keep frequent actions at the top of the command palette and search for settings in Chinese, English or pinyin.",
+  node_command_palette_v014_before:
+    "You had to search again for frequent actions, and some settings were hard to find without their exact names.",
+  node_command_palette_v014_after:
+    "Press Cmd+K on Mac or Ctrl+K on Windows and Linux. Type wangguan to find Unified Gateway, then pin it to see it next time you open the palette.",
+  node_desktop_controls_v014_title: "Keep window controls in reach",
+  node_desktop_controls_v014_summary:
+    "Desktop panels leave room for window controls, and notifications sit above the status bar.",
+  node_desktop_controls_v014_before:
+    "A panel could overlap window buttons. Closing a dialog could leave keyboard focus in the wrong place.",
+  node_desktop_controls_v014_after:
+    "Press Escape in the phone pairing dialog to return to the button that opened it. More panels now follow the dark theme you choose in LingerX.",
+  node_account_isolation_v014_title: "Keep drafts separate on shared devices",
+  node_account_isolation_v014_summary:
+    "Signing out clears local decision drafts, Pocket Notes drafts and workflow templates. Save a copy of anything you want to keep first.",
+  node_account_isolation_v014_before:
+    "Someone using the same browser after you signed out could see drafts you left behind. Switching workspaces could also carry over the previous handoff.",
+  node_account_isolation_v014_after:
+    "When you switch workspaces, the handoff panel loads the right draft and the previous workspace’s token disappears from the dialog. Enterprise settings show errors in the dialog where you can fix them.",
   node_favorite_models_v014_title: "Keep favorite models handy",
   node_favorite_models_v014_summary:
     "Search the model list in chat, pin favorites and put them in your preferred order.",
@@ -828,7 +968,7 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_paused_follow_ups_v014_before:
     "Your next question could go out before you got an answer to the previous one.",
   node_paused_follow_ups_v014_after:
-    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals.",
+    "For supported failures, switch models in chat. If LingerX can identify the original question, you can resend it too. Older tabs respect withdrawals. If delivery is uncertain, Retry uses the original message even after you reload.",
   node_mobile_requests_v014_title: "Review requests on your phone",
   node_mobile_requests_v014_summary:
     "See which requests need your attention and which bot sent them.",
@@ -850,6 +990,94 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "When a reply felt slow, it was hard to tell how much time passed before the first word appeared.",
   node_local_model_metrics_v014_after:
     "If your bot uses a managed local Pi model, open Request metrics on a completed reply. If a matching request is available, you can see the time to first token.",
+  node_everyday_engineering_modes_v014_title:
+    "Switch Everyday and Engineering modes",
+  node_everyday_engineering_modes_v014_summary:
+    "Use calm Everyday Mode with three clear settings groups, or switch into Engineering Mode without restarting.",
+  node_everyday_engineering_modes_v014_before:
+    "Everyday chats shared the same crowded controls and topbar indicators as deep developer workflows.",
+  node_everyday_engineering_modes_v014_after:
+    "Hot-switch modes while keeping drafts, open documents, and running tasks intact. Keep-awake and memory capsules move cleanly into the system tray.",
+  node_one_line_installers_v014_title: "Install with one command",
+  node_one_line_installers_v014_summary:
+    "Get LingerX Desktop on macOS, Linux, or Windows from a single terminal command or the new homepage.",
+  node_one_line_installers_v014_before:
+    "First-time setup meant picking the right archive by hand and verifying downloads manually.",
+  node_one_line_installers_v014_after:
+    "The installer checks integrity, retries flaky release fetches, and supports a zero-disk dry-run preview before writing anything.",
+  node_image_gallery_v014_title: "Browse images across chats",
+  node_image_gallery_v014_summary:
+    "Open Image Gallery in Library to filter, zoom, annotate, and jump back to images from any conversation.",
+  node_image_gallery_v014_before:
+    "Finding a generated image meant remembering which conversation it lived in and scrolling back through history.",
+  node_image_gallery_v014_after:
+    "Remove an image from the gallery to tidy the grid locally while keeping the original intact in its conversation.",
+  node_watch_pip_v014_title: "Follow browser work in Watch PiP",
+  node_watch_pip_v014_summary:
+    "Pop out a floating desktop preview window while an assistant browses in Open Kitchen.",
+  node_watch_pip_v014_before:
+    "Checking an assistant’s browsing progress meant switching back to LingerX and interrupting your current app.",
+  node_watch_pip_v014_after:
+    "Sign-in and verification pages blur automatically for privacy, and the floating window stays clear of screen sharing and full-screen apps.",
+  node_model_runtime_presets_v014_title: "Tune local models before loading",
+  node_model_runtime_presets_v014_summary:
+    "Save context length, output limits, and per-model oMLX memory and KV cache caps without loading the model first.",
+  node_model_runtime_presets_v014_before:
+    "Adjusting a local model’s memory budget or context limit meant waiting for it to load first.",
+  node_model_runtime_presets_v014_after:
+    "Save presets offline for the next load, or apply and reload a running model right away. External engines remain read-only with copyable reference config.",
+  node_local_reading_progress_v014_title: "See honest local model progress",
+  node_local_reading_progress_v014_summary:
+    "When a local model reads a long prompt for more than 10 seconds, see real progress and how long it has been working.",
+  node_local_reading_progress_v014_before:
+    "A long silent pause while reading a big prompt made it hard to tell whether the local model was still working or stuck.",
+  node_local_reading_progress_v014_after:
+    "LingerX shows reading percentage, remaining input size, and elapsed wait time, while keeping cloud and proxy speed metrics honest.",
+  node_focus_writing_v014_title: "Expand into Focus Writing",
+  node_focus_writing_v014_summary:
+    "Draft longer messages in a spacious writing sheet and choose whether Enter or Cmd/Ctrl+Enter sends.",
+  node_focus_writing_v014_before:
+    "Editing multi-paragraph prompts in a compact input box felt cramped, and pressing Enter could send too early.",
+  node_focus_writing_v014_after:
+    "Collapse the sheet with Escape without losing your draft or cursor position. Input method composition never triggers an accidental send.",
+  node_archive_search_reopen_v014_title:
+    "Search archives and reopen side chats",
+  node_archive_search_reopen_v014_summary:
+    "Filter archived conversations inline and restore the most recently closed side chat in one click.",
+  node_archive_search_reopen_v014_before:
+    "Finding an archived thread or undoing an accidental side-chat close took several extra steps.",
+  node_archive_search_reopen_v014_after:
+    "Archived search falls back cleanly to local titles and summaries offline, and closed side chats reopen in last-closed-first order.",
+  node_assistant_rapport_v014_title: "Grow assistant rapport gently",
+  node_assistant_rapport_v014_summary:
+    "On desktop, assistants can quietly note up to 15 everyday collaboration preferences when idle.",
+  node_assistant_rapport_v014_before:
+    "Small communication habits either stayed unwritten or cluttered the hard rules list.",
+  node_assistant_rapport_v014_after:
+    "Lock, delete, or restore any noted habit from Settings. Rapport always stays below your hard rules and never stores private facts.",
+  node_terminal_workbench_v014_title: "Stream rich sessions in the terminal",
+  node_terminal_workbench_v014_summary:
+    "Follow terminal conversations with rich streaming cards, a subagent drawer, image lightbox, and multi-file quote tray.",
+  node_terminal_workbench_v014_before:
+    "Long terminal runs mixed raw output with status prompts and made reviewing changed files tedious.",
+  node_terminal_workbench_v014_after:
+    "Repair desktop sessions in one click, spot quota or slot warnings early, and use opt-in sleep, read-only archive, and command discovery.",
+  node_verification_apps_stop_v014_title:
+    "Review checks, apps, and stop status",
+  node_verification_apps_stop_v014_summary:
+    "See multi-agent verification rollups in chat, discover unconnected apps in the @ menu, and retry slow stops.",
+  node_verification_apps_stop_v014_before:
+    "Comparing findings across helpers meant hopping between threads, and an unconfirmed stop left you guessing.",
+  node_verification_apps_stop_v014_after:
+    "Jump straight back to a helper’s source thread to follow up, connect apps from the @ picker, and get 8-second stop-retry feedback that survives compaction.",
+  node_daemon_quota_hygiene_v014_title:
+    "Steadier memory, quota, and proxy routing",
+  node_daemon_quota_hygiene_v014_summary:
+    "Background services reclaim idle memory, refresh stale Antigravity quota proactively, and route cleanly behind TUN proxies.",
+  node_daemon_quota_hygiene_v014_before:
+    "Long sessions could accumulate background caches, and stale quota files or TUN proxies could stall requests.",
+  node_daemon_quota_hygiene_v014_after:
+    "Idle eviction and streaming bounds hold daemon memory steady, Antigravity refreshes quota and sign-in checks reliably, and web search and relays work behind proxy setups.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {

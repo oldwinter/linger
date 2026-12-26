@@ -1,4 +1,4 @@
-import { act, fireEvent, renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activeDay,
@@ -24,11 +24,12 @@ afterEach(() => {
 });
 
 describe("account-local interface choice", () => {
-  it("starts simple in a new profile even with another account's visits", () => {
+  it("starts in Everyday Mode ('simple') in a new profile even with another account's visits", () => {
     localStorage.setItem("last-room.v1:other", "{}");
     localStorage.setItem("linger.theme", "dark");
     expect(readDiscovery("new").mode).toBe("simple");
   });
+
   it.each([
     "last-room.v1:me",
     "linger.room-composer-history:me:t:r",
@@ -42,42 +43,51 @@ describe("account-local interface choice", () => {
     localStorage.setItem(modeKey("me"), JSON.stringify(silence("simple")));
     expect(readDiscovery("me").mode).toBe("simple");
   });
+
   it("freezes the first decision before visiting a Room and restores explicit choices on restart", () => {
     const first = renderHook(() => useInterfacePreferences("me"));
     localStorage.setItem("last-room.v1:me", "{}");
     first.unmount();
     const second = renderHook(() => useInterfacePreferences("me"));
     expect(second.result.current.simple).toBe(true);
+    expect(second.result.current.layoutPolicy.layoutKind).toBe("everyday");
     act(() => second.result.current.choose("expert"));
     second.unmount();
-    expect(
-      renderHook(() => useInterfacePreferences("me")).result.current.simple,
-    ).toBe(false);
+    const third = renderHook(() => useInterfacePreferences("me"));
+    expect(third.result.current.simple).toBe(false);
+    expect(third.result.current.layoutPolicy.layoutKind).toBe("engineering");
     expect(readDiscovery("other").mode).toBe("simple");
   });
-  it("never persists preview or mutates the expert tabs", () => {
+
+  it("hot-switches symmetrically between Everyday and Engineering without mutating persisted right-panel tabs", () => {
     const { result, unmount } = renderHook(() => useInterfacePreferences("me"));
-    const before = localStorage.getItem(modeKey("me"));
     const scope = { accountId: "me", tenantId: "t", roomId: "r" };
-    const expert = openPanelTab(scope, {
+    const initialTabs = openPanelTab(scope, {
       kind: "terminals",
       title: "Terminals",
     });
-    const ephemeral = { ...scope, temporary: {} };
-    act(() => result.current.explore("routines"));
-    openPanelTab(ephemeral, { kind: "routines", title: "Routines" });
-    expect(result.current.preview).toBe(true);
-    expect(readPanelTabState(ephemeral).activeTabId).toBe("routines:current");
-    expect(readPanelTabState(scope)).toEqual(expert);
-    expect(localStorage.getItem(modeKey("me"))).toBe(before);
-    act(() => result.current.returnToChat());
+
     expect(result.current.simple).toBe(true);
-    act(() => result.current.explore());
+    expect(result.current.preview).toBe(false);
+    expect(result.current.showExplore).toBe(false);
+    expect(result.current.invitation).toBeUndefined();
+
+    act(() => result.current.choose("expert"));
+    expect(result.current.simple).toBe(false);
+    expect(result.current.layoutPolicy.layoutKind).toBe("engineering");
+    expect(readPanelTabState(scope)).toEqual(initialTabs);
+
+    act(() => result.current.choose("simple"));
+    expect(result.current.simple).toBe(true);
+    expect(result.current.layoutPolicy.layoutKind).toBe("everyday");
+    expect(readPanelTabState(scope)).toEqual(initialTabs);
+
     unmount();
     expect(
-      renderHook(() => useInterfacePreferences("me")).result.current.preview,
-    ).toBe(false);
+      renderHook(() => useInterfacePreferences("me")).result.current.simple,
+    ).toBe(true);
   });
+
   it("retains explicit mode changes in memory when storage is unavailable", () => {
     const spy = vi
       .spyOn(Storage.prototype, "setItem")
@@ -94,7 +104,7 @@ describe("account-local interface choice", () => {
   });
 });
 
-describe("progressive discovery", () => {
+describe("legacy discovery pure helpers", () => {
   it("counts local calendar days across month and year boundaries", () => {
     expect(
       localDay(new Date(2026, 0, 1, 0, 1)) -
@@ -105,6 +115,7 @@ describe("progressive discovery", () => {
         localDay(new Date(2026, 2, 8, 0, 1)),
     ).toBe(1);
   });
+
   it("requires three completed actions on at least two of the last seven days", () => {
     let state = activeDay(readDiscovery("me"), 10, "terminals");
     state = activeDay(state, 10, "routines");
@@ -115,54 +126,23 @@ describe("progressive discovery", () => {
     expect(recommendation(state, 17)).toBeUndefined();
     expect(activeDay(state, 17).actions).toEqual({ 16: 1 });
   });
-  it("deduplicates retries without retaining event IDs in local storage", () => {
+
+  it("deduplicates operation IDs in memory", () => {
     const accept = completedOperations();
     expect(accept("same")).toBe(true);
     expect(accept("same")).toBe(false);
-    const { result } = renderHook(() => useInterfacePreferences("me"));
-    act(() => {
-      result.current.completed("routines", "private-id");
-      result.current.completed("routines", "private-id");
-    });
-    expect(Object.values(readDiscovery("me").actions)).toEqual([1]);
-    expect(localStorage.getItem(modeKey("me"))).not.toContain("private-id");
   });
-  it("offers a passive entry after five active days without consuming the one invitation", () => {
-    vi.useFakeTimers();
+
+  it("never triggers promotion invitations or legacy explore gates in useInterfacePreferences", () => {
     const { result } = renderHook(() => useInterfacePreferences("me"));
-    for (let day = 1; day <= 5; day++) {
-      vi.setSystemTime(new Date(2026, 0, day));
-      act(() => {
-        fireEvent.keyDown(window, { key: "a" });
-        fireEvent.pointerDown(window);
-      });
-      expect(result.current.showExplore).toBe(day === 5);
-      expect(result.current.reason).toBeUndefined();
-      expect(result.current.simple).toBe(true);
-    }
     act(() => {
-      result.current.markExplored();
-      result.current.completed("routines", "1");
-      result.current.completed("terminals", "2");
+      result.current.completed("routines", "op-1");
+      result.current.completed("terminals", "op-2");
+      result.current.invite();
     });
     expect(result.current.showExplore).toBe(false);
-    vi.setSystemTime(new Date(2026, 0, 6));
-    act(() => result.current.completed("routines", "3"));
-    expect(result.current.reason).toBe("routines");
-    act(() => result.current.invite());
-    expect(result.current.invitation).toBe("routines");
-    act(() => result.current.choose("simple"));
     expect(result.current.invitation).toBeUndefined();
-    expect(readDiscovery("me").quiet).toBe(true);
     expect(result.current.reason).toBeUndefined();
-  });
-  it("does not resume reminders after a manual return", () => {
-    const { result } = renderHook(() => useInterfacePreferences("me"));
-    act(() => {
-      result.current.choose("expert");
-      result.current.choose("simple");
-      result.current.completed("routines", "new");
-    });
-    expect(readDiscovery("me")).toEqual(silence("simple"));
+    expect(result.current.simple).toBe(true);
   });
 });

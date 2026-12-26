@@ -5,8 +5,8 @@
  */
 
 import {
+  exactPreservedLineKey,
   nextFenceState,
-  normalizeMemoryLine,
   type ExplicitForgetOptions,
   type ScopedForgottenLine,
 } from "./guardrail.js";
@@ -137,7 +137,7 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       }
       const targets = content
         .split("\n")
-        .map((line) => line.trim())
+        .map((line) => exactPreservedLineKey(line))
         .filter(Boolean);
       if (targets.length === 0) {
         problems.push(
@@ -145,13 +145,11 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
         );
         continue;
       }
-      if (targets.length === 1 && targets[0] === "*") {
+      if (targets.length === 1 && targets[0]!.trim() === "*") {
         current = current.filter((section) => section.heading !== heading);
         continue;
       }
-      const targetKeys = new Set(
-        targets.map((line) => normalizeMemoryLine(line)),
-      );
+      const targetKeys = new Set(targets);
       current = current.map((section) => {
         if (section.heading !== heading) return section;
         const header = section.lines[0]!;
@@ -166,7 +164,7 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
             body.push(line);
             continue;
           }
-          if (targetKeys.has(normalizeMemoryLine(line))) continue;
+          if (targetKeys.has(exactPreservedLineKey(line))) continue;
           body.push(line);
         }
         return { heading: section.heading, lines: [header, ...body] };
@@ -224,9 +222,9 @@ export function extractExplicitForgetsFromEdits(
     if (!heading) continue;
     const targets = content
       .split("\n")
-      .map((line) => line.trim())
+      .map((line) => exactPreservedLineKey(line))
       .filter(Boolean);
-    if (targets.length === 1 && targets[0] === "*") {
+    if (targets.length === 1 && targets[0]!.trim() === "*") {
       forgottenHeadings.push(heading);
     } else {
       for (const line of targets) {

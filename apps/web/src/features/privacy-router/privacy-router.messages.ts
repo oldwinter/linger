@@ -197,3 +197,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   testerNoFindings: "No sensitive entities detected in this text.",
   testerMaskedLabel: "What the cloud model would receive",
 });
+
+export const privacyPausedBadgeStrings = defineMessages(
+  "privacyPausedBadgeLingerx",
+  {
+    shieldPaused: "Paused",
+  },
+);

@@ -17,6 +17,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   tooltipRollback: "Last update didn't finish · Click for details",
   tooltipFailed: "Update failed · Click to retry",
   tooltipFailedVersion: "Failed to update to {version}",
+  tooltipCheckFailed: "Couldn't check for updates · Click to retry",
 
   // Sheet header single-line status subtitle
   subReadyReload: "Ready to install with a quick page reload",
@@ -63,8 +64,14 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   // Understated rollback / error footnote below the release notes plate
   rollbackBanner:
     "Update verification did not finish. You can retry whenever you're ready.",
-  checkFailedBanner: "Update check failed: {error}",
-  failedBanner: "Update failed: {error}",
+  checkFailedNetworkBanner:
+    "Unable to reach the update server. Check your internet connection and try again.",
+  checkFailedGenericBanner:
+    "Couldn't check for updates right now. Please try again later.",
+  installFailedNetworkBanner:
+    "The update download was interrupted. Check your internet connection and try again.",
+  installFailedGenericBanner:
+    "Could not complete the update. Please try again later.",
   failedNetworkTitle: "Network or proxy connection interrupted",
   failedNetworkCachedHint:
     "{downloaded} of {total} cached locally — retrying will resume from where it stopped.",

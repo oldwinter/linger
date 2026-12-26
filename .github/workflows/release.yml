@@ -480,7 +480,18 @@ jobs:
           echo "OK: APK zipalign -c -P 16 4 passed"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
           cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64.apk"
-          ls -lh "$RELEASE_OUT/assets"
+          echo "==> Building signed infer_pack_base_arm64 Split APK..."
+          bash ../scripts/build-android-infer-pack.sh \
+            --variant release \
+            --abi arm64-v8a \
+            --base-apk "$apk" \
+            --out-dir "$RELEASE_OUT/infer-pack" \
+            --apk-filename "LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 \
+            "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs \
+            "$RELEASE_OUT/infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk"
+          ls -lh "$RELEASE_OUT/assets" "$RELEASE_OUT/infer-pack"
       - name: Remove temporary Android signing files
         if: always()
         run: rm -f "$RUNNER_TEMP/release-keystore.p12"
@@ -507,6 +518,12 @@ jobs:
         with:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64.apk
           archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-infer-pack-base-arm64-${{ env.RELEASE_VERSION }}
+          path: ${{ env.RELEASE_OUT }}/infer-pack
           if-no-files-found: error
           retention-days: 7
 
@@ -821,6 +838,51 @@ jobs:
           path: ${{ runner.temp }}/release-summary
           if-no-files-found: error
           retention-days: 3
+
+  publish-android-infer-pack:
+    name: publish (android-infer-pack)
+    needs: [prepare, build-android, release]
+    if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-infer-pack-base-arm64-${{ needs.prepare.outputs.version }}
+          path: infer-pack
+      - name: Publish signed infer_pack_base_arm64 Split APK to companion packs tag
+        env:
+          GH_TOKEN: ${{ env.RELEASE_REPO == github.repository && github.token || secrets.LINGER_RELEASE_TOKEN }}
+          RELEASE_DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_DRY_RUN" = "true" ]; then
+            echo "::error::Refusing to publish infer_pack_base_arm64 during dry_run=true."
+            exit 1
+          fi
+          (cd infer-pack && sha256sum -c SHA256SUMS.txt)
+          packs_tag="packs-${RELEASE_TAG}"
+          if gh release view "$packs_tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "$packs_tag" --repo "$RELEASE_REPO" --clobber \
+              "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk" \
+              "infer-pack/infer-pack-base-manifest-arm64-v8a.json" \
+              "infer-pack/SHA256SUMS.txt"
+          else
+            gh release create "$packs_tag" \
+              --repo "$RELEASE_REPO" \
+              --prerelease \
+              --latest=false \
+              --title "LingerX ${RELEASE_VERSION} Companion Packs" \
+              --notes "Signed Android infer_pack_base_arm64 Split APK companion assets for ${RELEASE_TAG}." \
+              "infer-pack/LingerX-${RELEASE_VERSION}-android-arm64-infer-pack-base.apk" \
+              "infer-pack/infer-pack-base-manifest-arm64-v8a.json" \
+              "infer-pack/SHA256SUMS.txt"
+          fi
 
   prune-caches:
     needs: [build, build-linux, build-win32, build-android]

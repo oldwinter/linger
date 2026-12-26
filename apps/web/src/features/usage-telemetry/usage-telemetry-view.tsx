@@ -1,8 +1,9 @@
 import { Activity01Icon, RefreshIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
   SegmentedTabs,
@@ -25,6 +26,7 @@ import type {
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import { DailyTokenBarChart } from "./daily-token-bar-chart";
 import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
@@ -95,13 +97,26 @@ function formatFailureCodeLabel(code: string, t: Translate): string {
  * alongside Hardware Monitor under Settings › System.
  */
 export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
+  return <UsageTelemetryViewBody key={tenantId} tenantId={tenantId} />;
+}
+
+function UsageTelemetryViewBody({ tenantId }: UsageTelemetryViewProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const [range, setRange] = useState<TeamHubTenantUsageSummaryRange>("7d");
+  const refetchInFlightRef = useRef(false);
 
   const query = useQuery(
     tenantUsageSummaryQueryOptions(client, tenantId, { range }),
   );
+
+  function handleRefetch() {
+    if (refetchInFlightRef.current || query.isFetching) return;
+    refetchInFlightRef.current = true;
+    void query.refetch().finally(() => {
+      refetchInFlightRef.current = false;
+    });
+  }
 
   const rangeTabs: readonly SegmentedTab<TeamHubTenantUsageSummaryRange>[] = [
     { id: "7d", label: t(m.range7d) },
@@ -129,7 +144,7 @@ export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
           <Button
             aria-label={t(m.refresh)}
             loading={query.isFetching}
-            onClick={() => void query.refetch()}
+            onClick={handleRefetch}
             size="compact"
             tone="secondary"
           >
@@ -138,6 +153,28 @@ export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
           </Button>
         </div>
       </header>
+
+      {query.isError && query.data ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2"
+          data-testid="usage-refresh-error"
+        >
+          <div className="min-w-0 flex-1">
+            <FormFeedback tone="danger">
+              {t(uxr.usageRefreshFailed)}
+            </FormFeedback>
+          </div>
+          <Button
+            loading={query.isFetching}
+            onClick={handleRefetch}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(m.retry)}
+          </Button>
+        </div>
+      ) : null}
 
       {query.isPending && !query.data ? (
         <UsageTelemetrySkeleton label={t(m.loading)} />
@@ -154,7 +191,7 @@ export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
           </p>
           <Button
             className="mt-4"
-            onClick={() => void query.refetch()}
+            onClick={handleRefetch}
             size="default"
             tone="secondary"
           >

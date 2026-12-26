@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -489,10 +490,54 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
       "false",
     );
 
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    await act(async () => {
+      await api.setQuickPanelShortcut("Shift+F12");
+    });
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
     // Switch shortcut to Alt+Space, then try Quick Panel -> Spring mini panel unlocks.
     fireEvent.click(screen.getByTestId("onboarding-lx-preset-alt"));
     await waitFor(() =>
       expect(api.setQuickPanelShortcut).toHaveBeenCalledWith("Alt+Space"),
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-default")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("onboarding-lx-preset-alt")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.click(screen.getByTestId("onboarding-lx-record-shortcut"));
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("onboarding-lx-record-shortcut"));
+    expect(screen.getByTestId("onboarding-lx-record-shortcut")).toHaveAttribute(
+      "aria-pressed",
+      "false",
     );
 
     fireEvent.click(screen.getByTestId("onboarding-lx-try-shortcut"));
@@ -517,6 +562,44 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
     expect(screen.getByTestId("onboarding-lx-bg-download")).toHaveTextContent(
       "50%",
     );
+
+    const organizeStarter = screen.getByTestId(
+      "onboarding-lx-starter-organize",
+    );
+    const folderStarter = screen.getByTestId("onboarding-lx-starter-folder");
+    const chatStarter = screen.getByTestId("onboarding-lx-starter-chat");
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "true");
+    expect(folderStarter).toHaveAttribute("aria-pressed", "false");
+    expect(chatStarter).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.focus(folderStarter);
+    expect(folderStarter).toHaveAttribute("aria-pressed", "true");
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "false");
+    expect(folderStarter).toHaveClass("olx-starter-card--active");
+    expect(organizeStarter).not.toHaveClass("olx-starter-card--active");
+
+    fireEvent.mouseEnter(chatStarter);
+    expect(chatStarter).toHaveAttribute("aria-pressed", "true");
+    expect(folderStarter).toHaveAttribute("aria-pressed", "false");
+    expect(chatStarter).toHaveClass("olx-starter-card--active");
+
+    chatStarter.focus();
+    for (const shortcut of [
+      { key: "ArrowLeft", altKey: true },
+      { key: "ArrowRight", metaKey: true },
+      { key: "1", ctrlKey: true },
+    ]) {
+      expect(fireEvent.keyDown(chatStarter, shortcut)).toBe(true);
+      expect(chatStarter).toHaveFocus();
+      expect(chatStarter).toHaveAttribute("aria-pressed", "true");
+    }
+    expect(onFill).not.toHaveBeenCalled();
+    fireEvent.keyDown(chatStarter, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(organizeStarter);
+    expect(organizeStarter).toHaveAttribute("aria-pressed", "true");
+    expect(chatStarter).toHaveAttribute("aria-pressed", "false");
+    expect(organizeStarter).toHaveClass("olx-starter-card--active");
+    expect(chatStarter).not.toHaveClass("olx-starter-card--active");
 
     // Click starter #2 (read-only folder grant) -> calls native picker & seeds composer.
     fireEvent.click(screen.getByTestId("onboarding-lx-starter-folder"));
@@ -710,11 +793,12 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     expect(trigger).not.toHaveTextContent("0 B");
   });
 
-  it("shows sticky Back to Simple Chat bar and 5 essentials in Settings under Simple Mode with collapsible Expert toggle", async () => {
+  it("shows flat 3-group 8-item Everyday settings without return bar and offers 1-click Engineering mode switch", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const choose = vi.fn();
 
     render(
       <QueryClientProvider client={queryClient}>
@@ -723,7 +807,7 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
             initialEntries={["/t/tenant-northstar/settings/models"]}
           >
             <InterfaceContext
-              value={makeInterfaceContextValue({ simple: true })}
+              value={makeInterfaceContextValue({ choose, simple: true })}
             >
               <OnboardingLxProvider
                 accountId="acct-simple"
@@ -749,20 +833,22 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId("simple-settings-return-bar")).toHaveTextContent(
-      "Back to Simple Chat",
-    );
-    expect(screen.getByTestId("simple-settings-essentials-nav")).toBeVisible();
-    // Expert-only sections like Experimental features stay collapsed by default.
+    expect(
+      screen.queryByTestId("simple-settings-return-bar"),
+    ).not.toBeInTheDocument();
+    const everydayNav = screen.getByTestId("everyday-settings-nav");
+    expect(everydayNav).toBeVisible();
+    expect(within(everydayNav).getAllByRole("link")).toHaveLength(8);
     expect(
       screen.queryByRole("link", { name: "Experimental features" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("simple-settings-toggle-expert"));
-    // Flat expert groups reveal Experimental features and Extensions immediately.
-    expect(
-      screen.getByRole("link", { name: "Experimental features" }),
-    ).toBeVisible();
+    const switchBtn = screen.getByTestId(
+      "everyday-settings-switch-engineering",
+    );
+    expect(switchBtn).toHaveTextContent("Switch to Engineering Mode");
+    fireEvent.click(switchBtn);
+    expect(choose).toHaveBeenCalledWith("expert");
   });
 
   it("avoids stacking ModelSetup and AppSetup simultaneously inside LocalComputerGate in Simple Mode", async () => {

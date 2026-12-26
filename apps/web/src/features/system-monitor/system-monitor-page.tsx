@@ -12,7 +12,7 @@ import {
 import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -20,6 +20,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAirgap } from "@/features/airgap/airgap-context";
 import { UsageTelemetryView } from "@/features/usage-telemetry/usage-telemetry-view";
 import { usageTelemetryMessages } from "@/features/usage-telemetry/usage-telemetry.messages";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
@@ -33,7 +34,16 @@ import {
   readLastModelsComputer,
   writeLastModelsComputer,
 } from "@/features/local-models/last-models-computer";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import {
+  SettingRow,
+  SettingsCard,
+  SettingsPage,
+  SettingsSection,
+} from "@/features/settings/settings-ui";
 import type { EventSourceFactory } from "@/features/teamhub/event-stream";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -63,6 +73,11 @@ const StorageManagerTab = lazy(
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
     default: module.HerdrCoreComputerDialog,
+  })),
+);
+const LazyRearviewLedgerCard = lazy(() =>
+  import("@/features/rearview-lingerx/rearview-card").then((module) => ({
+    default: module.RearviewLedgerCard,
   })),
 );
 
@@ -235,9 +250,14 @@ export function SystemMonitorPage({
   streamBaseUrl,
 }: SystemMonitorPageProps = {}) {
   const t = useT();
+  const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const { client } = useTeamHubRuntime();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams, setSearchParams] = useSearchParams();
+
+  if (!layoutPolicy.showSystemEngineeringTabs) {
+    return <EverydayPrivacyStoragePage tenantId={tenantId} />;
+  }
 
   const tabParam = searchParams.get("tab");
   const activeSurfaceTab: SystemMonitorSurfaceTab =
@@ -645,6 +665,75 @@ function EmptyState({
       </p>
       {action}
     </section>
+  );
+}
+
+function EverydayPrivacyStoragePage({
+  tenantId,
+}: {
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const airgap = useAirgap();
+  const airgapDisabled =
+    airgap.busy || (airgap.orgPolicyLocked && airgap.enabled);
+
+  return (
+    <div data-testid="everyday-privacy-storage-page">
+      <SettingsPage title={t(lm.privacyAndStorageTitle)}>
+        <p className="-mt-4 text-sm text-muted-foreground">
+          {t(lm.privacyAndStorageSubtitle)}
+        </p>
+        <SettingsSection title={t(lm.privacyControlsHeading)}>
+          <SettingsCard>
+            <SettingRow
+              description={t(lm.privacyLocalOnlyDescription)}
+              label={t(lm.privacyLocalOnlyTitle)}
+            >
+              <input
+                aria-label={t(lm.privacyLocalOnlyTitle)}
+                checked={airgap.enabled}
+                className="agent-connector-switch"
+                data-testid="everyday-privacy-airgap-switch"
+                data-voice-risk="never"
+                disabled={airgapDisabled}
+                onChange={(event) => {
+                  void airgap.setEnabled(
+                    event.target.checked,
+                    "everyday-settings",
+                  );
+                }}
+                role="switch"
+                type="checkbox"
+              />
+            </SettingRow>
+            <SettingRow
+              description={t(lm.privacyAirlockRowDescription)}
+              label={t(lm.privacyAirlockRowTitle)}
+            >
+              <Link
+                className={buttonClassName({
+                  size: "compact",
+                  tone: "secondary",
+                })}
+                data-testid="everyday-privacy-airlock-link"
+                to={`/t/${encodeURIComponent(tenantId)}/settings/privacy-router`}
+              >
+                {t(lm.privacyAirlockRowAction)}
+              </Link>
+            </SettingRow>
+          </SettingsCard>
+        </SettingsSection>
+
+        <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
+          <LazyRearviewLedgerCard tenantId={tenantId} />
+        </Suspense>
+
+        <Suspense fallback={<Skeleton className="h-48 w-full rounded-xl" />}>
+          <StorageManagerTab tenantId={tenantId} />
+        </Suspense>
+      </SettingsPage>
+    </div>
   );
 }
 

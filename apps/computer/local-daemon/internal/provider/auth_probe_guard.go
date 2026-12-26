@@ -35,10 +35,11 @@ const (
 var defaultAuthProbeFlight = newAuthProbeSingleFlight()
 
 type authProbeFlightCall struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	outcome runtimeProbeOutcome
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	canceled bool
+	outcome  runtimeProbeOutcome
 }
 
 // authProbeSingleFlight coalesces concurrent authentication probes targeting
@@ -64,10 +65,10 @@ func (f *authProbeSingleFlight) do(
 		return canceledProbeOutcome(err), false
 	}
 	f.mu.Lock()
-	if existing, ok := f.inFlight[key]; ok {
+	if existing, ok := f.inFlight[key]; ok && !existing.canceled {
 		existing.waiters++
 		f.mu.Unlock()
-		return f.await(ctx, existing), true
+		return f.await(ctx, key, existing), true
 	}
 	// Individual authentication probes apply their own stage-scoped
 	// boundedAuthTimeout(timeout) deadlines (for example Claude checks the host
@@ -96,10 +97,10 @@ func (f *authProbeSingleFlight) do(
 		close(call.done)
 	}()
 
-	return f.await(ctx, call), false
+	return f.await(ctx, key, call), false
 }
 
-func (f *authProbeSingleFlight) await(ctx context.Context, call *authProbeFlightCall) runtimeProbeOutcome {
+func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *authProbeFlightCall) runtimeProbeOutcome {
 	select {
 	case <-call.done:
 		return cloneProbeOutcome(call.outcome)
@@ -107,16 +108,36 @@ func (f *authProbeSingleFlight) await(ctx context.Context, call *authProbeFlight
 		f.mu.Lock()
 		call.waiters--
 		lastWaiter := call.waiters == 0
+		if lastWaiter {
+			call.canceled = true
+			if f.inFlight[key] == call {
+				delete(f.inFlight, key)
+			}
+		}
 		f.mu.Unlock()
 		if lastWaiter {
 			call.cancel()
 			<-call.done
-			// If the probe completed with a result before observing cancel,
-			// respect the caller's context status when it already timed out.
+			// Preserve an explicit authentication_required verdict if the
+			// flight already observed sign-out before cancellation took effect.
+			if call.outcome.Status == "authentication_required" {
+				return cloneProbeOutcome(call.outcome)
+			}
+			// If the probe completed with a timeout or was canceled because the
+			// caller's deadline expired, align timedOut, failureKind, and message
+			// with the caller's context status.
 			if call.outcome.Status == "error" && (call.outcome.timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 				out := cloneProbeOutcome(call.outcome)
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					out.timedOut = true
+					out.failureKind = runtimeProbeFailureTimeout
+					if !call.outcome.timedOut || call.outcome.failureKind == runtimeProbeFailureCanceled || out.Message == "" {
+						out.Message = "Runtime authentication check timed out"
+					}
+				} else if errors.Is(ctx.Err(), context.Canceled) {
+					out.timedOut = false
+					out.failureKind = runtimeProbeFailureCanceled
+					out.Message = "Runtime authentication check was canceled"
 				}
 				return out
 			}
@@ -152,7 +173,7 @@ func authProbeFlightKey(runtimeType, executable string, environment map[string]s
 	_, _ = fmt.Fprintf(sum, "type=%s\x00exe=%s\x00timeout=%d\x00home=%s\x00tmp=%s\x00skipCat=%t\x00skipWin=%t\x00agyWrap=%t\x00",
 		runtimeType,
 		executable,
-		boundedAuthTimeout(timeout).Nanoseconds(),
+		boundedAuthTimeoutForRuntime(runtimeType, timeout).Nanoseconds(),
 		options.runtimeHomeRoot,
 		options.tempBase,
 		options.skipModelCatalog,

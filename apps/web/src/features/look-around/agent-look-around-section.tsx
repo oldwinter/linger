@@ -597,6 +597,7 @@ export function AgentLookAroundSection({
           </p>
         </div>
         <Button
+          data-voice-risk="never"
           disabled={
             !canEdit ||
             triggerRunMutation.isPending ||
@@ -687,6 +688,7 @@ export function AgentLookAroundSection({
                 aria-checked={Boolean(config.enabled)}
                 aria-label={t(m.toggleLabel)}
                 className="group relative -my-2 -mr-1.5 inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
+                data-voice-risk="never"
                 disabled={formDisabled}
                 onClick={() => {
                   if (
@@ -1122,6 +1124,7 @@ export function AgentLookAroundSection({
                   ) : null}
                 </div>
                 <Button
+                  data-voice-risk="never"
                   disabled={formDisabled}
                   size="compact"
                   tone="primary"
@@ -1353,6 +1356,7 @@ export function AgentLookAroundSection({
                           aria-label={t(a11y.promoteSuggestionTarget, {
                             title: item.title,
                           })}
+                          data-voice-risk="never"
                           disabled={busy}
                           onClick={() => handlePromoteSuggestion(item.id)}
                           size="compact"
@@ -1371,6 +1375,7 @@ export function AgentLookAroundSection({
                           aria-label={t(a11y.snoozeSuggestionTarget, {
                             title: item.title,
                           })}
+                          data-voice-risk="never"
                           disabled={busy}
                           onClick={() => handleSnoozeSuggestion(item.id)}
                           size="compact"
@@ -1383,7 +1388,7 @@ export function AgentLookAroundSection({
                           aria-label={t(a11y.dismissSuggestionTarget, {
                             title: item.title,
                           })}
-                          data-voice-close=""
+                          data-voice-risk="never"
                           disabled={busy}
                           onClick={() => queueDismiss(item)}
                           size="compact"

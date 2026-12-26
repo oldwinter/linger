@@ -1356,3 +1356,54 @@ func TestSavedHostAccountSwitchRecoversAfterTenantOutage(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeRelayWelcomeClearsStaleVPNEndpointsOnlyWhenExplicitlyEmpty(t *testing.T) {
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	addedAt := time.Now().UTC().Truncate(time.Second)
+	host := config.HostProfile{
+		ID:            "relay_vpn_clear",
+		Name:          "VPN Mac",
+		Mode:          config.HostModeRelay,
+		HostPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		RelayURL:      "wss://relay.example.test",
+		VPNNoiseURLs:  []string{"ws://10.126.126.2:39081"},
+		AddedAt:       addedAt,
+	}
+	if err := cfg.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer s.Close()
+	s.mu.Lock()
+	s.connGen = 1
+	s.phase = PhaseConnected
+	s.identityHostID = host.ID
+	s.profileAddedAt = addedAt
+	s.mu.Unlock()
+
+	// Legacy welcome omitting VPN (nil) preserves existing VPNNoiseURLs.
+	s.mergeRelayWelcome(host.ID, 1, addedAt, relaytransport.WelcomePayload{
+		Type: "welcome",
+		LAN:  []string{"ws://192.168.1.42:39081"},
+		VPN:  nil,
+	})
+	got, _ := cfg.Host(host.ID)
+	if len(got.VPNNoiseURLs) != 1 || got.VPNNoiseURLs[0] != "ws://10.126.126.2:39081" {
+		t.Fatalf("legacy welcome clobbered VPNNoiseURLs: %v", got.VPNNoiseURLs)
+	}
+
+	// Explicit empty VPN slice clears stale VPNNoiseURLs.
+	s.mergeRelayWelcome(host.ID, 1, addedAt, relaytransport.WelcomePayload{
+		Type: "welcome",
+		LAN:  []string{"ws://192.168.1.42:39081"},
+		VPN:  []string{},
+	})
+	got, _ = cfg.Host(host.ID)
+	if len(got.VPNNoiseURLs) != 0 {
+		t.Fatalf("explicit empty welcome.VPN did not clear VPNNoiseURLs: %v", got.VPNNoiseURLs)
+	}
+}

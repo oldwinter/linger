@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	defaultRPCHTTPTimeout = 35 * time.Second
-	maxRPCResponseBytes   = 2 * 1024 * 1024
+	defaultRPCHTTPTimeout    = 35 * time.Second
+	maxRPCResponseBytes      = 2 * 1024 * 1024
+	maxRPCRetryAfterCooldown = 86400
 )
 
 // RPC bridge sentinel errors.
@@ -155,9 +157,35 @@ type RPCError struct {
 	Code        string
 	Message     string
 	StatusCode  int
+	RetryAfter  time.Duration
+	RateLimited bool
 	Retryable   bool
 	Sentinel    error
 	TokenHealth *TokenHealthSnapshot
+}
+
+// HTTPStatusCode returns the HTTP status code associated with the RPC failure.
+func (e *RPCError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
+// RetryAfterDuration returns any structured retry delay advertised by upstream.
+func (e *RPCError) RetryAfterDuration() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.RetryAfter
+}
+
+// IsRateLimited reports whether the RPC failure signals upstream rate limiting.
+func (e *RPCError) IsRateLimited() bool {
+	if e == nil {
+		return false
+	}
+	return e.RateLimited || e.StatusCode == http.StatusTooManyRequests
 }
 
 // Error implements the error interface.
@@ -964,16 +992,69 @@ func (t *HTTPTransport) Execute(ctx context.Context, req RPCRequest) (RPCRespons
 	if msg == "" {
 		msg = http.StatusText(resp.StatusCode)
 	}
+	retryAfter, rateLimited := parseRPCRateLimitHeaders(time.Now(), resp.StatusCode, resp.Header, code)
 	health := errBody.TokenHealth.toSnapshot()
 	sentinel := mapRPCErrorSentinel(resp.StatusCode, code)
 	return RPCResponse{TokenHealth: health}, &RPCError{
 		Code:        code,
 		Message:     msg,
 		StatusCode:  resp.StatusCode,
-		Retryable:   errBody.Error.Retryable || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout,
+		RetryAfter:  retryAfter,
+		RateLimited: rateLimited,
+		Retryable:   errBody.Error.Retryable || rateLimited || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout,
 		Sentinel:    sentinel,
 		TokenHealth: health,
 	}
+}
+
+func parseRPCRateLimitHeaders(now time.Time, statusCode int, headers http.Header, code string) (time.Duration, bool) {
+	retryAfter, hasRetryAfter := parseRPCOptionalRetryAfter(now, headers.Get("Retry-After"))
+	remainingZero := strings.TrimSpace(headers.Get("X-RateLimit-Remaining")) == "0"
+	rateLimited := statusCode == http.StatusTooManyRequests ||
+		code == "GOOGLE_DIRECT_RATE_LIMITED" ||
+		(statusCode == http.StatusForbidden && (hasRetryAfter || remainingZero))
+	if rateLimited && retryAfter == 0 {
+		retryAfter = parseRPCRateLimitReset(now, headers.Get("X-RateLimit-Reset"))
+	}
+	return retryAfter, rateLimited
+}
+
+func parseRPCOptionalRetryAfter(now time.Time, value string) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	maxDur := time.Duration(maxRPCRetryAfterCooldown) * time.Second
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds <= 0 {
+			return 0, false
+		}
+		return time.Duration(min(seconds, maxRPCRetryAfterCooldown)) * time.Second, true
+	}
+	if retryAt, err := http.ParseTime(value); err == nil && retryAt.After(now) {
+		return min(retryAt.Sub(now), maxDur), true
+	}
+	return 0, false
+}
+
+func parseRPCRateLimitReset(now time.Time, value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0
+	}
+	maxDur := time.Duration(maxRPCRetryAfterCooldown) * time.Second
+	if parsed > now.Unix() {
+		delta := time.Unix(parsed, 0).Sub(now)
+		return min(max(delta, time.Second), maxDur)
+	}
+	if parsed <= maxRPCRetryAfterCooldown {
+		return time.Duration(parsed) * time.Second
+	}
+	return 0
 }
 
 func mapRPCErrorSentinel(statusCode int, code string) error {

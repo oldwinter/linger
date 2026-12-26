@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <uses-feature
         android:name="android.hardware.camera"
@@ -41,6 +42,13 @@
             android:required="false" />
         <uses-native-library
             android:name="libvndksupport.so"
+            android:required="false" />
+        <!-- Optional Qualcomm FastRPC libraries for Android 12+ linker namespace compatibility. -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
             android:required="false" />
 
         <activity
@@ -81,8 +89,17 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".ondevice.ModelDownloadForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <receiver
             android:name=".core.VoicePackInstallReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".core.NativePackInstallReceiver"
             android:exported="false" />
 
         <provider

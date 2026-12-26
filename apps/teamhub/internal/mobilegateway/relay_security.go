@@ -1,6 +1,7 @@
 package mobilegateway
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,10 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -109,16 +113,25 @@ func verifyRelaySPKIPins(parsedPins [][]byte) func(tls.ConnectionState) error {
 }
 
 func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string, ledger *networkactivity.Ledger) (*websocket.Dialer, error) {
-	parsedPins, err := parseRelaySPKIPins(spkiPins)
+	return relayDialerForLinkWithOptions(context.Background(), relayDialOptions{
+		publicOnly: publicOnly,
+		spkiPins:   spkiPins,
+		endpoint:   endpoint,
+		ledger:     ledger,
+	})
+}
+
+func relayDialerForLinkWithOptions(ctx context.Context, opts relayDialOptions) (*websocket.Dialer, error) {
+	parsedPins, err := parseRelaySPKIPins(opts.spkiPins)
 	if err != nil {
 		return nil, err
 	}
-	if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(endpoint), "wss://") {
-		return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, endpoint)
+	if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(opts.endpoint), "wss://") {
+		return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, opts.endpoint)
 	}
-	dialer := relayDialer(publicOnly, ledger)
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		RootCAs:    opts.rootCAs,
 	}
 	if len(parsedPins) > 0 {
 		// InsecureSkipVerify disables default CA chain validation so IP-SAN or
@@ -127,8 +140,56 @@ func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string, led
 		tlsCfg.InsecureSkipVerify = true
 		tlsCfg.VerifyConnection = verifyRelaySPKIPins(parsedPins)
 	}
-	dialer.TLSClientConfig = tlsCfg
-	return dialer, nil
+
+	airgapBlocked := func() bool {
+		return airgap.Enabled() || (opts.isAirGapped != nil && opts.isAirGapped())
+	}
+	kind := opts.kind
+	if kind == "" {
+		kind = "control"
+	}
+	if airgapBlocked() {
+		return &websocket.Dialer{
+			HandshakeTimeout: handshakeTimeout,
+			TLSClientConfig:  tlsCfg,
+			Proxy:            nil,
+			NetDialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					host = hostFromURL(opts.endpoint)
+				}
+				airgap.RecordBlocked(opts.ledger, networkactivity.Scope{}, networkactivity.SourceRelay, kind, host)
+				return nil, airgap.ErrBlocked
+			},
+		}, nil
+	}
+
+	if targetURL, eligibleErr := validateProxyRelayTarget(opts.endpoint); eligibleErr == nil {
+		proxyChoice, proxyErr := resolveRelayProxy(ctx, targetURL, opts.getenv, opts.sysProxy)
+		if proxyErr != nil {
+			secrets := collectProxySecrets(opts.getenv)
+			safeErr := redactSecretsFromError(proxyErr, secrets)
+			return &websocket.Dialer{
+				HandshakeTimeout: handshakeTimeout,
+				TLSClientConfig:  tlsCfg,
+				Proxy: func(*http.Request) (*url.URL, error) {
+					return nil, safeErr
+				},
+			}, nil
+		}
+		if proxyChoice != nil {
+			secrets := collectProxySecrets(opts.getenv, proxyChoice.url)
+			targetHost := netaddr.NormalizeHost(targetURL.Hostname())
+			return newProxiedRelayDialer(proxyChoice, targetHost, tlsCfg, opts, airgapBlocked, secrets), nil
+		}
+	}
+
+	return &websocket.Dialer{
+		HandshakeTimeout: handshakeTimeout,
+		TLSClientConfig:  tlsCfg,
+		NetDialContext:   newDirectRelayDialContext(opts, airgapBlocked),
+		Proxy:            nil,
+	}, nil
 }
 
 func parseRelayStaticPublicKey(raw string) (ed25519.PublicKey, error) {

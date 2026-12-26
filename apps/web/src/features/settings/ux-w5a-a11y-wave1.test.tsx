@@ -193,12 +193,12 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       const health: ResourceHealth = {
         sampledAtMs: Date.now(),
         daemonReachable: true,
-        hostMemoryPressure: "warning",
+        hostMemoryPressure: "critical",
         hostRamTotalBytes: 24 * 1024 ** 3,
-        hostRamAvailableBytes: 12 * 1024 ** 3,
-        hostRamUsedBytes: 12 * 1024 ** 3,
-        hostSwapUsedBytes: 0,
-        hostSwapTotalBytes: 4 * 1024 ** 3,
+        hostRamAvailableBytes: 0.9 * 1024 ** 3,
+        hostRamUsedBytes: 23.1 * 1024 ** 3,
+        hostSwapUsedBytes: 9.0 * 1024 ** 3,
+        hostSwapTotalBytes: 12 * 1024 ** 3,
         hostCompressedBytes: 0,
         loadAvg: [1.2, 1.0, 0.9],
         activeOperationsCount: 0,
@@ -396,7 +396,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       const runtime = createTestTeamHubRuntime();
 
       function Harness() {
-        const { openDebugPanel, state } = useDeveloperMode();
+        const { debugPanelOpen, openDebugPanel, state } = useDeveloperMode();
         return (
           <>
             <button
@@ -407,7 +407,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
             >
               Open debug
             </button>
-            <DebugPanelDrawer />
+            {debugPanelOpen ? <DebugPanelDrawer /> : null}
           </>
         );
       }
@@ -429,6 +429,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
             </AirgapProvider>
           </TeamHubRuntimeProvider>
         </QueryClientProvider>,
+        { reactStrictMode: true },
       );
 
       const opener = screen.getByTestId("outside-opener");
@@ -475,6 +476,24 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
         window.dispatchEvent(preventedEscape);
       });
       expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      // A native modal consumes Escape via cancel, after keydown bubbles.
+      const foreground = document.createElement("dialog");
+      foreground.open = true;
+      foreground.dataset.modal = "true";
+      const action = document.createElement("button");
+      foreground.append(action);
+      document.body.append(foreground);
+      try {
+        action.focus();
+        expect(fireEvent.keyDown(action, { key: "Tab" })).toBe(true);
+        expect(action).toHaveFocus();
+        expect(fireEvent.keyDown(action, { key: "Escape" })).toBe(true);
+        expect(drawer).toBeInTheDocument();
+      } finally {
+        foreground.remove();
+      }
+      last.focus();
 
       // Unhandled Escape closes drawer and restores focus to opener via microtask
       fireEvent.keyDown(window, { key: "Escape" });
@@ -922,6 +941,13 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       expect(tabbableBars).toHaveLength(1);
       const firstBar = tabbableBars[0] as HTMLElement;
       firstBar.focus();
+      expect(
+        fireEvent.keyDown(firstBar, { key: "ArrowRight", altKey: true }),
+      ).toBe(true);
+      expect(fireEvent.keyDown(firstBar, { key: "End", ctrlKey: true })).toBe(
+        true,
+      );
+      expect(document.activeElement).toBe(firstBar);
       fireEvent.keyDown(firstBar, { key: "ArrowRight" });
       expect(document.activeElement?.getAttribute("data-day")).toBe(
         buckets[1]!.date,
@@ -1042,6 +1068,17 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       const buttons = within(scenarioGroup).getAllByRole("button");
       expect(buttons).toHaveLength(3);
       buttons[0]!.focus();
+      for (const key of [
+        { key: "ArrowLeft", altKey: true },
+        { key: "ArrowRight", metaKey: true },
+        { key: "End", shiftKey: true },
+        { key: "ArrowRight", isComposing: true },
+        { key: "ArrowRight", keyCode: 229 },
+      ]) {
+        expect(fireEvent.keyDown(buttons[0]!, key)).toBe(true);
+        expect(buttons[0]).toHaveFocus();
+        expect(buttons[0]).toHaveAttribute("aria-pressed", "true");
+      }
       fireEvent.keyDown(buttons[0]!, { key: "ArrowRight" });
       expect(document.activeElement).toBe(buttons[1]);
       expect(buttons[1]).toHaveAttribute("aria-pressed", "true");

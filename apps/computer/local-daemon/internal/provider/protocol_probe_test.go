@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ const (
 	testAgyProtocolVersionFileEnv  = "LINGER_TEST_AGY_PROTOCOL_VERSION_FILE"
 	testAgyProtocolSetConfigFile   = "LINGER_TEST_AGY_SET_CONFIG_FILE"
 	testAgyProtocolRewriteTokenEnv = "LINGER_TEST_AGY_REWRITE_TOKEN"
+	testAgyProtocolSessionDelayEnv = "LINGER_TEST_AGY_SESSION_DELAY_MS"
 )
 
 func init() {
@@ -167,6 +169,11 @@ func runAgyProtocolHelper(metaPath string, args []string) int {
 			})
 			fmt.Println(string(response))
 		case "session/new":
+			if rawDelay := strings.TrimSpace(os.Getenv(testAgyProtocolSessionDelayEnv)); rawDelay != "" {
+				if delayMS, err := strconv.Atoi(rawDelay); err == nil && delayMS > 0 {
+					time.Sleep(time.Duration(delayMS) * time.Millisecond)
+				}
+			}
 			if mode == "auth-error" {
 				fmt.Fprintln(os.Stderr, "simulated session/new error")
 				return 5

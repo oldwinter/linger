@@ -22,7 +22,6 @@ import { RoomHeaderMenu } from "@/features/rooms/room-header-menu";
 import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
 import { ChannelViewOnlyBanner } from "@/features/rooms/chat/room-chat-composer-section";
-import { RecentChats } from "@/features/rooms/interface-mode/mode-controls";
 import { isArchivableRoom } from "@/features/rooms/use-room-archive";
 import { ResultRow } from "@/features/search/global-search-rows";
 import { useSearchGroups } from "@/features/search/use-global-search-results";
@@ -1041,36 +1040,7 @@ describe("Settings > Channels ?open= deep-link & View chat back-link", () => {
   });
 });
 
-describe("Simple mode RecentChats & Cmd+K Global Search channel rows", () => {
-  it("renders localized channel name & brand icon in Simple mode RecentChats", async () => {
-    const feishuRoom = makeRoom("room-feishu", {
-      channel: "feishu",
-      name: "Feishu",
-    });
-    render(
-      <MemoryRouter>
-        <RecentChats
-          activity={
-            {
-              failedRoomIds: [],
-              runningRoomIds: [],
-              runningTasksByRoom: new Map(),
-            } as unknown as Parameters<typeof RecentChats>[0]["activity"]
-          }
-          onActions={() => undefined}
-          onSearch={() => undefined}
-          pending={0}
-          rooms={[feishuRoom]}
-          tenantId="tenant-a"
-        />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /Recent/i }));
-    const item = await screen.findByRole("menuitem", { name: "Feishu" });
-    expect(item.querySelector("svg rect")).not.toBeNull();
-  });
-
+describe("Cmd+K Global Search channel rows", () => {
   it("renders brand icon and external channel subtitle in Global Search ResultRow", () => {
     const wechatRoom = makeRoom("room-wechat", {
       channel: "wechat",

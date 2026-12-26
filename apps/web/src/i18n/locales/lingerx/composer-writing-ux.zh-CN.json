@@ -1,0 +1,22 @@
+{
+  "composerWritingUxLingerx": {
+    "sendShortcutSettingLabel": "发送快捷键",
+    "sendShortcutSettingDescription": "选择按 Enter 直接发送消息，还是按 Enter 换行并用组合键发送。输入法选词期间不会误发。",
+    "sendShortcutOptionEnter": "Enter 发送（Shift+Enter 换行）",
+    "sendShortcutOptionModEnter": "{modEnter} 发送（Enter 换行）",
+    "sendShortcutToggleAria": "快捷键模式：{current}，点击切换为{next}",
+    "sendShortcutToggleTitle": "当前快捷键：{current} · 点击切换为{next}",
+    "sendButtonTitle": "发送（{shortcut}）",
+    "deliveryModeSwitchToQueueNoShortcut": "切换为排队发送",
+    "newlineHint": "{newlineKey} 换行",
+    "expandWritingLabel": "展开写作",
+    "expandWritingTitle": "展开写作（{shortcut}）",
+    "focusSheetTitle": "专注写作",
+    "focusSheetDescription": "在更宽敞的区域编辑长内容。按 Esc 收起，草稿与光标位置会完整保留。",
+    "collapseWritingLabel": "收起写作",
+    "collapseWritingTitle": "收起写作（Esc）",
+    "characterCount": "{count} / {limit}",
+    "characterCountAria": "已输入 {count} / {limit} 个字符",
+    "browserPreferenceLabel": "消息发送快捷键"
+  }
+}

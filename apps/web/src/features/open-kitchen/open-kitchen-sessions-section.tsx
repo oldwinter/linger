@@ -29,6 +29,7 @@ import type {
   OpenKitchenProfileSitesSnapshot,
   OpenKitchenWindow,
 } from "./open-kitchen-types";
+import { WatchPipPreferencesCard } from "./watch-pip-lingerx/watch-pip-controls";
 
 function formatCompactBytes(bytes: number): string {
   if (bytes <= 0) return "—";
@@ -359,7 +360,7 @@ export function OpenKitchenSessionsSection({
                         <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-app-status-success-surface px-1.5 py-0.5 text-2xs font-medium text-app-status-success-text">
                           <span
                             aria-hidden="true"
-                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                            className="size-1.5 shrink-0 rounded-full bg-app-success"
                           />
                           {t(m.sessionsActiveBadge)}
                         </span>
@@ -386,6 +387,7 @@ export function OpenKitchenSessionsSection({
           })}
         </ul>
       )}
+      {!compact ? <WatchPipPreferencesCard /> : null}
     </section>
   );
 }

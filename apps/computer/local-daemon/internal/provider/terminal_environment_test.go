@@ -15,6 +15,16 @@ import (
 	"time"
 )
 
+func TestAppendNPMBinWindows(t *testing.T) {
+	const path = `C:\Tools;C:\Users\Example\AppData\Roaming\npm`
+	if got := appendNPMBin(path, `c:\users\example\appdata\roaming\NPM`, "windows"); got != path {
+		t.Fatalf("duplicate npm directory in %q", got)
+	}
+	if got := appendNPMBin(path, `D:\npm`, "windows"); got != path+`;D:\npm` {
+		t.Fatalf("unexpected search order in %q", got)
+	}
+}
+
 func TestDiscoverUsesInteractiveTerminalPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX terminal fixture")

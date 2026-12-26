@@ -1,6 +1,9 @@
 export const LOCAL_MODELS_UX_IPC = {
   localModelsUxGetEngineLogs: "local-models-ux.get-engine-logs",
   localModelsUxResetDefaults: "local-models-ux.reset-defaults",
+  localModelsUxGetModelPreset: "local-models-ux.get-model-preset",
+  localModelsUxSaveModelPreset: "local-models-ux.save-model-preset",
+  localModelsUxDeleteModelPreset: "local-models-ux.delete-model-preset",
   localModelsUxGetModelStorage: "local-models-ux.get-model-storage",
   localModelsUxPreflightRelocate: "local-models-ux.preflight-relocate",
   localModelsUxRelocateModels: "local-models-ux.relocate-models",
@@ -52,6 +55,100 @@ export interface LocalModelResetDefaultsData {
 
 export type LocalModelResetDefaultsResult =
   | { readonly ok: true; readonly data: LocalModelResetDefaultsData }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface LocalModelRuntimePreset {
+  readonly contextLength?: number;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  readonly memoryGuardGb?: number;
+  readonly hotCacheMaxSize?: string;
+  readonly pagedSsdCacheMaxSize?: string;
+  readonly updatedAt?: string;
+}
+
+export interface LocalModelPresetBounds {
+  readonly contextLengthMin: number;
+  readonly contextLengthMax: number;
+  readonly temperatureMin: number;
+  readonly temperatureMax: number;
+  readonly maxTokensMin: number;
+  readonly maxTokensMax: number;
+  readonly memoryGuardGbMin?: number;
+  readonly memoryGuardGbMax?: number;
+  readonly hotCacheMaxMbMin?: number;
+  readonly hotCacheMaxMbMax?: number;
+  readonly pagedSsdCacheMaxGbMin?: number;
+  readonly pagedSsdCacheMaxGbMax?: number;
+}
+
+export interface LocalModelPresetCapabilities {
+  readonly engine: string;
+  readonly managed: boolean;
+  readonly readOnly: boolean;
+  readonly supportsCommonParams: boolean;
+  readonly supportsContext: boolean;
+  readonly supportsTemperature: boolean;
+  readonly supportsMaxTokens: boolean;
+  readonly supportsMemoryGuard: boolean;
+  readonly supportsHotCache: boolean;
+  readonly supportsSsdCache: boolean;
+  readonly supportsReloadApply: boolean;
+  readonly bounds: LocalModelPresetBounds;
+  readonly referenceConfig?: string;
+  readonly referenceConfigHint?: string;
+}
+
+export interface LocalModelPresetGetRequest {
+  readonly modelId: string;
+  readonly engine?: string;
+  readonly managed?: boolean;
+}
+
+export interface LocalModelPresetView {
+  readonly modelId: string;
+  readonly modelState: string;
+  readonly hasCustomPreset: boolean;
+  readonly preset?: LocalModelRuntimePreset;
+  readonly defaults: LocalModelRuntimePreset;
+  readonly effective: LocalModelRuntimePreset;
+  readonly capabilities: LocalModelPresetCapabilities;
+  readonly clampedFields?: readonly string[];
+}
+
+export interface LocalModelPresetSaveRequest {
+  readonly modelId: string;
+  readonly engine?: string;
+  readonly managed?: boolean;
+  readonly applyNow?: boolean;
+  readonly preset: LocalModelRuntimePreset;
+}
+
+export interface LocalModelPresetSaveData extends LocalModelPresetView {
+  readonly appliedMode: "next_load" | "reloaded";
+  readonly restartedOmlx: boolean;
+  readonly reloadedModelId?: string;
+}
+
+export interface LocalModelPresetDeleteRequest {
+  readonly modelId?: string;
+  readonly engine?: string;
+  readonly managed?: boolean;
+  readonly applyNow?: boolean;
+}
+
+export interface LocalModelPresetDeleteData {
+  readonly modelId?: string;
+  readonly deleted: boolean;
+  readonly appliedMode: "next_load" | "reloaded";
+  readonly restartedOmlx: boolean;
+  readonly reloadedModelId?: string;
+  readonly defaults: LocalModelRuntimePreset;
+  readonly capabilities: LocalModelPresetCapabilities;
+}
+
+export type LocalModelPresetResult<T> =
+  | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
 export type LocalModelRelocationPhase =
@@ -124,6 +221,15 @@ export interface DesktopLocalModelsUxApi {
   resetDefaults(
     request?: LocalModelResetDefaultsRequest,
   ): Promise<LocalModelResetDefaultsResult>;
+  getModelPreset(
+    request: LocalModelPresetGetRequest,
+  ): Promise<LocalModelPresetResult<LocalModelPresetView>>;
+  saveModelPreset(
+    request: LocalModelPresetSaveRequest,
+  ): Promise<LocalModelPresetResult<LocalModelPresetSaveData>>;
+  deleteModelPreset(
+    request?: LocalModelPresetDeleteRequest,
+  ): Promise<LocalModelPresetResult<LocalModelPresetDeleteData>>;
   getModelStorage(): Promise<
     LocalModelStorageResult<LocalModelStorageSnapshot>
   >;

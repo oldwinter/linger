@@ -7,6 +7,12 @@ import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-type
 import { useT } from "@/i18n/use-translation";
 
 import { composerMessages } from "./composer.messages";
+import { composerWritingUxMessages } from "./composer-writing-ux-lingerx/composer-writing-ux.messages";
+import {
+  formatSendShortcutKey,
+  sendShortcutAriaKeyShortcuts,
+  useSendShortcutMode,
+} from "./composer-writing-ux-lingerx/send-shortcut-preference";
 import {
   composerQueueModifierLabel,
   composerQueueShortcutLabel,
@@ -40,11 +46,20 @@ export function ComposerDeliveryControls({
   showSendButton,
 }: ComposerDeliveryControlsProps) {
   const t = useT();
+  const sendShortcutMode = useSendShortcutMode();
   const isMac = isMacComposerPlatform();
   const queueShortcut = composerQueueShortcutLabel(isMac);
   const modifier = composerQueueModifierLabel(isMac);
+  const sendShortcutKey = formatSendShortcutKey(sendShortcutMode, isMac);
   const isFollowUp = deliveryMode !== undefined;
   const isQueue = deliveryMode === "queue";
+  const showDeliveryKeycap = sendShortcutMode === "enter";
+
+  const deliveryToggleLabel = isQueue
+    ? t(composerMessages.deliveryModeSwitchToSteer)
+    : showDeliveryKeycap
+      ? t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
+      : t(composerWritingUxMessages.deliveryModeSwitchToQueueNoShortcut);
 
   const sendAriaLabel = !isFollowUp
     ? t(composerMessages.sendMessage)
@@ -52,26 +67,25 @@ export function ComposerDeliveryControls({
       ? t(composerMessages.sendQueueMessage)
       : t(composerMessages.sendSteerMessage);
 
-  const sendTitle = !isFollowUp
-    ? undefined
-    : isQueue
-      ? queueModifierHeld
-        ? t(composerMessages.deliveryModeQueueHeldTooltip, {
-            modifier,
-            queueShortcut,
-          })
-        : t(composerMessages.deliveryModeQueueTooltip, { queueShortcut })
-      : t(composerMessages.deliveryModeSteerTooltip, { queueShortcut });
+  const sendTitle =
+    !isFollowUp || sendShortcutMode === "mod-enter"
+      ? t(composerWritingUxMessages.sendButtonTitle, {
+          shortcut: sendShortcutKey,
+        })
+      : isQueue
+        ? queueModifierHeld
+          ? t(composerMessages.deliveryModeQueueHeldTooltip, {
+              modifier,
+              queueShortcut,
+            })
+          : t(composerMessages.deliveryModeQueueTooltip, { queueShortcut })
+        : t(composerMessages.deliveryModeSteerTooltip, { queueShortcut });
 
   return (
     <>
       {isFollowUp && onDeliveryModeChange ? (
         <button
-          aria-label={
-            isQueue
-              ? t(composerMessages.deliveryModeSwitchToSteer)
-              : t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
-          }
+          aria-label={deliveryToggleLabel}
           aria-pressed={isQueue}
           className="composer-delivery-mode-toggle inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-transparent bg-transparent px-2.5 text-[11px] font-medium whitespace-nowrap text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:border-border/70 hover:bg-app-surface-soft/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           data-delivery-mode={deliveryMode}
@@ -81,16 +95,14 @@ export function ComposerDeliveryControls({
           disabled={disabled}
           onClick={() => onDeliveryModeChange(isQueue ? "steer" : "queue")}
           onMouseDown={(event) => event.preventDefault()}
-          title={
-            isQueue
-              ? t(composerMessages.deliveryModeSwitchToSteer)
-              : t(composerMessages.deliveryModeSwitchToQueue, { queueShortcut })
-          }
+          title={deliveryToggleLabel}
           type="button"
         >
-          <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-app-border-strong/70 bg-app-surface-soft/90 px-1 font-mono text-[10px] font-medium leading-none text-app-muted">
-            {isQueue ? "↵" : queueShortcut}
-          </kbd>
+          {showDeliveryKeycap ? (
+            <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded-[4px] border border-app-border-strong/70 bg-app-surface-soft/90 px-1 font-mono text-[10px] font-medium leading-none text-app-muted">
+              {isQueue ? "↵" : queueShortcut}
+            </kbd>
+          ) : null}
           <span>
             {t(
               isQueue
@@ -103,6 +115,7 @@ export function ComposerDeliveryControls({
       {betweenControls}
       {showSendButton ? (
         <Button
+          aria-keyshortcuts={sendShortcutAriaKeyShortcuts(sendShortcutMode)}
           aria-label={sendAriaLabel}
           className="message-composer-send"
           data-delivery-mode={deliveryMode}

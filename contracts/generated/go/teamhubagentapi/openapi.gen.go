@@ -4324,43 +4324,87 @@ func (e ExternalChannelProvider) Valid() bool {
 
 // Defines values for HerdrCoreToolName.
 const (
-	Answer         HerdrCoreToolName = "answer"
-	DocGet         HerdrCoreToolName = "doc_get"
-	DocSet         HerdrCoreToolName = "doc_set"
-	Exec           HerdrCoreToolName = "exec"
-	FileEdit       HerdrCoreToolName = "file_edit"
-	FileRead       HerdrCoreToolName = "file_read"
-	FileWrite      HerdrCoreToolName = "file_write"
-	Get            HerdrCoreToolName = "get"
-	Interrupt      HerdrCoreToolName = "interrupt"
-	Keep           HerdrCoreToolName = "keep"
-	Keys           HerdrCoreToolName = "keys"
-	Kill           HerdrCoreToolName = "kill"
-	Label          HerdrCoreToolName = "label"
-	List           HerdrCoreToolName = "list"
-	Machines       HerdrCoreToolName = "machines"
-	Put            HerdrCoreToolName = "put"
-	Read           HerdrCoreToolName = "read"
-	Rm             HerdrCoreToolName = "rm"
-	Run            HerdrCoreToolName = "run"
-	Send           HerdrCoreToolName = "send"
-	SessionRepair  HerdrCoreToolName = "session_repair"
-	Status         HerdrCoreToolName = "status"
-	Templates      HerdrCoreToolName = "templates"
-	Wait           HerdrCoreToolName = "wait"
-	WorktreeCreate HerdrCoreToolName = "worktree_create"
-	WorktreeFile   HerdrCoreToolName = "worktree_file"
-	WorktreeList   HerdrCoreToolName = "worktree_list"
-	WorktreePrune  HerdrCoreToolName = "worktree_prune"
-	WorktreeRemove HerdrCoreToolName = "worktree_remove"
-	WorktreeStatus HerdrCoreToolName = "worktree_status"
-	WorktreeTree   HerdrCoreToolName = "worktree_tree"
+	Answer               HerdrCoreToolName = "answer"
+	ArchiveConversation  HerdrCoreToolName = "archive_conversation"
+	ArchiveCreate        HerdrCoreToolName = "archive_create"
+	ArchiveDelete        HerdrCoreToolName = "archive_delete"
+	ArchiveList          HerdrCoreToolName = "archive_list"
+	ArchiveReopen        HerdrCoreToolName = "archive_reopen"
+	Branch               HerdrCoreToolName = "branch"
+	Conversation         HerdrCoreToolName = "conversation"
+	ConversationSubagent HerdrCoreToolName = "conversation_subagent"
+	DocGet               HerdrCoreToolName = "doc_get"
+	DocSet               HerdrCoreToolName = "doc_set"
+	Exec                 HerdrCoreToolName = "exec"
+	FileEdit             HerdrCoreToolName = "file_edit"
+	FileRead             HerdrCoreToolName = "file_read"
+	FileWrite            HerdrCoreToolName = "file_write"
+	Get                  HerdrCoreToolName = "get"
+	Image                HerdrCoreToolName = "image"
+	Interrupt            HerdrCoreToolName = "interrupt"
+	Keep                 HerdrCoreToolName = "keep"
+	Keys                 HerdrCoreToolName = "keys"
+	Kill                 HerdrCoreToolName = "kill"
+	Label                HerdrCoreToolName = "label"
+	LandedCheck          HerdrCoreToolName = "landed_check"
+	List                 HerdrCoreToolName = "list"
+	Machines             HerdrCoreToolName = "machines"
+	ModelsList           HerdrCoreToolName = "models_list"
+	MutesSet             HerdrCoreToolName = "mutes_set"
+	PermissionModeSet    HerdrCoreToolName = "permission_mode_set"
+	PinsSet              HerdrCoreToolName = "pins_set"
+	Put                  HerdrCoreToolName = "put"
+	Read                 HerdrCoreToolName = "read"
+	RecapGenerate        HerdrCoreToolName = "recap_generate"
+	RecapGet             HerdrCoreToolName = "recap_get"
+	RepliesGenerate      HerdrCoreToolName = "replies_generate"
+	Rewind               HerdrCoreToolName = "rewind"
+	RewindPoints         HerdrCoreToolName = "rewind_points"
+	RewindPreview        HerdrCoreToolName = "rewind_preview"
+	Rm                   HerdrCoreToolName = "rm"
+	Run                  HerdrCoreToolName = "run"
+	ScheduleResumeDelete HerdrCoreToolName = "schedule_resume_delete"
+	ScheduleResumeSet    HerdrCoreToolName = "schedule_resume_set"
+	ScheduledSendDelete  HerdrCoreToolName = "scheduled_send_delete"
+	ScheduledSendList    HerdrCoreToolName = "scheduled_send_list"
+	ScheduledSendSet     HerdrCoreToolName = "scheduled_send_set"
+	Search               HerdrCoreToolName = "search"
+	Send                 HerdrCoreToolName = "send"
+	SessionRepair        HerdrCoreToolName = "session_repair"
+	SleepSettingsGet     HerdrCoreToolName = "sleep_settings_get"
+	SleepSettingsSet     HerdrCoreToolName = "sleep_settings_set"
+	Status               HerdrCoreToolName = "status"
+	Templates            HerdrCoreToolName = "templates"
+	Wait                 HerdrCoreToolName = "wait"
+	WorktreeCreate       HerdrCoreToolName = "worktree_create"
+	WorktreeFile         HerdrCoreToolName = "worktree_file"
+	WorktreeList         HerdrCoreToolName = "worktree_list"
+	WorktreePrune        HerdrCoreToolName = "worktree_prune"
+	WorktreeRemove       HerdrCoreToolName = "worktree_remove"
+	WorktreeStatus       HerdrCoreToolName = "worktree_status"
+	WorktreeTree         HerdrCoreToolName = "worktree_tree"
 )
 
 // Valid indicates whether the value is a known member of the HerdrCoreToolName enum.
 func (e HerdrCoreToolName) Valid() bool {
 	switch e {
 	case Answer:
+		return true
+	case ArchiveConversation:
+		return true
+	case ArchiveCreate:
+		return true
+	case ArchiveDelete:
+		return true
+	case ArchiveList:
+		return true
+	case ArchiveReopen:
+		return true
+	case Branch:
+		return true
+	case Conversation:
+		return true
+	case ConversationSubagent:
 		return true
 	case DocGet:
 		return true
@@ -4376,6 +4420,8 @@ func (e HerdrCoreToolName) Valid() bool {
 		return true
 	case Get:
 		return true
+	case Image:
+		return true
 	case Interrupt:
 		return true
 	case Keep:
@@ -4386,21 +4432,59 @@ func (e HerdrCoreToolName) Valid() bool {
 		return true
 	case Label:
 		return true
+	case LandedCheck:
+		return true
 	case List:
 		return true
 	case Machines:
+		return true
+	case ModelsList:
+		return true
+	case MutesSet:
+		return true
+	case PermissionModeSet:
+		return true
+	case PinsSet:
 		return true
 	case Put:
 		return true
 	case Read:
 		return true
+	case RecapGenerate:
+		return true
+	case RecapGet:
+		return true
+	case RepliesGenerate:
+		return true
+	case Rewind:
+		return true
+	case RewindPoints:
+		return true
+	case RewindPreview:
+		return true
 	case Rm:
 		return true
 	case Run:
 		return true
+	case ScheduleResumeDelete:
+		return true
+	case ScheduleResumeSet:
+		return true
+	case ScheduledSendDelete:
+		return true
+	case ScheduledSendList:
+		return true
+	case ScheduledSendSet:
+		return true
+	case Search:
+		return true
 	case Send:
 		return true
 	case SessionRepair:
+		return true
+	case SleepSettingsGet:
+		return true
+	case SleepSettingsSet:
 		return true
 	case Status:
 		return true
@@ -4763,6 +4847,27 @@ func (e LookAroundSuggestionStatus) Valid() bool {
 	case LookAroundSuggestionStatusPromoted:
 		return true
 	case LookAroundSuggestionStatusSnoozed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingSummaryStatus.
+const (
+	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
+	MeetingSummaryStatusReady       MeetingSummaryStatus = "ready"
+	MeetingSummaryStatusUnavailable MeetingSummaryStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryStatus enum.
+func (e MeetingSummaryStatus) Valid() bool {
+	switch e {
+	case MeetingSummaryStatusPending:
+		return true
+	case MeetingSummaryStatusReady:
+		return true
+	case MeetingSummaryStatusUnavailable:
 		return true
 	default:
 		return false
@@ -8471,6 +8576,34 @@ type AgentMcpServerScope string
 
 // AgentMcpTransport Transport protocol for an external Agent MCP server.
 type AgentMcpTransport string
+
+// AgentMeetingListRequest defines model for AgentMeetingListRequest.
+type AgentMeetingListRequest struct {
+	Cursor *string `json:"cursor,omitempty"`
+	Limit  *int    `json:"limit,omitempty"`
+}
+
+// AgentMeetingListResponse defines model for AgentMeetingListResponse.
+type AgentMeetingListResponse struct {
+	Items      []AgentMeetingSummary `json:"items"`
+	NextCursor *string               `json:"next_cursor,omitempty"`
+}
+
+// AgentMeetingRegenerateRequest defines model for AgentMeetingRegenerateRequest.
+type AgentMeetingRegenerateRequest struct {
+	CaptureId string `json:"capture_id"`
+}
+
+// AgentMeetingSummary defines model for AgentMeetingSummary.
+type AgentMeetingSummary struct {
+	CanRegenerate bool                 `json:"can_regenerate"`
+	CaptureId     string               `json:"capture_id"`
+	Date          *openapi_types.Date  `json:"date,omitempty"`
+	StartedAt     time.Time            `json:"started_at"`
+	SummaryReady  bool                 `json:"summary_ready"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	Title         string               `json:"title"`
+}
 
 // AgentMessageCommitMultipart defines model for AgentMessageCommitMultipart.
 type AgentMessageCommitMultipart struct {
@@ -13298,6 +13431,15 @@ type MeetingNotesSegment struct {
 	Type    string `json:"type"`
 }
 
+// MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
+type MeetingSummaryRegenerateResult struct {
+	CaptureId     string               `json:"capture_id"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+}
+
+// MeetingSummaryStatus defines model for MeetingSummaryStatus.
+type MeetingSummaryStatus string
+
 // MemoryForgetScope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
 type MemoryForgetScope string
 
@@ -15149,6 +15291,12 @@ type UpdateAgentCliLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdate
 
 // CreateAgentCliLookAroundSuggestionJSONRequestBody defines body for CreateAgentCliLookAroundSuggestion for application/json ContentType.
 type CreateAgentCliLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggestionCreateRequest
+
+// ListAgentMeetingsJSONRequestBody defines body for ListAgentMeetings for application/json ContentType.
+type ListAgentMeetingsJSONRequestBody = AgentMeetingListRequest
+
+// RegenerateAgentMeetingSummaryJSONRequestBody defines body for RegenerateAgentMeetingSummary for application/json ContentType.
+type RegenerateAgentMeetingSummaryJSONRequestBody = AgentMeetingRegenerateRequest
 
 // ForgetAgentMemoryJSONRequestBody defines body for ForgetAgentMemory for application/json ContentType.
 type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest

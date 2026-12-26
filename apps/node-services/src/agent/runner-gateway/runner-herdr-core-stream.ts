@@ -64,6 +64,8 @@ export interface HerdrCoreAttachTokenClaims {
   readonly observe: boolean;
   readonly history: number;
   readonly events?: boolean;
+  readonly conversation?: boolean;
+  readonly from_offset?: number;
   readonly resumed?: boolean;
   readonly client_credit?: boolean;
   readonly size_control?: boolean;
@@ -520,6 +522,10 @@ class AttachRelaySession {
           stream_path: this.#daemonPath,
           address: this.claims.address,
           ...(this.claims.events ? { events: true } : {}),
+          ...(this.claims.conversation ? { conversation: true } : {}),
+          ...(this.claims.from_offset !== undefined
+            ? { from_offset: this.claims.from_offset }
+            : {}),
           cols: this.#cols,
           rows: this.#rows,
           observe: this.#observe,
@@ -564,7 +570,7 @@ class AttachRelaySession {
   }
 
   #handleClientMessage(data: RawData, isBinary: boolean): void {
-    if (this.#closed || this.claims.events) return;
+    if (this.#closed || this.claims.events || this.claims.conversation) return;
     if (isBinary) {
       if (this.#observe) {
         this.#sendClientControl({
@@ -798,7 +804,7 @@ class AttachRelaySession {
     if (this.#closed || this.#clientWs.readyState !== WebSocket.OPEN) return;
 
     if (isBinary) {
-      if (this.claims.events) return;
+      if (this.claims.events || this.claims.conversation) return;
       if (!this.#attachedSent) {
         this.#attachedSent = true;
         this.#sendClientControl({
@@ -865,7 +871,19 @@ class AttachRelaySession {
             "closed",
             "error",
           ].includes(parsed.type)
-        : DAEMON_CONTROL_TYPES.has(parsed.type))
+        : this.claims.conversation
+          ? [
+              "items",
+              "todos",
+              "queued",
+              "settings",
+              "subagents",
+              "session_changed",
+              "tick",
+              "closed",
+              "error",
+            ].includes(parsed.type)
+          : DAEMON_CONTROL_TYPES.has(parsed.type))
     ) {
       return;
     }
@@ -1031,8 +1049,20 @@ function isValidAttachClaims(
     isBoundedString(value.tenant_id, 1, 128) &&
     isBoundedString(value.owner_actor_id, 1, 128) &&
     (value.events === true
-      ? value.address === "" && value.observe === true
-      : value.events === undefined && isBoundedString(value.address, 1, 256)) &&
+      ? value.address === "" &&
+        value.observe === true &&
+        value.conversation === undefined
+      : value.conversation === true
+        ? value.events === undefined &&
+          value.observe === true &&
+          isBoundedString(value.address, 1, 256)
+        : value.events === undefined &&
+          value.conversation === undefined &&
+          isBoundedString(value.address, 1, 256)) &&
+    (value.from_offset === undefined ||
+      (typeof value.from_offset === "number" &&
+        Number.isSafeInteger(value.from_offset) &&
+        value.from_offset >= 0)) &&
     typeof value.cols === "number" &&
     Number.isInteger(value.cols) &&
     value.cols >= 1 &&

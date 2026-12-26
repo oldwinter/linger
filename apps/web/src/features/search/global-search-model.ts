@@ -50,6 +50,7 @@ import { resolveHelperProfile } from "@/features/helpers/profile";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { crewEntryMessages } from "@/features/crew/crew-entry.messages";
 import { onboardingLxEntryMessages } from "../onboarding-lx/onboarding-lx-entry.messages";
+import { interfaceLayoutMessages } from "@/features/rooms/interface-mode/interface-layout.messages";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type {
@@ -179,8 +180,10 @@ export type SearchResult =
   | { id: string; kind: "scope"; tab: GroupTab };
 
 const SIMPLE_MODE_HIDDEN_PLACE_IDS: ReadonlySet<string> = new Set([
+  "connectors",
   "mcp",
   "skills",
+  "studio",
   "tools",
 ]);
 
@@ -362,12 +365,21 @@ export function buildSearchPlaces(
       id: "system",
       keywords: [
         "system",
+        "privacy",
+        "storage",
+        "cleanup",
+        "folders",
         "diagnostics",
         "runtime",
         "health",
         "status",
         "logs",
         "settings \u203a system",
+        "settings \u203a privacy & storage",
+        "\u9690\u79c1",
+        "\u5b58\u50a8",
+        "\u9690\u79c1\u4e0e\u5b58\u50a8",
+        "\u6e05\u7406",
         "\u7cfb\u7edf",
         "\u8bca\u65ad",
         "\u65e5\u5fd7",
@@ -630,73 +642,66 @@ export function buildSearchCommands(
   const airgapAvailable = options?.airgapAvailable ?? true;
   const airgapEnabled = options?.airgapEnabled ?? false;
   const interfaceMode = options?.interfaceMode;
-  const hideSidebarToggle = interfaceMode?.simple === true;
+  const hideSidebarToggle = false;
   const interfaceCommands: SearchCommand[] = [];
   if (interfaceMode) {
-    if (interfaceMode.simple || interfaceMode.preview) {
+    if (interfaceMode.simple) {
       interfaceCommands.push({
         action: "interface-mode-expert",
-        detail: t(modeMessages.mode),
+        detail: t(interfaceLayoutMessages.sectionTitle),
         id: "interface-mode-expert",
         keywords: [
+          "engineering",
+          "engineering mode",
           "expert",
           "expert mode",
           "interface",
+          "layout",
           "mode",
           "workspace",
           "full",
+          "\u5de5\u7a0b",
+          "\u5de5\u7a0b\u6a21\u5f0f",
           "\u4e13\u5bb6",
           "\u4e13\u5bb6\u6a21\u5f0f",
+          "\u754c\u9762\u5e03\u5c40",
           "\u754c\u9762\u6a21\u5f0f",
           "\u6a21\u5f0f",
           "\u5b8c\u6574\u5de5\u4f5c\u53f0",
         ],
-        title: t(modeMessages.switchToExpert),
+        title: t(interfaceLayoutMessages.switchToEngineeringFull),
       });
-    }
-    if (!interfaceMode.simple) {
+    } else {
       interfaceCommands.push({
         action: "interface-mode-simple",
-        detail: t(modeMessages.mode),
+        detail: t(interfaceLayoutMessages.sectionTitle),
         id: "interface-mode-simple",
         keywords: [
+          "everyday",
+          "everyday mode",
           "simple",
           "simple mode",
           "minimal",
           "interface",
+          "layout",
           "mode",
           "chat",
+          "\u65e5\u5e38",
+          "\u65e5\u5e38\u6a21\u5f0f",
           "\u6781\u7b80",
           "\u6781\u7b80\u6a21\u5f0f",
           "\u7b80\u6d01",
+          "\u754c\u9762\u5e03\u5c40",
           "\u754c\u9762\u6a21\u5f0f",
           "\u6a21\u5f0f",
         ],
-        title: t(modeMessages.switchToSimple),
+        title: t(interfaceLayoutMessages.switchToEverydayFull),
       });
     }
-    if (interfaceMode.simple && !interfaceMode.preview) {
-      interfaceCommands.push({
-        action: "interface-mode-preview",
-        detail: t(modeMessages.mode),
-        id: "interface-mode-preview",
-        keywords: [
-          "preview",
-          "preview expert",
-          "explore",
-          "expert",
-          "workspace",
-          "\u9884\u89c8",
-          "\u9884\u89c8\u4e13\u5bb6\u6a21\u5f0f",
-          "\u770b\u770b\u5b8c\u6574\u5de5\u4f5c\u53f0",
-        ],
-        title: t(modeMessages.preview),
-      });
-    }
-    if (interfaceMode.hasCrewOrganizer) {
+    if (!interfaceMode.simple && interfaceMode.hasCrewOrganizer) {
       interfaceCommands.push({
         action: "organize-crew",
-        detail: t(modeMessages.mode),
+        detail: t(interfaceLayoutMessages.sectionTitle),
         id: "organize-crew",
         keywords: [
           "crew",
@@ -713,7 +718,7 @@ export function buildSearchCommands(
       interfaceCommands.push(
         {
           action: "pair-phone",
-          detail: t(modeMessages.mode),
+          detail: t(interfaceLayoutMessages.sectionTitle),
           id: "pair-phone",
           keywords: [
             "pair",
@@ -727,7 +732,7 @@ export function buildSearchCommands(
         },
         {
           action: "open-guide",
-          detail: t(modeMessages.mode),
+          detail: t(interfaceLayoutMessages.sectionTitle),
           id: "open-guide",
           keywords: [
             "guide",
@@ -762,28 +767,30 @@ export function buildSearchCommands(
           keywords: ["tasks", "agent tasks", "\u4efb\u52a1"],
           title: t(modeMessages.agentTasks),
         },
-        {
+      );
+      if (!interfaceMode.simple) {
+        interfaceCommands.push({
           action: "room-tool-terminals",
           detail: t(m.quickActions),
           id: "room-tool-terminals",
           keywords: ["terminals", "shell", "pty", "console", "\u7ec8\u7aef"],
           title: t(modeMessages.terminals),
-        },
-      );
-      if (!interfaceMode.direct) {
-        interfaceCommands.push({
-          action: "room-tool-collaboration",
-          detail: t(m.quickActions),
-          id: "room-tool-collaboration",
-          keywords: [
-            "collaboration",
-            "multi-agent",
-            "team",
-            "\u591a agent \u534f\u4f5c",
-            "\u534f\u4f5c",
-          ],
-          title: t(modeMessages.collaboration),
         });
+        if (!interfaceMode.direct) {
+          interfaceCommands.push({
+            action: "room-tool-collaboration",
+            detail: t(m.quickActions),
+            id: "room-tool-collaboration",
+            keywords: [
+              "collaboration",
+              "multi-agent",
+              "team",
+              "\u591a agent \u534f\u4f5c",
+              "\u534f\u4f5c",
+            ],
+            title: t(modeMessages.collaboration),
+          });
+        }
       }
     }
   }
@@ -1073,17 +1080,17 @@ export function buildStartViewQuickCommands(
       ? [
           {
             action: "interface-mode-expert",
-            detail: t(modeMessages.mode),
+            detail: t(interfaceLayoutMessages.sectionTitle),
             id: "interface-mode-expert",
-            title: t(modeMessages.switchToExpert),
+            title: t(interfaceLayoutMessages.switchToEngineeringFull),
           },
         ]
       : [
           {
             action: "interface-mode-simple",
-            detail: t(modeMessages.mode),
+            detail: t(interfaceLayoutMessages.sectionTitle),
             id: "interface-mode-simple",
-            title: t(modeMessages.switchToSimple),
+            title: t(interfaceLayoutMessages.switchToEverydayFull),
           },
         ]
     : [];

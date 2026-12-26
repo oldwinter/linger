@@ -755,14 +755,27 @@ export class SlackAdapter implements ChannelAdapter {
         effectiveUntilMs !== undefined
           ? this.#cooldownSnapshotFromDeadline(effectiveUntilMs)
           : undefined;
+      const permanentRejection =
+        !intentCasConflict &&
+        !error.ambiguousDelivery &&
+        error.confirmedNotSent &&
+        error.httpStatus >= 400 &&
+        error.httpStatus < 500 &&
+        error.httpStatus !== 401 &&
+        error.httpStatus !== 403 &&
+        error.httpStatus !== 408 &&
+        error.httpStatus !== 409 &&
+        error.httpStatus !== 429;
       return {
         ok: false,
         retryable:
           !intentCasConflict &&
           !error.ambiguousDelivery &&
-          (error.httpStatus === 429 ||
+          (error.httpStatus === 408 ||
+            error.httpStatus === 429 ||
             error.httpStatus >= 500 ||
             error.httpStatus === 0),
+        ...(permanentRejection ? { permanentRejection: true } : {}),
         confirmedNotSent: intentCasConflict ? false : error.confirmedNotSent,
         ambiguousDelivery: error.ambiguousDelivery,
         intentCasConflict,

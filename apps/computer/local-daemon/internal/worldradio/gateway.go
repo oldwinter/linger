@@ -956,6 +956,11 @@ func (g *Gateway) handleICYEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A client can start and finish a short stream as soon as it sees the
+	// response. Subscribe first so clearing the session cache cannot lose titles.
+	events, initial, unsub := g.hub.Subscribe(sessionID)
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
@@ -966,9 +971,6 @@ func (g *Gateway) handleICYEvents(w http.ResponseWriter, r *http.Request) {
 
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
-
-	events, initial, unsub := g.hub.Subscribe(sessionID)
-	defer unsub()
 
 	writeEvent := func(ev SSEEvent) bool {
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Data); err != nil {

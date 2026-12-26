@@ -64,6 +64,8 @@ export interface BootstrapAgentManagerOptions {
   shutdownProgress?: ShutdownProgress;
   /** Per-Agent roots shared with Memory's projections (`contextHostRoot`). */
   contextHostRoot: string;
+  /** Local zero-privacy Rearview trail ledger directory; off when absent. */
+  rearviewDir?: string;
   roomBaseUrl: string;
   /** Presented to TeamHub on teamhub-internal calls. */
   serviceToken: string;
@@ -97,6 +99,8 @@ export interface BootstrapAgentManagerOptions {
    * again.
    */
   modelCall?: RuntimeModelCall;
+  /** Independent sidecar soul-growth service; off when absent. */
+  soulGrowth?: import("../agent-features/builtin.js").BuiltinFeatureServices["soulGrowth"];
 }
 
 export interface AgentManagerApplication {
@@ -186,6 +190,7 @@ export const bootstrapAgentManager = async (
     ...(memoryModelCall
       ? { agentMemoryMaintenance: { modelCall: memoryModelCall } }
       : {}),
+    ...(options.soulGrowth ? { soulGrowth: options.soulGrowth } : {}),
     identityResolver:
       options.identityResolver ??
       createAgentIdentityHttpResolver({
@@ -213,6 +218,7 @@ export const bootstrapAgentManager = async (
           waitingBackgroundIdleTimeoutMs:
             options.waitingBackgroundIdleTimeoutMs,
         }),
+    ...(options.rearviewDir ? { rearviewDir: options.rearviewDir } : {}),
   });
   const { agentManager } = application;
   const runtimeContextRefresh = createRuntimeContextRefresh(

@@ -342,7 +342,7 @@ describe("protocol constants and frame codec parity", () => {
     expect(decodeWindowIncrement(winBytes)).toBe(32_768);
   });
 
-  it("builds /v1/connect/{host_id} URLs and selects routes cleanly by protocol", () => {
+  it("builds /v1/connect/{host_id} URLs and selects routes cleanly by protocol", async () => {
     const hostId = "d19bf3f082782c87b783fe7134698aef";
     expect(buildConnectUrl("https://relay.example.com/", hostId)).toBe(
       `wss://relay.example.com/v1/connect/${hostId}`,
@@ -383,6 +383,131 @@ describe("protocol constants and frame codec parity", () => {
         (c) => c.tier,
       ),
     ).toEqual(["relay"]);
+
+    const vpnPairUri = parsePairUri(
+      formatPairUri({
+        hostKey: encodeKey(host.publicKey),
+        invite: "inv_route_vpn",
+        lan: ["ws://192.168.1.20:7787", "ws://100.64.2.9:7787"],
+        vpn: ["ws://10.126.126.2:7787", "ws://10.200.0.2:7787"],
+        relays: [
+          { id: "r1", url: "wss://relay.lingerx.example", label: "Cloud" },
+        ],
+      }),
+    );
+
+    expect(
+      selectRouteCandidates(vpnPairUri, { pageProtocol: "http:" }).map(
+        (c) => c.tier,
+      ),
+    ).toEqual(["lan", "tailscale", "vpn", "vpn", "relay"]);
+
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "http:",
+        routePreference: "virtual_lan_only",
+      }).map((c) => c.tier),
+    ).toEqual(["tailscale", "vpn", "vpn"]);
+
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "http:",
+        routePreference: "skip_virtual_lan",
+      }).map((c) => c.tier),
+    ).toEqual(["lan", "relay"]);
+
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "https:",
+        routePreference: "skip_virtual_lan",
+      }).map((c) => c.tier),
+    ).toEqual(["relay"]);
+
+    // routePreference="lan" excludes Tailscale and filters insecure ws:// on https pages.
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "http:",
+        routePreference: "lan",
+      }).map((c) => c.tier),
+    ).toEqual(["lan"]);
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "https:",
+        routePreference: "lan",
+      }),
+    ).toEqual([]);
+
+    // routePreference="virtual_lan_only" also respects HTTPS mixed-content filtering.
+    expect(
+      selectRouteCandidates(vpnPairUri, {
+        pageProtocol: "https:",
+        routePreference: "virtual_lan_only",
+      }),
+    ).toEqual([]);
+
+    const secureVpnPairUri = parsePairUri(
+      formatPairUri({
+        hostKey: encodeKey(host.publicKey),
+        invite: "inv_route_vpn_wss",
+        lan: ["ws://127.0.0.1:7787", "ws://192.168.1.20:7787"],
+        vpn: ["wss://studio.easytier.local:7787", "ws://10.126.126.2:7787"],
+      }),
+    );
+    expect(
+      selectRouteCandidates(secureVpnPairUri, {
+        pageProtocol: "https:",
+        routePreference: "lan",
+      }).map((c) => c.url),
+    ).toEqual(["ws://127.0.0.1:7787"]);
+    expect(
+      selectRouteCandidates(secureVpnPairUri, {
+        pageProtocol: "https:",
+        routePreference: "virtual_lan_only",
+      }).map((c) => c.url),
+    ).toEqual(["wss://studio.easytier.local:7787"]);
+
+    await expect(
+      RelayMuxClient.connectWithPairUri({
+        pairUri: vpnPairUri,
+        routePreference: "virtual_lan_only",
+        pageProtocol: "https:",
+      }),
+    ).rejects.toThrow(
+      "No reachable relay, LAN, or virtual LAN endpoints available",
+    );
+  });
+
+  it("connects end-to-end encrypted over a virtual LAN (vpn) route tier", async () => {
+    const host = generateKeyPair();
+    const server = createMockNoiseServer({
+      hostKeyPair: host,
+      welcome: {
+        type: "welcome",
+        phone_id: "phone_vpn_1",
+        name: "EasyTier Mac",
+        vpn: ["ws://10.126.126.2:39081"],
+      },
+    });
+    const pairUri = parsePairUri(
+      formatPairUri({
+        hostKey: encodeKey(host.publicKey),
+        invite: "inv_vpn_direct",
+        vpn: ["ws://10.126.126.2:39081"],
+      }),
+    );
+
+    const client = await RelayMuxClient.connectWithPairUri({
+      pairUri,
+      routePreference: "virtual_lan_only",
+      pageProtocol: "http:",
+      keepaliveIntervalMs: 0,
+      webSocketFactory: server.webSocketFactory,
+    });
+    onTestFinished(() => client.disconnect());
+
+    expect(client.routeTier).toBe("vpn");
+    expect(client.endpointUrl).toBe("ws://10.126.126.2:39081");
+    expect(client.welcome.vpn).toEqual(["ws://10.126.126.2:39081"]);
   });
 });
 

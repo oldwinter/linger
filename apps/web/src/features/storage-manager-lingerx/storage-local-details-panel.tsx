@@ -9,6 +9,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -18,6 +19,7 @@ import {
   type DesktopStorageDirectoryEntry,
   type DesktopStorageSummary,
 } from "./storage-manager-client";
+import { storageLocalDetailsA11yMessages as a11y } from "./storage-local-details-a11y.messages";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface StorageLocalDetailsPanelProps {
@@ -45,7 +47,10 @@ export function StorageLocalDetailsPanel({
 }: StorageLocalDetailsPanelProps) {
   const t = useT();
 
-  function entryTitle(key: string): string {
+  function entryTitle(
+    key: string,
+    fallback: Message<string> = a11y.unknownEntry,
+  ): string {
     const simple = mode === "simple";
     switch (key) {
       case "library_artifacts":
@@ -100,7 +105,7 @@ export function StorageLocalDetailsPanel({
           ? t(m.dirBrowserProfilesSimple)
           : t(m.dirBrowserProfilesExpert);
       default:
-        return simple ? t(m.dirContextViewsSimple) : key;
+        return t(fallback);
     }
   }
 
@@ -174,6 +179,29 @@ export function StorageLocalDetailsPanel({
     .sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key));
 
   const modelsHref = `/t/${encodeURIComponent(tenantId)}/settings/models`;
+  const visibleEntryTitles = new Map<string, number>();
+  for (const entry of visibleEntries) {
+    const title = entryTitle(entry.key);
+    visibleEntryTitles.set(title, (visibleEntryTitles.get(title) ?? 0) + 1);
+  }
+
+  function actionTitle(entry: DesktopStorageDirectoryEntry): string {
+    const title = entryTitle(entry.key);
+    if ((visibleEntryTitles.get(title) ?? 0) < 2) return title;
+
+    const sourceTitle =
+      entry.source === "desktop" ? t(a11y.desktopSource) : t(a11y.daemonSource);
+    const sourceMatches = visibleEntries.filter(
+      (candidate) =>
+        candidate.source === entry.source &&
+        entryTitle(candidate.key) === title,
+    );
+    if (sourceMatches.length < 2) return `${title} · ${sourceTitle}`;
+
+    const disambiguator =
+      mode === "expert" && entry.path ? entry.path : entry.key;
+    return `${title} · ${sourceTitle} · ${disambiguator}`;
+  }
 
   return (
     <div
@@ -194,6 +222,8 @@ export function StorageLocalDetailsPanel({
 
         <div className="divide-y divide-border/50">
           {visibleEntries.map((entry) => {
+            const title = entryTitle(entry.key);
+            const actionLabelTitle = actionTitle(entry);
             const isProtected = !entry.cleanupCategory;
             const isModelRow =
               entry.key === "local_models" ||
@@ -223,7 +253,7 @@ export function StorageLocalDetailsPanel({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[13px] font-medium text-foreground">
-                        {entryTitle(entry.key)}
+                        {title}
                       </span>
                       {isProtected ? (
                         <span className="rounded-full border border-border/80 bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -282,6 +312,9 @@ export function StorageLocalDetailsPanel({
                 <div className="flex shrink-0 items-center gap-2">
                   {isModelRow ? (
                     <Link
+                      aria-label={t(a11y.manageModelsFor, {
+                        title: actionLabelTitle,
+                      })}
                       className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
                       to={modelsHref}
                     >
@@ -293,6 +326,9 @@ export function StorageLocalDetailsPanel({
                   entry.openFolderTarget &&
                   entry.exists ? (
                     <Button
+                      aria-label={t(a11y.openFolderFor, {
+                        title: actionLabelTitle,
+                      })}
                       data-testid={`storage-open-folder-${entry.openFolderTarget}`}
                       loading={openingTarget === entry.openFolderTarget}
                       onClick={() => void onOpenFolder(entry.openFolderTarget!)}
@@ -348,7 +384,7 @@ export function StorageLocalDetailsPanel({
                     {ctxItem.label}
                   </span>
                   <span className="truncate font-mono text-[11px] text-muted-foreground">
-                    {ctxItem.category}
+                    {entryTitle(ctxItem.category, a11y.unknownContext)}
                   </span>
                 </div>
                 <span className="shrink-0 font-medium text-foreground tabular-nums">

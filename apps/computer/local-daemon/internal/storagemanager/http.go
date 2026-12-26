@@ -139,6 +139,10 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, res)
 	default:
+		if strings.HasPrefix(r.URL.Path, "/v1/storage/history-reclaim/") {
+			s.serveHistoryReclaimHTTP(w, r)
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "not_found", "Storage manager route not found")
 	}
 }

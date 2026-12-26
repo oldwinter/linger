@@ -24,6 +24,10 @@ import {
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreUxMessages as ux } from "./alma-ux-lingerx/herdr-core-ux.messages";
+import {
+  PtyCapacityAlert,
+  SessionRepairBar,
+} from "./alma-ux-lingerx/session-repair-bar";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
   isMachineConnected,
@@ -55,6 +59,7 @@ export interface HerdrCoreCockpitCardProps {
   readonly className?: string;
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }
 
 function formatCoreIdentity(status: HerdrCoreStatusResponse): string | null {
@@ -99,6 +104,7 @@ export function HerdrCoreCockpitCard({
   className,
   onOpenWorkbench,
   onSelectTerminal,
+  onStatusRefresh,
 }: HerdrCoreCockpitCardProps) {
   const t = useT();
   const simple = Boolean(useHerdrInterfaceMode()?.simple);
@@ -256,9 +262,34 @@ export function HerdrCoreCockpitCard({
         isAvailable={isAvailable}
         isCompact={isCompact}
         onOpenWorkbench={onOpenWorkbench}
+        ptyUsage={resolvedStatus?.pty_usage}
         subtitleLabel={subtitleLabel}
         transportMode={client.transportMode}
       />
+
+      {isAvailable ? (
+        <>
+          <SessionRepairBar
+            client={client}
+            compact
+            key={`${client.transportMode}:${client.computerId}`}
+            loginSession={resolvedStatus?.login_session}
+            onRepaired={() => {
+              if (providedStatus === undefined) {
+                void statusQuery.refetch();
+              } else {
+                onStatusRefresh?.();
+              }
+            }}
+          />
+          <PtyCapacityAlert
+            className="rounded-lg border"
+            onViewTerminals={onOpenWorkbench}
+            ptyUsage={resolvedStatus?.pty_usage}
+            variant="banner"
+          />
+        </>
+      ) : null}
 
       {isChecking ? (
         <div
@@ -380,6 +411,7 @@ function CockpitCardHeader({
   isAvailable,
   isCompact,
   onOpenWorkbench,
+  ptyUsage,
   subtitleLabel,
   transportMode,
 }: {
@@ -388,6 +420,7 @@ function CockpitCardHeader({
   readonly isAvailable: boolean;
   readonly isCompact: boolean;
   readonly onOpenWorkbench?: () => void;
+  readonly ptyUsage?: HerdrCoreStatusResponse["pty_usage"];
   readonly subtitleLabel: string;
   readonly transportMode: HerdrCoreClient["transportMode"];
 }) {
@@ -414,6 +447,9 @@ function CockpitCardHeader({
                 <Icon icon={Alert01Icon} size={11} />
                 {t(m.cockpitBlockedAttention, { count: blockedCount })}
               </span>
+            ) : null}
+            {isAvailable ? (
+              <PtyCapacityAlert ptyUsage={ptyUsage} variant="pill" />
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
@@ -471,6 +507,7 @@ function CockpitBlockedSection({
   readonly isCompact: boolean;
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }) {
   const t = useT();
   const visibleBlocked = blockedTerminals.slice(0, isCompact ? 2 : 5);
@@ -552,6 +589,7 @@ function CockpitVerboseDetails({
   readonly machines: readonly HerdrCoreMachine[];
   readonly onOpenWorkbench?: () => void;
   readonly onSelectTerminal?: (address: string) => void;
+  readonly onStatusRefresh?: () => void;
 }) {
   const t = useT();
   return (

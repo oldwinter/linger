@@ -12,6 +12,7 @@ import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { cn } from "@/lib/cn";
 
 import { useAirgap, type AirgapEnforcementStatus } from "./airgap-context";
@@ -215,6 +216,30 @@ export default function AirgapPopover({
               : t(m.toggleEnable)}
         </Button>
       </div>
+
+      {airgap.error ? (
+        <div
+          className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs leading-5 text-(--app-status-danger-text)"
+          data-testid="airgap-toggle-error"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1">
+            {airgap.error === "AIRGAP_TOGGLE_FAILED"
+              ? t(uxr.airgapToggleFailed)
+              : airgap.error}
+          </span>
+          <Button
+            data-testid="airgap-toggle-retry"
+            disabled={airgap.busy || disableLockedByOrg}
+            onClick={() => void airgap.toggle("topbar")}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(uxr.retryAction)}
+          </Button>
+        </div>
+      ) : null}
 
       {airgap.hasUnreachableProcess ? (
         <div
