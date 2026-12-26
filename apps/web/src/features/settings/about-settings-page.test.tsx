@@ -27,7 +27,7 @@ import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "@/features/desktop-update/deskt
 import { EvolutionAtlasPage } from "@/features/evolution-atlas/evolution-atlas-page";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { setLanguage } from "@/i18n/language";
+import { getTranslation, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -35,6 +35,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   AboutSettingsPage,
   buildTroubleshootingSummary,
+  formatDaemonStatus,
+  formatLastErrorCategory,
 } from "./about-settings-page";
 
 function sampleAboutInfo(
@@ -510,6 +512,84 @@ describe("AboutSettingsPage", () => {
     expect(text).toContain("Platform: darwin arm64");
     expect(text).toContain("category=timeout");
     expect(text).toContain("Language: zh-CN");
+  });
+
+  it.each([
+    ["stopped", "\u5df2\u505c\u6b62", "Stopped"],
+    ["starting", "\u542f\u52a8\u4e2d", "Starting"],
+    ["ready", "\u5c31\u7eea", "Ready"],
+    ["draining", "\u6392\u7a7a\u4e2d", "Draining"],
+    ["crashed", "\u5df2\u5d29\u6e83", "Crashed"],
+  ] as const)(
+    "localizes daemon runtime status %s in Chinese and English",
+    async (status, zhStatus, enStatus) => {
+      await setLanguage("zh-CN");
+      expect(
+        formatDaemonStatus(status, "online", "zh-CN", getTranslation().t),
+      ).toBe(`${zhStatus}\uFF08\u5728\u7EBF\uFF09`);
+      await setLanguage("en");
+      expect(
+        formatDaemonStatus(status, "online", "en", getTranslation().t),
+      ).toBe(`${enStatus} (Online)`);
+    },
+  );
+
+  it.each([
+    ["online", "\u5728\u7ebf", "Online"],
+    ["offline", "\u79bb\u7ebf", "Offline"],
+    ["connecting", "\u8fde\u63a5\u4e2d", "Connecting"],
+    ["reconnecting", "\u91cd\u65b0\u8fde\u63a5\u4e2d", "Reconnecting"],
+    ["disconnected", "\u5df2\u65ad\u5f00", "Disconnected"],
+    ["disabled", "\u5df2\u7981\u7528", "Disabled"],
+  ] as const)(
+    "localizes daemon bridge status %s in Chinese and English",
+    async (status, zhStatus, enStatus) => {
+      await setLanguage("zh-CN");
+      expect(
+        formatDaemonStatus("ready", status, "zh-CN", getTranslation().t),
+      ).toBe(`\u5C31\u7EEA\uFF08${zhStatus}\uFF09`);
+      await setLanguage("en");
+      expect(
+        formatDaemonStatus("ready", status, "en", getTranslation().t),
+      ).toBe(`Ready (${enStatus})`);
+    },
+  );
+
+  it.each([
+    ["network", "\u7f51\u7edc", "Network"],
+    ["http", "HTTP", "HTTP"],
+    ["verification", "\u9a8c\u8bc1", "Verification"],
+    ["unknown", "\u672a\u77e5", "Unknown"],
+  ] as const)(
+    "localizes last error category %s in Chinese and English",
+    async (category, zhCategory, enCategory) => {
+      await setLanguage("zh-CN");
+      expect(formatLastErrorCategory(category, getTranslation().t)).toBe(
+        zhCategory,
+      );
+      await setLanguage("en");
+      expect(formatLastErrorCategory(category, getTranslation().t)).toBe(
+        enCategory,
+      );
+    },
+  );
+
+  it("keeps unknown diagnostic values unchanged and omits an absent error category", async () => {
+    await setLanguage("zh-CN");
+    expect(
+      formatDaemonStatus(
+        "new-runtime",
+        "new-bridge",
+        "zh-CN",
+        getTranslation().t,
+      ),
+    ).toBe("new-runtime\uFF08new-bridge\uFF09");
+    expect(formatLastErrorCategory("new-category", getTranslation().t)).toBe(
+      "new-category",
+    );
+    expect(
+      formatLastErrorCategory(undefined, getTranslation().t),
+    ).toBeUndefined();
   });
 
   it("mounts the update guard report and rollback panel inside About when available", async () => {

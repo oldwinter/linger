@@ -1,0 +1,19 @@
+{
+  "aboutDiagnosticsI18n": {
+    "daemonRuntimeStopped": "已停止",
+    "daemonRuntimeStarting": "启动中",
+    "daemonRuntimeReady": "就绪",
+    "daemonRuntimeDraining": "排空中",
+    "daemonRuntimeCrashed": "已崩溃",
+    "daemonBridgeOnline": "在线",
+    "daemonBridgeOffline": "离线",
+    "daemonBridgeConnecting": "连接中",
+    "daemonBridgeReconnecting": "重新连接中",
+    "daemonBridgeDisconnected": "已断开",
+    "daemonBridgeDisabled": "已禁用",
+    "lastErrorNetwork": "网络",
+    "lastErrorHttp": "HTTP",
+    "lastErrorVerification": "验证",
+    "lastErrorUnknown": "未知"
+  }
+}

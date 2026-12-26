@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { expect, it } from "vitest";
 
@@ -46,5 +46,47 @@ it("clears a matching Agent filter in place and retains selection", async () => 
   expect(screen.getAllByTestId(/^export-agent-row-/u)).toHaveLength(7);
   expect(screen.getByText("7 of 7 selected")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Clear filter" })).toBeNull();
+  client.clear();
+});
+
+it("keeps decorative Agent avatars out of export checkbox accessible names", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const base = runtime.seed.tenantAgents[0]!;
+  const agent = {
+    ...base,
+    actor: {
+      ...base.actor,
+      id: "agent-accessible-name",
+      display_name: "Linger Another Me Antigravity",
+    },
+    agent_management_id: "mgmt-accessible-name",
+    created_by: runtime.seed.identity.actors[0],
+    skill_bindings: Array.from({ length: 20 }, (_, index) => ({
+      skill_id: `skill-${index}`,
+    })),
+  };
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+    items: [agent],
+  }));
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AgentPackageExportView tenantId="tenant-northstar" />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const row = await screen.findByTestId(
+    "export-agent-row-agent-accessible-name",
+  );
+  const checkbox = within(row).getByRole("checkbox");
+  expect(checkbox).toHaveAccessibleName(/Linger Another Me Antigravity/);
+  expect(checkbox).toHaveAccessibleName(/20 Skills/);
+  expect(checkbox).not.toHaveAccessibleName(/avatar/iu);
   client.clear();
 });
