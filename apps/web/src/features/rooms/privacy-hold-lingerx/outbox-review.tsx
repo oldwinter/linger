@@ -41,8 +41,8 @@ export function OutboxReview({
       onEdit={() => {
         if (canEdit && privacy.ready() && composer.current)
           void delivery.cancelMessage(pending.clientId, () => {
-            if (!privacy.ready()) return;
-            composer.current?.restoreDraft({
+            if (!privacy.ready() || !composer.current) return false;
+            composer.current.restoreDraft({
               body: pending.body,
               mentions: pending.mentions,
               mentionTokens: pending.mentionTokens,
@@ -52,6 +52,7 @@ export function OutboxReview({
                 pending.attachmentInputs.map((input) => input.file),
               );
             composer.current?.focus();
+            return true;
           });
       }}
       onCancel={() => {

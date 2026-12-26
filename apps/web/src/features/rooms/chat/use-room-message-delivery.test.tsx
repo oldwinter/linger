@@ -641,6 +641,50 @@ describe("Room Message delivery identity", () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
+  it("keeps a failed message if the room changes during the move to draft", async () => {
+    const outbox = createMemoryRoomMessageOutbox();
+    const scope = testOutboxScope("room-1");
+    const saved = {
+      ...persistedIntent(scope, "one", "Rejected"),
+      status: "failed" as const,
+    };
+    await outbox.put(saved);
+    const create = vi.fn<RoomMessageSender["createMessage"]>();
+    const { result, rerender } = renderStoredDelivery(outbox, create);
+    await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+    const remove = outbox.remove.bind(outbox);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = vi
+      .spyOn(outbox, "remove")
+      .mockImplementationOnce(async (...args) => {
+        await wait;
+        await remove(...args);
+      });
+    const restore = vi.fn();
+    const move = () => result.current.cancelMessage(saved.clientId, restore);
+    const first = move();
+    await waitFor(() => expect(pending).toHaveBeenCalledOnce());
+    rerender("room-2");
+    await act(async () => {
+      release();
+      await first;
+    });
+    expect(restore).not.toHaveBeenCalled();
+    expect(result.current.outgoing).toEqual([]);
+    expect(await outbox.list(scope)).toEqual([saved]);
+    rerender("room-1");
+    await waitFor(() => expect(result.current.outgoing).toHaveLength(1));
+    await act(async () => {
+      await Promise.all([move(), move()]);
+    });
+    expect(restore).toHaveBeenCalledOnce();
+    expect(await outbox.list(scope)).toEqual([]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("keeps a draft in the Outbox until it can be moved exactly once", async () => {
     const outbox = createMemoryRoomMessageOutbox();
     const scope = testOutboxScope("room-1");
