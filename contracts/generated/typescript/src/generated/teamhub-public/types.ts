@@ -1655,6 +1655,47 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read immutable system-protected apps and user-blocked Computer Use apps on an owned Local Computer. */
+    get: operations["getLocalComputerCuaBlockedApps"];
+    /** Replace the user-blocked Computer Use apps list on an owned Local Computer. */
+    put: operations["setLocalComputerCuaBlockedApps"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List visible running applications (without window titles) on an owned Local Computer for the blocked-apps picker. */
+    get: operations["listLocalComputerCuaRunningApps"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -15901,6 +15942,58 @@ export interface components {
       truncated?: boolean;
       error_code?: string;
       error_message?: string;
+    };
+    /** @enum {string} */
+    CuaBlockedAppMatchKind: "bundle_id" | "process_name" | "aumid" | "wm_class";
+    /** @enum {string} */
+    CuaBlockedAppSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield"
+      | "system";
+    CuaBlockedAppEntry: {
+      id: string;
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source: components["schemas"]["CuaBlockedAppSource"];
+    };
+    LocalCuaBlockedAppsView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      system_entries: components["schemas"]["CuaBlockedAppEntry"][];
+      entries: components["schemas"]["CuaBlockedAppEntry"][];
+    };
+    /** @enum {string} */
+    CuaBlockedAppUserSource:
+      | "preset"
+      | "picker"
+      | "custom"
+      | "imported_privacy_shield";
+    CuaBlockedAppInput: {
+      id?: string;
+      label?: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+      source?: components["schemas"]["CuaBlockedAppUserSource"];
+    };
+    LocalCuaBlockedAppsUpdateRequest: {
+      entries: components["schemas"]["CuaBlockedAppInput"][];
+    };
+    RunningCuaApp: {
+      label: string;
+      match_kind: components["schemas"]["CuaBlockedAppMatchKind"];
+      pattern: string;
+    };
+    LocalCuaRunningAppsView: {
+      computer_id: string;
+      platform: string;
+      apps: components["schemas"]["RunningCuaApp"][];
     };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
@@ -34825,6 +34918,124 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  setLocalComputerCuaBlockedApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalCuaBlockedAppsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Computer Use blocked-apps snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaBlockedAppsView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  listLocalComputerCuaRunningApps: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Visible running applications without sensitive window titles. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalCuaRunningAppsView"];
+        };
+      };
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];

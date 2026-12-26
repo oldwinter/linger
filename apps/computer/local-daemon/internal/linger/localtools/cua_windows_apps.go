@@ -443,9 +443,15 @@ func (c *cuaSession) callWindowsListWindows(ctx context.Context, arguments map[s
 				return windowsWindowMatchesAppQuery(appFilter, spec, item, id)
 			})
 			if matchedCount > 0 {
+				if c.op != nil {
+					matchedRes = c.op.redactBlockedListWindows(ctx, "windows", matchedRes)
+				}
 				return matchedRes, nil
 			}
 		}
+	}
+	if c.op != nil {
+		result = c.op.redactBlockedListWindows(ctx, "windows", result)
 	}
 	return result, nil
 }

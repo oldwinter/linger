@@ -85,6 +85,15 @@ type Desktop struct {
 	BundleID    string          `json:"bundle_id,omitempty"`
 	WindowTitle string          `json:"window_title,omitempty"`
 	Targets     []DesktopTarget `json:"targets,omitempty"`
+	// Cross-OS process/window identity metadata used strictly for local
+	// blocked-apps matching and never serialized onto TeamHub review payloads.
+	ProcessName    string `json:"-"`
+	ExeBase        string `json:"-"`
+	AUMID          string `json:"-"`
+	HostedExeBase  string `json:"-"`
+	HostedAUMID    string `json:"-"`
+	WMClass        string `json:"-"`
+	SkipPerAppGate bool   `json:"-"`
 	// DenyCode attaches an optional structured error code to a host-local refusal.
 	DenyCode string `json:"-"`
 	// DenyReason is a host-local refusal (for example a mixed-app batch) that

@@ -26,6 +26,7 @@ import (
 	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -954,6 +955,16 @@ func New(options Options) (*Daemon, error) {
 			SetOutboundBreaker(localtools.OutboundBreaker)
 		}); ok {
 			breakerAware.SetOutboundBreaker(d.localAiControl)
+		}
+		if blockedAware, ok := d.localTools.(interface {
+			SetCuaBlockedApps(*permission.CuaBlockedAppsStore)
+		}); ok {
+			blockedAware.SetCuaBlockedApps(d.localAiControl.CuaBlockedAppsStore())
+		}
+		if runningAware, ok := d.localTools.(interface {
+			ListRunningCuaApps(context.Context) ([]permission.RunningCuaApp, error)
+		}); ok {
+			d.localAiControl.SetRunningCuaAppsLister(runningAware.ListRunningCuaApps)
 		}
 	}
 	if options.LocalModelsKit != nil {

@@ -43,6 +43,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { settingsToolsMessages as tm } from "../settings-tools.messages";
+import { CuaBlockedAppsSection } from "../cua-blocked-apps-lingerx/cua-blocked-apps-section";
 import { ToolPanelShell } from "./tool-panel-shell";
 
 export function ToolComputerUsePanel() {
@@ -382,6 +383,14 @@ export function ToolComputerUsePanel() {
               </SettingsCard>
             </SettingsSection>
           ) : null}
+
+          <CuaBlockedAppsSection
+            computerId={computer.computer_id}
+            isLocalDesktopComputer={isResolvedLocalDesktopComputer}
+            isOnline={isOnline}
+            platform={computer.platform}
+            tenantId={tenantId}
+          />
         </>
       )}
 

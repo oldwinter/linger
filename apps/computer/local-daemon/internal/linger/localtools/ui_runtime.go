@@ -190,6 +190,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		}
 		u.pauseGate = op.pauseGate
 		u.onPauseResumed = op.invalidateCuaSnapshotsAfterPause
+		if u.progressPublisher != nil {
+			u.progressPublisher.setSuppressCheck(func() bool {
+				return m.isForegroundOrTargetBlocked(ctx, op)
+			})
+		}
 	}
 	if m.humanTakeover != nil {
 		var leaseToken uint64
@@ -1877,7 +1882,7 @@ func stripAutoViewContext(message string) string {
 	return head
 }
 
-var uiErrorCodePattern = regexp.MustCompile(`\b(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+\b`)
+var uiErrorCodePattern = regexp.MustCompile(`\b(?:COMPUTER|BROWSER|UI|FILE_URL|CUA)_[A-Z0-9_]+\b`)
 var exactUIErrorCodePattern = regexp.MustCompile(`^(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+$`)
 
 func exactUIErrorCode(raw string) string {
@@ -2054,6 +2059,7 @@ func classifyUIEscalation(err error, code string) string {
 	if code != "" {
 		switch {
 		case code == "UI_LOOP_GUARD",
+			code == "CUA_APP_BLOCKED_BY_USER",
 			code == "COMPUTER_POLICY_DENIED",
 			code == "COMPUTER_INPUT_BUDGET",
 			code == "COMPUTER_SITE_COOLDOWN",
@@ -2135,6 +2141,7 @@ func hashNormalizedCode(code string) string {
 var knownUILogErrorCodes = map[string]bool{
 	"UI_NO_ACTION":                    true,
 	"UI_LOOP_GUARD":                   true,
+	"CUA_APP_BLOCKED_BY_USER":         true,
 	"COMPUTER_ACTION_UNKNOWN":         true,
 	"COMPUTER_EXPECTATION_FAILED":     true,
 	"COMPUTER_INPUT_NOT_SENT":         true,

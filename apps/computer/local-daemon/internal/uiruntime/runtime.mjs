@@ -3988,6 +3988,7 @@ const bridgeBytecode =
     return !hasInteractiveSnapshotControl(body);
   };
   const fatalAutoContextCodes = new Set([
+    'CUA_APP_BLOCKED_BY_USER',
     'COMPUTER_USER_TOOK_OVER',
     'COMPUTER_BOT_WALL',
     'COMPUTER_ROUTE_HUMANLIKE',
@@ -4019,7 +4020,7 @@ const bridgeBytecode =
     'COMPUTER_INPUT_PARTIAL',
     'UI_LOOP_GUARD',
   ]);
-  const structuredErrorCodePattern = /\\b(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+\\b/g;
+  const structuredErrorCodePattern = /\\b(?:COMPUTER|BROWSER|UI|FILE_URL|CUA)_[A-Z0-9_]+\\b/g;
   const isFatalAutoContextCode = code => (
     fatalAutoContextCodes.has(code) ||
     code.startsWith('COMPUTER_PERMISSION_') ||

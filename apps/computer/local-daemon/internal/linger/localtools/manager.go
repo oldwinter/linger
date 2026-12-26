@@ -205,6 +205,7 @@ type Manager struct {
 	// outboundBreaker enforces per-domain rate limits and 429/403 circuit
 	// breaking across browser calls (LingerX Track T07).
 	outboundBreaker OutboundBreaker
+	cuaBlockedApps  *permission.CuaBlockedAppsStore
 	// credentialVault holds the optional Local Fill-Not-Reveal Vault service.
 	credentialVault *vault.Service
 	// vaultInjectionInFlight counts active credential injections across this
@@ -223,6 +224,7 @@ func New(options Options) (*Manager, error) {
 		features = *options.UIFeatures
 	}
 	m := &Manager{options: options, uiFeatures: features, operations: map[*operation]bool{}, browsers: map[string]*nativeBrowser{}, chromeProfiles: map[string]chan struct{}{}, noEverydayChrome: runtime.GOOS == "linux", credentialVault: options.CredentialVault}
+	m.initCuaBlockedApps(options.StateDirectory)
 	m.cuaPip = newCuaPipController(m)
 	m.openKitchen = newOpenKitchenHub(m)
 	prefsStore := uiruntime.NewHumanTakeoverPrefsStore(filepath.Join(options.StateDirectory, "computer-tools", "cua-human-takeover-prefs.json"))
@@ -552,10 +554,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 		browserTools = append(browserTools, vaultBrowserTools()...)
 	}
 	computerCall, browserCall := op.computerCall, op.browserCall
-	var computerResolveTarget func(context.Context, string, json.RawMessage) *permission.Desktop
-	if runtime.GOOS == "darwin" && !m.localLinux() {
-		computerResolveTarget = op.guardTarget(op.resolveAppTarget)
-	}
+	computerResolveTarget := op.guardTarget(op.resolveCrossOSAppTarget)
 	type localToolBinding struct {
 		name          string
 		tools         []tool

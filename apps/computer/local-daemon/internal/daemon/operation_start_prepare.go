@@ -305,12 +305,18 @@ func (d *Daemon) wrapToolReviewerForAutoReview(
 		return base
 	}
 	autoReviewer := d.localAiControl.NewPermissionAutoReviewer()
-	if autoReviewer == nil {
+	blockedApps := d.localAiControl.CuaBlockedAppsStore()
+	if autoReviewer == nil && blockedApps == nil {
 		return base
 	}
 	return func(reviewer *permission.Reviewer) (func(), error) {
-		if reviewer != nil && reviewer.AutoReview == nil && reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep {
-			reviewer.AutoReview = autoReviewer
+		if reviewer != nil {
+			if reviewer.BlockedComputerApps == nil && blockedApps != nil {
+				reviewer.BlockedComputerApps = blockedApps
+			}
+			if autoReviewer != nil && reviewer.AutoReview == nil && reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep {
+				reviewer.AutoReview = autoReviewer
+			}
 		}
 		if base != nil {
 			return base(reviewer)

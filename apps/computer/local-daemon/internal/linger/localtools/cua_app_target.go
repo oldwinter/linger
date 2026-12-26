@@ -471,7 +471,7 @@ func (op *operation) resolveRunActionsTarget(ctx context.Context, payload map[st
 			return nil
 		}
 		resolvedCount++
-		if permission.IsProtectedMacApp(target.BundleID) {
+		if permission.IsProtectedMacApp(target.BundleID) || op.isBlockedDesktopTarget(target) {
 			return target
 		}
 		lower := strings.ToLower(strings.TrimSpace(target.BundleID))
@@ -546,9 +546,12 @@ func (op *operation) resolveRunScriptTarget(ctx context.Context, payload map[str
 			return target
 		}
 		if strings.TrimSpace(target.BundleID) == "" {
+			if op.isBlockedDesktopTarget(target) {
+				return target
+			}
 			return nil
 		}
-		if permission.IsProtectedMacApp(target.BundleID) {
+		if permission.IsProtectedMacApp(target.BundleID) || op.isBlockedDesktopTarget(target) {
 			return target
 		}
 		lower := strings.ToLower(strings.TrimSpace(target.BundleID))
@@ -786,7 +789,7 @@ func (op *operation) resolveStepAppTargetWithOptions(ctx context.Context, step m
 			}
 		}
 	}
-	return &permission.Desktop{BundleID: bundleID, App: appName}
+	return &permission.Desktop{BundleID: bundleID, App: appName, ProcessName: appName}
 }
 
 func (op *operation) approvedComputerAppSet() map[string]bool {
@@ -825,7 +828,11 @@ func (op *operation) buildScriptAppAllowlist(ctx context.Context, args json.RawM
 
 	addBundle := func(bundle, displayName string) {
 		b := strings.TrimSpace(bundle)
-		if b == "" || permission.IsProtectedMacApp(b) {
+		if b == "" || permission.IsProtectedMacApp(b) || op.isBlockedAppIdentity(permission.CuaAppIdentity{
+			BundleID:    b,
+			AppName:     displayName,
+			ProcessName: displayName,
+		}) {
 			return
 		}
 		lower := strings.ToLower(b)
