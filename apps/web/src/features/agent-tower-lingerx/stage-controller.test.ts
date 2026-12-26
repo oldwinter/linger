@@ -605,4 +605,156 @@ describe("AgentTowerStageController real 3D engine lifecycle (stage-controller.t
     expect(fake.dispose).toHaveBeenCalledTimes(1);
     expect(container.querySelector("canvas")).toBeNull();
   });
+
+  it("uses the latest plan for empty, joining, and departing crews without rebuilding", () => {
+    const fake = makeFakeRenderer();
+    const container = makeContainer();
+    const controller = new AgentTowerStageController(
+      container,
+      { onSelect: vi.fn(), onBadgesChange: vi.fn() },
+      { rendererFactory: () => fake.renderer },
+    );
+    const empty = buildTowerViewModel({});
+    const full = makeSnapshot().viewModel;
+    const update = (viewModel: typeof full) =>
+      controller.updateScene({
+        plan: buildTowerSpatialPlan(viewModel.agents, [], "loft"),
+        viewModel,
+        theme: "loft",
+        reducedMotion: true,
+        rebuildArchitecture: false,
+      });
+    update(empty);
+    const built = controller.builtScene!;
+    const crew = built.root.getObjectByName("agent-tower-crew")!;
+    expect(crew.children).toHaveLength(0);
+    update(full);
+    expect(crew.children).toHaveLength(2);
+    update(empty);
+    expect(crew.children).toHaveLength(0);
+    update(full);
+    expect(crew.children).toHaveLength(2);
+    expect(controller.builtScene).toBe(built);
+    controller.dispose();
+    expect(container.querySelector("canvas")).toBeNull();
+    expect(fake.renderer.forceContextLoss).toHaveBeenCalledOnce();
+  });
+
+  it("releases a context when atlas setup fails and can remount on the same host", () => {
+    const container = makeContainer();
+    const first = makeFakeRenderer();
+    const callbacks = { onSelect: vi.fn(), onBadgesChange: vi.fn() };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementationOnce(
+      () => {
+        throw new Error("atlas unavailable");
+      },
+    );
+    expect(
+      () =>
+        new AgentTowerStageController(container, callbacks, {
+          rendererFactory: () => first.renderer,
+        }),
+    ).toThrow("atlas unavailable");
+    expect(first.dispose).toHaveBeenCalledOnce();
+    expect(first.renderer.forceContextLoss).toHaveBeenCalledOnce();
+    const next = makeFakeRenderer();
+    const controller = new AgentTowerStageController(container, callbacks, {
+      rendererFactory: () => next.renderer,
+    });
+    expect(container.querySelectorAll("canvas")).toHaveLength(1);
+    controller.dispose();
+    expect(container.querySelector("canvas")).toBeNull();
+  });
+
+  it("ignores horizontal wheel input without changing camera zoom", () => {
+    const fake = makeFakeRenderer();
+    const controller = new AgentTowerStageController(
+      makeContainer(),
+      { onSelect: vi.fn(), onBadgesChange: vi.fn() },
+      { rendererFactory: () => fake.renderer },
+    );
+    const initialZoom = controller.targetZoom;
+    const wheel = new WheelEvent("wheel", {
+      cancelable: true,
+      deltaX: 25,
+      deltaY: 0,
+    });
+    fake.renderer.domElement.dispatchEvent(wheel);
+    expect(controller.targetZoom).toBe(initialZoom);
+    expect(wheel.defaultPrevented).toBe(false);
+    controller.dispose();
+    controller.dispose();
+    expect(fake.renderer.forceContextLoss).toHaveBeenCalledOnce();
+  });
+
+  it("stops tracking a cancelled drag without selecting a target", () => {
+    const fake = makeFakeRenderer();
+    const onSelect = vi.fn();
+    const controller = new AgentTowerStageController(
+      makeContainer(),
+      { onSelect, onBadgesChange: vi.fn() },
+      { rendererFactory: () => fake.renderer },
+    );
+    controller.updateScene({
+      ...makeSnapshot(),
+      theme: "loft",
+      reducedMotion: true,
+      rebuildArchitecture: true,
+    });
+    const pointer = (type: string, id: number, x: number) =>
+      fake.renderer.domElement.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          pointerId: id,
+          clientX: x,
+          clientY: 60,
+          button: 0,
+        }),
+      );
+    pointer("pointerdown", 1, 100);
+    pointer("pointerup", 2, 100);
+    pointer("pointercancel", 1, 100);
+    pointer("pointerup", 1, 100);
+    expect(onSelect).not.toHaveBeenCalled();
+    controller.dispose();
+  });
+
+  it("finishes a meeting route across repeated live refreshes on the same floors", () => {
+    const fake = makeFakeRenderer();
+    const controller = new AgentTowerStageController(
+      makeContainer(),
+      { onSelect: vi.fn(), onBadgesChange: vi.fn() },
+      { rendererFactory: () => fake.renderer },
+    );
+    const { viewModel, plan } = makeSnapshot();
+    const opts = {
+      theme: "loft" as const,
+      reducedMotion: false,
+      rebuildArchitecture: false,
+    };
+    controller.updateScene({ ...opts, viewModel, plan });
+    const agents = viewModel.agents.map((agent) => ({
+      ...agent,
+      roomId: "room-a",
+      isGroupRoom: true,
+    }));
+    const next = buildTowerSpatialPlan(agents, [], "loft");
+    const rig = controller.builtScene!.root.getObjectByName(
+      "agent-figure:actor-nova",
+    )!;
+    const target = next.placements.get("actor-nova")!;
+    expect(target.activeFloorId).toBe("1F");
+    for (let i = 0; i < 70; i++) {
+      controller.updateScene({
+        ...opts,
+        viewModel: { ...viewModel, agents },
+        plan: next,
+      });
+      vi.advanceTimersByTime(300);
+    }
+    expect(rig.position.y).toBeCloseTo(next.floorById.get("1F")!.yBase);
+    expect(rig.position.x).toBeCloseTo(target.activePosition.x);
+    expect(rig.position.z).toBeCloseTo(target.activePosition.z);
+    controller.dispose();
+  });
 });

@@ -87,7 +87,7 @@ describe("CrewDirector 3D choreography and projection (crew-director.ts)", () =>
       engineVisual: TOWER_ENGINE_VISUALS.codex,
       species: "fox",
     };
-    director.syncAgents([morphed], [], false);
+    director.syncAgents(plan, [morphed], [], false);
 
     const nextHitMesh = director.getHitMeshes()[0]!;
     expect(nextHitMesh).not.toBe(originalHitMesh);

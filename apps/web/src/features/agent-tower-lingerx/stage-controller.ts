@@ -100,6 +100,7 @@ export class AgentTowerStageController {
   #currentCenter = new THREE.Vector3(0, 3.6, 0);
 
   // Pointer drag bookkeeping
+  #pointerId: number | null = null;
   #dragMode: "none" | "pan" | "orbit" = "none";
   #pointerDownPos = { x: 0, y: 0 };
   #lastPointerPos = { x: 0, y: 0 };
@@ -191,6 +192,7 @@ export class AgentTowerStageController {
               container.removeChild(createdRenderer.domElement);
             }
             createdRenderer.dispose();
+            createdRenderer.forceContextLoss();
           } catch {
             // Ignore partial teardown errors
           }
@@ -277,6 +279,7 @@ export class AgentTowerStageController {
       // actors smoothly with zero geometry rebuild and zero camera reset.
       this.#builtScene?.updateScreenStates(input.viewModel.agents, input.plan);
       this.#crewDirector.syncAgents(
+        input.plan,
         input.viewModel.agents,
         input.viewModel.handoffEdges,
         false,
@@ -686,6 +689,8 @@ export class AgentTowerStageController {
   };
 
   #onPointerDown = (event: PointerEvent): void => {
+    if (this.#pointerId !== null) return;
+    this.#pointerId = event.pointerId;
     this.#markInteraction();
     this.#pointerDownPos = { x: event.clientX, y: event.clientY };
     this.#lastPointerPos = { x: event.clientX, y: event.clientY };
@@ -699,7 +704,7 @@ export class AgentTowerStageController {
   };
 
   #onPointerMove = (event: PointerEvent): void => {
-    if (this.#dragMode === "none") return;
+    if (this.#pointerId !== event.pointerId) return;
     this.#markInteraction();
     const dx = event.clientX - this.#lastPointerPos.x;
     const dy = event.clientY - this.#lastPointerPos.y;
@@ -755,10 +760,19 @@ export class AgentTowerStageController {
     }
   };
 
-  #onPointerUp = (event: PointerEvent): void => {
-    if (this.#dragMode === "none") return;
-    const wasClick = !this.#pointerMoved && event.button === 0;
+  #cancelDrag = (): void => {
+    this.#pointerId = null;
     this.#dragMode = "none";
+  };
+
+  #onPointerCancel = (event: PointerEvent): void => {
+    if (this.#pointerId === event.pointerId) this.#cancelDrag();
+  };
+
+  #onPointerUp = (event: PointerEvent): void => {
+    if (this.#pointerId !== event.pointerId) return;
+    const wasClick = !this.#pointerMoved && event.button === 0;
+    this.#cancelDrag();
     try {
       this.#renderer.domElement.releasePointerCapture(event.pointerId);
     } catch {
@@ -779,6 +793,7 @@ export class AgentTowerStageController {
   };
 
   #onWheel = (event: WheelEvent): void => {
+    if (event.deltaY === 0) return;
     event.preventDefault();
     this.#markInteraction();
     const factor = event.deltaY > 0 ? 0.92 : 1.09;
@@ -837,6 +852,7 @@ export class AgentTowerStageController {
   };
 
   #onWindowBlur = (): void => {
+    this.#cancelDrag();
     // Allow immediate ambient power-saving drop when window loses focus
     this.#lastInteractionMs = 0;
     if (this.#resolvePowerMode() === "ambient") {
@@ -898,6 +914,8 @@ export class AgentTowerStageController {
     el.addEventListener("pointerdown", this.#onPointerDown);
     window.addEventListener("pointermove", this.#onPointerMove);
     window.addEventListener("pointerup", this.#onPointerUp);
+    window.addEventListener("pointercancel", this.#onPointerCancel);
+    el.addEventListener("lostpointercapture", this.#onPointerCancel);
     el.addEventListener("dblclick", this.#onDoubleClick);
     el.addEventListener("wheel", this.#onWheel, { passive: false });
     el.addEventListener("contextmenu", this.#onContextMenu);
@@ -937,6 +955,7 @@ export class AgentTowerStageController {
   }
 
   dispose(): void {
+    if (this.#disposed) return;
     this.#disposed = true;
     this.#cancelPendingTicks();
 
@@ -944,6 +963,8 @@ export class AgentTowerStageController {
     el.removeEventListener("pointerdown", this.#onPointerDown);
     window.removeEventListener("pointermove", this.#onPointerMove);
     window.removeEventListener("pointerup", this.#onPointerUp);
+    window.removeEventListener("pointercancel", this.#onPointerCancel);
+    el.removeEventListener("lostpointercapture", this.#onPointerCancel);
     el.removeEventListener("dblclick", this.#onDoubleClick);
     el.removeEventListener("wheel", this.#onWheel);
     el.removeEventListener("contextmenu", this.#onContextMenu);

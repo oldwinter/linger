@@ -80,10 +80,8 @@ export class CrewDirector {
       this.#handoffArcSignature = null;
     }
     this.#builtScene = builtScene;
-    this.#plan = plan;
-    this.#handoffEdges = handoffEdges;
     builtScene.root.add(this.#crewGroup);
-    this.syncAgents(agents, handoffEdges, snapImmediate);
+    this.syncAgents(plan, agents, handoffEdges, snapImmediate);
   }
 
   getHitMeshes(): THREE.Object3D[] {
@@ -95,13 +93,13 @@ export class CrewDirector {
   }
 
   syncAgents(
+    plan: TowerSpatialPlan,
     agents: readonly TowerAgentRecord[],
     handoffEdges: readonly LiveStudioHandoffEdge[],
     snapImmediate = false,
   ): void {
-    if (!this.#plan) return;
+    this.#plan = plan;
     this.#handoffEdges = handoffEdges;
-    const plan = this.#plan;
     const incomingIds = new Set(agents.map((a) => a.actorId));
 
     // Remove departed agents cleanly
@@ -179,6 +177,17 @@ export class CrewDirector {
         placement.activeZone === "desk" ||
         placement.activeZone === "conference";
 
+      // A fresh snapshot may arrive halfway up the stairs or in the elevator.
+      // Keep progress when the destination has not changed.
+      const goal = existing.route.at(-1);
+      if (
+        !snapImmediate &&
+        goal?.floorId === placement.activeFloorId &&
+        goal.to.x === placement.activePosition.x &&
+        goal.to.z === placement.activePosition.z
+      )
+        continue;
+
       const distToGoal = Math.hypot(
         existing.position.x - placement.activePosition.x,
         existing.position.z - placement.activePosition.z,
@@ -228,6 +237,7 @@ export class CrewDirector {
     const built = this.#builtScene;
     if (!plan || !built) return;
 
+    let arrived = false;
     let elevatorBusy = false;
     let elevatorTargetY: number | null = null;
     let elevatorDoorOpen = false;
@@ -283,6 +293,7 @@ export class CrewDirector {
           actor.routeStepIndex += 1;
           actor.routeStepProgress = 0;
           if (actor.routeStepIndex >= actor.route.length) {
+            arrived = true;
             actor.route = [];
             actor.inElevator = false;
             actor.yaw = actor.targetYaw;
@@ -327,6 +338,8 @@ export class CrewDirector {
         selected: options.selectedActorId === actor.agent.actorId,
       });
     }
+
+    if (arrived && this.#handoffEdges.length) this.#rebuildHandoffArcs();
 
     // Animate scenic glass elevator cab & interior light
     if (built.elevatorRig) {

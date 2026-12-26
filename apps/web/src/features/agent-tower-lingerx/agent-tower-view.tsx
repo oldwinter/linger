@@ -118,10 +118,17 @@ function stateBadgeTone(
 export function AgentTowerView(props: AgentTowerViewProps) {
   const runtime = useOptionalTeamHubRuntime();
   if (runtime && props.tenantId) {
-    return <AgentTowerRuntimeConnected {...props} runtime={runtime} />;
+    return (
+      <AgentTowerRuntimeConnected
+        key={props.tenantId}
+        {...props}
+        runtime={runtime}
+      />
+    );
   }
   return (
     <AgentTowerViewContent
+      key={props.tenantId}
       {...props}
       extraData={null}
       liveTelemetry={null}
@@ -492,6 +499,15 @@ function AgentTowerViewContent({
     }
     return map;
   }, [viewModel.agents]);
+
+  useEffect(() => {
+    if (
+      (selection?.kind === "agent" && !agentById.has(selection.actorId)) ||
+      (selection?.kind === "basement" && !plan.floorById.has("B1"))
+    ) {
+      setSelection(null);
+    }
+  }, [selection, agentById, plan.floorById]);
 
   const activeAgentCard =
     selection?.kind === "agent"

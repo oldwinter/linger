@@ -470,4 +470,35 @@ describe("AgentTowerView and LiveStudioPage integration", () => {
       screen.getByTestId("agent-tower-empty-guidance"),
     ).toBeInTheDocument();
   });
+  it("clears stale selections when the last actor or the basement disappears", () => {
+    const client = new QueryClient();
+    const scene = (full: boolean) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <AgentTowerView
+            onOpenApprovalDrawer={vi.fn()}
+            onSwitchTo2d={vi.fn()}
+            reducedMotion
+            selectedActorId={null}
+            snapshot={makeSnapshot(full)}
+            tenantId="tenant-1"
+            visible
+            webglSupportedOverride
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const view = render(scene(true));
+    fireEvent.click(screen.getByTestId("agent-tower-badge-actor-nova"));
+    expect(screen.getByTestId("agent-tower-quick-card")).toBeVisible();
+    view.rerender(scene(false));
+    expect(screen.getByTestId("agent-tower-empty-guidance")).toBeVisible();
+    view.rerender(scene(true));
+    expect(screen.queryByTestId("agent-tower-quick-card")).toBeNull();
+    fireEvent.click(screen.getByTestId("agent-tower-scale-tower"));
+    fireEvent.click(screen.getByTestId("agent-tower-zone-basement"));
+    expect(screen.getByTestId("agent-tower-basement-card")).toBeVisible();
+    fireEvent.click(screen.getByTestId("agent-tower-scale-loft"));
+    expect(screen.queryByTestId("agent-tower-basement-card")).toBeNull();
+  });
 });
