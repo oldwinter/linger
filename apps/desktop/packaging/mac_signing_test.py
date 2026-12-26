@@ -53,6 +53,14 @@ def _code_directory(flags, version=0x20500, runtime_version=0x000F0200, pre_encr
     return body
 
 
+def _u32(value, endian):
+    return value.to_bytes(4, endian)
+
+
+def _u64(value, endian):
+    return value.to_bytes(8, endian)
+
+
 def _signed_macho(
     flags,
     cms=b"cms",
@@ -60,8 +68,17 @@ def _signed_macho(
     runtime_version=0x000F0200,
     pre_encrypt=0,
     alternate_flags=None,
+    magic=b"\xcf\xfa\xed\xfe",
 ):
-    """Builds a synthetic thin 64-bit Mach-O carrying LC_CODE_SIGNATURE."""
+    """Builds a synthetic thin Mach-O (32/64-bit, LE/BE) carrying LC_CODE_SIGNATURE."""
+    header_specs = {
+        b"\xcf\xfa\xed\xfe": (32, "little"),
+        b"\xce\xfa\xed\xfe": (28, "little"),
+        b"\xfe\xed\xfa\xcf": (32, "big"),
+        b"\xfe\xed\xfa\xce": (28, "big"),
+    }
+    header_size, endian = header_specs[magic]
+
     blobs = [(0, _code_directory(flags, version, runtime_version, pre_encrypt))]
     if alternate_flags is not None:
         blobs.append((0x1000, _code_directory(alternate_flags, version, runtime_version, pre_encrypt)))
@@ -84,34 +101,59 @@ def _signed_macho(
         + bytes(index_bytes)
         + bytes(payload)
     )
-    command = _le32(0x1D) + _le32(16) + _le32(48) + _le32(len(superblob))
+    dataoff = header_size + 16
+    command = (
+        _u32(0x1D, endian)
+        + _u32(16, endian)
+        + _u32(dataoff, endian)
+        + _u32(len(superblob), endian)
+    )
+    tail_pad = header_size - 24
     header = (
-        b"\xcf\xfa\xed\xfe"
+        magic
         + b"\0" * 12
-        + _le32(1)
-        + _le32(len(command))
-        + b"\0" * 8
+        + _u32(1, endian)
+        + _u32(len(command), endian)
+        + b"\0" * tail_pad
     )
     return header + command + superblob
 
 
-def _fat_macho(slices):
-    """Packs thin Mach-O byte slices into a 32-bit universal FAT Mach-O."""
-    header_end = 8 + 20 * len(slices)
+def _fat_macho(slices, magic=b"\xca\xfe\xba\xbe"):
+    """Packs thin Mach-O slices into a FAT32/FAT64 (BE or LE swapped) binary."""
+    fat_specs = {
+        b"\xca\xfe\xba\xbe": (20, "big", False),
+        b"\xbe\xba\xfe\xca": (20, "little", False),
+        b"\xca\xfe\xba\xbf": (32, "big", True),
+        b"\xbf\xba\xfe\xca": (32, "little", True),
+    }
+    entry_size, endian, is_64 = fat_specs[magic]
+    header_end = 8 + entry_size * len(slices)
     offset = header_end
     entries = bytearray()
     body = bytearray()
     for index, data in enumerate(slices):
-        entries += (
-            _be32(0x0100000C if index == 0 else 0x01000007)
-            + _be32(0)
-            + _be32(offset)
-            + _be32(len(data))
-            + _be32(0)
-        )
+        cputype = 0x0100000C if index % 2 == 0 else 0x01000007
+        if is_64:
+            entries += (
+                _u32(cputype, endian)
+                + _u32(0, endian)
+                + _u64(offset, endian)
+                + _u64(len(data), endian)
+                + _u32(0, endian)
+                + _u32(0, endian)
+            )
+        else:
+            entries += (
+                _u32(cputype, endian)
+                + _u32(0, endian)
+                + _u32(offset, endian)
+                + _u32(len(data), endian)
+                + _u32(0, endian)
+            )
         body += data
         offset += len(data)
-    return b"\xca\xfe\xba\xbe" + _be32(len(slices)) + bytes(entries) + bytes(body)
+    return magic + _u32(len(slices), endian) + bytes(entries) + bytes(body)
 
 
 class MacRuntimeFlagStrippingTest(unittest.TestCase):
@@ -184,6 +226,134 @@ class MacRuntimeFlagStrippingTest(unittest.TestCase):
         untouched_java, changed_java = self.mac.strip_macho_runtime_flags(java_class)
         self.assertFalse(changed_java)
         self.assertEqual(untouched_java, java_class)
+
+    def test_all_macho_formats_discovered_stripped_and_checked_end_to_end(self):
+        root = tempfile.mkdtemp(prefix="linger-macho-formats-")
+        self.addCleanup(shutil.rmtree, root)
+        app = os.path.join(root, "LingerX.app")
+        bin_dir = os.path.join(app, "Contents", "Resources", "native")
+        os.makedirs(bin_dir, exist_ok=True)
+
+        thin_32_le = _signed_macho(0x10000, magic=self.mac.MH_MAGIC_32)
+        thin_64_be = _signed_macho(0x10000, magic=self.mac.MH_CIGAM_64)
+        thin_32_be = _signed_macho(0x12000, magic=self.mac.MH_CIGAM_32)
+        fat_64_be = _fat_macho(
+            [_signed_macho(0x10000, magic=self.mac.MH_MAGIC_64), thin_64_be],
+            magic=self.mac.FAT_MAGIC_64,
+        )
+        fat_32_le = _fat_macho(
+            [thin_32_le, thin_32_be],
+            magic=self.mac.FAT_CIGAM,
+        )
+        fat_64_le = _fat_macho(
+            [_signed_macho(0x10000, magic=self.mac.MH_MAGIC_64), thin_32_le],
+            magic=self.mac.FAT_CIGAM_64,
+        )
+
+        variants = {
+            "thin-32-le": thin_32_le,
+            "thin-64-be": thin_64_be,
+            "thin-32-be": thin_32_be,
+            "fat-64-be": fat_64_be,
+            "fat-32-le": fat_32_le,
+            "fat-64-le": fat_64_le,
+        }
+        for name, data in variants.items():
+            with open(os.path.join(bin_dir, name), "wb") as out:
+                out.write(data)
+
+        # Include realistic small and large (> header_end) Java .class files that share 0xCAFEBABE.
+        java_small = b"\xca\xfe\xba\xbe\x00\x00\x00\x34\x00\x0a\x0a\x00\x02\x00\x03" + b"\x01" * 48
+        java_large = b"\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x10" + b"\x07\x00\x02" * 1024
+        java_small_path = os.path.join(bin_dir, "Small.class")
+        java_large_path = os.path.join(bin_dir, "Large.class")
+        with open(java_small_path, "wb") as out:
+            out.write(java_small)
+        with open(java_large_path, "wb") as out:
+            out.write(java_large)
+
+        discovered = self.mac.macho_files(app)
+        expected = sorted(f"Contents/Resources/native/{name}" for name in variants)
+        self.assertEqual(discovered, expected)
+
+        # Before stripping, check_no_hardened_runtime must fail closed for every variant individually.
+        for name in variants:
+            with self.subTest(fail_closed=name):
+                single_app = os.path.join(root, f"single-{name}.app")
+                target = os.path.join(single_app, "Contents", "MacOS", name)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as out:
+                    out.write(variants[name])
+                with self.assertRaises(SystemExit) as stopped:
+                    self.mac.check_no_hardened_runtime(single_app)
+                self.assertIn(f"Contents/MacOS/{name}", str(stopped.exception))
+
+        # Stripping updates every Mach-O variant and leaves Java .class files untouched.
+        stripped = self.mac.strip_app_runtime_flags(app)
+        self.assertEqual(sorted(stripped), expected)
+        self.mac.check_no_hardened_runtime(app)
+
+        with open(java_small_path, "rb") as source:
+            self.assertEqual(source.read(), java_small)
+        with open(java_large_path, "rb") as source:
+            self.assertEqual(source.read(), java_large)
+
+    def test_fat_macho_exceeding_32_slices_and_corrupt_fat_rejection(self):
+        root = tempfile.mkdtemp(prefix="linger-fat-many-")
+        self.addCleanup(shutil.rmtree, root)
+        app = os.path.join(root, "LingerX.app")
+        os.makedirs(os.path.join(app, "Contents", "MacOS"), exist_ok=True)
+
+        # Test both 33 slices (> 32 old cap) and 50 slices (>= 45 Java major-version threshold).
+        for count in (33, 50):
+            with self.subTest(slice_count=count):
+                slices = [
+                    _signed_macho(0x10000, magic=self.mac.MH_MAGIC_64 if i % 2 == 0 else self.mac.MH_CIGAM_64)
+                    for i in range(count)
+                ]
+                fat_many = _fat_macho(slices, magic=self.mac.FAT_MAGIC)
+                rel = f"Contents/MacOS/universal-{count}"
+                full = os.path.join(app, *rel.split("/"))
+                with open(full, "wb") as out:
+                    out.write(fat_many)
+
+                self.assertIn(rel, self.mac.macho_files(app))
+                self.assertEqual(len(list(self.mac._macho_slices(fat_many))), count)
+                with self.assertRaises(SystemExit):
+                    self.mac.check_no_hardened_runtime(app)
+
+                self.assertEqual(self.mac.strip_app_runtime_flags(app), [rel])
+                self.mac.check_no_hardened_runtime(app)
+                with open(full, "rb") as source:
+                    after = source.read()
+                self.assertEqual(len(list(self.mac._iter_code_directory_ranges(after))), count)
+                self.assertFalse(self.mac.has_runtime_or_lv_flags(after))
+                os.remove(full)
+
+        # A FAT header with one valid slice and one invalid slice magic must be rejected all-or-nothing.
+        bad_fat = _fat_macho([_signed_macho(0x10000), b"NOT_A_MACHO" + b"\0" * 32])
+        self.assertEqual(list(self.mac._macho_slices(bad_fat)), [])
+        untouched, changed = self.mac.strip_macho_runtime_flags(bad_fat)
+        self.assertFalse(changed)
+        self.assertEqual(untouched, bad_fat)
+
+    def test_macho_files_skips_non_regular_files_without_blocking(self):
+        root = tempfile.mkdtemp(prefix="linger-macho-nonreg-")
+        self.addCleanup(shutil.rmtree, root)
+        app = os.path.join(root, "LingerX.app")
+        res = os.path.join(app, "Contents", "Resources")
+        os.makedirs(res, exist_ok=True)
+
+        regular = os.path.join(res, "tool")
+        with open(regular, "wb") as out:
+            out.write(_signed_macho(0x10000))
+        os.symlink(regular, os.path.join(res, "tool-link"))
+
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(res, "blocking-pipe"))
+
+        # Must return immediately without blocking on the FIFO and ignore symlinks.
+        self.assertEqual(self.mac.macho_files(app), ["Contents/Resources/tool"])
 
 
 class MacSigningModesTest(unittest.TestCase):

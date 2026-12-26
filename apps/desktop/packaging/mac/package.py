@@ -380,10 +380,26 @@ def bundled_node(path):
 
 
 FAT_MAGIC = b"\xca\xfe\xba\xbe"
+FAT_CIGAM = b"\xbe\xba\xfe\xca"
 FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"
+FAT_CIGAM_64 = b"\xbf\xba\xfe\xca"
 MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 MH_MAGIC_32 = b"\xce\xfa\xed\xfe"
-MACHO_MAGIC = {MH_MAGIC_64, FAT_MAGIC}
+MH_CIGAM_64 = b"\xfe\xed\xfa\xcf"
+MH_CIGAM_32 = b"\xfe\xed\xfa\xce"
+THIN_MACHO_HEADERS = {
+    MH_MAGIC_64: (32, "little"),
+    MH_MAGIC_32: (28, "little"),
+    MH_CIGAM_64: (32, "big"),
+    MH_CIGAM_32: (28, "big"),
+}
+FAT_MACHO_HEADERS = {
+    FAT_MAGIC: (20, "big", False),
+    FAT_CIGAM: (20, "little", False),
+    FAT_MAGIC_64: (32, "big", True),
+    FAT_CIGAM_64: (32, "little", True),
+}
+MACHO_MAGIC = set(THIN_MACHO_HEADERS) | set(FAT_MACHO_HEADERS)
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
@@ -394,26 +410,62 @@ CD_VERSION_EXECSEG = 0x20400
 CD_VERSION_RUNTIME = 0x20500
 
 
+def _is_fat_macho_file(source, header):
+    """Distinguishes FAT Mach-O binaries from Java .class files sharing 0xCAFEBABE.
+
+    Java .class files encode major_version >= 45 in bytes 6..7 (making the u32
+    at offset 4 at least 45). Keep fast header-only acceptance for low slice
+    counts (matching minimal unit-test FAT stubs) and structurally validate
+    larger counts via _macho_slices().
+    """
+    if len(header) < 8:
+        return False
+    fat = FAT_MACHO_HEADERS[header[:4]]
+    nfat = _u32(header, 4, fat[1])
+    if nfat == 0:
+        return False
+    if header[:4] != FAT_MAGIC or nfat < 45:
+        return True
+    source.seek(0)
+    return any(_macho_slices(source.read()))
+
+
 def macho_files(app):
     """Bundle-relative POSIX paths of the Mach-O files in app, sorted."""
     found = []
     for root, _, files in os.walk(app):
         for name in files:
             path = os.path.join(root, name)
-            if os.path.islink(path):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             with open(path, "rb") as source:
-                if source.read(4) in MACHO_MAGIC:
+                header = source.read(8)
+                magic = header[:4]
+                if magic in THIN_MACHO_HEADERS or (
+                    magic in FAT_MACHO_HEADERS and _is_fat_macho_file(source, header)
+                ):
                     found.append(os.path.relpath(path, app).replace(os.sep, "/"))
     return sorted(found)
 
 
+def _u32(data, at, endian):
+    return int.from_bytes(data[at:at + 4], endian)
+
+
+def _u64(data, at, endian):
+    return int.from_bytes(data[at:at + 8], endian)
+
+
 def _be32(data, at):
-    return int.from_bytes(data[at:at + 4], "big")
+    return _u32(data, at, "big")
 
 
 def _le32(data, at):
-    return int.from_bytes(data[at:at + 4], "little")
+    return _u32(data, at, "little")
 
 
 def _is_excluded_from_signing(path):
@@ -421,64 +473,69 @@ def _is_excluded_from_signing(path):
 
 
 def _macho_slices(data):
-    """Yields (start, end) byte ranges of thin Mach-O slices in data."""
+    """Yields (start, end) byte ranges of validated thin Mach-O slices in data.
+
+    Validates every FAT architecture entry structurally (bounds and thin
+    Mach-O slice magic) so non-Mach-O files that share 0xCAFEBABE (such as
+    Java .class files) are ignored without an arbitrary slice-count cap.
+    """
     total = len(data)
     if total < 28:
         return
     magic = data[:4]
-    if magic == FAT_MAGIC:
-        nfat = _be32(data, 4)
-        header_end = 8 + 20 * nfat
-        # Guard against non-Mach-O files that share 0xCAFEBABE (e.g. Java class files).
-        if nfat == 0 or nfat > 32 or header_end > total:
+    thin = THIN_MACHO_HEADERS.get(magic)
+    if thin is not None:
+        if total >= thin[0]:
+            yield 0, total
+        return
+    fat = FAT_MACHO_HEADERS.get(magic)
+    if fat is None:
+        return
+    entry_size, endian, is_64 = fat
+    nfat = _u32(data, 4, endian)
+    header_end = 8 + entry_size * nfat
+    if nfat == 0 or header_end > total:
+        return
+    slices = []
+    for index in range(nfat):
+        at = 8 + entry_size * index
+        if is_64:
+            start = _u64(data, at + 8, endian)
+            size = _u64(data, at + 16, endian)
+        else:
+            start = _u32(data, at + 8, endian)
+            size = _u32(data, at + 12, endian)
+        end = start + size
+        if start < header_end or size < 28 or end > total:
             return
-        for index in range(nfat):
-            at = 8 + 20 * index
-            start = _be32(data, at + 8)
-            size = _be32(data, at + 12)
-            end = start + size
-            if start >= header_end and size >= 28 and end <= total:
-                yield start, end
-    elif magic == FAT_MAGIC_64:
-        nfat = _be32(data, 4)
-        header_end = 8 + 32 * nfat
-        if nfat == 0 or nfat > 32 or header_end > total:
+        slice_info = THIN_MACHO_HEADERS.get(data[start:start + 4])
+        if slice_info is None or size < slice_info[0]:
             return
-        for index in range(nfat):
-            at = 8 + 32 * index
-            start = int.from_bytes(data[at + 8:at + 16], "big")
-            size = int.from_bytes(data[at + 16:at + 24], "big")
-            end = start + size
-            if start >= header_end and size >= 28 and end <= total:
-                yield start, end
-    elif magic in (MH_MAGIC_64, MH_MAGIC_32):
-        yield 0, total
+        slices.append((start, end))
+    yield from slices
 
 
 def _iter_code_directory_ranges(data):
     """Yields (start, end) byte ranges of every CodeDirectory blob in data."""
     for slice_start, slice_end in _macho_slices(data):
-        magic = data[slice_start:slice_start + 4]
-        if magic == MH_MAGIC_64:
-            header_size = 32
-        elif magic == MH_MAGIC_32:
-            header_size = 28
-        else:
+        slice_info = THIN_MACHO_HEADERS.get(data[slice_start:slice_start + 4])
+        if slice_info is None:
             continue
+        header_size, endian = slice_info
         if slice_end - slice_start < header_size:
             continue
-        ncmds = _le32(data, slice_start + 16)
+        ncmds = _u32(data, slice_start + 16, endian)
         cursor = slice_start + header_size
         for _ in range(ncmds):
             if cursor + 8 > slice_end:
                 break
-            cmd = _le32(data, cursor)
-            cmdsize = _le32(data, cursor + 4)
+            cmd = _u32(data, cursor, endian)
+            cmdsize = _u32(data, cursor + 4, endian)
             if cmdsize < 8 or cursor + cmdsize > slice_end:
                 break
             if cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
-                dataoff = _le32(data, cursor + 8)
-                datasize = _le32(data, cursor + 12)
+                dataoff = _u32(data, cursor + 8, endian)
+                datasize = _u32(data, cursor + 12, endian)
                 sig_start = slice_start + dataoff
                 sig_end = sig_start + datasize
                 if (
@@ -489,11 +546,12 @@ def _iter_code_directory_ranges(data):
                     super_len = _be32(data, sig_start + 4)
                     blob_count = _be32(data, sig_start + 8)
                     super_end = min(sig_start + super_len, sig_end) if super_len >= 12 else sig_end
-                    if 12 + 8 * blob_count <= super_end - sig_start:
+                    index_end = 12 + 8 * blob_count
+                    if index_end <= super_end - sig_start:
                         for index in range(blob_count):
                             blob_rel = _be32(data, sig_start + 16 + 8 * index)
                             cd_off = sig_start + blob_rel
-                            if cd_off + 16 > super_end:
+                            if blob_rel < index_end or cd_off + 16 > super_end:
                                 continue
                             if _be32(data, cd_off) != CSMAGIC_CODEDIRECTORY:
                                 continue
@@ -698,7 +756,8 @@ def signing_scopes(app, path):
         return [path]
     with open(os.path.join(app, path), "rb") as source:
         header = source.read(8)
-    slices = _be32(header, 4) if header[:4] == FAT_MAGIC else 1
+    fat = FAT_MACHO_HEADERS.get(header[:4])
+    slices = _u32(header, 4, fat[1]) if fat and len(header) >= 8 else 1
     return [f"{path}@{index}" for index in range(slices)]
 
 
