@@ -480,4 +480,295 @@ describe("UsageTelemetryView", () => {
       screen.queryByTestId("daily-token-chart-failure-legend"),
     ).not.toBeInTheDocument();
   });
+
+  it("renders zeroed KPIs and empty state without crashing when kpi is null (#2570)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+      kpi: null,
+      daily: [],
+      by_agent: [],
+      by_model: [],
+      by_failure_code: [],
+    }));
+
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const kpi = await screen.findByTestId("usage-kpi-ribbon");
+    expect(kpi).toHaveTextContent("0 local · 0 cloud");
+    expect(kpi).toHaveTextContent("—");
+    expect(kpi).toHaveTextContent("$0.00");
+    expect(kpi).toHaveTextContent("Saved $0.00 locally");
+    expect(kpi).toHaveTextContent("0 runs · 0 compactions");
+    expect(screen.getByText("No Agent runs in this window")).toBeVisible();
+    expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+  });
+
+  it("renders zeroed KPIs and empty state without crashing when response omits kpi (#2570)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/usage-summary",
+      () => ({}),
+    );
+
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const kpi = await screen.findByTestId("usage-kpi-ribbon");
+    expect(kpi).toHaveTextContent("0 local · 0 cloud");
+    expect(kpi).toHaveTextContent("$0.00");
+    expect(kpi).toHaveTextContent("0 runs · 0 compactions");
+    expect(screen.getByText("No Agent runs in this window")).toBeVisible();
+    expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+  });
+
+  it("normalizes partial KPI objects with null, undefined, and non-finite fields (#2570)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+      tenant_id: "tenant-1",
+      range: "7d",
+      generated_at: "2026-12-12T12:00:00Z",
+      kpi: {
+        total_tokens: 12_000,
+        local_tokens: null,
+        cloud_tokens: undefined,
+        cache_read_tokens: Number.NaN,
+        cache_hit_pct: Number.POSITIVE_INFINITY,
+        compaction_count: null,
+        total_runs: undefined,
+        succeeded_runs: 4,
+        failed_runs: null,
+        canceled_runs: -2,
+        estimated_cloud_cost_usd: Number.NaN,
+        local_savings_usd: -5,
+      },
+      daily: [],
+      by_agent: [],
+      by_model: [],
+      by_failure_code: [],
+    }));
+
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const kpi = await screen.findByTestId("usage-kpi-ribbon");
+    expect(kpi).toHaveTextContent("12K");
+    expect(kpi).toHaveTextContent("0 local · 0 cloud");
+    expect(kpi).toHaveTextContent("—");
+    expect(kpi).toHaveTextContent("$0.00");
+    expect(kpi).toHaveTextContent("Saved $0.00 locally");
+    expect(kpi).toHaveTextContent("100%");
+    expect(kpi).toHaveTextContent("0 runs · 0 compactions");
+    expect(screen.getByTestId("usage-run-health")).toBeVisible();
+    expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+  });
+
+  it("handles malformed and null entries in daily, by_agent, by_model, and by_failure_code (#2570)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+      tenant_id: "tenant-1",
+      range: "7d",
+      generated_at: "2026-12-12T12:00:00Z",
+      kpi: {
+        total_tokens: 20_000,
+        local_tokens: 10_000,
+        cloud_tokens: 10_000,
+        cache_read_tokens: 5_000,
+        cache_hit_pct: 50,
+        compaction_count: 1,
+        total_runs: 2,
+        succeeded_runs: 1,
+        failed_runs: 1,
+        canceled_runs: 0,
+        estimated_cloud_cost_usd: 0.25,
+        local_savings_usd: 0.1,
+      },
+      daily: [
+        null,
+        "bad-entry",
+        {},
+        { date: null, local_tokens: 100 },
+        {
+          date: "2026-12-12",
+          local_tokens: null,
+          cloud_cached_tokens: undefined,
+          cloud_uncached_tokens: Number.NaN,
+          output_tokens: 5_000,
+          runs: null,
+          compactions: undefined,
+          failures: Number.NaN,
+        },
+      ],
+      by_agent: [
+        null,
+        42,
+        {
+          agent_actor_id: "actor-bad",
+          agent_display_name: null,
+          total_tokens: Number.NaN,
+          local_tokens: null,
+          cloud_tokens: undefined,
+          cache_hit_pct: null,
+          compactions: null,
+          runs: undefined,
+          failed_runs: null,
+          avg_duration_ms: -10,
+          local_share_pct: Number.POSITIVE_INFINITY,
+          estimated_cloud_cost_usd: null,
+          local_savings_usd: null,
+        },
+        {
+          agent_actor_id: "actor-good",
+          agent_display_name: "Healthy Agent",
+          total_tokens: 20_000,
+          local_tokens: 10_000,
+          cloud_tokens: 10_000,
+          cache_hit_pct: 50,
+          compactions: 1,
+          runs: 2,
+          failed_runs: 1,
+          avg_duration_ms: 1_500,
+          local_share_pct: 50,
+          estimated_cloud_cost_usd: 0.25,
+          local_savings_usd: 0.1,
+        },
+      ],
+      by_model: [
+        null,
+        "bad-model",
+        {
+          provider: null,
+          model: undefined,
+          is_local: false,
+          total_tokens: null,
+          cache_hit_pct: Number.NaN,
+          runs: undefined,
+          estimated_cloud_cost_usd: null,
+          estimated_cached_cost_usd: Number.NaN,
+          estimated_uncached_cost_usd: Number.POSITIVE_INFINITY,
+          local_savings_usd: null,
+        },
+        {
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          is_local: false,
+          total_tokens: 10_000,
+          cache_hit_pct: 50,
+          runs: 2,
+          estimated_cloud_cost_usd: 0.25,
+          local_savings_usd: 0,
+        },
+      ],
+      by_failure_code: [
+        null,
+        {},
+        { code: "   ", count: 3 },
+        { code: "timeout", count: null },
+        { code: "rate_limited", count: 1 },
+      ],
+    }));
+
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <UsageTelemetryView tenantId="tenant-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const chart = await screen.findByTestId("daily-token-chart");
+    expect(chart).toHaveAttribute("data-bucket-count", "1");
+    const dayBar = chart.querySelector('[data-day="2026-12-12"]');
+    expect(dayBar).not.toBeNull();
+    fireEvent.mouseEnter(dayBar!);
+    const tooltip = screen.getByTestId("daily-token-chart-tooltip");
+    expect(tooltip).toHaveTextContent("2026-12-12");
+    expect(tooltip).toHaveTextContent("5K");
+    expect(tooltip).toHaveTextContent("0 runs");
+
+    for (const rect of chart.querySelectorAll("rect")) {
+      expect(rect.getAttribute("y")).not.toBe("NaN");
+      expect(rect.getAttribute("height")).not.toBe("NaN");
+    }
+
+    expect(screen.getByTestId("usage-by-agent-table")).toHaveTextContent(
+      "Healthy Agent",
+    );
+    expect(screen.getByTestId("usage-by-model-table")).toHaveTextContent(
+      "claude-sonnet-4-5",
+    );
+    const failureBadges = screen.getAllByTestId("usage-failure-code-badge");
+    expect(failureBadges).toHaveLength(2);
+    expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+
+    // Direct DailyTokenBarChart call with malformed buckets also sanitizes safely.
+    const { container: directContainer } = render(
+      <DailyTokenBarChart
+        buckets={
+          [
+            null,
+            {},
+            { date: null },
+            {
+              date: "2026-12-12",
+              local_tokens: null,
+              cloud_cached_tokens: undefined,
+              cloud_uncached_tokens: Number.NaN,
+              output_tokens: 5_000,
+              runs: undefined,
+              compactions: null,
+              failures: undefined,
+            },
+          ] as unknown as TeamHubTenantUsageSummary["daily"]
+        }
+      />,
+    );
+    const directChart = directContainer.querySelector(
+      '[data-testid="daily-token-chart"]',
+    );
+    expect(directChart).toHaveAttribute("data-bucket-count", "1");
+    expect(directContainer.textContent).not.toMatch(
+      /\b(?:NaN|null|undefined)\b/,
+    );
+  });
 });
