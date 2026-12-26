@@ -1,0 +1,85 @@
+{
+  "phase": "after",
+  "everydayGeneral": {
+    "scrollHeight": 2486,
+    "mainHeight": 2437.84375,
+    "profileHeight": 186,
+    "switcherHeight": 98,
+    "appearanceTopY": null,
+    "appearanceVisibleIn900": false,
+    "languageTopY": 652.59375,
+    "languageVisibleIn900": true,
+    "overflowX": false
+  },
+  "everydayAirgapPopover": {
+    "found": true,
+    "height": 185,
+    "hasNetworkActivityLink": false,
+    "hasCollapsedDetails": true,
+    "visibleEnvVarText": false
+  },
+  "everydayPrivacyRouter": {
+    "height": 853.09375,
+    "hasDryRun": false,
+    "hasSavings": false,
+    "hasCoverageDetails": true,
+    "overflowX": false
+  },
+  "everydayChannels": {
+    "totalCards": 8,
+    "hasMoreDisclosure": true,
+    "moreDisclosureOpen": false
+  },
+  "everydayMyRules": {
+    "hasCrewSection": false,
+    "hasEmptyCluesCard": false,
+    "hasRawDivergenceAction": false
+  },
+  "everydayAbout": {
+    "contentHeight": 901.59375,
+    "firstHeroButton": "检查更新",
+    "heroButtons": [
+      "检查更新",
+      "更新日志",
+      "重启应用"
+    ],
+    "collapsedDetailsCount": 4
+  },
+  "everydayShortcuts": {
+    "rowCount": 38,
+    "kbdCount": 41,
+    "hasCtrlCapsOnMac": false,
+    "hasAgentTower": false,
+    "hasPointChatCard": false
+  },
+  "mobilePrivacyStorage": {
+    "hasNestedSimpleExpertToggle": false,
+    "overflowX": false,
+    "switchAlignment": [
+      {
+        "label": "纯本地锁（离线保护）",
+        "switchLeft": 312,
+        "switchRight": 356,
+        "sameLineAsLabel": true
+      }
+    ]
+  },
+  "mobileEverydayGeneral": {
+    "overflowX": false,
+    "profileHeight": 287
+  },
+  "engPrivacyRouter": {
+    "height": 1702.09375,
+    "referenceSelectText": "claude-3-7-legacy",
+    "hasRearviewCard": false,
+    "hasAdvancedDetailsCollapsed": true
+  },
+  "engMagpieCockpit": {
+    "kind": "memory_bandwidth",
+    "renderedText": "内存带宽受限"
+  },
+  "engDebugDrawer": {
+    "panelOpen": true,
+    "emptyStateOccurrences": 1
+  }
+}
