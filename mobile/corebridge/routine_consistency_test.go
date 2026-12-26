@@ -325,10 +325,22 @@ func TestRoutineRecoveredColdStart(t *testing.T) {
 		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			snap := rt.store.Snapshot()
 			if snap.TenantID == srv.TenantID && len(snap.Routines) == 1 && me.Load() >= 2 {
-				return
+				// The snapshot can precede the SQLite transaction. Stop only
+				// after the source page used by offline hydration is durable.
+				cs := rt.store.Cache()
+				if cs == nil {
+					t.Fatal("recovered without a workspace cache")
+				}
+				pages, err := cs.RoutinePages(ctx, srv.TenantID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if items := pages["room_general"]; len(items) == 1 && items[0].ID == "saved" {
+					return
+				}
 			}
 		}
-		t.Fatal("SSE did not recover the authorized routine")
+		t.Fatal("SSE did not recover and persist the authorized routine")
 	}
 	defer rt.Stop()
 	profile, ok := rt.cfgStore.ActiveHost()
