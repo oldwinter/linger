@@ -146,6 +146,7 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly sessionRepairerDeps?: SessionRepairerDeps;
   readonly ptyUsageDeps?: PtyUsageDeps;
   readonly imageStoreDir?: string;
+  readonly daemonStateDirectory?: string;
   readonly uxStateDir?: string;
   readonly uxHomeDir?: string;
   readonly uxAgyHomeDir?: string;
@@ -1402,7 +1403,11 @@ export class HerdrCoreLocalBridge {
         );
         return;
       }
-      const imagesDir = resolveHerdrCoreImagesDir(this.#options.imageStoreDir);
+      const imagesDir = resolveHerdrCoreImagesDir(
+        this.#options.imageStoreDir,
+        this.#effectiveDialEnv(process.platform),
+        this.#options.daemonStateDirectory,
+      );
       const imageResult = await readLocalImageStoreFile(decodedName, imagesDir);
       if (!imageResult.ok) {
         writeError(

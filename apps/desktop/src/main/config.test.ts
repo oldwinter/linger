@@ -10,6 +10,7 @@ import {
   normalizeIMessageHandle,
   normalizeIMessageHandles,
   openConfig,
+  strictDesktopConfig,
 } from "./config.js";
 import { tempDirectory } from "./test-support.js";
 
@@ -239,6 +240,51 @@ describe("ConfigStore", () => {
     store.update({ hideDockOnClose: true });
     expect(store.get().hideDockOnClose).toBe(true);
     expect(new ConfigStore(file).get().hideDockOnClose).toBe(true);
+  });
+
+  it("persists optional hapticsMode, tolerates malformed values, and enforces strictDesktopConfig", () => {
+    const legacyFile = path.join(createTempDir(), "config.json");
+    fs.writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:3000",
+        computerId: "computer-1",
+      }),
+      { mode: 0o600 },
+    );
+
+    const legacyStore = new ConfigStore(legacyFile);
+    expect(legacyStore.unreadable()).toBeUndefined();
+    expect(legacyStore.get().hapticsMode).toBeUndefined();
+    expect(
+      strictDesktopConfig.safeParse({
+        serverUrl: "http://127.0.0.1:3000",
+      }).success,
+    ).toBe(true);
+
+    legacyStore.update({ hapticsMode: "subtle" });
+    expect(new ConfigStore(legacyFile).get().hapticsMode).toBe("subtle");
+    expect(strictDesktopConfig.safeParse({ hapticsMode: "off" }).success).toBe(
+      true,
+    );
+    expect(
+      strictDesktopConfig.safeParse({ hapticsMode: "raw:6" }).success,
+    ).toBe(false);
+
+    const corruptFile = path.join(createTempDir(), "config.json");
+    fs.writeFileSync(
+      corruptFile,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:3000",
+        computerId: "computer-1",
+        hapticsMode: "invalid-mode",
+      }),
+      { mode: 0o600 },
+    );
+    const recovered = new ConfigStore(corruptFile);
+    expect(recovered.unreadable()).toBeUndefined();
+    expect(recovered.get().hapticsMode).toBeUndefined();
+    expect(recovered.get().computerId).toBe("computer-1");
   });
 
   it("persists and reloads under non-ASCII paths with spaces using private permissions and no leftover temp files", () => {

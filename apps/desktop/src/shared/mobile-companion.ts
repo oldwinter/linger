@@ -54,6 +54,7 @@ export interface MobileCompanionState {
   readonly addresses: {
     readonly lan: readonly string[];
     readonly tailscale: readonly string[];
+    readonly vpn?: readonly string[];
   };
   readonly reachableUrls?: readonly string[];
   readonly listenPort?: number;

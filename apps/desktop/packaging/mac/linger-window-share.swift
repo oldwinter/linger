@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
 //   {"activity": {"window_id": 12345, "task_id": "linger-abc", "kind": "click", "nx": 0.5, "ny": 0.5, "sx": 900, "sy": 600}}
 //   {"paused": true}
 //   {"pip_visible": true}
+//   {"pip_policy": {"auto_show": true, "always_on_top": true, "hide_in_fullscreen": false, "content_protection": true, "locked": false, "privacy_veil": false, "privacy_reason": "", "airgap_paused": false, "avoid_rect": {"x": 1000, "y": 500, "width": 380, "height": 250}}}
 //   {"stop": 12345}
 //   {"stop_task": "linger-abc"}
 //   {"stop_app": {"pid": 420, "bundle_id": "com.apple.Notes"}}
@@ -30,6 +31,7 @@ import UniformTypeIdentifiers
 //   {"stopped": 12345, "pid": 420, "bundle_id": "com.apple.Notes"}
 //   {"pause_toggled": true, "paused": true, "window_id": 12345, "pid": 420}
 //   {"window_activated_by_user": 12345, "pid": 420}
+//   {"pip_bounds": {"visible": true, "x": 1100, "y": 650, "width": 340, "height": 226, "corner": 3}}
 //
 // Holding an SCStream per controlled window displays macOS's native multi-window
 // ScreenCaptureKit indicator logo, popover previews, and native "Stop Sharing"
@@ -156,6 +158,19 @@ private final class WindowShareManager: @unchecked Sendable {
             controller.onStopRequested = { [weak self] wid, pid, bundleID in
                 self?.stopByUser(windowID: wid, fallbackPID: pid, fallbackBundleID: bundleID)
             }
+            controller.onBoundsChanged = { visible, rect, corner in
+                var boundsPayload: [String: Any] = [
+                    "visible": visible,
+                    "corner": corner,
+                ]
+                if visible, rect.width > 0, rect.height > 0 {
+                    boundsPayload["x"] = Int(rect.origin.x.rounded())
+                    boundsPayload["y"] = Int(rect.origin.y.rounded())
+                    boundsPayload["width"] = Int(rect.width.rounded())
+                    boundsPayload["height"] = Int(rect.height.rounded())
+                }
+                emitJSON(["pip_bounds": boundsPayload])
+            }
         } else {
             self.pipController = nil
         }
@@ -201,6 +216,45 @@ private final class WindowShareManager: @unchecked Sendable {
 
     func setPiPVisible(_ visible: Bool) {
         pipController?.setVisible(visible)
+    }
+
+    func applyPiPPolicy(_ raw: [String: Any]) {
+        var policy = FloatingPIPPolicy()
+        if let autoShow = raw["auto_show"] as? Bool {
+            policy.autoShow = autoShow
+        }
+        if let alwaysOnTop = raw["always_on_top"] as? Bool {
+            policy.alwaysOnTop = alwaysOnTop
+        }
+        if let hideInFullscreen = raw["hide_in_fullscreen"] as? Bool {
+            policy.hideInFullscreen = hideInFullscreen
+        }
+        if let contentProtection = raw["content_protection"] as? Bool {
+            policy.contentProtection = contentProtection
+        }
+        if let locked = raw["locked"] as? Bool {
+            policy.locked = locked
+        }
+        if let privacyVeil = raw["privacy_veil"] as? Bool {
+            policy.privacyVeil = privacyVeil
+        }
+        if let privacyReason = raw["privacy_reason"] as? String {
+            policy.privacyReason = privacyReason
+        }
+        if let airgapPaused = raw["airgap_paused"] as? Bool {
+            policy.airgapPaused = airgapPaused
+        }
+        if let avoid = raw["avoid_rect"] as? [String: Any],
+           let ax = (avoid["x"] as? NSNumber)?.doubleValue,
+           let ay = (avoid["y"] as? NSNumber)?.doubleValue,
+           let aw = (avoid["width"] as? NSNumber)?.doubleValue,
+           let ah = (avoid["height"] as? NSNumber)?.doubleValue,
+           ax.isFinite, ay.isFinite, aw.isFinite, ah.isFinite, aw > 0, ah > 0 {
+            policy.avoidRectCG = CGRect(x: ax, y: ay, width: aw, height: ah)
+        } else {
+            policy.avoidRectCG = nil
+        }
+        pipController?.applyPolicy(policy)
     }
 
     private func updateFrameRates(activeWindowID: UInt32, visible: Bool) {
@@ -4219,6 +4273,8 @@ enum LingerWindowShareMain {
                         manager.setPaused(paused)
                     } else if let visible = object["pip_visible"] as? Bool {
                         manager.setPiPVisible(visible)
+                    } else if let policyObj = object["pip_policy"] as? [String: Any] {
+                        manager.applyPiPPolicy(policyObj)
                     } else if let taskID = object["stop_task"] as? String {
                         manager.stopTask(taskID)
                     } else if let raw = object["stop"] as? NSNumber {

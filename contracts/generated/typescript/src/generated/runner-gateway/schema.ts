@@ -435,6 +435,7 @@ export const runnerGatewayEnvelopeSchema = {
         "host_memory_pressure",
         "runtime_identity_diagnostics",
         "runtime_health",
+        "runtime_commands",
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
@@ -565,6 +566,72 @@ export const runnerGatewayEnvelopeSchema = {
         },
         health: {
           $ref: "#/$defs/RuntimeHealth",
+        },
+        available_commands: {
+          type: "array",
+          maxItems: 128,
+          items: {
+            $ref: "#/$defs/RuntimeCommand",
+          },
+        },
+      },
+    },
+    RuntimeCommandInput: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        hint: {
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+        },
+      },
+    },
+    RuntimeCommand: {
+      type: "object",
+      additionalProperties: false,
+      required: ["name"],
+      properties: {
+        name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z0-9][a-z0-9_-]*$",
+        },
+        description: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+        },
+        input: {
+          $ref: "#/$defs/RuntimeCommandInput",
+        },
+      },
+    },
+    RuntimeDirectives: {
+      type: "object",
+      additionalProperties: false,
+      required: ["commands"],
+      properties: {
+        runtime: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
+        commands: {
+          type: "array",
+          minItems: 1,
+          maxItems: 8,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z0-9][a-z0-9_-]*$",
+          },
+        },
+        prompt_body: {
+          type: "string",
+          maxLength: 50000,
         },
       },
     },
@@ -10394,6 +10461,9 @@ export const runnerGatewayEnvelopeSchema = {
         },
         input: {
           $ref: "#/$defs/AgentInput",
+        },
+        runtime_directives: {
+          $ref: "#/$defs/RuntimeDirectives",
         },
         run_context: {
           $ref: "#/$defs/ContextRunContext",

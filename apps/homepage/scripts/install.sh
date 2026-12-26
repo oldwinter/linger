@@ -318,6 +318,10 @@ if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0
   die "Release metadata returned invalid version: $VERSION"
 fi
 
+if [ -n "$PINNED_VERSION" ] && [ "$VERSION" != "$CLEAN_VERSION" ]; then
+  die "Requested v$CLEAN_VERSION but release metadata returned v$VERSION"
+fi
+
 ASSET_URL="$(json_get_string "$FLAT_JSON" "${TARGET_KEY}_url")"
 EXPECTED_SHA256="$(json_get_string "$FLAT_JSON" "${TARGET_KEY}_sha256" | tr '[:upper:]' '[:lower:]')"
 ASSET_SIZE="$(json_get_number "$FLAT_JSON" "${TARGET_KEY}_size")"

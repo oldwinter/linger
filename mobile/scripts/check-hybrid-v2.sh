@@ -15,6 +15,9 @@ set -euo pipefail
 #                            Verify native libs, compression mode, voice-lib split state, and 16 KB ELF alignment inside APK
 #   --verify-voice-pack <split.apk> [abi] [--require-uncompressed]
 #                            Verify LiveKit Voice Pack Split APK native libs and 16 KB ELF alignment
+#   --verify-infer-pack <split.apk> [abi] [--require-uncompressed] [--allow-dsp-skels]
+#                            Verify infer_pack_base_arm64 Split APK native libs, 16 KB ELF alignment,
+#                            path-free DT_NEEDED, and zero libomp.so linkage (optional non-ARM64 DSP skel hook)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -22,10 +25,12 @@ REPO_ROOT="$(cd "${MOBILE_DIR}/.." && pwd)"
 
 verify_elf_16k() {
   local so_path="$1"
-  python3 - "$so_path" <<'PY'
+  local forbid_libomp="${2:-false}"
+  python3 - "$so_path" "$forbid_libomp" <<'PY'
 import struct, sys
 
 path = sys.argv[1]
+forbid_libomp = sys.argv[2] == "true"
 with open(path, "rb") as f:
     ehdr = f.read(64)
 if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
@@ -99,6 +104,8 @@ soname = read_dyn_str(soname_offset) if strtab is not None and soname_offset is 
 for dep in needed:
     if "/" in dep:
         sys.exit(f"ERROR: {path} has DT_NEEDED with a path ({dep!r}); give that library a DT_SONAME")
+    if forbid_libomp and dep.lower().startswith("libomp.so"):
+        sys.exit(f"ERROR: {path} must not link {dep!r} (Android OpenMP runtime is forbidden in infer packs)")
 basename = path.rsplit("/", 1)[-1]
 if basename == "liblingercore.so" and soname != "liblingercore.so":
     sys.exit(f"ERROR: {path} must have DT_SONAME liblingercore.so (got {soname!r})")
@@ -184,6 +191,80 @@ PY
   done
 }
 
+verify_infer_pack_apk() {
+  local apk_path="$1"
+  local abi="${2:-arm64-v8a}"
+  local require_uncompressed="${3:-false}"
+  local allow_dsp_skels="${4:-false}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" "$allow_dsp_skels" <<'PY'
+import os, sys, zipfile
+
+apk_path, abi, tmp_dir, req_uncomp_raw, allow_dsp_raw = sys.argv[1:6]
+require_uncompressed = req_uncomp_raw == "true"
+allow_dsp_skels = allow_dsp_raw == "true"
+prefix = f"lib/{abi}/"
+required = [
+    f"{prefix}liblinger_infer.so",
+    f"{prefix}liblinger_infer_jni.so",
+]
+forbidden = [
+    f"{prefix}liblingercore.so",
+    f"{prefix}liblingercore_jni.so",
+    f"{prefix}libomp.so",
+]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    if "AndroidManifest.xml" not in names:
+        sys.exit("ERROR: Infer Pack Split APK is missing AndroidManifest.xml")
+    for entry in forbidden:
+        if entry in names:
+            sys.exit(f"ERROR: Infer Pack Split APK contains forbidden library: {entry}")
+    for entry in required:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required inference native library in Infer Pack APK: {entry}")
+
+    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
+    for entry in so_entries:
+        info = zf.getinfo(entry)
+        if info.file_size == 0:
+            sys.exit(f"ERROR: {entry} is empty")
+        if require_uncompressed:
+            if info.compress_type != zipfile.ZIP_STORED:
+                sys.exit(
+                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
+                )
+        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            sys.exit(
+                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
+            )
+        dst = os.path.join(tmp_dir, os.path.basename(entry))
+        with zf.open(info, "r") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
+        print(
+            f"OK: Infer Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
+        )
+
+    # Clean extension point for Phase 2 non-ARM64 Hexagon DSP skeleton binaries under assets/dsp/.
+    dsp_entries = sorted(n for n in names if n.startswith("assets/dsp/") and n.endswith(".so"))
+    if dsp_entries and not allow_dsp_skels:
+        sys.exit(
+            f"ERROR: Unexpected DSP skeleton binaries in base infer pack without --allow-dsp-skels: {dsp_entries}"
+        )
+    if dsp_entries:
+        print(f"OK: Exempted {len(dsp_entries)} non-ARM64 DSP skeleton(s) under assets/dsp/ from AArch64 ELF check")
+PY
+
+  local so_file
+  for so_file in "${tmp_dir}"/*.so; do
+    verify_elf_16k "${so_file}" "true"
+  done
+}
+
 verify_voice_pack_apk() {
   local apk_path="$1"
   local abi="${2:-arm64-v8a}"
@@ -247,6 +328,80 @@ PY
   done
 }
 
+verify_infer_pack_apk() {
+  local apk_path="$1"
+  local abi="${2:-arm64-v8a}"
+  local require_uncompressed="${3:-false}"
+  local allow_dsp_skels="${4:-false}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" "$allow_dsp_skels" <<'PY'
+import os, sys, zipfile
+
+apk_path, abi, tmp_dir, req_uncomp_raw, allow_dsp_raw = sys.argv[1:6]
+require_uncompressed = req_uncomp_raw == "true"
+allow_dsp_skels = allow_dsp_raw == "true"
+prefix = f"lib/{abi}/"
+required = [
+    f"{prefix}liblinger_infer.so",
+    f"{prefix}liblinger_infer_jni.so",
+]
+forbidden = [
+    f"{prefix}liblingercore.so",
+    f"{prefix}liblingercore_jni.so",
+    f"{prefix}libomp.so",
+]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    if "AndroidManifest.xml" not in names:
+        sys.exit("ERROR: Infer Pack Split APK is missing AndroidManifest.xml")
+    for entry in forbidden:
+        if entry in names:
+            sys.exit(f"ERROR: Infer Pack Split APK contains forbidden library: {entry}")
+    for entry in required:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required inference native library in Infer Pack APK: {entry}")
+
+    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
+    for entry in so_entries:
+        info = zf.getinfo(entry)
+        if info.file_size == 0:
+            sys.exit(f"ERROR: {entry} is empty")
+        if require_uncompressed:
+            if info.compress_type != zipfile.ZIP_STORED:
+                sys.exit(
+                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
+                )
+        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            sys.exit(
+                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
+            )
+        dst = os.path.join(tmp_dir, os.path.basename(entry))
+        with zf.open(info, "r") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
+        print(
+            f"OK: Infer Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
+        )
+
+    # Clean extension point for Phase 2 non-ARM64 Hexagon DSP skeleton binaries under assets/dsp/.
+    dsp_entries = sorted(n for n in names if n.startswith("assets/dsp/") and n.endswith(".so"))
+    if dsp_entries and not allow_dsp_skels:
+        sys.exit(
+            f"ERROR: Unexpected DSP skeleton binaries in base infer pack without --allow-dsp-skels: {dsp_entries}"
+        )
+    if dsp_entries:
+        print(f"OK: Exempted {len(dsp_entries)} non-ARM64 DSP skeleton(s) under assets/dsp/ from AArch64 ELF check")
+PY
+
+  local so_file
+  for so_file in "${tmp_dir}"/*.so; do
+    verify_elf_16k "${so_file}" "true"
+  done
+}
+
 if [[ "${1:-}" == "--verify-elf" ]]; then
   if [[ $# -ne 2 ]]; then
     echo "Usage: $0 --verify-elf <path.so>" >&2
@@ -296,6 +451,28 @@ if [[ "${1:-}" == "--verify-voice-pack" ]]; then
     shift
   done
   verify_voice_pack_apk "${apk_arg}" "${abi_arg}" "${req_uncomp}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--verify-infer-pack" ]]; then
+  if [[ $# -lt 2 || $# -gt 5 ]]; then
+    echo "Usage: $0 --verify-infer-pack <split.apk> [abi] [--require-uncompressed] [--allow-dsp-skels]" >&2
+    exit 2
+  fi
+  apk_arg="$2"
+  abi_arg="arm64-v8a"
+  req_uncomp="false"
+  allow_dsp="false"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-uncompressed) req_uncomp="true" ;;
+      --allow-dsp-skels) allow_dsp="true" ;;
+      *) abi_arg="$1" ;;
+    esac
+    shift
+  done
+  verify_infer_pack_apk "${apk_arg}" "${abi_arg}" "${req_uncomp}" "${allow_dsp}"
   exit 0
 fi
 

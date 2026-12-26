@@ -261,6 +261,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       runnerGateway,
       localContextRuntime,
       contextHostRoot: config.contextHostRoot,
+      rearviewDir: config.rearviewDir,
       roomBaseUrl,
       operationalReadiness: createAgentManagerOperationalReadiness({
         teamHubBaseUrl: roomBaseUrl,

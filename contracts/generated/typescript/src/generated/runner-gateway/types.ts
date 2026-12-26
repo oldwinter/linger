@@ -112,6 +112,7 @@ export type ServiceFeature =
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
   | "runtime_health"
+  | "runtime_commands"
   | "host_memory_pressure_policy"
   | "compaction_token_details"
   | "dsh_runtime"
@@ -2674,6 +2675,7 @@ export interface ContextRunStartRequest {
   session: OpaqueObject;
   previous_session?: PreviousRuntimeSession;
   input: AgentInput;
+  runtime_directives?: RuntimeDirectives;
   run_context: ContextRunContext;
   cli_run_context?: CliRunContext;
   run_resources: LocalRunResources;
@@ -2705,6 +2707,23 @@ export interface AgentInput {
     request_id: Id;
     payload: OpaqueObject;
   };
+}
+export interface RuntimeDirectives {
+  runtime?: string;
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  commands:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string];
+  prompt_body?: string;
 }
 export interface ContextRunContext {
   human_interactions?: boolean;
@@ -2883,6 +2902,10 @@ export interface RuntimeDiagnostic {
   };
   managed_services?: ManagedServices;
   health?: RuntimeHealth;
+  /**
+   * @maxItems 128
+   */
+  available_commands?: RuntimeCommand[];
 }
 export interface RuntimeModel {
   id: string;
@@ -2994,6 +3017,14 @@ export interface RuntimeHealthObservation {
     | "retry_file_boundary_probe"
     | "verify_permission_isolation"
     | "refresh_runtime_diagnostics";
+}
+export interface RuntimeCommand {
+  name: string;
+  description?: string;
+  input?: RuntimeCommandInput;
+}
+export interface RuntimeCommandInput {
+  hint?: string;
 }
 export interface WorkspaceGrant {
   grant_id: Id;

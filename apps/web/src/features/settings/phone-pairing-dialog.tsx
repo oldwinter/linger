@@ -14,6 +14,8 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
+import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
+
 import {
   approvePairedPhone,
   type PairedPhone,
@@ -77,6 +79,10 @@ export function PhonePairingDialog({
       relayNodes.data.tailscale_addresses.length > 0) ||
     (Array.isArray(code.data?.lan_urls) &&
       code.data.lan_urls.some((url) => isTailscaleUrl(url)));
+  const hasVirtualLan =
+    (Array.isArray(relayNodes.data?.vpn_addresses) &&
+      relayNodes.data.vpn_addresses.length > 0) ||
+    (Array.isArray(code.data?.vpn_urls) && code.data.vpn_urls.length > 0);
   const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
   const newPhone = phoneItems.find((phone) => !known.has(phone.id));
   const reportPaired = useEffectEvent((phone: PairedPhone) => onPaired(phone));
@@ -170,7 +176,9 @@ export function PhonePairingDialog({
           </div>
         ) : !code.data.relay_url &&
           (!Array.isArray(code.data.lan_urls) ||
-            code.data.lan_urls.length === 0) ? (
+            code.data.lan_urls.length === 0) &&
+          (!Array.isArray(code.data.vpn_urls) ||
+            code.data.vpn_urls.length === 0) ? (
           <div className="w-full">
             <FormFeedback tone="danger">{t(m.unreachable)}</FormFeedback>
           </div>
@@ -229,7 +237,11 @@ export function PhonePairingDialog({
             {code.data.relay_url ? null : (
               <div className="w-full">
                 <FormFeedback tone="info">
-                  {hasTailscale ? t(m.noRelayTailscaleReady) : t(m.noRelay)}
+                  {hasTailscale
+                    ? t(m.noRelayTailscaleReady)
+                    : hasVirtualLan
+                      ? t(vl.noRelayVirtualLanReady)
+                      : t(m.noRelay)}
                 </FormFeedback>
               </div>
             )}

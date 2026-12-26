@@ -28,6 +28,7 @@ import {
   tenantWorkItemsDashboardQueryPrefix,
   tenantWorkItemTargetQueryKey,
 } from "./work-item-queries";
+import { workItemRoomDisplayName } from "./work-item-room-filter";
 import { dashboardPath, dashboardWorkItemPath } from "./work-item-routes";
 import { workItemsMessages as m } from "./work-items.messages";
 
@@ -35,7 +36,8 @@ import { workItemsMessages as m } from "./work-items.messages";
 export type WorkItemCreateRoom = Pick<
   TeamHubRoomListItem,
   "id" | "kind" | "name"
->;
+> &
+  Partial<Pick<TeamHubRoomListItem, "channel" | "direct_peer">>;
 
 interface Submission {
   body: TeamHubWorkItemCreateInput;
@@ -43,9 +45,11 @@ interface Submission {
 }
 
 export function WorkItemCreateAction({
+  roomLabel,
   rooms,
   tenantId,
 }: {
+  roomLabel?: (room: WorkItemCreateRoom) => string;
   rooms: readonly WorkItemCreateRoom[];
   tenantId: string;
 }) {
@@ -60,6 +64,7 @@ export function WorkItemCreateAction({
       {open ? (
         <WorkItemCreateDialog
           onClose={() => setOpen(false)}
+          roomLabel={roomLabel}
           rooms={rooms}
           tenantId={tenantId}
         />
@@ -73,6 +78,7 @@ export function WorkItemCreateDialog({
   initial,
   onClose,
   onCreated,
+  roomLabel,
   rooms,
   tenantId,
 }: {
@@ -83,6 +89,7 @@ export function WorkItemCreateDialog({
   onClose: () => void;
   /** Optional callback to handle creation in-place instead of navigating to the board. */
   onCreated?: (item: TeamHubWorkItem) => void;
+  roomLabel?: (room: WorkItemCreateRoom) => string;
   rooms: readonly WorkItemCreateRoom[];
   tenantId: string;
 }) {
@@ -166,7 +173,11 @@ export function WorkItemCreateDialog({
     .filter(
       (room) => room.kind !== "thread" || room.id === initial?.originRoomId,
     )
-    .sort((left, right) => left.name.localeCompare(right.name));
+    .map((room) => ({
+      label: roomLabel?.(room) ?? workItemRoomDisplayName(room, t),
+      room,
+    }))
+    .sort((left, right) => left.label.localeCompare(right.label));
 
   useEffect(() => {
     titleInputRef.current?.focus();
@@ -325,9 +336,9 @@ export function WorkItemCreateDialog({
             variant="field"
           >
             <SelectItem value="">{t(m.noRoom)}</SelectItem>
-            {originRooms.map((room) => (
+            {originRooms.map(({ label, room }) => (
               <SelectItem key={room.id} value={room.id}>
-                {`#${room.name}`}
+                {`#${label}`}
               </SelectItem>
             ))}
           </Select>

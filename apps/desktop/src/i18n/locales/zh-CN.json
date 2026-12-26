@@ -1526,6 +1526,11 @@
   },
   "watchPip": {
     "closeAction": "关闭",
+    "cuaFallbackLabel": "桌面应用",
+    "cuaInputYieldNotice": "键鼠操作中，画面短暂让路…",
+    "cuaSourceBadge": "桌面",
+    "cuaWatchdogBody": "画面预览响应超时，请点击切回接管或展开主窗直接查看。",
+    "cuaWatchdogTitle": "预览画面延迟",
     "flightModeBody": "飞行模式已开启，外网浏览已暂停。",
     "flightModeTitle": "飞行模式已开启",
     "liveStatusDefault": "正在浏览…",

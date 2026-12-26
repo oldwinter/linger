@@ -179,7 +179,6 @@ export class SoulGrowthService {
   #tickTimer: ReturnType<typeof setInterval> | undefined;
   #started = false;
   #stopped = false;
-  #reflectionInFlight = false;
   #inFlightPromise: Promise<unknown> | undefined;
 
   constructor(options: SoulGrowthServiceOptions) {
@@ -561,10 +560,22 @@ export class SoulGrowthService {
    * and reflects at most ONE due `(tenantId, agentId)` scope per tick.
    */
   async runScheduledTick(): Promise<SoulGrowthTickResult> {
-    if (this.#reflectionInFlight) {
-      return { status: "busy" };
-    }
+    if (this.#inFlightPromise) return { status: "busy" };
+    return this.#enqueueReflection(() => this.#scanAndReflect());
+  }
 
+  // Reserve the entire operation before any async reads. Each manual caller
+  // waits for its immediate predecessor, including after a failed attempt.
+  #enqueueReflection<T>(run: () => Promise<T>): Promise<T> {
+    const previous = this.#inFlightPromise ?? Promise.resolve();
+    const task = previous.then(run, run).finally(() => {
+      if (this.#inFlightPromise === task) this.#inFlightPromise = undefined;
+    });
+    this.#inFlightPromise = task;
+    return task;
+  }
+
+  async #scanAndReflect(): Promise<SoulGrowthTickResult> {
     const candidates = new Map<string, SoulGrowthAgentScope>();
     for (const meta of this.#registeredAgents.values()) {
       candidates.set(scopeKey(meta.tenantId, meta.agentId), {
@@ -596,43 +607,33 @@ export class SoulGrowthService {
       const check = await this.isDue(scope.tenantId, scope.agentId, nowMs);
       if (!check.due) continue;
 
-      this.#reflectionInFlight = true;
-      const task = this.#executeReflection(
+      const result = await this.#executeReflection(
         scope.tenantId,
         scope.agentId,
         "scheduled",
       );
-      this.#inFlightPromise = task;
-      try {
-        const result = await task;
-        if (result.outcome === "airgap_no_local_model") {
-          return {
-            status: "skipped_airgap",
-            tenantId: scope.tenantId,
-            agentId: scope.agentId,
-            outcome: "skipped_airgap",
-          };
-        }
-        if (result.outcome === "failed") {
-          return {
-            status: "failed",
-            tenantId: scope.tenantId,
-            agentId: scope.agentId,
-            outcome: "failed",
-          };
-        }
+      if (result.outcome === "airgap_no_local_model") {
         return {
-          status: "reflected",
+          status: "skipped_airgap",
           tenantId: scope.tenantId,
           agentId: scope.agentId,
-          outcome: result.outcome,
+          outcome: "skipped_airgap",
         };
-      } finally {
-        this.#reflectionInFlight = false;
-        if (this.#inFlightPromise === task) {
-          this.#inFlightPromise = undefined;
-        }
       }
+      if (result.outcome === "failed") {
+        return {
+          status: "failed",
+          tenantId: scope.tenantId,
+          agentId: scope.agentId,
+          outcome: "failed",
+        };
+      }
+      return {
+        status: "reflected",
+        tenantId: scope.tenantId,
+        agentId: scope.agentId,
+        outcome: result.outcome,
+      };
     }
 
     if (!sawEnabledCandidate && sawDisabledCandidate) {
@@ -653,20 +654,9 @@ export class SoulGrowthService {
   ): Promise<SoulGrowthRunNowResult> {
     const tenantId = assertValidSoulGrowthTenantId(rawTenantId);
     const agentId = assertValidSoulGrowthAgentId(rawAgentId);
-    if (this.#reflectionInFlight) {
-      await this.#inFlightPromise?.catch(() => undefined);
-    }
-    this.#reflectionInFlight = true;
-    const task = this.#executeReflection(tenantId, agentId, "manual");
-    this.#inFlightPromise = task;
-    try {
-      return await task;
-    } finally {
-      this.#reflectionInFlight = false;
-      if (this.#inFlightPromise === task) {
-        this.#inFlightPromise = undefined;
-      }
-    }
+    return this.#enqueueReflection(() =>
+      this.#executeReflection(tenantId, agentId, "manual"),
+    );
   }
 
   #hasReadyLocalModel(tenantId: string, agentId: string): boolean {

@@ -867,7 +867,7 @@ function callId(call: CallRequest): string {
 }
 
 /** Waits for promise until one of the signals aborts, with its reason. */
-function untilAborted<T>(
+export function untilAborted<T>(
   promise: Promise<T>,
   signals: readonly (AbortSignal | undefined)[],
 ): Promise<T> {

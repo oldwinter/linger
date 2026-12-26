@@ -283,6 +283,7 @@ type App struct {
 	batchSlot                  chan struct{}
 	lifeAlchemy                lifeAlchemyService
 	wrappedLingerX             wrappedLingerXService
+	opsCanvas                  opsCanvasService
 	personalPulse              personalPulseService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
@@ -913,6 +914,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service, mod
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
 	a.registerWrappedLingerX()
+	a.registerOpsCanvas()
 	a.registerPersonalPulse(models)
 	a.restartResume = restartresume.New(a.pool, restartresume.Options{
 		ParentCtx: a.workerContext,
@@ -932,6 +934,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service, mod
 	runtimeState.OnRunsInterrupted(a.restartResume.HandleInterruptedRuns)
 	runtimeState.OnAgentLocalWorkSettled(a.agents.ApplyPendingRuntimeSwitchIfIdle)
 	runtimeState.OnAgentLocalWorkSettled(a.restartResume.OnAgentWorkSettled)
+	runtimeState.OnAgentLocalWorkSettled(a.onOpsCanvasAgentWorkSettled)
 	runtimeState.OnAgentWorkReconcile(a.agents.ReconcilePendingRuntimeSwitches)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {

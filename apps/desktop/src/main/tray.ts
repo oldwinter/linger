@@ -243,14 +243,7 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   setResourceManager(bridge: ResourceManagerBridge): void {
     this.#resourceManager = bridge;
-    if (this.#started) {
-      this.#startResourceHealthPolling();
-      if (!bridge.getCachedHealth()) {
-        void bridge
-          .getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
-          .catch(() => undefined);
-      }
-    }
+    if (this.#started) this.#startResourceHealthPolling();
   }
 
   setUnifiedGateway(bridge: UnifiedGatewayBridge): void {
@@ -360,14 +353,15 @@ export class TrayModule implements Module, DesktopTrayHost {
   }
 
   #startResourceHealthPolling(): void {
-    if (!this.#resourceManager || this.#resourceHealthTimer) return;
+    if (!this.#resourceManager || !this.#activeTray()) return;
     if (!this.#resourceManager.getCachedHealth()) {
       void this.#resourceManager
         .getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
         .catch(() => undefined);
     }
+    if (this.#resourceHealthTimer) return;
     this.#resourceHealthTimer = setInterval(() => {
-      if (!this.#started) return;
+      if (!this.#started || !this.#activeTray()) return;
       void this.#resourceManager
         ?.getHealth({ maxAgeMs: RESOURCE_HEALTH_CACHE_MAX_AGE_MS })
         .catch(() => undefined);
@@ -497,6 +491,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   #notifyTrayLost(tray: Tray): void {
     if (this.#tray === tray) {
       this.#tray = undefined;
+      this.#stopResourceHealthPolling();
     }
     if (this.#lostTrays.has(tray)) return;
     this.#lostTrays.add(tray);

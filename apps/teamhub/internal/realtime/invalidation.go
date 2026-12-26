@@ -61,6 +61,9 @@ const (
 	// InvalidateSidebarOrganization: a Human's sidebar ordering or custom sections changed.
 	// The id is the Tenant ID.
 	InvalidateSidebarOrganization = "sidebar-organization"
+	// InvalidateOpsCanvas: the Tenant's Agent Operations Canvas topology,
+	// queue-after rules, or persisted layout changed. The id is the Tenant ID.
+	InvalidateOpsCanvas = "ops-canvas"
 )
 
 var invalidationResources = map[string]bool{
@@ -68,7 +71,7 @@ var invalidationResources = map[string]bool{
 	InvalidateMeetings:  true,
 	InvalidateComputers: true, InvalidateConnections: true, InvalidateWorkItems: true, InvalidateDocument: true,
 	InvalidateDocumentAccess: true, InvalidateLocalModels: true, InvalidateHerdrCore: true, InvalidateLocalSpeech: true, InvalidateLocalTts: true,
-	InvalidateSidebarOrganization: true,
+	InvalidateSidebarOrganization: true, InvalidateOpsCanvas: true,
 }
 
 // ValidInvalidationResource reports whether resource is a published hint type.
