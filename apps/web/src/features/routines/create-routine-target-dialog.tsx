@@ -11,10 +11,12 @@ import { routinesHubMessages as m } from "./routines-page.messages";
 import { RoutineRoomAvatar, RoutineSearchField } from "./routines-shared";
 
 export function CreateRoutineTargetDialog({
+  labelsById,
   onClose,
   onSelect,
   rooms,
 }: {
+  readonly labelsById: ReadonlyMap<string, string>;
   readonly onClose: () => void;
   readonly onSelect: (room: TeamHubRoomListItem) => void;
   readonly rooms: readonly TeamHubRoomListItem[];
@@ -24,20 +26,22 @@ export function CreateRoutineTargetDialog({
   const normalizedQuery = query.trim().toLowerCase();
 
   const { directRooms, groupRooms } = useMemo(() => {
-    const filtered = normalizedQuery
-      ? rooms.filter(
-          (room) =>
-            roomLabelFor(room, room.id, t)
-              .toLowerCase()
-              .includes(normalizedQuery) ||
-            roomLabelFor(room, room.id).toLowerCase().includes(normalizedQuery),
-        )
-      : rooms;
+    const matches = rooms
+      .map((room) => ({
+        room,
+        label: labelsById.get(room.id) ?? roomLabelFor(room, room.id, t),
+      }))
+      .filter(
+        ({ room, label }) =>
+          !normalizedQuery ||
+          label.toLowerCase().includes(normalizedQuery) ||
+          roomLabelFor(room, room.id).toLowerCase().includes(normalizedQuery),
+      );
     return {
-      directRooms: filtered.filter((room) => room.kind === "direct"),
-      groupRooms: filtered.filter((room) => room.kind !== "direct"),
+      directRooms: matches.filter(({ room }) => room.kind === "direct"),
+      groupRooms: matches.filter(({ room }) => room.kind !== "direct"),
     };
-  }, [normalizedQuery, rooms, t]);
+  }, [labelsById, normalizedQuery, rooms, t]);
 
   const hasMatches = directRooms.length > 0 || groupRooms.length > 0;
 
@@ -75,9 +79,10 @@ export function CreateRoutineTargetDialog({
                   {t(m.chooseTargetDirectSection)}
                 </h3>
                 <ul className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border bg-card">
-                  {directRooms.map((room) => (
+                  {directRooms.map(({ room, label }) => (
                     <TargetRoomRow
                       key={room.id}
+                      label={label}
                       onSelect={() => onSelect(room)}
                       room={room}
                     />
@@ -92,9 +97,10 @@ export function CreateRoutineTargetDialog({
                   {t(m.chooseTargetRoomsSection)}
                 </h3>
                 <ul className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border bg-card">
-                  {groupRooms.map((room) => (
+                  {groupRooms.map(({ room, label }) => (
                     <TargetRoomRow
                       key={room.id}
+                      label={label}
                       onSelect={() => onSelect(room)}
                       room={room}
                     />
@@ -110,14 +116,15 @@ export function CreateRoutineTargetDialog({
 }
 
 function TargetRoomRow({
+  label,
   onSelect,
   room,
 }: {
+  readonly label: string;
   readonly onSelect: () => void;
   readonly room: TeamHubRoomListItem;
 }) {
   const t = useT();
-  const label = roomLabelFor(room, room.id, t);
   const avatarRoom =
     room.kind === "direct" && room.direct_peer
       ? { ...room, direct_peer: { ...room.direct_peer, display_name: label } }
@@ -128,12 +135,16 @@ function TargetRoomRow({
       <button
         className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:outline-none"
         data-testid={`routine-target-room-${room.id}`}
+        data-voice-readonly=""
         onClick={onSelect}
         type="button"
       >
         <RoutineRoomAvatar room={avatarRoom} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-foreground">
+          <span
+            className="block truncate text-sm font-medium text-foreground"
+            title={label}
+          >
             {label}
           </span>
           {typeof room.description === "string" && room.description.trim() ? (

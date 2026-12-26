@@ -33,7 +33,7 @@ import type {
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
-import { formatLocale } from "@/i18n/language";
+import { formatLocale, type Language, type Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -42,6 +42,7 @@ import {
   aboutActionMessages,
   aboutSettingsMessages as m,
 } from "./about-settings.messages";
+import { aboutDiagnosticsI18nMessages as diagnosticsMessages } from "./about-diagnostics-i18n.messages";
 import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -107,6 +108,79 @@ const INTERVAL_OPTIONS: ReadonlyArray<{
   { value: 720, label: m.interval12h },
   { value: 1440, label: m.interval24h },
 ];
+
+const DAEMON_RUNTIME_MESSAGES = {
+  stopped: diagnosticsMessages.daemonRuntimeStopped,
+  starting: diagnosticsMessages.daemonRuntimeStarting,
+  ready: diagnosticsMessages.daemonRuntimeReady,
+  draining: diagnosticsMessages.daemonRuntimeDraining,
+  crashed: diagnosticsMessages.daemonRuntimeCrashed,
+} as const;
+
+const DAEMON_BRIDGE_MESSAGES = {
+  online: diagnosticsMessages.daemonBridgeOnline,
+  offline: diagnosticsMessages.daemonBridgeOffline,
+  connecting: diagnosticsMessages.daemonBridgeConnecting,
+  reconnecting: diagnosticsMessages.daemonBridgeReconnecting,
+  disconnected: diagnosticsMessages.daemonBridgeDisconnected,
+  disabled: diagnosticsMessages.daemonBridgeDisabled,
+  auth_failed: diagnosticsMessages.daemonBridgeAuthFailed,
+  identity_conflict: diagnosticsMessages.daemonBridgeIdentityConflict,
+  upgrade_required: diagnosticsMessages.daemonBridgeUpgradeRequired,
+} as const;
+
+const LAST_ERROR_CATEGORY_MESSAGES = {
+  timeout: diagnosticsMessages.lastErrorTimeout,
+  dns: diagnosticsMessages.lastErrorDns,
+  http_403: diagnosticsMessages.lastErrorHttp403,
+  http_4xx: diagnosticsMessages.lastErrorHttp4xx,
+  http_5xx: diagnosticsMessages.lastErrorHttp5xx,
+  redirect_blocked: diagnosticsMessages.lastErrorRedirectBlocked,
+  restricted_ip: diagnosticsMessages.lastErrorRestrictedIp,
+  tls: diagnosticsMessages.lastErrorTls,
+  network: diagnosticsMessages.lastErrorNetwork,
+  manifest: diagnosticsMessages.lastErrorManifest,
+  http: diagnosticsMessages.lastErrorHttp,
+  verification: diagnosticsMessages.lastErrorVerification,
+  unknown: diagnosticsMessages.lastErrorUnknown,
+} as const;
+
+function localizeDiagnosticStatus(
+  value: string,
+  messages: Readonly<Record<string, Parameters<Translate>[0]>>,
+  t: Translate,
+): string {
+  return Object.hasOwn(messages, value) ? t(messages[value]!) : value;
+}
+
+export function formatDaemonStatus(
+  daemonRuntime: string,
+  daemonBridge: string,
+  language: Language,
+  t: Translate,
+): string {
+  const runtime = localizeDiagnosticStatus(
+    daemonRuntime,
+    DAEMON_RUNTIME_MESSAGES,
+    t,
+  );
+  const bridge = localizeDiagnosticStatus(
+    daemonBridge,
+    DAEMON_BRIDGE_MESSAGES,
+    t,
+  );
+  return language === "zh-CN"
+    ? `${runtime}（${bridge}）`
+    : `${runtime} (${bridge})`;
+}
+
+export function formatLastErrorCategory(
+  category: string | undefined,
+  t: Translate,
+): string | undefined {
+  if (!category) return undefined;
+  return localizeDiagnosticStatus(category, LAST_ERROR_CATEGORY_MESSAGES, t);
+}
 
 interface DesktopAboutHostWindow {
   readonly lingerDesktop?: {
@@ -1695,7 +1769,12 @@ export function AboutSettingsPage() {
                 />
                 <DiagnosticItem
                   label={t(m.fieldDaemonStatus)}
-                  value={`${aboutInfo.daemonRuntime} (${aboutInfo.daemonBridge})`}
+                  value={formatDaemonStatus(
+                    aboutInfo.daemonRuntime,
+                    aboutInfo.daemonBridge,
+                    language,
+                    t,
+                  )}
                 />
                 <DiagnosticItem
                   label={t(m.fieldActiveRuns)}
@@ -1736,7 +1815,10 @@ export function AboutSettingsPage() {
                   <DiagnosticItem
                     label={t(m.fieldLastError)}
                     value={[
-                      aboutInfo.updateDiagnostics.lastErrorCategory,
+                      formatLastErrorCategory(
+                        aboutInfo.updateDiagnostics.lastErrorCategory,
+                        t,
+                      ),
                       aboutInfo.updateDiagnostics.lastHttpStatus !== undefined
                         ? `HTTP ${aboutInfo.updateDiagnostics.lastHttpStatus}`
                         : undefined,

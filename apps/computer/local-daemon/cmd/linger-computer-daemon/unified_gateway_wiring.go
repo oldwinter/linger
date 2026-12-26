@@ -674,11 +674,20 @@ func (a *speechGatewayAdapter) Transcribe(ctx context.Context, req unifiedgatewa
 		}
 		return unifiedgateway.SpeechTranscribeOutput{}, err
 	}
+	segments := make([]unifiedgateway.SpeechTranscribeSegment, 0, len(res.Segments))
+	for _, seg := range res.Segments {
+		segments = append(segments, unifiedgateway.SpeechTranscribeSegment{
+			Start: seg.Start,
+			End:   seg.End,
+			Text:  seg.Text,
+		})
+	}
 	return unifiedgateway.SpeechTranscribeOutput{
 		Text:     res.Text,
 		Language: res.Language,
 		Duration: res.Duration,
 		Model:    res.Model,
+		Segments: segments,
 	}, nil
 }
 
@@ -1153,6 +1162,13 @@ func newDaemonUnifiedGateway(
 	if localMedia != nil {
 		imageProvider = &imageGatewayAdapter{media: localMedia}
 	}
+	var ocrProvider unifiedgateway.OCRProvider
+	if strings.TrimSpace(stateDir) != "" {
+		ocrProvider = &ocrGatewayAdapter{
+			stateDir: stateDir,
+			client:   newLoopbackOnlyGatewayClient(65 * time.Second),
+		}
+	}
 	catalog := &localModelsCatalogAdapter{
 		library:        localModels,
 		omlxBackend:    omlxBackend,
@@ -1167,6 +1183,7 @@ func newDaemonUnifiedGateway(
 		Speech:         speechProvider,
 		TTS:            ttsProvider,
 		Images:         imageProvider,
+		OCR:            ocrProvider,
 		Lifecycle:      catalog,
 		LibraryManager: catalog,
 		OnIdleUnloadTTLChanged: func(ttlSec int) {

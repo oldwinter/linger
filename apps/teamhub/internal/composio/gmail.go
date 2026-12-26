@@ -309,8 +309,8 @@ func renderHTMLText(value string, authored bool) string {
 	}
 	var output strings.Builder
 	stopped := false
-	var walk func(*html.Node)
-	walk = func(node *html.Node) {
+	var walk func(*html.Node, bool)
+	walk = func(node *html.Node, visibilityHidden bool) {
 		if stopped {
 			return
 		}
@@ -319,9 +319,11 @@ func renderHTMLText(value string, authored bool) string {
 			case "head", "script", "style", "template":
 				return
 			}
-			if htmltext.Hidden(node) {
+			vis := htmltext.Inspect(node)
+			if vis.SkipSubtree {
 				return
 			}
+			visibilityHidden = vis.EffectiveHidden(visibilityHidden)
 			if authored {
 				if htmlReplyHistoryStart(node) {
 					stopped = true
@@ -332,20 +334,20 @@ func renderHTMLText(value string, authored bool) string {
 				}
 			}
 		}
-		if node.Type == html.TextNode {
+		if node.Type == html.TextNode && !visibilityHidden {
 			output.WriteString(node.Data)
 		}
 		if node.Type == html.ElementNode && (node.Data == "br" || node.Data == "p" || node.Data == "div" || node.Data == "li") {
 			output.WriteString("\n")
 		}
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
+			walk(child, visibilityHidden)
 		}
 		if node.Type == html.ElementNode && (node.Data == "p" || node.Data == "div" || node.Data == "li") {
 			output.WriteString("\n")
 		}
 	}
-	walk(document)
+	walk(document, false)
 	lines := strings.FieldsFunc(output.String(), func(r rune) bool { return r == '\r' || r == '\n' })
 	for index := range lines {
 		lines[index] = strings.Join(strings.Fields(lines[index]), " ")

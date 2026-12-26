@@ -345,8 +345,8 @@ export function RoutinesPage() {
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
   const roomLabelsById = useMemo(
-    () => buildRoutineRoomLabels(routines, roomsById, t),
-    [roomsById, routines, t],
+    () => buildRoutineRoomLabels(routines, roomsById, t, creationRooms),
+    [creationRooms, roomsById, routines, t],
   );
   const targets = useMemo(
     () =>
@@ -1211,6 +1211,7 @@ export function RoutinesPage() {
 
       {dialogState?.kind === "pick-target" ? (
         <CreateRoutineTargetDialog
+          labelsById={roomLabelsById}
           onClose={() => setDialogState(null)}
           onSelect={(room) => setDialogState({ kind: "create", room })}
           rooms={creationRooms}
@@ -1398,6 +1399,7 @@ function RoutineRoomGroupSection({
                   : undefined
               }
               className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-readonly=""
               onClick={onAddRoutine}
               type="button"
             >
@@ -1412,6 +1414,7 @@ function RoutineRoomGroupSection({
                 : undefined
             }
             className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-readonly=""
             to={roomHref}
           >
             <span>{t(m.groupOpenRoom)}</span>

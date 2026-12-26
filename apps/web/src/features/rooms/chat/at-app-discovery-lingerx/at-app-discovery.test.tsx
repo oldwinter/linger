@@ -201,6 +201,114 @@ describe("F8C: Composer @ unconnected app discovery", () => {
     localStorage.clear();
   });
 
+  it.each(["apps", "all"])(
+    "keeps Enter in the %s tab until app results arrive",
+    async (tab) => {
+      const { listExternalApps, runtime } = makeRuntime({});
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const list = listExternalApps.getMockImplementation()!;
+      listExternalApps.mockImplementationOnce(async () => {
+        await pending;
+        return list();
+      });
+      const onSend = vi.fn();
+      render(
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/tenant-1/r/room-1"]}>
+              <Routes>
+                <Route
+                  path="/t/:tenantId/r/:roomId"
+                  element={
+                    <MessageComposer
+                      historyScope={{
+                        accountId: "acc",
+                        tenantId: "tenant-1",
+                        roomId: "room-1",
+                      }}
+                      mentionOptions={[ALICE]}
+                      onSend={onSend}
+                    />
+                  }
+                />
+                <Route
+                  path="/t/:tenantId/apps"
+                  element={<ConnectedAppsDestination />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+      const value = "Draft for next week @git";
+      fireEvent.change(editor, {
+        target: { value, selectionStart: value.length },
+      });
+      if (tab === "apps")
+        fireEvent.click(screen.getByRole("tab", { name: "apps" }));
+      expect(listExternalApps).toHaveBeenCalledTimes(1);
+      expect(fireEvent.keyDown(editor, { key: "Enter", keyCode: 229 })).toBe(
+        true,
+      );
+      expect(fireEvent.keyDown(editor, { key: "Enter", shiftKey: true })).toBe(
+        true,
+      );
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(onSend).not.toHaveBeenCalled();
+      expect(editor).toHaveValue(value);
+      finish();
+      await screen.findByTestId("at-app-discovery-option-github");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(
+        await screen.findByTestId("connected-apps-route"),
+      ).toHaveTextContent("/t/tenant-1/apps?app=github");
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an empty Apps tab from sending until Escape dismisses the picker", async () => {
+    const { runtime } = makeRuntime({ apps: [] });
+    const onSend = vi.fn();
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <MessageComposer
+              historyScope={{
+                accountId: "acc",
+                tenantId: "tenant-1",
+                roomId: "room-1",
+              }}
+              mentionOptions={[ALICE]}
+              onSend={onSend}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    const value = "Draft for next week @git";
+    fireEvent.change(editor, {
+      target: { value, selectionStart: value.length },
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "apps" }));
+    await screen.findByText("No unconnected apps match");
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editor).toHaveValue(value);
+    fireEvent.keyDown(editor, { key: "Escape" });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith(
+      expect.objectContaining({ body: value }),
+    );
+  });
+
   it("triggers 0 external app or connection requests while the @ picker is closed, then fetches lazily on open", async () => {
     const { listExternalApps, listExternalConnections, runtime } = makeRuntime({
       connections: [makeConnection("slack", "active")],

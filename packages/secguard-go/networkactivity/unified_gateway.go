@@ -58,6 +58,8 @@ func normalizeUnifiedGatewayKind(kind string) string {
 		return "audio_speech"
 	case "image_generation", "images", "images_generations":
 		return "image_generation"
+	case "ocr":
+		return "ocr"
 	case "audio":
 		return "audio"
 	case "text":

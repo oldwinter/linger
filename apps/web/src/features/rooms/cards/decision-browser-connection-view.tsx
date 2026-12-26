@@ -61,6 +61,7 @@ export function BrowserConnectionDecision(
       <CardBox
         context={
           <CardAppHeading
+            description={card.status === "expired" ? card.title : undefined}
             logo={
               <img alt="" className="size-[22px] shrink-0" src={chromeLogo} />
             }

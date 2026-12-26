@@ -64,6 +64,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/permissionreview"
@@ -256,6 +257,7 @@ type App struct {
 	agentPinnedWidgets             agentPinnedWidgetsService
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
+	notificationPrefs              *notificationprefs.Service
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
 	localHealthOrchestrator        *localhealth.Orchestrator
@@ -771,6 +773,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerAntigravityAccounts(cfg, deps)
 	a.registerLocalMedia(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
+	a.registerNotificationPrefs()
 	if err := a.registerProactive(cfg, deps, core.models); err != nil {
 		return err
 	}
@@ -885,6 +888,7 @@ func (a *App) registerProactive(cfg config.Config, deps Deps, models *roomagent.
 	if deps.ProactiveClock != nil {
 		a.proactive.SetClock(deps.ProactiveClock)
 	}
+	a.proactive.SetNotificationPreferences(a.notificationPrefs)
 	a.proactive.SetReminderService(a.reminders)
 	return nil
 }
@@ -1122,7 +1126,8 @@ func (a *App) startWorkersNow(ctx context.Context, skip ...Worker) error {
 			return a.roomPresence.presentFor(accountID, roomID, time.Now())
 		})
 		push.SetDefaultPushServiceURL(a.mobilePushServiceURL).
-			SetHostName(a.mobileGateway.ComputerName())
+			SetHostName(a.mobileGateway.ComputerName()).
+			SetNotificationPreferences(a.notificationPrefs)
 	}
 	if runs(JobQueue) {
 		if err := a.startJobs(ctx, runs, push); err != nil {

@@ -12,11 +12,22 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { setLanguage } from "@/i18n/language";
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { getTranslation, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import AutomationsLookAroundTab from "./automations-look-around-tab";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
+import { buildRoutineRoomLabels } from "./routines-model";
+
+function creationLabels(rooms: readonly TeamHubRoomListItem[]) {
+  return buildRoutineRoomLabels(
+    [],
+    new Map(rooms.map((room) => [room.id, room])),
+    getTranslation().t,
+    rooms,
+  );
+}
 
 function targets() {
   const runtime = createTestTeamHubRuntime();
@@ -84,12 +95,14 @@ describe.each([
   it("filters by the displayed target and selects the original Room", async () => {
     await setLanguage(language);
     const { direct, channel } = targets();
+    const rooms = [direct, channel];
     const onSelect = vi.fn();
     render(
       <CreateRoutineTargetDialog
+        labelsById={creationLabels(rooms)}
         onClose={vi.fn()}
         onSelect={onSelect}
-        rooms={[direct, channel]}
+        rooms={rooms}
       />,
     );
     const dialog = within(screen.getByRole("dialog"));
@@ -108,4 +121,38 @@ describe.each([
     fireEvent.click(dialog.getByText(name));
     expect(onSelect).toHaveBeenLastCalledWith(direct);
   });
+});
+
+it("keeps localized name collisions distinct through picker search and selection", async () => {
+  await setLanguage("zh-CN");
+  const { direct } = targets();
+  const other = {
+    ...direct,
+    id: "dm-2",
+    direct_peer: {
+      ...direct.direct_peer,
+      id: "peer-2",
+      display_name: "\u65b0 Agent",
+    },
+  };
+  const rooms = [other, direct];
+  const onSelect = vi.fn();
+  render(
+    <CreateRoutineTargetDialog
+      labelsById={creationLabels(rooms)}
+      onClose={vi.fn()}
+      onSelect={onSelect}
+      rooms={rooms}
+    />,
+  );
+  const dialog = within(screen.getByRole("dialog"));
+  const search = dialog.getByRole("textbox");
+  expect(dialog.getByText("\u65b0 Agent #1")).toBeVisible();
+  expect(dialog.getByText("\u65b0 Agent #2")).toBeVisible();
+  fireEvent.change(search, { target: { value: "new agent" } });
+  expect(dialog.getByText("\u65b0 Agent #1")).toBeVisible();
+  expect(dialog.queryByText("\u65b0 Agent #2")).toBeNull();
+  fireEvent.change(search, { target: { value: "#2" } });
+  fireEvent.click(dialog.getByRole("button", { name: /Agent #2/ }));
+  expect(onSelect.mock.calls[0]?.[0]).toBe(other);
 });

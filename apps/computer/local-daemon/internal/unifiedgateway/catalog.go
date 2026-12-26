@@ -15,6 +15,7 @@ const (
 	CapabilityAudioTranscription = "audio_transcription"
 	CapabilityAudioSpeech        = "audio_speech"
 	CapabilityImageGeneration    = "image_generation"
+	CapabilityOCR                = "ocr"
 )
 
 // Canonical model kinds grouped by serving protocol.
@@ -24,6 +25,7 @@ const (
 	ModelKindAudioTranscription = "audio_transcription"
 	ModelKindAudioSpeech        = "audio_speech"
 	ModelKindImageGeneration    = "image_generation"
+	ModelKindOCR                = "ocr"
 )
 
 // ModelInfo describes one locally installed model surfaced by the Daemon's
@@ -65,6 +67,8 @@ func (m ModelInfo) EffectiveKind() string {
 		return ModelKindAudioSpeech
 	case ModelKindImageGeneration:
 		return ModelKindImageGeneration
+	case ModelKindOCR:
+		return ModelKindOCR
 	default:
 		if slices.Contains(m.Capabilities, CapabilityEmbedding) && !slices.Contains(m.Capabilities, CapabilityChat) {
 			return ModelKindEmbedding
@@ -77,6 +81,9 @@ func (m ModelInfo) EffectiveKind() string {
 		}
 		if slices.Contains(m.Capabilities, CapabilityImageGeneration) && !slices.Contains(m.Capabilities, CapabilityChat) {
 			return ModelKindImageGeneration
+		}
+		if slices.Contains(m.Capabilities, CapabilityOCR) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindOCR
 		}
 		return ModelKindLLM
 	}
@@ -115,6 +122,8 @@ func (m ModelInfo) EffectiveCapabilities() []string {
 		add(CapabilityAudioSpeech)
 	case ModelKindImageGeneration:
 		add(CapabilityImageGeneration)
+	case ModelKindOCR:
+		add(CapabilityOCR)
 	default:
 		add(CapabilityChat)
 		if m.Vision {
@@ -175,6 +184,14 @@ type SpeechTranscribeInput struct {
 	Filename string
 }
 
+// SpeechTranscribeSegment represents one timestamped speech segment returned
+// by local ASR engines (used by response_format=verbose_json).
+type SpeechTranscribeSegment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Text  string  `json:"text"`
+}
+
 // SpeechTranscribeOutput holds the structured transcript returned by the local
 // speech sidecar.
 type SpeechTranscribeOutput struct {
@@ -182,6 +199,7 @@ type SpeechTranscribeOutput struct {
 	Language string
 	Duration *float64
 	Model    string
+	Segments []SpeechTranscribeSegment
 }
 
 // SpeechProvider is a narrow interface bridging local ASR models (SpeechLibrary)
@@ -323,6 +341,39 @@ type ModelLibraryManager interface {
 	DownloadModel(ctx context.Context, modelID string) error
 	CancelModelDownload(ctx context.Context, modelID string) error
 	RemoveModel(ctx context.Context, modelID string) error
+}
+
+// OCRRecognizeInput holds validated image bytes and model routing parameters
+// passed to the Daemon's local ONNX PP-OCRv6 adapter.
+type OCRRecognizeInput struct {
+	ModelID  string
+	Image    []byte
+	MimeType string
+	Filename string
+}
+
+// OCRLine represents one recognized text line with confidence and polygon box.
+type OCRLine struct {
+	Text       string  `json:"text"`
+	Confidence float64 `json:"confidence"`
+	Box        [][]int `json:"box"`
+}
+
+// OCRRecognizeOutput holds the structured text and line detections returned by
+// the local OCR worker.
+type OCRRecognizeOutput struct {
+	Text      string    `json:"text"`
+	Lines     []OCRLine `json:"lines"`
+	LatencyMs int64     `json:"latency_ms"`
+	Provider  string    `json:"provider"`
+	Model     string    `json:"model"`
+}
+
+// OCRProvider is a narrow interface bridging local OCR models (ONNX PP-OCRv6)
+// into Unified Gateway's /v1/ocr endpoint and model catalog.
+type OCRProvider interface {
+	ListOCRModels(ctx context.Context) ([]ModelInfo, error)
+	Recognize(ctx context.Context, req OCRRecognizeInput) (OCRRecognizeOutput, error)
 }
 
 func isValidCatalogModel(m ModelInfo) bool {

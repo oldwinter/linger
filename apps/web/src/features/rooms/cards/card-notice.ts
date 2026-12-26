@@ -85,7 +85,10 @@ export function cardNoticeLines(
     if (card.status !== "answered") {
       return [
         line(cardsMessages.noticeUnanswered, {
-          title: decisionCardHeading(card, t),
+          title:
+            decisionCardHeading(card, t)?.trim() ||
+            card.question?.questions?.[0]?.prompt ||
+            "",
         }),
       ];
     }

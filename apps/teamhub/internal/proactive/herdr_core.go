@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/notificationprefs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -49,7 +50,7 @@ type HerdrCoreStatus struct {
 
 // HerdrCoreTerminalRef identifies one herdr-core terminal state and its
 // matchable My Rules attributes (machine, cwd, app, labels), plus the optional
-// structured OSC 7501 block kind and reason when blocked.
+// structured OSC 7501 block kind, reason, and parent lineage.
 type HerdrCoreTerminalRef struct {
 	Address     string            `json:"address"`
 	Machine     string            `json:"machine,omitempty"`
@@ -57,9 +58,38 @@ type HerdrCoreTerminalRef struct {
 	StatusMs    int64             `json:"status_ms"`
 	App         string            `json:"app,omitempty"`
 	Cwd         string            `json:"cwd,omitempty"`
+	Parent      string            `json:"parent,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	BlockKind   string            `json:"block_kind,omitempty"`
 	BlockReason string            `json:"block_reason,omitempty"`
+}
+
+// EvaluateHerdrCoreSubsessionPolicy evaluates whether a herdr-core proactive
+// event should notify the user or stay quiet in history under the account's
+// sub-session notification setting. Blocked/approval events always bypass.
+func EvaluateHerdrCoreSubsessionPolicy(event Event, subsessionCompletionNotifications bool) notificationprefs.DispatchDecision {
+	var labels map[string]string
+	parent := ""
+	if event.HerdrCore != nil {
+		labels = event.HerdrCore.Labels
+		parent = event.HerdrCore.Parent
+	}
+	origin := notificationprefs.ClassifyHerdrCoreOrigin(labels, parent)
+	eventKind := herdrCoreNotificationEventKind(event.Kind)
+	return notificationprefs.EvaluateSubsessionNotification(origin, eventKind, subsessionCompletionNotifications)
+}
+
+func herdrCoreNotificationEventKind(kind string) notificationprefs.EventKind {
+	switch kind {
+	case HerdrCoreAgentBlocked:
+		return notificationprefs.EventApproval
+	case HerdrCoreAgentFinished:
+		return notificationprefs.EventCompletion
+	case HerdrCoreAgentError:
+		return notificationprefs.EventFailure
+	default:
+		return notificationprefs.EventNeedsYou
+	}
 }
 
 // HerdrCoreReport is what a Local Computer reported about one of its herdr-core
@@ -597,6 +627,7 @@ func HerdrCoreEvent(tenantID, ownerActorID string, report HerdrCoreReport) Event
 			StatusMs:    report.StatusMs,
 			App:         app,
 			Cwd:         cwd,
+			Parent:      truncateRunes(strings.TrimSpace(report.Parent), 256),
 			Labels:      copiedLabels,
 			BlockKind:   blockKind,
 			BlockReason: blockReason,
