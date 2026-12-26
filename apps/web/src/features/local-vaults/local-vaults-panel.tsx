@@ -12,7 +12,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -76,7 +76,16 @@ export interface LocalVaultsPanelProps {
   readonly compact?: boolean;
 }
 
-export function LocalVaultsPanel({
+export function LocalVaultsPanel(props: LocalVaultsPanelProps) {
+  return (
+    <LocalVaultsPanelBody
+      key={`${props.tenantId}:${props.computerId ?? "desktop"}`}
+      {...props}
+    />
+  );
+}
+
+function LocalVaultsPanelBody({
   tenantId,
   computerId,
   highlightedVaultId,
@@ -113,6 +122,18 @@ export function LocalVaultsPanel({
   const [busyVaultId, setBusyVaultId] = useState<string | null>(null);
   const mountingRef = useRef(false);
   const busyVaultIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingVaultId, setEditingVaultId] = useState<string | null>(null);
   const [draftAccessMode, setDraftAccessMode] =
@@ -140,98 +161,126 @@ export function LocalVaultsPanel({
     vaultsQuery.data?.online !== false &&
     vaultsQuery.data?.supported !== false;
 
-  const refreshVaults = async () => {
+  const refreshVaults = async (
+    targetTenantId: string,
+    targetComputerId?: string,
+  ) => {
     await queryClient.invalidateQueries({
-      queryKey: localVaultsQueryKey(tenantId, computerId),
+      queryKey: localVaultsQueryKey(targetTenantId, targetComputerId),
     });
   };
 
   const handleMount = async () => {
     if (!desktop || mountingRef.current) return;
+    const capturedTenantId = tenantId;
+    const capturedComputerId = computerId;
     mountingRef.current = true;
     setMounting(true);
     setActionError(null);
     try {
       const mounted = await desktop.pickAndMount({ accessMode: "read_only" });
       if (mounted) {
-        await refreshVaults();
+        await refreshVaults(capturedTenantId, capturedComputerId);
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(formatActionError(error, t));
     } finally {
       mountingRef.current = false;
-      setMounting(false);
+      if (mountedRef.current) {
+        setMounting(false);
+      }
     }
   };
 
   const handleReindex = async (vaultId: string) => {
     if (busyVaultIdsRef.current.has(vaultId)) return;
+    const capturedTenantId = tenantId;
+    const capturedComputerId = computerId;
     busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
       await reindexMountedLocalVault({
         client: client.api,
-        tenantId,
-        computerId,
+        tenantId: capturedTenantId,
+        computerId: capturedComputerId,
         vaultId,
         full: false,
       });
-      await refreshVaults();
+      await refreshVaults(capturedTenantId, capturedComputerId);
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
-      setBusyVaultId((current) => (current === vaultId ? null : current));
+      if (mountedRef.current) {
+        setBusyVaultId((current) => (current === vaultId ? null : current));
+      }
     }
   };
 
   const handleUnmount = async (vaultId: string) => {
     if (!desktop || busyVaultIdsRef.current.has(vaultId)) return;
+    const capturedTenantId = tenantId;
+    const capturedComputerId = computerId;
     busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
       const res = await desktop.unmount(vaultId);
       if (!res.ok) {
+        if (!mountedRef.current) return;
         setActionError(formatActionError(res, t, t(m.unmountFailed)));
       } else {
         await queryClient.invalidateQueries({ queryKey: ["vault-impact"] });
-        setConfirmUnmountVault((current) =>
-          current?.vault_id === vaultId ? null : current,
-        );
-        await refreshVaults();
+        if (mountedRef.current) {
+          setConfirmUnmountVault((current) =>
+            current?.vault_id === vaultId ? null : current,
+          );
+        }
+        await refreshVaults(capturedTenantId, capturedComputerId);
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
-      setBusyVaultId((current) => (current === vaultId ? null : current));
+      if (mountedRef.current) {
+        setBusyVaultId((current) => (current === vaultId ? null : current));
+      }
     }
   };
 
   const handleSaveAccess = async (vaultId: string) => {
     if (busyVaultIdsRef.current.has(vaultId)) return;
+    const capturedTenantId = tenantId;
+    const capturedComputerId = computerId;
     busyVaultIdsRef.current.add(vaultId);
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
       await updateMountedLocalVaultAccess({
         client: client.api,
-        tenantId,
-        computerId,
+        tenantId: capturedTenantId,
+        computerId: capturedComputerId,
         vaultId,
         accessMode: draftAccessMode,
         writableSubpath:
           draftAccessMode === "append_inbox" ? draftInboxSubpath.trim() : "",
       });
-      setEditingVaultId(null);
-      await refreshVaults();
+      if (mountedRef.current) {
+        setEditingVaultId(null);
+      }
+      await refreshVaults(capturedTenantId, capturedComputerId);
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(formatActionError(error, t));
     } finally {
       busyVaultIdsRef.current.delete(vaultId);
-      setBusyVaultId((current) => (current === vaultId ? null : current));
+      if (mountedRef.current) {
+        setBusyVaultId((current) => (current === vaultId ? null : current));
+      }
     }
   };
 
@@ -538,14 +587,17 @@ export function LocalVaultsPanel({
                           busyVaultIdsRef.current.add(vault.vault_id);
                           setBusyVaultId(vault.vault_id);
                           void onToggleAttach(vault, !isAttached)
-                            .catch((error: unknown) =>
-                              setActionError(formatActionError(error, t)),
-                            )
+                            .catch((error: unknown) => {
+                              if (!mountedRef.current) return;
+                              setActionError(formatActionError(error, t));
+                            })
                             .finally(() => {
                               busyVaultIdsRef.current.delete(vault.vault_id);
-                              setBusyVaultId((current) =>
-                                current === vault.vault_id ? null : current,
-                              );
+                              if (mountedRef.current) {
+                                setBusyVaultId((current) =>
+                                  current === vault.vault_id ? null : current,
+                                );
+                              }
                             });
                         }}
                         size="compact"
@@ -567,8 +619,16 @@ export function LocalVaultsPanel({
                       data-vault-copy-deeplink={vault.vault_id}
                       onClick={() => {
                         void writeClipboardText(deepLinkUri).then(() => {
+                          if (!mountedRef.current) return;
                           setCopiedId(vault.vault_id);
-                          setTimeout(() => setCopiedId(null), 1600);
+                          if (copiedTimerRef.current !== null) {
+                            clearTimeout(copiedTimerRef.current);
+                          }
+                          copiedTimerRef.current = setTimeout(() => {
+                            copiedTimerRef.current = null;
+                            if (!mountedRef.current) return;
+                            setCopiedId(null);
+                          }, 1600);
                         });
                       }}
                       size="compact"
