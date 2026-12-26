@@ -1691,7 +1691,27 @@ const transportCodes = new Set([
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+  "Z_DATA_ERROR",
+  "Z_BUF_ERROR",
 ]);
+
+function isTransportError(err, depth = 0) {
+  if (!err || depth > 3) return false;
+  if (
+    ["TimeoutError", "NetworkError", "AbortError", "HTTPParserError"].includes(
+      err.name,
+    )
+  )
+    return true;
+  if (transportCodes.has(err.code)) return true;
+  if (
+    Array.isArray(err.errors) &&
+    err.errors.length > 0 &&
+    err.errors.every((inner) => isTransportError(inner, depth + 1))
+  )
+    return true;
+  return isTransportError(err.cause, depth + 1);
+}
 
 // Count failed exchanges in the same denominator as HTTP failures. Keep
 // deadlines with probeUntil and let construction and scoring errors surface.
@@ -1706,13 +1726,7 @@ async function fetchSample(started, url, init, reader = "json") {
     if (init.signal?.aborted) throw err;
     const badJson =
       response?.ok && reader === "json" && err?.name === "SyntaxError";
-    if (
-      !badJson &&
-      !["TimeoutError", "NetworkError", "AbortError"].includes(err?.name) &&
-      !transportCodes.has(err?.code) &&
-      !transportCodes.has(err?.cause?.code)
-    )
-      throw err;
+    if (!badJson && !isTransportError(err)) throw err;
     return { ok: false, latencyMs: performance.now() - started };
   }
 }

@@ -1,7 +1,14 @@
 import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -792,6 +799,12 @@ describe("soak preflight", () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "soak-preflight-"));
     const existing = path.join(dir, "existing.md");
     const fresh = path.join(dir, "nested", "report.json");
+    const realParent = path.join(dir, "real-parent");
+    const aliasParent = path.join(dir, "alias-parent");
+    const outside = path.join(
+      path.parse(process.cwd()).root,
+      "soak-outside-report.json",
+    );
     const opts = parseArgs(["--gateway-url", "http://127.0.0.1:8000"]);
     const request = vi.fn(async () => {
       throw new Error("Unexpected discovery");
@@ -802,6 +815,12 @@ describe("soak preflight", () => {
       runMultimodalSoak({ ...opts, jsonOut, markdownOut }, { sampleVmStat });
     try {
       await writeFile(existing, "original");
+      await mkdir(realParent);
+      await symlink(realParent, aliasParent, "junction");
+      await expect(run(outside, "")).rejects.toThrow(/working or temporary/);
+      await expect(
+        run(path.join(aliasParent, "report.json"), ""),
+      ).rejects.toThrow(/directory|alias/);
       await expect(run(fresh, existing)).rejects.toThrow(/already exists/);
       await expect(run(fresh, fresh)).rejects.toThrow(/distinct/);
       const parent = path.dirname(fresh);
@@ -899,6 +918,60 @@ describe("soak probe error budget", () => {
       }
     },
   );
+
+  it("counts HTTP parser, compressed-body, and mixed-family aggregate transport errors", async () => {
+    const parserErr = new TypeError("terminated", {
+      cause: Object.assign(new Error("invalid chunk"), {
+        name: "HTTPParserError",
+      }),
+    });
+    const zlibErr = new TypeError("terminated", {
+      cause: Object.assign(new Error("incorrect header check"), {
+        code: "Z_DATA_ERROR",
+      }),
+    });
+    const dualStackErr = new TypeError("fetch failed", {
+      cause: new AggregateError([
+        Object.assign(new Error("v6"), { code: "EHOSTUNREACH" }),
+        Object.assign(new Error("v4"), { code: "ECONNREFUSED" }),
+      ]),
+    });
+    const mixedBug = new TypeError("fetch failed", {
+      cause: new AggregateError([
+        Object.assign(new Error("v4"), { code: "ECONNREFUSED" }),
+        new TypeError("unexpected input"),
+      ]),
+    });
+    const probe = () =>
+      runAsrProbe(
+        "http://127.0.0.1:8000",
+        "",
+        "asr",
+        buildMinimalWavBuffer(),
+        "sample.wav",
+        0,
+        null,
+        false,
+      );
+    for (const err of [parserErr, zlibErr, dualStackErr]) {
+      vi.stubGlobal("fetch", async () => {
+        throw err;
+      });
+      try {
+        expect(await probe()).toMatchObject({ ok: false, wer: null });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+    vi.stubGlobal("fetch", async () => {
+      throw mixedBug;
+    });
+    try {
+      await expect(probe()).rejects.toBe(mixedBug);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("propagates programming errors and caller cancellation", async () => {
     const controller = new AbortController();
