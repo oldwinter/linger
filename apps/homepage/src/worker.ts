@@ -8,6 +8,7 @@ import {
   MAX_SIGNATURE_BYTES,
   ManifestVerificationError,
   buildGitHubAssetUrl,
+  cancelResponseBody,
   fetchUpstreamWithRetry,
   isRetryableUpstreamStatus,
   isValidReleaseTag,
@@ -125,6 +126,7 @@ async function readBoundedBytes(
   label: string,
 ): Promise<Uint8Array> {
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new ManifestVerificationError(
       "upstream_http_error",
       `Upstream ${label} request failed with HTTP ${response.status}`,
@@ -134,6 +136,7 @@ async function readBoundedBytes(
   if (declaredLen !== null) {
     const parsedLen = Number.parseInt(declaredLen, 10);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await cancelResponseBody(response);
       throw new ManifestVerificationError(
         "payload_too_large",
         `Upstream ${label} exceeds ${maxBytes} bytes`,
@@ -259,13 +262,9 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
       upstreamRetryOptions,
     );
     const location = response.headers.get("Location");
+    await cancelResponseBody(response);
     if (response.status >= 300 && response.status < 400 && location !== null) {
       return parseReleaseTagFromLocation(location, githubRepo);
-    }
-    try {
-      await response.body?.cancel();
-    } catch {
-      // Ignore body cancel errors on synthetic test responses.
     }
     if (isRetryableUpstreamStatus(response.status)) {
       throw new ManifestVerificationError(
@@ -288,6 +287,7 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
       upstreamRetryOptions,
     );
     const getLocation = getResponse.headers.get("Location");
+    await cancelResponseBody(getResponse);
     if (
       getResponse.status >= 300 &&
       getResponse.status < 400 &&
@@ -316,7 +316,7 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
       },
     };
 
-    const [manifestRes, sigRes, sumsRes] = await Promise.all([
+    const settledFetches = await Promise.allSettled([
       fetchUpstreamWithRetry(
         fetchImpl,
         manifestUrl,
@@ -336,12 +336,37 @@ export function createHomepageWorker(options: HomepageWorkerOptions = {}) {
         upstreamRetryOptions,
       ),
     ]);
+    const failedFetch = settledFetches.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failedFetch) {
+      await Promise.all(
+        settledFetches.map((result) =>
+          result.status === "fulfilled"
+            ? cancelResponseBody(result.value)
+            : Promise.resolve(),
+        ),
+      );
+      throw failedFetch.reason;
+    }
+    const [manifestRes, sigRes, sumsRes] = settledFetches.map(
+      (result) => (result as PromiseFulfilledResult<Response>).value,
+    ) as [Response, Response, Response];
 
-    const [manifestBytes, sigBytes, sumsBytes] = await Promise.all([
+    const settledReads = await Promise.allSettled([
       readBoundedBytes(manifestRes, MAX_MANIFEST_BYTES, "manifest.json"),
       readBoundedBytes(sigRes, MAX_SIGNATURE_BYTES, "manifest.json.sig"),
       readBoundedBytes(sumsRes, MAX_CHECKSUMS_BYTES, "SHA256SUMS.txt"),
     ]);
+    const failedRead = settledReads.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failedRead) {
+      throw failedRead.reason;
+    }
+    const [manifestBytes, sigBytes, sumsBytes] = settledReads.map(
+      (result) => (result as PromiseFulfilledResult<Uint8Array>).value,
+    ) as [Uint8Array, Uint8Array, Uint8Array];
 
     const decoder = new TextDecoder();
     return verifyAndBuildReleaseSnapshot({

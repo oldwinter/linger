@@ -1127,4 +1127,151 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     const badDownloadErr = (await badDownloadRes.json()) as { error: string };
     expect(badDownloadErr.error).toBe("invalid_signature");
   });
+
+  it("cancels discarded and failing upstream response bodies to prevent Workers connection leaks", async () => {
+    const createTrackedResponse = (bodyText: string, init: ResponseInit) => {
+      let cancelled = false;
+      let sent = false;
+      const encoded = new TextEncoder().encode(bodyText);
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(encoded);
+          }
+          controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return {
+        response: new Response(stream, init),
+        isCancelled: () => cancelled,
+      };
+    };
+
+    // 1. Final failed manifest/sig/checksums responses (including retryable + final 503
+    // and oversized Content-Length) and releases/latest 302 redirect all cancel body.
+    const latestRedirect = createTrackedResponse("redirecting", {
+      status: 302,
+      headers: {
+        Location: "https://github.com/oldwinter/linger/releases/tag/v0.14.9",
+      },
+    });
+    const manifestAttempt1 = createTrackedResponse("transient 503", {
+      status: 503,
+    });
+    const manifestAttempt2 = createTrackedResponse("final 503", {
+      status: 503,
+    });
+    const sigNotFound = createTrackedResponse("not found", { status: 404 });
+    const sumsTooLarge = createTrackedResponse("too large", {
+      status: 200,
+      headers: { "Content-Length": "999999999" },
+    });
+
+    let manifestCount = 0;
+    const failingAssetsWorker = createHomepageWorker({
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/releases/latest")) {
+          return latestRedirect.response;
+        }
+        if (url.endsWith("/manifest.json")) {
+          manifestCount += 1;
+          return manifestCount === 1
+            ? manifestAttempt1.response
+            : manifestAttempt2.response;
+        }
+        if (url.endsWith("/manifest.json.sig")) {
+          return sigNotFound.response;
+        }
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return sumsTooLarge.response;
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const assetFailRes = await failingAssetsWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(assetFailRes.status).toBe(503);
+    expect(latestRedirect.isCancelled()).toBe(true);
+    expect(manifestAttempt1.isCancelled()).toBe(true);
+    expect(manifestAttempt2.isCancelled()).toBe(true);
+    expect(sigNotFound.isCancelled()).toBe(true);
+    expect(sumsTooLarge.isCancelled()).toBe(true);
+
+    // 2. releases/latest non-redirect HEAD + GET fallback error both cancel body.
+    const headRejected = createTrackedResponse("method not allowed", {
+      status: 405,
+    });
+    const getNonRedirect = createTrackedResponse(
+      "<html>unexpected 200</html>",
+      {
+        status: 200,
+      },
+    );
+    const nonRedirectWorker = createHomepageWorker({
+      fetchImpl: async (_input, init) =>
+        init?.method === "HEAD"
+          ? headRejected.response
+          : getNonRedirect.response,
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const nonRedirectRes = await nonRedirectWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(nonRedirectRes.status).toBe(503);
+    expect(headRejected.isCancelled()).toBe(true);
+    expect(getNonRedirect.isCancelled()).toBe(true);
+
+    // 3. Parallel fetch network failure cancels fulfilled sibling responses.
+    const siblingSig = createTrackedResponse("sig-body", { status: 200 });
+    const siblingSums = createTrackedResponse("sums-body", { status: 200 });
+    const siblingRedirect = createTrackedResponse("redirect-body", {
+      status: 302,
+      headers: {
+        Location: "https://github.com/oldwinter/linger/releases/tag/v0.14.9",
+      },
+    });
+    const networkDropWorker = createHomepageWorker({
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/releases/latest")) return siblingRedirect.response;
+        if (url.endsWith("/manifest.json")) {
+          throw new TypeError("socket hang up");
+        }
+        if (url.endsWith("/manifest.json.sig")) return siblingSig.response;
+        if (url.endsWith("/SHA256SUMS.txt")) return siblingSums.response;
+        return new Response("Not Found", { status: 404 });
+      },
+      edgeCache: null,
+      upstreamRetryDelayMs: 1,
+    });
+
+    const dropRes = await networkDropWorker.fetch(
+      new Request("https://lingerx.oldwinter.top/latest.json"),
+    );
+    expect(dropRes.status).toBe(503);
+    expect(siblingRedirect.isCancelled()).toBe(true);
+    expect(siblingSig.isCancelled()).toBe(true);
+    expect(siblingSums.isCancelled()).toBe(true);
+  });
 });

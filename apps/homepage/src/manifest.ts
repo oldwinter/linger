@@ -112,6 +112,14 @@ export function isRetryableUpstreamStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
+export async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Ignore body cancel errors on synthetic or already-closed responses.
+  }
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -146,11 +154,7 @@ export async function fetchUpstreamWithRetry(
       ) {
         return response;
       }
-      try {
-        await response.body?.cancel();
-      } catch {
-        // Ignore body cancel errors on synthetic test responses.
-      }
+      await cancelResponseBody(response);
     } catch (error) {
       if (attempt === maxRetries) {
         throw error;
