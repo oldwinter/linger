@@ -506,7 +506,6 @@ export class OpenKitchenBridge {
       const resolved = await this.#options.resolveComputerUsePackState?.();
       if (resolved !== undefined) {
         packState = resolved;
-        this.#cachedPackState = resolved;
       }
     } catch {
       // Keep last cached state when pack check fails.
@@ -944,8 +943,9 @@ export class OpenKitchenBridge {
       this.#sseReconnectTimer = undefined;
     }
     if (this.#sseRequest) {
-      this.#sseRequest.destroy();
+      const request = this.#sseRequest;
       this.#sseRequest = undefined;
+      request.destroy();
     }
   }
 
@@ -962,6 +962,17 @@ export class OpenKitchenBridge {
       return;
     }
 
+    // A closed request and its response may both report errors after a
+    // replacement is live. Only the current stream can retire itself, once.
+    const retire = (notify: boolean): void => {
+      if (this.#sseRequest !== req) return;
+      this.#sseRequest = undefined;
+      this.#sseBlockSeq += 1;
+      this.#sseDeliveredSeq = this.#sseBlockSeq;
+      if (notify) this.#emitDisconnectedSnapshot();
+      this.#scheduleReconnect();
+    };
+    const disconnect = (): void => retire(true);
     const req = http.request(
       {
         socketPath,
@@ -970,49 +981,37 @@ export class OpenKitchenBridge {
         headers: { Accept: "text/event-stream" },
       },
       (res) => {
-        if ((res.statusCode ?? 500) !== 200) {
+        res.on("error", disconnect);
+        if (this.#sseRequest !== req || (res.statusCode ?? 500) !== 200) {
+          retire(false);
           res.resume();
-          this.#scheduleReconnect();
           return;
         }
         this.#sseAttempt = 0;
         let buffer = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {
+          if (this.#sseRequest !== req) return;
           buffer += chunk;
           if (buffer.length > SSE_MAX_BUFFER_BYTES) {
             buffer = "";
-            if (this.#sseRequest === req) this.#sseRequest = undefined;
+            retire(false);
             req.destroy();
-            this.#scheduleReconnect();
             return;
           }
           let sepIdx = buffer.indexOf("\n\n");
-          while (sepIdx >= 0) {
+          while (sepIdx >= 0 && this.#sseRequest === req) {
             const rawBlock = buffer.slice(0, sepIdx);
             buffer = buffer.slice(sepIdx + 2);
             this.#handleSSEBlock(rawBlock);
             sepIdx = buffer.indexOf("\n\n");
           }
         });
-        res.on("end", () => {
-          if (this.#sseRequest === req) this.#sseRequest = undefined;
-          this.#emitDisconnectedSnapshot();
-          this.#scheduleReconnect();
-        });
-        res.on("error", () => {
-          if (this.#sseRequest === req) this.#sseRequest = undefined;
-          this.#emitDisconnectedSnapshot();
-          this.#scheduleReconnect();
-        });
+        res.on("end", disconnect);
       },
     );
     this.#sseRequest = req;
-    req.on("error", () => {
-      if (this.#sseRequest === req) this.#sseRequest = undefined;
-      this.#emitDisconnectedSnapshot();
-      this.#scheduleReconnect();
-    });
+    req.on("error", disconnect);
     req.end();
   }
 
@@ -1076,13 +1075,16 @@ export class OpenKitchenBridge {
       ) {
         return;
       }
+      if (enrichment.packState !== undefined) {
+        this.#cachedPackState = enrichment.packState;
+      }
       this.#sseDeliver?.(snapshot);
       this.#notifySnapshotListeners(snapshot);
     });
   }
 
   #scheduleReconnect(): void {
-    if (!this.#sseActive || this.#sseReconnectTimer) return;
+    if (!this.#sseActive || this.#sseRequest || this.#sseReconnectTimer) return;
     const delay = Math.min(
       SSE_RECONNECT_MAX_MS,
       SSE_RECONNECT_BASE_MS * 2 ** Math.min(this.#sseAttempt, 4),
