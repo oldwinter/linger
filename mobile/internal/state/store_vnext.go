@@ -56,6 +56,7 @@ func (s *AppStore) ProbeSavedHost(ctx context.Context, hostID string) HostProbeR
 		RelaySPKIPins:         prof.RelaySPKIPins,
 		RelayStaticPublicKeys: prof.RelayStaticPublicKeys,
 		LANNoiseURLs:          prof.LANNoiseURLs,
+		VPNNoiseURLs:          prof.VPNNoiseURLs,
 		HostPublicKey:         prof.HostPublicKey,
 		PhonePrivateKey:       noisePriv,
 		PreferredRoute:        prof.EffectivePreferredRoute(),

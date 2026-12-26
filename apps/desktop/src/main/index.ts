@@ -34,7 +34,9 @@ import {
   createAirgapGuardedFetches,
   createDesktopAirgapControllers,
   createWebSessionCookieReader,
+  resolveTeamHubLocalControlToken,
 } from "./airgap-bootstrap.js";
+import { syncManualVirtualNetHostsToTeamHub } from "./companion-vault-keys.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -85,6 +87,7 @@ import {
   DockVisibilityLingerxModule,
   markTransientOverlayWindow,
 } from "./dock-visibility-lingerx.js";
+import { HapticsLingerxModule } from "./haptics-lingerx.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -398,6 +401,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     home,
     fetch: outboundFetch,
     daemonDirectory,
+    rearviewDirectory:
+      process.env.LINGER_REARVIEW_DIR?.trim() ||
+      path.join(userData, "rearview"),
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
     skipAutoResume: () => config.get().appMode === "gateway",
@@ -1405,8 +1411,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     optionalPacks: optionalPacks.manager,
     driverUpdater,
   });
+  const haptics = new HapticsLingerxModule({
+    helperPath: path.join(shellComputerDirectory(), "linger-haptics"),
+    observeSuspend: (listener) => {
+      powerMonitor.on("suspend", listener);
+      return () => {
+        powerMonitor.off("suspend", listener);
+      };
+    },
+  });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
+    haptics.disposeSync();
   });
   const modules: Module[] = [
     {
@@ -1433,6 +1449,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     power,
     powerAwake,
     dockVisibility,
+    haptics,
     windows,
     localServer,
     mobileCompanion,
@@ -1504,6 +1521,20 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,
+      syncManualVirtualNetHosts: (hosts, syncRequest) =>
+        syncManualVirtualNetHostsToTeamHub({
+          serverUrl: config.get().serverUrl,
+          readConfig: () => config.get(),
+          hosts,
+          ...(syncRequest?.mode ? { mode: syncRequest.mode } : {}),
+          ...(syncRequest?.hasPendingSync !== undefined
+            ? { hasPendingSync: syncRequest.hasPendingSync }
+            : {}),
+          resolveAuthToken: () =>
+            resolveTeamHubLocalControlToken(home, process.env),
+          resolveSessionCookie: webSessionCookie,
+          log,
+        }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
       ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
@@ -1622,6 +1653,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // Only release PowerAwakeGuard once quit is confirmed (never before
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
       dockVisibility.prepareQuit();
+      haptics.prepareQuit();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();

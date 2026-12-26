@@ -2687,6 +2687,28 @@ WHERE event.local_run_id = ANY(sqlc.arg(run_ids)::text[])
   AND event.event_type = 'usage.updated'
 ORDER BY event.local_run_id, event.event_ordinal DESC;
 
+-- name: GetLatestAgentRuntimeGoalStateEventForRun :one
+-- Latest status.changed event payload carrying a goal_state object for one Run.
+SELECT event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = sqlc.arg(local_run_id)::text
+  AND event.event_type = 'status.changed'
+  AND event.payload ? 'goal_state'
+ORDER BY event.event_ordinal DESC
+LIMIT 1;
+
+-- name: ListLatestAgentRuntimeGoalStateEventsByRunIDs :many
+-- Latest status.changed event payload carrying goal_state per Run ID so Room
+-- Run status reads hydrate Active Goal Bar state across reloads.
+SELECT DISTINCT ON (event.local_run_id)
+       event.local_run_id,
+       event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = ANY(sqlc.arg(run_ids)::text[])
+  AND event.event_type = 'status.changed'
+  AND event.payload ? 'goal_state'
+ORDER BY event.local_run_id, event.event_ordinal DESC;
+
 -- name: ListTenantUsageRunsForAccount :many
 -- Tenant-scoped Agent Local Runs visible to the signed-in Account within a
 -- lookback window, optionally filtered by Agent actor ID and/or Room ID.

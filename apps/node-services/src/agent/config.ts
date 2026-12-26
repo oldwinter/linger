@@ -19,6 +19,8 @@ export interface AgentServiceConfig {
   readonly soulGrowthDir: string;
   readonly contextHostRoot: string;
   readonly computerReleaseRoot: string;
+  /** Local zero-privacy Rearview trail ledger directory (`LINGER_REARVIEW_DIR`). */
+  readonly rearviewDir: string;
   /** Root of the local NDJSON log files; absent, logs go to the terminal only. */
   readonly logDirectory?: string;
   readonly teamHubBaseUrl: string;
@@ -53,6 +55,8 @@ export function readAgentServiceConfig(
   environment: NodeJS.ProcessEnv,
 ): AgentServiceConfig {
   const home = mirrorHome(environment);
+  const rearviewDir =
+    environment.LINGER_REARVIEW_DIR?.trim() || path.join(home, "rearview");
   const baseUrl = teamHubBaseUrl(environment);
   const configuredLogDirectory = environment.AGENT_LOG_DIRECTORY;
   // An explicitly empty value turns the file sink off.
@@ -71,6 +75,7 @@ export function readAgentServiceConfig(
   return {
     home,
     soulGrowthDir,
+    rearviewDir,
     contextHostRoot: contextHostRoot(environment),
     computerReleaseRoot: computerReleaseRoot(environment),
     ...(logDirectory ? { logDirectory } : {}),

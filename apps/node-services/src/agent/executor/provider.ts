@@ -104,11 +104,30 @@ export interface CliRunContext {
   };
 }
 
+/** Structured slash-command directives forwarded as top-level `runtime_directives` on `run.start`. */
+export interface RuntimeDirectives {
+  readonly runtime?: string;
+  readonly commands: readonly string[];
+  readonly prompt_body?: string;
+}
+
+export type GoalStateStatus = "active" | "completed" | "cancelled";
+
+/** Structured lifecycle state for an Antigravity `/goal` Run. */
+export interface GoalState {
+  readonly status: GoalStateStatus;
+  readonly objective?: string;
+  readonly started_at?: string;
+  readonly updated_at?: string;
+}
+
 export interface AgentInput {
   type: "text";
   text: string;
   /** Per-run CLI fields for the Computer's `run.json`; never sent inside the wire input. */
   cliRunContext?: CliRunContext;
+  /** Structured slash-command directives forwarded on `run.start`; never sent inside the wire input. */
+  runtimeDirectives?: RuntimeDirectives;
 }
 
 export interface ProviderRunContext {
@@ -330,6 +349,7 @@ export type RunEvent =
       stage?: RunActivityStage;
       queueAhead?: number;
       title?: string;
+      goalState?: GoalState;
     }
   | {
       type: "plan.updated";

@@ -61,6 +61,10 @@ import {
   type TaskProgressFeatureDeps,
 } from "./task-progress/feature.js";
 import { createToolApprovalFeature } from "./tool-approval/feature.js";
+import {
+  createRearviewFeature,
+  type RearviewFeatureDeps,
+} from "./rearview-lingerx/feature.js";
 import type { BuiltinFeatureHost, BuiltinRunBackend } from "./host-ports.js";
 import { mergePromptInputContribution } from "../prompt/input-contribution-merger.js";
 import type { AgentLogger } from "../observability/agent-log.js";
@@ -120,6 +124,8 @@ export interface BuiltinFeatureServices {
   readonly roomReplyGuard?: Pick<RoomReplyGuardFeatureDeps, "readReplyStatus">;
   /** Independent sidecar soul-growth traits injection; absent disables it. */
   readonly soulGrowth?: SoulGrowthFeatureDeps["service"];
+  /** Local zero-privacy Rearview trail ledger; absent disables it. */
+  readonly rearview?: RearviewFeatureDeps;
   /**
    * Domain merger for per-message text contributions. Defaults to the
    * prompt-domain notification-sentinel merger.
@@ -272,6 +278,10 @@ const MODULE_ASSEMBLY: Record<AgentFeatureModuleName, BuiltinModuleAssembly> = {
       services.replyRhythm
         ? createReplyRhythmFeature(services.replyRhythm)
         : undefined,
+  },
+  "rearview-lingerx": {
+    service: (services) =>
+      services.rearview ? createRearviewFeature(services.rearview) : undefined,
   },
   "room-reply-guard": {
     service: (services) =>

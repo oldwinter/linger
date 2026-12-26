@@ -310,8 +310,8 @@ export interface paths {
     options?: never;
     head?: never;
     /**
-     * Turn all outbound Relay links on or off without mutating per-node flags.
-     * @description Pauses or resumes this computer's outbound Relay links atomically while preserving per-node enabled choices; if every listed node was previously disabled when turning Relay on, re-enables official nodes. Answers 503 MOBILE_UNAVAILABLE without a secret seed.
+     * Update deployment-wide outbound Relay switch or host manual virtual LAN addresses.
+     * @description Pauses or resumes this computer's outbound Relay links atomically while preserving per-node enabled choices, and/or updates host-configured manual virtual LAN addresses merged ahead of auto-discovered virtual LAN candidates. Answers 403 RELAY_PRIVATE_FROM_PHONE when a Paired Phone or remote client tries to change manual virtual LAN addresses, and 503 MOBILE_UNAVAILABLE without a secret seed.
      */
     patch: operations["updateMobileRelays"];
     trace?: never;
@@ -13078,6 +13078,8 @@ export interface components {
       relays?: components["schemas"]["MobileRelayEndpoint"][];
       /** @description ws origins the computer answers on in the local network now. */
       lan_urls: string[];
+      /** @description ws origins the computer answers on over discovered or configured virtual LAN networks (EasyTier, ZeroTier, WireGuard, NetBird, Nebula). */
+      vpn_urls?: string[];
     };
     /** @enum {string} */
     PhonePlatform: "ios" | "android";
@@ -13205,11 +13207,20 @@ export interface components {
       lan_addresses?: string[];
       /** @description Shared overlay IPv4 addresses (RFC 6598, 100.64.0.0/10, such as Tailscale) where this computer accepts direct phone connections now. */
       tailscale_addresses?: string[];
+      /** @description Virtual LAN addresses (EasyTier, ZeroTier, WireGuard, NetBird, Nebula, plus host-configured manual virtual LAN addresses) where this computer accepts direct Noise_XK phone connections now. */
+      vpn_addresses?: string[];
+      /** @description Host-configured manual virtual LAN IPv4 addresses or hostnames merged ahead of auto-discovered virtual LAN candidates. */
+      manual_virtual_net_hosts?: string[];
     };
     CreateMobileRelayNodeRequest: {
       /** @description ws or wss origin of a Relay node, such as ws://203.0.113.7:7787. Plain ws is allowed: the session through it is end-to-end encrypted. */
       url: string;
       label?: string;
+    };
+    UpdateMobileRelaysRequest: {
+      enabled?: boolean;
+      /** @description Host-configured manual virtual LAN addresses (EasyTier, ZeroTier, WireGuard, etc.) merged ahead of auto-discovered virtual LAN candidates. Editable on the host computer only; remote phones receive 403 RELAY_PRIVATE_FROM_PHONE. */
+      manual_virtual_net_hosts?: string[];
     };
     UpdateMobileRelayNodeRequest: {
       enabled: boolean;
@@ -14730,6 +14741,14 @@ export interface components {
       /** @description Runtime credential link mode (such as api or subscription) when reported. */
       link?: string;
     };
+    RuntimeCommandInput: {
+      hint?: string;
+    };
+    RuntimeCommand: {
+      name: string;
+      description?: string;
+      input?: components["schemas"]["RuntimeCommandInput"];
+    };
     /** @enum {string} */
     LocalRuntimeHealthState: "healthy" | "failed" | "unknown";
     LocalRuntimeHealthObservation: {
@@ -14819,6 +14838,8 @@ export interface components {
       error_code?: components["schemas"]["LocalRuntimeDiagnosticErrorCode"];
       message?: string;
       models: components["schemas"]["AgentModel"][];
+      /** @description Optional slash commands advertised by an ACP Runtime (such as Antigravity) via available_commands_update. Omitted when none were reported. */
+      available_commands?: components["schemas"]["RuntimeCommand"][];
       health?: components["schemas"]["LocalRuntimeHealth"];
     };
     LocalComputerWorkspaceGrant: {
@@ -19085,6 +19106,12 @@ export interface components {
      * @enum {string}
      */
     MessageDeliveryMode: "queue" | "steer";
+    /** @description Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal). */
+    RuntimeDirectives: {
+      runtime?: string;
+      commands: string[];
+      prompt_body?: string;
+    };
     ReferenceSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -19872,6 +19899,9 @@ export interface components {
       author: components["schemas"]["ActorRef"];
       message_kind: components["schemas"]["MessageKind"];
       delivery_mode?: components["schemas"]["MessageDeliveryMode"];
+      runtime_directives?: components["schemas"]["RuntimeDirectives"];
+      /** @description Present and true when a Human steer Message explicitly requests soft-cancelling an active Goal Run so the Agent wraps up gracefully and transitions goal_state to cancelled. */
+      cancel_goal?: boolean;
       /** @description Exact display text reconstructed by concatenating segment content in array order. */
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
@@ -20954,6 +20984,9 @@ export interface components {
       /** @description Human Message creation only accepts conversation. TeamHub uses conversation when omitted. */
       message_kind?: components["schemas"]["MessageKind"];
       delivery_mode?: components["schemas"]["MessageDeliveryMode"];
+      runtime_directives?: components["schemas"]["RuntimeDirectives"];
+      /** @description Optional soft-cancel flag for steer Messages targeting an active Goal Run. Requires delivery_mode='steer'. */
+      cancel_goal?: boolean;
       raw_message: string;
       segments: components["schemas"]["MessageSegment"][];
       /** @description Unexpired upload credentials issued to the same Human in this Room. Each upload attaches to one Message only; TeamHub appends exact ordinary Document Version file segments in array order. */
@@ -21375,6 +21408,15 @@ export interface components {
       model?: string;
       provider?: string;
     };
+    /** @enum {string} */
+    GoalStateStatus: "active" | "completed" | "cancelled";
+    /** @description Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives. */
+    GoalState: {
+      status: components["schemas"]["GoalStateStatus"];
+      objective?: string;
+      started_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
     /**
      * @description Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
      * @enum {string}
@@ -21416,6 +21458,8 @@ export interface components {
       failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description Compact token and compaction usage recorded on this Run when available. */
       usage?: components["schemas"]["RoomRunUsageSummary"];
+      /** @description Structured Goal Mode lifecycle state for an Antigravity /goal Run, omitted for ordinary Runs. */
+      goal_state?: components["schemas"]["GoalState"];
       /** @description Present on a Run spawned by L2 restart-resume recovery. */
       recovery_origin?: components["schemas"]["RoomRunRecoveryOrigin"];
       /** @description Source interrupted Run ID when this Run was spawned by L2 recovery. */
@@ -21585,6 +21629,7 @@ export interface components {
       queue_ahead?: number;
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
       title?: string;
+      goal_state?: components["schemas"]["GoalState"];
     };
     AgentRuntimeStoppedStatusChangedEvent: {
       /** @constant */
@@ -21596,6 +21641,7 @@ export interface components {
       failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description Follow-up inputs whose application to this Run could not be confirmed. Does not change the Run outcome. */
       unconfirmed_input_ids?: string[];
+      goal_state?: components["schemas"]["GoalState"];
     };
     AgentRuntimePlanStep: {
       content: string;
@@ -29746,6 +29792,8 @@ export interface components {
       connected: boolean;
       lan_addresses: string[];
       tailscale_addresses: string[];
+      vpn_addresses?: string[];
+      manual_virtual_net_hosts?: string[];
     };
     CompanionGardenDeployment: {
       slug: string;
@@ -31851,7 +31899,7 @@ export interface operations {
     };
     requestBody: {
       content: {
-        "application/json": components["schemas"]["UpdateMobileRelayNodeRequest"];
+        "application/json": components["schemas"]["UpdateMobileRelaysRequest"];
       };
     };
     responses: {
@@ -31866,6 +31914,7 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       /** @description The Mobile Gateway is not configured on this deployment. */
       503: {
         headers: {
