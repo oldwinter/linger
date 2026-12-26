@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import {
   createContext,
   lazy,
@@ -14,6 +15,8 @@ import { registerAirgapCloudBlockedCard } from "@/features/rooms/runtime-status/
 
 import {
   defaultEnforcement,
+  normalizeAirgapBlockedCount,
+  normalizeAirgapEnforcement,
   type AirgapEnforcementSnapshot,
   type AirgapEnforcementStatus,
   type AirgapRuntimeState,
@@ -121,6 +124,54 @@ function hasAirgapStateChange(
   return false;
 }
 
+function sanitizeAirgapPatch(
+  patch: Partial<AirgapSyncHandlers>,
+): Partial<AirgapSyncHandlers> {
+  const sanitized: {
+    -readonly [K in keyof AirgapSyncHandlers]?: AirgapSyncHandlers[K];
+  } = {};
+  if (typeof patch.available === "boolean") {
+    sanitized.available = patch.available;
+  }
+  if (typeof patch.enabled === "boolean") {
+    sanitized.enabled = patch.enabled;
+  }
+  if (typeof patch.busy === "boolean") {
+    sanitized.busy = patch.busy;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "error")) {
+    sanitized.error = typeof patch.error === "string" ? patch.error : null;
+  }
+  if (typeof patch.orgPolicyLocked === "boolean") {
+    sanitized.orgPolicyLocked = patch.orgPolicyLocked;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "updatedAt")) {
+    sanitized.updatedAt =
+      typeof patch.updatedAt === "string" ? patch.updatedAt : undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "source")) {
+    sanitized.source =
+      typeof patch.source === "string" ? patch.source : undefined;
+  }
+  if (
+    typeof patch.blockedCount === "number" &&
+    Number.isFinite(patch.blockedCount) &&
+    patch.blockedCount >= 0
+  ) {
+    sanitized.blockedCount = Math.floor(patch.blockedCount);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "enforcement")) {
+    sanitized.enforcement = normalizeAirgapEnforcement(patch.enforcement);
+  }
+  if (typeof patch.setEnabled === "function") {
+    sanitized.setEnabled = patch.setEnabled;
+  }
+  if (typeof patch.refresh === "function") {
+    sanitized.refresh = patch.refresh;
+  }
+  return sanitized;
+}
+
 export function AirgapProvider({
   children,
   initialState,
@@ -131,25 +182,47 @@ export function AirgapProvider({
   readonly initialState?: Partial<AirgapRuntimeState>;
   readonly tenantId?: string;
 }) {
-  const [syncState, setSyncState] = useState<AirgapSyncHandlers>(() => ({
-    available: initialState?.available ?? false,
-    enabled: initialState?.enabled ?? false,
-    busy: initialState?.busy ?? false,
-    error: initialState?.error ?? null,
-    orgPolicyLocked: initialState?.orgPolicyLocked ?? false,
-    updatedAt: initialState?.updatedAt,
-    source: initialState?.source,
-    blockedCount: initialState?.blockedCount ?? 0,
-    enforcement:
-      initialState?.enforcement ??
-      defaultEnforcement(initialState?.enabled ?? false),
-    setEnabled: initialState?.setEnabled ?? NOOP_ASYNC,
-    refresh: initialState?.refresh ?? NOOP_ASYNC,
-  }));
+  const [syncState, setSyncState] = useState<AirgapSyncHandlers>(() => {
+    const initialEnabled = Boolean(initialState?.enabled);
+    const hasInitialEnforcement =
+      initialState !== undefined &&
+      Object.prototype.hasOwnProperty.call(initialState, "enforcement") &&
+      initialState.enforcement !== undefined;
+    return {
+      available: Boolean(initialState?.available),
+      enabled: initialEnabled,
+      busy: Boolean(initialState?.busy),
+      error:
+        typeof initialState?.error === "string" ? initialState.error : null,
+      orgPolicyLocked: Boolean(initialState?.orgPolicyLocked),
+      updatedAt:
+        typeof initialState?.updatedAt === "string"
+          ? initialState.updatedAt
+          : undefined,
+      source:
+        typeof initialState?.source === "string"
+          ? initialState.source
+          : undefined,
+      blockedCount: normalizeAirgapBlockedCount(initialState?.blockedCount),
+      enforcement: hasInitialEnforcement
+        ? normalizeAirgapEnforcement(initialState.enforcement)
+        : defaultEnforcement(initialEnabled),
+      setEnabled:
+        typeof initialState?.setEnabled === "function"
+          ? initialState.setEnabled
+          : NOOP_ASYNC,
+      refresh:
+        typeof initialState?.refresh === "function"
+          ? initialState.refresh
+          : NOOP_ASYNC,
+    };
+  });
 
   const onPatch = useCallback((patch: Partial<AirgapSyncHandlers>) => {
+    if (!isRecord(patch)) return;
+    const sanitized = sanitizeAirgapPatch(patch);
     setSyncState((prev) =>
-      hasAirgapStateChange(prev, patch) ? { ...prev, ...patch } : prev,
+      hasAirgapStateChange(prev, sanitized) ? { ...prev, ...sanitized } : prev,
     );
   }, []);
 
@@ -176,9 +249,12 @@ export function AirgapProvider({
   }, [toggle]);
 
   const value = useMemo<AirgapRuntimeState>(() => {
-    const e = syncState.enforcement;
+    const e = isRecord(syncState.enforcement)
+      ? syncState.enforcement
+      : normalizeAirgapEnforcement(syncState.enforcement);
     return {
       ...syncState,
+      enforcement: e,
       error: syncState.error ?? null,
       orgPolicyLocked: Boolean(syncState.orgPolicyLocked),
       hasUnreachableProcess:
