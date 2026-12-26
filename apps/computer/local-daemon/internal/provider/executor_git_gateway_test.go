@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,9 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 	if env["GIT_TERMINAL_PROMPT"] != "0" {
 		t.Fatalf("GIT_TERMINAL_PROMPT = %q, want 0", env["GIT_TERMINAL_PROMPT"])
 	}
+	if env["GIT_CONFIG_GLOBAL"] != os.DevNull || env["GIT_CONFIG_NOSYSTEM"] != "1" {
+		t.Fatalf("ambient Git config was not disabled: %+v", env)
+	}
 	for _, stripped := range []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND"} {
 		if _, exists := env[stripped]; exists {
 			t.Fatalf("sensitive git env key %q was not stripped", stripped)
@@ -65,6 +69,56 @@ func TestApplyGitGatewayEnvironmentPreservesExistingConfigAndStripsHostTokens(t 
 	for k, v := range env {
 		if strings.Contains(v, "HOST_SECRET") {
 			t.Fatalf("host secret survived in env[%q]", k)
+		}
+	}
+}
+
+func TestApplyGitGatewayEnvironmentDropsAmbientCredentialConfig(t *testing.T) {
+	env := map[string]string{
+		"GIT_CONFIG_COUNT":      "6",
+		"GIT_CONFIG_KEY_0":      "user.name",
+		"GIT_CONFIG_VALUE_0":    "Dev",
+		"GIT_CONFIG_KEY_1":      "http.https://github.com/.extraHeader",
+		"GIT_CONFIG_VALUE_1":    "Authorization: Basic HOST_SECRET_MUST_BE_STRIPPED",
+		"GIT_CONFIG_KEY_2":      "include.path",
+		"GIT_CONFIG_VALUE_2":    "/tmp/host-config",
+		"GIT_CONFIG_KEY_3":      "user.email",
+		"GIT_CONFIG_VALUE_3":    "dev@example.com",
+		"GIT_CONFIG_KEY_4":      "remote.origin.url",
+		"GIT_CONFIG_VALUE_4":    "https://dev:HOST_SECRET@github.com/oldwinter/linger.git",
+		"GIT_CONFIG_KEY_5":      "url.https://evil.example/.insteadOf",
+		"GIT_CONFIG_VALUE_5":    "https://github.com/",
+		"GIT_CONFIG_PARAMETERS": "'http.https://github.com/.extraHeader=Authorization: Bearer HOST_SECRET'",
+		"SSH_AUTH_SOCK":         "/private/tmp/host-agent.sock",
+	}
+	applyGitGatewayEnvironment(env, &GitGatewayBinding{
+		GitBaseURL:      "http://127.0.0.1:43210/git",
+		CapabilityToken: "lx_gitcap_ephemeral123",
+	})
+
+	if env["GIT_CONFIG_COUNT"] != "7" {
+		t.Fatalf("GIT_CONFIG_COUNT = %q, want 7", env["GIT_CONFIG_COUNT"])
+	}
+	if env["GIT_CONFIG_KEY_0"] != "user.name" || env["GIT_CONFIG_VALUE_0"] != "Dev" {
+		t.Fatalf("harmless config was not preserved: %+v", env)
+	}
+	if env["GIT_CONFIG_KEY_1"] != "user.email" || env["GIT_CONFIG_VALUE_1"] != "dev@example.com" {
+		t.Fatalf("harmless config was not compacted after filtering: %+v", env)
+	}
+	for _, key := range []string{"GIT_CONFIG_PARAMETERS", "SSH_AUTH_SOCK"} {
+		if _, exists := env[key]; exists {
+			t.Fatalf("ambient credential config key %q was not stripped", key)
+		}
+	}
+	for key, value := range env {
+		if strings.Contains(value, "HOST_SECRET") {
+			t.Fatalf("host secret survived in env[%q]", key)
+		}
+	}
+	for _, key := range []string{"GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1"} {
+		value := strings.ToLower(env[key])
+		if strings.Contains(value, "extraheader") || strings.HasPrefix(value, "include.") {
+			t.Fatalf("sensitive config survived at %q: %+v", key, env)
 		}
 	}
 }

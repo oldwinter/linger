@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -26,7 +27,7 @@ type GitGatewayBinding struct {
 
 // applyGitGatewayEnvironment injects git config and GitHub API loopback
 // overrides into child_env without touching host ~/.gitconfig or exposing any
-// real GitHub token. Existing GIT_CONFIG_COUNT entries are preserved.
+// real GitHub token. Harmless existing GIT_CONFIG_COUNT entries are preserved.
 func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBinding) {
 	if env == nil || binding == nil {
 		return
@@ -37,6 +38,10 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 	if gitBase == "" || capToken == "" {
 		return
 	}
+
+	// Preserve harmless caller config entries, but never carry ambient Git
+	// config that can expose host credentials or read another config file.
+	preservedConfig := preservedGitConfigEntries(env)
 
 	// Never let host real tokens or interactive/SSH credential hooks remain in
 	// child_env when routing through the scoped loopback gateway.
@@ -50,7 +55,22 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		"GIT_ASKPASS",
 		"SSH_ASKPASS",
 		"GIT_SSH_COMMAND",
+		"GIT_SSH",
+		"GIT_SSH_VARIANT",
+		"GIT_PROXY_COMMAND",
+		"SSH_AUTH_SOCK",
+		"GIT_CONFIG",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_TRACE",
+		"GIT_TRACE_CURL",
+		"GIT_CURL_VERBOSE",
 	)
+	deleteIndexedGitConfigEnvironment(env)
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
+	env["GIT_CONFIG_GLOBAL"] = os.DevNull
 	env["GIT_TERMINAL_PROMPT"] = "0"
 
 	entries := []struct{ key, value string }{
@@ -66,23 +86,65 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		{key: "protocol.ext.allow", value: "never"},
 	}
 
-	baseCount := 0
-	if rawCount := strings.TrimSpace(lookupEnvCaseInsensitive(env, "GIT_CONFIG_COUNT")); rawCount != "" {
-		if parsed, err := strconv.Atoi(rawCount); err == nil && parsed > 0 {
-			baseCount = parsed
-		}
+	for i, item := range append(preservedConfig, entries...) {
+		env[fmt.Sprintf("GIT_CONFIG_KEY_%d", i)] = item.key
+		env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)] = item.value
 	}
-	deleteCaseInsensitiveKeys(env, "GIT_CONFIG_COUNT")
-	for i, item := range entries {
-		idx := baseCount + i
-		env[fmt.Sprintf("GIT_CONFIG_KEY_%d", idx)] = item.key
-		env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", idx)] = item.value
-	}
-	env["GIT_CONFIG_COUNT"] = strconv.Itoa(baseCount + len(entries))
+	env["GIT_CONFIG_COUNT"] = strconv.Itoa(len(preservedConfig) + len(entries))
 
 	if apiBase != "" {
 		env["GITHUB_API_URL"] = apiBase
 		env["GH_TOKEN"] = capToken
+	}
+}
+
+const maxPreservedGitConfigEntries = 1024
+
+func preservedGitConfigEntries(env map[string]string) []struct{ key, value string } {
+	rawCount := strings.TrimSpace(lookupEnvCaseInsensitive(env, "GIT_CONFIG_COUNT"))
+	count, err := strconv.Atoi(rawCount)
+	if err != nil || count < 0 || count > maxPreservedGitConfigEntries {
+		return nil
+	}
+	entries := make([]struct{ key, value string }, 0, count)
+	for index := 0; index < count; index++ {
+		key := strings.TrimSpace(lookupEnvCaseInsensitive(env, fmt.Sprintf("GIT_CONFIG_KEY_%d", index)))
+		if key == "" || sensitiveGitConfigKey(key) {
+			continue
+		}
+		entries = append(entries, struct{ key, value string }{
+			key:   key,
+			value: lookupEnvCaseInsensitive(env, fmt.Sprintf("GIT_CONFIG_VALUE_%d", index)),
+		})
+	}
+	return entries
+}
+
+func sensitiveGitConfigKey(key string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(normalized, "http.") || strings.HasPrefix(normalized, "credential.") || strings.HasPrefix(normalized, "include.") {
+		return true
+	}
+	if strings.HasPrefix(normalized, "remote.") &&
+		(strings.HasSuffix(normalized, ".url") || strings.HasSuffix(normalized, ".pushurl")) {
+		return true
+	}
+	if strings.HasPrefix(normalized, "url.") &&
+		(strings.HasSuffix(normalized, ".insteadof") || strings.HasSuffix(normalized, ".pushinsteadof")) {
+		return true
+	}
+	if normalized == "core.sshcommand" || normalized == "core.gitproxy" {
+		return true
+	}
+	return strings.HasPrefix(normalized, "submodule.") && strings.HasSuffix(normalized, ".url")
+}
+
+func deleteIndexedGitConfigEnvironment(env map[string]string) {
+	for key := range env {
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+			delete(env, key)
+		}
 	}
 }
 
