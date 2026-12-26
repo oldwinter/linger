@@ -58,11 +58,21 @@ func chmodNoFollowOwned(path string, dirMode, fileMode os.FileMode) error {
 }
 
 func checkKitEntryPermissions(info os.FileInfo, expectDir bool) error {
-	if !ownedByCurrentUser(info) {
+	return checkKitEntryPermissionsWithPolicy(info, expectDir, defaultWritePermPolicy())
+}
+
+func checkKitEntryPermissionsWithPolicy(info os.FileInfo, expectDir bool, policy writePermPolicy) error {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("symlinked kit entry is forbidden")
+	}
+	if !ownedByPolicyUser(info, policy) {
 		return errors.New("kit entry is not owned by the current user")
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if !hasSafeWritePermissions(info, policy) {
 		return errors.New("kit entry has unsafe group/world write permissions")
+	}
+	if !expectDir && info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return errors.New("kit entry has unsafe special permission bits")
 	}
 	if !expectDir && !singleLinkRegularFile(info) {
 		return errors.New("kit file must be a single-link regular file")
