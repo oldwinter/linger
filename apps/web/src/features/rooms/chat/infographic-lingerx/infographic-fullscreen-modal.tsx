@@ -34,6 +34,7 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export interface InfographicFullscreenModalProps {
+  readonly canExport: boolean;
   readonly onClose: () => void;
   readonly onCopyPng: () => void;
   readonly onDownloadSvg: () => void;
@@ -52,6 +53,7 @@ function isTopMostModal(dialog: HTMLElement): boolean {
 }
 
 export function InfographicFullscreenModal({
+  canExport,
   onClose,
   onCopyPng,
   onDownloadSvg,
@@ -178,6 +180,7 @@ export function InfographicFullscreenModal({
     const stage = stageRef.current;
     if (!stage) return;
     const onWheel = (event: WheelEvent) => {
+      if (event.deltaY === 0) return;
       event.preventDefault();
       const factor = event.deltaY < 0 ? WHEEL_ZOOM_IN : WHEEL_ZOOM_OUT;
       setZoom((current) => clampZoom(Number((current * factor).toFixed(4))));
@@ -187,7 +190,7 @@ export function InfographicFullscreenModal({
   }, []);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || dragOriginRef.current) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     dragOriginRef.current = {
       panX: pan.x,
@@ -295,6 +298,7 @@ export function InfographicFullscreenModal({
         <button
           aria-label={t(m.downloadSvg)}
           className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-app-border bg-app-surface text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+          disabled={!canExport}
           onClick={onDownloadSvg}
           title={t(m.downloadSvg)}
           type="button"
@@ -305,6 +309,7 @@ export function InfographicFullscreenModal({
         <button
           aria-label={t(pngCopied ? m.copiedPng : m.copyPng)}
           className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-app-border bg-app-surface text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+          disabled={!canExport}
           onClick={onCopyPng}
           title={t(pngCopied ? m.copiedPng : m.copyPng)}
           type="button"
@@ -328,10 +333,11 @@ export function InfographicFullscreenModal({
       {/* Interactive pan/zoom stage */}
       <div
         className={cn(
-          "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-6 select-none",
+          "relative flex min-h-0 flex-1 touch-none items-center justify-center overflow-hidden p-6 select-none",
           dragging ? "cursor-grabbing" : "cursor-grab",
         )}
         data-testid="infographic-fullscreen-stage"
+        onLostPointerCapture={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
