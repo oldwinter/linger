@@ -58,6 +58,16 @@ func TestGitGatewayLeaseGitConfigWorksInsideSeatbelt(t *testing.T) {
 	if !slices.Contains(policy.DeniedPaths, filepath.Join(hostHome, ".gitconfig")) {
 		t.Fatalf("host git config is not denied: %v", policy.DeniedPaths)
 	}
+	for _, systemConfig := range []string{
+		"/etc/gitconfig",
+		"/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+		"/usr/local/etc/gitconfig",
+		"/opt/homebrew/etc/gitconfig",
+	} {
+		if !slices.Contains(policy.DeniedPaths, systemConfig) {
+			t.Fatalf("system git config %q is not denied: %v", systemConfig, policy.DeniedPaths)
+		}
+	}
 	if !slices.Contains(policy.WritablePaths, gitConfigDir) {
 		t.Fatalf("lease config directory is not writable: %v", policy.WritablePaths)
 	}
@@ -79,6 +89,8 @@ printf 'ok\n' > file.txt
 git add file.txt
 git commit -qm initial
 if cat "$HOME/.gitconfig" >/dev/null 2>&1; then exit 10; fi
+if cat /etc/gitconfig >/dev/null 2>&1; then exit 12; fi
+if cat /Library/Developer/CommandLineTools/usr/share/git-core/gitconfig >/dev/null 2>&1; then exit 13; fi
 if printf bad > "$LINGER_GIT_GATEWAY_AUTH_HEADER_FILE" 2>/dev/null; then exit 11; fi
 test "$(git config --global user.name)" = "Sandbox Test"
 `

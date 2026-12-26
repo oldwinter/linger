@@ -1,6 +1,7 @@
 package gitgateway
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 )
@@ -18,9 +19,31 @@ func TestCheckAPIRouteRejectsEncodedDotDotTraversal(t *testing.T) {
 		"/repos/oldwinter/linger/contents/%252e%252e%252fsecrets",
 		"/repos/oldwinter/linger/contents/..%25252Fsecrets",
 		"/repos/oldwinter/linger/contents/..%252525252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252Fsecrets%25",
+		"/repos/oldwinter/linger/contents/..%252F..%252Fsecrets%25ZZ",
+		"/repos/oldwinter/linger/contents/..%25252Fsecrets%25",
 	} {
-		if _, _, err := policy.CheckAPIRoute(http.MethodGet, raw, false); err == nil {
-			t.Fatalf("encoded traversal accepted: %s", raw)
+		_, _, err := policy.CheckAPIRoute(http.MethodGet, raw, false)
+		var policyErr *PolicyError
+		if !errors.As(err, &policyErr) || policyErr.Code != "invalid_api_path" {
+			t.Fatalf("encoded traversal error for %s = %v, want PolicyError invalid_api_path", raw, err)
+		}
+	}
+}
+
+func TestCheckAPIRoutePreservesDoubleEncodedLiteralSegments(t *testing.T) {
+	policy := Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}}.Normalized()
+	for _, tc := range []struct {
+		rawPath string
+		want    string
+	}{
+		{"/repos/oldwinter/linger/contents/100%2520.txt", "/repos/oldwinter/linger/contents/100%2520.txt"},
+		{"/repos/oldwinter/linger/contents/100%2525.txt", "/repos/oldwinter/linger/contents/100%2525.txt"},
+		{"/repos/oldwinter/linger/contents/foo%252Fbar", "/repos/oldwinter/linger/contents/foo%252Fbar"},
+	} {
+		repo, clean, err := policy.CheckAPIRoute(http.MethodGet, tc.rawPath, false)
+		if err != nil || repo != "oldwinter/linger" || clean != tc.want {
+			t.Fatalf("CheckAPIRoute(%q) = %q, %q, %v; want repo oldwinter/linger and clean %q", tc.rawPath, repo, clean, err, tc.want)
 		}
 	}
 }

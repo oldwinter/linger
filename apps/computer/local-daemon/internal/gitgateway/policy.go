@@ -422,6 +422,7 @@ func hasEncodedTraversal(raw string) bool {
 // compare/{base}...{head} route and branch names containing '/'. Traversal is
 // rejected only for actual dot path segments rather than by substring.
 func decodeSafePathSegments(raw string) ([]string, error) {
+	const maxPathDecodePasses = 4
 	trimmed := strings.TrimPrefix(raw, "/")
 	if trimmed == "" {
 		return nil, fmt.Errorf("empty path")
@@ -432,32 +433,73 @@ func decodeSafePathSegments(raw string) ([]string, error) {
 		if segment == "" {
 			continue
 		}
-		decoded, err := url.PathUnescape(segment)
+		wireDecoded, err := url.PathUnescape(segment)
 		if err != nil {
 			return nil, fmt.Errorf("unsafe path segment")
 		}
-		if unsafeDecodedPath(decoded) {
+		if unsafeDecodedPath(wireDecoded) {
 			return nil, fmt.Errorf("unsafe decoded path segment")
 		}
-		cur := decoded
-		for depth := 0; depth < 4 && strings.Contains(cur, "%"); depth++ {
-			next, unescapeErr := url.PathUnescape(cur)
-			if unescapeErr != nil || next == cur {
+		cur := wireDecoded
+		for pass := 0; pass < maxPathDecodePasses; pass++ {
+			next, changed := unescapeValidPercentTokens(cur)
+			if !changed {
 				break
 			}
-			cur = next
-			if unsafeDecodedPath(cur) {
+			if unsafeDecodedPath(next) {
 				return nil, fmt.Errorf("unsafe decoded path segment")
 			}
+			cur = next
 		}
-		if strings.Contains(cur, "%") {
-			if next, unescapeErr := url.PathUnescape(cur); unescapeErr == nil && next != cur {
-				return nil, fmt.Errorf("overly encoded path segment")
-			}
+		if _, stillChanging := unescapeValidPercentTokens(cur); stillChanging {
+			return nil, fmt.Errorf("overly encoded path segment")
 		}
-		parts = append(parts, cur)
+		parts = append(parts, wireDecoded)
 	}
 	return parts, nil
+}
+
+// unescapeValidPercentTokens decodes complete %HH sequences and leaves stray
+// or malformed '%' bytes untouched so they remain literal characters.
+func unescapeValidPercentTokens(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' || i+2 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		hi, okHi := hexValue(s[i+1])
+		lo, okLo := hexValue(s[i+2])
+		if !okHi || !okLo {
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteByte(hi<<4 | lo)
+		changed = true
+		i += 2
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func unsafeDecodedPath(decoded string) bool {

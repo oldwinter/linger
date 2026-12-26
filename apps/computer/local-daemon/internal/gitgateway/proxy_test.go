@@ -475,6 +475,71 @@ func TestProxyPreservesEscapedSpaceAndUTF8Path(t *testing.T) {
 	}
 }
 
+func TestProxyPreservesDoubleEncodedLiteralFilenames(t *testing.T) {
+	var escapedPath, decodedPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		escapedPath = r.URL.EscapedPath()
+		decodedPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	proxy, err := NewProxy(ProxyOptions{
+		Policy:             Policy{Enabled: true, AllowedRepos: []string{"oldwinter/linger"}},
+		Tokens:             NewStaticPATSource("fixture-token"),
+		Transport:          upstream.Client().Transport,
+		APIUpstreamBaseURL: upstream.URL + "/api",
+		GitUpstreamBaseURL: upstream.URL + "/git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "double-encoded-filename-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	for _, tc := range []struct {
+		suffix      string
+		wantEscaped string
+		wantPath    string
+	}{
+		{
+			suffix:      "/repos/oldwinter/linger/contents/100%2520.txt",
+			wantEscaped: "/api/repos/oldwinter/linger/contents/100%2520.txt",
+			wantPath:    "/api/repos/oldwinter/linger/contents/100%20.txt",
+		},
+		{
+			suffix:      "/repos/oldwinter/linger/contents/100%2525.txt",
+			wantEscaped: "/api/repos/oldwinter/linger/contents/100%2525.txt",
+			wantPath:    "/api/repos/oldwinter/linger/contents/100%25.txt",
+		},
+		{
+			suffix:      "/repos/oldwinter/linger/contents/foo%252Fbar",
+			wantEscaped: "/api/repos/oldwinter/linger/contents/foo%252Fbar",
+			wantPath:    "/api/repos/oldwinter/linger/contents/foo%2Fbar",
+		},
+	} {
+		escapedPath, decodedPath = "", ""
+		req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+tc.suffix, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", tc.suffix, resp.StatusCode)
+		}
+		if escapedPath != tc.wantEscaped || decodedPath != tc.wantPath {
+			t.Fatalf("%s upstream escaped=%q path=%q; want escaped=%q path=%q", tc.suffix, escapedPath, decodedPath, tc.wantEscaped, tc.wantPath)
+		}
+	}
+}
+
 func TestProxyRejectsExistingLeaseWhenAirgapEnabled(t *testing.T) {
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -560,6 +625,9 @@ func TestProxyRejectsEncodedDotDotTraversalEndToEnd(t *testing.T) {
 		"/repos/oldwinter/linger/contents/%252e%252e%252fsecrets",
 		"/repos/oldwinter/linger/contents/..%25252Fsecrets",
 		"/repos/oldwinter/linger/contents/..%252525252Fsecrets",
+		"/repos/oldwinter/linger/contents/..%252Fsecrets%25",
+		"/repos/oldwinter/linger/contents/..%252F..%252Fsecrets%25ZZ",
+		"/repos/oldwinter/linger/contents/..%25252Fsecrets%25",
 	} {
 		req, err := http.NewRequest(http.MethodGet, lease.APIBaseURL+suffix, nil)
 		if err != nil {

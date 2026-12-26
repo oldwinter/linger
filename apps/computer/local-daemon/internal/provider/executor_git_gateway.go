@@ -318,5 +318,17 @@ func gatewayHostGitConfigPaths(hostHome string, env map[string]string) []string 
 			paths = append(paths, filepath.Join(cleaned, "git", "config"))
 		}
 	}
+	// System Git config files can carry credential helpers or include
+	// directives from outside the operation's isolated lease config.
+	if runtime.GOOS != "windows" {
+		paths = append(paths, "/etc/gitconfig")
+	}
+	if runtime.GOOS == "darwin" {
+		paths = append(paths,
+			"/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+			"/usr/local/etc/gitconfig",
+			"/opt/homebrew/etc/gitconfig",
+		)
+	}
 	return paths
 }
