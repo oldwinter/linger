@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -87,6 +88,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 		sockPath := filepath.Join(parentPath, "s")
 		realSockInRealDir := filepath.Join(realDir, "s")
 
+		sockModeOK := sockPerm&0o022 == 0
 		if parentKind == "dir" || parentKind == "symlink_to_dir" {
 			switch targetKind {
 			case "socket":
@@ -97,6 +99,11 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 				listeners = append(listeners, ln)
 				if err := os.Chmod(realSockInRealDir, sockPerm); err != nil {
 					t.Fatalf("Chmod socket: %v", err)
+				}
+				if info, statErr := os.Lstat(realSockInRealDir); statErr == nil {
+					if st, ok := info.Sys().(*syscall.Stat_t); ok {
+						sockModeOK = isSafeUnixSocketMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), isLinuxUserPrivateGroup)
+					}
 				}
 			case "symlink_to_socket":
 				auxSock := filepath.Join(base, "a")
@@ -143,7 +150,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 			dirPerm&0o077 == 0 &&
 			canTraverse &&
 			targetKind == "socket" &&
-			sockPerm&0o022 == 0
+			sockModeOK
 
 		if (err == nil) != wantOK {
 			t.Fatalf("validateUnixSocket(parent=%s %04o, target=%s %04o) err=%v, wantOK=%v",
@@ -178,6 +185,11 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 			}
 			gotErr := validateUnixSocket(sockPath)
 			wantOK := sockMode&0o022 == 0
+			if info, statErr := os.Lstat(sockPath); statErr == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok {
+					wantOK = isSafeUnixSocketMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), isLinuxUserPrivateGroup)
+				}
+			}
 			if (gotErr == nil) != wantOK {
 				t.Fatalf("0700 dir + %04o socket: err=%v, wantOK=%v", sockMode, gotErr, wantOK)
 			}

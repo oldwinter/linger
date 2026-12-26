@@ -128,22 +128,25 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 	}
 
 	// Prefer extracting the PowerShell installer from the SHA-256-verified app
-	// archive (matching Unix ScriptStager) when the archive embeds one; fall
-	// back to the deployment's HTTPS-enforced /install/linger-computer.ps1
-	// endpoint when upgrading from releases that ship the script separately.
+	// archive (matching Unix ScriptStager) when the archive embeds one. Only
+	// fall back to /install/linger-computer.ps1 when the complete tar.gz parsed
+	// cleanly with errArchiveEntryNotFound AND request.InstallerSHA256 pins the
+	// expected script digest. Any corrupt/truncated archive, I/O error, or
+	// unpinned fallback fails closed at the verify stage.
 	script := filepath.Join(directory, windowsInstallerName)
 	var content []byte
 	if embedded, extractErr := extractArchiveEntry(appArchivePath, windowsInstallerEntry, maxInstallerLen); extractErr == nil {
-		if request.InstallerSHA256 != "" && sha256Hex(embedded) != request.InstallerSHA256 {
+		if request.InstallerSHA256 != "" && subtle.ConstantTimeCompare([]byte(sha256Hex(embedded)), []byte(request.InstallerSHA256)) != 1 {
 			return nil, &StageError{Stage: "verify", Err: errors.New("embedded installer sha256 does not match target_release")}
 		}
 		if err := writeExclusivePrivateFile(script, embedded); err != nil {
 			return nil, &StageError{Stage: "install", Err: err}
 		}
 		content = embedded
-	} else if errors.Is(extractErr, errArchiveEntryInvalid) {
-		return nil, &StageError{Stage: "verify", Err: extractErr}
-	} else {
+	} else if errors.Is(extractErr, errArchiveEntryNotFound) {
+		if !digestPattern.MatchString(request.InstallerSHA256) {
+			return nil, &StageError{Stage: "verify", Err: errors.New("windows installer network fallback requires a pinned installer sha256")}
+		}
 		if err := download(ctx, s.client(), request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, request.InstallerSHA256); err != nil {
 			return nil, err
 		}
@@ -152,6 +155,8 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 		if readErr != nil {
 			return nil, &StageError{Stage: "verify", Err: readErr}
 		}
+	} else {
+		return nil, &StageError{Stage: "verify", Err: extractErr}
 	}
 
 	if len(content) == 0 || bytes.IndexByte(content, 0) >= 0 || !utf8.Valid(content) {

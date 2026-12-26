@@ -192,6 +192,14 @@ func extractArchiveEntryBounded(archive, targetEntry string, maxLen int64) ([]by
 		}
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
+			// Drain the remainder of the gzip stream so truncated or corrupted
+			// gzip trailers fail closed instead of returning errArchiveEntryNotFound.
+			if _, drainErr := io.Copy(io.Discard, bounded); drainErr != nil {
+				return nil, drainErr
+			}
+			if closeErr := compressed.Close(); closeErr != nil {
+				return nil, closeErr
+			}
 			return nil, fmt.Errorf("%w: app archive has no %s", errArchiveEntryNotFound, targetEntry)
 		}
 		if err != nil {

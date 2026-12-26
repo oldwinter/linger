@@ -276,8 +276,14 @@ func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testi
 			mode := rapid.IntRange(0, 4).Draw(rt, "mode")
 			switch mode {
 			case 0, 1, 2:
-				// Separate downloaded installer path (app archive is plain bytes without embedded ps1).
-				appBytes := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "app_bytes")
+				// Separate downloaded installer path (valid app tar.gz without embedded ps1).
+				appPayload := rapid.StringMatching(`^[A-Za-z0-9]{1,32}$`).Draw(rt, "app_payload")
+				appBytes, tarErr := propBuildTarGz([]archiveEntry{
+					{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: appPayload},
+				})
+				if tarErr != nil {
+					rt.Fatalf("build valid app tar.gz: %v", tarErr)
+				}
 				appSHA := sha256Hex(appBytes)
 				appPath := "/install/files/app-" + target + "-" + appSHA + ".tar.gz"
 				req := StageRequest{
@@ -292,14 +298,15 @@ func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testi
 				wantOK := false
 				switch mode {
 				case 0:
-					// Valid UTF-8 script with matching metadata and optional pinned digest.
+					// Valid UTF-8 script with matching metadata succeeds only when InstallerSHA256 is pinned.
 					prefix := rapid.StringMatching(`^[A-Za-z0-9 #_\-\n]{0,32}$`).Draw(rt, "prefix")
 					suffix := rapid.StringMatching(`^[A-Za-z0-9 #_\-\n]{0,32}$`).Draw(rt, "suffix")
 					scriptBytes = propRenderWindowsInstaller(target, req.App, req.Deps, prefix, suffix)
-					if rapid.Bool().Draw(rt, "pin_digest") {
+					pinDigest := rapid.Bool().Draw(rt, "pin_digest")
+					if pinDigest {
 						req.InstallerSHA256 = sha256Hex(scriptBytes)
 					}
-					wantOK = true
+					wantOK = pinDigest
 				case 1:
 					// Valid script but mismatched InstallerSHA256.
 					scriptBytes = propRenderWindowsInstaller(target, req.App, req.Deps, "", "")

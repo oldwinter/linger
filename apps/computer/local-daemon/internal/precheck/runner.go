@@ -266,7 +266,11 @@ func executeClause(
 	}
 	defer closeRead()
 
-	cmd := exec.Command(clause.Program, clause.Args...)
+	cmdArgs := clause.Args
+	if clause.Program == "git" {
+		cmdArgs = hardenGitArgs(clause.Args)
+	}
+	cmd := exec.Command(clause.Program, cmdArgs...)
 	cmd.Dir = workDir
 	cmd.Env = procEnv
 	cmd.Stdin = nil
@@ -637,6 +641,12 @@ func buildProcessEnv(hostVars []string, teamHubCLIBin string) []string {
 		kept["PATH"] = normalizedPath
 	}
 	kept["GIT_TERMINAL_PROMPT"] = "0"
+	kept["GIT_OPTIONAL_LOCKS"] = "0"
+	kept["GIT_PAGER"] = "cat"
+	kept["GIT_ASKPASS"] = ""
+	kept["GCM_INTERACTIVE"] = "never"
+	kept["GIT_CONFIG_NOSYSTEM"] = "1"
+	kept["GIT_CONFIG_GLOBAL"] = os.DevNull
 
 	keys := make([]string, 0, len(kept))
 	for k := range kept {

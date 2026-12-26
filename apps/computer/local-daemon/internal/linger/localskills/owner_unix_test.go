@@ -100,6 +100,22 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 	})
 
 	t.Run("refuses group or world writable regular file via fstat", func(t *testing.T) {
+		worldWritable := filepath.Join(dir, "world-writable.md")
+		if err := os.WriteFile(worldWritable, []byte("unsafe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(worldWritable, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		file, _, err := openSkillFile(worldWritable, uid)
+		if err == nil {
+			_ = file.Close()
+			t.Fatal("openSkillFile accepted a world-writable file")
+		}
+		if typed := asCatalogError(err); typed == nil || typed.Code != "LOCAL_SKILL_PERMISSIONS_UNSAFE" {
+			t.Fatalf("expected LOCAL_SKILL_PERMISSIONS_UNSAFE for world-writable file, got %v", err)
+		}
+
 		writable := filepath.Join(dir, "writable.md")
 		if err := os.WriteFile(writable, []byte("unsafe\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -107,10 +123,26 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 		if err := os.Chmod(writable, 0o664); err != nil {
 			t.Fatal(err)
 		}
-		file, _, err := openSkillFile(writable, uid)
+		info, statErr := os.Lstat(writable)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatal("expected *syscall.Stat_t")
+		}
+		wantUPGAllowed := isSafeSkillStatMode(info.Mode(), st.Uid, st.Gid, uint32(os.Getuid()), uint32(os.Getgid()), isLinuxUserPrivateGroup)
+		file, _, err = openSkillFile(writable, uid)
+		if wantUPGAllowed {
+			if err != nil {
+				t.Fatalf("openSkillFile rejected Linux UPG 0664 file: %v", err)
+			}
+			_ = file.Close()
+			return
+		}
 		if err == nil {
 			_ = file.Close()
-			t.Fatal("openSkillFile accepted a group-writable file")
+			t.Fatal("openSkillFile accepted a non-UPG group-writable file")
 		}
 		if typed := asCatalogError(err); typed == nil || typed.Code != "LOCAL_SKILL_PERMISSIONS_UNSAFE" {
 			t.Fatalf("expected LOCAL_SKILL_PERMISSIONS_UNSAFE, got %v", err)

@@ -474,6 +474,16 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 		out.maskedCount = totalMasked
 	}
+	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
+		if field, opaque := findOpaqueMultimodalField(doc, proto); opaque {
+			return reject(
+				http.StatusForbidden,
+				"PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL",
+				"Opaque multimodal payloads cannot be statically audited while Privacy Airlock is in Strict mode.",
+				"opaque_multimodal:"+field,
+			)
+		}
+	}
 	if out.action != ActionBlock {
 		// Always re-serialize canonical JSON from the inspected document tree so
 		// uninspected raw bytes (such as shadowed duplicate keys) can never reach upstream.
@@ -1163,6 +1173,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 				collectPromptAllStrings(metaVal, 0, &slots, nil)
 			}
 		}
+		collectContentMultimodalSlots(m, walkContent, &slots)
 		collectExtraContentObjectSlots(m, &slots)
 	}
 
@@ -1232,6 +1243,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
 			}
 		}
 	}
+	collectTopLevelMCPToolSlots(doc, &slots)
 	collectExtraTopLevelSlots(doc, handledTopLevel, &slots)
 	return slots
 }

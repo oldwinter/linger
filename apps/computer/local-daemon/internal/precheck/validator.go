@@ -404,6 +404,9 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if arg == "--ext-diff" || arg == "--textconv" {
+				return fmt.Errorf("git flag %q is forbidden in read-only prechecks", arg)
+			}
 			if reason := permission.CheckBannedReadOnlyGitSubcommandFlag(inv.Subcommand, arg); reason != "" {
 				return errors.New(reason)
 			}

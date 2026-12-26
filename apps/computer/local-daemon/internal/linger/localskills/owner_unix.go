@@ -18,23 +18,15 @@ type skillDir struct {
 	file *os.File
 }
 
-func fileOwnerUID(info fs.FileInfo) (int, bool) {
+func assertSafeStat(info fs.FileInfo, currentUID int) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, false
-	}
-	return int(stat.Uid), true
-}
-
-func assertSafeStat(info fs.FileInfo, currentUID int) error {
-	uid, available := fileOwnerUID(info)
-	if !available {
 		return &catalogError{Code: "LOCAL_SKILL_OWNER_UNSAFE", Message: "Local Skill is not owned by the current user"}
 	}
-	if currentUID >= 0 && uid != currentUID {
+	if currentUID >= 0 && int(stat.Uid) != currentUID {
 		return &catalogError{Code: "LOCAL_SKILL_OWNER_UNSAFE", Message: "Local Skill is not owned by the current user"}
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if !isSafeSkillStatMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid()), isLinuxUserPrivateGroup) {
 		return &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill is writable by another user"}
 	}
 	return nil
