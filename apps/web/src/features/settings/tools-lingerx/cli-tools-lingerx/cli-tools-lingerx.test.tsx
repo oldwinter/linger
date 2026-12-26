@@ -2022,6 +2022,75 @@ describe("ToolCliToolsPanel (Item 610 Shared CLI Tools)", () => {
     expect(await screen.findByTestId("cli-tool-cancel-opencli")).toBeVisible();
   });
 
+  it("keeps the new drawer and cursor when a previous cancellation settles", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const runtime = createTestTeamHubRuntime();
+    installDefaultHerdrOffline(runtime);
+    runtime.server.on("GET", CLI_TOOLS_STATUS_PATH, () =>
+      makeStatusSnapshot({
+        tools: makeCurated18Tools({
+          linear: { active_job_id: "first" },
+          opencli: { active_job_id: "second" },
+        }),
+      }),
+    );
+    const job = (id: string) => ({
+      job_id: id,
+      tool_id: id === "first" ? "linear" : "opencli",
+      action: "install",
+      installer: "npm",
+      status: "running",
+      command_preview: "npm install -g example",
+      started_at: "2026-12-25T10:00:00Z",
+    });
+    const cursors: string[] = [];
+    runtime.server.on("GET", CLI_TOOLS_JOB_DETAIL_PATH, ({ params, query }) => {
+      if (params.jobId === "first") {
+        return { ...job("first"), log_lines: ["starting"], next_cursor: 1 };
+      }
+      cursors.push(query.get("cursor") ?? "");
+      return cursors.length === 1
+        ? { ...job("second"), log_lines: ["one", "two"], next_cursor: 2 }
+        : {
+            ...job("second"),
+            log_lines: ["three"],
+            next_cursor: 3,
+            status: "succeeded",
+          };
+    });
+    let finishCancel!: (job: unknown) => void;
+    const pending = new Promise((resolve) => {
+      finishCancel = resolve;
+    });
+    runtime.server.on("POST", CLI_TOOLS_JOB_CANCEL_PATH, () => pending);
+
+    renderCliToolsPanel({ runtime });
+    fireEvent.click(await screen.findByTestId("cli-tool-view-log-linear"));
+    await screen.findByText("starting");
+    fireEvent.click(screen.getByTestId("cli-tools-log-cancel"));
+    fireEvent.click(screen.getByTestId("cli-tools-log-close"));
+    fireEvent.click(screen.getByTestId("cli-tool-view-log-opencli"));
+    const output = screen.getByTestId("cli-tools-log-output");
+    await waitFor(() => expect(output.textContent).toBe("one\ntwo"));
+    await act(async () => {
+      finishCancel({
+        ...job("first"),
+        status: "cancelled",
+        log_lines: ["cancelled"],
+        next_cursor: 99,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("cli-tool-cancel-linear")).toBeNull(),
+    );
+    expect(output.textContent).toBe("one\ntwo");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CLI_TOOL_JOB_POLL_INTERVAL_MS);
+    });
+    expect(cursors).toEqual(["0", "2"]);
+    await waitFor(() => expect(output.textContent).toBe("one\ntwo\nthree"));
+  });
+
   it("P3 handleViewLog: opens new server active_job_id instead of reusing a stale completed activeJob", async () => {
     const runtime = createTestTeamHubRuntime();
     installDefaultHerdrOffline(runtime);
