@@ -175,9 +175,10 @@ type ExecuteInput struct {
 }
 
 type Error struct {
-	Code      string
-	Message   string
-	Retryable bool
+	Code       string
+	Message    string
+	Retryable  bool
+	RetryAfter time.Duration
 	// Issues name the exact request field at fault, such as a pinned tool
 	// version Composio no longer serves.
 	Issues []Issue
@@ -830,6 +831,12 @@ func (s *Service) executeWithAttribution(
 	if err != nil {
 		return Result{}, mapToolError(err, "execute")
 	}
+	preGuardTarget := connectorGuardTarget(connection.AppKey, input.ToolSlug, input.Arguments)
+	if s.outboundGuard != nil && preGuardTarget != "" {
+		if check := s.outboundGuard.Peek(routeTenantID(ctx), preGuardTarget); !check.Allowed {
+			return Result{}, outboundCircuitOpenError(check)
+		}
+	}
 	if err := s.checkConnectionActive(ctx, connection); err != nil {
 		return Result{}, err
 	}
@@ -923,14 +930,12 @@ func (s *Service) executeWithAttribution(
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	guardTarget := "connector:" + strings.ToLower(strings.TrimSpace(connection.AppKey))
-	if s.outboundGuard != nil {
-		if check := s.outboundGuard.CheckAndConsume(routeTenantID(ctx), guardTarget); !check.Allowed {
-			return Result{}, &Error{
-				Code:      "outbound_circuit_open",
-				Message:   check.Message,
-				Retryable: false,
-			}
+	guardTarget := connectorGuardTargetForTier(connection.AppKey, input.ToolSlug, tier)
+	var guardCheck outboundguard.CheckResult
+	if s.outboundGuard != nil && guardTarget != "" {
+		guardCheck = s.outboundGuard.CheckAndConsume(routeTenantID(ctx), guardTarget)
+		if !guardCheck.Allowed {
+			return Result{}, outboundCircuitOpenError(guardCheck)
 		}
 	}
 	var execution composio.ToolExecution
@@ -941,6 +946,9 @@ func (s *Service) executeWithAttribution(
 		)
 	} else {
 		if s.provider == nil {
+			if s.outboundGuard != nil && guardCheck.HalfOpenProbe {
+				s.outboundGuard.ReleaseProbe(routeTenantID(ctx), guardTarget, guardCheck.Epoch)
+			}
 			return Result{}, unavailableError(nil)
 		}
 		execution, err = s.provider.ExecuteTool(
@@ -948,8 +956,8 @@ func (s *Service) executeWithAttribution(
 			input.ToolSlug, input.ToolVersion, input.Arguments,
 		)
 	}
-	if s.outboundGuard != nil {
-		s.recordConnectorOutboundStatus(routeTenantID(ctx), guardTarget, err)
+	if s.outboundGuard != nil && guardTarget != "" {
+		s.recordConnectorOutboundStatus(routeTenantID(ctx), guardTarget, guardCheck, execution, err)
 	}
 	// A native tool refuses malformed arguments, or a connection whose
 	// authorization no longer works, before it calls its provider.
@@ -1260,7 +1268,13 @@ func mapToolError(err error, operation string) *Error {
 	_ = errors.As(err, &providerErr)
 	var rateLimit *composio.RateLimitError
 	if errors.As(err, &rateLimit) {
-		return &Error{Code: "provider_rate_limited", Message: "The connected app provider rate limited this request", Retryable: true, cause: err}
+		return &Error{
+			Code:       "provider_rate_limited",
+			Message:    "The connected app provider rate limited this request",
+			Retryable:  true,
+			RetryAfter: rateLimit.RetryAfter,
+			cause:      err,
+		}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}

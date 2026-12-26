@@ -22,6 +22,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 )
 
 // Gmail web drops base64 images inside HTML, so images travel as inline
@@ -270,6 +271,13 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	defer func() {
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err), "provider_error", providerError)
 	}()
+	guardTarget := outboundguard.ConnectorTarget(connection.AppKey, outboundguard.OperationWrite)
+	if s.outboundGuard != nil && guardTarget != "" {
+		if check := s.outboundGuard.Peek(tenantID, guardTarget); !check.Allowed {
+			err = outboundCircuitOpenError(check)
+			return composio.GmailDraft{}, err
+		}
+	}
 	if err = s.checkConnectionActive(ctx, connection); err != nil {
 		return composio.GmailDraft{}, err
 	}
