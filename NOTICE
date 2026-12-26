@@ -202,25 +202,19 @@ README demo materials
         electron/rearview.ts, server-go/internal/rearview/: closed-vocabulary
         waypoint classification, honest monotonic downgrade receipts, two-column
         public/private ledger isolation, and zero-upload trail snapshot design;
-<<<<<<< HEAD
-        and collapsed activity group summary patterns: SHA-256 segment keying,
-        bounded tail-first async summary queue, per-key cooldown, provider
-        circuit breaker, anti-generic summary cleaning, and 40ms client batching)
-=======
-        in-chat infographic interaction spec and PM-009 pitfalls)
->>>>>>> oldwinter/main
+        in-chat infographic interaction spec and PM-009 pitfalls; and collapsed
+        activity group summary patterns: SHA-256 segment keying, bounded
+        tail-first async summary queue, per-key cooldown, provider circuit
+        breaker, anti-generic summary cleaning, and 40ms client batching)
     Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
     per-turn change summaries, and conversation stability invariants), desktop
     floating Watch PiP stack, server-go/internal/gallery +
     postmortem/020-gallery-masonry-layout.md patterns, Rearview trail ledger,
-<<<<<<< HEAD
-    and server-go/internal/toolgroupsummary/toolgroupsummary.go + desktop
-    batching patterns.
-=======
-    and in-chat infographic interaction specification (zoom/pan, fullscreen
-    preview, theme detection, streaming debounce, and SVG/PNG export).
->>>>>>> oldwinter/main
+    in-chat infographic interaction specification (zoom/pan, fullscreen preview,
+    theme detection, streaming debounce, and SVG/PNG export), and
+    server-go/internal/toolgroupsummary/toolgroupsummary.go + desktop batching
+    patterns.
     Adapted / inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
