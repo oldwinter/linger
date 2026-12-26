@@ -3,13 +3,11 @@ package atlasvideos
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -130,9 +128,11 @@ type StatusResponse struct {
 }
 
 type flightCall struct {
-	done chan struct{}
-	path string
-	err  error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	path    string
+	err     error
 }
 
 type flightGroup struct {
@@ -140,27 +140,8 @@ type flightGroup struct {
 	calls map[string]*flightCall
 }
 
-func (g *flightGroup) Do(key string, fn func() (string, error)) (string, error) {
-	g.mu.Lock()
-	if g.calls == nil {
-		g.calls = make(map[string]*flightCall)
-	}
-	if existing, ok := g.calls[key]; ok {
-		g.mu.Unlock()
-		<-existing.done
-		return existing.path, existing.err
-	}
-	call := &flightCall{done: make(chan struct{})}
-	g.calls[key] = call
-	g.mu.Unlock()
-
-	call.path, call.err = fn()
-	close(call.done)
-
-	g.mu.Lock()
-	delete(g.calls, key)
-	g.mu.Unlock()
-	return call.path, call.err
+func (g *flightGroup) Do(ctx context.Context, key string, fn func(downloadCtx context.Context) (string, error)) (string, error) {
+	return g.doContext(ctx, key, fn)
 }
 
 type downloadError struct {
@@ -196,12 +177,15 @@ type Gateway struct {
 
 	flights flightGroup
 
-	mu             sync.Mutex
-	closed         bool
-	listener       net.Listener
-	server         *http.Server
-	serverBaseURL  string
-	descriptorPath string
+	mu              sync.Mutex
+	closed          bool
+	listener        net.Listener
+	server          *http.Server
+	serverBaseURL   string
+	descriptorPath  string
+	activeDownloads map[uint64]context.CancelFunc
+	nextDownloadID  uint64
+	activeTmpPaths  map[string]struct{}
 }
 
 // NewGateway constructs an Evolution Atlas release video loopback gateway.
@@ -224,6 +208,7 @@ func NewGateway(opts GatewayOptions) (*Gateway, error) {
 	} else if err := manifest.Validate(); err != nil {
 		return nil, err
 	}
+	manifest = cloneManifest(manifest)
 
 	token := strings.TrimSpace(opts.BearerToken)
 	if token == "" {
@@ -266,7 +251,7 @@ func NewGateway(opts GatewayOptions) (*Gateway, error) {
 			slog.Warn("atlas_videos.invalid_base_url", "error", err)
 		} else {
 			parsedBase = parsed
-			baseHost = strings.ToLower(parsed.Hostname())
+			baseHost = netaddr.NormalizeHost(parsed.Hostname())
 			allowLoopback = isLoopback
 		}
 	}
@@ -317,7 +302,7 @@ func NewGateway(opts GatewayOptions) (*Gateway, error) {
 	}
 
 	if opts.HTTPClient != nil {
-		gw.httpClient = opts.HTTPClient
+		gw.httpClient = gw.wrapInjectedHTTPClient(opts.HTTPClient)
 	} else {
 		gw.httpClient = gw.buildUpstreamHTTPClient()
 		gw.ownHTTPClient = true
@@ -401,6 +386,9 @@ func (g *Gateway) SetAirGapped(enabled bool) {
 		return
 	}
 	g.runtimeAirGap.Store(enabled)
+	if enabled {
+		g.cancelActiveDownloads()
+	}
 	if g.faviconHandler != nil {
 		g.faviconHandler.SetAirGapped(enabled)
 	}
@@ -444,6 +432,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 	g.serverBaseURL = ""
 	g.descriptorPath = ""
 	g.mu.Unlock()
+	g.cancelActiveDownloads()
 
 	var errs []error
 	if srv != nil {
@@ -566,19 +555,14 @@ func (g *Gateway) handleCacheDelete(w http.ResponseWriter, r *http.Request) {
 	var freedBytes int64
 	for _, entry := range targets {
 		for _, key := range []string{entry.VideoKey, entry.PosterKey} {
-			cachePath, err := g.cacheFilePath(entry.Version, key)
-			if err != nil {
-				continue
-			}
-			info, statErr := os.Lstat(cachePath)
-			if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				continue
-			}
-			if rmErr := os.Remove(cachePath); rmErr == nil {
+			if size, removed := g.removeCachedFileSafely(entry.Version, key); removed {
 				removedFiles++
-				freedBytes += info.Size()
+				freedBytes += size
 			}
 		}
+	}
+	if versionParam == "" {
+		g.sweepOrphanedTempFiles()
 	}
 
 	status := g.buildStatus()
@@ -612,17 +596,19 @@ func (g *Gateway) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var objectKey, expectedSHA, contentType, activityKind string
-	var maxBytes int64
+	var expectedSize, maxBytes int64
 	switch kind {
 	case AssetVideo:
 		objectKey = entry.VideoKey
 		expectedSHA = entry.SHA256
+		expectedSize = entry.SizeBytes
 		contentType = "video/mp4"
 		activityKind = "video"
 		maxBytes = g.maxVideoBytes
 	case AssetPoster:
 		objectKey = entry.PosterKey
 		expectedSHA = entry.PosterSHA256
+		expectedSize = entry.PosterSizeBytes
 		contentType = "image/webp"
 		activityKind = "image"
 		maxBytes = g.maxPosterBytes
@@ -638,7 +624,7 @@ func (g *Gateway) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fast path: local disk cache hit (0 outbound bytes, works in Air-Gapped Mode).
-	if g.serveCachedFile(w, r, cachePath, contentType, "hit") {
+	if g.serveCachedFile(w, r, entry.Version, objectKey, contentType, "hit") {
 		return
 	}
 
@@ -659,14 +645,17 @@ func (g *Gateway) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	flightKey := entry.Version + "/" + string(kind)
-	cachedFile, dlErr := g.flights.Do(flightKey, func() (string, error) {
+	_, dlErr := g.flights.Do(r.Context(), flightKey, func(downloadCtx context.Context) (string, error) {
 		// Re-check disk inside singleflight in case a sibling just finished.
 		if _, exists := g.cachedFileSize(entry.Version, objectKey); exists {
 			return cachePath, nil
 		}
-		return g.downloadAndCache(entry, objectKey, cachePath, expectedSHA, activityKind, maxBytes)
+		return g.downloadAndCache(downloadCtx, entry, kind, objectKey, cachePath, expectedSize, expectedSHA, activityKind, maxBytes)
 	})
 	if dlErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		var de *downloadError
 		if errors.As(dlErr, &de) {
 			writeJSONError(w, de.status, de.code, de.message)
@@ -676,39 +665,29 @@ func (g *Gateway) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !g.serveCachedFile(w, r, cachedFile, contentType, "miss") {
+	if !g.serveCachedFile(w, r, entry.Version, objectKey, contentType, "miss") {
 		writeJSONError(w, http.StatusInternalServerError, CodeUpstreamFailed, "Cached release media could not be opened.")
 	}
 }
 
-func (g *Gateway) serveCachedFile(w http.ResponseWriter, r *http.Request, cachePath, contentType, cacheState string) bool {
-	info, err := os.Lstat(cachePath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
-		return false
-	}
-	file, err := os.Open(cachePath)
-	if err != nil {
+func (g *Gateway) serveCachedFile(w http.ResponseWriter, r *http.Request, version, objectKey, contentType, cacheState string) bool {
+	file, stat, ok := g.openValidatedCachedFile(version, objectKey)
+	if !ok {
 		return false
 	}
 	defer func() { _ = file.Close() }()
 
-	stat, err := file.Stat()
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() <= 0 {
-		return false
-	}
-
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Atlas-Video-Cache", cacheState)
-	http.ServeContent(w, r, filepath.Base(cachePath), stat.ModTime(), file)
+	serveValidatedContent(w, r, path.Base(objectKey), stat.ModTime(), stat.Size(), file, contentType, cacheState)
 	return true
 }
 
 func (g *Gateway) downloadAndCache(
+	parentCtx context.Context,
 	entry ReleaseAsset,
+	kind AssetKind,
 	objectKey string,
 	finalPath string,
+	expectedSize int64,
 	expectedSHA string,
 	activityKind string,
 	maxBytes int64,
@@ -730,8 +709,8 @@ func (g *Gateway) downloadAndCache(
 	}
 
 	targetURL := joinBaseURL(g.baseURL, objectKey)
-	ctx, cancel := context.WithTimeout(context.Background(), g.downloadTimeout)
-	defer cancel()
+	ctx, releaseCtx := g.newDownloadContext(parentCtx)
+	defer releaseCtx()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -745,7 +724,7 @@ func (g *Gateway) downloadAndCache(
 
 	resp, err := g.httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, airgap.ErrBlocked) {
+		if errors.Is(err, airgap.ErrBlocked) || g.IsAirGapped() {
 			g.recorder.RecordAtlasVideoBlocked(g.baseURLHost, activityKind, networkactivity.ReasonBlockedByAirgap)
 			return "", &downloadError{
 				status:  http.StatusForbidden,
@@ -759,6 +738,14 @@ func (g *Gateway) downloadAndCache(
 				status:  http.StatusForbidden,
 				code:    CodeSSRFBlocked,
 				message: "Upstream media host was blocked by SSRF policy.",
+			}
+		}
+		if errors.Is(err, errAtlasRedirectLimitExceeded) {
+			g.recorder.RecordAtlasVideoBlocked(g.baseURLHost, activityKind, "redirect_limit_exceeded")
+			return "", &downloadError{
+				status:  http.StatusBadGateway,
+				code:    CodeRedirectLimitExceeded,
+				message: "Upstream media host exceeded the maximum allowed redirects.",
 			}
 		}
 		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, 0, "failed")
@@ -792,90 +779,44 @@ func (g *Gateway) downloadAndCache(
 			message: "Upstream release media exceeds maximum allowed size.",
 		}
 	}
-
-	if err := ensureSafeDir(g.cacheDirectory); err != nil {
-		return "", err
-	}
-	versionDir := filepath.Dir(finalPath)
-	if err := ensureSafeDir(versionDir); err != nil {
-		return "", err
-	}
-	tmpDir := filepath.Join(g.cacheDirectory, tempSubdirName)
-	if err := ensureSafeDir(tmpDir); err != nil {
-		return "", err
-	}
-
-	tmpFile, err := os.CreateTemp(tmpDir, entry.Version+"-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-
-	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, maxBytes+1)
-	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
-	if copyErr != nil {
-		cleanupTmp()
-		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "failed")
+	if expectedSize > 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedSize {
+		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, 0, "failed")
 		return "", &downloadError{
 			status:  http.StatusBadGateway,
-			code:    CodeUpstreamFailed,
-			message: "Interrupted while downloading release media.",
+			code:    CodeIntegrityMismatch,
+			message: "Upstream release media size does not match manifest.",
 		}
 	}
-	if written <= 0 {
-		cleanupTmp()
+	if err := validateUpstreamContentType(resp.Header.Get("Content-Type"), kind); err != nil {
 		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, 0, "failed")
 		return "", &downloadError{
 			status:  http.StatusBadGateway,
 			code:    CodeUpstreamFailed,
-			message: "Upstream release media body was empty.",
-		}
-	}
-	if written > maxBytes {
-		cleanupTmp()
-		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "failed")
-		return "", &downloadError{
-			status:  http.StatusBadGateway,
-			code:    CodeTooLarge,
-			message: "Upstream release media exceeded maximum allowed size.",
+			message: "Upstream release media returned an unexpected Content-Type.",
 		}
 	}
 
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA != "" && subtle.ConstantTimeCompare([]byte(actualSHA), []byte(expectedSHA)) != 1 {
-		cleanupTmp()
-		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "failed")
-		return "", &downloadError{
-			status:  http.StatusBadGateway,
-			code:    CodeIntegrityMismatch,
-			message: "Downloaded release media failed SHA-256 verification.",
+	written, writeErr := g.writeStreamToCacheRoot(
+		ctx,
+		entry.Version,
+		objectKey,
+		resp.Body,
+		resp.ContentLength,
+		expectedSize,
+		expectedSHA,
+		maxBytes,
+	)
+	if writeErr != nil {
+		var de *downloadError
+		if errors.As(writeErr, &de) && de.code == CodeAirGappedUncached {
+			if written > 0 {
+				g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "failed")
+			}
+			g.recorder.RecordAtlasVideoBlocked(g.baseURLHost, activityKind, networkactivity.ReasonBlockedByAirgap)
+			return "", writeErr
 		}
-	}
-
-	if err := tmpFile.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
-		cleanupTmp()
-		return "", err
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cleanupTmp()
-		return "", err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if info, err := os.Lstat(finalPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(tmpPath)
-		return "", errors.New("refusing to overwrite symlinked cache target")
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
+		g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "failed")
+		return "", writeErr
 	}
 
 	g.recorder.RecordAtlasVideoDownstream(g.baseURLHost, activityKind, written, "complete")
@@ -883,15 +824,7 @@ func (g *Gateway) downloadAndCache(
 }
 
 func (g *Gateway) cachedFileSize(version, objectKey string) (int64, bool) {
-	cachePath, err := g.cacheFilePath(version, objectKey)
-	if err != nil {
-		return 0, false
-	}
-	info, err := os.Lstat(cachePath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
-		return 0, false
-	}
-	return info.Size(), true
+	return g.validatedCachedFileSize(version, objectKey)
 }
 
 func (g *Gateway) cacheFilePath(version, objectKey string) (string, error) {
@@ -918,33 +851,14 @@ func (g *Gateway) cacheFilePath(version, objectKey string) (string, error) {
 var errAtlasSSRFBlocked = errors.New("atlas videos upstream blocked by SSRF policy")
 
 func (g *Gateway) buildUpstreamHTTPClient() *http.Client {
-	baseTransport, ok := http.DefaultTransport.(*http.Transport)
-	var tr *http.Transport
-	if ok && baseTransport != nil {
-		tr = baseTransport.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	tr.Proxy = nil
-	tr.ResponseHeaderTimeout = defaultHeaderTimeout
-	tr.MaxIdleConnsPerHost = 4
-	tr.DialContext = g.dialContext()
-
+	tr := g.newSafeDefaultTransport()
 	return &http.Client{
-		Transport: tr,
-		Timeout:   g.downloadTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxUpstreamRedirects {
-				return errors.New("too many redirects")
-			}
-			if g.IsAirGapped() {
-				return airgap.ErrBlocked
-			}
-			if _, isLoopback, err := parseConfiguredBaseURL(req.URL.String()); err != nil || (isLoopback && !g.allowLoopback) {
-				return errAtlasSSRFBlocked
-			}
-			return nil
+		Transport: &guardedRoundTripper{
+			gw:   g,
+			base: tr,
 		},
+		Timeout:       g.downloadTimeout,
+		CheckRedirect: g.checkUpstreamRedirect,
 	}
 }
 
@@ -959,8 +873,7 @@ func (g *Gateway) dialContext() func(ctx context.Context, network, address strin
 		}
 		cleanHost := netaddr.NormalizeHost(host)
 		if g.allowLoopback && isLoopbackHost(cleanHost) {
-			dialer := &net.Dialer{Timeout: defaultDialTimeout}
-			return dialer.DialContext(ctx, network, address)
+			return newLoopbackDialer(g).DialContext(ctx, network, address)
 		}
 		if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
 			return nil, errAtlasSSRFBlocked
@@ -972,7 +885,7 @@ func (g *Gateway) dialContext() func(ctx context.Context, network, address strin
 			dialer := &net.Dialer{
 				Timeout:   defaultDialTimeout,
 				KeepAlive: 30 * time.Second,
-				Control:   publicOnlyDialControl(nil),
+				Control:   g.airGapAwarePublicDialControl(nil),
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
@@ -1006,7 +919,7 @@ func (g *Gateway) dialContext() func(ctx context.Context, network, address strin
 		dialer := &net.Dialer{
 			Timeout:   defaultDialTimeout,
 			KeepAlive: 30 * time.Second,
-			Control:   publicOnlyDialControl(allowedFakeIPs),
+			Control:   g.airGapAwarePublicDialControl(allowedFakeIPs),
 		}
 		var lastErr error
 		for _, ip := range ng.PreferIPv4(allowed) {
@@ -1083,6 +996,9 @@ func parseConfiguredBaseURL(raw string) (*url.URL, bool, error) {
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, false, errors.New("base URL must be an origin or clean path without userinfo, query, or fragment")
+	}
+	if err := validateConfiguredBaseURLHardening(parsed); err != nil {
+		return nil, false, err
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := netaddr.NormalizeHost(parsed.Hostname())
