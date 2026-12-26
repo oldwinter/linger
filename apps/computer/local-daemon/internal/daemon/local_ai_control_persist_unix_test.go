@@ -191,3 +191,70 @@ func TestLocalAiControlFailClosedOnWorldWritableAndSymlinkStateDir(t *testing.T)
 		t.Fatal("failed update_org_policy in symlink stateDir mutated in-memory org policy")
 	}
 }
+
+func TestLocalAiControlClearOrgPolicyRejectsSymlinkAndWorldWritableStateDir(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+
+	// 1. Seed a valid active org policy in realDir, then re-point stateDir to a symlink
+	// to realDir and verify update_org_policy {"clear": true} fails closed without unlinking
+	// realDir/org-policy.json or dropping the live org policy lock.
+	realDir := filepath.Join(base, "real-org")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewLocalAiController("comp-clear-sym")
+	ctrl.SetStateDir(realDir)
+	defer ctrl.CloseEnterpriseAudit()
+
+	if _, err := ctrl.Execute("update_org_policy", mustJSON(map[string]any{
+		"version":  "org-locked-v1",
+		"locked":   true,
+		"min_mode": "strict",
+	})); err != nil {
+		t.Fatalf("seed org policy: %v", err)
+	}
+	realOrgPath := filepath.Join(realDir, orgPolicyFileName)
+	if _, err := os.Stat(realOrgPath); err != nil {
+		t.Fatalf("expected real org-policy.json to exist: %v", err)
+	}
+
+	symDir := filepath.Join(base, "sym-org")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	ctrl.stateDir = symDir
+	ctrl.mu.Unlock()
+
+	var persistErr *AirlockPersistError
+	if _, err := ctrl.Execute("update_org_policy", mustJSON(map[string]any{"clear": true})); !errors.As(err, &persistErr) {
+		t.Fatalf("expected AirlockPersistError clearing via symlink stateDir, got %v", err)
+	}
+	if st := ctrl.orgPolicyStatus(); st["org_policy_locked"] != true || st["version"] != "org-locked-v1" {
+		t.Fatalf("live org policy cleared despite symlink stateDir rejection: %+v", st)
+	}
+	if _, err := os.Stat(realOrgPath); err != nil {
+		t.Fatalf("real org-policy.json was unlinked through symlink stateDir: %v", err)
+	}
+
+	// 2. World-writable 0777 stateDir must also reject clear without unlinking or clearing live lock.
+	ctrl.mu.Lock()
+	ctrl.stateDir = realDir
+	ctrl.mu.Unlock()
+	if err := os.Chmod(realDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(realDir, 0o700) }()
+
+	if _, err := ctrl.Execute("update_org_policy", mustJSON(map[string]any{"clear": true})); !errors.As(err, &persistErr) {
+		t.Fatalf("expected AirlockPersistError clearing in 0777 stateDir, got %v", err)
+	}
+	if st := ctrl.orgPolicyStatus(); st["org_policy_locked"] != true || st["version"] != "org-locked-v1" {
+		t.Fatalf("live org policy cleared despite 0777 stateDir rejection: %+v", st)
+	}
+	if _, err := os.Stat(realOrgPath); err != nil {
+		t.Fatalf("real org-policy.json was unlinked inside 0777 stateDir: %v", err)
+	}
+}

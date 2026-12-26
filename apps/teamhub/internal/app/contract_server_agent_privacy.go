@@ -308,6 +308,10 @@ func (a *App) setAgentPrivacyPolicy(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Privacy policy values are invalid")
 			return
 		}
+		if errors.Is(err, errPrivacyDaemonSyncFailed) {
+			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Privacy policy failed to sync to the online Local Computer daemon")
+			return
+		}
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Could not update privacy policy")
 		return
 	}
@@ -401,20 +405,18 @@ func (a *App) addAgentPrivacyGlossaryTerm(c *gin.Context) {
 		})
 		return
 	}
-	cfg.Glossary = candidateGlossary
-	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
+	saved, err := a.applyPrivacyGlossaryUpdate(c.Request.Context(), computer, cfg, candidateGlossary)
 	if err != nil {
 		if errors.Is(err, localailab.ErrInvalidInput) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Glossary entry is invalid")
 			return
 		}
+		if errors.Is(err, errPrivacyDaemonSyncFailed) {
+			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Privacy glossary failed to sync to the online Local Computer daemon")
+			return
+		}
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Could not update glossary")
 		return
-	}
-	if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_glossary", map[string]any{
-			"entries": saved.Glossary,
-		})
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentPrivacyGlossaryAddResponse{
@@ -657,6 +659,8 @@ func (a *App) loadAgentPrivacySavings(
 	}
 }
 
+var errPrivacyDaemonSyncFailed = errors.New("privacy daemon sync failed")
+
 func (a *App) applyPrivacyPolicyUpdate(ctx context.Context, computer agentruntimestate.LocalComputer, next localailab.PrivacyPolicyState) (localailab.PrivacyPolicyState, error) {
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(ctx, computer.Owner.TenantID, computer.ComputerID)
 	if err != nil {
@@ -669,21 +673,56 @@ func (a *App) applyPrivacyPolicyUpdate(ctx context.Context, computer agentruntim
 			next.ClassifierEngine = "l1_only"
 		}
 	}
-	cfg.Policy = next
-	saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, cfg)
+	candidate := cfg
+	candidate.Policy = next
+	validated, valErr := validatePrivacyConfigCandidate(candidate)
+	if valErr != nil {
+		return localailab.PrivacyPolicyState{}, valErr
+	}
+	if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
+		daemonPayload := a.buildDaemonPrivacyPolicyPayload(ctx, computer.Owner.TenantID, validated)
+		if _, syncErr := a.dispatchDaemonLocalAiControl(ctx, computer, "update_policy", daemonPayload); syncErr != nil {
+			if a.logger != nil {
+				a.logger.Warn("agent_api.privacy_daemon_sync_failed", "action", "update_policy", "computer_id", computer.ComputerID, "error", syncErr)
+			}
+			if !errors.Is(syncErr, errLocalAiNodeServicesNotConfigured) {
+				return localailab.PrivacyPolicyState{}, fmt.Errorf("%w: %w", errPrivacyDaemonSyncFailed, syncErr)
+			}
+		}
+	}
+	saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, validated)
 	if err != nil {
 		return localailab.PrivacyPolicyState{}, err
 	}
-	if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-		_, _ = a.dispatchDaemonLocalAiControl(ctx, computer, "update_policy", map[string]any{
-			"mode":                       saved.Policy.Mode,
-			"block_categories":           saved.Policy.BlockCategories,
-			"max_high_risk_before_block": saved.Policy.MaxHighRiskBeforeBlock,
-			"local_classifier_enabled":   saved.Policy.LocalClassifierEnabled,
-			"classifier_engine":          saved.Policy.ClassifierEngine,
-		})
-	}
 	return saved.Policy, nil
+}
+
+func (a *App) applyPrivacyGlossaryUpdate(
+	ctx context.Context,
+	computer agentruntimestate.LocalComputer,
+	cfg localailab.PrivacyRouterConfig,
+	nextGlossary []localailab.GlossaryEntry,
+) (localailab.PrivacyRouterConfig, error) {
+	candidate := cfg
+	candidate.Glossary = nextGlossary
+	validated, valErr := validatePrivacyConfigCandidate(candidate)
+	if valErr != nil {
+		return localailab.PrivacyRouterConfig{}, valErr
+	}
+	if localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
+		effectiveValidated, _, _ := a.mergeEnterprisePrivacyRouterConfig(ctx, computer.Owner.TenantID, validated)
+		if _, syncErr := a.dispatchDaemonLocalAiControl(ctx, computer, "update_glossary", map[string]any{
+			"entries": effectiveValidated.Glossary,
+		}); syncErr != nil {
+			if a.logger != nil {
+				a.logger.Warn("agent_api.privacy_daemon_sync_failed", "action", "update_glossary", "computer_id", computer.ComputerID, "error", syncErr)
+			}
+			if !errors.Is(syncErr, errLocalAiNodeServicesNotConfigured) {
+				return localailab.PrivacyRouterConfig{}, fmt.Errorf("%w: %w", errPrivacyDaemonSyncFailed, syncErr)
+			}
+		}
+	}
+	return a.localAiLabService().SavePrivacyRouterConfig(ctx, validated)
 }
 
 // isPrivacyPolicyDowngrade returns true whenever the proposed Privacy Airlock
