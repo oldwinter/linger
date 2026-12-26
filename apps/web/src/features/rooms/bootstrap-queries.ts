@@ -116,6 +116,9 @@ export function teamHubTenantsQueryOptions(
       const tenants = await teamHubData(
         runAuthProbe(options, () => client.api.GET("/v0/tenants")),
       );
+      if (!tenants || typeof tenants !== "object") {
+        return { items: [] };
+      }
       const rawItems = Array.isArray(tenants.items) ? tenants.items : [];
       const items = rawItems.filter(
         (tenant): tenant is (typeof rawItems)[number] =>
@@ -144,7 +147,7 @@ export function teamHubTenantQueryOptions(
           }),
         ),
       );
-      return requireScope(tenant.id === tenantId, tenant);
+      return requireScope(tenant?.id === tenantId, tenant);
     },
     queryKey: teamHubTenantQueryKey(tenantId),
     staleTime: 30_000,
@@ -200,6 +203,13 @@ export function tenantRoomsQueryOptions(
             }),
           ),
         );
+        if (!rooms || typeof rooms !== "object") {
+          throw new TeamHubError({
+            code: "INVALID_PAGINATION",
+            message: translate(teamHubClientErrorMessages.invalidCursor),
+            status: 502,
+          });
+        }
         const rawItems = Array.isArray(rooms.items) ? rooms.items : [];
         const items = rawItems.filter(
           (room): room is (typeof rawItems)[number] =>
@@ -335,7 +345,10 @@ export function requireRoomScope(
   tenantId: string,
   roomId: string,
 ) {
-  return requireScope(room.id === roomId && room.tenant_id === tenantId, room);
+  return requireScope(
+    room?.id === roomId && room?.tenant_id === tenantId,
+    room,
+  );
 }
 
 export function requireScope<T>(matches: boolean, value: T): T {
@@ -355,6 +368,13 @@ function requireMemberPageScope(
   tenantId: string,
   roomId: string,
 ) {
+  if (!page || typeof page !== "object") {
+    throw new TeamHubError({
+      code: "INVALID_PAGINATION",
+      message: translate(teamHubClientErrorMessages.invalidCursor),
+      status: 502,
+    });
+  }
   const rawItems = Array.isArray(page.items) ? page.items : [];
   const items = rawItems.filter(
     (member): member is (typeof rawItems)[number] =>
@@ -375,6 +395,13 @@ function requireTenantAgentPageScope(
   page: TeamHubTenantAgentPage,
   tenantId: string,
 ) {
+  if (!page || typeof page !== "object") {
+    throw new TeamHubError({
+      code: "INVALID_PAGINATION",
+      message: translate(teamHubClientErrorMessages.invalidCursor),
+      status: 502,
+    });
+  }
   const rawItems = Array.isArray(page.items) ? page.items : [];
   const items = rawItems.filter(
     (agent): agent is (typeof rawItems)[number] =>
@@ -437,8 +464,16 @@ function requireMessagePageScope(
   tenantId: string,
   roomId: string,
 ) {
+  if (!page || typeof page !== "object") {
+    throw new TeamHubError({
+      code: "INVALID_PAGINATION",
+      message: translate(teamHubClientErrorMessages.invalidRoomMessageCursor),
+      status: 502,
+    });
+  }
   const rawItems = Array.isArray(page.items) ? page.items : [];
-  let changed = !Array.isArray(page.items);
+  const hasValidPageMeta = Boolean(page.page) && typeof page.page === "object";
+  let changed = !Array.isArray(page.items) || !hasValidPageMeta;
   const items = rawItems
     .filter(
       (message): message is TeamHubMessage =>
@@ -454,6 +489,7 @@ function requireMessagePageScope(
   if (items.length !== rawItems.length) {
     changed = true;
   }
+  const normalizedPage = hasValidPageMeta ? page.page : { has_more: false };
   return requireScope(
     items.every(
       (message) =>
@@ -461,7 +497,7 @@ function requireMessagePageScope(
         message.tenant_id === tenantId &&
         message.author?.tenant_id === tenantId,
     ),
-    changed ? { ...page, items } : page,
+    changed ? { ...page, items, page: normalizedPage } : page,
   );
 }
 
@@ -473,12 +509,20 @@ function reconcileRoomMessages(
 
   const cachedCards = new Map<string, RoomMessageCard>();
   const incomingMessageIds = new Set(
-    incoming.pages.flatMap((page) => page.items.map((message) => message.id)),
+    incoming.pages.flatMap((page) =>
+      (Array.isArray(page?.items) ? page.items : []).map(
+        (message) => message.id,
+      ),
+    ),
   );
-  const newestIncomingMessage = incoming.pages[0]?.items.at(-1);
+  const newestIncomingItems = Array.isArray(incoming.pages[0]?.items)
+    ? incoming.pages[0].items
+    : [];
+  const newestIncomingMessage = newestIncomingItems.at(-1);
   const concurrentMessages = new Map<string, TeamHubMessage>();
   for (const page of cached.pages) {
-    for (const message of page.items) {
+    const pageItems = Array.isArray(page?.items) ? page.items : [];
+    for (const message of pageItems) {
       if (
         !incomingMessageIds.has(message.id) &&
         (!newestIncomingMessage ||
@@ -496,7 +540,7 @@ function reconcileRoomMessages(
 
   const pages = incoming.pages.map((page) => ({
     ...page,
-    items: page.items.map((message) => {
+    items: (Array.isArray(page?.items) ? page.items : []).map((message) => {
       const cachedCard = cachedCards.get(message.id);
       if (
         !cachedCard ||
@@ -541,15 +585,20 @@ function resolveNextMessagePageParam(
   lastPageParam: string | undefined,
   allPageParams: Array<string | undefined>,
 ) {
+  const pageMeta =
+    lastPage?.page && typeof lastPage.page === "object"
+      ? lastPage.page
+      : undefined;
+  const hasMore = pageMeta?.has_more === true;
   const messageCount = allPages.reduce(
     (total, page) =>
-      total + (Array.isArray(page.items) ? page.items.length : 0),
+      total + (Array.isArray(page?.items) ? page.items.length : 0),
     0,
   );
   if (
     allPages.length > maximumMessagePageCount ||
     messageCount > maximumMessageCount ||
-    (lastPage.page.has_more &&
+    (hasMore &&
       (allPages.length === maximumMessagePageCount ||
         messageCount === maximumMessageCount))
   ) {
@@ -560,11 +609,14 @@ function resolveNextMessagePageParam(
     });
   }
 
-  if (!lastPage.page.has_more) {
+  if (!hasMore) {
     return undefined;
   }
 
-  const nextCursor = lastPage.page.next_cursor;
+  const nextCursor =
+    typeof pageMeta?.next_cursor === "string"
+      ? pageMeta.next_cursor
+      : undefined;
   if (
     !nextCursor?.trim() ||
     nextCursor === lastPageParam ||

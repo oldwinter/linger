@@ -101,9 +101,9 @@ export function useWikiHybridSearch({
   }
 
   return {
-    hits: queryResult.data.items,
+    hits: Array.isArray(queryResult.data.items) ? queryResult.data.items : [],
     loading: queryResult.isFetching,
     mode: queryResult.data.mode,
-    reranked: queryResult.data.reranked,
+    reranked: Boolean(queryResult.data.reranked),
   };
 }

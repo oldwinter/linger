@@ -458,4 +458,38 @@ describe("Room cached presentation during bootstrap", () => {
       subscriptions.starts.mock.calls.every(([id]) => id === "room-gtm-launch"),
     ).toBe(true);
   });
+
+  it.each([
+    [
+      "page: null and items: null",
+      { items: null, page: null, snapshot_room_seq: 2 },
+    ],
+    ["omitted page", { items: null, snapshot_room_seq: 2 }],
+  ])(
+    "renders the Room chat route without crashing when messages returns %s",
+    async (_label, payload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => payload);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(createAppRoutes(queryClient, runtime), {
+        initialEntries: [`/t/${tenantId}/rooms/${roomId}/chat`],
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByText("Chat room-all: 0 messages"),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(subscriptions.starts).toHaveBeenCalledWith(roomId, 2),
+      );
+    },
+  );
 });

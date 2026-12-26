@@ -1362,4 +1362,19 @@ describe("LibraryGalleryView", () => {
     );
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("retro");
   });
+
+  it("handles Go nil-slice items/rooms and page: null payloads without crashing (#2547)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 0,
+      items: null as never,
+      page: null as never,
+      rooms: null as never,
+      total_count: 0,
+    }));
+
+    renderGallery(runtime);
+    expect(await screen.findByTestId("gallery-empty-state")).toBeVisible();
+    expect(screen.queryByText("Loading images…")).toBeNull();
+  });
 });

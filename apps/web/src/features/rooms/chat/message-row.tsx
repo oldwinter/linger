@@ -608,6 +608,7 @@ function ConversationMessageRow({
   const readAloudEligible = readAloudText.length > 0;
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const pinInFlightIdsRef = useRef<Set<string>>(new Set());
   const { cheer, cheerOnAdd } = useReactionCheer();
   const toggleReaction =
     onToggleReaction && currentActorId && messageSupportsReactions(message)
@@ -679,14 +680,27 @@ function ConversationMessageRow({
   const reactionsUnderBubble = Boolean(reactionBar && hasReactions);
   const togglePin = onTogglePin
     ? () => {
+        const messageId = message.id;
+        if (pinInFlightIdsRef.current.has(messageId)) return;
+        pinInFlightIdsRef.current.add(messageId);
         setPinError(null);
-        void onTogglePin(message, isPinned).catch(() =>
-          setPinError(
-            isPinned
-              ? translate(chatMessages.couldNotUnpinMessage)
-              : translate(chatMessages.couldNotPinMessage),
-          ),
-        );
+        let request: Promise<void>;
+        try {
+          request = Promise.resolve(onTogglePin(message, isPinned));
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        void request
+          .catch(() =>
+            setPinError(
+              isPinned
+                ? translate(chatMessages.couldNotUnpinMessage)
+                : translate(chatMessages.couldNotPinMessage),
+            ),
+          )
+          .finally(() => {
+            pinInFlightIdsRef.current.delete(messageId);
+          });
       }
     : undefined;
   const [contextMenu, setContextMenu] = useState<{

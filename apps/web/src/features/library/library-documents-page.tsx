@@ -800,7 +800,11 @@ function LibraryDocumentsPageContent({
                 if (tab !== "owned") chooseTab("owned");
                 treeModel.onUploadFolder(files, ownedFolderId);
               }}
-              trashCount={trashQuery.data?.total_count ?? 0}
+              trashCount={
+                typeof trashQuery.data?.total_count === "number"
+                  ? trashQuery.data.total_count
+                  : 0
+              }
             />
             <nav
               aria-label={t(m.libraryTimeViews)}

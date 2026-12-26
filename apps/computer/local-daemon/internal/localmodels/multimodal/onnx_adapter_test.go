@@ -7,14 +7,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -706,5 +710,323 @@ func TestONNXAdapterRetrievalProxyAuthAndInference(t *testing.T) {
 	defer func() { _ = rrResp.Body.Close() }()
 	if rrResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 rerank, got %d", rrResp.StatusCode)
+	}
+}
+
+func setupSlowStartupONNXEnv(t *testing.T, pidFile string, sleepSeconds float64, ignoreSIGTERM bool) (stateDir, baseDir, toolsDir, modDir string) {
+	t.Helper()
+	stateDir, baseDir, toolsDir, modDir = setupStubONNXEnv(t, true, true, true)
+	pkgDir := filepath.Join(modDir, "localmodels_multimodal", "workers")
+
+	ignoreTermPy := "False"
+	if ignoreSIGTERM {
+		ignoreTermPy = "True"
+	}
+	stubServer := fmt.Sprintf(`
+import argparse, json, os, signal, sys, time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, default=0)
+parser.add_argument("--models-root", required=True)
+parser.add_argument("--state-dir", default="")
+parser.add_argument("--hardware-accel-mode", default="auto")
+args = parser.parse_args()
+
+if %s and hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+pid_path = %q
+tmp_path = pid_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as fp:
+    fp.write(str(os.getpid()))
+    fp.flush()
+os.replace(tmp_path, pid_path)
+
+time.sleep(%v)
+sys.stdout.write(json.dumps({"event": "ready", "host": args.host, "port": 18080, "provider": "CPUExecutionProvider"}) + "\n")
+sys.stdout.flush()
+time.sleep(30.0)
+`, ignoreTermPy, pidFile, sleepSeconds)
+
+	if err := os.WriteFile(filepath.Join(pkgDir, "onnx_server.py"), []byte(stubServer), 0o600); err != nil {
+		t.Fatalf("write slow-startup onnx_server.py: %v", err)
+	}
+	return stateDir, baseDir, toolsDir, modDir
+}
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			trimmed := strings.TrimSpace(string(raw))
+			if pid, convErr := strconv.Atoi(trimmed); convErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for valid PID file %s", path)
+	return 0
+}
+
+func TestONNXAdapterCloseDuringStartupReapsLiveWorker(t *testing.T) {
+	runCase := func(t *testing.T, ignoreSIGTERM bool, gracefulStop time.Duration) {
+		pidFile := filepath.Join(t.TempDir(), "worker.pid")
+		stateDir, baseDir, toolsDir, modDir := setupSlowStartupONNXEnv(t, pidFile, 15.0, ignoreSIGTERM)
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:      stateDir,
+			BaseDirectory:       baseDir,
+			ToolsDirectory:      toolsDir,
+			PythonPath:          "python3",
+			ModuleDirectory:     modDir,
+			StartupTimeout:      20 * time.Second,
+			GracefulStopTimeout: gracefulStop,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+
+		pngBytes := makeTestPNGBytes(t)
+		ocrErrCh := make(chan error, 1)
+		go func() {
+			_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+			ocrErrCh <- ocrErr
+		}()
+
+		pid := waitForPIDFile(t, pidFile, 10*time.Second)
+		if supportsProcessAliveProbe && !processAlive(pid) {
+			t.Fatalf("expected starting worker pid %d to be alive before Close", pid)
+		}
+
+		start := time.Now()
+		closeErr := adapter.Close(context.Background())
+		elapsed := time.Since(start)
+		if closeErr != nil {
+			t.Fatalf("Close returned error: %v", closeErr)
+		}
+		if elapsed >= 5*time.Second {
+			t.Fatalf("Close took %v, expected prompt completion well under StartupTimeout", elapsed)
+		}
+		if processAlive(pid) {
+			t.Fatalf("starting worker pid %d is still alive after Close returned nil", pid)
+		}
+		if adapter.Running() {
+			t.Fatal("expected Running()=false after Close")
+		}
+
+		select {
+		case ocrErr := <-ocrErrCh:
+			if ocrErr == nil {
+				t.Fatal("expected concurrent OCR call to return an error after Close")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent OCR call hung after Close during startup")
+		}
+	}
+
+	t.Run("GracefulSIGTERM", func(t *testing.T) {
+		runCase(t, false, 2*time.Second)
+	})
+	t.Run("ForceKillEscalation", func(t *testing.T) {
+		runCase(t, true, 200*time.Millisecond)
+	})
+}
+
+func TestONNXAdapterCloseIdempotentConcurrent(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "worker.pid")
+	stateDir, baseDir, toolsDir, modDir := setupSlowStartupONNXEnv(t, pidFile, 15.0, false)
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:      stateDir,
+		BaseDirectory:       baseDir,
+		ToolsDirectory:      toolsDir,
+		PythonPath:          "python3",
+		ModuleDirectory:     modDir,
+		StartupTimeout:      20 * time.Second,
+		GracefulStopTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+
+	pngBytes := makeTestPNGBytes(t)
+	ocrErrCh := make(chan error, 1)
+	go func() {
+		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		ocrErrCh <- ocrErr
+	}()
+
+	pid := waitForPIDFile(t, pidFile, 10*time.Second)
+	if supportsProcessAliveProbe && !processAlive(pid) {
+		t.Fatalf("expected starting worker pid %d to be alive before concurrent Close", pid)
+	}
+
+	const callers = 8
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	aliveOnReturn := make([]bool, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			errs[idx] = adapter.Close(context.Background())
+			aliveOnReturn[idx] = processAlive(pid)
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	for i := range callers {
+		if errs[i] != nil {
+			t.Fatalf("concurrent Close #%d returned error: %v", i, errs[i])
+		}
+		if aliveOnReturn[i] {
+			t.Fatalf("concurrent Close #%d returned nil while worker pid %d was still alive", i, pid)
+		}
+	}
+
+	// Repeat Close after completion must remain idempotent and error-free.
+	if err := adapter.Close(context.Background()); err != nil {
+		t.Fatalf("subsequent Close returned error: %v", err)
+	}
+
+	select {
+	case ocrErr := <-ocrErrCh:
+		if ocrErr == nil {
+			t.Fatal("expected OCR to fail after concurrent Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OCR hung after concurrent Close")
+	}
+
+	// Zero-initialized struct must also close cleanly without panicking.
+	var zeroAdapter ONNXAdapter
+	if err := zeroAdapter.Close(context.Background()); err != nil {
+		t.Fatalf("zero-value ONNXAdapter.Close returned error: %v", err)
+	}
+}
+
+func TestONNXAdapterClosedRefusesRequestsWithoutSpawning(t *testing.T) {
+	spawnMarker := filepath.Join(t.TempDir(), "spawned.pid")
+	stateDir, baseDir, toolsDir, modDir := setupSlowStartupONNXEnv(t, spawnMarker, 5.0, false)
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
+		ModuleDirectory: modDir,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+
+	if _, _, err := adapter.StartRetrievalProxy(); err != nil {
+		t.Fatalf("StartRetrievalProxy before Close: %v", err)
+	}
+	if err := adapter.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: makeTestPNGBytes(t)}); err == nil {
+		t.Fatal("expected OCR to fail after Close")
+	}
+	if _, _, err := adapter.StartRetrievalProxy(); err == nil {
+		t.Fatal("expected StartRetrievalProxy to fail after Close")
+	}
+	if _, _, _, _, err := adapter.acquireServer(context.Background()); err == nil {
+		t.Fatal("expected acquireServer to fail after Close")
+	}
+	adapter.ReloadHardwareAccel(false)
+
+	// Verify both retrieval proxy endpoints (/v1/embeddings and /v1/rerank)
+	// refuse requests after Close without spawning a worker.
+	for _, tc := range []struct {
+		path    string
+		modelID string
+		body    string
+	}{
+		{path: "/v1/embeddings", modelID: ONNXModelEmbeddingID, body: `{"input":["hello"]}`},
+		{path: "/v1/rerank", modelID: ONNXModelRerankerID, body: `{"query":"q","documents":["a"]}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		adapter.handleProxyRetrieval(tc.path, tc.modelID).ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("closed proxy %s status = %d, want 503", tc.path, rec.Code)
+		}
+	}
+
+	if _, statErr := os.Stat(spawnMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("closed adapter spawned onnx_server unexpectedly (marker stat err=%v)", statErr)
+	}
+	if adapter.Running() {
+		t.Fatal("closed adapter must not report Running()=true")
+	}
+}
+
+func TestONNXAdapterCloseWithCanceledContextStillTerminatesWorker(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "worker.pid")
+	stateDir, baseDir, toolsDir, modDir := setupSlowStartupONNXEnv(t, pidFile, 20.0, false)
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:      stateDir,
+		BaseDirectory:       baseDir,
+		ToolsDirectory:      toolsDir,
+		PythonPath:          "python3",
+		ModuleDirectory:     modDir,
+		StartupTimeout:      25 * time.Second,
+		GracefulStopTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+
+	pngBytes := makeTestPNGBytes(t)
+	ocrErrCh := make(chan error, 1)
+	go func() {
+		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		ocrErrCh <- ocrErr
+	}()
+
+	pid := waitForPIDFile(t, pidFile, 10*time.Second)
+	if supportsProcessAliveProbe && !processAlive(pid) {
+		t.Fatalf("expected starting worker pid %d to be alive before Close(canceledCtx)", pid)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	closeErr := adapter.Close(canceledCtx)
+	if !errors.Is(closeErr, context.Canceled) {
+		t.Fatalf("Close(canceledCtx) err = %v, want context.Canceled", closeErr)
+	}
+
+	select {
+	case ocrErr := <-ocrErrCh:
+		if ocrErr == nil {
+			t.Fatal("expected OCR to return an error after Close(canceledCtx)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent OCR did not abort after Close(canceledCtx)")
+	}
+
+	// Child termination must still have been triggered and complete promptly.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if processAlive(pid) {
+		t.Fatalf("starting worker pid %d survived Close(canceledCtx)", pid)
+	}
+
+	// Follow-up Close with uncanceled context waits for full cleanup and returns nil.
+	if err := adapter.Close(context.Background()); err != nil {
+		t.Fatalf("follow-up Close(Background) err = %v, want nil", err)
 	}
 }
