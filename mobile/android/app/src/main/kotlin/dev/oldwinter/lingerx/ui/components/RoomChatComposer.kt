@@ -47,6 +47,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -483,8 +484,10 @@ fun SwipeToReplyMessageContainer(
             .fillMaxWidth()
             .pointerInput(tracker, touchSlop, isRtl) {
                 awaitEachGesture {
+                    // Intentionally do NOT abort on down.isConsumed: descendant combinedClickable
+                    // runs first in child-to-parent Main pass and consumes pointer-down on every
+                    // message bubble, while leaving subsequent move events unconsumed.
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.isConsumed) return@awaitEachGesture
                     var horizontalLocked = false
                     var cancelled = false
                     var completedNormally = false
@@ -493,18 +496,25 @@ fun SwipeToReplyMessageContainer(
 
                     try {
                         while (true) {
-                            val event = awaitPointerEvent()
+                            val event = awaitPointerEvent(PointerEventPass.Main)
                             val change = event.changes.firstOrNull { it.id == down.id }
-                            if (change == null || change.isConsumed || event.changes.any { it.isConsumed }) {
+                            // Descendant horizontalScroll (code blocks / Markdown tables) consumes
+                            // horizontal move events first in Main pass; yield immediately when any
+                            // move/release event is already consumed.
+                            if (!shouldContinueSwipeEvent(change != null, event.changes.any { it.isConsumed })) {
                                 cancelled = true
                                 break
                             }
-                            if (!change.pressed) {
+                            val activeChange = change ?: break
+                            if (!activeChange.pressed) {
+                                if (horizontalLocked) {
+                                    activeChange.consume()
+                                }
                                 completedNormally = true
                                 break
                             }
-                            val totalDx = directionalSwipeDelta(change.position.x - startPos.x, isRtl)
-                            val totalDy = change.position.y - startPos.y
+                            val totalDx = directionalSwipeDelta(activeChange.position.x - startPos.x, isRtl)
+                            val totalDy = activeChange.position.y - startPos.y
                             if (!horizontalLocked) {
                                 if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
                                     cancelled = true
@@ -524,19 +534,19 @@ fun SwipeToReplyMessageContainer(
                                     if (step.shouldFireLatchHaptic) {
                                         latestHaptics?.swipeLatch()
                                     }
-                                    change.consume()
+                                    activeChange.consume()
                                 }
                             } else {
-                                val deltaX = directionalSwipeDelta(change.position.x - lastPos.x, isRtl)
+                                val deltaX = directionalSwipeDelta(activeChange.position.x - lastPos.x, isRtl)
                                 val step = tracker.onDrag(deltaX)
                                 targetOffsetPx = step.visualOffsetPx
                                 latched = step.latched
                                 if (step.shouldFireLatchHaptic) {
                                     latestHaptics?.swipeLatch()
                                 }
-                                change.consume()
+                                activeChange.consume()
                             }
-                            lastPos = change.position
+                            lastPos = activeChange.position
                         }
                     } finally {
                         dragging = false

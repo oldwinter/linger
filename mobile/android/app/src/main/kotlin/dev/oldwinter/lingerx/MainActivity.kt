@@ -1529,6 +1529,7 @@ private fun RenderRoomChatDestination(
             canWrite = writable,
             checkingAccount = state.core.isConnected && state.core.online && state.core.identity == null,
             nativeCoreActive = state.nativeCoreActive,
+            detailHydrated = state.isRoomDetailHydrated(roomId),
             onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },
             onSetParticipation = { status -> viewModel.setRoomParticipation(roomId, status) },
             onMarkRead = { viewModel.markRoomRead(roomId) },

@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -79,6 +80,7 @@ import dev.oldwinter.lingerx.core.QuickTalkBeat
 import dev.oldwinter.lingerx.core.QuickTalkPendingItemDto
 import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
 import dev.oldwinter.lingerx.core.TownHapticEvent
+import dev.oldwinter.lingerx.ui.components.CaptureGenerationGuard
 import dev.oldwinter.lingerx.ui.components.PttDragDisposition
 import dev.oldwinter.lingerx.ui.components.QuickTalkPttState
 import dev.oldwinter.lingerx.ui.components.QuickTalkPttStateMachine
@@ -134,6 +136,7 @@ fun QuickTalkSheet(
     val recorder = remember(context.applicationContext) {
         QuickTalkAudioRecorder(context.applicationContext.cacheDir)
     }
+    val captureGuard = remember { CaptureGenerationGuard() }
     val focusGuard = remember(context) { SpeechAudioFocusGuard(context) }
     val lockDragThresholdPx = with(density) { 64.dp.toPx() }
     val pttMachine = remember(lockDragThresholdPx) {
@@ -200,7 +203,9 @@ fun QuickTalkSheet(
     DisposableEffect(Unit) {
         onDispose {
             val wasRecording = latestStateRecording || pttMachine.state != QuickTalkPttState.IDLE
+            captureGuard.invalidate()
             pttMachine.reset()
+            pttLockProgress = 0f
             recorder.release()
             stopReplyAudio()
             if (wasRecording) {
@@ -212,10 +217,12 @@ fun QuickTalkSheet(
     fun beginCapture(): Boolean {
         stopReplyAudio()
         waveformSamples.clear()
+        val captureToken = captureGuard.nextToken()
         val langTag = Locale.getDefault().language.orEmpty()
         val started = recorder.start(
             onProgress = { elapsedMs, level ->
                 scope.launch(Dispatchers.Main) {
+                    if (!captureGuard.isCurrent(captureToken)) return@launch
                     waveformSamples.add(level.coerceIn(0.08f, 1f))
                     if (waveformSamples.size > 28) {
                         waveformSamples.removeAt(0)
@@ -225,6 +232,8 @@ fun QuickTalkSheet(
             },
             onAutoStopped = { clip ->
                 scope.launch(Dispatchers.Main) {
+                    if (!captureGuard.isCurrent(captureToken)) return@launch
+                    captureGuard.invalidate()
                     pttMachine.reset()
                     pttState = QuickTalkPttState.IDLE
                     pttLockProgress = 0f
@@ -243,6 +252,8 @@ fun QuickTalkSheet(
             },
             onError = { errMsg ->
                 scope.launch(Dispatchers.Main) {
+                    if (!captureGuard.isCurrent(captureToken)) return@launch
+                    captureGuard.invalidate()
                     pttMachine.reset()
                     pttState = QuickTalkPttState.IDLE
                     pttLockProgress = 0f
@@ -253,6 +264,7 @@ fun QuickTalkSheet(
         if (started) {
             controller.setQuickTalkRecording(recording = true, elapsedMs = 0L, level = 0f)
         } else {
+            captureGuard.invalidate()
             pttMachine.reset()
             pttState = QuickTalkPttState.IDLE
             pttLockProgress = 0f
@@ -261,10 +273,12 @@ fun QuickTalkSheet(
     }
 
     fun stopCaptureAndSubmit() {
+        val stopToken = captureGuard.invalidate()
         val langTag = Locale.getDefault().language.orEmpty()
         scope.launch(Dispatchers.IO) {
             val clip = recorder.stop()
             withContext(Dispatchers.Main) {
+                if (!captureGuard.isCurrent(stopToken)) return@withContext
                 if (clip != null) {
                     controller.transcribeAndSubmitQuickTalk(
                         wavFilePath = clip.file.absolutePath,
@@ -291,7 +305,7 @@ fun QuickTalkSheet(
 
     fun applyPttTransition(transition: QuickTalkPttTransition) {
         pttState = transition.state
-        if (transition.state != QuickTalkPttState.HOLDING) {
+        if (transition.state != QuickTalkPttState.HOLDING || transition.startCapture) {
             pttLockProgress = 0f
         }
         firePttHaptic(transition.haptic)
@@ -299,6 +313,7 @@ fun QuickTalkSheet(
             transition.startCapture -> beginCapture()
             transition.stopAndSubmit -> stopCaptureAndSubmit()
             transition.cancelCapture -> {
+                captureGuard.invalidate()
                 recorder.cancel()
                 waveformSamples.clear()
                 controller.setQuickTalkRecording(recording = false)
@@ -389,6 +404,7 @@ fun QuickTalkSheet(
 
     TownModalSheet(
         onDismissRequest = {
+            captureGuard.invalidate()
             pttMachine.reset()
             pttState = QuickTalkPttState.IDLE
             pttLockProgress = 0f
@@ -577,6 +593,7 @@ fun QuickTalkSheet(
                                 label = stringResource(R.string.companion_quicktalk_open_room),
                                 leadingIconRes = R.drawable.ic_town_rooms,
                                 onClick = {
+                                    captureGuard.invalidate()
                                     recorder.cancel()
                                     stopReplyAudio()
                                     controller.dismissQuickTalk()
@@ -727,6 +744,7 @@ fun QuickTalkSheet(
                                                     }
                                                 }
                                             } finally {
+                                                pttLockProgress = 0f
                                                 if (pttMachine.state == QuickTalkPttState.HOLDING) {
                                                     latestApplyPttTransition(pttMachine.onPointerCancel())
                                                 }
@@ -757,69 +775,96 @@ fun QuickTalkSheet(
                             }
                         }
 
-                        if (state.recording) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        when {
-                                            isHoldingPtt -> R.string.companion_quicktalk_slide_up_lock
-                                            pttState == QuickTalkPttState.LOCKED -> R.string.companion_quicktalk_locked_recording
-                                            reviewBeforeSend -> R.string.companion_quicktalk_recording_review_hint
-                                            else -> R.string.companion_quicktalk_recording_hint
-                                        },
-                                    ),
-                                    style = TownTheme.typography.meta,
-                                    color = if (isHoldingPtt && pttLockProgress >= 0.6f) colors.ink else colors.inkSecondary,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (pttState == QuickTalkPttState.LOCKED) {
-                                    TownIcon(
-                                        resId = R.drawable.ic_town_lock,
-                                        contentDescription = null,
-                                        size = 14.dp,
-                                        tint = colors.dangerDot,
-                                    )
+                        // Fixed-height status/hint slot keeps the bottom-anchored modal sheet at an
+                        // identical vertical height across idle, holding, and recording states so
+                        // pressing PTT never shifts the button under the user's finger.
+                        val captureSlotHeight = with(density) {
+                            (TownTheme.spacing.touchTarget + 8.dp + 20.sp.toDp()).coerceAtLeast(76.dp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(captureSlotHeight),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (state.recording || isHoldingPtt) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = stringResource(
+                                                when {
+                                                    isHoldingPtt -> R.string.companion_quicktalk_slide_up_lock
+                                                    pttState == QuickTalkPttState.LOCKED -> R.string.companion_quicktalk_locked_recording
+                                                    reviewBeforeSend -> R.string.companion_quicktalk_recording_review_hint
+                                                    else -> R.string.companion_quicktalk_recording_hint
+                                                },
+                                            ),
+                                            style = TownTheme.typography.meta,
+                                            color = if (isHoldingPtt && pttLockProgress >= 0.6f) colors.ink else colors.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (pttState == QuickTalkPttState.LOCKED) {
+                                            TownIcon(
+                                                resId = R.drawable.ic_town_lock,
+                                                contentDescription = null,
+                                                size = 14.dp,
+                                                tint = colors.dangerDot,
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        QuickTalkWaveformStrip(
+                                            samples = waveformSamples,
+                                            activeLevel = state.recordingLevel,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(26.dp),
+                                        )
+                                        Text(
+                                            text = "${BriefingPlaybackHelpers.formatDurationClock(state.recordingElapsedMs)} / 1:00",
+                                            style = TownTheme.typography.meta.tabular(),
+                                            color = colors.ink,
+                                        )
+                                    }
                                 }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                QuickTalkWaveformStrip(
-                                    samples = waveformSamples,
-                                    activeLevel = state.recordingLevel,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(26.dp),
-                                )
-                                Text(
-                                    text = "${BriefingPlaybackHelpers.formatDurationClock(state.recordingElapsedMs)} / 1:00",
-                                    style = TownTheme.typography.meta.tabular(),
-                                    color = colors.ink,
-                                )
-                            }
-                        } else if (!isHoldingPtt) {
-                            Text(
-                                text = stringResource(R.string.companion_quicktalk_hold_to_talk_hint),
-                                style = TownTheme.typography.badge,
-                                color = colors.inkMuted,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Start,
-                            ) {
-                                TownFilterChip(
-                                    label = stringResource(R.string.companion_quicktalk_review_before_send),
-                                    selected = reviewBeforeSend,
-                                    dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
-                                    onClick = { reviewBeforeSend = !reviewBeforeSend },
-                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.companion_quicktalk_hold_to_talk_hint),
+                                        style = TownTheme.typography.badge,
+                                        color = colors.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Start,
+                                    ) {
+                                        TownFilterChip(
+                                            label = stringResource(R.string.companion_quicktalk_review_before_send),
+                                            selected = reviewBeforeSend,
+                                            dotColor = if (reviewBeforeSend) colors.onPrimarySuccessDot else colors.inkSubtle,
+                                            onClick = { reviewBeforeSend = !reviewBeforeSend },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

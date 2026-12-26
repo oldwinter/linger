@@ -1,6 +1,24 @@
 package dev.oldwinter.lingerx.ui.components
 
+import dev.oldwinter.lingerx.core.AccountRefDto
+import dev.oldwinter.lingerx.core.ActorDto
+import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.CoreBridgeJson
+import dev.oldwinter.lingerx.core.CoreScopeDto
+import dev.oldwinter.lingerx.core.CurrentIdentityDto
+import dev.oldwinter.lingerx.core.HostProfileDto
+import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.RoomDetailScopeDto
+import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.RoomRunStatusDto
+import dev.oldwinter.lingerx.core.RoomsScopeDto
+import dev.oldwinter.lingerx.core.RunStatus
+import dev.oldwinter.lingerx.core.SnapshotResponseDto
 import dev.oldwinter.lingerx.core.TownHapticEvent
+import dev.oldwinter.lingerx.core.WorkspaceSnapshot
+import dev.oldwinter.lingerx.core.identityKey
+import dev.oldwinter.lingerx.core.withWorkspaceCore
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -233,64 +251,136 @@ class QuickTalkPttAndSwipeReplyTest {
     }
 
     @Test
-    fun `room detail settlement waits for unlisted placeholders and uncached rooms with history`() {
-        // Unlisted placeholder (no room metadata, no messages, no runStatuses) must NOT settle early
-        assertFalse(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = true,
-                hasRoomMetadata = false,
-                latestRoomSeq = 0L,
-                messageCount = 0,
-                runStatusCount = 0,
+    fun `swipe move consumption contract yields to consumed child scrolls and drops missing pointers`() {
+        assertTrue(shouldContinueSwipeEvent(pointerPresent = true, anyChangeConsumed = false))
+        assertFalse(shouldContinueSwipeEvent(pointerPresent = true, anyChangeConsumed = true))
+        assertFalse(shouldContinueSwipeEvent(pointerPresent = false, anyChangeConsumed = false))
+        assertFalse(shouldContinueSwipeEvent(pointerPresent = false, anyChangeConsumed = true))
+    }
+
+    @Test
+    fun `capture generation guard drops stale recorder progress callbacks after cancel or restart`() {
+        val guard = CaptureGenerationGuard()
+        val capture1 = guard.nextToken()
+        assertTrue(guard.isCurrent(capture1))
+
+        // Cancelling or stopping invalidates queued onProgress / onAutoStopped callbacks for capture1
+        val stopToken = guard.invalidate()
+        assertFalse(guard.isCurrent(capture1))
+        assertTrue(guard.isCurrent(stopToken))
+
+        // Starting a newer capture invalidates both capture1 and prior stopToken
+        val capture2 = guard.nextToken()
+        assertFalse(guard.isCurrent(capture1))
+        assertFalse(guard.isCurrent(stopToken))
+        assertTrue(guard.isCurrent(capture2))
+    }
+
+    @Test
+    fun `room detail settlement waits until live room detail hydrates across uncached and switched rooms`() {
+        // Offline/demo preview settles immediately
+        val offlineState = LingerUiState(nativeCoreActive = false)
+        assertTrue(offlineState.isRoomDetailHydrated("r1"))
+        assertTrue(isRoomDetailSettledForStreamHaptics(nativeCoreActive = false, detailHydrated = false))
+
+        // Uncached listed room (even with latestRoomSeq == 0) must NOT settle before room:<id> arrives
+        val uncachedEmptySeq = LingerUiState(
+            nativeCoreActive = true,
+            activeRoomDetail = RoomDetailScopeDto(
+                roomId = "r1",
+                room = RoomListItemDto(id = "r1", name = "Fresh Room", latestRoomSeq = 0L),
+            ),
+            hydratedRoomIds = emptySet(),
+        )
+        assertFalse(uncachedEmptySeq.isRoomDetailHydrated("r1"))
+        assertFalse(isRoomDetailSettledForStreamHaptics(nativeCoreActive = true, detailHydrated = false))
+
+        // Unlisted placeholder (room == null) must NOT settle before room:<id> arrives
+        val unlistedStub = LingerUiState(
+            nativeCoreActive = true,
+            activeRoomDetail = RoomDetailScopeDto(roomId = "thread-1", room = null),
+            hydratedRoomIds = emptySet(),
+        )
+        assertFalse(unlistedStub.isRoomDetailHydrated("thread-1"))
+
+        // Switching rooms while activeRoomDetail still holds the previous room must NOT settle for new room
+        val staleOtherRoom = LingerUiState(
+            nativeCoreActive = true,
+            activeRoomDetail = RoomDetailScopeDto(roomId = "r1"),
+            hydratedRoomIds = setOf("r1", "r2"),
+        )
+        assertFalse(staleOtherRoom.isRoomDetailHydrated("r2"))
+        assertTrue(staleOtherRoom.isRoomDetailHydrated("r1"))
+
+        // Once room:<id> arrives for the active room (even an empty room), it settles cleanly
+        val hydratedEmpty = uncachedEmptySeq.copy(hydratedRoomIds = setOf("r1"))
+        assertTrue(hydratedEmpty.isRoomDetailHydrated("r1"))
+        assertTrue(isRoomDetailSettledForStreamHaptics(nativeCoreActive = true, detailHydrated = true))
+
+        // Switching workspace/host clears hydratedRoomIds so stale hydration never leaks across hosts
+        val switched = hydratedEmpty.copy(
+            route = AppRoute.RoomChat("r1"),
+            roomsScope = RoomsScopeDto(rooms = listOf(RoomListItemDto(id = "r1", name = "Fresh Room"))),
+        ).withWorkspaceCore(CoreScopeDto(phase = "disconnected", activeHost = null, tenantId = null))
+        assertTrue(switched.hydratedRoomIds.isEmpty())
+        assertFalse(switched.isRoomDetailHydrated("r1"))
+    }
+
+    @Test
+    fun `workspace snapshot room hydration suppresses spurious stream start on uncached active room`() {
+        val host = HostProfileDto(id = "studio", accountId = "alex", tenantId = "team")
+        val actor = ActorDto("me", "team", "human")
+        val core = CoreScopeDto(
+            activeHost = host,
+            phase = "connected",
+            tenantId = "team",
+            identity = CurrentIdentityDto(listOf(actor), AccountRefDto("alex")),
+        )
+        val room = RoomListItemDto(id = "r-active", tenantId = "team", name = "Fresh Room", latestRoomSeq = 0L)
+        val uncachedOpen = LingerUiState(
+            nativeCoreActive = true,
+            core = core,
+            route = AppRoute.RoomChat(room.id),
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+            activeRoomDetail = RoomDetailScopeDto(roomId = room.id, room = room),
+            hydratedRoomIds = emptySet(),
+        )
+
+        val tracker = StreamTransitionTracker()
+        // Before room:<id> arrives, even though latestRoomSeq == 0, room is NOT hydrated -> NONE
+        assertFalse(uncachedOpen.isRoomDetailHydrated(room.id))
+        assertEquals(
+            StreamHapticSignal.NONE,
+            tracker.update(
+                isActive = uncachedOpen.activeRoomDetail?.runStatuses?.any { it.isActive } == true,
+                ready = isRoomDetailSettledForStreamHaptics(true, uncachedOpen.isRoomDetailHydrated(room.id)),
             ),
         )
-        // Listed uncached room with known message history waits until messages or runs hydrate
-        assertFalse(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = true,
-                hasRoomMetadata = true,
-                latestRoomSeq = 12L,
-                messageCount = 0,
-                runStatusCount = 0,
+
+        // First room:<id> snapshot arrives with a pre-existing active run -> hydrates atomically, seeds active, NO START!
+        val activeRun = RoomRunStatusDto(runId = "run-1", roomId = room.id, status = RunStatus.ACTIVE)
+        assertTrue(activeRun.isActive)
+        val activeSnap = SnapshotResponseDto(
+            ok = true,
+            rev = 10L,
+            data = mapOf(
+                "room:${room.id}" to CoreBridgeJson.encodeToJsonElement(
+                    RoomDetailScopeDto(roomId = room.id, room = room, runStatuses = listOf(activeRun)),
+                ),
             ),
         )
-        // Hydrated messages or runStatuses settle immediately
-        assertTrue(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = true,
-                hasRoomMetadata = false,
-                latestRoomSeq = 0L,
-                messageCount = 0,
-                runStatusCount = 1,
+        val hydrated = checkNotNull(WorkspaceSnapshot(activeSnap, uncachedOpen.identityKey()).merge(uncachedOpen))
+        assertTrue(hydrated.isRoomDetailHydrated(room.id))
+        assertEquals(
+            StreamHapticSignal.NONE,
+            tracker.update(
+                isActive = hydrated.activeRoomDetail?.runStatuses?.any { it.isActive } == true,
+                ready = isRoomDetailSettledForStreamHaptics(true, hydrated.isRoomDetailHydrated(room.id)),
             ),
         )
-        assertTrue(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = true,
-                hasRoomMetadata = true,
-                latestRoomSeq = 12L,
-                messageCount = 3,
-                runStatusCount = 0,
-            ),
-        )
-        // Brand-new listed empty room and demo/offline preview settle immediately
-        assertTrue(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = true,
-                hasRoomMetadata = true,
-                latestRoomSeq = 0L,
-                messageCount = 0,
-                runStatusCount = 0,
-            ),
-        )
-        assertTrue(
-            isRoomDetailSettledForStreamHaptics(
-                nativeCoreActive = false,
-                hasRoomMetadata = false,
-                latestRoomSeq = 0L,
-                messageCount = 0,
-                runStatusCount = 0,
-            ),
-        )
+
+        // When that run finishes -> emits COMPLETE; a subsequent new run -> emits START
+        assertEquals(StreamHapticSignal.COMPLETE, tracker.update(isActive = false, ready = true))
+        assertEquals(StreamHapticSignal.START, tracker.update(isActive = true, ready = true))
     }
 }

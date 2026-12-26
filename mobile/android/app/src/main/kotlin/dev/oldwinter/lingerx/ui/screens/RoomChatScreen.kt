@@ -238,6 +238,7 @@ fun RoomChatScreen(
     onSendMessageWithUploads: ((text: String, uploadIds: List<String>, observe: ((ActionResponseDto) -> Unit)?) -> Unit)? = null,
     onSubmitDecision: ((decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
     nativeCoreActive: Boolean = false,
+    detailHydrated: Boolean = true,
     skillManifests: List<SkillManifestDto> = emptyList(),
     focusMessageId: String? = null,
     focusRequest: Long = 0L,
@@ -270,10 +271,7 @@ fun RoomChatScreen(
     val hasActiveRun = remember(detail.runStatuses) { detail.runStatuses.any { it.isActive } }
     val isDetailSettled = isRoomDetailSettledForStreamHaptics(
         nativeCoreActive = nativeCoreActive,
-        hasRoomMetadata = detail.room != null,
-        latestRoomSeq = detail.room?.latestRoomSeq ?: 0L,
-        messageCount = detail.messages.size,
-        runStatusCount = detail.runStatuses.size,
+        detailHydrated = detailHydrated,
     )
     StreamTransitionHapticEffect(
         scopeKey = detail.roomId,

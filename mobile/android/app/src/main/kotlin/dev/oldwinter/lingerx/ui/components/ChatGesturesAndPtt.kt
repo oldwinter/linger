@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.ui.components
 
 import dev.oldwinter.lingerx.core.TownHapticEvent
+import java.util.concurrent.atomic.AtomicLong
 
 /** Haptic signal emitted when a streaming/generation run transitions between idle and active. */
 internal enum class StreamHapticSignal {
@@ -31,20 +32,35 @@ internal class StreamTransitionTracker {
 
 /**
  * Determines whether a room detail snapshot has settled enough to arm [StreamTransitionTracker].
- * Unlisted placeholders (`hasRoomMetadata == false`) and uncached rooms with known history
- * (`latestRoomSeq > 0`) wait until `room:<id>` arrives so a pre-existing active run never fires
- * a spurious `STREAM_START` haptic.
+ * On live native workspaces this waits until a real `room:<id>` payload has hydrated for the
+ * active room, preventing uncached stubs (including `latestRoomSeq == 0` or unlisted threads)
+ * from emitting a spurious `STREAM_START` haptic when a pre-existing active run loads.
  */
 internal fun isRoomDetailSettledForStreamHaptics(
     nativeCoreActive: Boolean,
-    hasRoomMetadata: Boolean,
-    latestRoomSeq: Long,
-    messageCount: Int,
-    runStatusCount: Int,
-): Boolean = !nativeCoreActive ||
-    messageCount > 0 ||
-    runStatusCount > 0 ||
-    (hasRoomMetadata && latestRoomSeq <= 0L)
+    detailHydrated: Boolean,
+): Boolean = !nativeCoreActive || detailHydrated
+
+/**
+ * Returns whether a swipe-to-reply move/release event should proceed.
+ * Pointer-down consumption from child `combinedClickable` is ignored on down, while any consumed
+ * move/release event (e.g. from child `horizontalScroll` code blocks or Markdown tables) aborts.
+ */
+internal fun shouldContinueSwipeEvent(
+    pointerPresent: Boolean,
+    anyChangeConsumed: Boolean,
+): Boolean = pointerPresent && !anyChangeConsumed
+
+/** Monotonic token guard dropping stale async recorder callbacks after cancel, stop, or dispose. */
+internal class CaptureGenerationGuard {
+    private val current = AtomicLong(0L)
+
+    fun nextToken(): Long = current.incrementAndGet()
+
+    fun invalidate(): Long = current.incrementAndGet()
+
+    fun isCurrent(token: Long): Boolean = current.get() == token
+}
 
 /** Converts horizontal pointer delta into logical swipe-to-reply progress (LTR right, RTL left). */
 internal fun directionalSwipeDelta(rawDeltaX: Float, isRtl: Boolean): Float =

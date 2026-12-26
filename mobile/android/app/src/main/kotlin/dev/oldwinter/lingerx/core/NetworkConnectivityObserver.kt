@@ -59,22 +59,24 @@ internal class NetworkHandoverTracker<T : Any> {
 }
 
 /** Deduplicated native command produced by [DiscoveryLifecycleGate]. */
-internal enum class DiscoveryCommand {
-    NONE,
-    START,
-    STOP,
+internal sealed interface DiscoveryCommand {
+    data object NONE : DiscoveryCommand
+    data class START(val generation: Long) : DiscoveryCommand
+    data object STOP : DiscoveryCommand
 }
 
 /**
  * Deduplicating gate for LAN mDNS discovery (`discovery.start` / `discovery.stop`).
  * Discovery runs only while ConnectScreen desires it, native core is ready, and
- * the app is not suspended in the background.
+ * the app is not suspended in the background. A monotonic [startGeneration] ensures
+ * stale async start-failure callbacks can never clear a newer start or stopped state.
  */
 internal class DiscoveryLifecycleGate {
     private var desiredActive: Boolean = false
     private var nativeReady: Boolean = false
     private var suspended: Boolean = false
     private var dispatchedActive: Boolean = false
+    private var startGeneration: Long = 0L
 
     val isActive: Boolean
         get() = dispatchedActive
@@ -98,8 +100,10 @@ internal class DiscoveryLifecycleGate {
     }
 
     @Synchronized
-    fun onStartFailed() {
+    fun onStartFailed(generation: Long): Boolean {
+        if (!dispatchedActive || generation != startGeneration) return false
         dispatchedActive = false
+        return true
     }
 
     @Synchronized
@@ -117,10 +121,12 @@ internal class DiscoveryLifecycleGate {
         return when {
             shouldRun && !dispatchedActive -> {
                 dispatchedActive = true
-                DiscoveryCommand.START
+                startGeneration += 1L
+                DiscoveryCommand.START(startGeneration)
             }
             !shouldRun && dispatchedActive -> {
                 dispatchedActive = false
+                startGeneration += 1L
                 DiscoveryCommand.STOP
             }
             else -> DiscoveryCommand.NONE

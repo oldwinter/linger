@@ -54,7 +54,8 @@ class NetworkAndDiscoveryLifecycleTest {
         assertFalse(gate.isActive)
 
         // Core finishes starting -> single START
-        assertEquals(DiscoveryCommand.START, gate.setNativeReady(true))
+        val start1 = gate.setNativeReady(true)
+        assertTrue(start1 is DiscoveryCommand.START)
         assertTrue(gate.isActive)
 
         // Duplicate desiredActive(true) is deduplicated
@@ -67,8 +68,10 @@ class NetworkAndDiscoveryLifecycleTest {
         // Duplicate suspend is a no-op
         assertEquals(DiscoveryCommand.NONE, gate.setSuspended(true))
 
-        // App returns to foreground while still on Connect -> START
-        assertEquals(DiscoveryCommand.START, gate.setSuspended(false))
+        // App returns to foreground while still on Connect -> START with newer generation
+        val start2 = gate.setSuspended(false)
+        assertTrue(start2 is DiscoveryCommand.START)
+        assertTrue((start2 as DiscoveryCommand.START).generation > (start1 as DiscoveryCommand.START).generation)
         assertTrue(gate.isActive)
 
         // Leaving ConnectScreen -> STOP
@@ -79,17 +82,41 @@ class NetworkAndDiscoveryLifecycleTest {
         assertEquals(DiscoveryCommand.NONE, gate.setDesiredActive(false))
 
         // Re-entering Connect then clearing ViewModel -> STOP on reset
-        assertEquals(DiscoveryCommand.START, gate.setDesiredActive(true))
+        assertTrue(gate.setDesiredActive(true) is DiscoveryCommand.START)
         assertEquals(DiscoveryCommand.STOP, gate.reset())
         assertEquals(DiscoveryCommand.NONE, gate.reset())
 
-        // Failed discovery.start (e.g., STALE_SCOPE) clears dispatchedActive so next reconcile retries
+        // Failed discovery.start with matching generation clears dispatchedActive so next reconcile retries
         assertEquals(DiscoveryCommand.NONE, gate.setDesiredActive(true))
-        assertEquals(DiscoveryCommand.START, gate.setNativeReady(true))
-        gate.onStartFailed()
+        val failedStart = gate.setNativeReady(true) as DiscoveryCommand.START
+        assertTrue(gate.onStartFailed(failedStart.generation))
         assertFalse(gate.isActive)
-        assertEquals(DiscoveryCommand.START, gate.reconcileNow())
+        val retriedStart = gate.reconcileNow() as DiscoveryCommand.START
+        assertTrue(retriedStart.generation > failedStart.generation)
         assertTrue(gate.isActive)
+    }
+
+    @Test
+    fun `discovery lifecycle gate ignores stale onStartFailed from superseded or stopped attempts`() {
+        val gate = DiscoveryLifecycleGate()
+        gate.setDesiredActive(true)
+        val attempt1 = gate.setNativeReady(true) as DiscoveryCommand.START
+
+        // Suspend -> STOP, resume -> newer START(attempt2)
+        assertEquals(DiscoveryCommand.STOP, gate.setSuspended(true))
+        val attempt2 = gate.setSuspended(false) as DiscoveryCommand.START
+        assertTrue(attempt2.generation > attempt1.generation)
+        assertTrue(gate.isActive)
+
+        // Late async failure callback for attempt1 must NOT clear active attempt2
+        assertFalse(gate.onStartFailed(attempt1.generation))
+        assertTrue(gate.isActive)
+        assertEquals(DiscoveryCommand.NONE, gate.reconcileNow())
+
+        // Leaving Connect -> STOP; late failure for attempt2 must also be ignored
+        assertEquals(DiscoveryCommand.STOP, gate.setDesiredActive(false))
+        assertFalse(gate.onStartFailed(attempt2.generation))
+        assertFalse(gate.isActive)
     }
 
     @Test

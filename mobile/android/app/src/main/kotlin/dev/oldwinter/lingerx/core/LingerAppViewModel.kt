@@ -185,7 +185,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val discoveryEligible = current.nativeCoreActive && current.allowsNativeAction("discovery.start")
                 if (discoveryEligible && !lastDiscoveryEligible) {
                     val retry = discoveryGate.reconcileNow()
-                    if (retry == DiscoveryCommand.START) applyDiscoveryCommand(retry)
+                    if (retry is DiscoveryCommand.START) applyDiscoveryCommand(retry)
                 }
                 lastDiscoveryEligible = discoveryEligible
                 val session = current.activeVoiceSession ?: return@collect
@@ -960,7 +960,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         focusMessageId = target.messageId, sourceTab = tab, focusRequest = token,
                         botId = message.sourceBotId(room.tenantId))
                     _uiState.update { if (!it.core.biometricLocked && it.identityKey() == identity && it.route === origin.route)
-                        it.copy(route = chat, activeRoomDetail = loaded) else it }
+                        it.copy(route = chat, activeRoomDetail = loaded, hydratedRoomIds = it.hydratedRoomIds + roomId) else it }
                     if (_uiState.value.route !== chat) return@launch
                     onOpened()
                     if (fromCore) chatActions.loadPins(roomId)
@@ -1028,6 +1028,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     route = targetRoute,
                     roomAccess = ongoing,
                     activeRoomDetail = seededDetail,
+                    hydratedRoomIds = it.hydratedRoomIds + roomId,
                     minimizedVoice = preservedMinimized,
                 )
             }
@@ -1041,6 +1042,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 route = targetRoute,
                 roomAccess = ongoing,
                 activeRoomDetail = seededDetail,
+                hydratedRoomIds = it.hydratedRoomIds - roomId,
                 minimizedVoice = preservedMinimized,
             )
         }
@@ -2639,6 +2641,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 activeVoiceSession = null,
                 minimizedVoice = null,
                 activeRoomDetail = null,
+                hydratedRoomIds = emptySet(),
                 roomsScope = RoomsScopeDto(),
                 liveScope = LiveScopeDto(),
                 libraryScope = LibraryScopeDto(),
@@ -2836,16 +2839,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun applyDiscoveryCommand(command: DiscoveryCommand) {
         when (command) {
             DiscoveryCommand.NONE -> Unit
-            DiscoveryCommand.START -> {
+            is DiscoveryCommand.START -> {
+                val generation = command.generation
                 if (!_uiState.value.allowsNativeAction("discovery.start")) {
-                    discoveryGate.onStartFailed()
+                    discoveryGate.onStartFailed(generation)
                     return
                 }
                 dispatchAsync(
                     type = "discovery.start",
                     observe = { resp ->
                         if (!resp.ok) {
-                            discoveryGate.onStartFailed()
+                            discoveryGate.onStartFailed(generation)
                         }
                     },
                 )
