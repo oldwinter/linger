@@ -29,6 +29,7 @@ data class HtpExtractionResult(
 internal data class HtpExtractStampRecord(
     val versionStamp: String,
     val files: Map<String, String>, // fileName -> sha256
+    val fileSizes: Map<String, Long> = emptyMap(), // fileName -> exact byte length
 )
 
 /**
@@ -74,18 +75,26 @@ object HexagonHtpRuntimeExtractor {
     /**
      * Resolves and prepares `File(context.cacheDir, "htp")` when running on a Qualcomm Snapdragon
      * device with the verified `infer_pack_hexagon_arm64` Split APK installed.
-     * Returns `null` cleanly on non-Qualcomm devices or when the Hexagon split pack is absent.
+     * Clears extracted HTP skels (preserving `.linger_htp_probe.sentinel`) and returns `null`
+     * cleanly on non-Qualcomm devices or when the Hexagon split pack is absent.
      */
     fun prepareForDevice(
         context: Context,
         nativePackManager: NativePackManager?,
         isQualcommDevice: Boolean,
     ): String? {
-        if (!isQualcommDevice || nativePackManager == null) return null
+        val targetDir = File(context.applicationContext.cacheDir, HTP_CACHE_SUBDIR)
+        if (!isQualcommDevice || nativePackManager == null) {
+            clearExtractedCache(targetDir)
+            return null
+        }
         val splitApk = nativePackManager.resolveVerifiedInstalledSplitApkFile(
             NativePackSpec.INFER_PACK_HEXAGON_ARM64,
-        ) ?: return null
-        val targetDir = File(context.applicationContext.cacheDir, HTP_CACHE_SUBDIR)
+        )
+        if (splitApk == null) {
+            clearExtractedCache(targetDir)
+            return null
+        }
         val versionStamp = computeSplitStamp(splitApk)
         return runCatching {
             extractFromSplitApk(
@@ -94,6 +103,38 @@ object HexagonHtpRuntimeExtractor {
                 versionStamp = versionStamp,
             ).htpRuntimeDir.absolutePath
         }.getOrNull()
+    }
+
+    /**
+     * Removes extracted Hexagon QDSP6 skels (`libggml-htp-v*.so`), `manifest.json`, version stamp,
+     * and any orphan `.*.tmp.*` files from app `cacheDir/htp` (e.g. when `infer_pack_hexagon_arm64`
+     * is removed or absent).
+     *
+     * Intentionally preserves `.linger_htp_probe.sentinel` so uninstalling and reinstalling the
+     * Hexagon split pack cannot silently bypass a tripped FastRPC crash-loop circuit breaker;
+     * clearing the sentinel requires an explicit user `resetHtpSafeMode()` action.
+     */
+    fun clearExtractedCacheForApp(context: Context) {
+        clearExtractedCache(File(context.applicationContext.cacheDir, HTP_CACHE_SUBDIR))
+    }
+
+    /**
+     * Removes extracted Hexagon QDSP6 skels, `manifest.json`, version stamp, and orphan `.*.tmp.*`
+     * files inside [htpDir], while intentionally preserving `.linger_htp_probe.sentinel`.
+     */
+    fun clearExtractedCache(htpDir: File) {
+        if (!htpDir.isDirectory) return
+        htpDir.listFiles()?.forEach { child ->
+            if (!child.isFile) return@forEach
+            val name = child.name
+            val shouldDelete = ALLOWED_SKEL_REGEX.matches(name) ||
+                name == "manifest.json" ||
+                name == STAMP_FILENAME ||
+                isOrphanTempFile(name)
+            if (shouldDelete) {
+                runCatching { child.delete() }
+            }
+        }
     }
 
     /**
@@ -142,6 +183,7 @@ object HexagonHtpRuntimeExtractor {
         }
 
         val extractedDigests = linkedMapOf<String, String>()
+        val extractedSizes = linkedMapOf<String, Long>()
         ZipFile(splitApkFile).use { zip ->
             val htpEntries = zip.entries().asSequence()
                 .filter { !it.isDirectory && it.name.startsWith(HTP_ASSET_PREFIX) }
@@ -182,6 +224,7 @@ object HexagonHtpRuntimeExtractor {
                 }
                 atomicWritePrivateFile(targetFile, payload)
                 extractedDigests[baseName] = sha256Hex(payload)
+                extractedSizes[baseName] = payload.size.toLong()
             }
         }
 
@@ -195,12 +238,13 @@ object HexagonHtpRuntimeExtractor {
             throw IllegalArgumentException("Hexagon Split APK missing required assets/htp/manifest.json")
         }
 
-        // Prune stale skels from older split versions while preserving `.linger_htp_probe.sentinel`.
+        // Prune stale skels from older split versions and orphan `.tmp.*` files left behind by
+        // interrupted writes, while preserving `.linger_htp_probe.sentinel`.
         canonicalRoot.listFiles()?.forEach { child ->
             if (!child.isFile) return@forEach
             val name = child.name
-            val isManagedSkel = ALLOWED_SKEL_REGEX.matches(name)
-            if (isManagedSkel && name !in extractedDigests) {
+            val isStaleSkel = ALLOWED_SKEL_REGEX.matches(name) && name !in extractedDigests
+            if (isStaleSkel || isOrphanTempFile(name)) {
                 runCatching { child.delete() }
             }
         }
@@ -208,6 +252,7 @@ object HexagonHtpRuntimeExtractor {
         val stampRecord = HtpExtractStampRecord(
             versionStamp = versionStamp,
             files = extractedDigests,
+            fileSizes = extractedSizes,
         )
         atomicWritePrivateFile(
             File(canonicalRoot, STAMP_FILENAME),
@@ -254,13 +299,19 @@ object HexagonHtpRuntimeExtractor {
     private fun isExtractedCacheValid(dir: File, stamp: HtpExtractStampRecord): Boolean {
         if ("manifest.json" !in stamp.files) return false
         if (!REQUIRED_SKEL_FILENAMES.all { it in stamp.files }) return false
+        if (stamp.fileSizes.size < stamp.files.size) return false
         for ((name, expectedSha) in stamp.files) {
+            val expectedSize = stamp.fileSizes[name] ?: return false
+            if (expectedSize <= 0L) return false
             val f = File(dir, name)
-            if (!f.isFile || f.length() <= 0L) return false
+            if (!f.isFile || f.length() != expectedSize) return false
             if (expectedSha.length != 64) return false
         }
         return true
     }
+
+    private fun isOrphanTempFile(name: String): Boolean =
+        name.startsWith(".") && name.contains(".tmp.")
 
     private fun ensurePrivateDirectory(dir: File) {
         if (!dir.exists() && !dir.mkdirs()) {

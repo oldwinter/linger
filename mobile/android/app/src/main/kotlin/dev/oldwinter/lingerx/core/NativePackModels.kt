@@ -218,6 +218,7 @@ enum class NativePackErrorCode {
     INVALID_APK,
     UNSUPPORTED_ABI,
     UNSUPPORTED_ANDROID_API,
+    UNSUPPORTED_SOC,
     INSTALL_DECLINED,
     INSTALL_FAILED,
     REMOVE_FAILED,
@@ -335,6 +336,31 @@ object NativePackCatalog {
             if (clean in spec.supportedAbis) return clean
         }
         return null
+    }
+
+    /**
+     * Pure JVM-testable device eligibility gate enforced at the [NativePackManager] boundary:
+     * validates both minimum Android API level and SoC vendor requirements (e.g. Qualcomm
+     * Snapdragon-only `infer_pack_hexagon_arm64`) so non-Qualcomm devices never download,
+     * install, or resolve a Hexagon split APK.
+     */
+    fun requireDeviceEligibility(
+        spec: NativePackSpec,
+        deviceSdkInt: Int,
+        isQualcommDevice: Boolean,
+    ) {
+        if (deviceSdkInt < spec.minAndroidApi) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_ANDROID_API,
+                "${spec.splitName} requires Android API ${spec.minAndroidApi}+ (current API $deviceSdkInt).",
+            )
+        }
+        if (spec.requiresQualcommSnapdragon && !isQualcommDevice) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_SOC,
+                "${spec.splitName} is only supported on Qualcomm Snapdragon devices.",
+            )
+        }
     }
 
     fun resolveEndpointCandidates(

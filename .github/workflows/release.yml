@@ -941,7 +941,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RELEASE_DRY_RUN" = "true" ]; then
-            echo "::error::Refusing to publish infer_pack_base_arm64 during dry_run=true."
+            echo "::error::Refusing to publish infer_pack_base_arm64 and infer_pack_hexagon_arm64 during dry_run=true."
             exit 1
           fi
           (cd infer-pack && sha256sum -c SHA256SUMS.txt)

@@ -630,4 +630,44 @@ class NativePackManagerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `NativePackManager boundary enforces requiresQualcommSnapdragon for Hexagon pack and allows Base pack on non-Qualcomm`() {
+        val hex = NativePackSpec.INFER_PACK_HEXAGON_ARM64
+        val base = NativePackSpec.INFER_PACK_BASE_ARM64
+
+        // Non-Qualcomm (e.g. MediaTek Dimensity) rejects Hexagon pack with UNSUPPORTED_SOC.
+        val socErr = runCatching {
+            NativePackCatalog.requireDeviceEligibility(
+                spec = hex,
+                deviceSdkInt = 35,
+                isQualcommDevice = false,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.UNSUPPORTED_SOC, socErr?.code)
+
+        // Qualcomm Snapdragon API 29+ passes Hexagon pack eligibility.
+        NativePackCatalog.requireDeviceEligibility(
+            spec = hex,
+            deviceSdkInt = 29,
+            isQualcommDevice = true,
+        )
+
+        // Qualcomm API 28 fails with UNSUPPORTED_ANDROID_API.
+        val apiErr = runCatching {
+            NativePackCatalog.requireDeviceEligibility(
+                spec = hex,
+                deviceSdkInt = 28,
+                isQualcommDevice = true,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.UNSUPPORTED_ANDROID_API, apiErr?.code)
+
+        // Base inference pack does NOT require Qualcomm and passes on Dimensity API 29+.
+        NativePackCatalog.requireDeviceEligibility(
+            spec = base,
+            deviceSdkInt = 35,
+            isQualcommDevice = false,
+        )
+    }
 }

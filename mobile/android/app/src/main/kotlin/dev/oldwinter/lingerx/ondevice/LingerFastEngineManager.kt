@@ -1112,29 +1112,31 @@ class LingerFastEngineManager(
         internal fun resolveBackendLabel(
             requested: AcceleratorPreference,
             probe: NativeHardwareProbeInfo?,
-        ): String = when (requested) {
-            AcceleratorPreference.CPU -> "CPU (GGML)"
-            AcceleratorPreference.NPU -> {
-                val arch = probe?.htpArchDetected?.takeIf { it.isNotBlank() }
-                when {
+        ): String {
+            val htpActive = probe != null && probe.htpAvailable && !probe.htpSafeModeTripped &&
+                probe.activeBackend.equals("hexagon-htp", ignoreCase = true)
+            val htpArch = probe?.htpArchDetected?.trim().orEmpty()
+                .takeUnless { it.equals("none", ignoreCase = true) }
+                .orEmpty()
+            val vulkanLabel = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
+                ?.let { "Vulkan ($it)" }
+                ?: "Vulkan GPU"
+            return when (requested) {
+                AcceleratorPreference.CPU -> "CPU (GGML)"
+                AcceleratorPreference.NPU -> when {
                     probe?.htpSafeModeTripped == true -> "CPU (HTP safe mode)"
-                    probe?.htpAvailable == true && arch != null -> "Hexagon HTP ($arch)"
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    probe != null -> "CPU (GGML)"
                     else -> "Hexagon HTP"
                 }
-            }
-            AcceleratorPreference.GPU -> {
-                val gpu = probe?.vulkanDeviceName?.takeIf { it.isNotBlank() }
-                if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-            }
-            AcceleratorPreference.AUTO -> {
-                if (probe != null && probe.htpAvailable && !probe.htpSafeModeTripped) {
-                    val arch = probe.htpArchDetected.takeIf { it.isNotBlank() }
-                    if (arch != null) "Hexagon HTP ($arch)" else "Hexagon HTP"
-                } else if (probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted) {
-                    val gpu = probe.vulkanDeviceName.takeIf { it.isNotBlank() }
-                    if (gpu != null) "Vulkan ($gpu)" else "Vulkan GPU"
-                } else {
-                    "CPU (GGML)"
+                AcceleratorPreference.GPU -> vulkanLabel
+                AcceleratorPreference.AUTO -> when {
+                    htpActive && htpArch.isNotEmpty() -> "Hexagon HTP ($htpArch)"
+                    htpActive -> "Hexagon HTP"
+                    probe != null && probe.vulkanAvailable && !probe.vulkanBlacklisted -> vulkanLabel
+                    else -> "CPU (GGML)"
                 }
             }
         }

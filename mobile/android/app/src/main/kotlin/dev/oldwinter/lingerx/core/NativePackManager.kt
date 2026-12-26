@@ -8,6 +8,8 @@ import android.content.pm.PackageInstaller
 import android.os.Build
 import dalvik.system.BaseDexClassLoader
 import dev.oldwinter.lingerx.BuildConfig
+import dev.oldwinter.lingerx.ondevice.DeviceHardwareInspector
+import dev.oldwinter.lingerx.ondevice.HexagonHtpRuntimeExtractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +43,7 @@ class NativePackManager(
     private val appContext: Context,
     private val scope: CoroutineScope,
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val isQualcommDeviceProvider: () -> Boolean = { DeviceHardwareInspector.isCurrentDeviceQualcomm() },
 ) {
     private val states = ConcurrentHashMap<NativePackId, MutableStateFlow<NativePackUiState>>()
     private val activeJobs = ConcurrentHashMap<NativePackId, Job>()
@@ -67,17 +70,17 @@ class NativePackManager(
     fun isReady(packId: NativePackId): Boolean {
         val spec = NativePackSpec.ALL.firstOrNull { it.id == packId } ?: return false
         if (!spec.availableInCurrentPhase) return false
-        if (sdkIntProvider() < spec.minAndroidApi) return false
+        if (checkDeviceEligibilityError(spec) != null) return false
         return detectInstallSource(spec) != NativePackInstallSource.NOT_INSTALLED
     }
 
     /**
      * Resolves a native library directory containing [spec]'s `.so` libraries when installed
      * via Split APK or bundled in the base APK; returns null when not yet installed or when
-     * the device API level is below [NativePackSpec.minAndroidApi].
+     * the device is ineligible for [spec].
      */
     fun resolveInstalledNativeLibDir(spec: NativePackSpec): File? {
-        if (sdkIntProvider() < spec.minAndroidApi) return null
+        if (checkDeviceEligibilityError(spec) != null) return null
         val loader = appContext.classLoader as? BaseDexClassLoader
         if (loader != null) {
             val firstLib = spec.requiredLibraryNames.firstOrNull()
@@ -97,11 +100,12 @@ class NativePackManager(
     }
 
     /**
-     * Resolves the installed Split APK file on disk for [spec] when installed via Android Split APK
-     * and verified against the host app's signing certificate and versionCode; returns null otherwise.
+     * Resolves the installed Split APK file on disk for [spec] when installed via Android Split APK,
+     * eligible for this device (API level & SoC vendor), and verified against the host app's signing
+     * certificate and versionCode; returns null otherwise.
      */
     fun resolveVerifiedInstalledSplitApkFile(spec: NativePackSpec): File? {
-        if (sdkIntProvider() < spec.minAndroidApi) return null
+        if (checkDeviceEligibilityError(spec) != null) return null
         val appInfo = appContext.applicationInfo
         val splitNames = appInfo.splitNames ?: return null
         val splitDirs = appInfo.splitSourceDirs ?: return null
@@ -135,13 +139,17 @@ class NativePackManager(
             flow.value = NativePackUiState.initial(spec)
             return
         }
-        if (sdkIntProvider() < spec.minAndroidApi) {
+        val eligibilityErr = checkDeviceEligibilityError(spec)
+        if (eligibilityErr != null) {
+            if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
+                HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
+            }
             flow.update {
                 it.copy(
                     phase = NativePackPhase.UNSUPPORTED_DEVICE,
                     installSource = NativePackInstallSource.NOT_INSTALLED,
-                    errorCode = NativePackErrorCode.UNSUPPORTED_ANDROID_API,
-                    errorDetail = "Requires Android API ${spec.minAndroidApi}+ (current API ${sdkIntProvider()}).",
+                    errorCode = eligibilityErr.code,
+                    errorDetail = eligibilityErr.message,
                 )
             }
             return
@@ -225,12 +233,14 @@ class NativePackManager(
             return
         }
         val sdkInt = sdkIntProvider()
-        if (sdkInt < spec.minAndroidApi) {
+        val eligibilityErr = checkDeviceEligibilityError(spec)
+        if (eligibilityErr != null) {
             flow.update {
                 it.copy(
                     phase = NativePackPhase.UNSUPPORTED_DEVICE,
-                    errorCode = NativePackErrorCode.UNSUPPORTED_ANDROID_API,
-                    errorDetail = "${spec.splitName} requires Android API ${spec.minAndroidApi}+ (current API $sdkInt).",
+                    installSource = NativePackInstallSource.NOT_INSTALLED,
+                    errorCode = eligibilityErr.code,
+                    errorDetail = eligibilityErr.message,
                 )
             }
             return
@@ -241,7 +251,7 @@ class NativePackManager(
         }
         if (flow.value.isBusy || activeJobs[packId]?.isActive == true) return
 
-        val abi = NativePackCatalog.selectSupportedAbi(spec, Build.SUPPORTED_ABIS.toList())
+        val abi = NativePackCatalog.selectSupportedAbi(spec, Build.SUPPORTED_ABIS.orEmpty().toList())
         if (abi == null) {
             flow.update {
                 it.copy(
@@ -431,6 +441,20 @@ class NativePackManager(
         val spec = NativePackSpec.ALL.firstOrNull { it.id == packId } ?: return
         val flow = states.getOrPut(packId) { MutableStateFlow(computeInitialState(spec)) }
         if (flow.value.isBusy) return
+        val eligibilityErr = checkDeviceEligibilityError(spec)
+        if (eligibilityErr != null) {
+            clearStaged(spec)
+            flow.update {
+                it.copy(
+                    phase = NativePackPhase.UNSUPPORTED_DEVICE,
+                    installSource = NativePackInstallSource.NOT_INSTALLED,
+                    cachedApkBytes = computeCachedBytes(spec),
+                    errorCode = eligibilityErr.code,
+                    errorDetail = eligibilityErr.message,
+                )
+            }
+            return
+        }
         if (isReady(packId)) {
             refreshStatus(packId)
             return
@@ -597,6 +621,11 @@ class NativePackManager(
             PackageInstaller.STATUS_SUCCESS -> {
                 stagedApks.remove(spec.id)
                 stagedManifests.remove(spec.id)
+                if (operation == NativePackInstallReceiver.OP_REMOVE &&
+                    spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64
+                ) {
+                    HexagonHtpRuntimeExtractor.clearExtractedCacheForApp(appContext)
+                }
                 refreshStatus(spec.id)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
@@ -688,10 +717,10 @@ class NativePackManager(
         if (!spec.availableInCurrentPhase) {
             return NativePackUiState.initial(spec)
         }
-        val sdkInt = sdkIntProvider()
-        val abi = NativePackCatalog.selectSupportedAbi(spec, Build.SUPPORTED_ABIS.toList())
+        val eligibilityErr = checkDeviceEligibilityError(spec)
+        val abi = NativePackCatalog.selectSupportedAbi(spec, Build.SUPPORTED_ABIS.orEmpty().toList())
             ?: spec.supportedAbis.first()
-        if (sdkInt < spec.minAndroidApi) {
+        if (eligibilityErr != null) {
             return NativePackUiState(
                 packId = spec.id,
                 splitName = spec.splitName,
@@ -701,8 +730,8 @@ class NativePackManager(
                 minAndroidApi = spec.minAndroidApi,
                 engineVersion = spec.engineVersion,
                 estimatedBytes = spec.estimatedBytes,
-                errorCode = NativePackErrorCode.UNSUPPORTED_ANDROID_API,
-                errorDetail = "Requires Android API ${spec.minAndroidApi}+ (current API $sdkInt).",
+                errorCode = eligibilityErr.code,
+                errorDetail = eligibilityErr.message,
             )
         }
         val source = detectInstallSource(spec)
@@ -790,6 +819,19 @@ class NativePackManager(
         if (!dir.exists()) return 0L
         return dir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
     }
+
+    internal fun checkDeviceEligibilityError(spec: NativePackSpec): NativePackException? =
+        runCatching {
+            NativePackCatalog.requireDeviceEligibility(
+                spec = spec,
+                deviceSdkInt = sdkIntProvider(),
+                isQualcommDevice = isQualcommDeviceProvider(),
+            )
+            null
+        }.getOrElse { err ->
+            err as? NativePackException
+                ?: NativePackException(NativePackErrorCode.UNSUPPORTED_SOC, err.message ?: "Unsupported device.")
+        }
 
     @Suppress("DEPRECATION")
     private fun packageVersionCode(info: PackageInfo): Long =

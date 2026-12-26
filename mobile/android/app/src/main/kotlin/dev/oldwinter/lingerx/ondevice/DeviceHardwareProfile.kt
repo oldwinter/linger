@@ -342,7 +342,7 @@ object DeviceHardwareInspector {
             isFlagshipSoc = isDimensityFlagship || isSnapdragonFlagship,
         )
 
-        val nativeHtpArch = nativeProbe?.htpArchDetected?.trim().orEmpty()
+        val nativeHtpArch = normalizeHtpArch(nativeProbe?.htpArchDetected)
         val effectiveHexagonHtp = nativeHtpArch.ifBlank { hexagonHtp }
 
         return DeviceHardwareProfile(
@@ -437,7 +437,7 @@ object DeviceHardwareInspector {
             activeBackend = obj["active_backend"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             htpAvailable = readFlag("htp_available"),
             htpSafeModeTripped = readFlag("htp_safe_mode_tripped"),
-            htpArchDetected = obj["htp_arch_detected"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htpArchDetected = normalizeHtpArch(obj["htp_arch_detected"]?.jsonPrimitive?.contentOrNull),
             htpSocName = obj["htp_soc_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             htpVtcmMb = (obj["htp_vtcm_mb"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
             htpHvxCount = (obj["htp_hvx_count"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
@@ -445,6 +445,11 @@ object DeviceHardwareInspector {
             htpMultiSessionSupported = readFlag("htp_multi_session_supported"),
         )
     }
+
+    internal fun normalizeHtpArch(raw: String?): String =
+        raw?.trim().orEmpty()
+            .takeUnless { it.equals("none", ignoreCase = true) }
+            .orEmpty()
 
     internal fun isQualcommSoc(socModel: String, hardware: String, deviceModel: String = ""): Boolean {
         val combined = "$socModel $hardware $deviceModel".lowercase(Locale.US)
