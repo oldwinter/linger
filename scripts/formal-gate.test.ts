@@ -3,12 +3,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildTraceConfig,
+  classifyCrosscheckOutcome,
+  parseJsonlTrace,
+  renderTlaValue,
+  renderTraceDataModule,
+  runCrosscheckSuite,
+  validateCrosscheckManifest,
+} from "./formal/crosscheck-runner.mjs";
+import {
   loadManifest,
   parseCheckOutput,
+  parseCrosscheckOutput,
   parseMutationOutput,
   parseTlaTsOutput,
   runFormalGate,
   validateCheckResult,
+  validateCrosscheckResult,
   validateMutationResult,
 } from "./formal/formal-gate.mjs";
 import {
@@ -1161,5 +1172,377 @@ Error: Invariant is violated.
 
     expect(result.complete).toBe(false);
     expect(result.states).toEqual({ generated: 17, distinct: 17, left: 12 });
+  });
+});
+
+describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail-closed validation", () => {
+  it("inverts TLC verdicts fail-closed for trace replay", () => {
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "COUNTEREXAMPLE",
+        violatedChecks: ["TraceUnfinished"],
+        distinctStates: 9,
+        generatedStates: 10,
+        leftOnQueue: 1,
+      }),
+    ).toEqual({
+      verdict: "AGREES",
+      reason: "trace-replayed",
+      states: { distinct: 9, generated: 10, left: 1 },
+    });
+
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "PASS",
+        violatedChecks: [],
+        distinctStates: 6,
+        generatedStates: 6,
+        leftOnQueue: 0,
+      }),
+    ).toEqual({
+      verdict: "DISAGREES",
+      reason: "trace-rejected-by-model",
+      states: { distinct: 6, generated: 6, left: 0 },
+    });
+
+    // Wrong violated check or multiple violated checks fail closed as ERROR.
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "COUNTEREXAMPLE",
+        violatedChecks: ["NoDeadlock"],
+        distinctStates: 4,
+        generatedStates: 5,
+        leftOnQueue: 1,
+      }).verdict,
+    ).toBe("ERROR");
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "COUNTEREXAMPLE",
+        violatedChecks: ["TraceUnfinished", "CommittedEditsPreserved"],
+        distinctStates: 4,
+        generatedStates: 5,
+        leftOnQueue: 1,
+      }).verdict,
+    ).toBe("ERROR");
+
+    // Incomplete PASS (non-zero queue or zero distinct states) fails closed as ERROR.
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "PASS",
+        violatedChecks: [],
+        distinctStates: 6,
+        generatedStates: 6,
+        leftOnQueue: 2,
+      }).verdict,
+    ).toBe("ERROR");
+
+    // UNCHECKED and ERROR always fail closed as ERROR.
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "UNCHECKED",
+        uncheckedReasons: ["timeout"],
+        distinctStates: null,
+        generatedStates: null,
+        leftOnQueue: null,
+      }),
+    ).toMatchObject({
+      verdict: "ERROR",
+      reason: "tlc-unchecked: timeout",
+    });
+    expect(
+      classifyCrosscheckOutcome({
+        verdict: "ERROR",
+        errorLines: ["*** Parse Error"],
+        exitCode: 150,
+        distinctStates: null,
+        generatedStates: null,
+        leftOnQueue: null,
+      }),
+    ).toMatchObject({
+      verdict: "ERROR",
+      reason: "tlc-error: *** Parse Error",
+    });
+  });
+
+  it("renders valid TLA+ literals with proper escaping and rejects unsafe JS values fail-closed", () => {
+    expect(renderTlaValue(true)).toBe("TRUE");
+    expect(renderTlaValue(false)).toBe("FALSE");
+    expect(renderTlaValue(42)).toBe("42");
+    expect(renderTlaValue(-7)).toBe("-7");
+    expect(renderTlaValue('a\\b"c\nd\te\r')).toBe('"a\\\\b\\"c\\nd\\te\\r"');
+    expect(renderTlaValue([1, "x", false])).toBe('<<1, "x", FALSE>>');
+    expect(renderTlaValue(new Set(["c1", "s1"]))).toBe('{"c1", "s1"}');
+    expect(renderTlaValue({ $set: [] })).toBe("{}");
+    expect(renderTlaValue({ $set: ["c1"] })).toBe('{"c1"}');
+    expect(
+      renderTlaValue({ action: "Step", seq: 1, edits: { $set: ["c1"] } }),
+    ).toBe('[action |-> "Step", seq |-> 1, edits |-> {"c1"}]');
+
+    expect(() => renderTlaValue(undefined)).toThrow(/undefined/);
+    expect(() => renderTlaValue(null)).toThrow(/null/);
+    expect(() => renderTlaValue(Number.NaN)).toThrow(/non-finite/);
+    expect(() => renderTlaValue(Number.POSITIVE_INFINITY)).toThrow(
+      /non-finite/,
+    );
+    expect(() => renderTlaValue(Number.NEGATIVE_INFINITY)).toThrow(
+      /non-finite/,
+    );
+    expect(() => renderTlaValue(1.5)).toThrow(/non-integer/);
+    expect(() => renderTlaValue({})).toThrow(/empty object/);
+    expect(() => renderTlaValue({ "bad-key": 1 })).toThrow(
+      /Invalid TLA\+ record field/,
+    );
+    expect(() => renderTlaValue("\u0000")).toThrow(/control character/);
+
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    expect(() => renderTlaValue(cyclic)).toThrow(/Circular reference/);
+  });
+
+  it("parses JSONL traces strictly and renders TraceData.tla and MCTrace.cfg", () => {
+    const steps = parseJsonlTrace(
+      '{"action":"A","seq":1}\n{"action":"B","seq":2}\n',
+      "sample.jsonl",
+    );
+    expect(steps).toHaveLength(2);
+    const moduleText = renderTraceDataModule(steps);
+    expect(moduleText).toContain("---- MODULE TraceData ----");
+    expect(moduleText).toContain('[action |-> "A", seq |-> 1]');
+    expect(moduleText).toContain('[action |-> "B", seq |-> 2]');
+
+    const cfg = buildTraceConfig({ constants: { MaxAttempts: 2 } });
+    expect(cfg).toContain("INIT TraceInit");
+    expect(cfg).toContain("NEXT TraceNext");
+    expect(cfg).toContain("CONSTANT MaxAttempts = 2");
+    expect(cfg).toContain("INVARIANT TraceUnfinished");
+    expect(cfg).toContain("CHECK_DEADLOCK FALSE");
+
+    expect(() => parseJsonlTrace("", "empty.jsonl")).toThrow(/empty/);
+    expect(() => parseJsonlTrace('{"action":"A"}\n\n{"action":"B"}\n')).toThrow(
+      /blank line/,
+    );
+    expect(() => parseJsonlTrace("{not-json}\n")).toThrow(/invalid JSON/);
+    expect(() => parseJsonlTrace("[1,2]\n")).toThrow(/must be a JSON object/);
+    expect(() => parseJsonlTrace('{"seq":1}\n')).toThrow(
+      /non-empty string "action"/,
+    );
+  });
+
+  it("validates both repository crosscheck manifests and rejects malformed manifests or minTraces shortfalls", async () => {
+    const gateManifest = loadManifest();
+    for (const entry of gateManifest.models) {
+      expect(entry.crosscheck?.manifest).toBeTruthy();
+      expect(entry.crosscheck?.script).toBeTruthy();
+      const absManifest = join(process.cwd(), entry.crosscheck.manifest);
+      const manifestObj = JSON.parse(readFileSync(absManifest, "utf8"));
+      const manifestDir = join(absManifest, "..");
+      expect(
+        validateCrosscheckManifest(manifestObj, manifestDir),
+        `${entry.id} crosscheck manifest validation`,
+      ).toEqual([]);
+      expect(manifestObj.minTraces).toBeGreaterThanOrEqual(30);
+      expect(manifestObj.negativeProbes.length).toBeGreaterThanOrEqual(1);
+    }
+
+    const badErrors = validateCrosscheckManifest({
+      schemaVersion: 2,
+      modelId: "",
+      traceModule: "bad-mod",
+      traceSpecFile: "",
+      modelSpecFiles: [],
+      minTraces: 0,
+      recorder: { command: [], envVar: "" },
+      negativeProbes: [],
+    });
+    expect(badErrors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("unsupported crosscheck schemaVersion"),
+        expect.stringContaining("modelId"),
+        expect.stringContaining("traceModule"),
+        expect.stringContaining("modelSpecFiles"),
+        expect.stringContaining("minTraces"),
+        expect.stringContaining("recorder.command"),
+        expect.stringContaining("negativeProbes"),
+      ]),
+    );
+
+    // Fail closed when tracesDir has fewer traces than minTraces (including 0 traces).
+    const dir = mkdtempSync(join(tmpdir(), "linger-crosscheck-min-"));
+    try {
+      const modelSpec = join(dir, "Mini.tla");
+      const traceSpec = join(dir, "TraceMini.tla");
+      const emptyTraces = join(dir, "traces");
+      const manifestPath = join(dir, "manifest.json");
+      writeFileSync(modelSpec, "---- MODULE Mini ----\n====\n");
+      writeFileSync(traceSpec, "---- MODULE TraceMini ----\n====\n");
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          modelId: "mini",
+          traceModule: "TraceMini",
+          traceSpecFile: "TraceMini.tla",
+          modelSpecFiles: ["Mini.tla"],
+          minTraces: 3,
+          recorder: { command: ["node", "-e", "0"], envVar: "OUT" },
+          negativeProbes: [
+            {
+              id: "neg-1",
+              description: "bad step",
+              steps: [{ action: "Bad" }],
+            },
+          ],
+        }),
+      );
+      await expect(
+        runCrosscheckSuite({ manifestPath, tracesDir: emptyTraces }),
+      ).rejects.toThrow(/does not exist/);
+
+      const oneTraceDir = mkdtempSync(join(dir, "one-"));
+      writeFileSync(join(oneTraceDir, "01.jsonl"), '{"action":"Step"}\n');
+      await expect(
+        runCrosscheckSuite({ manifestPath, tracesDir: oneTraceDir }),
+      ).rejects.toThrow(/Insufficient traces.*found 1, required minTraces=3/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates crosscheck output contract and supports formal-gate --crosscheck mode", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "linger-gate-crosscheck-"));
+    const passReplay = join(dir, "pass-replay.mjs");
+    const vacuousReplay = join(dir, "vacuous-replay.mjs");
+    const reportPath = join(dir, "crosscheck-report.json");
+
+    const passReport = {
+      modelId: "demo",
+      traceModule: "TraceDemo",
+      tool: { name: "TLC", version: "1.7.4" },
+      minTraces: 30,
+      totalTraces: 32,
+      agrees: 32,
+      disagrees: 0,
+      errors: 0,
+      negativeProbes: { total: 2, rejected: 2, vacuous: 0, errors: 0 },
+      durationMs: 1200,
+      recorderDurationMs: 200,
+      replayDurationMs: 1000,
+      verdict: "PASS",
+      failureReasons: [],
+    };
+    writeFileSync(
+      passReplay,
+      [
+        'console.log("Verdict: PASS");',
+        `console.log("CROSSCHECK_REPORT " + ${JSON.stringify(JSON.stringify(passReport))});`,
+      ].join("\n"),
+    );
+
+    const vacuousReport = {
+      ...passReport,
+      negativeProbes: { total: 2, rejected: 1, vacuous: 1, errors: 0 },
+      verdict: "DISAGREES",
+      failureReasons: ["negative-probe bad: expected DISAGREES, got AGREES"],
+    };
+    writeFileSync(
+      vacuousReplay,
+      [
+        'console.log("Verdict: DISAGREES");',
+        `console.log("CROSSCHECK_REPORT " + ${JSON.stringify(JSON.stringify(vacuousReport))});`,
+        "process.exitCode = 1;",
+      ].join("\n"),
+    );
+
+    try {
+      const parsed = parseCrosscheckOutput(
+        `Verdict: PASS\nCROSSCHECK_REPORT ${JSON.stringify(passReport)}\n`,
+      );
+      expect(
+        validateCrosscheckResult(
+          { crosscheck: { minTraces: 30 } },
+          { ...parsed, exitCode: 0 },
+          "1.7.4",
+        ),
+      ).toEqual([]);
+
+      const baseManifest = {
+        schemaVersion: 1,
+        checker: {
+          name: "TLC",
+          version: "1.7.4",
+          seed: "deterministic-bfs",
+          tracePolicy: "temporary-workspace-equivalent-to-noGenerateSpecTE",
+        },
+        tlaTs: {
+          package: "tla",
+          version: "0.0.22",
+          seed: 20261219,
+          fingerprintPolynomial: 29,
+          models: [],
+        },
+        models: [
+          {
+            id: "demo",
+            skill: ".agents/skills/demo",
+            script: passReplay,
+            crosscheck: {
+              script: passReplay,
+              manifest: ".agents/skills/demo/crosscheck/manifest.json",
+              minTraces: 30,
+            },
+            expectedChecks: ["NoDeadlock"],
+            expectedActions: ["Init"],
+          },
+        ],
+      };
+
+      const passRun = await runFormalGate({
+        manifest: baseManifest,
+        crosscheck: true,
+        reportPath,
+      });
+      expect(passRun.ok).toBe(true);
+      const written = JSON.parse(readFileSync(reportPath, "utf8"));
+      expect(written.crosscheckChecks[0]).toMatchObject({
+        id: "demo",
+        totalTraces: 32,
+        agrees: 32,
+        disagrees: 0,
+        errorsCount: 0,
+        verdict: "PASS",
+        errors: [],
+      });
+
+      const vacuousRun = await runFormalGate({
+        manifest: {
+          ...baseManifest,
+          models: [
+            {
+              ...baseManifest.models[0],
+              crosscheck: {
+                ...baseManifest.models[0].crosscheck,
+                script: vacuousReplay,
+              },
+            },
+          ],
+        },
+        crosscheck: true,
+      });
+      expect(vacuousRun.ok).toBe(false);
+      expect(vacuousRun.report.crosscheckChecks[0].errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("vacuous trace spec"),
+          expect.stringContaining("crosscheck child exited with 1"),
+        ]),
+      );
+
+      const emptyRun = await runFormalGate({
+        manifest: { ...baseManifest, models: [] },
+        crosscheck: true,
+      });
+      expect(emptyRun.ok).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
