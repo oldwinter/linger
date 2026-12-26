@@ -145,6 +145,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
 
   let originalRuntime: TenantAgentRecord["runtime"] | undefined;
   let patchedRevision: number | undefined;
+  let testFailed = false;
 
   try {
     await harness.connectOwnerComputer();
@@ -497,10 +498,14 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
       await expect(agentInfoPanel).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
     });
 
-    expect(pageErrors).toEqual([]);
     await checkConsole();
+    expect(pageErrors).toEqual([]);
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
     await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
+    const postDrainPageErrors = [...pageErrors];
     if (originalRuntime !== undefined && patchedRevision !== undefined) {
       await page.request
         .patch(`/v0/tenants/${tenantId}/agents/${AGENT_ACTOR_ID}`, {
@@ -510,6 +515,9 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
           },
         })
         .catch(() => undefined);
+    }
+    if (!testFailed) {
+      expect(postDrainPageErrors).toEqual([]);
     }
   }
 });

@@ -1175,6 +1175,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   let computerName = "Mac Studio";
   let directRoomPath = `/t/${tenantId}/rooms/room_direct_e2e_1/chat`;
 
+  let testFailed = false;
   try {
     if (STANDALONE_MODE) {
       standaloneServer = await startStandaloneStaticServer();
@@ -1414,10 +1415,14 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
       await assertViewportHealth(page);
     });
 
-    expect(pageErrors).toEqual([]);
     await checkConsole();
+    expect(pageErrors).toEqual([]);
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
     await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
+    const postDrainPageErrors = [...pageErrors];
     for (const item_id of snoozed) {
       const response = await page.request.post(
         `/v0/tenants/${tenantId}/inbox/needs-you/unsnooze`,
@@ -1429,6 +1434,9 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
     }
     if (standaloneServer) {
       await standaloneServer.close();
+    }
+    if (!testFailed) {
+      expect(postDrainPageErrors).toEqual([]);
     }
   }
 });
