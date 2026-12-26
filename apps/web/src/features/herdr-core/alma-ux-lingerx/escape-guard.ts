@@ -48,6 +48,10 @@ const PROTECTED_TERMINAL_SURFACE_SELECTOR = [
   '[data-testid="herdr-light-view"]',
   '[data-testid="herdr-image-lightbox"]',
   '[data-testid="herdr-subagent-drawer"]',
+  '[data-testid="herdr-archive-drawer"]',
+  '[data-testid="herdr-rewind-dialog"]',
+  '[data-testid="herdr-branch-dialog"]',
+  '[data-testid="herdr-sleep-settings-panel"]',
   '[data-testid="worktree-diff-stepin"]',
   "[data-pane-toolbar]",
 ].join(", ");
