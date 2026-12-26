@@ -4,6 +4,10 @@ export const settingsDeclutterMessages = defineMessages(
   "settingsDeclutterLingerx",
   {
     airgapTechDetailsSummary: "View technical details",
+    airgapDegradedProcessesBadge: {
+      one: "{count} process not locked",
+      other: "{count} processes not locked",
+    },
     privacyCoverageSummary: "Protected scope & technical notes",
     privacyAdvancedToolsSummary: "Advanced redaction tester & auto-review",
     savingsSelectFallback: "Select reference model",

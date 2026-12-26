@@ -1,6 +1,9 @@
 {
   "settingsDeclutterLingerx": {
     "airgapTechDetailsSummary": "查看技术细节",
+    "airgapDegradedProcessesBadge": {
+      "other": "{count} 个进程未锁定"
+    },
     "privacyCoverageSummary": "了解生效范围与技术说明",
     "privacyAdvancedToolsSummary": "高级测试与自动复审",
     "savingsSelectFallback": "选择对标模型",
