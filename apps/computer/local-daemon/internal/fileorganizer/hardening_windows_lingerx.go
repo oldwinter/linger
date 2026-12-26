@@ -13,11 +13,33 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func windowsOwnerMatches(owner, current *windows.SID) bool {
+func tokenHasAdminMembership(direct, linked func(*windows.SID) bool, adminSID *windows.SID) bool {
+	if direct != nil && direct(adminSID) {
+		return true
+	}
+	return linked != nil && linked(adminSID)
+}
+
+func currentProcessDirectAdmin(adminSID *windows.SID) bool {
+	member, err := windows.Token(0).IsMember(adminSID)
+	return err == nil && member
+}
+
+func currentProcessLinkedAdmin(adminSID *windows.SID) bool {
+	linked, err := windows.GetCurrentProcessToken().GetLinkedToken()
+	if err != nil {
+		return false
+	}
+	defer linked.Close()
+	member, err := linked.IsMember(adminSID)
+	return err == nil && member
+}
+
+func windowsOwnerMatches(owner, current *windows.SID, directAdmin, linkedAdmin func(*windows.SID) bool) bool {
 	if owner == nil {
 		return false
 	}
-	if windows.EqualSid(owner, current) {
+	if current != nil && windows.EqualSid(owner, current) {
 		return true
 	}
 	if !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
@@ -27,8 +49,7 @@ func windowsOwnerMatches(owner, current *windows.SID) bool {
 	if err != nil {
 		return false
 	}
-	member, err := windows.GetCurrentProcessToken().IsMember(adminSID)
-	return err == nil && member
+	return tokenHasAdminMembership(directAdmin, linkedAdmin, adminSID)
 }
 
 // tightenPinnedDirOS applies a protected owner-only DACL directly on the
@@ -87,7 +108,7 @@ func tightenPinnedDirOS(dirRoot *os.Root) error {
 	}
 	owner, _, err := sd.Owner()
 	current, currentErr := statefs.CurrentSID()
-	if err != nil || currentErr != nil || !windowsOwnerMatches(owner, current) {
+	if err != nil || currentErr != nil || !windowsOwnerMatches(owner, current, currentProcessDirectAdmin, currentProcessLinkedAdmin) {
 		return errors.New("private directory belongs to another user")
 	}
 	desired, err := statefs.SecurityDescriptor()

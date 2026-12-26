@@ -820,6 +820,15 @@ func TestHardeningOrphanedProofMarkerIsolatedPerBatchAndProtectsUserFiles(t *tes
 		if _, err := os.Lstat(orphanPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("batch failed to clean up its own orphaned marker: %v", err)
 		}
+
+		// Verify mismatched DirID payload is refused by cleanupBatchMarker.
+		mismatchTok := "fedcba9876543210fedcba9876543210"
+		mismatchPath := filepath.Join(r.Root, creatingMarkerName(mismatchTok))
+		mismatchBody := proofMarkerPayload(crashed.ID, "999999:999999")
+		must(t, os.WriteFile(mismatchPath, []byte(mismatchBody), 0o600))
+		crashed.CleanupToken = mismatchTok
+		must(t, crashed.cleanupBatchMarker(root))
+		contents(t, mismatchPath, mismatchBody)
 	})
 }
 

@@ -712,10 +712,45 @@ func proofMarkerPayload(batchID, dirID string) string {
 	return proofMarkerPrefix(batchID) + dirID
 }
 
+func validDirIDFormat(dirID string) bool {
+	parts := strings.Split(dirID, ":")
+	if len(parts) != 2 && len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if _, err := strconv.ParseInt(p, 10, 64); err != nil {
+			if _, uerr := strconv.ParseUint(p, 10, 64); uerr != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (b *batch) proofPayloadMatchesBatch(payload string) bool {
+	dirID, ok := strings.CutPrefix(payload, proofMarkerPrefix(b.ID))
+	if !ok || !validDirIDFormat(dirID) {
+		return false
+	}
+	hasUnboundPending := false
+	for _, it := range b.Items {
+		if it.DirID == dirID {
+			return true
+		}
+		if it.DirID == "" {
+			hasUnboundPending = true
+		}
+	}
+	return b.Undoing && hasUnboundPending
+}
+
 // cleanupBatchMarker removes ONLY this batch's own verified proof marker after
 // a durable journal commit. It never sweeps unrelated files or other batches'
 // active proof markers, and refuses to delete a file whose content does not
-// carry this batch's proof header.
+// match this batch's exact ID and DirID payload.
 func (b *batch) cleanupBatchMarker(root *os.Root) error {
 	tok := b.CleanupToken
 	if tok == "" {
@@ -753,7 +788,7 @@ func (b *batch) cleanupBatchMarker(root *os.Root) error {
 	if statErr != nil || idErr != nil || readErr != nil || !os.SameFile(info, opened) {
 		return nil
 	}
-	if !strings.HasPrefix(string(data), proofMarkerPrefix(b.ID)) {
+	if !b.proofPayloadMatchesBatch(string(data)) {
 		b.CleanupToken = ""
 		return nil
 	}

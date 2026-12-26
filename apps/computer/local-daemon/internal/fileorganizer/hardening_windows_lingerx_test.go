@@ -23,3 +23,31 @@ func TestHardeningWindowsRenameErrorClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestHardeningWindowsOwnerMatchesUACLinkedToken(t *testing.T) {
+	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	must(t, err)
+	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	must(t, err)
+	userSID, err := windows.CreateWellKnownSid(windows.WinAuthenticatedUserSid)
+	must(t, err)
+
+	alwaysTrue := func(*windows.SID) bool { return true }
+	alwaysFalse := func(*windows.SID) bool { return false }
+
+	if !windowsOwnerMatches(userSID, userSID, alwaysFalse, alwaysFalse) {
+		t.Fatal("expected exact current-user SID match to succeed")
+	}
+	if !windowsOwnerMatches(adminSID, userSID, alwaysTrue, alwaysFalse) {
+		t.Fatal("expected direct Administrators membership to succeed")
+	}
+	if !windowsOwnerMatches(adminSID, userSID, alwaysFalse, alwaysTrue) {
+		t.Fatal("expected UAC split-token linked Administrators membership to succeed")
+	}
+	if windowsOwnerMatches(adminSID, userSID, alwaysFalse, alwaysFalse) {
+		t.Fatal("expected non-admin user to be rejected for Administrators-owned dir")
+	}
+	if windowsOwnerMatches(worldSID, userSID, alwaysTrue, alwaysTrue) {
+		t.Fatal("expected unrelated owner SID to be rejected even for admin user")
+	}
+}
