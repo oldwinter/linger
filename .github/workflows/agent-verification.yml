@@ -25,7 +25,7 @@ concurrency:
 jobs:
   classify-and-quick:
     name: verify (classify & quick)
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     outputs:
       mode: ${{ steps.classify.outputs.mode }}
