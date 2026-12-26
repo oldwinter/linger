@@ -141,6 +141,18 @@ export function useEditTargetLossGuard({
       }
     }
 
+    // Moving to another editable row replaces the draft without an intervening
+    // unmount. Recover the old text without closing the newly selected row.
+    if (
+      previous &&
+      currentScopeKey === previous.scopeKey &&
+      isEditing &&
+      targetId &&
+      previous.targetId !== targetId
+    ) {
+      flushLoss(previous, "navigated", "none");
+    }
+
     const latest = activeSessionRef.current;
 
     // Scenario 3: Current room downgraded to read-only while editing.
