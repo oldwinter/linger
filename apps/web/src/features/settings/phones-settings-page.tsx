@@ -57,10 +57,42 @@ const phonesListPollMs = 3_000;
 /** Settings › Phones: pair the Mobile App with this computer and manage phones. */
 export function PhonesSettingsPage() {
   const companion = desktopMobileCompanion();
+  const { client } = useTeamHubRuntime();
+  const relayPhones = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    enabled: Boolean(companion),
+  });
   const [desktopTab, setDesktopTab] = useState<"companion" | "relay">(
     "companion",
   );
+  const [companionPairedCount, setCompanionPairedCount] = useState(0);
   const t = useT();
+  useEffect(() => {
+    if (!companion) {
+      setCompanionPairedCount(0);
+      return undefined;
+    }
+    let active = true;
+    const updateCount = (next: {
+      readonly devices?: readonly unknown[] | null;
+    }) => {
+      if (!active) return;
+      setCompanionPairedCount(
+        Array.isArray(next.devices) ? next.devices.length : 0,
+      );
+    };
+    const unsubscribe = companion.onState(updateCount);
+    void companion
+      .getState()
+      .then(updateCount)
+      .catch(() => {
+        // The companion section owns the detailed error state. Keep the tab count at zero.
+      });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [companion]);
   if (companion) {
     // In Electron on macOS, inactive tabs expose a writable AXValue that
     // can crash the main process (electron/electron#56395). Ordinary buttons
@@ -80,6 +112,12 @@ export function PhonesSettingsPage() {
             ] as const
           ).map(([id, label]) => {
             const active = desktopTab === id;
+            const count =
+              id === "companion"
+                ? companionPairedCount
+                : Array.isArray(relayPhones.data?.items)
+                  ? relayPhones.data.items.length
+                  : 0;
             return (
               <button
                 aria-current={isMacDesktop && active ? "page" : undefined}
@@ -95,12 +133,29 @@ export function PhonesSettingsPage() {
                 type="button"
               >
                 {t(label)}
+                {count > 0 ? (
+                  <span
+                    className="ml-1 tabular-nums"
+                    data-tab-count={id}
+                    data-testid={`desktop-tab-count-${id}`}
+                  >
+                    {count}
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </div>
         {desktopTab === "companion" ? (
-          <DesktopMobileCompanionSection bridge={companion} />
+          <DesktopMobileCompanionSection
+            bridge={companion}
+            onOpenRelayTab={() => setDesktopTab("relay")}
+            relayPairedCount={
+              Array.isArray(relayPhones.data?.items)
+                ? relayPhones.data.items.length
+                : 0
+            }
+          />
         ) : (
           <RelayPhonesSettingsPage embedded />
         )}

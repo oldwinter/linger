@@ -1,0 +1,8 @@
+{
+  "phonesCompanionUx": {
+    "relayPairedHint": "另有 {count} 台设备已通过远程中继配对。",
+    "openRelay": "前往查看远程中继 →",
+    "copyAddress": "复制访问地址 {url}",
+    "copiedAddress": "已复制访问地址 {url}"
+  }
+}

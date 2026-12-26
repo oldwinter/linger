@@ -12,9 +12,14 @@ import { PhonesSettingsPage } from "./phones-settings-page";
 const local = "Local Companion";
 const remote = "Remote Relay (Away from Wi-Fi)";
 
-function renderDesktopPhones(platform: DesktopPlatform | undefined) {
+function renderDesktopPhones(
+  platform: DesktopPlatform | undefined,
+  options: { relayItems?: unknown[]; companionDevices?: unknown[] } = {},
+) {
   const runtime = createTestTeamHubRuntime();
-  runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+  runtime.server.on("GET", "/v0/me/phones", () => ({
+    items: options.relayItems ?? [],
+  }));
   runtime.server.on("GET", "/v0/mobile/relays", () => ({
     enabled: false,
     items: [],
@@ -35,7 +40,7 @@ function renderDesktopPhones(platform: DesktopPlatform | undefined) {
             tls: true,
             advertiseMdns: false,
           },
-          devices: [],
+          devices: options.companionDevices ?? [],
         }),
         onState: () => () => undefined,
         run,
@@ -97,3 +102,23 @@ it.each(["linux", "win32", undefined] as const)(
     expect(relay).not.toHaveAttribute("aria-current");
   },
 );
+
+it("shows channel counts and links an empty local companion state to relay devices", async () => {
+  const { run } = renderDesktopPhones("darwin", {
+    relayItems: [{ id: "relay-1" }, { id: "relay-2" }],
+  });
+  const group = within(await screen.findByRole("group", { name: "Phones" }));
+  const relayCount = await screen.findByTestId("desktop-tab-count-relay");
+  expect(relayCount).toHaveTextContent("2");
+  expect(relayCount).toHaveAttribute("data-tab-count", "relay");
+  expect(
+    await screen.findByText("2 device(s) are paired through Remote Relay."),
+  ).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "View Remote Relay →" }));
+  const relay = group.getByRole("button", {
+    name: /Remote Relay \(Away from Wi-Fi\)/u,
+  });
+  expect(relay).toHaveAttribute("aria-current", "page");
+  expect(run).not.toHaveBeenCalled();
+});

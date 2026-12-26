@@ -26,6 +26,7 @@ import {
   type DesktopMobileCompanionState,
 } from "./desktop-mobile-companion";
 import { phonesMessages as m } from "./phones-settings.messages";
+import { phonesCompanionUxMessages as ux } from "./phones-companion-ux.messages";
 import { SettingsPageHeading } from "./settings-page-heading";
 import { settingsMessages } from "./settings.messages";
 
@@ -118,6 +119,8 @@ async function copyText(text: string): Promise<void> {
 
 export interface DesktopMobileCompanionSectionProps {
   readonly bridge: DesktopMobileCompanionBridge;
+  readonly relayPairedCount?: number;
+  readonly onOpenRelayTab?: () => void;
 }
 
 /**
@@ -127,6 +130,8 @@ export interface DesktopMobileCompanionSectionProps {
  */
 export function DesktopMobileCompanionSection({
   bridge,
+  onOpenRelayTab,
+  relayPairedCount = 0,
 }: DesktopMobileCompanionSectionProps) {
   const translation = useTranslation();
   const { t } = translation;
@@ -256,6 +261,7 @@ export function DesktopMobileCompanionSection({
     [state],
   );
   const hasReachableAddress = reachableUrls.length > 0;
+  const pairedDevices = Array.isArray(state?.devices) ? state.devices : [];
   const parsedQr = useMemo(
     () =>
       livePairing && state?.pairing?.qrSvg
@@ -562,42 +568,52 @@ export function DesktopMobileCompanionSection({
                     className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-foreground"
                     data-testid="companion-reachable-addresses"
                   >
-                    {reachableUrls.map((url) => (
-                      <span
-                        className="inline-block max-w-full whitespace-nowrap [overflow-wrap:anywhere] max-sm:whitespace-normal"
-                        data-reachable-url=""
-                        key={url}
-                      >
-                        {url}
-                      </span>
-                    ))}
+                    <ul className="flex min-w-0 flex-1 flex-col gap-1">
+                      {reachableUrls.map((url) => {
+                        const copyKey = `addr:${url}`;
+                        const copyLabel = t(ux.copyAddress, { url });
+                        const copiedLabel = t(ux.copiedAddress, { url });
+                        return (
+                          <li
+                            className="flex min-w-0 items-center gap-2"
+                            key={url}
+                          >
+                            <span
+                              className="min-w-0 flex-1 whitespace-nowrap [overflow-wrap:anywhere] max-sm:whitespace-normal"
+                              data-reachable-url=""
+                            >
+                              {url}
+                            </span>
+                            <Button
+                              aria-label={
+                                copiedKey === copyKey ? copiedLabel : copyLabel
+                              }
+                              onClick={() => void handleCopyValue(copyKey, url)}
+                              size="compact"
+                              tone="secondary"
+                            >
+                              <Icon
+                                icon={
+                                  copiedKey === copyKey
+                                    ? CheckmarkCircle02Icon
+                                    : Copy01Icon
+                                }
+                                size={13}
+                              />
+                              {copiedKey === copyKey
+                                ? t(m.companionCopied)
+                                : t(m.companionCopyAddress)}
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
                 ) : (
                   <span className="font-mono text-foreground">
                     {t(m.companionNoReachableShort)}
                   </span>
                 )}
-                {hasReachableAddress ? (
-                  <Button
-                    onClick={() =>
-                      void handleCopyValue("addr", reachableUrls[0]!)
-                    }
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon
-                      icon={
-                        copiedKey === "addr"
-                          ? CheckmarkCircle02Icon
-                          : Copy01Icon
-                      }
-                      size={13}
-                    />
-                    {copiedKey === "addr"
-                      ? t(m.companionCopied)
-                      : t(m.companionCopyAddress)}
-                  </Button>
-                ) : null}
               </dd>
 
               <dt className="text-muted-foreground">
@@ -825,11 +841,11 @@ export function DesktopMobileCompanionSection({
                 </h2>
                 <StatusPill tone="neutral">
                   <span className="tabular-nums">
-                    {String(state.devices.length)}
+                    {String(pairedDevices.length)}
                   </span>
                 </StatusPill>
               </div>
-              {state.devices.length > 0 ? (
+              {pairedDevices.length > 0 ? (
                 <Button
                   data-voice-risk="never"
                   disabled={busy || confirmRevokeAll}
@@ -842,11 +858,11 @@ export function DesktopMobileCompanionSection({
               ) : null}
             </div>
 
-            {confirmRevokeAll && state.devices.length > 0 ? (
+            {confirmRevokeAll && pairedDevices.length > 0 ? (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-3 text-xs">
                 <p className="font-medium text-(--app-status-danger-text)">
                   {t(m.companionRevokeAllConfirm, {
-                    count: String(state.devices.length),
+                    count: String(pairedDevices.length),
                   })}
                 </p>
                 <div className="flex items-center gap-2">
@@ -871,16 +887,34 @@ export function DesktopMobileCompanionSection({
               </div>
             ) : null}
 
-            {state.devices.length === 0 ? (
-              <p className="mt-3 text-xs text-muted-foreground">
-                {t(m.companionNoDevices)}
-              </p>
+            {pairedDevices.length === 0 ? (
+              <>
+                <p className="mt-3 text-xs text-muted-foreground">
+                  {t(m.companionNoDevices)}
+                </p>
+                {relayPairedCount > 0 && onOpenRelayTab ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span>
+                      {t(ux.relayPairedHint, {
+                        count: String(relayPairedCount),
+                      })}
+                    </span>
+                    <Button
+                      onClick={onOpenRelayTab}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(ux.openRelay)}
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             ) : (
               <ul
                 aria-label={t(m.companionPairedDevices)}
                 className="mt-3 divide-y divide-border"
               >
-                {state.devices.map((device) => (
+                {pairedDevices.map((device) => (
                   <CompanionDeviceRow
                     busy={busy}
                     confirming={pendingRevokeDeviceId === device.deviceId}

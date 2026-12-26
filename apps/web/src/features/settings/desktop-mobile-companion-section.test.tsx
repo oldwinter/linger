@@ -247,4 +247,46 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     expect(items[2]).toHaveClass("whitespace-nowrap");
     expect(items[2]).not.toHaveClass("break-all");
   });
+
+  it("copies each reachable URL independently with a target-specific label", async () => {
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+    const first = "https://192.168.10.20:48210";
+    const second = "https://[fd7a:115c:a1e0::1]:48210";
+    const bridge = createBridge(
+      makeCompanionState({ reachableUrls: [first, second] }),
+    );
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const firstCopy = screen.getByRole("button", {
+      name: `Copy address ${first}`,
+    });
+    const secondCopy = screen.getByRole("button", {
+      name: `Copy address ${second}`,
+    });
+    await act(async () => {
+      fireEvent.click(firstCopy);
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith(first);
+    expect(
+      screen.getByRole("button", { name: `Copied address ${first}` }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: `Copy address ${second}` }),
+    ).toBeVisible();
+
+    await act(async () => {
+      fireEvent.click(secondCopy);
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenLastCalledWith(second);
+    expect(
+      screen.getByRole("button", { name: `Copied address ${second}` }),
+    ).toBeVisible();
+  });
 });
