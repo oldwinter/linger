@@ -96,6 +96,7 @@ function projectBundleFailure(
     kind: "failed",
     error: bundleState.error,
     ...(bundleState.phase ? { phase: bundleState.phase } : {}),
+    ...(bundleState.errorCode ? { errorCode: bundleState.errorCode } : {}),
     ...(bundleState.version ? { version: bundleState.version } : {}),
     ...(bundleState.errorKind ? { errorKind: bundleState.errorKind } : {}),
     ...(bundleState.resumedBytes !== undefined && bundleState.resumedBytes > 0
@@ -486,6 +487,7 @@ export function toTrayUpdateState(
         kind: "failed",
         error: state.error,
         ...(state.phase ? { phase: state.phase } : {}),
+        ...(state.errorCode ? { errorCode: state.errorCode } : {}),
         ...(state.version ? { version: state.version } : {}),
       };
     case "checking":

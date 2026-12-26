@@ -994,4 +994,60 @@ describe("RemoteConnectPage", () => {
     expect(container.textContent).not.toContain("lingerx:point-chat:v1");
     expect(container.textContent).not.toContain("internal.example/billing");
   });
+
+  it("shows VPN endpoint preview, accessible virtual LAN route preferences, and Virtual LAN Direct badge when connected over vpn", async () => {
+    const host = generateKeyPair();
+    const mock = createMockTeamHubNoiseServer({
+      hostKeyPair: host,
+      welcome: {
+        type: "welcome",
+        phone_id: "phone_vpn_ui",
+        name: "EasyTier Mac",
+        vpn: ["ws://10.126.126.2:39081"],
+      },
+    });
+    const uri = formatPairUri({
+      hostKey: encodeKey(host.publicKey),
+      invite: "invite_vpn_ui_1",
+      name: "EasyTier Mac",
+      vpn: ["ws://10.126.126.2:39081"],
+      relays: [
+        { id: "r1", label: "Cloud Relay", url: "wss://relay.lingerx.example" },
+      ],
+    });
+
+    render(
+      <RemoteConnectPage
+        keepaliveIntervalMs={0}
+        pageProtocol="http:"
+        webSocketFactory={mock.webSocketFactory}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), {
+      target: { value: uri },
+    });
+    expect(screen.getByTestId("preview-vpn-endpoints")).toHaveTextContent(
+      "1 virtual LAN endpoint",
+    );
+
+    const routeGroup = screen.getByRole("radiogroup", {
+      name: "Preferred route",
+    });
+    expect(routeGroup).toBeVisible();
+    const vpnOnlyRadio = screen.getByRole("radio", {
+      name: "Tailscale / Virtual LAN only",
+    });
+    const skipVpnRadio = screen.getByRole("radio", {
+      name: "Skip Tailscale / Virtual LAN",
+    });
+    expect(skipVpnRadio).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(vpnOnlyRadio);
+    expect(vpnOnlyRadio).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect Encrypted" }));
+    expect(await screen.findByTestId("route-tier-badge")).toHaveTextContent(
+      "Virtual LAN Direct",
+    );
+  });
 });

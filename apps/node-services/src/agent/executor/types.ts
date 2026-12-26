@@ -1,4 +1,4 @@
-import type { RuntimeExecutionFailure } from "./provider.js";
+import type { RuntimeDirectives, RuntimeExecutionFailure } from "./provider.js";
 
 export type JsonPrimitive = null | boolean | number | string;
 
@@ -155,6 +155,10 @@ export interface Message {
   visibilityKind?: RunVisibilityKind;
   /** Persisted on notices steered into an active Local Run; not a new turn. */
   trustedNotification?: true;
+  /** Structured slash-command directives attached by the sender for run.start passthrough. */
+  runtimeDirectives?: RuntimeDirectives;
+  /** True when a steered Human Message requests soft-cancelling an active Goal Run. */
+  cancelGoal?: true;
 }
 
 export interface RegisteredAgent {

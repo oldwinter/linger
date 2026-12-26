@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
@@ -57,13 +58,18 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		a.logger.Error("mobile.gateway_unavailable", "error", err)
 		return
 	}
+	manualHostsPath := ""
+	if strings.TrimSpace(a.cfg.AirgapHome) != "" {
+		manualHostsPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-virtual-net-hosts.json")
+	}
 	a.mobileGateway = mobilegateway.New(mobilegateway.Config{
-		Key:              key,
-		ComputerName:     computerName(),
-		LANAddress:       cfg.LANAddress,
-		VoiceBridgeURL:   voiceBridgeURL(a.cfg.NodeServicesURL),
-		VoiceBridgeToken: a.cfg.NodeServicesInternalToken,
-		ActivityLedger:   &a.activity.ledger,
+		Key:                       key,
+		ComputerName:              computerName(),
+		LANAddress:                cfg.LANAddress,
+		VoiceBridgeURL:            voiceBridgeURL(a.cfg.NodeServicesURL),
+		VoiceBridgeToken:          a.cfg.NodeServicesInternalToken,
+		ActivityLedger:            &a.activity.ledger,
+		ManualVirtualNetHostsPath: manualHostsPath,
 		AirGapped: func() bool {
 			return airgap.Enabled() || a.isCompanionAirGapped(context.Background())
 		},

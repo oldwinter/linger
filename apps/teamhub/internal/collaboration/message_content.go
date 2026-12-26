@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -27,10 +28,15 @@ var (
 	messageSegmentSkillIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,511}$`)
 )
 
+// ErrInvalidRuntimeDirectives reports malformed or disallowed runtime_directives on a Message request.
+var ErrInvalidRuntimeDirectives = agentruntimestate.ErrInvalidRuntimeDirectives
+
 // MessageContent is a validated Human Message request.
 type MessageContent struct {
 	voiceLiveTurn             *httpapi.VoiceLiveTurnMarker
 	deliveryMode              string
+	runtimeDirectives         json.RawMessage
+	cancelGoal                bool
 	rawMessage                string
 	segments                  []httpapi.MessageSegment
 	encoded                   []byte
@@ -89,6 +95,22 @@ func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (Messag
 			return MessageContent{}, errors.New("delivery_mode must be queue or steer")
 		}
 		deliveryMode = string(*request.DeliveryMode)
+	}
+	var encodedDirectives json.RawMessage
+	if request.RuntimeDirectives != nil {
+		normalizedDirectives, err := agentruntimestate.NormalizeRuntimeDirectives(request.RuntimeDirectives)
+		if err != nil {
+			return MessageContent{}, err
+		}
+		rawDirectives, err := json.Marshal(normalizedDirectives)
+		if err != nil {
+			return MessageContent{}, err
+		}
+		encodedDirectives = rawDirectives
+	}
+	cancelGoal := request.CancelGoal != nil && *request.CancelGoal
+	if cancelGoal && deliveryMode != string(httpapi.MessageDeliveryModeSteer) {
+		return MessageContent{}, errors.New("cancel_goal requires delivery_mode steer")
 	}
 	if request.Segments == nil {
 		return MessageContent{}, errors.New("segments are required")
@@ -193,6 +215,8 @@ func NormalizeMessageCreateRequest(request httpapi.MessageCreateRequest) (Messag
 		seenVersions[id] = struct{}{}
 	}
 	content.deliveryMode = deliveryMode
+	content.runtimeDirectives = encodedDirectives
+	content.cancelGoal = cancelGoal
 	content.voiceLiveTurn = request.VoiceLiveTurn
 	return content, nil
 }

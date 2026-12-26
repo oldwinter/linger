@@ -16,6 +16,8 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { cn } from "@/lib/cn";
 
+import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
+
 import {
   DEFAULT_MESH_PORT,
   type DesktopTailscaleMeshBridge,
@@ -337,7 +339,10 @@ export function DesktopTailscaleMeshSection({
 
   const allowLan = meshAllowsLan(state);
   const primaryLanIp = state.lanAddresses?.[0];
-  const hasAnyNetwork = Boolean(primaryLanIp || state.tailscale.running);
+  const primaryVpnIp = state.vpnAddresses?.[0];
+  const hasAnyNetwork = Boolean(
+    primaryLanIp || primaryVpnIp || state.tailscale.running,
+  );
 
   function endpointKindLabel(kind: DesktopTailscaleMeshEndpointKind): string {
     switch (kind) {
@@ -345,8 +350,14 @@ export function DesktopTailscaleMeshSection({
         return t(m.endpointLan);
       case "tailscale":
         return t(m.endpointTailscale);
+      case "vpn":
+        return t(vl.meshEndpointVpn);
       case "custom":
         return t(m.endpointCustom);
+      default: {
+        const _exhaustive: never = kind;
+        return _exhaustive;
+      }
     }
   }
 
@@ -369,6 +380,11 @@ export function DesktopTailscaleMeshSection({
             {primaryLanIp ? (
               <StatusPill tone="info">
                 {t(m.statusLanReady, { ip: primaryLanIp })}
+              </StatusPill>
+            ) : null}
+            {primaryVpnIp ? (
+              <StatusPill tone="success">
+                {t(vl.meshStatusVpnReady, { ip: primaryVpnIp })}
               </StatusPill>
             ) : null}
             <StatusPill

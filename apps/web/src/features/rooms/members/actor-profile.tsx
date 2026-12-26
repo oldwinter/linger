@@ -405,7 +405,9 @@ export function AgentProfileContent({
       currentActorId={currentActorId}
       roomId={roomId}
       soulGrowthAgentId={
-        agentRegistration?.agent_type === "anotherme" ? "anotherme" : actor.id
+        agentRegistration?.agent_type === "anotherme"
+          ? "anotherme"
+          : agentRegistration?.agent_management_id
       }
       tenantId={tenantId}
       actor={actor}

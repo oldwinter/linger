@@ -161,7 +161,7 @@ async function testRuntime() {
 
 async function openPeek(runtime: TestTeamHubRuntime, title: string) {
   renderPage(runtime);
-  fireEvent.click(await screen.findByRole("link", { name: new RegExp(title) }));
+  fireEvent.click(await screen.findByRole("link", { name: title }));
   return screen.findByRole("dialog", { name: title });
 }
 

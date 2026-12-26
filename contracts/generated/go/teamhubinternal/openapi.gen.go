@@ -1181,6 +1181,27 @@ func (e FinishAgentLocalRunRequestTerminalType) Valid() bool {
 	}
 }
 
+// Defines values for GoalStateStatus.
+const (
+	GoalStateStatusActive    GoalStateStatus = "active"
+	GoalStateStatusCancelled GoalStateStatus = "cancelled"
+	GoalStateStatusCompleted GoalStateStatus = "completed"
+)
+
+// Valid indicates whether the value is a known member of the GoalStateStatus enum.
+func (e GoalStateStatus) Valid() bool {
+	switch e {
+	case GoalStateStatusActive:
+		return true
+	case GoalStateStatusCancelled:
+		return true
+	case GoalStateStatusCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HelperKnowledgeSourceKind.
 const (
 	HelperKnowledgeSourceKindDocument   HelperKnowledgeSourceKind = "document"
@@ -5225,6 +5246,9 @@ type AgentRuntimeWorkState struct {
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
+	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+	GoalState *GoalState `json:"goal_state,omitempty"`
+
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -5822,6 +5846,21 @@ type GetAgentRuntimeSessionResult struct {
 	Available bool                 `json:"available"`
 	Session   *AgentRuntimeSession `json:"session,omitempty"`
 }
+
+// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
+type GoalState struct {
+	Objective *string `json:"objective,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt *Timestamp      `json:"started_at,omitempty"`
+	Status    GoalStateStatus `json:"status"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// GoalStateStatus defines model for GoalStateStatus.
+type GoalStateStatus string
 
 // HelperKnowledgeSourceKind defines model for HelperKnowledgeSourceKind.
 type HelperKnowledgeSourceKind string

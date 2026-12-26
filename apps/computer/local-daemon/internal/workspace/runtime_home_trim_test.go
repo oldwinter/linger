@@ -1920,3 +1920,49 @@ func TestPruneRetainedParentPreservesStickyMode01555(t *testing.T) {
 		t.Fatalf("sticky parent mode = %v (%#o), want %v (%#o)", gotMode, gotMode, wantMode, wantMode)
 	}
 }
+
+func TestPruneRuntimeHomesKeepsUnreadableSessionHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX directory permissions")
+	}
+	now := time.Now()
+	for _, stage := range []string{"preview", "execute", "before-remove"} {
+		t.Run(stage, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "runtime-homes")
+			home := makeRealisticCodexHome(t, root, "ca01", 4096, 0, 32, 32, 32, 0, now.Add(-10*24*time.Hour))
+			dir := filepath.Join(home, "sessions", "2026")
+			rollout := filepath.Join(dir, "12", "25", "rollout-1.jsonl")
+			hide := func() {
+				writeTimedFile(t, rollout, []byte("fresh session"), 0o600, now)
+				if err := os.Chmod(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				if _, err := os.ReadDir(dir); !errors.Is(err, os.ErrPermission) {
+					t.Skip("test user can read restricted directories")
+				}
+			}
+			opts := DefaultRuntimeHomePruneOptions()
+			opts.MinKeepPerProvider = 0
+			opts.DryRun = stage == "preview"
+			if stage == "before-remove" {
+				opts.BeforeRemove = func(_, _ string) error { hide(); return nil }
+			} else {
+				hide()
+			}
+			report, err := PruneRuntimeHomes(root, opts, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.TotalRemovedDirs != 0 || report.TotalAfterDirs != 1 || report.TotalFreedBytes != 0 {
+				t.Errorf("incomplete session scan allowed removal: %+v", report)
+			}
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(rollout); err != nil || string(data) != "fresh session" {
+				t.Fatalf("lost session: %q, %v", data, err)
+			}
+		})
+	}
+}

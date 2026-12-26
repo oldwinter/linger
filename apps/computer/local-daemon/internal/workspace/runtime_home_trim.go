@@ -174,6 +174,7 @@ type runtimeHomeScan struct {
 	bytes                 int64
 	lastUsed              time.Time
 	incompleteMeasurement bool
+	incompleteActivity    bool
 	hasDisposableBloat    bool
 }
 
@@ -214,11 +215,20 @@ func scanRuntimeHomeInRoot(homeRoot *os.Root, effectiveRootModTime time.Time, ig
 	return scan
 }
 
+// An unreadable session can hide recent writes. Disposable scratch, on the
+// other hand, only contributes to size and may be readable after trimming.
+func (scan *runtimeHomeScan) markIncomplete(zone scanZone) {
+	scan.incompleteMeasurement = true
+	if zone != scanZoneDisposable {
+		scan.incompleteActivity = true
+	}
+}
+
 func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, ignoreResidentLock bool, scan *runtimeHomeScan) {
 	names, err := readRootEntryNames(dirRoot)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			scan.incompleteMeasurement = true
+			scan.markIncomplete(zone)
 		}
 		return
 	}
@@ -234,7 +244,7 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 		info, statErr := dirRoot.Lstat(name)
 		if statErr != nil {
 			if !errors.Is(statErr, fs.ErrNotExist) {
-				scan.incompleteMeasurement = true
+				scan.markIncomplete(zone)
 			}
 			continue
 		}
@@ -286,7 +296,7 @@ func walkRuntimeHomeInRoot(dirRoot *os.Root, zone scanZone, ignoreRuntimeLock, i
 			sub, _, ok, openErr := openVerifiedSubroot(dirRoot, name)
 			if openErr != nil {
 				if !errors.Is(openErr, fs.ErrNotExist) {
-					scan.incompleteMeasurement = true
+					scan.markIncomplete(nextZone)
 				}
 				continue
 			}
@@ -1111,7 +1121,7 @@ func trimIdleRuntimeHome(
 		locks.runtimeLock.created,
 		locks.residentLock.created,
 	)
-	if freshScan.lastUsed.After(sampledLastUsed) {
+	if freshScan.incompleteActivity || freshScan.lastUsed.After(sampledLastUsed) {
 		return trimHomeResult{
 			refreshed:       true,
 			hasMeasuredSize: true,

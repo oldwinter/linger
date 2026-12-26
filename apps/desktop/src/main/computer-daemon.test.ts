@@ -46,11 +46,12 @@ import {
   ComputerDaemonModule,
   DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
   DAEMON_HOST_RESTART_SHUTDOWN_REASON,
+  DAEMON_STOP_GRACE_MS,
   DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  DAEMON_STOP_TIMEOUT_MS,
   DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   EXIT_DRAIN_MS,
   KILL_FALLBACK_MS,
-  STOP_GRACE_MS,
   TOKEN_ENV,
   attachDesktopBridgeSocket,
   connectionState,
@@ -61,6 +62,7 @@ import {
   readDesktopBridgeToken,
   restartDelay,
   spawnDaemon,
+  terminateDaemonChild,
   validatePrivateSocketPath,
   type ComputerDaemonOptions,
   type DaemonChild,
@@ -998,8 +1000,8 @@ describe("ComputerDaemonModule", () => {
       expect(hungChild.stopped).toBe(true);
       expect(hungChild.killed).toBe(false);
 
-      // After STOP_GRACE_MS (4 s), SIGKILL is sent.
-      await vi.advanceTimersByTimeAsync(STOP_GRACE_MS);
+      // After DAEMON_STOP_GRACE_MS (8 s), SIGKILL is sent.
+      await vi.advanceTimersByTimeAsync(DAEMON_STOP_GRACE_MS);
       expect(hungChild.killed).toBe(true);
       expect(children).toHaveLength(1);
 
@@ -1009,7 +1011,7 @@ describe("ComputerDaemonModule", () => {
       expect(ctx.log.warn).toHaveBeenCalledWith(
         "computer_daemon.kill_timeout",
         {
-          grace_ms: STOP_GRACE_MS,
+          grace_ms: DAEMON_STOP_GRACE_MS,
           kill_fallback_ms: KILL_FALLBACK_MS,
         },
       );
@@ -1602,6 +1604,140 @@ describe("spawnDaemon Windows tree termination", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("terminateDaemonChild and daemon shutdown options", () => {
+  it("aligns stop grace and module stop timeout above Pi stopTree budget", () => {
+    expect(DAEMON_STOP_GRACE_MS).toBeGreaterThanOrEqual(8_000);
+    expect(DAEMON_STOP_TIMEOUT_MS).toBeGreaterThan(DAEMON_STOP_GRACE_MS);
+  });
+
+  it("uses taskkill /PID /T /F on Windows and falls back to child.kill on spawn error", () => {
+    const handlers = new Map<string, () => void>();
+    const spawnFn = vi.fn(() => ({
+      once: (event: string, listener: () => void) => {
+        handlers.set(event, listener);
+      },
+    }));
+    const childKill = vi.fn(() => true);
+    terminateDaemonChild(
+      { pid: 4321, exitCode: null, signalCode: null, kill: childKill },
+      {
+        platform: "win32",
+        systemRoot: "C:\\Windows",
+        spawnFn: spawnFn as unknown as typeof childProcess.spawn,
+      },
+    );
+    expect(spawnFn).toHaveBeenCalledWith(
+      "C:\\Windows\\System32\\taskkill.exe",
+      ["/PID", "4321", "/T", "/F"],
+      { shell: false, windowsHide: true, stdio: "ignore" },
+    );
+    expect(childKill).not.toHaveBeenCalled();
+
+    // If taskkill fails to launch, fall back to direct SIGKILL.
+    handlers.get("error")?.();
+    expect(childKill).toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("kills the negative process group on POSIX", () => {
+    const processKill = vi.fn();
+    const childKill = vi.fn(() => true);
+    terminateDaemonChild(
+      { pid: 9876, exitCode: null, signalCode: null, kill: childKill },
+      { platform: "darwin", processKill },
+    );
+    expect(processKill).toHaveBeenCalledWith(-9876, "SIGKILL");
+    expect(childKill).not.toHaveBeenCalled();
+  });
+
+  it("signals stop_managed_services only on explicit quit and preserves them on update", async () => {
+    const writtenQuit: string[] = [];
+    const writtenUpdate: string[] = [];
+
+    const makeStubChild = (sink: string[]): DaemonChild => {
+      let exitListener: ((code: number | null) => void) | undefined;
+      return {
+        onExit: (listener) => {
+          exitListener = listener;
+        },
+        onLine: () => {},
+        write: (line) => {
+          sink.push(line);
+        },
+        stop: () => {
+          exitListener?.(0);
+        },
+        kill: () => {
+          exitListener?.(null);
+        },
+      };
+    };
+
+    const runWithReason = async (
+      reason: "quit" | "update",
+      sink: string[],
+    ): Promise<void> => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "daemon-stop-reason-"));
+      try {
+        const config = new ConfigStore(path.join(dir, "config.json"), {
+          computerId: "cmp-1",
+          tenantId: "t-1",
+          serverUrl: "http://127.0.0.1:3000",
+        });
+        const credentials = new CredentialStore(
+          path.join(dir, "credential.json"),
+        );
+        credentials.write({
+          computerId: "cmp-1",
+          token: "t".repeat(32),
+          gatewayUrl: "ws://127.0.0.1:4000",
+        });
+        const daemon = new ComputerDaemonModule({
+          spawn: () => makeStubChild(sink),
+          credentials,
+          directory: dir,
+        });
+        expect(daemon.stopTimeoutMs).toBe(DAEMON_STOP_TIMEOUT_MS);
+        const ctx: ModuleContext = {
+          config,
+          log: {
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+          },
+          bus: new EventBus(),
+          get: () => {
+            throw new Error("unused");
+          },
+        };
+        await daemon.start(ctx);
+        await daemon.stop(reason);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    await runWithReason("quit", writtenQuit);
+    await runWithReason("update", writtenUpdate);
+
+    expect(
+      writtenQuit.some((line) => {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return (
+          parsed.type === "shutdown" && parsed.stop_managed_services === true
+        );
+      }),
+    ).toBe(true);
+    expect(
+      writtenUpdate.some((line) => {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return (
+          parsed.type === "shutdown" && parsed.stop_managed_services === true
+        );
+      }),
+    ).toBe(false);
   });
 });
 
@@ -3058,7 +3194,10 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       await quitCase.daemon.stop("quit");
       expect(quitChild.detachCalls).toBe(0);
       expect(quitChild.stopped).toBe(true);
-      expect(quitChild.written).toContainEqual({ type: "shutdown" });
+      expect(quitChild.written).toContainEqual({
+        type: "shutdown",
+        stop_managed_services: true,
+      });
 
       // Busy Quit and Stop Tasks sends prepare_shutdown first, keeping daemon alive
       // for local-model stop, then stop("quit") sends structured shutdown.
@@ -3077,6 +3216,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       expect(busyChild.written).toContainEqual({
         type: "shutdown",
         reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+        stop_managed_services: true,
       });
       expect(busyChild.stopped).toBe(true);
 

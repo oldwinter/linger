@@ -274,4 +274,59 @@ describe("watch-pip-lingerx.html", () => {
     expect(hoverClose?.hasAttribute("data-voice-close")).toBe(true);
     expect(flightClose?.hasAttribute("data-voice-close")).toBe(true);
   });
+
+  it("renders cross-platform CUA badge, 1200ms input-yield notice, and 4s watchdog degraded banner", async () => {
+    const page = mountWatchPipPage();
+    await Promise.resolve();
+
+    page.pushState(
+      makeSnapshot({
+        items: [
+          makeItem({
+            sessionId: "cua-watch:notes",
+            sourceKind: "cua",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            feedStatus: "input_yield",
+            inputYieldActive: true,
+            feedDegraded: false,
+            stepSummary: "Typing in Notes",
+          }),
+        ],
+        selectedSessionId: "cua-watch:notes",
+      }),
+    );
+
+    const cuaBadge = document.getElementById("pip-source-badge");
+    const yieldNotice = document.getElementById("pip-feed-notice");
+    const watchdogBanner = document.getElementById("pip-watchdog-banner");
+    expect(cuaBadge?.hidden).toBe(false);
+    expect(cuaBadge?.textContent).toBe("Desktop");
+    expect(document.getElementById("pip-status-domain")?.textContent).toBe(
+      "Notes",
+    );
+    expect(yieldNotice?.hidden).toBe(false);
+    expect(watchdogBanner?.hidden).toBe(true);
+
+    // 4s watchdog timeout shows degraded banner while keeping Take Over & Stop interactive.
+    page.pushState(
+      makeSnapshot({
+        items: [
+          makeItem({
+            sessionId: "cua-watch:notes",
+            sourceKind: "cua",
+            appName: "Notes",
+            feedStatus: "watchdog_timeout",
+            feedDegraded: true,
+            inputYieldActive: false,
+          }),
+        ],
+        selectedSessionId: "cua-watch:notes",
+      }),
+    );
+    expect(yieldNotice?.hidden).toBe(true);
+    expect(watchdogBanner?.hidden).toBe(false);
+    document.getElementById("pip-btn-stop")?.click();
+    expect(page.stop).toHaveBeenCalledWith("cua-watch:notes");
+  });
 });

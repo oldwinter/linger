@@ -18,6 +18,13 @@ internal fun JsonElement.decodeCoreScope(): CoreScopeDto {
         ("workspace_verified" in this || "workspace_scope" in this || "workspace_generation" in this)) {
         return core.copy(workspaceVerified = false, workspaceScope = null)
     }
+    // On reachability loss Go keeps the previous Me until revalidation.
+    // Project a matching account as cache-only, just like an offline restart.
+    val host = core.activeHost
+    if (!core.demoMode && core.workspaceVerified == false && host != null && host.identified() &&
+        core.identity?.account?.id == host.accountId && core.tenantId == host.tenantId) {
+        return core.copy(identity = null)
+    }
     return core
 }
 

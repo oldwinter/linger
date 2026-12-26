@@ -198,12 +198,15 @@ README demo materials
       - b2511c5411ecae7a0f8262b4f86868805a6c8c7c (desktop floating Watch PiP stack,
         dismiss cooldown, non-focus-stealing display, and macOS workspace flags;
         cross-conversation image gallery, per-account soft-hide table, and
-        row-major masonry layout invariants)
+        row-major masonry layout invariants; docs/rearview-design.md,
+        electron/rearview.ts, server-go/internal/rearview/: closed-vocabulary
+        waypoint classification, honest monotonic downgrade receipts, two-column
+        public/private ledger isolation, and zero-upload trail snapshot design)
     Reference scope: shared/lib/herdr/prompt.ts, terminal UX patterns
     (structured interactive prompt detection, double-check pre-send guards,
     per-turn change summaries, and conversation stability invariants), desktop
-    floating Watch PiP stack, and server-go/internal/gallery +
-    postmortem/020-gallery-masonry-layout.md patterns.
+    floating Watch PiP stack, server-go/internal/gallery +
+    postmortem/020-gallery-masonry-layout.md patterns, and Rearview trail ledger.
     Adapted / inspired files in this repository:
       apps/web/src/features/herdr-core/alma-ux-lingerx/prompt-parser.ts
       apps/web/src/features/herdr-core/alma-ux-lingerx/interactive-prompt-card.tsx
@@ -218,6 +221,9 @@ README demo materials
       apps/desktop/src/shell/watch-pip-lingerx.messages.ts
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-controls.tsx
       apps/web/src/features/open-kitchen/watch-pip-lingerx/watch-pip-lingerx.messages.ts
+      apps/desktop/packaging/mac/linger-haptics.swift
+      apps/desktop/src/main/haptics-lingerx.ts
+      apps/web/src/lib/haptics-lingerx.ts
       apps/teamhub/migrations/01044_library_image_gallery.sql
       apps/teamhub/internal/store/queries/library_gallery.sql
       apps/teamhub/internal/document/gallery.go
@@ -230,6 +236,12 @@ README demo materials
       apps/web/src/features/library/gallery-lingerx/use-library-gallery.ts
       apps/web/src/features/library/gallery-lingerx/gallery-lingerx.messages.ts
       apps/node-services/src/agent/agent-features/soul-growth-lingerx/ (commit b2511c5411ecae7a0f8262b4f86868805a6c8c7c)
+      apps/node-services/src/agent/agent-features/rearview-lingerx/waypoints.ts
+      apps/node-services/src/agent/agent-features/rearview-lingerx/ledger.ts
+      apps/node-services/src/agent/agent-features/rearview-lingerx/feature.ts
+      apps/desktop/src/shared/rearview-lingerx.ts
+      apps/desktop/src/main/desktop-ipc-rearview-lingerx.ts
+      apps/web/src/features/rearview-lingerx/
     License text: third_party/licenses/alma-MIT.txt
 
 13. herdr-app (herdrdev/herdr-app)
