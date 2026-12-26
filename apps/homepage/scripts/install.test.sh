@@ -296,6 +296,14 @@ printf '%s\n' "$MIN_OUT" | grep -q 'SHA-256:' || fail "Minified flat latest.json
 chmod 755 "$DRY_TMPDIR"
 pass "dry-run parses both multi-line and single-line flat latest.json with zero TMPDIR or disk writes"
 
+# Static mirrors may ignore the version query and return their latest release.
+HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_VERSION=0.13.0 LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >/dev/null || fail "Matching release pin rejected"
+if HOME="$TEST_HOME" LINGERX_RELEASES_URL="$BASE_URL" LINGERX_VERSION=v0.12.0 LINGERX_DRY_RUN=1 sh "$INSTALL_SH" >"$WORK_DIR/pin.log" 2>&1; then
+  fail "Unexpectedly accepted a different version from the mirror"
+fi
+grep -Fq 'Requested v0.12.0 but release metadata returned v0.13.0' "$WORK_DIR/pin.log" || fail "Missing pin mismatch reason"
+pass "release metadata must match the requested version"
+
 # 5. Tampered SHA-256 fail-closed rejection
 BAD_TARGET="${WORK_DIR}/bad-hash-target"
 BAD_ERR="${WORK_DIR}/bad-hash.err"
