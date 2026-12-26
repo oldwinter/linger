@@ -21,7 +21,7 @@ import java.util.zip.ZipOutputStream
 
 class NativePackManagerTest {
 
-    private val validSha = "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+    private val validSha = "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e"
     private val validCert = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     private val wrongCert = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -160,7 +160,7 @@ class NativePackManagerTest {
               "version_code": 1000100,
               "abi": "arm64-v8a",
               "min_android_api": 29,
-              "engine_version": "0.1.0",
+              "engine_version": "0.2.0",
               "upstream_archive_sha256": "$validSha",
               "apk_filename": "infer-pack.apk",
               "apk_size_bytes": 1024,
@@ -299,7 +299,7 @@ class NativePackManagerTest {
               "version_code": 1000100,
               "abi": "arm64-v8a",
               "min_android_api": 29,
-              "engine_version": "0.1.0",
+              "engine_version": "0.2.0",
               "upstream_archive_sha256": "$validSha",
               "apk_filename": "infer-pack.apk",
               "apk_size_bytes": ${apkBytes.size},
@@ -397,17 +397,18 @@ class NativePackManagerTest {
     }
 
     @Test
-    fun `infer_pack_base_arm64 pins v0_1_0 engineVersion and upstreamArchiveSha256 fail-closed`() {
+    fun `infer_pack_base_arm64 pins v0_2_0 engineVersion and upstreamArchiveSha256 fail-closed`() {
         val spec = NativePackSpec.INFER_PACK_BASE_ARM64
-        assertEquals("0.1.0", spec.pinnedEngineVersion)
+        assertEquals("0.2.0", spec.pinnedEngineVersion)
         assertEquals(
-            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/linger-infer-android-0.1.0-arm64-v8a.tar.gz",
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/linger-infer-android-0.2.0-arm64-v8a.tar.gz",
             spec.pinnedUpstreamArchiveUrl,
         )
         assertEquals(
-            "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02",
+            "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e",
             spec.pinnedUpstreamArchiveSha256,
         )
+        assertEquals(69_128_726L, spec.estimatedBytes)
 
         // Uppercase pinned upstream SHA is accepted and normalized.
         val normalized = NativePackCatalog.validateManifest(
@@ -421,8 +422,8 @@ class NativePackManagerTest {
         )
         assertEquals(validSha, normalized.upstreamArchiveSha256)
 
-        // Wrong or blank engineVersion must be rejected with VERSION_MISMATCH.
-        for (badVer in listOf("", "0.1.1", "0.2.0")) {
+        // Wrong or blank engineVersion (including stale v0.1.0) must be rejected with VERSION_MISMATCH.
+        for (badVer in listOf("", "0.1.0", "0.2.1", "0.3.0")) {
             val err = runCatching {
                 NativePackCatalog.validateManifest(
                     spec = spec,

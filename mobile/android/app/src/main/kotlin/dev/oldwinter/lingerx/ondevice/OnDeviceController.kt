@@ -135,6 +135,9 @@ class OnDeviceController internal constructor(
     init {
         hydrateInitialState()
         observeNativePackStates()
+        engine.setHudTelemetryListener { sample ->
+            _state.update { it.copy(liveHud = sample) }
+        }
         ModelDownloadServiceBus.register(busId) { progress ->
             _state.update { st ->
                 val diskBytes = when (progress.phase) {
@@ -711,6 +714,24 @@ class OnDeviceController internal constructor(
     }
 
     private suspend fun loadModelBundleInternal(bundle: EngineModelBundle): Boolean {
+        val hw = _state.value.hardware
+        val launchPreflight = storage.evaluateLaunchPreflight(bundle.spec, hw)
+        if (!launchPreflight.allowed) {
+            val msg = launchPreflight.blockReason
+                ?: "${bundle.spec.displayName} cannot be launched on this device."
+            _state.update {
+                it.copy(
+                    enginePhase = EngineRuntimePhase.ERROR,
+                    engineError = msg,
+                )
+            }
+            onShowToast(msg, true)
+            return false
+        }
+        if (!launchPreflight.ufsAdvisory.isNullOrBlank()) {
+            _state.update { it.copy(statusNotice = launchPreflight.ufsAdvisory) }
+        }
+
         _state.update {
             it.copy(
                 enginePhase = EngineRuntimePhase.LOADING,
@@ -719,13 +740,13 @@ class OnDeviceController internal constructor(
         }
         return try {
             val cfg = _state.value.config
-            val hw = _state.value.hardware
             val options = EngineLoadOptions(
                 accelerator = cfg.accelerator,
                 maxContextTokens = cfg.maxContextTokens,
                 cpuThreads = DeviceHardwareInspector.optimalCpuThreads(hw),
                 kvCacheQuant = cfg.kvCacheQuant,
                 visionResolution = cfg.visionResolution,
+                speculativeMode = cfg.speculativeMode,
             )
             val result = engine.loadBundle(bundle, options)
             updateConfig { it.copy(selectedModelId = bundle.spec.id) }
@@ -1088,6 +1109,18 @@ class OnDeviceController internal constructor(
 
     fun onTrimMemory(level: Int) {
         engine.handleTrimMemory(level)
+        syncEngineUnloadedStateAfterTrim()
+    }
+
+    fun onLowMemory() {
+        engine.handleLowMemory()
+        syncEngineUnloadedStateAfterTrim()
+    }
+
+    fun parkExpertMemory(targetBudgetBytes: Long = 0L): ExpertMemoryParkResult =
+        engine.parkExpertMemory(targetBudgetBytes)
+
+    private fun syncEngineUnloadedStateAfterTrim() {
         if (engine.loadedModelId == null && _state.value.loadedModelId != null) {
             _state.update {
                 it.copy(

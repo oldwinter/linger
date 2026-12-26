@@ -125,6 +125,26 @@ interface OnDeviceInferenceEngine : Closeable {
     fun resetConversation(sessionId: String? = null)
     suspend fun unload()
     fun handleTrimMemory(level: Int)
+
+    /**
+     * Handles Android `ComponentCallbacks2.onLowMemory()` by mapping to the highest trim level.
+     */
+    fun handleLowMemory() {
+        handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
+
+    /**
+     * Releases unpinned Flash-Streaming MoE expert slabs / Engram pages toward [targetBudgetBytes]
+     * (`0L` = aggressive full unpinned release). Safe no-op on dense and LiteRT-LM engines.
+     */
+    fun parkExpertMemory(targetBudgetBytes: Long = 0L): ExpertMemoryParkResult =
+        ExpertMemoryParkResult(ok = true)
+
+    /**
+     * Registers a listener for out-of-band HUD telemetry updates (e.g. elastic memory trim / park
+     * events) so the UI HUD reflects memory-protection state immediately.
+     */
+    fun setHudTelemetryListener(listener: ((LiveInferenceHudSample) -> Unit)?) = Unit
 }
 
 /**

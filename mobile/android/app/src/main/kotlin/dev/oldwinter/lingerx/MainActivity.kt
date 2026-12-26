@@ -569,6 +569,13 @@ class MainActivity : FragmentActivity() {
         super.onTrimMemory(level)
         viewModel.onDevice.onTrimMemory(level)
     }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        @Suppress("DEPRECATION")
+        super.onLowMemory()
+        viewModel.onDevice.onLowMemory()
+    }
 }
 
 /**

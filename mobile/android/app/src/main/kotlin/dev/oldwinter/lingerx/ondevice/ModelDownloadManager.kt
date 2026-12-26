@@ -130,6 +130,9 @@ data class DownloadPreflightResult(
     val wifiBlocked: Boolean = false,
     val batteryOk: Boolean = true,
     val thermalOk: Boolean = true,
+    val ramOk: Boolean = true,
+    val ufsTier: UfsReadSpeedTier = UfsReadSpeedTier.UNTESTED,
+    val recommendedAlternativeModelId: String? = null,
 )
 
 @Serializable
@@ -406,21 +409,21 @@ class OnDeviceModelStorage(
         val remaining = remainingBytesFor(spec)
         val avail = availableStorageBytes()
         val minHeadroom = if (enforceTwoGiBHeadroom) policy.minAbsoluteHeadroomBytes else MIN_LEGACY_HEADROOM_BYTES
-        val requiredFree = if (remaining > 0L) {
-            maxOf(remaining * policy.remainingMultiplier, minHeadroom)
-        } else {
-            0L
+        val requiredFree = when {
+            remaining <= 0L -> 0L
+            spec.minRequiredFreeStorageBytes > 0L ->
+                maxOf(spec.minRequiredFreeStorageBytes, remaining + minHeadroom)
+            else ->
+                maxOf(remaining * policy.remainingMultiplier, minHeadroom)
         }
 
-        val ufsAdvisory = if (
-            spec.requiresFastUfs &&
-            hardware.ufsSequentialReadMbPerSec > 0.0 &&
-            hardware.ufsSequentialReadMbPerSec < RECOMMENDED_FAST_UFS_MB_PER_SEC
-        ) {
-            "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s) is below recommended ${RECOMMENDED_FAST_UFS_MB_PER_SEC.toInt()} MB/s for MoE streaming."
-        } else {
-            null
-        }
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
 
         val storageOk = avail == Long.MAX_VALUE || requiredFree <= 0L || avail >= requiredFree
         val wifiBlocked = policy.wifiOnly && isMeteredNetwork
@@ -431,8 +434,16 @@ class OnDeviceModelStorage(
         val blockReason = when {
             spec.comingSoon ->
                 spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." }
-            !storageOk ->
-                "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+            ramBlocked ->
+                "${spec.displayName} requires at least 12 GB RAM (this device has ${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB). Use Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID}) instead."
+            !storageOk -> {
+                val neededGb = (requiredFree + (1024L * 1024L * 1024L - 1L)) / (1024L * 1024L * 1024L)
+                if (spec.minRequiredFreeStorageBytes >= OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES) {
+                    "Not enough free storage on device for ${spec.displayName} (requires >= $neededGb GB free)."
+                } else {
+                    "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+                }
+            }
             !batteryOk ->
                 "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models."
             !thermalOk ->
@@ -452,7 +463,64 @@ class OnDeviceModelStorage(
             wifiBlocked = wifiBlocked,
             batteryOk = batteryOk,
             thermalOk = thermalOk,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
         )
+    }
+
+    /**
+     * Evaluates runtime launch preflight for a downloaded model (RAM tier gate & UFS speed warning)
+     * without re-requiring download storage headroom that was already consumed by the downloaded files.
+     */
+    fun evaluateLaunchPreflight(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+    ): DownloadPreflightResult {
+        val avail = availableStorageBytes()
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
+        val blockReason = if (ramBlocked) {
+            "${spec.displayName} is blocked on 8 GB devices (${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB RAM). Recommended model: Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID})."
+        } else {
+            null
+        }
+        return DownloadPreflightResult(
+            allowed = blockReason == null,
+            requiredFreeBytes = 0L,
+            availableFreeBytes = avail,
+            blockReason = blockReason,
+            ufsAdvisory = ufsAdvisory,
+            storageOk = true,
+            wifiBlocked = false,
+            batteryOk = true,
+            thermalOk = true,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
+        )
+    }
+
+    private fun buildUfsAdvisory(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        ufsTier: UfsReadSpeedTier,
+    ): String? {
+        if (!spec.requiresFastUfs) return null
+        return when (ufsTier) {
+            UfsReadSpeedTier.FAST_UFS4 -> null
+            UfsReadSpeedTier.GOOD_UFS3 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, UFS 3.x tier) is below UFS 4.0 (${UfsReadSpeedTier.UFS4_MIN_MB_PER_SEC.toInt()} MB/s); MoE streaming throughput will be moderately reduced."
+            UfsReadSpeedTier.SLOW_UFS2 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, slow UFS tier) is below recommended ${UfsReadSpeedTier.UFS3_MIN_MB_PER_SEC.toInt()} MB/s for MoE streaming."
+            UfsReadSpeedTier.UNTESTED ->
+                "Storage sequential read speed has not been benchmarked yet; run the UFS read benchmark before streaming large MoE models."
+        }
     }
 
     fun totalDiskUsageBytes(): Long {

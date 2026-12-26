@@ -33,6 +33,7 @@ class OnDeviceModelsAndHardwareTest {
                 "minicpm-v-4.7-1b-q4km",
                 "minicpm5-15b-a2.5b-q4",
                 "qwen4-35b-a3b-q4",
+                "qwen4-35b-a3b-q3k",
             ),
             fastIds,
         )
@@ -72,11 +73,28 @@ class OnDeviceModelsAndHardwareTest {
             }
         }
 
+        val minicpm5Moe = OnDeviceModelCatalog.findById("minicpm5-15b-a2.5b-q4")!!
+        assertFalse(minicpm5Moe.comingSoon)
+        assertEquals("minicpm5_moe", minicpm5Moe.modelFamilyHint)
+        assertEquals(12, minicpm5Moe.minRecommendedRamGb)
+        assertTrue(minicpm5Moe.requiresFastUfs)
+        assertEquals(
+            "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf?download=true",
+            minicpm5Moe.downloadUrl(DownloadMirrorSource.HUGGINGFACE),
+        )
+        assertEquals(
+            "https://modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-GGUF/resolve/master/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            minicpm5Moe.downloadUrl(DownloadMirrorSource.MODELSCOPE),
+        )
+
         val qwen4Moe = OnDeviceModelCatalog.findById("qwen4-35b-a3b-q4")!!
-        assertTrue(qwen4Moe.comingSoon)
+        assertFalse(qwen4Moe.comingSoon)
         assertEquals("qwen4", qwen4Moe.modelFamilyHint)
         assertEquals(12, qwen4Moe.minRecommendedRamGb)
         assertTrue(qwen4Moe.requiresFastUfs)
+        assertEquals(OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES, qwen4Moe.minRequiredFreeStorageBytes)
+        assertTrue(qwen4Moe.resolvedArtifacts().any { it.role == ModelArtifactRole.ENGRAM_PLE })
+        assertTrue(qwen4Moe.resolvedArtifacts().any { it.role == ModelArtifactRole.DRAFT && it.optional })
     }
 
     @Test
