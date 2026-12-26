@@ -228,7 +228,8 @@ export function CrossSessionSearchResults({
         >
           {hits.map((hit, index) => {
             const isActive = index === activeIndex;
-            const isArchive = Boolean(hit.archive_id && !hit.address);
+            const isArchive =
+              Boolean(hit.archive_id) || hit.session_key.startsWith("archive:");
             const title =
               hit.title?.trim() ||
               hit.address?.trim() ||

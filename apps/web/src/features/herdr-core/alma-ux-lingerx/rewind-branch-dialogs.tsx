@@ -3,6 +3,7 @@ import {
   File01Icon,
   GitForkIcon,
   InformationCircleIcon,
+  RefreshIcon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -10,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -22,7 +24,11 @@ import type {
   HerdrCoreRewindResponse,
 } from "../types";
 import { herdrCoreUxMessages as ux } from "./herdr-core-ux.messages";
-import { formatSafeUserError, isAbortError } from "./wave-3a-capabilities";
+import {
+  formatSafeUserError,
+  isAbortError,
+  restoreFocusIfUnclaimed,
+} from "./wave-3a-capabilities";
 
 export interface RewindConfirmDialogProps {
   readonly open: boolean;
@@ -59,32 +65,28 @@ export function RewindConfirmDialog({
   );
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
   const [executing, setExecuting] = useState(false);
   const [executeError, setExecuteError] = useState<string | null>(null);
 
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const returnFocusElRef = useRef<HTMLElement | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewEpochRef = useRef(0);
   const executeAbortRef = useRef<AbortController | null>(null);
   const executeBusyRef = useRef(false);
 
-  // Focus restore
+  // Focus restore on close or conditional unmount
   useEffect(() => {
-    if (!open) {
-      const target = returnFocusElRef.current;
-      returnFocusElRef.current = null;
-      if (target && target.isConnected) {
-        target.focus();
-      }
-      return;
-    }
-    returnFocusElRef.current =
+    if (!open) return;
+    const returnTarget =
       triggerEl ??
       (document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null);
     closeButtonRef.current?.focus();
+    return () => {
+      restoreFocusIfUnclaimed(returnTarget);
+    };
   }, [open, triggerEl]);
 
   // Guarded Escape: closes ONLY this dialog
@@ -102,6 +104,12 @@ export function RewindConfirmDialog({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose, open]);
 
+  // Reset mode when dialog opens or switches target message
+  useEffect(() => {
+    setMode("both");
+    setExecuteError(null);
+  }, [address, client.computerId, client.transportMode, cwd, messageId, open]);
+
   // Auto-fetch rewind preview with AbortController + epoch + controller ownership
   useEffect(() => {
     previewEpochRef.current += 1;
@@ -111,8 +119,6 @@ export function RewindConfirmDialog({
 
     setPreview(null);
     setPreviewError(null);
-    setExecuteError(null);
-    setMode("both");
 
     if (
       !open ||
@@ -178,12 +184,20 @@ export function RewindConfirmDialog({
     cwd,
     messageId,
     open,
+    previewRetryNonce,
     simple,
     t,
   ]);
 
+  const confirmBlockedByPreview =
+    previewLoading || (Boolean(previewError) && mode !== "conversation");
+
   const handleExecute = useCallback(async () => {
-    if (executeBusyRef.current || typeof client.executeRewind !== "function") {
+    if (
+      executeBusyRef.current ||
+      confirmBlockedByPreview ||
+      typeof client.executeRewind !== "function"
+    ) {
       return;
     }
     const epoch = previewEpochRef.current;
@@ -226,6 +240,7 @@ export function RewindConfirmDialog({
   }, [
     address,
     client,
+    confirmBlockedByPreview,
     cwd,
     messageId,
     mode,
@@ -320,9 +335,25 @@ export function RewindConfirmDialog({
                 <span>{t(ux.rewindPreviewLoading)}</span>
               </div>
             ) : previewError ? (
-              <p className="text-[var(--app-status-danger-text)]" role="alert">
-                {previewError}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p
+                  className="min-w-0 flex-1 text-[var(--app-status-danger-text)]"
+                  role="alert"
+                >
+                  {previewError}
+                </p>
+                <Button
+                  data-testid="herdr-rewind-preview-retry"
+                  disabled={previewLoading}
+                  onClick={() => setPreviewRetryNonce((n) => n + 1)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={RefreshIcon} size={12} />
+                  <span>{t(commonMessages.retry)}</span>
+                </Button>
+              </div>
             ) : preview ? (
               <div className="flex flex-col gap-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -435,7 +466,7 @@ export function RewindConfirmDialog({
           <Button
             data-testid="herdr-rewind-confirm-btn"
             data-voice-risk="never"
-            disabled={executing}
+            disabled={executing || confirmBlockedByPreview}
             loading={executing}
             onClick={() => void handleExecute()}
             size="compact"
@@ -481,26 +512,21 @@ export function BranchSessionDialog({
   const [executeError, setExecuteError] = useState<string | null>(null);
 
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const returnFocusElRef = useRef<HTMLElement | null>(null);
   const epochRef = useRef(0);
   const executeAbortRef = useRef<AbortController | null>(null);
   const executeBusyRef = useRef(false);
 
   useEffect(() => {
-    if (!open) {
-      const target = returnFocusElRef.current;
-      returnFocusElRef.current = null;
-      if (target && target.isConnected) {
-        target.focus();
-      }
-      return;
-    }
-    returnFocusElRef.current =
+    if (!open) return;
+    const returnTarget =
       triggerEl ??
       (document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null);
     closeButtonRef.current?.focus();
+    return () => {
+      restoreFocusIfUnclaimed(returnTarget);
+    };
   }, [open, triggerEl]);
 
   useEffect(() => {

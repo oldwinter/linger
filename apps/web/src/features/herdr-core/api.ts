@@ -2010,7 +2010,7 @@ function normalizeSleepSettings(
             60,
             Math.min(86_400, Math.floor(raw.rest_shell_timeout_seconds)),
           )
-        : 7_200,
+        : 3_600,
   };
 }
 

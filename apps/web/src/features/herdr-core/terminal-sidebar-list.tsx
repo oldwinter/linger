@@ -407,12 +407,19 @@ export function TerminalSidebarList({
   }
 
   function handleOpenSearchHit(hit: HerdrCoreSearchHit) {
-    if (hit.address) {
-      onSelect(hit.address);
-      return;
-    }
     if (hit.archive_id && onOpenArchiveDrawer) {
       onOpenArchiveDrawer(searchRef.current, hit.archive_id);
+      return;
+    }
+    if (hit.address) {
+      onFiltersChange({
+        search: "",
+        status: "all",
+        machine: "all",
+        roomOnly: false,
+      });
+      crossSearch.clear();
+      onSelect(hit.address);
     }
   }
 

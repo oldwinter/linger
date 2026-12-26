@@ -46,6 +46,7 @@ import {
   formatArchiveTimestamp,
   formatSafeUserError,
   isAbortError,
+  restoreFocusIfUnclaimed,
 } from "./wave-3a-capabilities";
 
 type ArchiveFilterTab = "all" | "archive" | "past_session";
@@ -112,7 +113,6 @@ export function ArchiveSessionsDrawer({
   const [actionError, setActionError] = useState<string | null>(null);
 
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const returnFocusElRef = useRef<HTMLElement | null>(null);
 
   // Async abort / epoch / busy refs
   const listAbortRef = useRef<AbortController | null>(null);
@@ -134,22 +134,18 @@ export function ArchiveSessionsDrawer({
     readonly prevTop: number;
   } | null>(null);
 
-  // Focus management on open/close
+  // Focus management on open/close and conditional unmount
   useEffect(() => {
-    if (!open) {
-      const target = returnFocusElRef.current;
-      returnFocusElRef.current = null;
-      if (target && target.isConnected) {
-        target.focus();
-      }
-      return;
-    }
-    returnFocusElRef.current =
+    if (!open) return;
+    const returnTarget =
       triggerEl ??
       (document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null);
     closeButtonRef.current?.focus();
+    return () => {
+      restoreFocusIfUnclaimed(returnTarget);
+    };
   }, [open, triggerEl]);
 
   // Sync initialEntryId when opening
@@ -261,6 +257,14 @@ export function ArchiveSessionsDrawer({
       listEpochRef.current += 1;
       listAbortRef.current?.abort();
       listAbortRef.current = null;
+      reopenAbortRef.current?.abort();
+      reopenAbortRef.current = null;
+      reopenBusyRef.current = false;
+      deleteAbortRef.current?.abort();
+      deleteAbortRef.current = null;
+      deleteBusyRef.current = false;
+      setReopening(false);
+      setDeleting(false);
     };
   }, [client.computerId, client.transportMode, loadArchiveList, open]);
 
@@ -954,6 +958,13 @@ export function ArchiveSessionsDrawer({
                   )}
                 </div>
               </>
+            ) : listLoading && Boolean(initialEntryId) ? (
+              <div
+                className="flex flex-1 items-center justify-center p-6"
+                data-testid="herdr-archive-preview-loading"
+              >
+                <Spinner size={14} />
+              </div>
             ) : (
               <div className="grid flex-1 place-items-center p-6 text-center text-xs text-muted-foreground">
                 {t(ux.archivePreviewEmpty)}

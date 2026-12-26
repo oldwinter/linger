@@ -1,4 +1,3 @@
-import { HerdrCoreApiError } from "../api";
 import type { HerdrCoreStatusResponse, HerdrCoreTerminal } from "../types";
 
 export const FEATURE_HERDR_CORE_ARCHIVE_V1 = "herdr_core_archive_v1";
@@ -43,17 +42,26 @@ export function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-export function isNonRetryableHttpStatus(error: unknown): boolean {
-  const status =
-    error instanceof HerdrCoreApiError
-      ? error.status
-      : error &&
-          typeof error === "object" &&
-          "status" in error &&
-          typeof (error as { status?: unknown }).status === "number"
-        ? (error as { status: number }).status
-        : undefined;
-  return status === 400 || status === 401 || status === 403;
+/**
+ * Restores focus to a dialog/drawer trigger element on close or conditional
+ * unmount without stealing focus if focus was already explicitly moved to
+ * another connected interactive control (e.g., composer input after Rewind)
+ * or re-claimed during React StrictMode double-mount.
+ */
+export function restoreFocusIfUnclaimed(target: HTMLElement | null): void {
+  if (!target) return;
+  queueMicrotask(() => {
+    if (!target.isConnected) return;
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected
+    ) {
+      target.focus();
+    }
+  });
 }
 
 /**
