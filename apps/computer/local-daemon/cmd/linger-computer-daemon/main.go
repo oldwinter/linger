@@ -1352,7 +1352,13 @@ func run(args []string) (resultErr error) {
 			return computerconfig.UpdateLocalModelsBaseDirectory(absoluteConfig, newBaseDir)
 		},
 	})
-	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler)
+	localModelsPresetsHandler := localmodels.NewModelPresetsHTTPHandler(localmodels.ModelPresetsHTTPOptions{
+		StateDir:        localModelsStateDir,
+		Library:         localModels,
+		BaseEnv:         environment,
+		OnResetDefaults: localDaemon.ResetLocalModelDefaults,
+	})
+	unifiedLocalModelsHandler := localmodels.NewUnifiedLocalModelsControlHandler(localModelsControlHandler, localModelsStorageHandler, localModelsPresetsHandler)
 	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), storageManager.HTTPHandler(), unifiedGatewayHandler, unifiedLocalModelsHandler)
 	if err != nil {
 		return err

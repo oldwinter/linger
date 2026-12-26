@@ -81,6 +81,210 @@ func ClearAllPiCompactionTuningOverrides() {
 	piCompactionTuningMu.Unlock()
 }
 
+// PiCompactionOverrideSnapshot captures both the in-memory Pi compaction
+// override and the exact managed settings.json modelOverrides entry (including
+// reserveTokens, keepRecentTokens, lingerThresholdPercent, and prior existence)
+// so fail-closed reset rollbacks can restore every layer faithfully.
+type PiCompactionOverrideSnapshot struct {
+	ModelKey         string
+	InMemoryExisted  bool
+	InMemoryOverride PiCompactionTuningOverride
+	EntryExisted     bool
+	RawEntry         map[string]any
+}
+
+func clonePiJSONMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		out := make(map[string]any, len(in))
+		for k, v := range in {
+			out[k] = v
+		}
+		return out
+	}
+	var out map[string]any
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+// SnapshotPiCompactionOverride reads the exact in-memory override and managed
+// settings.json entry for modelKey before a reset mutation runs.
+func SnapshotPiCompactionOverride(agentDir, modelKey string, stateDirs ...string) (PiCompactionOverrideSnapshot, error) {
+	trimmed := strings.TrimSpace(modelKey)
+	snap := PiCompactionOverrideSnapshot{ModelKey: trimmed}
+	if trimmed == "" {
+		return snap, nil
+	}
+	piCompactionTuningMu.RLock()
+	if ov, ok := piCompactionTuningOverrides[trimmed]; ok {
+		snap.InMemoryExisted = true
+		snap.InMemoryOverride = ov
+	}
+	piCompactionTuningMu.RUnlock()
+
+	if strings.TrimSpace(agentDir) == "" || !piValidOverrideModelKey(trimmed) {
+		return snap, nil
+	}
+	if !IsManagedPiAgentDir(agentDir, stateDirs...) {
+		return snap, fmt.Errorf("%w: %s", ErrUnmanagedPiAgentDir, agentDir)
+	}
+	cleanAgentDir := filepath.Clean(agentDir)
+	settingsPath := filepath.Join(cleanAgentDir, "settings.json")
+
+	piSettingsSyncMu.Lock()
+	defer piSettingsSyncMu.Unlock()
+
+	info, err := os.Lstat(settingsPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return snap, nil
+		}
+		return snap, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return snap, fmt.Errorf("%w: settings.json is a symlink", ErrUnmanagedPiAgentDir)
+	}
+	root, err := piReadSettingsMapForMerge(settingsPath)
+	if err != nil {
+		return snap, err
+	}
+	compaction, _ := root["compaction"].(map[string]any)
+	overrides, _ := compaction["modelOverrides"].(map[string]any)
+	if entry, ok := overrides[trimmed].(map[string]any); ok {
+		snap.EntryExisted = true
+		snap.RawEntry = clonePiJSONMap(entry)
+	}
+	return snap, nil
+}
+
+// RestorePiCompactionOverride restores both the in-memory Pi compaction
+// override and the managed settings.json modelOverrides entry captured by
+// SnapshotPiCompactionOverride, recycling parked Pi residents when managed
+// settings change.
+func RestorePiCompactionOverride(agentDir string, snap PiCompactionOverrideSnapshot, reason string, stateDirs ...string) error {
+	trimmed := strings.TrimSpace(snap.ModelKey)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.TrimSpace(agentDir) == "" || !piValidOverrideModelKey(trimmed) {
+		if snap.InMemoryExisted {
+			SetPiCompactionTuningOverride(trimmed, snap.InMemoryOverride)
+		} else {
+			DeletePiCompactionTuningOverride(trimmed)
+		}
+		return nil
+	}
+	if !IsManagedPiAgentDir(agentDir, stateDirs...) {
+		return fmt.Errorf("%w: %s", ErrUnmanagedPiAgentDir, agentDir)
+	}
+	if err := restorePiCompactionSettingsEntry(agentDir, trimmed, snap); err != nil {
+		return err
+	}
+	if snap.InMemoryExisted {
+		SetPiCompactionTuningOverride(trimmed, snap.InMemoryOverride)
+	} else {
+		DeletePiCompactionTuningOverride(trimmed)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "local_health_compaction_rollback"
+	}
+	_, err := StopParkedPiResidentsForManagedDir(agentDir, reason)
+	return err
+}
+
+func restorePiCompactionSettingsEntry(agentDir, modelID string, snap PiCompactionOverrideSnapshot) error {
+	cleanAgentDir := filepath.Clean(agentDir)
+	settingsPath := filepath.Join(cleanAgentDir, "settings.json")
+
+	piSettingsSyncMu.Lock()
+	defer piSettingsSyncMu.Unlock()
+
+	if !snap.EntryExisted {
+		// No modelOverrides entry existed in settings.json prior to reset.
+		// Remove any stale entry if settings.json exists without creating
+		// settings.json or synthesizing a disk entry from an in-memory-only
+		// override.
+		info, err := os.Lstat(settingsPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: settings.json is a symlink", ErrUnmanagedPiAgentDir)
+		}
+		unlock, err := acquirePiSettingsLock(settingsPath)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		root, err := piReadSettingsMapForMerge(settingsPath)
+		if err != nil {
+			return err
+		}
+		compaction, _ := root["compaction"].(map[string]any)
+		overrides, _ := compaction["modelOverrides"].(map[string]any)
+		if overrides != nil {
+			if _, ok := overrides[modelID]; ok {
+				delete(overrides, modelID)
+				encoded, err := json.MarshalIndent(root, "", "  ")
+				if err != nil {
+					return err
+				}
+				encoded = append(encoded, '\n')
+				return piWritePrivate(settingsPath, encoded)
+			}
+		}
+		return nil
+	}
+
+	if err := os.MkdirAll(cleanAgentDir, 0o700); err != nil {
+		return err
+	}
+	unlock, err := acquirePiSettingsLock(settingsPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	info, err := os.Lstat(settingsPath)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: settings.json is a symlink", ErrUnmanagedPiAgentDir)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	root, err := piReadSettingsMapForMerge(settingsPath)
+	if err != nil {
+		return err
+	}
+	compaction, err := piEnsureNestedObject(root, "compaction")
+	if err != nil {
+		return err
+	}
+	overrides, err := piEnsureNestedObject(compaction, "modelOverrides")
+	if err != nil {
+		return err
+	}
+	if snap.RawEntry != nil {
+		overrides[modelID] = clonePiJSONMap(snap.RawEntry)
+	} else {
+		overrides[modelID] = map[string]any{}
+	}
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return piWritePrivate(settingsPath, encoded)
+}
+
 // PiThresholdOverride uses the current effective window so a posture change
 // does not silently change the selected percentage.
 func PiThresholdOverride(model string, window, percent int) (PiCompactionTuningOverride, error) {

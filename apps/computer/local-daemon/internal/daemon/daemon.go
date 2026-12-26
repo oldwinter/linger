@@ -553,7 +553,7 @@ type Daemon struct {
 	modelInvokes             map[string]*modelInvoke
 	localModels              LocalModelLibrary
 	defaultIdleUnloadTTL     time.Duration
-	resetDefaultsMu          sync.Mutex
+	resetDefaultsMu          cancellableMutex
 	piSessionCache           piSessionCache
 	localModelsStateDir      string
 	basePiAgentDir           string
