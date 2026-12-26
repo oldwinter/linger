@@ -2,7 +2,6 @@ package dshplugins
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -463,6 +462,42 @@ packages:
 	if _, statErr := os.Stat(markerFile); statErr == nil {
 		t.Fatal("ProbeProfileStdoutPurity spawned subprocess despite unpinned dependency!")
 	}
-	// Suppress unused json import check if needed.
-	_ = json.Valid
+}
+
+func TestPinnedGitSubdirectoryRoundTrip(t *testing.T) {
+	const repo = "https://github.com/acme/extensions.git"
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	const subdir = "packages/helper"
+	request := InstallRequest{SourceType: "git", GitURL: repo, GitCommit: commit, GitPath: subdir}
+	expected, err := resolveAndValidateInstallSpec(request, "", officialCatalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedDependencySpec("acme-helper", expected.InstallSpec, &expected); err != nil {
+		t.Errorf("generated subdirectory pin rejected: %v", err)
+	}
+	for _, ref := range []string{commit, "v1.2.3"} {
+		spec := "git+" + repo + "#" + ref + "&path:/" + subdir
+		got, err := validateAndBuildInstallSpec(InstallRequest{Spec: spec}, "")
+		if err != nil || got.GitPath != subdir || got.InstallSpec != spec {
+			t.Fatalf("subdirectory pin = %+v, %v", got, err)
+		}
+		if err := verifyPinnedDependencySpec("acme-helper", spec, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyPinnedDependencySpec("acme-helper", spec+"&path:/another", &got); err == nil {
+			t.Fatal("accepted duplicate subdirectory")
+		}
+	}
+}
+
+func TestExtensionPathUsesSelectedPnpmDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	other := dir + "-old"
+	env, err := BuildExtensionSubprocessEnv(map[string]string{"PATH": other}, ExtensionSubprocessEnvOptions{
+		PnpmBin: filepath.Join(dir, "pnpm"),
+	})
+	if err != nil || env["PATH"] != dir+string(os.PathListSeparator)+other {
+		t.Fatalf("selected pnpm directory missing from PATH: %q, %v", env["PATH"], err)
+	}
 }

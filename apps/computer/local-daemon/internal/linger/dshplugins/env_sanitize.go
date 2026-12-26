@@ -201,7 +201,7 @@ func BuildExtensionSubprocessEnv(hostEnv map[string]string, opts ExtensionSubpro
 			}
 			if curPath == "" {
 				out[pathKey] = pnpmDir
-			} else if !strings.Contains(curPath, pnpmDir) {
+			} else if first, _, _ := strings.Cut(curPath, string(os.PathListSeparator)); first != pnpmDir {
 				out[pathKey] = pnpmDir + string(os.PathListSeparator) + curPath
 			}
 		}

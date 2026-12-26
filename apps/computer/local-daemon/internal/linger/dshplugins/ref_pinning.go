@@ -110,7 +110,7 @@ func validateAndBuildInstallSpec(req InstallRequest, dshVersion string) (validat
 	}
 
 	// Reject shell metacharacters, flags, whitespace, or control bytes everywhere.
-	for _, field := range []string{rawSpec, pkgName, version} {
+	for _, field := range []string{specWithoutGitSubpath(rawSpec), pkgName, version} {
 		if strings.HasPrefix(field, "-") || containsUnsafeArgChars(field) {
 			return validatedInstallSpec{}, newCodedError(ErrCodeInvalidPackageSpec, "The extension identifier contains unsupported characters.", nil)
 		}
@@ -197,7 +197,7 @@ func validateAndBuildInstallSpec(req InstallRequest, dshVersion string) (validat
 // or loopback Git hosts.
 func verifyPinnedDependencySpec(pkgName, depSpec string, expected *validatedInstallSpec) error {
 	trimmed := strings.TrimSpace(depSpec)
-	if trimmed == "" || containsUnsafeArgChars(trimmed) || strings.HasPrefix(trimmed, "-") {
+	if trimmed == "" || containsUnsafeArgChars(specWithoutGitSubpath(trimmed)) || strings.HasPrefix(trimmed, "-") {
 		return newCodedError(ErrCodeInvalidPackageSpec, fmt.Sprintf("Extension %s has an empty or invalid dependency specification.", pkgName), nil)
 	}
 	if isValidExactSemver(trimmed) {
@@ -243,7 +243,7 @@ func verifyPinnedDependencySpec(pkgName, depSpec string, expected *validatedInst
 					)
 				}
 			}
-			if expected.GitPath != "" && subPath != expected.GitPath {
+			if subPath != expected.GitPath {
 				return newCodedError(
 					ErrCodeInvalidPackageSpec,
 					fmt.Sprintf("Extension %s recorded unexpected Git subpath %q.", pkgName, subPath),
@@ -391,6 +391,17 @@ func splitNPMPackageAndVersion(spec string) (name, version string) {
 	}
 	name, version, _ = strings.Cut(spec, "@")
 	return name, version
+}
+
+// The single &path:/ separator is part of a pinned Git spec. Validate its
+// suffix separately so ordinary arguments still reject ampersands.
+func specWithoutGitSubpath(spec string) string {
+	if strings.HasPrefix(spec, "git+https://") {
+		if base, subdir, ok := strings.Cut(spec, "&path:/"); ok && strings.Contains(base, "#") && isValidRelativePackagePath(subdir) {
+			return base
+		}
+	}
+	return spec
 }
 
 func containsUnsafeArgChars(s string) bool {
