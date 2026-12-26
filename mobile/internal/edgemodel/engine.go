@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -11,6 +12,38 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
+
+const (
+	bytesPerMB        int64 = 1024 * 1024
+	maxSafeMBInt64    int64 = math.MaxInt64 / bytesPerMB
+	builtinModelBytes int64 = 16 * bytesPerMB
+)
+
+// mbToBytesSaturating converts megabytes to bytes without signed int64 overflow.
+// Non-positive values return 0; values above math.MaxInt64/(1024*1024) saturate to math.MaxInt64.
+func mbToBytesSaturating(mb int) int64 {
+	if mb <= 0 {
+		return 0
+	}
+	mb64 := int64(mb)
+	if mb64 > maxSafeMBInt64 {
+		return math.MaxInt64
+	}
+	return mb64 * bytesPerMB
+}
+
+// addInt64BytesSaturating adds two byte counts with overflow protection.
+// Any negative operand fails closed by returning math.MaxInt64 so corrupted
+// footprints can never reduce a cumulative total below the budget cap.
+func addInt64BytesSaturating(a, b int64) int64 {
+	if a < 0 || b < 0 {
+		return math.MaxInt64
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
 
 // Engine is the pluggable on-device inference backend contract implemented by
 // both BuiltinEngine (zero-CGO deterministic pure-Go) and LocalBridgeEngine
@@ -296,8 +329,11 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 				if detail.Quantization != "" {
 					m.models[i].Quant = detail.Quantization
 				}
-				if detail.MemoryMB > 0 {
-					m.models[i].MemoryBytes = int64(detail.MemoryMB) * 1024 * 1024
+				if detail.MemoryMB < 0 {
+					// Fail closed on negative bridge-reported footprints so malformed metadata cannot bypass guardrails.
+					m.models[i].MemoryBytes = math.MaxInt64
+				} else if detail.MemoryMB > 0 {
+					m.models[i].MemoryBytes = mbToBytesSaturating(detail.MemoryMB)
 				}
 				if detail.Status == ModelStateLoaded {
 					m.models[i].State = ModelStateLoaded
@@ -425,12 +461,12 @@ func (m *EdgeModel) EvaluateBudget(modelID ModelID) BudgetDecision {
 }
 
 func evaluateBudgetPolicyWithBattery(enabled bool, policy BudgetPolicy, tel DeviceTelemetry, batterySafe bool, requestedModelBytes int64) BudgetDecision {
-	maxBudgetBytes := int64(policy.MaxMemoryMB) * 1024 * 1024
-	if tel.AvailableMemoryMB > 0 {
-		availBytes := int64(tel.AvailableMemoryMB) * 1024 * 1024
-		// Reserve 25% OS headroom when deciding safe model memory.
-		safeAvail := (availBytes * 3) / 4
-		if safeAvail < maxBudgetBytes {
+	maxBudgetBytes := mbToBytesSaturating(policy.MaxMemoryMB)
+	if policy.MaxMemoryMB >= 0 && tel.AvailableMemoryMB > 0 {
+		availBytes := mbToBytesSaturating(tel.AvailableMemoryMB)
+		// Reserve 25% OS headroom without overflowing int64 on large telemetry values.
+		safeAvail := (availBytes / 4) * 3
+		if maxBudgetBytes == 0 || safeAvail < maxBudgetBytes {
 			maxBudgetBytes = safeAvail
 		}
 	}
@@ -460,8 +496,12 @@ func evaluateBudgetPolicyWithBattery(enabled bool, policy BudgetPolicy, tel Devi
 			MaxRecommendedModelBytes: maxBudgetBytes,
 		}
 	}
-	// Memory budget guardrail for specific bridge model loads.
-	if requestedModelBytes > 0 && maxBudgetBytes > 0 && requestedModelBytes > maxBudgetBytes {
+	// Fail closed on negative/invalid or saturated memory footprints as well as
+	// requests exceeding the effective memory budget.
+	if policy.MaxMemoryMB < 0 ||
+		requestedModelBytes < 0 ||
+		requestedModelBytes == math.MaxInt64 ||
+		(requestedModelBytes > 0 && maxBudgetBytes > 0 && requestedModelBytes > maxBudgetBytes) {
 		return BudgetDecision{
 			Allowed:                  false,
 			Degraded:                 true,
@@ -474,6 +514,37 @@ func evaluateBudgetPolicyWithBattery(enabled bool, policy BudgetPolicy, tel Devi
 		Degraded:                 false,
 		MaxRecommendedModelBytes: maxBudgetBytes,
 	}
+}
+
+func (m *EdgeModel) isBridgeBackedModelLocked(prof ModelProfile) bool {
+	if !m.bridgeReachable {
+		return false
+	}
+	if prof.ActiveBackend != "" && prof.ActiveBackend != BackendBuiltin {
+		return true
+	}
+	return slices.Contains(m.bridgeModels, string(prof.ID))
+}
+
+func (m *EdgeModel) cumulativeLoadBytesLocked(targetIdx int) int64 {
+	if !m.bridgeReachable {
+		// Pure-Go built-in fallback runs in <16 MB regardless of GGUF footprint.
+		return builtinModelBytes
+	}
+	total := m.models[targetIdx].MemoryBytes
+	if total < 0 {
+		return math.MaxInt64
+	}
+	for i, prof := range m.models {
+		if i == targetIdx || prof.State != ModelStateLoaded {
+			continue
+		}
+		if !m.isBridgeBackedModelLocked(prof) {
+			continue
+		}
+		total = addInt64BytesSaturating(total, prof.MemoryBytes)
+	}
+	return total
 }
 
 // LoadModel marks a catalog model as loaded if it fits within active resource guardrails.
@@ -491,11 +562,7 @@ func (m *EdgeModel) LoadModel(id ModelID) error {
 		return fmt.Errorf("edgemodel: unknown model %q", id)
 	}
 	// Check cumulative loaded footprint plus requested model when bridge is active.
-	reqBytes := m.models[idx].MemoryBytes
-	if !m.bridgeReachable {
-		// Pure-Go built-in fallback runs in <16 MB regardless of GGUF footprint.
-		reqBytes = 16 * 1024 * 1024
-	}
+	reqBytes := m.cumulativeLoadBytesLocked(idx)
 	_, dec, _ := m.evaluateGuardrailsLocked(true, reqBytes)
 	if !dec.Allowed {
 		m.models[idx].State = ModelStatePaused

@@ -1,0 +1,548 @@
+package edgemodel
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/oldwinter/linger/mobile/internal/config"
+)
+
+type budgetTestTelemetry struct {
+	tel DeviceTelemetry
+}
+
+func (f budgetTestTelemetry) ReadTelemetry() DeviceTelemetry {
+	return f.tel
+}
+
+func findModelProfile(t *testing.T, models []ModelProfile, id ModelID) ModelProfile {
+	t.Helper()
+	for _, m := range models {
+		if m.ID == id {
+			return m
+		}
+	}
+	t.Fatalf("model %q not found in catalog", id)
+	return ModelProfile{}
+}
+
+func TestLoadModelEnforcesCumulativeLoadedMemory(t *testing.T) {
+	t.Run("SequentialLoadsExceedCapUnloadRecoversAndReloadIsIdempotent", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(ModelTinyText05B), "memory_mb": 600, "status": "ready"},
+						{"id": string(ModelEdgeChat15B), "memory_mb": 600, "status": "ready"},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+
+		st := em.ProbeBridge(context.Background())
+		if !st.BridgeReachable {
+			t.Fatalf("expected reachable bridge, got %+v", st)
+		}
+
+		// Loading Model A (600 MB <= 1000 MB) must succeed.
+		if err := em.LoadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModel(%s) failed unexpectedly: %v", ModelTinyText05B, err)
+		}
+		if prof := findModelProfile(t, em.Status().Models, ModelTinyText05B); prof.State != ModelStateLoaded {
+			t.Fatalf("expected %s loaded, got %s", ModelTinyText05B, prof.State)
+		}
+
+		// Reloading already-loaded Model A must not double-count it (600 MB <= 1000 MB).
+		if err := em.LoadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("reloading already-loaded %s failed unexpectedly: %v", ModelTinyText05B, err)
+		}
+
+		// Loading Model B (600 MB + 600 MB = 1200 MB > 1000 MB) must be rejected.
+		err := em.LoadModel(ModelEdgeChat15B)
+		if err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("expected memory_budget_exceeded when cumulative 1200 MB > 1000 MB, got err=%v", err)
+		}
+		st = em.Status()
+		if prof := findModelProfile(t, st.Models, ModelEdgeChat15B); prof.State != ModelStatePaused {
+			t.Fatalf("expected rejected %s paused, got %s", ModelEdgeChat15B, prof.State)
+		}
+		if prof := findModelProfile(t, st.Models, ModelTinyText05B); prof.State != ModelStateLoaded {
+			t.Fatalf("expected already-loaded %s to remain loaded, got %s", ModelTinyText05B, prof.State)
+		}
+
+		// Unloading Model A frees its 600 MB so loading Model B now succeeds.
+		if err := em.UnloadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel(%s): %v", ModelTinyText05B, err)
+		}
+		if err := em.LoadModel(ModelEdgeChat15B); err != nil {
+			t.Fatalf("LoadModel(%s) after unloading %s failed: %v", ModelEdgeChat15B, ModelTinyText05B, err)
+		}
+		if prof := findModelProfile(t, em.Status().Models, ModelEdgeChat15B); prof.State != ModelStateLoaded {
+			t.Fatalf("expected %s loaded after unload, got %s", ModelEdgeChat15B, prof.State)
+		}
+
+		// Reloading Model B remains idempotent.
+		if err := em.LoadModel(ModelEdgeChat15B); err != nil {
+			t.Fatalf("reloading %s failed: %v", ModelEdgeChat15B, err)
+		}
+	})
+
+	t.Run("BuiltinOnlyDefaultEmbedDoesNotConsumeBridgeBudget", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "apple_fm",
+					"data": []map[string]any{
+						{"id": string(ModelTinyText05B), "memory_mb": 480, "status": "ready"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       512,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+		_ = em.ProbeBridge(context.Background())
+
+		// ModelEmbedMultilingual starts loaded on BackendBuiltin (not served by bridge),
+		// so a 480 MB bridge model must still fit under a 512 MB cap.
+		if err := em.LoadModel(ModelTinyText05B); err != nil {
+			t.Fatalf("expected 480 MB bridge model to fit under 512 MB cap, got %v", err)
+		}
+	})
+
+	t.Run("BridgeLoadedEmbedModelCountsTowardCumulativeBudget", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "llama_cpp",
+					"data": []map[string]any{
+						{"id": string(ModelEmbedMultilingual), "memory_mb": 500, "status": "loaded"},
+						{"id": string(ModelTinyText05B), "memory_mb": 600, "status": "ready"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		em := New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			BridgeURL:         srv.URL,
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+			BatteryPercent:    90,
+			AvailableMemoryMB: 4096,
+			Thermal:           ThermalNominal,
+		}})
+		_ = em.ProbeBridge(context.Background())
+
+		err := em.LoadModel(ModelTinyText05B)
+		if err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("expected memory_budget_exceeded for 500 MB + 600 MB > 1000 MB, got err=%v", err)
+		}
+	})
+}
+
+func TestLoadModelCumulativeMemoryOverflowSaturatesAndRejects(t *testing.T) {
+	em := New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       4096,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 8192,
+		Thermal:           ThermalNominal,
+	}})
+
+	em.mu.Lock()
+	em.bridgeReachable = true
+	em.bridgeBackend = BackendLlamaCpp
+	em.bridgeModels = []string{
+		string(ModelTinyText05B),
+		string(ModelASRWhisperTiny),
+		string(ModelEdgeChat15B),
+	}
+	for i := range em.models {
+		switch em.models[i].ID {
+		case ModelTinyText05B:
+			em.models[i].State = ModelStateLoaded
+			em.models[i].ActiveBackend = BackendLlamaCpp
+			em.models[i].MemoryBytes = math.MaxInt64/2 + 1024
+		case ModelASRWhisperTiny:
+			em.models[i].State = ModelStateLoaded
+			em.models[i].ActiveBackend = BackendLlamaCpp
+			em.models[i].MemoryBytes = math.MaxInt64/2 + 1024
+		case ModelEdgeChat15B:
+			em.models[i].State = ModelStateReady
+			em.models[i].ActiveBackend = BackendLlamaCpp
+			em.models[i].MemoryBytes = 256 * 1024 * 1024
+		}
+	}
+	em.mu.Unlock()
+
+	err := em.LoadModel(ModelEdgeChat15B)
+	if err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+		t.Fatalf("expected saturating cumulative overflow to reject load with memory_budget_exceeded, got err=%v", err)
+	}
+
+	// A corrupted negative MemoryBytes on an already-loaded bridge model must also fail closed
+	// rather than subtracting from the requested model's footprint.
+	em.mu.Lock()
+	for i := range em.models {
+		switch em.models[i].ID {
+		case ModelTinyText05B:
+			em.models[i].State = ModelStateLoaded
+			em.models[i].ActiveBackend = BackendLlamaCpp
+			em.models[i].MemoryBytes = -2048 * 1024 * 1024
+		case ModelASRWhisperTiny:
+			em.models[i].State = ModelStateReady
+			em.models[i].MemoryBytes = 160 * 1024 * 1024
+		case ModelEdgeChat15B:
+			em.models[i].State = ModelStateReady
+			em.models[i].MemoryBytes = 512 * 1024 * 1024
+		}
+	}
+	em.mu.Unlock()
+
+	err = em.LoadModel(ModelEdgeChat15B)
+	if err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+		t.Fatalf("expected negative loaded footprint to fail closed with memory_budget_exceeded, got err=%v", err)
+	}
+}
+
+func TestBridgeProbeMemoryMBInt64OverflowSaturatesAndBlocksGuardrail(t *testing.T) {
+	boundary64 := int64(math.MaxInt64)/(1024*1024) + 1
+	if int64(math.MaxInt) < boundary64 {
+		t.Skip("64-bit int required for int64 memory_mb multiplication overflow cases")
+	}
+
+	cases := []struct {
+		name     string
+		memoryMB int
+	}{
+		{name: "ExactWrapBoundary", memoryMB: int(boundary64)},
+		{name: "WrapPastBoundary", memoryMB: int(boundary64 + 99)},
+		{name: "MaxInt", memoryMB: math.MaxInt},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"backend": "llama_cpp",
+						"data": []map[string]any{
+							{
+								"id":        string(ModelTinyText05B),
+								"memory_mb": tc.memoryMB,
+								"status":    "ready",
+							},
+						},
+					})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			em := New(config.EdgeAIPreferences{
+				Enabled:           true,
+				Backend:           "auto",
+				BridgeURL:         srv.URL,
+				MaxMemoryMB:       1024,
+				MinBatteryPercent: 20,
+				ThermalGuard:      "balanced",
+			})
+			em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+				BatteryPercent:    90,
+				AvailableMemoryMB: 4096,
+				Thermal:           ThermalNominal,
+			}})
+
+			st := em.ProbeBridge(context.Background())
+			if !st.BridgeReachable {
+				t.Fatalf("expected reachable bridge, got %+v", st)
+			}
+
+			prof := findModelProfile(t, st.Models, ModelTinyText05B)
+			if prof.MemoryBytes != math.MaxInt64 {
+				t.Fatalf("expected MemoryBytes saturated to math.MaxInt64 (%d), got %d", int64(math.MaxInt64), prof.MemoryBytes)
+			}
+
+			dec := em.EvaluateBudget(ModelTinyText05B)
+			if dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+				t.Fatalf("expected overflow memory_mb rejected by EvaluateBudget, got %+v", dec)
+			}
+
+			if err := em.LoadModel(ModelTinyText05B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+				t.Fatalf("expected overflow memory_mb rejected by LoadModel, got err=%v", err)
+			}
+
+			if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+				t.Fatalf("expected overflow memory_mb to fall back to BackendBuiltin, got eng=%v kind=%s", eng, kind)
+			}
+		})
+	}
+}
+
+func TestNegativeMemoryMBAndNegativeRequestedBytesFailClosed(t *testing.T) {
+	t.Run("BridgeNegativeMemoryMBFailsClosed", func(t *testing.T) {
+		for _, badMB := range []int{-1, -512, math.MinInt} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"backend": "llama_cpp",
+						"data": []map[string]any{
+							{
+								"id":        string(ModelTinyText05B),
+								"memory_mb": badMB,
+								"status":    "ready",
+							},
+						},
+					})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+
+			em := New(config.EdgeAIPreferences{
+				Enabled:           true,
+				Backend:           "auto",
+				BridgeURL:         srv.URL,
+				MaxMemoryMB:       1024,
+				MinBatteryPercent: 20,
+				ThermalGuard:      "balanced",
+			})
+			em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+				BatteryPercent:    90,
+				AvailableMemoryMB: 4096,
+				Thermal:           ThermalNominal,
+			}})
+
+			st := em.ProbeBridge(context.Background())
+			srv.Close()
+
+			prof := findModelProfile(t, st.Models, ModelTinyText05B)
+			if prof.MemoryBytes < 0 {
+				t.Fatalf("memory_mb=%d produced negative MemoryBytes %d", badMB, prof.MemoryBytes)
+			}
+
+			dec := em.EvaluateBudget(ModelTinyText05B)
+			if dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+				t.Fatalf("memory_mb=%d bypassed EvaluateBudget: %+v", badMB, dec)
+			}
+
+			if err := em.LoadModel(ModelTinyText05B); err == nil || !strings.Contains(err.Error(), "memory_budget_exceeded") {
+				t.Fatalf("memory_mb=%d bypassed LoadModel: err=%v", badMB, err)
+			}
+
+			if eng, kind := em.activeBridgeIfAllowed(ModelTinyText05B); eng != nil || kind != BackendBuiltin {
+				t.Fatalf("memory_mb=%d bypassed activeBridgeIfAllowed: eng=%v kind=%s", badMB, eng, kind)
+			}
+		}
+	})
+
+	t.Run("DirectEvaluateBudgetPolicyNegativeAndOverflowInputs", func(t *testing.T) {
+		normalPolicy := BudgetPolicy{MaxMemoryMB: 1024, MinBatteryPercent: 20, ThermalGuard: "balanced"}
+		normalTel := DeviceTelemetry{BatteryPercent: 90, AvailableMemoryMB: 4096, Thermal: ThermalNominal}
+
+		// Negative requestedModelBytes must always fail closed, even when policy/telemetry caps are 0.
+		for _, reqBytes := range []int64{-1, -512 * 1024 * 1024, math.MinInt64} {
+			dec := evaluateBudgetPolicyWithBattery(true, normalPolicy, normalTel, true, reqBytes)
+			if dec.Allowed || !dec.Degraded || dec.ReasonCode != "memory_budget_exceeded" {
+				t.Fatalf("requestedModelBytes=%d bypassed budget guardrail: %+v", reqBytes, dec)
+			}
+			zeroCapDec := evaluateBudgetPolicyWithBattery(true, BudgetPolicy{ThermalGuard: "balanced"}, DeviceTelemetry{BatteryPercent: 90, Thermal: ThermalNominal}, true, reqBytes)
+			if zeroCapDec.Allowed || !zeroCapDec.Degraded || zeroCapDec.ReasonCode != "memory_budget_exceeded" {
+				t.Fatalf("requestedModelBytes=%d bypassed zero-cap budget guardrail: %+v", reqBytes, zeroCapDec)
+			}
+		}
+
+		// Negative policy.MaxMemoryMB fails closed with zero recommended bytes.
+		negPolicyDec := evaluateBudgetPolicyWithBattery(true, BudgetPolicy{MaxMemoryMB: -512, MinBatteryPercent: 20, ThermalGuard: "balanced"}, normalTel, true, 128*1024*1024)
+		if negPolicyDec.Allowed || !negPolicyDec.Degraded || negPolicyDec.ReasonCode != "memory_budget_exceeded" || negPolicyDec.MaxRecommendedModelBytes != 0 {
+			t.Fatalf("expected negative MaxMemoryMB to fail closed with 0 recommended bytes, got %+v", negPolicyDec)
+		}
+
+		// Huge policy.MaxMemoryMB and huge AvailableMemoryMB must never wrap negative.
+		boundary64 := int64(math.MaxInt64)/(1024*1024) + 1
+		if int64(math.MaxInt) >= boundary64 {
+			hugePolicy := BudgetPolicy{MaxMemoryMB: int(boundary64), MinBatteryPercent: 20, ThermalGuard: "balanced"}
+			tel2G := DeviceTelemetry{BatteryPercent: 90, AvailableMemoryMB: 2048, Thermal: ThermalNominal}
+			dec := evaluateBudgetPolicyWithBattery(true, hugePolicy, tel2G, true, 1600*1024*1024)
+			wantSafeAvail := int64(1536 * 1024 * 1024)
+			if dec.Allowed || dec.ReasonCode != "memory_budget_exceeded" || dec.MaxRecommendedModelBytes != wantSafeAvail {
+				t.Fatalf("huge MaxMemoryMB should tighten to safeAvail (%d) and reject 1600 MB, got %+v", wantSafeAvail, dec)
+			}
+
+			// Saturated requestedModelBytes == math.MaxInt64 must fail closed even when policy also saturates.
+			satDec := evaluateBudgetPolicyWithBattery(true, BudgetPolicy{MaxMemoryMB: math.MaxInt, ThermalGuard: "balanced"}, DeviceTelemetry{BatteryPercent: 90, Thermal: ThermalNominal}, true, math.MaxInt64)
+			if satDec.Allowed || satDec.ReasonCode != "memory_budget_exceeded" {
+				t.Fatalf("saturated requestedModelBytes must fail closed even when policy saturates, got %+v", satDec)
+			}
+
+			// Huge AvailableMemoryMB (both exact overflow and half-range where availBytes*3 would overflow).
+			for _, hugeAvailMB := range []int{int(boundary64), math.MaxInt, int(int64(math.MaxInt64)/(1024*1024)/2 + 1)} {
+				hugeTel := DeviceTelemetry{BatteryPercent: 90, AvailableMemoryMB: hugeAvailMB, Thermal: ThermalNominal}
+				availDec := evaluateBudgetPolicyWithBattery(true, normalPolicy, hugeTel, true, 1200*1024*1024)
+				if availDec.Allowed || availDec.ReasonCode != "memory_budget_exceeded" || availDec.MaxRecommendedModelBytes != 1024*1024*1024 {
+					t.Fatalf("AvailableMemoryMB=%d broke budget guardrail: %+v", hugeAvailMB, availDec)
+				}
+			}
+		}
+	})
+}
+
+func TestMemoryConversionAndAdditionHelpers(t *testing.T) {
+	if got := mbToBytesSaturating(math.MinInt); got != 0 {
+		t.Fatalf("mbToBytesSaturating(MinInt) = %d, want 0", got)
+	}
+	if got := mbToBytesSaturating(-1); got != 0 {
+		t.Fatalf("mbToBytesSaturating(-1) = %d, want 0", got)
+	}
+	if got := mbToBytesSaturating(0); got != 0 {
+		t.Fatalf("mbToBytesSaturating(0) = %d, want 0", got)
+	}
+	if got := mbToBytesSaturating(1); got != 1024*1024 {
+		t.Fatalf("mbToBytesSaturating(1) = %d, want %d", got, 1024*1024)
+	}
+	if int64(math.MaxInt) >= maxSafeMBInt64+1 {
+		if got := mbToBytesSaturating(int(maxSafeMBInt64)); got != maxSafeMBInt64*bytesPerMB {
+			t.Fatalf("mbToBytesSaturating(maxSafeMBInt64) = %d, want %d", got, maxSafeMBInt64*bytesPerMB)
+		}
+		if got := mbToBytesSaturating(int(maxSafeMBInt64 + 1)); got != math.MaxInt64 {
+			t.Fatalf("mbToBytesSaturating(maxSafeMBInt64+1) = %d, want MaxInt64", got)
+		}
+		if got := mbToBytesSaturating(math.MaxInt); got != math.MaxInt64 {
+			t.Fatalf("mbToBytesSaturating(MaxInt) = %d, want MaxInt64", got)
+		}
+	}
+
+	addCases := []struct {
+		name string
+		a, b int64
+		want int64
+	}{
+		{name: "Zeros", a: 0, b: 0, want: 0},
+		{name: "Normal", a: 480 * bytesPerMB, b: 192 * bytesPerMB, want: 672 * bytesPerMB},
+		{name: "ExactMax", a: math.MaxInt64 - 10, b: 10, want: math.MaxInt64},
+		{name: "OverflowByOne", a: math.MaxInt64 - 10, b: 11, want: math.MaxInt64},
+		{name: "HalfMaxOverflow", a: math.MaxInt64/2 + 1, b: math.MaxInt64/2 + 1, want: math.MaxInt64},
+		{name: "NegativeFirstFailsClosed", a: -1, b: 100, want: math.MaxInt64},
+		{name: "NegativeSecondFailsClosed", a: 100, b: -1, want: math.MaxInt64},
+		{name: "BothMinInt64FailClosed", a: math.MinInt64, b: math.MinInt64, want: math.MaxInt64},
+	}
+	for _, tc := range addCases {
+		if got := addInt64BytesSaturating(tc.a, tc.b); got != tc.want {
+			t.Fatalf("addInt64BytesSaturating(%s: %d, %d) = %d, want %d", tc.name, tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestConcurrentLoadModelRespectsCumulativeMemoryCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"backend": "llama_cpp",
+				"data": []map[string]any{
+					{"id": string(ModelTinyText05B), "memory_mb": 600, "status": "ready"},
+					{"id": string(ModelEdgeChat15B), "memory_mb": 600, "status": "ready"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	em := New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		BridgeURL:         srv.URL,
+		MaxMemoryMB:       1000,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(budgetTestTelemetry{tel: DeviceTelemetry{
+		BatteryPercent:    90,
+		AvailableMemoryMB: 4096,
+		Thermal:           ThermalNominal,
+	}})
+	_ = em.ProbeBridge(context.Background())
+
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		errs[0] = em.LoadModel(ModelTinyText05B)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		errs[1] = em.LoadModel(ModelEdgeChat15B)
+	}()
+	close(start)
+	wg.Wait()
+
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		} else if !strings.Contains(err.Error(), "memory_budget_exceeded") {
+			t.Fatalf("unexpected concurrent LoadModel error: %v", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("expected exactly 1 of 2 concurrent 600 MB loads to succeed under 1000 MB cap, got %d (errs=%v)", succeeded, errs)
+	}
+}
