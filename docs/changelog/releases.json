@@ -3,42 +3,42 @@
   "releases": [
     {
       "version": "0.14.0",
-      "publishedAt": "2026-12-25",
+      "publishedAt": "2026-12-26",
       "zh": {
-        "headline": "临时聊几句，长对话只引用需要的那一段",
-        "summary": "随手一问可以用临时对话，离开页面就清空。聊得久了，可以从用量环压缩上下文，也可以只挑一张表格接着问。常用命令行工具在一台电脑上装一次，助手就能共用。",
+        "headline": "日常与工程双模式、本地模型免加载预设、跨对话图片画廊、桌面悬浮观战小窗与一键安装",
+        "summary": "本次里程碑更新围绕日常易用性、本地模型可控性与多任务协作全面演进：推出无需重启的日常与工程双模式、离开即清空的临时对话、专注写作、跨对话图片画廊与桌面悬浮观战小窗；本地模型新增免加载参数预设、内存与 KV 缓存上限及长输入诚实进度反馈；集成终端、通用命令行工具、手机端工作区隔离与一键安装体验同步跃升。",
         "highlights": [
           {
-            "icon": "shield",
-            "module": "rooms",
-            "actionPath": "temporary-chat",
-            "title": "不写入历史的临时对话",
-            "summary": "离开或刷新页面后，临时消息就会消失，也不会写入搜索和记忆。选择云端模型时，服务商仍会收到消息。飞行模式下只能使用本地模型。"
-          },
-          {
-            "icon": "message",
+            "icon": "sparkles",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "只引用一张表、一段代码或一幅图",
-            "summary": "选中回复里的一个区块就能追问。表格可以直接复制，长代码可以换行阅读。支持压缩的对话在回复结束后，点上下文用量环就能立即压缩，也可按模型支持情况调整自动压缩阈值。"
+            "title": "日常与工程双模式、临时对话、区块引用与跨对话图片画廊",
+            "summary": "日常模式以更清爽的三组设置聚焦对话与写作，可随时无缝切换至工程模式；新增离开即清空的临时对话、专注写作面板与自定义发送快捷键、单块引用与用量环压缩、已归档搜索与恢复刚关闭副对话，并在资料库上线跨对话图片画廊，支持查看大图、标注追问与仅从画廊隐藏。"
           },
           {
-            "icon": "wrench",
-            "module": "settings",
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "本地模型免加载预设与显存上限、长输入进度反馈与助手相处默契",
+            "summary": "无需先加载模型即可预调上下文、输出长度及 oMLX 内存与 KV 缓存上限，支持桌面端安全换盘、移入回收站、意外退出重试与首字耗时观测；本地模型阅读长输入超过 10 秒时诚实显示阅读进度与等待计时；桌面端新增「相处默契」轻量自省卡片，在空闲时总结顺手的配合方式，绝不改动你的硬规则。"
+          },
+          {
+            "icon": "layout",
+            "module": "computers",
             "actionPath": "settings/tools/cli-tools",
-            "title": "集中管理助手共用的命令行工具",
-            "summary": "打开「设置」里的「通用命令行工具」，查看这台电脑装了哪些工具、哪些需要更新。电脑所有者可以安装、更新或卸载支持的工具，也能查看操作记录。"
+            "title": "桌面悬浮观战小窗、集成终端全面进化、通用命令行工具与一键安装",
+            "summary": "助手操作浏览器时可弹出桌面悬浮观战小窗，登录与验证码页面自动磨砂保护隐私；集成终端升级流式富文本会话、子助手抽屉、多文件引用栏、面板健康修复与按需休眠归档；在设置中集中管理助手共用的命令行工具，并推出全新主页与 macOS / Linux / Windows 一键安装命令。"
           }
         ],
         "fixes": [
-          "在支持的私聊里，点模型旁的胶囊按钮即可调整思考强度。九款工具有了各自的官方图标，常用模型也能置顶排序。",
-          "左侧栏可按状态排列对话。命令面板支持置顶常用操作和拼音搜索。鼠标悬停在链接上，Glance 会显示目标网站，网页和 HTML 预览还能原地缩放。",
-          "群聊加入新成员后，待发内容会先暂停，方便你检查或修改。向原聊天范围外的联系人分享前，可以核对对方会看到什么。",
-          "清理闲置旁聊时会保留有草稿或未读消息的对话。正在编辑的消息被移除时，未保存的文字可以找回，已有草稿不会被覆盖。",
-          "助手可在不同对话中参考同一张背景资料卡。所有与它直聊的人都能看到这张卡。恢复旧版技能时，说明和素材会一起保存为新版本。",
-          "macOS 关窗后可选择隐藏 Dock 图标，从菜单栏重新打开。集成终端会检查断连和额度用尽等情况。电脑磁盘写满时，启动提示会说明如何腾出空间再试。",
-          "Antigravity 会重新检查已恢复的额度和登录状态。手机端可以直接查看待确认的请求，更新连接令牌时有短暂宽限。自建中继需要主动启用。",
-          "在电脑上可把本地模型搬到另一块盘，复制后会先校验文件。遇到部分模型错误时，可以换模型，再决定是否重发。"
+          "对话与协作：支持在私聊中直接调节思考深度、离线渲染数学公式、搜索与置顶常用模型，新增提问目录、填空模板、悬停 Glance 预览、多 Agent 验证汇总，以及在 @ 选择器中发现未连接应用",
+          "安全与控制：群聊新增成员时待发消息先暂停核对，回复失败自动暂停后续追问并支持换模型重发；停止任务超过 8 秒提供重试反馈，压缩上下文后仍保留停止状态，被移除消息的未保存编辑可无损找回",
+          "侧栏与工作区：侧栏支持按状态分组、隐藏不常用分区，命令面板支持置顶操作与拼音搜设置；整理闲置旁聊时自动保留草稿与未读，顶部防休眠与内存状态收纳入系统托盘，macOS 关窗后可选择隐藏 Dock 图标",
+          "助手与知识：可为助手配置跨对话复用的背景资料卡，恢复旧版技能时连同配套素材一并保存为新版本；退出登录时按账号隔离清理本地草稿，保护规则与历史恢复更稳妥",
+          "集成终端与工具：集成终端支持断连与额度上限提示、一键会话修复与终端配额提醒，支持命令自动发现；浏览器连接区分 Chrome 标签分组与内置隔离浏览器，并加固通用命令行工具的检测与升级",
+          "运行与内存治理：为后台本地服务新增闲置资源回收与流式内存上限，减少长时间运行的内存占用；清理闲置运行时冗余缓存，并为磁盘不足提供清晰的启动释放指引",
+          "账号、网络与手机端：Antigravity 额度缓存过期或缺失时主动刷新并加固登录与模型列表重试；代理与 TUN 环境下优化网页搜索与中继连接，手机端按工作区严格隔离缓存与附件并优先展示待处理请求",
+          "界面打磨与无障碍：系统化修复核心聊天、语音操作保护、年度回顾本地日历统计与桌面安全区、快速跳转及多处中文本地化细节，提升整体可读性与键盘可达性"
         ],
         "knownIssues": [
           "在 macOS 上，辅助工具强制设置「数据与迁移」页签的值曾导致应用退出。仍需在正式安装包中复验。",
@@ -47,40 +47,40 @@
         ]
       },
       "en": {
-        "headline": "Start a temporary chat or ask about just one part of a reply",
-        "summary": "Use a temporary chat for a quick question. In longer conversations, quote a single table or make room for more context. Assistants can now share command-line tools installed once on your computer.",
+        "headline": "Everyday & Engineering modes, local model pre-load presets, Image Gallery, floating Watch PiP & one-line installers",
+        "summary": "This milestone release brings seamless Everyday and Engineering mode switching, temporary chats, focus writing, a cross-conversation Image Gallery, and a floating desktop Watch PiP window. Local models gain pre-load presets, per-model memory and KV cache limits, and honest long-prompt reading progress, alongside a major integrated terminal upgrade, Shared CLI Tools, mobile workspace isolation, and one-line desktop installers.",
         "highlights": [
           {
-            "icon": "shield",
-            "module": "rooms",
-            "actionPath": "temporary-chat",
-            "title": "Keep a quick question out of your history",
-            "summary": "Leaving or refreshing the page clears the chat. Messages stay out of search and memory. If you choose a cloud model, its provider still receives your messages. Air-Gapped Mode only allows local models."
-          },
-          {
-            "icon": "message",
+            "icon": "sparkles",
             "module": "rooms",
             "actionPath": "rooms",
-            "title": "Quote one table, code block or diagram",
-            "summary": "Ask about just that part of a reply, copy a table or wrap long lines of code. In supported chats, open the context gauge after a reply to compact the conversation. Some models also let you set when this happens automatically."
+            "title": "Everyday & Engineering modes, temporary chats, block quoting & Image Gallery",
+            "summary": "Switch smoothly between calm Everyday Mode and full Engineering Mode without restarting. Start temporary chats that clear when you leave, expand a Focus Writing Sheet with customizable send shortcuts, quote individual tables or code blocks, compact context from the gauge, search archived chats or reopen closed side chats, and browse images across conversations in the Library Image Gallery."
           },
           {
-            "icon": "wrench",
-            "module": "settings",
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Local model pre-load presets, memory/KV limits, honest wait progress & assistant rapport",
+            "summary": "Tune context, output length, and oMLX memory and KV cache limits before loading a model, alongside verified drive relocation, Trash removal, crash reload, and time-to-first-token metrics. When a local model reads a long prompt for over 10 seconds, LingerX shows honest reading progress and a wait timer. On desktop, an optional lightweight rapport card summarizes collaboration habits when idle without changing your hard rules."
+          },
+          {
+            "icon": "layout",
+            "module": "computers",
             "actionPath": "settings/tools/cli-tools",
-            "title": "Manage shared command-line tools",
-            "summary": "Open Shared CLI Tools in Settings to see what’s installed and what needs an update. The computer owner can install, update or remove supported tools and review the activity log."
+            "title": "Floating Watch PiP, upgraded integrated terminal, Shared CLI Tools & one-line installers",
+            "summary": "Pop out a floating desktop Watch PiP window to follow browser sessions from other apps, with automatic privacy blur on sign-in and verification pages. The built-in terminal gains streaming rich conversations, a subagent drawer, a multi-file quote tray, pane health recovery, and opt-in sleep/archive. Manage Shared CLI Tools once per computer in Settings, and install LingerX Desktop with one-line commands from the new homepage."
           }
         ],
         "fixes": [
-          "Use the thinking depth button beside the model in supported direct chats. Official icons help you tell nine tools apart. Pin and reorder your favorite models on this device.",
-          "Group sidebar conversations by status. Pin actions and search by pinyin in the command palette. Hover over a link to see its destination in Glance, and zoom in on webpage and HTML previews in place.",
-          "When someone joins a group chat, pending messages pause for review. Edit them before sending, or check exactly what a contact outside the chat will see before you share.",
-          "Cleaning up idle side chats keeps those with drafts or unread messages. If a message disappears while you edit it, recover your changes without overwriting an existing draft.",
-          "An assistant can use one background card across chats. Anyone who chats directly with that assistant can read it. Restoring a skill saves its earlier instructions and files as a new version.",
-          "On macOS, you can hide the Dock icon when you close the window and reopen LingerX from the menu bar. The built-in terminal checks for lost connections and usage limits. If the disk fills up, startup guidance explains how to free space and retry.",
-          "Antigravity rechecks sign-in and quota availability. The Mobile App brings pending requests to the front. Companion allows a short grace period when connection tokens change. Self-hosted Relay is opt-in.",
-          "Move local models to another drive on desktop. LingerX checks the files before switching. After some model errors, you can switch models and choose whether to resend."
+          "Chat & Collaboration: Adjust thinking depth in supported direct chats, render math equations offline, pin and reorder favorite models, and use prompt history, fill-in templates, hover Glance previews, multi-agent verification rollups, and unconnected app discovery in the @ picker",
+          "Safety & Controls: Pending group messages pause for audience review when new members join, and failed replies pause queued follow-ups with in-place model switching; stop requests add 8-second retry feedback, survive compaction, and recover interrupted message edits cleanly",
+          "Sidebar & Workspace: Group conversations by status, hide unused sections, pin commands, and search settings by pinyin in the command palette; idle side-chat cleanup preserves drafts and unread items, topbar keep-awake and memory capsules move into the system tray, and macOS can hide the Dock icon on window close",
+          "Assistants & Knowledge: Share one background card per assistant across conversations, save restored skills with their attached assets as new versions, and isolate local drafts cleanly per account on sign-out while protecting saved rules",
+          "Terminals & Tools: The built-in terminal surfaces disconnection and usage-limit alerts, one-click session repair, capacity warnings, and command discovery; choose between Chrome tab groups and the built-in isolated browser, with steadier Shared CLI Tool probes and upgrades",
+          "Runtime & Memory Hygiene: Added idle eviction and streaming bounds across background local services to keep long-running memory usage steady, trimmed disposable runtime caches, and added clearer low-disk startup guidance",
+          "Accounts & Mobile: Proactively refresh stale or missing Antigravity quota with steadier sign-in and model-list retries, improved web search and relay routing behind TUN proxies, and hardened mobile workspace isolation, token refresh grace periods, and pending request triage",
+          "UI & Accessibility Polish: Refined core chat popovers, room isolation, side-chat strip layout, voice safety guards, Wrapped local-calendar day counts and desktop safe areas, quick-jump accessibility, and Simplified Chinese localization"
         ],
         "knownIssues": [
           "On macOS, forcing a tab value through accessibility tools in Data & Migration once closed the app. We still need to retest this in a packaged build.",
