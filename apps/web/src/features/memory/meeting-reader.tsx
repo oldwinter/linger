@@ -37,6 +37,8 @@ import { DocumentBodySkeleton } from "@/features/rooms/documents/document-body-s
 import { ArtifactContentRendererLoader } from "@/features/rooms/files/artifact-content-renderer-loader";
 import {
   downloadArtifactPreview,
+  formatSafePreviewLoadError,
+  isRawJsRuntimeError,
   loadArtifactPreview,
   triggerArtifactDownload,
   type LoadedArtifactPreview,
@@ -146,6 +148,10 @@ const meetingSummaryHiddenSectionTitles = [
 /** Long enough to read, matching the message menu's Copied tick. */
 const LINK_COPIED_MS = 1200;
 
+function hasNonEmptyId(value: string | null | undefined): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 export type MeetingTab = "summary" | "transcript";
 
 /**
@@ -188,6 +194,25 @@ export function MeetingReader({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const meeting = entry.meeting!;
+  const recordingDocumentId = hasNonEmptyId(meeting.recording_document_id)
+    ? meeting.recording_document_id
+    : undefined;
+  const recordingVersionId = hasNonEmptyId(meeting.recording_version_id)
+    ? meeting.recording_version_id
+    : undefined;
+  const hasRecording =
+    recordingDocumentId !== undefined && recordingVersionId !== undefined;
+  const recordingFilename = hasNonEmptyId(meeting.recording_filename)
+    ? meeting.recording_filename
+    : "recording";
+  const transcriptDocumentId = hasNonEmptyId(meeting.transcript_document_id)
+    ? meeting.transcript_document_id
+    : undefined;
+  const transcriptVersionId = hasNonEmptyId(meeting.transcript_version_id)
+    ? meeting.transcript_version_id
+    : undefined;
+  const hasTranscript =
+    transcriptDocumentId !== undefined && transcriptVersionId !== undefined;
   const summaryStatus = meetingSummaryStatus(meeting);
   // The shell already cached this identity, so the reader adds no request; the
   // listening position belongs to the signed-in Account.
@@ -204,21 +229,30 @@ export function MeetingReader({
   const regeneratingThis = regenerate.isPending || isRegenerating;
   const regenerateFailed = regenerate.isError;
   // Each click is its own request, so playing the same topic again seeks again.
-  const [playFrom, setPlayFrom] = useState<
-    { at: number; request: number } | undefined
+  const [playFromState, setPlayFromState] = useState<
+    { at: number; entryId: string; request: number } | undefined
   >();
-  const [spokenSeconds, setSpokenSeconds] = useState<number>();
+  const playFrom =
+    playFromState?.entryId === entry.id ? playFromState : undefined;
+  const [spokenState, setSpokenState] = useState<{
+    entryId: string;
+    seconds: number;
+  }>();
+  const spokenSeconds =
+    spokenState?.entryId === entry.id ? spokenState.seconds : undefined;
   const [pace, setPace] = useState<readonly MeetingPacePoint[]>();
   const [hearingPace, setHearingPace] = useState(false);
   const [paceBusy, setPaceBusy] = useState(false);
   const [paceOffer, setPaceOffer] = useState(true);
   const [transcriptEditorOpen, setTranscriptEditorOpen] = useState(false);
   const paceAbort = useRef<AbortController | undefined>(undefined);
+  const transcriptText = useRef<Promise<string> | undefined>(undefined);
   useEffect(() => {
     setPace(undefined);
     setHearingPace(false);
     setPaceBusy(false);
     setPaceOffer(true);
+    transcriptText.current = undefined;
     paceAbort.current?.abort();
     return () => paceAbort.current?.abort();
   }, [entry.id]);
@@ -229,9 +263,7 @@ export function MeetingReader({
       setHearingPace(false);
       return;
     }
-    const documentId = meeting.transcript_document_id;
-    const versionId = meeting.transcript_version_id;
-    if (!documentId || !versionId) {
+    if (!transcriptDocumentId || !transcriptVersionId) {
       setPaceOffer(false);
       return;
     }
@@ -241,9 +273,9 @@ export function MeetingReader({
     setPaceBusy(true);
     void loadArtifactPreview({
       client,
-      documentId,
+      documentId: transcriptDocumentId,
       signal: controller.signal,
-      versionId,
+      versionId: transcriptVersionId,
     })
       .then((preview) => {
         const points = meetingPace(preview.textContent ?? "");
@@ -376,17 +408,16 @@ export function MeetingReader({
   }>();
   const linkCopyTimer = useRef<number | undefined>(undefined);
   const summaryCopyTimer = useRef<number | undefined>(undefined);
-  const transcriptText = useRef<Promise<string> | undefined>(undefined);
   function readSpoken(range: string) {
-    if (!meeting.transcript_document_id || !meeting.transcript_version_id) {
+    if (!transcriptDocumentId || !transcriptVersionId) {
       return Promise.resolve([]);
     }
     if (!transcriptText.current) {
       transcriptText.current = loadArtifactPreview({
         client,
-        documentId: meeting.transcript_document_id,
+        documentId: transcriptDocumentId,
         signal: new AbortController().signal,
-        versionId: meeting.transcript_version_id,
+        versionId: transcriptVersionId,
       })
         .then((preview) => {
           const text = preview.textContent ?? "";
@@ -881,17 +912,16 @@ export function MeetingReader({
                       pageT={pageT ?? undefined}
                       key={index}
                       onPlayTopic={
-                        meeting.recording_document_id
+                        hasRecording
                           ? (at) =>
-                              setPlayFrom((current) => ({
+                              setPlayFromState((current) => ({
                                 at,
+                                entryId: entry.id,
                                 request: (current?.request ?? 0) + 1,
                               }))
                           : undefined
                       }
-                      onReadSpoken={
-                        meeting.transcript_document_id ? readSpoken : undefined
-                      }
+                      onReadSpoken={hasTranscript ? readSpoken : undefined}
                       topics={block.topics}
                     />
                   ) : block.kind === "nextSteps" ? (
@@ -972,71 +1002,82 @@ export function MeetingReader({
         ) : null}
         {/* Keep a single mounted player across tab switches so playback and
             transcript time sync are never interrupted. */}
-        {soundStayed ? null : (
+        {soundStayed || !recordingDocumentId || !recordingVersionId ? null : (
           <div
             className={tab === "summary" ? "mt-8" : "mb-4"}
             data-meeting-player
             ref={playerHold}
           >
             <MeetingVersionReader
-              key={meeting.recording_version_id}
+              key={`${recordingDocumentId}:${recordingVersionId}`}
               accountId={accountId}
               carry={{
                 href: meetingPath(tenantId, entry.id),
                 title,
               }}
               continueRecording={continueRecording}
-              documentId={meeting.recording_document_id}
-              filename={meeting.recording_filename}
+              documentId={recordingDocumentId}
+              filename={recordingFilename}
               hearingPace={hearingPace}
               meetingId={entry.id}
-              onHearPace={
-                paceOffer && meeting.transcript_document_id
-                  ? hearPace
-                  : undefined
-              }
+              onHearPace={paceOffer && hasTranscript ? hearPace : undefined}
               onRecordingEnded={onRecordingEnded}
-              onTime={setSpokenSeconds}
+              onTime={(seconds) =>
+                setSpokenState({ entryId: entry.id, seconds })
+              }
               pace={hearingPace ? pace : undefined}
               paceBusy={paceBusy}
               playFrom={playFrom}
               sessionTitle={title}
               startAt={startAt}
               variant="player"
-              versionId={meeting.recording_version_id}
+              versionId={recordingVersionId}
             />
           </div>
         )}
         {tab === "transcript" ? (
-          <>
-            <MeetingVersionReader
-              key={meeting.transcript_version_id}
-              captureId={meeting.capture_id}
-              documentId={meeting.transcript_document_id}
-              filename="transcript.md"
-              meetingLineUrl={(seconds) =>
-                new URL(
-                  meetingLineOpenUrl(meetingPath(tenantId, entry.id), seconds),
-                  window.location.origin,
-                ).toString()
-              }
-              onEditTranscript={() => setTranscriptEditorOpen((open) => !open)}
-              spokenSeconds={spokenSeconds}
-              transcriptEditorOpen={transcriptEditorOpen}
-              variant="document"
-              versionId={meeting.transcript_version_id}
-            />
-            {transcriptEditorOpen ? (
-              <MeetingTranscriptEditor
-                client={client}
-                recordingDocumentId={meeting.recording_document_id}
-                recordingFilename={meeting.recording_filename}
-                recordingVersionId={meeting.recording_version_id}
-                transcriptDocumentId={meeting.transcript_document_id}
-                transcriptVersionId={meeting.transcript_version_id}
+          transcriptDocumentId && transcriptVersionId ? (
+            <>
+              <MeetingVersionReader
+                key={`${transcriptDocumentId}:${transcriptVersionId}`}
+                captureId={meeting.capture_id}
+                documentId={transcriptDocumentId}
+                filename="transcript.md"
+                meetingLineUrl={(seconds) =>
+                  new URL(
+                    meetingLineOpenUrl(
+                      meetingPath(tenantId, entry.id),
+                      seconds,
+                    ),
+                    window.location.origin,
+                  ).toString()
+                }
+                onEditTranscript={() =>
+                  setTranscriptEditorOpen((open) => !open)
+                }
+                spokenSeconds={spokenSeconds}
+                transcriptEditorOpen={transcriptEditorOpen}
+                variant="document"
+                versionId={transcriptVersionId}
               />
-            ) : null}
-          </>
+              {transcriptEditorOpen ? (
+                <MeetingTranscriptEditor
+                  client={client}
+                  recordingDocumentId={
+                    hasRecording ? recordingDocumentId : undefined
+                  }
+                  recordingFilename={recordingFilename}
+                  recordingVersionId={
+                    hasRecording ? recordingVersionId : undefined
+                  }
+                  transcriptDocumentId={transcriptDocumentId}
+                  transcriptVersionId={transcriptVersionId}
+                />
+              ) : null}
+            </>
+          ) : (
+            <p className="text-sm text-app-muted">{t(m.fileUnavailable)}</p>
+          )
         ) : null}
       </div>
     </article>
@@ -1121,7 +1162,17 @@ function MeetingVersionReader({
     previewRef.current = preview;
     carryRef.current = carry;
   });
-  const [error, setError] = useState<string>();
+  const [loadFailure, setLoadFailure] = useState<{
+    action: "load" | "download";
+    failure: unknown;
+  }>();
+  const error = loadFailure
+    ? formatMeetingPreviewError(
+        loadFailure.failure,
+        variant,
+        loadFailure.action,
+      )
+    : undefined;
   const [attempt, setAttempt] = useState(0);
   const [downloading, setDownloading] = useState(false);
   // Copying needs the transcript's text, not just its Version metadata; the
@@ -1253,12 +1304,18 @@ function MeetingVersionReader({
   const transfer = useRef<AbortController | null>(null);
   const siblingRetries = useRef(0);
   useEffect(() => {
+    if (!hasNonEmptyId(documentId) || !hasNonEmptyId(versionId)) {
+      setPreview(undefined);
+      setCopyState(undefined);
+      setLoadFailure(undefined);
+      return;
+    }
     const controller = new AbortController();
     transfer.current = controller;
     let loadedPreview: LoadedArtifactPreview | undefined;
     setPreview(undefined);
     setCopyState(undefined);
-    setError(undefined);
+    setLoadFailure(undefined);
     void loadArtifactPreview({
       client,
       documentId,
@@ -1287,7 +1344,7 @@ function MeetingVersionReader({
           setAttempt((value) => value + 1);
           return;
         }
-        setError(formatMeetingArtifactError(failure, variant, "load"));
+        setLoadFailure({ action: "load", failure });
       });
     return () => {
       controller.abort();
@@ -1308,8 +1365,7 @@ function MeetingVersionReader({
         filename,
       );
     } catch (failure) {
-      if (!signal.aborted)
-        setError(formatMeetingArtifactError(failure, variant, "download"));
+      if (!signal.aborted) setLoadFailure({ action: "download", failure });
     } finally {
       if (!signal.aborted) setDownloading(false);
     }
@@ -1569,12 +1625,7 @@ function MeetingVersionReader({
 
 const RAW_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,}$/u;
 
-/** Maps raw backend codes (such as 404 / NOT_FOUND) to localized reader copy. */
-export function formatMeetingArtifactError(
-  failure: unknown,
-  variant: "document" | "player",
-  action: "load" | "download" = "load",
-): string {
+function isNotFoundArtifactFailure(failure: unknown): boolean {
   if (failure instanceof TeamHubError) {
     const code = failure.code.trim().toUpperCase();
     if (
@@ -1582,24 +1633,63 @@ export function formatMeetingArtifactError(
       code === "NOT_FOUND" ||
       code === "RESOURCE_NOT_FOUND"
     ) {
-      return translate(
-        variant === "player" ? m.recordingNotFound : m.fileNotFound,
-      );
+      return true;
     }
   }
   if (failure instanceof Error) {
     const trimmed = failure.message.trim();
-    if (trimmed === "NOT_FOUND" || trimmed === "RESOURCE_NOT_FOUND") {
-      return translate(
-        variant === "player" ? m.recordingNotFound : m.fileNotFound,
-      );
-    }
+    return trimmed === "NOT_FOUND" || trimmed === "RESOURCE_NOT_FOUND";
+  }
+  return false;
+}
+
+function formatMeetingPreviewError(
+  failure: unknown,
+  variant: "document" | "player",
+  action: "load" | "download" = "load",
+): string {
+  if (isNotFoundArtifactFailure(failure)) {
+    return translate(
+      variant === "player" ? m.recordingNotFound : m.fileNotFound,
+    );
+  }
+  const fallback =
+    action === "download"
+      ? translate(m.downloadFailed)
+      : translate(
+          variant === "player" ? m.recordingUnavailable : m.fileUnavailable,
+        );
+  return formatSafePreviewLoadError(failure, fallback);
+}
+
+/** Maps raw backend codes (such as 404 / NOT_FOUND) to localized reader copy. */
+export function formatMeetingArtifactError(
+  failure: unknown,
+  variant: "document" | "player",
+  action: "load" | "download" = "load",
+): string {
+  if (isNotFoundArtifactFailure(failure)) {
+    return translate(
+      variant === "player" ? m.recordingNotFound : m.fileNotFound,
+    );
+  }
+  const fallback =
+    action === "download"
+      ? translate(m.downloadFailed)
+      : translate(
+          variant === "player" ? m.recordingUnavailable : m.fileUnavailable,
+        );
+  if (isRawJsRuntimeError(failure)) {
+    return fallback;
+  }
+  if (failure instanceof TeamHubError) {
+    return formatSafePreviewLoadError(failure, fallback);
+  }
+  if (failure instanceof Error) {
+    const trimmed = failure.message.trim();
     if (trimmed.length > 0 && !RAW_ERROR_CODE_PATTERN.test(trimmed)) {
       return trimmed;
     }
   }
-  if (action === "download") return translate(m.downloadFailed);
-  return translate(
-    variant === "player" ? m.recordingUnavailable : m.fileUnavailable,
-  );
+  return fallback;
 }
