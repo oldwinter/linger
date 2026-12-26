@@ -526,9 +526,10 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     );
 
     // Dragging a non-running managed task leaves Todo & Waiting rails quiet while showing quick resolve bar.
-    const managedCard = screen.getByRole("link", {
-      name: /Failed managed task/,
-    });
+    const managedCard = document.querySelector<HTMLAnchorElement>(
+      'a[data-work-item-id="wi-managed-failed"]',
+    )!;
+    expect(managedCard).not.toBeNull();
     const managedDT = {
       dropEffect: "none",
       effectAllowed: "none",
@@ -544,9 +545,10 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     fireEvent.dragEnd(managedCard);
 
     // Dragging a manual issue highlights collapsed Waiting rail and drops cleanly.
-    const manualCard = screen.getByRole("link", {
-      name: /Manual in-progress issue/,
-    });
+    const manualCard = document.querySelector<HTMLAnchorElement>(
+      'a[data-work-item-id="wi-manual"]',
+    )!;
+    expect(manualCard).not.toBeNull();
     const manualDT = {
       dropEffect: "none",
       effectAllowed: "none",
@@ -686,9 +688,7 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     expect(
       within(table).getByRole("columnheader", { name: "Agent execution" }),
     ).toHaveClass("hidden", "2xl:table-cell");
-    expect(
-      within(table).queryByRole("link", { name: "What happened" }),
-    ).toBeNull();
+    expect(within(table).queryByText("What happened")).toBeNull();
 
     // Verify zh-CN renders disambiguated Active tab label cleanly.
     await setLanguage("zh-CN");
@@ -877,8 +877,12 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       runtime,
       "/t/tenant-northstar/dashboard?tab=all&view=board",
     );
-    const card = await screen.findByRole("link", {
-      name: /Guarded dashboard item/,
+    const card = await waitFor(() => {
+      const next = document.querySelector<HTMLAnchorElement>(
+        'a[data-work-item-id="wi-guard-main"]',
+      );
+      if (!next) throw new Error("Guarded dashboard card not found");
+      return next;
     });
     const dt = {
       dropEffect: "none",

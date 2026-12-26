@@ -139,6 +139,24 @@ class RunStopRetryStateTest {
     }
 
     @Test
+    fun selectActiveStopTargetRunComparesInstantsBeforeBreakingTies() {
+        val older = RoomRunStatusDto(
+            runId = "z",
+            roomId = "room_1",
+            status = RunStatus.ACTIVE,
+            createdAt = "2026-12-24T10:00:00.123Z",
+            updatedAt = "2026-12-24T10:00:00.123Z",
+        )
+        val newer = older.copy(runId = "a", createdAt = "2026-12-24T10:00:00.123456Z")
+        val updated = newer.copy(
+            createdAt = "2026-12-24T10:00:00.123000Z",
+            updatedAt = "2026-12-24T10:00:00.123456Z",
+        )
+        assertEquals(newer, selectActiveStopTargetRun(listOf(older, newer), "room_1"))
+        assertEquals(updated, selectActiveStopTargetRun(listOf(updated, older), "room_1"))
+    }
+
+    @Test
     fun selectActiveStopTargetRunKeepsStopVisibleAcrossCompactionAndFollowUpOverlap() {
         val repliedCompactionRun = RoomRunStatusDto(
             runId = "run_compact_1",

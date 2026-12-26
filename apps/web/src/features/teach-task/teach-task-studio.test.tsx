@@ -32,6 +32,8 @@ import {
 } from "./teach-task-context-value";
 import { TeachTaskProvider } from "./teach-task-context";
 import * as dryRunService from "./dry-run-service";
+import { TeachTaskBrowserSandbox } from "./teach-task-browser-sandbox";
+import { TeachTaskStudioModal } from "./teach-task-studio";
 import { clearAllTeachTaskStorage } from "./teach-task-storage";
 import { TEACH_TASK_MASK_PLACEHOLDER } from "./types";
 
@@ -195,7 +197,134 @@ function setupTeamHubMocks(
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  delete (window as unknown as { lingerDesktop?: unknown }).lingerDesktop;
   clearAllTeachTaskStorage();
+});
+
+describe("Teach-a-Task accessibility state", () => {
+  it("exposes pressed capture modes and focus-visible stage tabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    setupTeamHubMocks(runtime);
+    const desktopTeachTask = {
+      getState: vi.fn(async () => ({
+        status: "idle" as const,
+        elapsedMs: 0,
+        steps: [],
+      })),
+      startSession: vi.fn(async () => ({
+        ok: true as const,
+        snapshot: { status: "recording" as const, elapsedMs: 0, steps: [] },
+      })),
+      stopSession: vi.fn(async () => ({
+        ok: true as const,
+        snapshot: { status: "stopped" as const, elapsedMs: 0, steps: [] },
+      })),
+      onState: vi.fn(() => () => undefined),
+    };
+    Object.defineProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: { teachTask: desktopTeachTask },
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TeachTaskStudioModal
+              accountId="acc-1"
+              anotherMeActorId="actor-anotherme"
+              anotherMeRoomId="room-dm"
+              onClose={vi.fn()}
+              request={{ entry: "isolated_browser" }}
+              rooms={sampleRooms()}
+              tenantId={TENANT_ID}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const modeGroup = screen.getByRole("group", {
+      name: "Where to demonstrate",
+    });
+    const isolatedMode = within(modeGroup).getByRole("button", {
+      name: "Isolated Browser",
+    });
+    const desktopMode = within(modeGroup).getByRole("button", {
+      name: "Desktop & Browser",
+    });
+    expect(isolatedMode).toHaveAttribute("aria-pressed", "true");
+    expect(desktopMode).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(desktopMode);
+    expect(isolatedMode).toHaveAttribute("aria-pressed", "false");
+    expect(desktopMode).toHaveAttribute("aria-pressed", "true");
+
+    const tablist = screen.getByRole("tablist", { name: "Show Assistant How" });
+    for (const tab of within(tablist).getAllByRole("tab")) {
+      expect(tab.className).toContain("focus-visible:ring-2");
+      expect(tab.className).toContain("focus-visible:ring-ring");
+    }
+    expect(screen.getByTestId("teach-task-stage-draft")).toBeDisabled();
+    expect(screen.getByTestId("teach-task-stage-verify")).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("teach-task-start-button"));
+    fireEvent.click(screen.getByTestId("teach-task-stop-generate-button"));
+    expect(await screen.findByTestId("teach-task-draft-editor")).toBeVisible();
+    fireEvent.click(screen.getByTestId("teach-task-stage-draft"));
+    expect(screen.getByTestId("teach-task-stage-draft")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("keeps sandbox preset pressed state synchronized with navigation", () => {
+    render(
+      <TeachTaskBrowserSandbox
+        initialUrl="https://workspace.example.com/finance/expenses"
+        isRecording={false}
+        onStepCaptured={vi.fn()}
+      />,
+    );
+
+    const presetGroup = screen.getByRole("group", {
+      name: "Isolated Demonstration Browser",
+    });
+    const expense = within(presetGroup).getByRole("button", {
+      name: "Expense Report Demo",
+    });
+    const support = within(presetGroup).getByRole("button", {
+      name: "Customer Reply Demo",
+    });
+    const order = within(presetGroup).getByRole("button", {
+      name: "Order Check Demo",
+    });
+    expect(expense).toHaveAttribute("aria-pressed", "true");
+    expect(support).toHaveAttribute("aria-pressed", "false");
+    expect(order).toHaveAttribute("aria-pressed", "false");
+    for (const preset of [expense, support, order]) {
+      expect(preset.className).toContain("focus-visible:ring-2");
+      expect(preset.className).toContain("focus-visible:ring-ring");
+    }
+
+    fireEvent.click(support);
+    expect(expense).toHaveAttribute("aria-pressed", "false");
+    expect(support).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(order);
+    expect(support).toHaveAttribute("aria-pressed", "false");
+    expect(order).toHaveAttribute("aria-pressed", "true");
+
+    const address = screen.getByTestId("teach-task-sandbox-url-input");
+    fireEvent.change(address, {
+      target: { value: "https://workspace.example.com/custom" },
+    });
+    fireEvent.submit(address.closest("form")!);
+    expect(order).toHaveAttribute("aria-pressed", "false");
+    expect(expense).toHaveAttribute("aria-pressed", "false");
+    expect(support).toHaveAttribute("aria-pressed", "false");
+  });
 });
 
 describe("Local Teach-a-Task Studio and all 3 entry points", () => {

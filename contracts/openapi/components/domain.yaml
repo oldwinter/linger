@@ -250,8 +250,40 @@ components:
           maxItems: 100
           items:
             $ref: "#/components/schemas/AgentModel"
+        available_commands:
+          type: array
+          maxItems: 128
+          description: >-
+            Optional slash commands advertised by an ACP Runtime (such as Antigravity)
+            via available_commands_update. Omitted when none were reported.
+          items:
+            $ref: "#/components/schemas/RuntimeCommand"
         health:
           $ref: "#/components/schemas/LocalRuntimeHealth"
+    RuntimeCommandInput:
+      type: object
+      additionalProperties: false
+      properties:
+        hint:
+          type: string
+          minLength: 1
+          maxLength: 160
+    RuntimeCommand:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9][a-z0-9_-]*$"
+        description:
+          type: string
+          minLength: 1
+          maxLength: 240
+        input:
+          $ref: "#/components/schemas/RuntimeCommandInput"
     LocalRuntimeHealth:
       type: object
       additionalProperties: false

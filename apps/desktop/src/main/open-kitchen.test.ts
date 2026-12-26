@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -22,6 +23,100 @@ import {
 } from "./local-vaults.js";
 
 describe("OpenKitchenBridge & Desktop IPC", () => {
+  it("keeps a shared session live until both PiP and the renderer release it", async () => {
+    const calls: unknown[] = [];
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async (_, path, payload) => {
+        calls.push([path, payload]);
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+    });
+    const path = "/open-kitchen/sessions/demo/watch";
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", false);
+    expect(calls).toEqual(Array(3).fill([path, { watching: true }]));
+    await bridge.setWatching("demo", false, "pip");
+    expect(calls.at(-1)).toEqual([path, { watching: false }]);
+
+    await bridge.setWatching("demo", true, "pip");
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", false, "pip");
+    expect(calls.at(-1)).toEqual([path, { watching: true }]);
+    bridge.stopEventStream();
+    await vi.waitFor(() => {
+      expect(calls.at(-1)).toEqual([path, { watching: false }]);
+    });
+  });
+
+  it("ignores late disconnects and destruction from a replaced renderer", async () => {
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }),
+    });
+    const start = vi
+      .spyOn(bridge, "startEventStream")
+      .mockImplementation(() => {});
+    const stop = vi.spyOn(bridge, "stopEventStream");
+    const old = new EventEmitter();
+    let current = old;
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const cleanup = registerOpenKitchenIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      () => true,
+      rejectForbiddenKeys,
+      bridge,
+      () => current,
+    );
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    await bridge.setWatching("demo", true, "pip");
+    current = new EventEmitter();
+    handlers.get(IPC.openKitchenSubscribe)!();
+    await bridge.setWatching("demo", true);
+    expect(start).toHaveBeenCalledTimes(2);
+    stop.mockClear();
+    old.emit("render-process-gone");
+    old.emit("destroyed");
+    expect(stop).not.toHaveBeenCalled();
+    expect(old.listenerCount("destroyed")).toBe(0);
+    handlers.get(IPC.openKitchenUnsubscribe)!();
+    expect(stop).toHaveBeenCalledTimes(1);
+    await bridge.setWatching("demo", false, "pip");
+    cleanup();
+    expect(current.listenerCount("destroyed")).toBe(0);
+  });
+
+  it("orders rapid reopens per session without stalling another session", async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bridge = new OpenKitchenBridge({
+      isAirgapEnabled: () => false,
+      requestDaemon: async (_, path, payload) => {
+        if (!(payload as { watching: boolean }).watching) await pending;
+        calls.push(path);
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+    });
+    await bridge.setWatching("a", true);
+    const closing = bridge.setWatching("a", false);
+    const reopening = bridge.setWatching("a", true, "pip");
+    await bridge.setWatching("b", true);
+    release();
+    await Promise.all([closing, reopening]);
+    expect(calls).toEqual(
+      ["a", "b", "a", "a"].map((id) => `/open-kitchen/sessions/${id}/watch`),
+    );
+  });
+
   it("normalizes daemon snake_case snapshots with optional-pack and Flight Mode enrichment", () => {
     const snapshot = normalizeOpenKitchenSnapshot(
       {
@@ -1293,5 +1388,124 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("normalizes native_cua_pip bounds and cross-platform CUA session metadata and forwards watch-pip policy PUT", async () => {
+    const calls: { method: string; path: string; body: unknown }[] = [];
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async (method, reqPath, body) => {
+        calls.push({ method, path: reqPath, body });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              pack_installed: true,
+              airgap_enabled: false,
+              native_cua_pip: {
+                supported: true,
+                active: true,
+                visible: true,
+                task_count: 2,
+                corner: 3,
+                bounds: { x: 1080, y: 650, width: 340, height: 226 },
+              },
+              sessions: [
+                {
+                  session_id: "cua-watch:win-1",
+                  source_kind: "cua",
+                  app_name: "Calculator",
+                  bundle_id: "com.apple.calculator",
+                  state: "browsing",
+                  frame_seq: 4,
+                  can_take_over: true,
+                  interactive: false,
+                  isolated: false,
+                  feed_status: "input_yield",
+                  feed_degraded: false,
+                  input_yield_until: "2026-12-26T12:00:02Z",
+                  updated_at: "2026-12-26T12:00:00Z",
+                },
+              ],
+              updated_at: "2026-12-26T12:00:00Z",
+            },
+          },
+        };
+      },
+      isAirgapEnabled: () => false,
+    });
+
+    const snap = await bridge.getState();
+    expect(snap.nativeCuaPip).toEqual({
+      supported: true,
+      active: true,
+      visible: true,
+      taskCount: 2,
+      corner: 3,
+      bounds: { x: 1080, y: 650, width: 340, height: 226 },
+    });
+    expect(snap.sessions[0]).toMatchObject({
+      sessionId: "cua-watch:win-1",
+      sourceKind: "cua",
+      appName: "Calculator",
+      feedStatus: "input_yield",
+      feedDegraded: false,
+      inputYieldUntil: "2026-12-26T12:00:02Z",
+    });
+
+    const synced = await bridge.syncWatchPipPolicy({
+      autoShow: true,
+      alwaysOnTop: false,
+      hideInFullscreen: true,
+      contentProtection: true,
+      locked: true,
+      privacyVeil: true,
+      privacyReason: "locked",
+      airgapPaused: false,
+      watchPipVisible: true,
+      avoidRect: { x: 960, y: 500, width: 380, height: 250 },
+      nativePipCapable: true,
+    });
+    expect(synced).toBe(true);
+    expect(calls.at(-1)).toEqual({
+      method: "PUT",
+      path: "/open-kitchen/watch-pip/policy",
+      body: {
+        auto_show: true,
+        always_on_top: false,
+        hide_in_fullscreen: true,
+        content_protection: true,
+        locked: true,
+        privacy_veil: true,
+        privacy_reason: "locked",
+        airgap_paused: false,
+        watch_pip_visible: true,
+        avoid_rect: { x: 960, y: 500, width: 380, height: 250 },
+        native_pip_capable: true,
+      },
+    });
+  });
+
+  it("returns false from syncWatchPipPolicy on non-2xx or daemon error so policy syncer replays on reconnect", async () => {
+    let mode: "offline" | "error" | "ok" = "offline";
+    const bridge = new OpenKitchenBridge({
+      requestDaemon: async () => {
+        if (mode === "offline") {
+          throw new Error("ENOENT");
+        }
+        if (mode === "error") {
+          return { status: 503, body: { ok: false } };
+        }
+        return { status: 200, body: { ok: true, data: {} } };
+      },
+      isAirgapEnabled: () => false,
+    });
+
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(false);
+    mode = "error";
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(false);
+    mode = "ok";
+    expect(await bridge.syncWatchPipPolicy({ locked: true })).toBe(true);
   });
 });

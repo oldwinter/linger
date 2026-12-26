@@ -558,7 +558,7 @@ describe("Live Studio Wave 2A UX regressions", () => {
     try {
       const controller = new AbortController();
       let calls = 0;
-      await expect(
+      const runExport = () =>
         timelapseExporter.exportTimelapseWebm({
           aspectRatio: "16:9",
           avatarImages: new Map(),
@@ -579,8 +579,31 @@ describe("Live Studio Wave 2A UX regressions", () => {
             calls += 1;
             if (calls === 2) controller.abort();
           },
-        }),
-      ).rejects.toMatchObject({ name: "AbortError" });
+        });
+      class UnsupportedRecorder extends ThrowingOnStopRecorder {
+        constructor() {
+          super();
+          throw new Error("Recorder unavailable");
+        }
+      }
+      vi.stubGlobal("MediaRecorder", UnsupportedRecorder);
+      await expect(runExport()).rejects.toThrow("Recorder unavailable");
+      expect(trackStop).toHaveBeenCalledTimes(1);
+      trackStop.mockClear();
+
+      vi.stubGlobal("MediaRecorder", ThrowingOnStopRecorder);
+      const remove = vi.spyOn(controller.signal, "removeEventListener");
+      vi.spyOn(
+        ThrowingOnStopRecorder.prototype,
+        "start",
+      ).mockImplementationOnce(() => {
+        throw new Error("Recorder could not start");
+      });
+      await expect(runExport()).rejects.toThrow("Recorder could not start");
+      expect(trackStop).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+      trackStop.mockClear();
+      await expect(runExport()).rejects.toMatchObject({ name: "AbortError" });
       expect(trackStop).toHaveBeenCalledTimes(1);
     } finally {
       if (originalCaptureStream) {

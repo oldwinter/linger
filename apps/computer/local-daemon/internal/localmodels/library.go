@@ -877,34 +877,16 @@ func (l *Library) omlxBackendForModel(modelID string, row *wire.LocalModel) *OML
 	return nil
 }
 
-func (l *Library) omlxBackendForSpec(spec DirectPiModelSpec) *OMLXBackend {
-	if l == nil {
-		return nil
-	}
-	if l.IsAmbiguousModelID(spec.ModelID) || l.IsAmbiguousModelID(spec.Model) {
-		return nil
-	}
-	if id := strings.TrimSpace(spec.ModelID); id != "" {
-		if producer := l.backendProducerForModel(id); producer != nil {
-			if omlx, ok := producer.(*OMLXBackend); ok {
-				return omlx
-			}
-			return nil
-		}
-	}
-	if model := strings.TrimSpace(spec.Model); model != "" {
-		if producer := l.backendProducerForModel(model); producer != nil {
-			if omlx, ok := producer.(*OMLXBackend); ok {
-				return omlx
-			}
-			return nil
-		}
+func (l *Library) omlxBackendForSpec(modelID, baseURL string) *OMLXBackend {
+	if producer := l.backendProducerForModel(modelID); producer != nil {
+		omlx, _ := producer.(*OMLXBackend)
+		return omlx
 	}
 	omlxList := l.OMLXBackends()
 	if len(omlxList) == 0 {
 		return nil
 	}
-	if base := strings.TrimSpace(spec.BaseURL); base != "" {
+	if base := strings.TrimSpace(baseURL); base != "" {
 		want := normalizeEndpointURL(base)
 		for _, b := range omlxList {
 			if normalizeEndpointURL(b.BaseURL()+"/v1") == want || normalizeEndpointURL(b.BaseURL()) == want {
@@ -925,14 +907,15 @@ func (l *Library) annotateSpecOwnership(specs []DirectPiModelSpec) []DirectPiMod
 	out := make([]DirectPiModelSpec, len(specs))
 	copy(out, specs)
 	for i := range out {
-		if l.IsAmbiguousModelID(out[i].ModelID) || l.IsAmbiguousModelID(out[i].Model) {
+		modelID := out[i].presetModelID()
+		if l.IsAmbiguousModelID(modelID) {
 			managed := false
 			out[i].Managed = &managed
 			continue
 		}
 		norm := NormalizePresetEngine(out[i].Engine)
 		if norm == EngineOMLX {
-			producer := l.omlxBackendForSpec(out[i])
+			producer := l.omlxBackendForSpec(modelID, out[i].BaseURL)
 			// Preserve an explicit Managed flag set by the producing backend
 			// (for example Managed=false from an attached read-only oMLX
 			// instance) instead of overwriting it from the first registered
@@ -942,11 +925,7 @@ func (l *Library) annotateSpecOwnership(specs []DirectPiModelSpec) []DirectPiMod
 				out[i].Managed = &managed
 			}
 			if producer != nil && out[i].NativeContextTokens == 0 {
-				if nativeCtx := producer.NativeContextTokens(out[i].ModelID); nativeCtx > 0 {
-					out[i].NativeContextTokens = nativeCtx
-				} else if nativeCtx := producer.NativeContextTokens(out[i].Model); nativeCtx > 0 {
-					out[i].NativeContextTokens = nativeCtx
-				}
+				out[i].NativeContextTokens = producer.NativeContextTokens(modelID)
 			}
 		} else if isExternalReadOnlyEngine(norm, true) {
 			managed := false

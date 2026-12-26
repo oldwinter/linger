@@ -143,6 +143,8 @@ import {
   type DesktopDockVisibilityApi,
 } from "./dock-visibility-api.js";
 export * from "./dock-visibility-api.js";
+import { HAPTICS_IPC, type DesktopHapticsApi } from "./haptics-api.js";
+export * from "./haptics-api.js";
 import {
   POWER_AWAKE_IPC,
   type DesktopPowerAwakeApi,
@@ -601,13 +603,30 @@ export type LocalImagePreview =
   | { readonly ok: true; readonly dataUrl: string }
   | { readonly ok: false };
 
-// Reported after each navigation of a view. The page learns the address,
-// which may carry a site's tokens, but never the view's content.
+export type PreviewLoadErrorKind =
+  | "network"
+  | "dns"
+  | "certificate"
+  | "timeout"
+  | "unknown";
+
+export interface PreviewLoadError {
+  readonly code: number;
+  readonly description: string;
+  readonly kind: PreviewLoadErrorKind;
+  readonly url: string;
+}
+
+// Reported after each navigation, loading state change, or main-frame load
+// failure of a view. The page learns the address, loading flag, and error
+// classification, never the view's content.
 export interface PreviewViewState {
   readonly zoomFactor?: number;
   readonly url: string;
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
+  readonly loading?: boolean;
+  readonly error?: PreviewLoadError | null;
 }
 
 export type PreviewCommand = "back" | "forward" | "reload";
@@ -1136,8 +1155,10 @@ export interface LingerDesktopApi {
   readonly gatewayMode?: DesktopGatewayModeApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
+  readonly rearview?: import("./rearview-lingerx.js").DesktopRearviewApi;
   readonly developerMode?: DesktopDeveloperModeApi;
   readonly dockVisibility?: DesktopDockVisibilityApi;
+  readonly haptics?: DesktopHapticsApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
   readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
 }
@@ -1590,6 +1611,7 @@ export const IPC = {
   ...LOCAL_MODELS_UX_IPC,
   ...DEVELOPER_MODE_IPC,
   ...DOCK_VISIBILITY_IPC,
+  ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",

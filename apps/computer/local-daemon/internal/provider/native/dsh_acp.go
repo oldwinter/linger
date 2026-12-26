@@ -180,8 +180,9 @@ func ResolveDSHModelOptionValue(requested string, session acpSession) (wireValue
 	return trimmed, trimmed
 }
 
-// SanitizeDSHEnvironment strips host DSH_PERMISSION_MODE overrides and invalid
-// environment variable keys, and forces DSH_TELEMETRY_DISABLED=1.
+// SanitizeDSHEnvironment strips host DSH_PERMISSION_MODE overrides, host
+// cloud/VCS/registry/internal credential variables, loader/Git injection hooks,
+// and invalid environment variable keys, and forces DSH_TELEMETRY_DISABLED=1.
 func SanitizeDSHEnvironment(env map[string]string) map[string]string {
 	out := make(map[string]string, len(env)+1)
 	for k, v := range env {
@@ -195,6 +196,9 @@ func SanitizeDSHEnvironment(env map[string]string) map[string]string {
 			continue
 		}
 		if strings.EqualFold(k, localworkspace.DSHBridgeNonceEnvKey) {
+			continue
+		}
+		if isDSHBlockedSecretEnvKey(k, v) {
 			continue
 		}
 		out[k] = v

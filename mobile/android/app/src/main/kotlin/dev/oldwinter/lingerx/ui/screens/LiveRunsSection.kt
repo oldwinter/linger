@@ -469,6 +469,48 @@ private fun SnoozedRow(
     }
 }
 
+internal data class LiveOverviewProjection(
+    val pending: List<PendingDecisionDto>,
+    val waiting: List<TenantRunningTaskDto>,
+    val terminals: List<BlockedTerminalDto>,
+    val active: List<RoomRunStatusDto>,
+    val working: List<TenantRunningTaskDto>,
+    val completed: List<RoomRunStatusDto>,
+    val others: List<RoomRunStatusDto>,
+    val runsCount: Int,
+    val tasksCount: Int,
+) {
+    val needs: Int get() = pending.size + terminals.size + waiting.size
+    val isEmpty: Boolean get() = needs == 0 && runsCount == 0 && tasksCount == 0
+}
+
+internal fun projectLiveOverview(
+    scope: LiveScopeDto,
+    includeTerminals: Boolean = true,
+): LiveOverviewProjection {
+    val pending = scope.pendingDecisions.filter { it.card.isPending && !it.snoozed }
+        .distinctBy { it.roomId to it.card.decisionId }
+    val runs = scope.activeRuns.distinctBy { it.roomId to it.runId }
+    val tasks = scope.runningTasks.distinctBy { it.originRoomId to it.taskId }
+    val waiting = tasks.filter { it.isWaitingForApproval }
+    val terminals = if (includeTerminals) scope.blockedTerminals.filterNot { it.snoozed } else emptyList()
+    val active = runs.filter { it.isActive }
+    val completed = runs.filter { it.status == RunStatus.COMPLETED }
+    val others = runs.filter { !it.isActive && it.status != RunStatus.COMPLETED }
+    val working = tasks.filterNot { it.isWaitingForApproval }
+    return LiveOverviewProjection(
+        pending = pending,
+        waiting = waiting,
+        terminals = terminals,
+        active = active,
+        working = working,
+        completed = completed,
+        others = others,
+        runsCount = runs.size,
+        tasksCount = tasks.size,
+    )
+}
+
 @Composable
 internal fun LiveOverview(
     scope: LiveScopeDto,
@@ -482,17 +524,16 @@ internal fun LiveOverview(
     onTaskSource: (TenantRunningTaskDto) -> Unit,
 ) {
     val colors = TownTheme.colors
-    val pending = scope.pendingDecisions.filter { it.card.isPending && !it.snoozed }
-        .distinctBy { it.roomId to it.card.decisionId }
-    val runs = scope.activeRuns.distinctBy { it.roomId to it.runId }
-    val tasks = scope.runningTasks.distinctBy { it.originRoomId to it.taskId }
-    val waiting = tasks.filter { it.isWaitingForApproval }
-    val terminals = scope.blockedTerminals.filterNot { it.snoozed }
-    val needs = pending.size + terminals.size + waiting.size
-    val active = runs.filter { it.isActive }
-    val completed = runs.filter { it.status == RunStatus.COMPLETED }
-    val others = runs.filter { !it.isActive && it.status != RunStatus.COMPLETED }
-    val working = tasks.filterNot { it.isWaitingForApproval }
+    val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
+    val projection = projectLiveOverview(scope, includeTerminals = showTerminals)
+    val pending = projection.pending
+    val waiting = projection.waiting
+    val terminals = projection.terminals
+    val needs = projection.needs
+    val active = projection.active
+    val completed = projection.completed
+    val others = projection.others
+    val working = projection.working
     fun LazyListScope.runsSection(rows: List<RoomRunStatusDto>) {
         items(rows, key = { "run:${it.roomId}:${it.runId}" }) { run ->
             LiveRunRow(run, names[run.roomId].orEmpty(), scope.actorAvatars[run.agent.id],
@@ -536,7 +577,7 @@ internal fun LiveOverview(
             item { ActivityHeading(stringResource(R.string.graphite_other), others.size, colors.dangerDot) }
             runsSection(others)
         }
-        if (needs == 0 && runs.isEmpty() && tasks.isEmpty()) {
+        if (projection.isEmpty) {
             item {
                 Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                     TownEmptyState(R.drawable.ic_town_check, stringResource(R.string.live_empty_title),

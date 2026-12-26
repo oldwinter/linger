@@ -479,8 +479,9 @@ func (a *App) writeError(c *gin.Context, status int, code, message string) {
 
 func (a *App) writeErrorWithDetails(c *gin.Context, status int, code, message string, details []httpapi.ErrorDetail) {
 	requestID, _ := c.Get("request_id")
+	requestIDText, _ := requestID.(string)
 	c.JSON(status, httpapi.ErrorResponse{Error: httpapi.Error{
-		Code: code, Message: message, RequestId: requestID.(string),
+		Code: code, Message: message, RequestId: requestIDText,
 		Details: func() *[]httpapi.ErrorDetail {
 			if len(details) == 0 {
 				return nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,49 @@ import (
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+func TestOMLXWaitForExplicitSettledState(t *testing.T) {
+	for _, tc := range []struct {
+		name, first       string
+		admin, wantLoaded bool
+	}{
+		{name: "catalog_only", first: `{"id":"fake/Alpha"}`},
+		{name: "loading", first: `{"id":"fake/Alpha","status":"loading"}`},
+		{name: "admin_idle_while_loading", first: `{"id":"fake/Alpha","loaded":false,"loading":true}`, admin: true},
+		{name: "loaded_while_loading", first: `{"id":"fake/Alpha","loaded":true,"is_loading":true}`, wantLoaded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if tc.admin && req.URL.Path == "/v1/models/status" {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				}
+				reads++
+				row := tc.first
+				if reads > 1 {
+					row = fmt.Sprintf(`{"id":"fake/Alpha","loaded":%t}`, tc.wantLoaded)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"models":[` + row + `]}`)),
+				}, nil
+			})
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL: "http://127.0.0.1:8000", TotalMemoryBytes: 24 << 30,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.waitModelLoadedState(t.Context(), "fake/Alpha", tc.wantLoaded, time.Millisecond, time.Second, false, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			if reads != 2 {
+				t.Fatalf("settled after %d status reads, want 2", reads)
+			}
+		})
+	}
+}
 
 func TestOMLXConfigValidationAnd24GBServeArgs(t *testing.T) {
 	// Reject non-loopback host to prevent interactive prompt hang / exposure.
