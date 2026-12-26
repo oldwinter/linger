@@ -620,12 +620,15 @@ describe(
         .locator('.room-header button[aria-label*="details"]')
         .first()
         .tap();
-      const panelTabs = screen
-        .getByRole("complementary", "Panel sidebar", { exact: true })
-        .getByRole("group", "Panel tabs", { exact: true });
+      const panelSidebar = screen.getByRole("complementary", "Panel sidebar", {
+        exact: true,
+      });
+      const panelTabs = panelSidebar.getByRole("group", "Panel tabs", {
+        exact: true,
+      });
       await panelTabs.getByRole("button", "Terminals", { exact: true }).tap();
 
-      const attachBtn = screen.getByRole("button", "Attach");
+      const attachBtn = panelSidebar.getByRole("button", /^Attach\b/);
       await expect(attachBtn).toBeVisible();
       await attachBtn.tap();
 
