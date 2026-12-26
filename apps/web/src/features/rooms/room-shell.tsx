@@ -49,6 +49,7 @@ import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import { DeveloperModeProvider } from "@/features/developer-mode/developer-mode-context";
 import { DeveloperDebugPanelHost } from "@/features/developer-mode/developer-mode-host";
+import { readExperimentalFeatures } from "@/features/labs/experimental-features-store";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
@@ -1096,7 +1097,10 @@ function RoomShellContent({
         onShortcutsSettings ||
         isEditableEventTarget(event.target) ||
         isEditableEventTarget(document.activeElement) ||
-        hasOpenModalDialog()
+        hasOpenModalDialog() ||
+        (tower &&
+          (document.querySelector('[data-activity-popover-open="true"]') ||
+            !readExperimentalFeatures(identity.account.id)["live-studio"]))
       ) {
         return;
       }
@@ -1106,7 +1110,7 @@ function RoomShellContent({
       closeGlobalSearch();
       setCreateRoomOpen(false);
       setMobileNavigationOpen(false);
-      const studio = `/t/${tenantId}/studio`;
+      const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
       void navigate(
         tower
           ? location.pathname === studio && location.hash === "#tower"
@@ -1119,6 +1123,7 @@ function RoomShellContent({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     closeGlobalSearch,
+    identity.account.id,
     inert,
     location.hash,
     location.pathname,

@@ -127,6 +127,7 @@ export class Crew {
     private tower: Tower,
     private screens: Screens,
     private plan: Plan,
+    private modelChanged: () => void,
   ) {
     plan.slots.forEach((s, index) => {
       const group = new T.Group(),
@@ -210,12 +211,14 @@ export class Crew {
           person.body = body;
           person.fallback.visible = false;
           person.group.add(body.pivot);
+          this.modelChanged();
         })
         .catch(() => {
           if (!this.closed && person.outfit === slot.outfit) {
             if (person.body) disposeTree(person.body.pivot, true);
             person.body = undefined;
             person.fallback.visible = true;
+            this.modelChanged();
           }
         });
     }
@@ -230,6 +233,7 @@ export class Crew {
     reduce: boolean,
   ) {
     let i = 0;
+    let moving = false;
     for (const p of this.people.values()) {
       const { group, slot: s } = p,
         desk = this.tower.desks.get(s.key)!;
@@ -251,6 +255,12 @@ export class Crew {
         p.pause = 0.85;
         p.back = false;
         this.passenger = p;
+      }
+      if (reduce && p.path) {
+        group.position.set(s.x, elevation(s.floor), s.z);
+        p.path = undefined;
+        this.passenger = undefined;
+        moving = true;
       }
       if (p.path) {
         const path = p.path.points;
@@ -285,6 +295,7 @@ export class Crew {
             action = "walk";
             p.phase = (p.phase + delta / (p.body?.stride ?? 1)) % 1;
           } else action = "stand";
+          if (delta > 0) moving = true;
           group.position.lerp(next, distance ? delta / distance : 1);
           if (group.position.x > this.plan.width / 2)
             this.tower.lift.position.y = group.position.y;
@@ -298,7 +309,7 @@ export class Crew {
         group.rotation.y = T.MathUtils.lerp(
           group.rotation.y,
           s.state === "conference" ? Math.sign(-s.x) * 0.47 : 0.08,
-          Math.min(1, dt * 7),
+          reduce ? 1 : Math.min(1, dt * 7),
         );
         if (treat === "coffee") action = "sip";
         if (treat === "confetti") action = "done";
@@ -308,7 +319,7 @@ export class Crew {
       chair.rotation.y = T.MathUtils.lerp(
         chair.rotation.y,
         seatOut ? 1.18 : 0,
-        Math.min(1, dt * 7),
+        reduce ? 1 : Math.min(1, dt * 7),
       );
       chair.position.x = s.x + chair.rotation.y * 0.53;
       group.visible =
@@ -329,6 +340,7 @@ export class Crew {
             : 1,
       );
     }
+    return moving;
   }
   dispose() {
     this.closed = true;

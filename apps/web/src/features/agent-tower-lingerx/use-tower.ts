@@ -50,7 +50,7 @@ export function useTower(
   const { view } = useSystemTelemetryStream({
     tenantId,
     computerId,
-    enabled: !!computerId && !!models?.viewer_is_owner,
+    enabled: !simple && !!computerId && !!models?.viewer_is_owner,
     paused: !visible,
     retryToken: 0,
   });
@@ -58,7 +58,7 @@ export function useTower(
     () =>
       plan(
         adapt({
-          agents: agents?.items ?? [],
+          agents: agents?.items,
           rooms: rooms?.items ?? [],
           lead: another?.agent_actor_id,
           leadRoom: another?.room_id,

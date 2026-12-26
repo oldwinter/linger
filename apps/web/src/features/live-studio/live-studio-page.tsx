@@ -7,6 +7,7 @@ import {
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 
+import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -39,21 +40,21 @@ const Tower = lazy(
 
 export function LiveStudioPage() {
   const location = useLocation();
+  const { resolved } = useTheme();
+  const t = useT();
   if (location.hash === "#tower") {
     return (
       <main
         className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
         style={{
-          background:
-            document.documentElement.dataset.theme === "dark"
-              ? "#182441"
-              : "#bad8ea",
+          background: resolved === "dark" ? "#182441" : "#bad8ea",
         }}
       >
         <Suspense
           fallback={
             <Link
-              className="absolute left-4 top-4 rounded-full bg-app-surface px-3 py-2"
+              aria-label={"2D · " + t(m.pageTitle)}
+              className="absolute left-4 top-4 rounded-full bg-app-surface px-3 py-2 text-app-ink"
               to={location.pathname}
             >
               2D
@@ -155,6 +156,7 @@ function StudioCards() {
 
           <Link
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
+            aria-label={"3D · " + t(m.pageTitle)}
             to="#tower"
           >
             3D

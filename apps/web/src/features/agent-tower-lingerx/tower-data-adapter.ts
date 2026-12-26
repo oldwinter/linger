@@ -10,7 +10,7 @@ import type { Clothes } from "./preferences";
 import type { Signal, Room, Input, Person } from "./plan";
 
 interface Source {
-  agents: TeamHubTenantAgent[];
+  agents?: TeamHubTenantAgent[];
   rooms: TeamHubRoomListItem[];
   snapshot?: LiveStudioSnapshotResponse;
   lead?: string;
@@ -43,7 +43,7 @@ export function adapt(src: Source): Input {
     src.rooms.filter((r) => r?.archived_at).map((r) => r.id),
   );
   const removed = new Set(
-    src.agents
+    (src.agents ?? [])
       .filter((a) => a?.archived_at || a?.status === "archived")
       .map((a) => a.actor.id),
   );
@@ -62,7 +62,7 @@ export function adapt(src: Source): Input {
         : uniform(id, engine, lead),
     });
   }
-  for (const a of src.agents)
+  for (const a of src.agents ?? [])
     if (a?.actor) {
       management.set(a.agent_management_id, a.actor.id);
       person(
@@ -80,14 +80,18 @@ export function adapt(src: Source): Input {
           actor: a.actor_id,
           room: a.room_id,
           state: a.state,
-          work: a.work_item_id,
-          decision: a.decision_id,
+          ...(a.work_item_id && { work: a.work_item_id }),
+          ...(a.decision_id && { decision: a.decision_id }),
           active: true,
         });
     }
   if (src.lead) person(src.lead, src.fallback);
   for (const d of src.inbox.decisions)
-    if (d?.card?.status === "pending" && d.card.requester?.kind === "agent") {
+    if (
+      d?.card?.status === "pending" &&
+      d.card.requester?.kind === "agent" &&
+      d.card.requester.id
+    ) {
       person(d.card.requester.id, d.card.requester.display_name);
       signals.push({
         actor: d.card.requester.id,
@@ -111,6 +115,8 @@ export function adapt(src: Source): Input {
       });
     }
   for (const t of src.activity.runningTasks) {
+    // Management IDs and actor IDs differ. Wait for the roster before joining them.
+    if (!src.agents) break;
     const actor = management.get(t.assignee_agent_id) ?? t.assignee_agent_id;
     person(actor, t.assignee_name ?? "");
     signals.push({
@@ -147,7 +153,7 @@ export function adapt(src: Source): Input {
       for (const a of members) person(a.id, a.display_name);
       rooms.push({
         id: r.id,
-        title: safeTitle(r.name || "", src.untitled, src.simple),
+        title: safeTitle(r.name || "", src.untitled, false),
         members: members.map((m) => m.id),
         state: failed ? "error" : running ? "working" : "idle",
       });

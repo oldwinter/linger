@@ -41,7 +41,7 @@ type Panel =
   | "theme"
   | "perks"
   | "outfit"
-  | "approve"
+  | { decisionId: string }
   | "energy"
   | "layout"
   | null;
@@ -114,11 +114,19 @@ function Headquarters({
     ? inbox.decisions.find(
         (d) =>
           d?.decision_id === actor.decision &&
-          d.room_id === actor.target &&
           d.card?.status === "pending" &&
-          d.card.requester?.id === actor.id,
+          (!d.card.requester?.id || d.card.requester.id === actor.id),
       )
     : undefined;
+  const approving = panel !== null && typeof panel === "object";
+  const approveOpen =
+    approving &&
+    !!actor &&
+    !!decision &&
+    panel.decisionId === decision.decision_id;
+  // An inbox refresh can remove this approval or replace it with a different one.
+  if (approving && !approveOpen) setPanel(null);
+  const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
     setFocus(next);
     setPanel(next.floor === 0 ? "energy" : null);
@@ -177,8 +185,7 @@ function Headquarters({
   ]);
   useEffect(() => {
     function escape(e: KeyboardEvent) {
-      if (e.key !== "Escape" || e.defaultPrevented || panel === "approve")
-        return;
+      if (e.key !== "Escape" || e.defaultPrevented || approveOpen) return;
       if (panel) setPanel(null);
       else if (selected) setSelected(null);
       else if (zen) setZen(false);
@@ -188,7 +195,7 @@ function Headquarters({
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [panel, selected, zen, current.floor]);
+  }, [approveOpen, panel, selected, zen, current.floor]);
   function changeOutfit(id: string, outfit?: Outfit) {
     const next = { ...clothes };
     if (outfit) next[id] = outfit;
@@ -260,7 +267,7 @@ function Headquarters({
   );
   const energyName = t(simple ? m.energy : m.compute);
   const metric = metrics?.inference;
-  const activeCard = actor && (!panel || panel === "outfit");
+  const activeCard = actor && !approveOpen && (!panel || panel === "outfit");
   return (
     <section
       aria-label={t(m.title)}
@@ -312,6 +319,7 @@ function Headquarters({
               <button
                 type="button"
                 key={k}
+                aria-pressed={layout === k}
                 className={choice(layout === k)}
                 onClick={() => setLayout(k)}
               >
@@ -322,6 +330,8 @@ function Headquarters({
           <button
             type="button"
             className={pill + " md:hidden"}
+            aria-label={t(m.building)}
+            aria-expanded={panel === "layout"}
             onClick={() => toggle("layout")}
           >
             {t(m[layout])}
@@ -331,6 +341,7 @@ function Headquarters({
           <button
             type="button"
             className={choice(panel === "theme")}
+            aria-expanded={panel === "theme"}
             onClick={() => toggle("theme")}
           >
             {t(m.theme)}
@@ -338,6 +349,7 @@ function Headquarters({
           <button
             type="button"
             className={choice(panel === "perks")}
+            aria-expanded={panel === "perks"}
             onClick={() => toggle("perks")}
           >
             {t(m.perks)}
@@ -369,7 +381,7 @@ function Headquarters({
           </button>
         </div>
       </div>
-      {panel !== "approve" && (
+      {!approveOpen && !popover && (
         <nav
           aria-label={t(m.directory)}
           className={
@@ -379,6 +391,7 @@ function Headquarters({
         >
           <button
             type="button"
+            aria-pressed={current.floor === null}
             className={choice(current.floor === null)}
             onClick={() => stage.current?.reset()}
           >
@@ -404,6 +417,8 @@ function Headquarters({
                 <button
                   type="button"
                   title={name}
+                  aria-label={name}
+                  aria-pressed={current.floor === floor && !current.room}
                   className={choice(current.floor === floor && !current.room)}
                   onClick={() => open({ floor, room: null })}
                 >
@@ -416,6 +431,7 @@ function Headquarters({
                       type="button"
                       key={r.id}
                       aria-label={r.title}
+                      aria-pressed={current.room === r.id}
                       title={r.title}
                       className={choice(current.room === r.id) + " max-w-28"}
                       onClick={() => open({ floor, room: r.id })}
@@ -434,7 +450,7 @@ function Headquarters({
           })}
         </nav>
       )}
-      {(panel === "theme" || panel === "layout" || panel === "perks") && (
+      {popover && (
         <aside
           className={
             glass +
@@ -528,7 +544,11 @@ function Headquarters({
               ))}
               <Link
                 className={choice(true)}
-                to={"/t/" + tenant + "/settings/resources?tab=hardware"}
+                to={
+                  "/t/" +
+                  encodeURIComponent(tenant) +
+                  "/settings/resources?tab=hardware"
+                }
               >
                 {t(m.monitor)}
               </Link>
@@ -604,7 +624,13 @@ function Headquarters({
                       <button
                         type="button"
                         key={key}
-                        className={choice(actor === sibling)}
+                        aria-pressed={actor === sibling}
+                        className={
+                          actor === sibling
+                            ? pillBase +
+                              " bg-app-hover ring-1 ring-inset ring-border"
+                            : pill
+                        }
                         onClick={() => hop(sibling)}
                       >
                         <span className="truncate">
@@ -624,7 +650,7 @@ function Headquarters({
                   type="button"
                   data-voice-risk="confirm"
                   className={choice(true)}
-                  onClick={() => setPanel("approve")}
+                  onClick={() => setPanel({ decisionId: decision.decision_id })}
                 >
                   {t(m.handle)}
                 </button>
@@ -659,7 +685,7 @@ function Headquarters({
           )}
         </aside>
       )}
-      {panel === "approve" && actor && decision && (
+      {approveOpen && actor && decision && (
         <div className="absolute bottom-3 left-3 z-20 max-h-[75%] w-80 max-w-full overflow-y-auto">
           <StudioApprovalDrawer
             key={decision.decision_id}

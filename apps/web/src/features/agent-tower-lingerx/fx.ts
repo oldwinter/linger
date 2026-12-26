@@ -25,7 +25,11 @@ export class Effects {
   current: Perk | null = null;
   target: string | null = null;
   private elapsed = 0;
-  constructor(private root: T.Group) {
+  private expiry?: number;
+  constructor(
+    private root: T.Group,
+    private invalidate: () => void,
+  ) {
     this.bits.frustumCulled = false;
     this.bits.visible = false;
     for (let i = 0; i < this.bits.count; i++)
@@ -41,8 +45,10 @@ export class Effects {
     this.elapsed = 0;
     this.current = kind;
     this.target = target;
-    if (!this.images.has(kind)) {
-      const map = new T.TextureLoader().load(perks[kind]);
+    window.clearTimeout(this.expiry);
+    this.expiry = undefined;
+    if (kind !== "confetti" && kind !== "vinyl" && !this.images.has(kind)) {
+      const map = new T.TextureLoader().load(perks[kind], this.invalidate);
       map.colorSpace = T.SRGBColorSpace;
       this.images.set(kind, map);
     }
@@ -58,6 +64,16 @@ export class Effects {
     this.bits.visible = false;
     for (const sprite of this.sprites) sprite.visible = false;
     if (!active) return;
+    // Animated effects use scene time. Only a parked frame needs a wake-up.
+    if (reduce && this.expiry === undefined) {
+      this.expiry = window.setTimeout(
+        () => {
+          this.current = null;
+          this.invalidate();
+        },
+        (5 - this.elapsed) * 1000,
+      );
+    }
     const all = [...people].filter(
       (p) => p.group.visible && (!this.target || p.slot.key === this.target),
     );
@@ -102,6 +118,7 @@ export class Effects {
     });
   }
   dispose() {
+    window.clearTimeout(this.expiry);
     for (const map of this.images.values()) map.dispose();
     this.symbol.dispose();
   }

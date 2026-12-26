@@ -7,6 +7,11 @@ export class PowerLoop {
   private visible = false;
   private activeUntil = 0;
   private last = -Infinity;
+  private reduced = false;
+  invalidate(reduced = this.reduced) {
+    this.reduced = reduced;
+    this.schedule();
+  }
   constructor(private paint: (time: number) => void) {}
   state(now = performance.now()): Power {
     if (!this.visible) return "hidden";
@@ -49,11 +54,15 @@ export class PowerLoop {
   private tick = (time: number) => {
     this.frame = null;
     if (!this.visible) return;
-    if (time - this.last >= 15.7 || this.state(time) === "ambient") {
+    if (
+      this.reduced ||
+      time - this.last >= 15.7 ||
+      this.state(time) === "ambient"
+    ) {
       this.last = time;
       this.paint(time);
     }
-    this.schedule();
+    if (!this.reduced) this.schedule();
   };
   private cancel() {
     if (this.frame !== null) cancelAnimationFrame(this.frame);

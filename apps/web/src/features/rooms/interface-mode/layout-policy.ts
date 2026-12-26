@@ -336,14 +336,8 @@ export function isEngineeringOnlyRoute(
   pathname: string,
   tenantId: string,
 ): boolean {
-  const prefixes = [`/t/${tenantId}`, `/t/${encodeURIComponent(tenantId)}`];
-  for (const prefix of prefixes) {
-    if (
-      pathname === `${prefix}/apps` ||
-      pathname.startsWith(`${prefix}/apps/`)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  // Match the full connectors segment, including direct links to its children.
+  return [tenantId, encodeURIComponent(tenantId)].some((id) =>
+    (pathname + "/").startsWith("/t/" + id + "/apps/"),
+  );
 }

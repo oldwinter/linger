@@ -36,6 +36,7 @@ describe("Studio scheduling", () => {
   });
   it("ignores form fields and browser zoom shortcuts", () => {
     for (const options of [
+      { shiftKey: true },
       { ctrlKey: true },
       { altKey: true },
       { metaKey: true },
@@ -50,6 +51,23 @@ describe("Studio scheduling", () => {
       el.dispatchEvent(event);
       expect(resetKey(event)).toBe(false);
     }
-    expect(resetKey(new KeyboardEvent("keydown", { key: "0" }))).toBe(true);
+    const reset = () => resetKey(new KeyboardEvent("keydown", { key: "0" }));
+    const el = document.createElement("div");
+    document.body.append(el);
+    try {
+      el.tabIndex = 0;
+      el.focus();
+      for (const value of ["", "true", "plaintext-only"]) {
+        el.setAttribute("contenteditable", value);
+        expect(reset()).toBe(false);
+      }
+      el.removeAttribute("contenteditable");
+      el.setAttribute("role", "dialog");
+      el.setAttribute("aria-modal", "true");
+      expect(reset()).toBe(false);
+    } finally {
+      el.remove();
+    }
+    expect(reset()).toBe(true);
   });
 });

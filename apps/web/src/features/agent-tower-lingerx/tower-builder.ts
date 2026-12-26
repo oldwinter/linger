@@ -176,7 +176,7 @@ function desk(b: Batch, s: Slot, p: Palette, screens: Screens, index: number) {
 function meeting(b: Batch, s: Suite, d: number, p: Palette, war: boolean) {
   const { x, width: w } = s,
     z = d - 1.85;
-  const rug = surface("rug", p.cloth);
+  const rug = (b.maps.rug ??= surface("rug", p.cloth));
   plane(b.parent, x, 0.023, z, w * 0.56, 2.79, rug, true);
   if (war) {
     b.box(x, 0.83, z, w * 0.47, 0.18, 1.09, p.oak, 0.089);
@@ -202,14 +202,16 @@ function meeting(b: Batch, s: Suite, d: number, p: Palette, war: boolean) {
     pendant(b, x - 1.75, z, p, 3.67);
   }
 }
-function suite(b: Batch, s: Suite, d: number, p: Palette) {
+function suite(b: Batch, s: Suite, d: number, p: Palette, first: boolean) {
   const { x, width: w } = s;
   const war = s.slots.length >= 5;
   const left = x - w / 2,
     right = x + w / 2;
-  b.box(left, 2.07, -0.38, 0.06, 4.14, d * 2 - 0.76, "#9be2fc", 0, "glass");
+  // Each suite owns its right mullions. The floor already encloses both outer edges.
+  if (!first)
+    b.box(left, 2.07, -0.38, 0.06, 4.14, d * 2 - 0.76, "#9be2fc", 0, "glass");
   for (const z of [-d + 0.15, 0, d - 0.8]) {
-    b.box(left, 2.17, z, 0.12, 4.35, 0.13, p.metal, 0, "brass");
+    if (first) b.box(left, 2.17, z, 0.12, 4.35, 0.13, p.metal, 0, "brass");
     b.box(right, 2.17, z, 0.12, 4.35, 0.13, p.metal, 0, "brass");
   }
   b.box(x, 4.26, d - 0.77, w, 0.11, 0.11, p.metal, 0, "brass");
@@ -241,15 +243,15 @@ function suite(b: Batch, s: Suite, d: number, p: Palette) {
       );
   }
   const art = war
-    ? texture(512, 256, (c) => {
+    ? (b.maps.board ??= texture(512, 256, (c) => {
         c.fillStyle = "#fffced";
         c.fillRect(0, 0, 512, 256);
         for (let i = 0; i < 15; i++) {
           c.fillStyle = ["#f1ab56", "#6baebe", "#b4c95c"][i % 3]!;
           c.fillRect(42 + (i % 5) * 88, 25 + Math.floor(i / 5) * 74, 64, 54);
         }
-      })
-    : surface("art", "#eab07f");
+      }))
+    : (b.maps.art ??= surface("art", "#eab07f"));
   b.box(x, 2.69, -d + 0.21, 3.7, 1.99, 0.1, p.trim, 0.04);
   plane(b.parent, x, 2.69, -d + 0.27, 3.55, 1.83, art);
   meeting(b, s, d, p, war);
@@ -265,6 +267,7 @@ function suite(b: Batch, s: Suite, d: number, p: Palette) {
     true,
   );
   plaque.name = s.id;
+  plaque.userData.signature = s.title + ":" + s.state;
   return plaque;
 }
 function commons(b: Batch, w: number, d: number, p: Palette, screens: Screens) {
@@ -406,6 +409,7 @@ export function buildTower(
     signs = new Map<string, ReturnType<typeof suite>>(),
     desks = new Map<string, ReturnType<typeof desk>>();
   let energy: ReturnType<typeof vault> | undefined;
+  const maps = {};
   const oak = surface("oak", p.oak);
   oak.wrapS = oak.wrapT = T.RepeatWrapping;
   oak.repeat.set(w / 4, d / 3);
@@ -420,7 +424,7 @@ export function buildTower(
     parent.add(group);
     group.position.y = elevation(floor);
     floors.push(group);
-    const b = new Batch(group);
+    const b = new Batch(group, maps);
     b.box(0, -0.18, 0, w * 2 + 0.49, 0.35, d * 2 + 0.53, p.trim, 0.1);
     b.box(0, -0.075, d + 0.265, w * 2 + 0.24, 0.064, 0.04, p.metal, 0, "light");
     plane(group, 0, 0.01, 0, w * 2, 2 * d, oak, true);
@@ -450,8 +454,10 @@ export function buildTower(
           );
       if (floor === 0) energy = vault(b, w, p, simple);
       if (floor === 1) commons(b, w, d, p, screens);
-      for (const room of plan.suites.filter((s) => s.floor === floor)) {
-        signs.set(room.id, suite(b, room, d, p));
+      for (const [index, room] of plan.suites
+        .filter((s) => s.floor === floor)
+        .entries()) {
+        signs.set(room.id, suite(b, room, d, p, index === 0));
         for (const s of room.slots)
           desks.set(s.key, desk(b, s, p, screens, desks.size));
       }

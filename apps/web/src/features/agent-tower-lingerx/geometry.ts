@@ -155,7 +155,15 @@ interface Part {
 export class Batch {
   private parts = new Map<Finish, Part[]>();
   private lights: T.Vector3[] = [];
-  constructor(readonly parent: T.Object3D) {}
+  constructor(
+    readonly parent: T.Object3D,
+    readonly maps: {
+      glow?: T.Texture;
+      rug?: T.Texture;
+      art?: T.Texture;
+      board?: T.Texture;
+    } = {},
+  ) {}
   private piece(
     source: T.BufferGeometry,
     x: number,
@@ -256,14 +264,14 @@ export class Batch {
   }
   glow(x: number, y: number, z: number, r = 2) {
     this.lights.push(new T.Vector3(x, y, z));
-    const map = texture(96, 96, (c) => {
+    const map = (this.maps.glow ??= texture(96, 96, (c) => {
       const g = c.createRadialGradient(48, 48, 0, 48, 48, 48);
       g.addColorStop(0, "#ffe8ae99");
       g.addColorStop(0.5, "#ffab562a");
       g.addColorStop(1, "#ff994400");
       c.fillStyle = g;
       c.fillRect(0, 0, 96, 96);
-    });
+    }));
     const light = new T.Sprite(
       new T.SpriteMaterial({
         map,

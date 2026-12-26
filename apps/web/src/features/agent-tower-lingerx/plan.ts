@@ -106,7 +106,7 @@ function instances(signals: Signal[]): Signal[] {
     );
     if (!card) return job;
     assigned.add(card.decision!);
-    return { ...job, ...card, task: job.task };
+    return { ...job, ...card, work: card.work ?? job.work, task: job.task };
   });
   for (const card of pending)
     if (!assigned.has(card.decision!)) {
@@ -116,7 +116,11 @@ function instances(signals: Signal[]): Signal[] {
   const first = signals.sort(priority)[0];
   if (!result.length) return first ? [first] : [];
   if (first && rank[first.state] > rank[result[0]!.state] && !first.decision)
-    result[0] = { ...result[0]!, ...first };
+    result[0] = {
+      ...result[0]!,
+      ...first,
+      work: first.work ?? result[0]!.work,
+    };
   return result.sort(priority);
 }
 

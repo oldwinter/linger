@@ -3,7 +3,7 @@ import * as T from "three";
 import { plan, homeId, type Input, type Signal } from "./plan";
 import { framing, overview, Camera } from "./camera";
 import { pathToLift } from "./crew-director";
-import { safeTitle } from "./tower-data-adapter";
+import { adapt, safeTitle } from "./tower-data-adapter";
 import { uniform, outfits } from "./wardrobe";
 import { localResource } from "./models";
 import { rotationDelta } from "./pose";
@@ -169,6 +169,52 @@ describe("Offline sculptures and local labels", () => {
       Object.keys(messages.agentTower).sort(),
     );
     expect(Object.keys(outfits).every((k) => Object.hasOwn(m, k))).toBe(true);
+  });
+  it("preserves authored room names and only joins assignments once the roster resolves", () => {
+    const source = {
+      activity: {
+        runningRoomIds: [],
+        failedRooms: [],
+        failedRoomIds: [],
+        runningTasks: [
+          {
+            task_id: "t",
+            assignee_agent_id: "mgmt",
+            origin_room_id: "a",
+            work_item_id: "work",
+            status: "running",
+          },
+        ],
+      },
+      snapshot: {
+        agents: [
+          { actor_id: "n", display_name: "Nova", state: "error", room_id: "a" },
+        ],
+      },
+      inbox: { decisions: [], waiting_work_items: [] },
+      clothes: {},
+      home: "Studio",
+      fallback: "Assistant",
+      simple: true,
+      untitled: "Room",
+      rooms: [
+        { id: "a", name: "Weekend Project", kind: "room" },
+        { id: "b", name: "\u9879\u76ee\u8ba1\u5212", kind: "room" },
+      ],
+    } as unknown as Parameters<typeof adapt>[0];
+    const early = adapt(source);
+    expect(early.people.map((p) => p.id)).toEqual(["n"]);
+    expect(early.rooms.map((r) => r.title)).toEqual([
+      "Weekend Project",
+      "\u9879\u76ee\u8ba1\u5212",
+    ]);
+    expect(early.signals[0]).not.toHaveProperty("work");
+    const agents = [
+      { agent_management_id: "mgmt", actor: { id: "n", display_name: "Nova" } },
+    ] as NonNullable<typeof source.agents>;
+    expect(plan(adapt({ ...source, agents }), "auto").slots).toMatchObject([
+      { id: "n", state: "error", work: "work" },
+    ]);
   });
   it("suppresses role jargon only in Everyday titles", () => {
     for (const word of [

@@ -13,6 +13,8 @@ import { Effects, type Perk } from "./fx";
 import { disposeTree } from "./geometry";
 import { Models } from "./models";
 import type { Plan } from "./plan";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
+import { Resonance } from "./resonance";
 import { PowerLoop } from "./power";
 import { Screens } from "./screens";
 import { buildTower, elevation, label, statusColor } from "./tower-builder";
@@ -43,22 +45,36 @@ interface World {
   effects: Effects;
   root: T.Group;
 }
+function editable(el: EventTarget | null) {
+  return (
+    el instanceof HTMLElement &&
+    (el.isContentEditable ||
+      el.closest(
+        'input,textarea,select,[contenteditable]:not([contenteditable="false"])',
+      ))
+  );
+}
 export function resetKey(e: KeyboardEvent) {
-  const el = e.target;
   return (
     e.key === "0" &&
     !e.defaultPrevented &&
     !e.metaKey &&
     !e.ctrlKey &&
+    !e.shiftKey &&
     !e.altKey &&
     !e.isComposing &&
-    !(
-      el instanceof HTMLElement &&
-      (el.isContentEditable ||
-        el.closest("input,textarea,select,[contenteditable=true]"))
-    )
+    !editable(e.target) &&
+    !editable(document.activeElement) &&
+    !hasOpenModalDialog()
   );
 }
+function litWindows(day: Day) {
+  return day === "night" || day === "dusk";
+}
+type Hit =
+  | { kind: "person"; id: string }
+  | { kind: "room"; id: string; floor: number }
+  | { kind: "energy" };
 export class AgentTowerStageController {
   private scene = new T.Scene();
   private camera = new Camera();
@@ -84,7 +100,13 @@ export class AgentTowerStageController {
   private hover: string | null = null;
   private drag?: { x: number; y: number; distance: number };
   private links = new T.Group();
-  private connected = "";
+  private connected?: string;
+  private arcs = new Map<string, Resonance>();
+  private lost = false;
+  private recovery?: number;
+  private shadowDirty = true;
+  private moving = false;
+  private lastShadow = -Infinity;
   private pointer = new T.Vector2();
   private ray = new T.Raycaster();
   private power = new PowerLoop((time) => {
@@ -110,18 +132,7 @@ export class AgentTowerStageController {
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = T.PCFShadowMap;
       renderer.shadowMap.autoUpdate = false;
-      const room = new RoomEnvironment();
-      try {
-        const generator = new T.PMREMGenerator(renderer);
-        try {
-          this.reflections = generator.fromScene(room, 0.04);
-        } finally {
-          generator.dispose();
-        }
-      } finally {
-        room.dispose();
-      }
-      this.scene.environment = this.reflections.texture;
+      this.reflect(renderer);
       this.scene.environmentIntensity = 0.54;
       this.scene.background = this.sky;
       this.scene.fog = new T.Fog(this.sky, 88, 139);
@@ -135,7 +146,33 @@ export class AgentTowerStageController {
       canvas.className = "block h-full w-full touch-none";
       host.append(canvas);
       const options = { signal: this.abort.signal };
-      canvas.addEventListener("webglcontextlost", this.fail, options);
+      canvas.addEventListener(
+        "webglcontextlost",
+        (event) => {
+          event.preventDefault();
+          if (this.lost) return;
+          this.lost = true;
+          this.power.show(false);
+          this.recovery = window.setTimeout(this.fail, 10000);
+        },
+        options,
+      );
+      canvas.addEventListener(
+        "webglcontextrestored",
+        () => {
+          if (!this.lost) return;
+          window.clearTimeout(this.recovery);
+          try {
+            this.reflect(renderer);
+            this.shadowDirty = true;
+            this.lost = false;
+            this.measure();
+          } catch {
+            this.fail();
+          }
+        },
+        options,
+      );
       canvas.addEventListener(
         "pointerdown",
         (e) => {
@@ -150,7 +187,7 @@ export class AgentTowerStageController {
         (e) => {
           if (!this.drag) {
             const hit = this.hit(e);
-            this.hover = hit?.kind === "person" ? hit.id : null;
+            this.highlight(hit?.kind === "person" ? hit.id : null);
             canvas.style.cursor = hit ? "pointer" : "grab";
             return;
           }
@@ -169,7 +206,7 @@ export class AgentTowerStageController {
       canvas.addEventListener(
         "pointerleave",
         () => {
-          this.hover = null;
+          this.highlight(null);
         },
         options,
       );
@@ -230,6 +267,21 @@ export class AgentTowerStageController {
       throw error;
     }
   }
+  private reflect(renderer: T.WebGLRenderer) {
+    this.reflections?.dispose();
+    const room = new RoomEnvironment();
+    try {
+      const generator = new T.PMREMGenerator(renderer);
+      try {
+        this.reflections = generator.fromScene(room, 0.04);
+      } finally {
+        generator.dispose();
+      }
+    } finally {
+      room.dispose();
+    }
+    this.scene.environment = this.reflections.texture;
+  }
   private fail = () => {
     if (!this.closed) {
       this.dispose();
@@ -240,13 +292,19 @@ export class AgentTowerStageController {
     const w = this.host.clientWidth,
       h = this.host.clientHeight;
     const visible =
-      !this.closed && !document.hidden && this.intersecting && w > 0 && h > 0;
+      !this.closed &&
+      !this.lost &&
+      !document.hidden &&
+      this.intersecting &&
+      w > 0 &&
+      h > 0;
     this.power.show(visible);
     if (!visible) return;
     this.width = w;
     this.height = h;
     this.renderer!.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
     this.renderer!.setSize(w, h, false);
+    this.power.invalidate();
   };
   updateScene(input: SceneInput) {
     const old = this.state;
@@ -258,14 +316,17 @@ export class AgentTowerStageController {
       old?.simple !== input.simple ||
       old?.theme !== input.theme ||
       old?.season !== input.season ||
-      old?.day !== input.day;
+      litWindows(old.day) !== litWindows(input.day);
     this.camera.perspective = input.perspective;
     if (
       changed ||
       old?.focus.room !== input.focus.room ||
       old.focus.floor !== input.focus.floor
-    )
+    ) {
       this.camera.reset(input.focus);
+      this.shadowDirty = true;
+    }
+    this.power.invalidate(input.reduce);
     this.pendingData ||= old?.plan !== input.plan;
   }
   private refresh({ plan }: SceneInput) {
@@ -274,7 +335,7 @@ export class AgentTowerStageController {
     w.crew.update(plan);
     for (const suite of plan.suites) {
       const plaque = w.tower.signs.get(suite.id)!;
-      const signature = suite.title + suite.state;
+      const signature = suite.title + ":" + suite.state;
       if (plaque.userData.signature === signature) continue;
       plaque.material.map?.dispose();
       plaque.material.map = label(suite.title, statusColor(suite.state));
@@ -287,22 +348,19 @@ export class AgentTowerStageController {
     const root = new T.Group(),
       screens = new Screens();
     this.scene.add(root);
-    const weather = environment(
-      root,
-      plan,
-      theme,
-      season,
-      day === "night" || day === "dusk",
-    );
+    const weather = environment(root, plan, theme, season, litWindows(day));
     const tower = buildTower(root, plan, theme, simple, screens);
-    const crew = new Crew(root, this.models, tower, screens, plan);
+    const crew = new Crew(root, this.models, tower, screens, plan, () => {
+      this.shadowDirty = true;
+      this.power.invalidate();
+    });
     this.world = {
       root,
       weather,
       tower,
       crew,
       screens,
-      effects: new Effects(root),
+      effects: new Effects(root, () => this.power.invalidate()),
     };
     this.dirty = false;
     const extent = Math.max(18, plan.width, elevation(plan.roof));
@@ -315,7 +373,7 @@ export class AgentTowerStageController {
     });
     this.sun.shadow.camera.updateProjectionMatrix();
     this.sun.position.set(-extent * 0.77, extent * 1.7, extent);
-    this.renderer!.shadowMap.needsUpdate = true;
+    this.shadowDirty = true;
     this.sky.set(themes[theme].sky);
   }
   private hit(e: PointerEvent) {
@@ -327,64 +385,61 @@ export class AgentTowerStageController {
       1 - ((e.clientY - box.top) * 2) / box.height,
     );
     this.ray.setFromCamera(this.pointer, this.camera.current);
+    const sphere = new T.Sphere(new T.Vector3(), 0.94),
+      intersection = new T.Vector3();
+    let hit: Hit | undefined;
+    let nearest = Infinity;
     for (const [key, p] of w.crew.people) {
-      const center = p.group.position.clone().add(new T.Vector3(0, 1.36, 0));
-      if (p.group.visible && this.ray.ray.distanceToPoint(center) < 0.94)
-        return { kind: "person", id: key } as const;
+      if (!p.group.visible) continue;
+      sphere.center.copy(p.group.position);
+      sphere.center.y += 1.36;
+      if (!this.ray.ray.intersectSphere(sphere, intersection)) continue;
+      const distance = intersection.distanceTo(this.ray.ray.origin);
+      if (distance < nearest) {
+        hit = { kind: "person", id: key };
+        nearest = distance;
+      }
     }
     for (const s of this.state.plan.suites) {
-      if (
-        w.tower.floors[s.floor]?.visible &&
-        this.ray.intersectObject(w.tower.signs.get(s.id)!).length
-      )
-        return { kind: "room", id: s.id, floor: s.floor } as const;
+      if (!w.tower.floors[s.floor]?.visible) continue;
+      const first = this.ray.intersectObject(w.tower.signs.get(s.id)!)[0];
+      if (first && first.distance < nearest) {
+        hit = { kind: "room", id: s.id, floor: s.floor };
+        nearest = first.distance;
+      }
     }
-    if (
-      w.tower.energy &&
-      this.ray.intersectObjects(w.tower.energy.lamps).length
-    )
-      return { kind: "energy" } as const;
+    const lamp =
+      w.tower.energy && this.ray.intersectObjects(w.tower.energy.lamps)[0];
+    return lamp && lamp.distance < nearest
+      ? ({ kind: "energy" } as const)
+      : hit;
   }
-  private tether(key: string | null, focus: Focus) {
+  private tether(key: string | null) {
     const people = this.world!.crew.people;
     const selected = key ? people.get(key) : undefined;
-    const id = JSON.stringify([selected?.slot.key, focus.floor]);
-    if (id === this.connected) return;
-    this.connected = id;
-    disposeTree(this.links);
-    this.links = new T.Group();
-    this.scene.add(this.links);
-    if (!selected?.group.visible) return;
-    for (const sibling of selected.slot.siblings) {
-      const end = people.get(sibling);
-      if (!end?.group.visible || end === selected) continue;
-      const a = selected.group.position.clone(),
-        b = end.group.position.clone();
-      const edge = a.x > 0 ? 1 : -1;
-      a.x += edge * 0.74;
-      b.x += edge * 0.74;
-      a.y += 1.55;
-      b.y += 1.55;
-      const mid = a.clone().lerp(b, 0.5);
-      if (Math.abs(a.y - b.y) > 2) mid.x += edge * 2.7;
-      else mid.y += 2.33;
-      mid.z += 2;
-      const curve = new T.QuadraticBezierCurve3(a, mid, b);
-      for (const r of [0.034, 0.12])
-        this.links.add(
-          new T.Mesh(
-            new T.TubeGeometry(curve, 28, r, 6, false),
-            new T.MeshBasicMaterial({
-              color: "#7effef",
-              transparent: true,
-              opacity: r < 0.1 ? 0.95 : 0.21,
-              depthTest: false,
-              depthWrite: false,
-              toneMapped: false,
-            }),
-          ),
-        );
+    if (this.connected !== selected?.slot.key) {
+      this.connected = selected?.slot.key;
+      this.clearLinks();
+      if (selected)
+        for (const sibling of selected.slot.siblings) {
+          if (sibling === key) continue;
+          const arc = new Resonance();
+          this.arcs.set(sibling, arc);
+          this.links.add(arc);
+        }
     }
+    this.links.visible = !!selected?.group.visible;
+    if (!selected?.group.visible) return;
+    for (const [id, arc] of this.arcs) {
+      const end = people.get(id);
+      arc.visible = !!end?.group.visible;
+      if (end?.group.visible)
+        arc.update(selected.group.position, end.group.position);
+    }
+  }
+  private clearLinks() {
+    for (const arc of this.arcs.values()) disposeTree(arc);
+    this.arcs.clear();
   }
   private tick(now: number) {
     if (
@@ -435,11 +490,17 @@ export class AgentTowerStageController {
       this.scene.fog.far = distance + plan.width + 23;
     }
     const { tower, crew, effects, screens } = world;
+    let peeling = false;
     tower.floors.forEach((g, i) => {
       const hide = focus.floor !== null && i > focus.floor;
-      g.scale.y +=
-        ((hide ? 0 : 1) - g.scale.y) * (reduce ? 1 : 1 - Math.exp(-dt * 13));
-      g.visible = g.scale.y > 0.035;
+      const target = hide ? 0 : 1;
+      if (g.scale.y === target) return;
+      g.scale.y += (target - g.scale.y) * (reduce ? 1 : 1 - Math.exp(-dt * 13));
+      if (Math.abs(target - g.scale.y) < 0.035) {
+        g.scale.y = target;
+        this.shadowDirty = true;
+      } else peeling = true;
+      g.visible = g.scale.y > 0;
     });
     tower.lift.visible =
       focus.floor === null || tower.lift.position.y <= elevation(focus.floor);
@@ -459,7 +520,7 @@ export class AgentTowerStageController {
     world.weather.value = t;
     screens.draw(t);
     effects.tick(dt, crew.people.values(), reduce);
-    crew.tick(
+    const walking = crew.tick(
       t,
       dt,
       focus.floor,
@@ -468,7 +529,19 @@ export class AgentTowerStageController {
       effects.target,
       reduce,
     );
-    this.tether(this.hover ?? selected, focus);
+    const moving = walking || peeling;
+    // Always capture the final resting pose, even inside the motion throttle.
+    if (
+      this.shadowDirty ||
+      (this.moving && !moving) ||
+      (moving && now - this.lastShadow >= 100)
+    ) {
+      this.renderer!.shadowMap.needsUpdate = true;
+      this.lastShadow = now;
+      this.shadowDirty = false;
+    }
+    this.moving = moving;
+    this.tether(this.hover ?? selected);
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
     for (const [key, pin] of this.pins) {
@@ -501,7 +574,9 @@ export class AgentTowerStageController {
     this.peek = canvas;
   }
   highlight(key: string | null) {
+    if (key === this.hover) return;
     this.hover = key;
+    this.power.invalidate();
   }
   interact() {
     this.power.interact();
@@ -523,11 +598,13 @@ export class AgentTowerStageController {
     w.screens.dispose();
     disposeTree(w.root);
     this.world = undefined;
-    this.connected = "";
+    this.clearLinks();
+    this.connected = undefined;
   }
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    window.clearTimeout(this.recovery);
     this.power.show(false);
     this.abort.abort();
     this.observer?.disconnect();
