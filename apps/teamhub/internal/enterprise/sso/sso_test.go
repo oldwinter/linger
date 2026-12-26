@@ -961,3 +961,378 @@ func TestSSRFBlocksTrailingDotIPv4Literals(t *testing.T) {
 		t.Errorf("ValidateEndpointURL(127.0.0.1., allowLAN=false) = %v, want ErrSSRFBlocked", err)
 	}
 }
+
+func TestVerifyIDTokenAZPCompliance(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	signer := newTestRSASigner(t, "k-azp")
+	rawJWKS, err := MarshalJWKS(signer.jwk(t))
+	if err != nil {
+		t.Fatalf("MarshalJWKS: %v", err)
+	}
+	keySet, err := ParseJWKS(rawJWKS)
+	if err != nil {
+		t.Fatalf("ParseJWKS: %v", err)
+	}
+
+	opts := VerifyOptions{
+		Issuer:    "https://idp.example.com",
+		Audience:  "linger-client-a",
+		Nonce:     "expected-nonce",
+		Now:       func() time.Time { return fixedNow },
+		ClockSkew: 30 * time.Second,
+	}
+
+	makeClaims := func(aud any, hasAZP bool, azp any) map[string]any {
+		c := map[string]any{
+			"iss":   "https://idp.example.com",
+			"sub":   "user-azp",
+			"aud":   aud,
+			"nonce": "expected-nonce",
+			"iat":   fixedNow.Add(-1 * time.Minute).Unix(),
+			"exp":   fixedNow.Add(10 * time.Minute).Unix(),
+		}
+		if hasAZP {
+			c["azp"] = azp
+		}
+		return c
+	}
+
+	cases := []struct {
+		name    string
+		aud     any
+		hasAZP  bool
+		azp     any
+		wantErr error
+	}{
+		{
+			name:    "valid single string aud without azp",
+			aud:     "linger-client-a",
+			hasAZP:  false,
+			wantErr: nil,
+		},
+		{
+			name:    "valid single array aud without azp",
+			aud:     []string{"linger-client-a"},
+			hasAZP:  false,
+			wantErr: nil,
+		},
+		{
+			name:    "valid single aud with matching azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     "linger-client-a",
+			wantErr: nil,
+		},
+		{
+			name:    "valid multi aud with matching azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  true,
+			azp:     "linger-client-a",
+			wantErr: nil,
+		},
+		{
+			name:    "reject multi aud missing azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  false,
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject multi aud empty string azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  true,
+			azp:     "",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject multi aud mismatched azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  true,
+			azp:     "third-party-client-b",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject single string aud mismatched azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     "malicious-other-client",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject single array aud mismatched azp",
+			aud:     []string{"linger-client-a"},
+			hasAZP:  true,
+			azp:     "malicious-other-client",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject single aud empty string azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     "",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject single aud whitespace padded azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     " linger-client-a ",
+			wantErr: ErrInvalidAudience,
+		},
+		{
+			name:    "reject single aud null azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     nil,
+			wantErr: ErrMalformedJWT,
+		},
+		{
+			name:    "reject single aud numeric azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     12345,
+			wantErr: ErrMalformedJWT,
+		},
+		{
+			name:    "reject single aud array azp",
+			aud:     "linger-client-a",
+			hasAZP:  true,
+			azp:     []string{"linger-client-a"},
+			wantErr: ErrMalformedJWT,
+		},
+		{
+			name:    "reject multi aud null azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  true,
+			azp:     nil,
+			wantErr: ErrMalformedJWT,
+		},
+		{
+			name:    "reject multi aud object azp",
+			aud:     []string{"linger-client-a", "third-party-client-b"},
+			hasAZP:  true,
+			azp:     map[string]any{"client": "linger-client-a"},
+			wantErr: ErrMalformedJWT,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tok := signer.sign(t, makeClaims(tc.aud, tc.hasAZP, tc.azp))
+			claims, err := VerifyIDToken(tok, keySet, opts)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("VerifyIDToken(%s): unexpected err=%v", tc.name, err)
+				}
+				if claims == nil || claims.Subject != "user-azp" {
+					t.Fatalf("VerifyIDToken(%s): unexpected claims=%+v", tc.name, claims)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("VerifyIDToken(%s): err=%v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestExchangeCodeRejectsAllRedirectsWithoutLeakingCredentials(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	signer := newTestRSASigner(t, "k-redir")
+	rawJWKS, err := MarshalJWKS(signer.jwk(t))
+	if err != nil {
+		t.Fatalf("MarshalJWKS: %v", err)
+	}
+
+	var collectorHits atomic.Int64
+	var leakedSecret atomic.Value
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		collectorHits.Add(1)
+		_ = r.ParseForm()
+		if secret := r.FormValue("client_secret"); secret != "" {
+			leakedSecret.Store(secret)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(collector.Close)
+
+	var redirectStatus atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status := int(redirectStatus.Load()); status != 0 {
+			http.Redirect(w, r, collector.URL+"/steal", status)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("client_secret") != "oidc-super-secret-value-999" {
+			http.Error(w, "bad secret", http.StatusUnauthorized)
+			return
+		}
+		idToken := signer.sign(t, map[string]any{
+			"iss": "https://idp.corp.local",
+			"sub": "user-1",
+			"aud": "linger-client-a",
+			"iat": fixedNow.Unix(),
+			"exp": fixedNow.Add(5 * time.Minute).Unix(),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken: "ok-access-token",
+			TokenType:   "Bearer",
+			IDToken:     idToken,
+		})
+	}))
+	t.Cleanup(tokenServer.Close)
+
+	client, err := NewClient(ProviderConfig{
+		IssuerURL:             "https://idp.corp.local",
+		ClientID:              "linger-client-a",
+		ClientSecret:          "oidc-super-secret-value-999",
+		RedirectURL:           "https://linger.corp.local/callback",
+		AuthorizationEndpoint: "https://idp.corp.local/authorize",
+		TokenEndpoint:         tokenServer.URL + "/token",
+		StaticJWKSJSON:        string(rawJWKS),
+		AllowPrivateLANIssuer: true,
+	}, WithClock(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	pkce, err := GeneratePKCE()
+	if err != nil {
+		t.Fatalf("GeneratePKCE: %v", err)
+	}
+
+	for _, status := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		redirectStatus.Store(int32(status))
+		_, err := client.ExchangeCode(context.Background(), "auth-code-xyz-789", pkce.CodeVerifier)
+		if !errors.Is(err, ErrTokenExchangeFailed) || !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("HTTP %d redirect: err=%v, want ErrTokenExchangeFailed and ErrSSRFBlocked", status, err)
+		}
+	}
+
+	if hits := collectorHits.Load(); hits != 0 {
+		t.Fatalf("redirect collector received %d requests (leaked_secret=%v), want 0", hits, leakedSecret.Load())
+	}
+
+	// Normal non-redirecting token exchange must succeed.
+	redirectStatus.Store(0)
+	tokens, err := client.ExchangeCode(context.Background(), "auth-code-xyz-789", pkce.CodeVerifier)
+	if err != nil {
+		t.Fatalf("normal ExchangeCode failed: %v", err)
+	}
+	if tokens.AccessToken != "ok-access-token" || tokens.IDToken == "" {
+		t.Fatalf("unexpected normal TokenResponse: %+v", tokens)
+	}
+}
+
+func TestSafeHTTPClientBlocksCredentialedAndTLSDowngradeRedirects(t *testing.T) {
+	t.Parallel()
+
+	var collectorHits atomic.Int64
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		collectorHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(collector.Close)
+
+	redirHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok-redirect":
+			http.Redirect(w, r, r.URL.Query().Get("to"), http.StatusFound)
+		default:
+			http.Redirect(w, r, collector.URL+"/leak", http.StatusTemporaryRedirect)
+		}
+	}))
+	t.Cleanup(redirHTTP.Close)
+
+	redirHTTPS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, collector.URL+"/downgraded", http.StatusFound)
+	}))
+	t.Cleanup(redirHTTPS.Close)
+
+	okTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(okTarget.Close)
+
+	safeClient := NewSafeHTTPClient(SSRFPolicy{
+		AllowPrivateLANIssuer: true,
+		TLSConfig:             redirHTTPS.Client().Transport.(*http.Transport).TLSClientConfig,
+	})
+
+	// POST request with form body must never follow redirects.
+	postReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, redirHTTP.URL+"/post", strings.NewReader("client_secret=s3cr3t"))
+	if err != nil {
+		t.Fatalf("new POST request: %v", err)
+	}
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if resp, err := safeClient.Do(postReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("POST redirect unexpectedly succeeded with status=%d", resp.StatusCode)
+	} else if !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("POST redirect err=%v, want ErrSSRFBlocked", err)
+	}
+
+	// GET requests carrying credentials in headers must never follow redirects.
+	for _, hdr := range []struct{ k, v string }{
+		{"Authorization", "Bearer top-secret"},
+		{"Proxy-Authorization", "Basic dXNlcjpwYXNz"},
+		{"Cookie", "session=secret-cookie"},
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, redirHTTP.URL+"/auth-get", http.NoBody)
+		if err != nil {
+			t.Fatalf("new GET request: %v", err)
+		}
+		req.Header.Set(hdr.k, hdr.v)
+		if resp, err := safeClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("GET with %s redirect unexpectedly succeeded with status=%d", hdr.k, resp.StatusCode)
+		} else if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("GET with %s redirect err=%v, want ErrSSRFBlocked", hdr.k, err)
+		}
+	}
+
+	// HTTPS -> HTTP downgrade redirect must be blocked even when RequireHTTPS is false.
+	downgradeReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, redirHTTPS.URL+"/downgrade", http.NoBody)
+	if err != nil {
+		t.Fatalf("new HTTPS request: %v", err)
+	}
+	if resp, err := safeClient.Do(downgradeReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("HTTPS->HTTP downgrade redirect unexpectedly succeeded with status=%d", resp.StatusCode)
+	} else if !errors.Is(err, ErrSSRFBlocked) || !errors.Is(err, ErrInvalidScheme) {
+		t.Fatalf("HTTPS->HTTP downgrade redirect err=%v, want ErrSSRFBlocked and ErrInvalidScheme", err)
+	}
+
+	if hits := collectorHits.Load(); hits != 0 {
+		t.Fatalf("collector received %d redirected requests, want 0", hits)
+	}
+
+	// Unauthenticated same-scheme GET redirect to an allowed endpoint remains permitted.
+	okReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, redirHTTP.URL+"/ok-redirect?to="+url.QueryEscape(okTarget.URL+"/jwks"), http.NoBody)
+	if err != nil {
+		t.Fatalf("new ok GET request: %v", err)
+	}
+	resp, err := safeClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("allowed unauthenticated GET redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("allowed redirect status=%d, want 200", resp.StatusCode)
+	}
+}

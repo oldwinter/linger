@@ -232,7 +232,8 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 // NewSafeHTTPClient builds an *http.Client that enforces SSRFPolicy before
 // requests, across redirects, and on every resolved IP address right before
-// dialing to prevent DNS rebinding attacks.
+// dialing to prevent DNS rebinding attacks. Redirects are refused for
+// non-GET/HEAD or credential-bearing requests and for HTTPS-to-HTTP downgrades.
 func NewSafeHTTPClient(policy SSRFPolicy) *http.Client {
 	reqTimeout := policy.RequestTimeout
 	if reqTimeout <= 0 {
@@ -292,13 +293,64 @@ func NewSafeHTTPClient(policy SSRFPolicy) *http.Client {
 			base:   transport,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if maxRedirects < 0 || len(via) > maxRedirects {
+			if maxRedirects < 0 {
+				return fmt.Errorf("%w: redirects are disabled", ErrSSRFBlocked)
+			}
+			if isRedirectForbiddenRequest(req, via) {
+				return fmt.Errorf("%w: redirects are disabled for credentialed or non-GET requests", ErrSSRFBlocked)
+			}
+			if len(via) > maxRedirects {
 				return fmt.Errorf("%w: redirect limit exceeded", ErrSSRFBlocked)
 			}
 			if _, err := ValidateEndpointURL(req.URL.String(), policy); err != nil {
 				return err
 			}
+			if isTLSDowngradeRedirect(req, via) {
+				return fmt.Errorf("%w: %w: redirect downgrades https to %s", ErrSSRFBlocked, ErrInvalidScheme, req.URL.Scheme)
+			}
 			return nil
 		},
 	}
+}
+
+func isRedirectForbiddenRequest(req *http.Request, via []*http.Request) bool {
+	if requestForbidsRedirect(req) {
+		return true
+	}
+	for _, prev := range via {
+		if requestForbidsRedirect(prev) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestForbidsRedirect(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.Method != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return true
+	}
+	if r.Header.Get("Authorization") != "" ||
+		r.Header.Get("Proxy-Authorization") != "" ||
+		r.Header.Get("Cookie") != "" {
+		return true
+	}
+	return false
+}
+
+func isTLSDowngradeRedirect(req *http.Request, via []*http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	if strings.EqualFold(req.URL.Scheme, "https") {
+		return false
+	}
+	for _, prev := range via {
+		if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+			return true
+		}
+	}
+	return false
 }

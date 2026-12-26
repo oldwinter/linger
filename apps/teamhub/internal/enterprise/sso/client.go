@@ -100,6 +100,7 @@ type Client struct {
 	policy                 SSRFPolicy
 	resolver               IPResolver
 	httpClient             *http.Client
+	tokenHTTPClient        *http.Client
 	staticKeySet           *KeySet
 	jwksCache              *JWKSCache
 	now                    func() time.Time
@@ -142,6 +143,9 @@ func NewClient(cfg ProviderConfig, opts ...ClientOption) (*Client, error) {
 	policy.Resolver = c.resolver
 	c.policy = policy
 	c.httpClient = NewSafeHTTPClient(policy)
+	tokenPolicy := policy
+	tokenPolicy.MaxRedirects = -1
+	c.tokenHTTPClient = NewSafeHTTPClient(tokenPolicy)
 	c.jwksCache = NewJWKSCache(c.httpClient, norm.JWKSCacheTTL, c.now)
 	if c.minJWKSRefreshInterval != nil {
 		c.jwksCache.SetMinRefreshInterval(*c.minJWKSRefreshInterval)
@@ -257,7 +261,9 @@ func (c *Client) BuildAuthRequest(ctx context.Context) (*AuthRequest, error) {
 }
 
 // ExchangeCode exchanges an authorization code and PKCE verifier at the OIDC
-// token endpoint using the SSRF-hardened HTTP client.
+// token endpoint using a dedicated SSRF-hardened HTTP client that never
+// follows redirects so client credentials and authorization codes cannot be
+// forwarded to another host.
 func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*TokenResponse, error) {
 	if strings.TrimSpace(code) == "" {
 		return nil, fmt.Errorf("%w: empty authorization code", ErrTokenExchangeFailed)
@@ -293,7 +299,7 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.tokenHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTokenExchangeFailed, err)
 	}

@@ -65,8 +65,9 @@ type VerifyOptions struct {
 
 // VerifyIDToken validates a compact JWS OIDC ID token using only Go standard
 // library cryptography. It strictly enforces RS256, ES256, or EdDSA, rejects
-// alg=none and symmetric HMAC algorithms, validates issuer, audience, nonce,
-// expiration, not-before, and issued-at claims, and returns parsed claims.
+// alg=none and symmetric HMAC algorithms, validates issuer, audience,
+// authorized party (azp), nonce, expiration, not-before, and issued-at claims,
+// and returns parsed claims.
 func VerifyIDToken(rawToken string, keySet *KeySet, opts VerifyOptions) (*IDTokenClaims, error) {
 	if rawToken == "" || strings.ContainsAny(rawToken, " \t\r\n") {
 		return nil, fmt.Errorf("%w: token is empty or contains whitespace", ErrMalformedJWT)
@@ -200,7 +201,6 @@ func parseIDTokenClaims(payload []byte) (*IDTokenClaims, error) {
 	claims := &IDTokenClaims{
 		Issuer:            claimString(raw, "iss"),
 		Subject:           claimString(raw, "sub"),
-		AuthorizedParty:   claimString(raw, "azp"),
 		Nonce:             claimString(raw, "nonce"),
 		Email:             claimString(raw, "email"),
 		EmailVerified:     claimBool(raw, "email_verified"),
@@ -216,6 +216,14 @@ func parseIDTokenClaims(payload []byte) (*IDTokenClaims, error) {
 		return nil, fmt.Errorf("%w: aud: %w", ErrMalformedJWT, err)
 	}
 	claims.Audience = aud
+
+	if rawAZP, exists := raw["azp"]; exists {
+		azp, ok := rawAZP.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: azp: expected string, got %T", ErrMalformedJWT, rawAZP)
+		}
+		claims.AuthorizedParty = azp
+	}
 
 	if rawExp, exists := raw["exp"]; exists {
 		expTime, err := parseNumericDate(rawExp)
@@ -263,7 +271,12 @@ func validateIDTokenClaims(claims *IDTokenClaims, opts VerifyOptions) error {
 		if !slices.Contains(claims.Audience, opts.Audience) {
 			return fmt.Errorf("%w: client %q not present in aud", ErrInvalidAudience, opts.Audience)
 		}
-		if len(claims.Audience) > 1 && claims.AuthorizedParty != "" && claims.AuthorizedParty != opts.Audience {
+		_, hasRawAZP := claims.RawClaims["azp"]
+		hasAZP := hasRawAZP || claims.AuthorizedParty != ""
+		if len(claims.Audience) > 1 && !hasAZP {
+			return fmt.Errorf("%w: multi-audience token missing required azp claim", ErrInvalidAudience)
+		}
+		if hasAZP && claims.AuthorizedParty != opts.Audience {
 			return fmt.Errorf("%w: azp %q does not match client %q", ErrInvalidAudience, claims.AuthorizedParty, opts.Audience)
 		}
 	}
