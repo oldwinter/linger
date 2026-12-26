@@ -343,6 +343,10 @@ export function createTeamHubClient(
         method: call.method,
         headers: call.headers,
         ...(call.body ? { body: await call.text() } : {}),
+        signal: AbortSignal.any([
+          call.signal,
+          AbortSignal.timeout(defaultTimeoutMs),
+        ]),
       });
       if (response.status === 204 || call.headers.get("x-teamhub-operation-id"))
         return response;

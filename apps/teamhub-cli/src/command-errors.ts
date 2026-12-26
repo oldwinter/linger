@@ -186,6 +186,10 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   state_unavailable: 1,
   projection_pending: 1,
   page_unreadable: 1,
+  approval_rejected: 4,
+  approval_cancelled: 4,
+  approval_expired: 3,
+  approval_timeout: 1,
   invalid_request: 2,
   artifact_reference_invalid: 2,
   team_md_document_invalid: 2,
@@ -283,10 +287,30 @@ export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 const SAFE_SUGGESTED_COMMAND_RE =
   /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u;
 
+const SAFE_CONFIRMATION_REQUEST_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/u;
+
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   return SAFE_SUGGESTED_COMMAND_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function safeWaitApprovalSuggestedCommand(
+  details: Record<string, unknown>,
+): string | undefined {
+  const candidate =
+    typeof details.approval_request_id === "string"
+      ? details.approval_request_id
+      : typeof details.request_id === "string"
+        ? details.request_id
+        : undefined;
+  if (
+    candidate === undefined ||
+    !SAFE_CONFIRMATION_REQUEST_ID_RE.test(candidate)
+  ) {
+    return undefined;
+  }
+  return `teamhub wait approval ${candidate} --json`;
 }
 
 export function classifyErrorRecovery(
@@ -302,20 +326,56 @@ export function classifyErrorRecovery(
     typeof error.details.reason === "string" ? error.details.reason : undefined;
   const code = error.code;
 
-  if (
+  if (code === "approval_timeout") {
+    const suggested =
+      sanitizedNextCommand ?? safeWaitApprovalSuggestedCommand(error.details);
+    return {
+      next_action: "wait_for_approval",
+      ...(suggested ? { suggested_command: suggested } : {}),
+      retryable: true,
+    };
+  }
+
+  if (code === "approval_expired") {
+    return {
+      next_action: "retry_later",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: true,
+    };
+  }
+
+  if (code === "approval_rejected" || code === "approval_cancelled") {
+    return {
+      next_action: "inspect_error",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: false,
+    };
+  }
+
+  const isConfirmationError =
     error.details.exit_code === 6 ||
     error.details.status === "pending_confirmation" ||
-    reason === "cli_action_confirmation" ||
+    reason === "cli_action_confirmation";
+
+  if (
+    isConfirmationError ||
     code === "authorization_required" ||
     code === "provider_key_required" ||
     code === "search_key_requested" ||
     code === "login_site_requested"
   ) {
+    const suggested =
+      sanitizedNextCommand ??
+      (isConfirmationError
+        ? safeWaitApprovalSuggestedCommand(error.details)
+        : undefined);
     return {
       next_action: "wait_for_approval",
-      ...(sanitizedNextCommand
-        ? { suggested_command: sanitizedNextCommand }
-        : {}),
+      ...(suggested ? { suggested_command: suggested } : {}),
       retryable: false,
     };
   }
@@ -565,6 +625,8 @@ export function formatCommandError(
       "stripped",
       "group",
       "commands",
+      "approval_status",
+      "action",
     ]
       .filter((name) => Object.hasOwn(error.details, name))
       .map((name) => [name, error.details[name]]),

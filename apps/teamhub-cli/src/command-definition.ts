@@ -1,4 +1,5 @@
 import type { TeamHubHttpClient } from "./http-client.js";
+import type { OutputBudgetOptions } from "./output-budget.js";
 import type { CliTiming } from "./timing.js";
 import type { HostLookupFn } from "./web-signals.js";
 
@@ -10,6 +11,8 @@ export interface CommandOption {
   readonly optionalValue?: boolean;
   /** Optional value-shape predicate for `optionalValue` flags. When false and no other positional exists, the following token is preserved as a positional argument so bare flag usage before a sole positional ID still works. */
   readonly optionalValueMatches?: (value: string) => boolean;
+  /** When true, reject missing values or values starting with '-' cleanly as a usage error. */
+  readonly rejectLeadingHyphen?: boolean;
   /** The input field this flag's JSON value fills; "" is the whole input. Help lists its fields. */
   readonly json?: string;
 }
@@ -75,6 +78,11 @@ export interface CommandExecutionContext {
   readonly runId?: string;
   readonly taskId?: string;
   readonly roomId?: string;
+  readonly stdout?: (text: string) => void | Promise<void>;
+  readonly json?: boolean;
+  readonly outputBudget?: OutputBudgetOptions;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -109,6 +117,8 @@ export interface CommandDefinition {
   readonly tier?: CommandTier;
   /** True for commands that run locally before reading TeamHub config or credentials. */
   readonly offline?: boolean;
+  /** True for commands that stream lines directly to stdout during execute(). */
+  readonly streaming?: boolean;
   /** English capability discovery keywords indexed by `capabilities search`. */
   readonly discoveryTags?: readonly string[];
   /** English intent phrases indexed by `capabilities search`. */

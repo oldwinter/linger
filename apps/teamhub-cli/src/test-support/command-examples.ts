@@ -781,6 +781,15 @@ export const commandExamples: Record<string, string[]> = {
   get_personal_goals: ["--status", "active"],
   whoami_capabilities: ["--capabilities"],
   doctor_diagnostics: ["--offline"],
+  wait_approval: ["dec_example_1", "--timeout", "10s", "--interval", "500ms"],
+  events_tail: [
+    "--room-id",
+    "room_one",
+    "--max-events",
+    "1",
+    "--timeout",
+    "5s",
+  ],
   ...briefingCommandExamples,
 };
 
@@ -935,6 +944,42 @@ export async function optionalAgentDomainMockResponse(
   endpoint: string,
   request: Request,
 ): Promise<Response | undefined> {
+  if (endpoint.startsWith("/api/agent/v1/confirmations/")) {
+    const requestId = decodeURIComponent(
+      endpoint.slice("/api/agent/v1/confirmations/".length),
+    );
+    return Response.json(
+      {
+        request_id: requestId,
+        action: "room.delete",
+        status: "approved",
+        created_at: "2026-12-27T06:00:00Z",
+        decided_at: "2026-12-27T06:00:05Z",
+        expires_at: "2026-12-27T06:10:00Z",
+        execution_status: "succeeded",
+        summary: "Room deleted after Sponsor approval.",
+      },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (endpoint === "/api/agent/v1/events/stream") {
+    const line = JSON.stringify({
+      seq: 1,
+      type: "message.created",
+      occurred_at: "2026-12-27T06:00:00Z",
+      room_id: "room_one",
+      actor_id: "actor_human_1",
+      resource_id: "msg_example_1",
+      excerpt: "Contract example event",
+    });
+    return new Response(`${line}\n`, {
+      status: 200,
+      headers: {
+        "content-type": "application/x-ndjson",
+        "cache-control": "no-store",
+      },
+    });
+  }
   if (endpoint === "/api/agent/v1/whoami/capabilities") {
     return Response.json({
       actor: {
