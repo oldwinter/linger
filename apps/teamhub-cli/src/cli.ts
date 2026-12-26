@@ -30,6 +30,7 @@ import {
   isPendingConfirmationResult,
   renderPendingConfirmation,
 } from "./confirmation-contract.js";
+import { isDryRunPlanResult, renderDryRunPlan } from "./dry-run-contract.js";
 import type { CliTiming } from "./timing.js";
 import type { HostLookupFn } from "./web-signals.js";
 import {
@@ -363,14 +364,17 @@ export async function runCli(
           : result;
         const pendingConfirmation =
           !selected!.readOnly && isPendingConfirmationResult(projected);
+        const dryRunPlan = !selected!.readOnly && isDryRunPlanResult(projected);
         const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
         const output = emitJson
           ? formatJsonWithBudget(projected, command.outputBudget)
-          : pendingConfirmation
-            ? renderPendingConfirmation(projected)
-            : selected!.render
-              ? selected!.render(projected, input)
-              : formatJsonWithBudget(projected, command.outputBudget);
+          : dryRunPlan
+            ? renderDryRunPlan(projected, { command: selected!.command })
+            : pendingConfirmation
+              ? renderPendingConfirmation(projected)
+              : selected!.render
+                ? selected!.render(projected, input)
+                : formatJsonWithBudget(projected, command.outputBudget);
         if (output) await dependencies.stdout(output + "\n");
         return pendingConfirmation ? EXIT_CODE_PENDING_CONFIRMATION : 0;
       };
@@ -390,10 +394,11 @@ export async function runCli(
       }
       // TeamHub deduplicates a write by this ID. The caller passes the same
       // --operation-id to retry an unknown outcome; otherwise every
-      // invocation is a new operation.
-      const operationId = selected!.readOnly
-        ? undefined
-        : (normalized.operationId ?? randomUUID());
+      // invocation is a new operation. Dry-run calls never mutate state.
+      const operationId =
+        selected!.readOnly || input.dry_run === true
+          ? undefined
+          : (normalized.operationId ?? randomUUID());
       // Complete validation precedes dispatch, especially for external apps
       // whose unknown results must never be dispatched a second time.
       const routes = selected!.execute

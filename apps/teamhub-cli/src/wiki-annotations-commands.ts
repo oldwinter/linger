@@ -8,6 +8,14 @@ import {
 } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
+import {
+  dryRunCommandOptions,
+  dryRunInputSchemaProperties,
+  isDryRunPlanResult,
+  parseDryRunFlags,
+  renderDryRunPlan,
+  withDryRunOutputSchema,
+} from "./dry-run-contract.js";
 import { operationHeaders, teamHubData } from "./http-client.js";
 import {
   conflictingFlags,
@@ -355,7 +363,7 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
       "modify wiki correction",
     ],
     usage: [
-      "<annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [flags]",
+      "<annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [--dry-run] [--expected-version <token>] [flags]",
     ],
     arguments: ["<annotation-id>  Existing Wiki annotation ID to update."],
     options: {
@@ -374,12 +382,15 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
         description:
           "Read updated annotation content from a UTF-8 file or - for stdin.",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      'teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --json',
+      'teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --dry-run --json',
+      'teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --expected-version wannov1:0123456789abcdef --json',
     ],
     notes: [
       "Provide at least one of --kind, --section, --content, or --content-file.",
+      "Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).",
     ],
     inputSchema: {
       type: "object",
@@ -390,12 +401,14 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
         kind: { enum: ["pinned_fact", "correction", "archive_exclude"] },
         target_section: { type: "string", maxLength: 200 },
         content: { type: "string", minLength: 1, maxLength: 2000 },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: wikiAnnotationOutputSchema,
+    outputSchema: withDryRunOutputSchema(wikiAnnotationOutputSchema),
     async normalize(args, reader) {
       assertPositionals(args, 1);
       const annotationId = validateAnnotationId(args.positionals[0]!);
+      const dryRunFlags = parseDryRunFlags(args);
       const rawKind = option(args, "--kind");
       let kind: AnnotationKind | undefined;
       if (rawKind !== undefined) {
@@ -465,6 +478,7 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
             ? { target_section: targetSection }
             : {}),
           ...(content !== undefined ? { content } : {}),
+          ...dryRunFlags,
         },
       };
     },
@@ -479,7 +493,13 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
         }),
       );
     },
-    render: renderSingleAnnotation,
+    render(result) {
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, {
+            command: ["wiki", "annotations", "update"],
+          })
+        : renderSingleAnnotation(result);
+    },
   },
   {
     command: ["wiki", "annotations", "delete"],
@@ -505,19 +525,24 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
       "remove wiki pinned fact",
       "remove wiki correction",
     ],
-    usage: ["<annotation-id> [--rationale <reason>] [flags]"],
+    usage: [
+      "<annotation-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]",
+    ],
     arguments: ["<annotation-id>  Explicit Wiki annotation ID to delete."],
     options: {
       "--rationale": {
         description:
           "Optional reason displayed on the Sponsor's Wiki annotation confirmation card (1-240 characters).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      'teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --json',
+      "teamhub wiki annotations delete wanno_123 --dry-run --json",
+      'teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --expected-version wannov1:0123456789abcdef --json',
     ],
     notes: [
       "Requires explicit Sponsor approval on a cli_action_confirmation card before deleting the annotation (exits with code 6).",
+      "Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.",
     ],
     inputSchema: {
       type: "object",
@@ -526,12 +551,14 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         annotation_id: { type: "string", minLength: 1, maxLength: 128 },
         rationale: { type: "string", minLength: 1, maxLength: 240 },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: pendingConfirmationOutputSchema,
+    outputSchema: withDryRunOutputSchema(pendingConfirmationOutputSchema),
     async normalize(args) {
       assertPositionals(args, 1);
       const annotationId = validateAnnotationId(args.positionals[0]!);
+      const dryRunFlags = parseDryRunFlags(args);
       const rawRationale = option(args, "--rationale");
       let rationale: string | undefined;
       if (rawRationale !== undefined) {
@@ -549,6 +576,7 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           annotation_id: annotationId,
           ...(rationale !== undefined ? { rationale } : {}),
+          ...dryRunFlags,
         },
       };
     },
@@ -564,7 +592,11 @@ export const wikiAnnotationsCommandDefinitions: readonly CommandDefinition[] = [
       );
     },
     render(result) {
-      return `Wiki annotation deletion requested (${cleanLine(result.approval_request_id)}).`;
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, {
+            command: ["wiki", "annotations", "delete"],
+          })
+        : `Wiki annotation deletion requested (${cleanLine(result.approval_request_id)}).`;
     },
   },
 ];

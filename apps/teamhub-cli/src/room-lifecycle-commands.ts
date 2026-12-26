@@ -6,6 +6,14 @@ import type {
 import { assertPositionals, option } from "./command-input.js";
 import { pendingConfirmationOutputSchema } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
+import {
+  dryRunCommandOptions,
+  dryRunInputSchemaProperties,
+  isDryRunPlanResult,
+  parseDryRunFlags,
+  renderDryRunPlan,
+  withDryRunOutputSchema,
+} from "./dry-run-contract.js";
 import { operationHeaders, teamHubData } from "./http-client.js";
 import {
   conflictingFlags,
@@ -220,7 +228,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       "change room name",
     ],
     usage: [
-      "[<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]",
+      "[<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [--dry-run] [--expected-version <token>] [flags]",
     ],
     arguments: [
       "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
@@ -235,13 +243,16 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       "--description": {
         description: "New Room description (0-2000 characters).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --json',
+      'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json',
+      'teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomv1:0123456789abcdef --json',
       'teamhub room update --name "Sprint Planning" --json',
     ],
     notes: [
       "Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.",
+      "Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).",
     ],
     inputSchema: {
       type: "object",
@@ -250,13 +261,15 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         room_id: { type: "string", minLength: 1, maxLength: 128 },
         name: { type: "string", minLength: 1, maxLength: 120 },
         description: { type: "string", maxLength: 2000 },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: roomDetailOutputSchema,
+    outputSchema: withDryRunOutputSchema(roomDetailOutputSchema),
     async normalize(args) {
       const roomId = parseOptionalRoomSelector(args);
       const rawName = option(args, "--name");
       const rawDescription = option(args, "--description");
+      const dryRunFlags = parseDryRunFlags(args);
       if (rawName === undefined && rawDescription === undefined) {
         throw invalidInput(
           "Provide --name or --description to update the Room.",
@@ -295,6 +308,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
           ...(rawDescription !== undefined
             ? { description: rawDescription }
             : {}),
+          ...dryRunFlags,
         },
       };
     },
@@ -309,7 +323,11 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         }),
       );
     },
-    render: renderRoomDetail,
+    render(result) {
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, { command: ["room", "update"] })
+        : renderRoomDetail(result);
+    },
   },
   {
     command: ["room", "archive"],
@@ -324,7 +342,9 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     unavailableInTask: ROOM_LIFECYCLE_UNAVAILABLE_IN_TASK,
     discoveryTags: ["room", "archive", "close", "freeze", "hide"],
     discoveryAliases: ["archive room", "freeze room", "close group chat"],
-    usage: ["[<room-id>] [--room-id <room-id>] [flags]"],
+    usage: [
+      "[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]",
+    ],
     arguments: [
       "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
     ],
@@ -332,14 +352,17 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       "--room-id": {
         description: "Target Room ID (defaults to the current Room context).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      "teamhub room archive room_123 --json",
+      "teamhub room archive room_123 --dry-run --json",
+      "teamhub room archive room_123 --expected-version roomv1:0123456789abcdef --json",
       "teamhub room archive --json",
     ],
     notes: [
       "Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.",
       "Work Rooms, Threads, and active Direct Rooms cannot be archived directly.",
+      "Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).",
     ],
     inputSchema: {
       type: "object",
@@ -348,15 +371,18 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         room_id: { type: "string", minLength: 1, maxLength: 128 },
         archived: { const: true },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: roomDetailOutputSchema,
+    outputSchema: withDryRunOutputSchema(roomDetailOutputSchema),
     async normalize(args) {
       const roomId = parseOptionalRoomSelector(args);
+      const dryRunFlags = parseDryRunFlags(args);
       return {
         input: {
           ...(roomId !== undefined ? { room_id: roomId } : {}),
           archived: true,
+          ...dryRunFlags,
         },
       };
     },
@@ -371,7 +397,11 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         }),
       );
     },
-    render: renderRoomDetail,
+    render(result) {
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, { command: ["room", "archive"] })
+        : renderRoomDetail(result);
+    },
   },
   {
     command: ["room", "unarchive"],
@@ -386,7 +416,9 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     unavailableInTask: ROOM_LIFECYCLE_UNAVAILABLE_IN_TASK,
     discoveryTags: ["room", "unarchive", "restore", "reopen", "activate"],
     discoveryAliases: ["unarchive room", "restore room", "reopen room"],
-    usage: ["[<room-id>] [--room-id <room-id>] [flags]"],
+    usage: [
+      "[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]",
+    ],
     arguments: [
       "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
     ],
@@ -394,12 +426,17 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       "--room-id": {
         description: "Target Room ID (defaults to the current Room context).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      "teamhub room unarchive room_123 --json",
+      "teamhub room unarchive room_123 --dry-run --json",
+      "teamhub room unarchive room_123 --expected-version roomv1:0123456789abcdef --json",
       "teamhub room unarchive --json",
     ],
-    notes: ["Idempotent: restoring an active Room returns its current state."],
+    notes: [
+      "Idempotent: restoring an active Room returns its current state.",
+      "Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).",
+    ],
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -407,15 +444,18 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         room_id: { type: "string", minLength: 1, maxLength: 128 },
         archived: { const: false },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: roomDetailOutputSchema,
+    outputSchema: withDryRunOutputSchema(roomDetailOutputSchema),
     async normalize(args) {
       const roomId = parseOptionalRoomSelector(args);
+      const dryRunFlags = parseDryRunFlags(args);
       return {
         input: {
           ...(roomId !== undefined ? { room_id: roomId } : {}),
           archived: false,
+          ...dryRunFlags,
         },
       };
     },
@@ -430,7 +470,11 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         }),
       );
     },
-    render: renderRoomDetail,
+    render(result) {
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, { command: ["room", "unarchive"] })
+        : renderRoomDetail(result);
+    },
   },
   {
     command: ["room", "delete"],
@@ -445,7 +489,9 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
     unavailableInTask: ROOM_LIFECYCLE_UNAVAILABLE_IN_TASK,
     discoveryTags: ["room", "delete", "remove", "destroy", "irreversible"],
     discoveryAliases: ["delete room", "remove room", "destroy group chat"],
-    usage: ["<room-id> [--rationale <reason>] [flags]"],
+    usage: [
+      "<room-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]",
+    ],
     arguments: [
       "<room-id>  Explicit Room ID to permanently delete (never defaults to the current Room).",
     ],
@@ -454,13 +500,16 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         description:
           "Optional short reason shown on the Sponsor confirmation card (1-240 characters).",
       },
+      ...dryRunCommandOptions,
     },
     examples: [
-      'teamhub room delete room_old --rationale "Project completed and archived" --json',
+      "teamhub room delete room_old --dry-run --json",
+      'teamhub room delete room_old --rationale "Project completed and archived" --expected-version roomv1:0123456789abcdef --json',
     ],
     notes: [
       "Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.",
       "Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.",
+      "Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.",
     ],
     inputSchema: {
       type: "object",
@@ -469,12 +518,14 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         room_id: { type: "string", minLength: 1, maxLength: 128 },
         rationale: { type: "string", minLength: 1, maxLength: 240 },
+        ...dryRunInputSchemaProperties,
       },
     },
-    outputSchema: pendingConfirmationOutputSchema,
+    outputSchema: withDryRunOutputSchema(pendingConfirmationOutputSchema),
     async normalize(args) {
       assertPositionals(args, 1);
       const roomId = validateRoomId(args.positionals[0]!, "room_id");
+      const dryRunFlags = parseDryRunFlags(args);
       const rawRationale = option(args, "--rationale");
       let rationale: string | undefined;
       if (rawRationale !== undefined) {
@@ -492,6 +543,7 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           room_id: roomId,
           ...(rationale !== undefined ? { rationale } : {}),
+          ...dryRunFlags,
         },
       };
     },
@@ -507,7 +559,9 @@ export const roomLifecycleCommandDefinitions: readonly CommandDefinition[] = [
       );
     },
     render(result) {
-      return `Room deletion requested (${line(result.approval_request_id)}).`;
+      return isDryRunPlanResult(result)
+        ? renderDryRunPlan(result, { command: ["room", "delete"] })
+        : `Room deletion requested (${line(result.approval_request_id)}).`;
     },
   },
 ];

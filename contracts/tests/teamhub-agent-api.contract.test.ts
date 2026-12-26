@@ -367,4 +367,83 @@ describe("TeamHub Agent API contract", () => {
       routes.filter((route) => !route.startsWith("/api/agent/v1/")),
     ).toEqual([]);
   });
+
+  it("locks canonical AgentDryRunPlan and Wave 3 dry_run/expected_state_version contracts", async () => {
+    const dryRun = await readYaml<ComponentDocument>(
+      "components/agent-dry-run.yaml",
+    );
+    const dryRunSchemas = dryRun.components?.schemas ?? {};
+    expect(dryRunSchemas.AgentDryRunPlan).toMatchObject({
+      additionalProperties: false,
+      required: [
+        "dry_run",
+        "action",
+        "tier",
+        "requires_confirmation",
+        "affected_count",
+        "expected_state_version",
+        "risk_flags",
+        "frozen_diff",
+      ],
+      properties: {
+        dry_run: { type: "boolean", const: true },
+        tier: { $ref: "#/components/schemas/AgentDryRunTier" },
+        requires_confirmation: { type: "boolean" },
+        affected_count: { type: "integer", minimum: 0 },
+      },
+    });
+    expect(dryRunSchemas.AgentDryRunTier?.enum).toEqual(["B", "C"]);
+    expect(dryRunSchemas.AgentDryRunFrozenDiff).toMatchObject({
+      additionalProperties: false,
+      required: ["resource_type", "target_id", "summary", "changes"],
+    });
+
+    const targets: readonly [string, string, string][] = [
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomUpdateRequest",
+        "AgentRoomUpdateResponse",
+      ],
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomArchiveRequest",
+        "AgentRoomArchiveResponse",
+      ],
+      [
+        "components/agent-room-lifecycle.yaml",
+        "AgentRoomDeleteRequest",
+        "AgentRoomDeleteResponse",
+      ],
+      [
+        "components/agent-wiki-personal.yaml",
+        "AgentWikiAnnotationUpdateRequest",
+        "AgentWikiAnnotationUpdateResponse",
+      ],
+      [
+        "components/agent-wiki-personal.yaml",
+        "AgentWikiAnnotationDeleteRequest",
+        "AgentWikiAnnotationDeleteResponse",
+      ],
+      [
+        "components/agent-studio-alchemy-widgets.yaml",
+        "AgentWidgetDeleteRequest",
+        "AgentWidgetDeleteResponse",
+      ],
+    ];
+    for (const [file, reqName, respName] of targets) {
+      const doc = await readYaml<ComponentDocument>(file);
+      const schemas = doc.components?.schemas ?? {};
+      expect(schemas[reqName]?.properties, reqName).toMatchObject({
+        dry_run: { type: "boolean" },
+        expected_state_version: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+      });
+      expect(schemas[respName]?.oneOf, respName).toContainEqual({
+        $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan",
+      });
+    }
+  });
 });

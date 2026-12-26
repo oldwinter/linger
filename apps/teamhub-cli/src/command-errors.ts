@@ -1,4 +1,5 @@
 import type { CommandTarget } from "./command-definition.js";
+import { DRY_RUN_SUPPORTED_COMMANDS } from "./dry-run-contract.js";
 import {
   CliError,
   type ErrorCode,
@@ -291,6 +292,7 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
 export function classifyErrorRecovery(
   error: CliError,
   sanitizedNextCommand?: string,
+  command?: string,
 ): ErrorRecoveryGuidance {
   const httpStatus =
     typeof error.details.http_status === "number"
@@ -394,7 +396,11 @@ export function classifyErrorRecovery(
           ? "teamhub tracking-items list --json"
           : code === "task_finish_conflict"
             ? "teamhub task check --json"
-            : undefined;
+            : code === "version_conflict" &&
+                command !== undefined &&
+                DRY_RUN_SUPPORTED_COMMANDS.has(command)
+              ? sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`)
+              : undefined;
     const suggested = sanitizedNextCommand ?? staticCmd;
     return {
       next_action: "retry_with_operation_id",
@@ -598,6 +604,7 @@ export function formatCommandError(
   const recovery = classifyErrorRecovery(
     error,
     typeof details.next_command === "string" ? details.next_command : undefined,
+    context.command,
   );
   return {
     code: error.code,
@@ -714,7 +721,10 @@ export function renderCommandError(
     ),
     typeof error.details?.next_command === "string"
       ? `Next: ${singleLine(error.details.next_command)}`
-      : "",
+      : error.code === "version_conflict" &&
+          typeof error.suggested_command === "string"
+        ? `Next: ${singleLine(error.suggested_command)}`
+        : "",
   ]
     .filter(Boolean)
     .join("\n");
