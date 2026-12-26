@@ -37,10 +37,11 @@ func readDropFileChangeTag(_ *os.Root, _ string, info fs.FileInfo) dropFileChang
 	if !ok || st == nil {
 		return dropFileChangeTag{}
 	}
+	sec, nsec := st.Ctimespec.Unix()
 	return dropFileChangeTag{
 		valid: true,
-		sec:   int64(st.Ctimespec.Sec),
-		nsec:  int64(st.Ctimespec.Nsec),
+		sec:   sec,
+		nsec:  nsec,
 	}
 }
 
@@ -54,7 +55,8 @@ func canTrustDropStatCache(prev, curr fs.FileInfo, _, _ dropFileChangeTag) bool 
 	}
 	// On coarse 1-second filesystems (nsec == 0), re-hash until the file's
 	// change-time window has aged past the resolution boundary.
-	if st.Ctimespec.Nsec == 0 && st.Ctimespec.Sec > 0 && time.Since(time.Unix(int64(st.Ctimespec.Sec), 0)) < 2*time.Second {
+	sec, nsec := st.Ctimespec.Unix()
+	if nsec == 0 && sec > 0 && time.Since(time.Unix(sec, 0)) < 2*time.Second {
 		return false
 	}
 	return true

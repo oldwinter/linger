@@ -20,7 +20,11 @@ func dropFileNlink(_ *os.Root, _ string, info fs.FileInfo) (uint64, bool) {
 	if !ok || st == nil {
 		return 0, false
 	}
-	return uint64(st.Nlink), true
+	return statNlinkUint64(st.Nlink), true
+}
+
+func statNlinkUint64[T ~int16 | ~uint16 | ~uint32 | ~uint64](n T) uint64 {
+	return uint64(n)
 }
 
 func dropOpenedFileNlink(_ *os.File, info fs.FileInfo) (uint64, bool) {
