@@ -614,10 +614,10 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     }
 
     // Pool distribution across all 37 gated Linux jobs:
-    // - CI_LINUX_RUNNER: 19 (12 ci.yml + 2 evolution-ratchet
+    // - CI_LINUX_RUNNER: 18 (11 ci.yml + 2 evolution-ratchet
     //   + 1 agent-contract-review + 4 mobile-ci)
     // - CI_DOCKER_LINUX_RUNNER: 3 (2 ci.yml + 1 p0-agent-runtime-gate)
-    // - CI_HEAVY_LINUX_RUNNER: 13 (11 ci.yml heavy/OS/CPU-latency-sensitive
+    // - CI_HEAVY_LINUX_RUNNER: 14 (12 ci.yml heavy/OS/CPU-latency-sensitive
     //   + 2 agent-verification classify-and-quick & verify-full)
     // - CI_ANDROID_LINUX_RUNNER: 2 (2 mobile-ci Android SDK jobs)
     expect(checkedRunnerJobs).toBe(37);
@@ -689,6 +689,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       "repository-gate",
       "packages",
       "contracts",
+      "teamhub_static",
       "web-lint",
       "web-typecheck-doctor",
       "web-build",
@@ -714,7 +715,6 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       "teamhub_cli",
       "chrome_extension",
       "installer",
-      "teamhub_static",
       "teamhub_test",
       "relay",
       "companion_cloud",
@@ -749,7 +749,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       );
     }
 
-    // Exact 4-pool count across all 6 routed workflows: 19 + 3 + 13 + 2 = 37.
+    // Exact 4-pool count across all 6 routed workflows: 18 + 3 + 14 + 2 = 37.
     const counts: Record<(typeof RUNNER_VARS)[number], number> = {
       CI_LINUX_RUNNER: 0,
       CI_DOCKER_LINUX_RUNNER: 0,
@@ -765,9 +765,9 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       }
     }
     expect(counts).toEqual({
-      CI_LINUX_RUNNER: 19,
+      CI_LINUX_RUNNER: 18,
       CI_DOCKER_LINUX_RUNNER: 3,
-      CI_HEAVY_LINUX_RUNNER: 13,
+      CI_HEAVY_LINUX_RUNNER: 14,
       CI_ANDROID_LINUX_RUNNER: 2,
     });
 
