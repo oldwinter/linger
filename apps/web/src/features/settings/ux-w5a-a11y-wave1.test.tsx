@@ -396,7 +396,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
       const runtime = createTestTeamHubRuntime();
 
       function Harness() {
-        const { openDebugPanel, state } = useDeveloperMode();
+        const { debugPanelOpen, openDebugPanel, state } = useDeveloperMode();
         return (
           <>
             <button
@@ -407,7 +407,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
             >
               Open debug
             </button>
-            <DebugPanelDrawer />
+            {debugPanelOpen ? <DebugPanelDrawer /> : null}
           </>
         );
       }
@@ -429,6 +429,7 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
             </AirgapProvider>
           </TeamHubRuntimeProvider>
         </QueryClientProvider>,
+        { reactStrictMode: true },
       );
 
       const opener = screen.getByTestId("outside-opener");
@@ -475,6 +476,24 @@ describe("UX Wave 5A — Accessibility & Keyboard Wave 1", () => {
         window.dispatchEvent(preventedEscape);
       });
       expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      // A native modal consumes Escape via cancel, after keydown bubbles.
+      const foreground = document.createElement("dialog");
+      foreground.open = true;
+      foreground.dataset.modal = "true";
+      const action = document.createElement("button");
+      foreground.append(action);
+      document.body.append(foreground);
+      try {
+        action.focus();
+        expect(fireEvent.keyDown(action, { key: "Tab" })).toBe(true);
+        expect(action).toHaveFocus();
+        expect(fireEvent.keyDown(action, { key: "Escape" })).toBe(true);
+        expect(drawer).toBeInTheDocument();
+      } finally {
+        foreground.remove();
+      }
+      last.focus();
 
       // Unhandled Escape closes drawer and restores focus to opener via microtask
       fireEvent.keyDown(window, { key: "Escape" });
