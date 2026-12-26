@@ -13,24 +13,29 @@ import (
 )
 
 type persistedHandoffRun struct {
-	OperationID       string           `json:"operationId"`
-	SourceEventID     string           `json:"sourceEventId,omitempty"`
-	Status            HandoffRunStatus `json:"status"`
-	ChainID           string           `json:"chainId"`
-	HopCount          int              `json:"hopCount"`
-	VisitedNodeIDs    []string         `json:"visitedNodeIds,omitempty"`
-	ApprovalRequestID string           `json:"approvalRequestId,omitempty"`
-	ReasonCode        string           `json:"reasonCode,omitempty"`
-	Message           string           `json:"message,omitempty"`
-	RiskFlags         []string         `json:"riskFlags,omitempty"`
-	PromptRendered    string           `json:"promptRendered,omitempty"`
-	CreatedAt         time.Time        `json:"createdAt"`
-	UpdatedAt         time.Time        `json:"updatedAt"`
-	DispatchedAt      *time.Time       `json:"dispatchedAt,omitempty"`
-	CancelledAt       *time.Time       `json:"cancelledAt,omitempty"`
-	ClaimToken        string           `json:"claimToken,omitempty"`
-	ClaimOwner        string           `json:"claimOwner,omitempty"`
-	ClaimExpiresAt    *time.Time       `json:"claimExpiresAt,omitempty"`
+	OperationID        string           `json:"operationId"`
+	SourceEventID      string           `json:"sourceEventId,omitempty"`
+	Status             HandoffRunStatus `json:"status"`
+	ChainID            string           `json:"chainId"`
+	HopCount           int              `json:"hopCount"`
+	VisitedNodeIDs     []string         `json:"visitedNodeIds,omitempty"`
+	ApprovalRequestID  string           `json:"approvalRequestId,omitempty"`
+	ReasonCode         string           `json:"reasonCode,omitempty"`
+	Message            string           `json:"message,omitempty"`
+	RiskFlags          []string         `json:"riskFlags,omitempty"`
+	WireConfigRevision uint64           `json:"wireConfigRevision,omitempty"`
+	SnapshotSource     HandoffEndpoint  `json:"snapshotSource,omitempty"`
+	SnapshotTarget     HandoffEndpoint  `json:"snapshotTarget,omitempty"`
+	SnapshotTrigger    HandoffTrigger   `json:"snapshotTrigger,omitempty"`
+	SnapshotDigest     string           `json:"snapshotDigest,omitempty"`
+	PromptRendered     string           `json:"promptRendered,omitempty"`
+	CreatedAt          time.Time        `json:"createdAt"`
+	UpdatedAt          time.Time        `json:"updatedAt"`
+	DispatchedAt       *time.Time       `json:"dispatchedAt,omitempty"`
+	CancelledAt        *time.Time       `json:"cancelledAt,omitempty"`
+	ClaimToken         string           `json:"claimToken,omitempty"`
+	ClaimOwner         string           `json:"claimOwner,omitempty"`
+	ClaimExpiresAt     *time.Time       `json:"claimExpiresAt,omitempty"`
 }
 
 type persistedHandoffWire struct {
@@ -38,6 +43,7 @@ type persistedHandoffWire struct {
 	AccountID             string                `json:"accountId"`
 	HumanActorID          string                `json:"humanActorId"`
 	OperationID           string                `json:"operationId,omitempty"`
+	ConfigRevision        uint64                `json:"configRevision,omitempty"`
 	Source                HandoffEndpoint       `json:"source"`
 	Target                HandoffEndpoint       `json:"target"`
 	Trigger               HandoffTrigger        `json:"trigger"`

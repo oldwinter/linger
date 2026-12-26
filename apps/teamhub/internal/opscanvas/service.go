@@ -70,7 +70,7 @@ func New(cfg Config) *Service {
 		logger,
 		nowFn,
 	)
-	return &Service{
+	svc := &Service{
 		reader:    reader,
 		store:     store,
 		queue:     queue,
@@ -79,6 +79,8 @@ func New(cfg Config) *Service {
 		logger:    logger,
 		now:       nowFn,
 	}
+	handoff.SetVisibleNodesLoader(svc.loadVisibleNodes)
+	return svc
 }
 
 // SetWakeCallback registers or replaces the callback invoked when a queue-after
@@ -134,7 +136,9 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	wires, err := s.handoff.ListWiresForAccount(scope)
+	// BuildSnapshotWithWires filters wires against the already-loaded visible
+	// node map, so read account wires once without a second LoadRawState call.
+	wires, err := s.handoff.listWiresForAccountWithVisible(scope, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -175,15 +179,16 @@ func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID stri
 	return s.queue.Cancel(ctx, scope, ruleID)
 }
 
-// ListHandoffWires returns all live handoff wires owned by scope.AccountID in scope.TenantID.
-func (s *Service) ListHandoffWires(_ context.Context, scope Scope) ([]HandoffWire, error) {
-	if s == nil || s.handoff == nil {
+// ListHandoffWires returns all live handoff wires owned by scope.AccountID in
+// scope.TenantID whose source and target endpoints remain visible to scope.
+func (s *Service) ListHandoffWires(ctx context.Context, scope Scope) ([]HandoffWire, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
 		return nil, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return nil, err
 	}
-	return s.handoff.ListWiresForAccount(scope)
+	return s.handoff.ListWiresForAccountContext(ctx, scope)
 }
 
 // CreateHandoffWire validates endpoint visibility, DAG acyclicity across enabled
