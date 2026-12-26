@@ -18,7 +18,6 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -171,9 +170,14 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 	}
 
 	// Strictly mirror candidate linger-acp profile files into the ephemeral probe home.
-	// Any copy or symlink failure aborts verification immediately.
+	// Any copy, symlink, or unpinned dependency failure aborts verification immediately.
 	if err := mirrorManagedProfileForProbe(opts.ManagedProfileDir, probeProfileDir); err != nil {
 		return failResult(RollbackReasonStageFailed, "Could not stage managed extension configuration for verification.", "")
+	}
+	if strings.TrimSpace(opts.ManagedProfileDir) != "" {
+		if err := verifyManagedProfileDependenciesPinned(probeProfileDir); err != nil {
+			return failResult(RollbackReasonStageFailed, "Managed extension configuration contains an unpinned or invalid dependency reference.", "")
+		}
 	}
 
 	// Copy optional host credentials read-only so auth state matches runtime
@@ -221,13 +225,13 @@ func ProbeProfileStdoutPurity(ctx context.Context, opts ProbeOptions) ProbeResul
 		return failResult(RollbackReasonStageFailed, "Could not write verification configuration.", "")
 	}
 
-	probeEnvMap := native.SanitizeDSHEnvironment(opts.HostEnv)
-	for k := range probeEnvMap {
-		if strings.EqualFold(k, "DSH_HOME") {
-			delete(probeEnvMap, k)
-		}
+	probeEnvMap, envErr := BuildExtensionSubprocessEnv(opts.HostEnv, ExtensionSubprocessEnvOptions{
+		DSHHome:          probeHome,
+		IsolatedHomeRoot: filepath.Join(tmpDir, "isolated-home"),
+	})
+	if envErr != nil {
+		return failResult(RollbackReasonStageFailed, "Could not prepare isolated environment for extension verification.", "")
 	}
-	probeEnvMap["DSH_HOME"] = probeHome
 
 	envSlice := make([]string, 0, len(probeEnvMap))
 	for k, v := range probeEnvMap {

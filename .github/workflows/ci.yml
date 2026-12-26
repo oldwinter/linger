@@ -115,6 +115,90 @@ jobs:
         run: bash scripts/ci/check-workflows.sh
       - run: make check-repository-gate BASE="$BASE"
 
+  formal_check:
+    name: check (formal)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - id: formal-tlc-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/linger-formal-verification
+          key: formal-tlc-${{ runner.os }}-${{ hashFiles('scripts/formal/formal-gate.manifest.json') }}
+          restore-keys: formal-tlc-${{ runner.os }}-
+      - name: Run formal verification gate (TLC + TLA-ts)
+        env:
+          FORMAL_GATE_REPORT: ${{ runner.temp }}/formal-gate-report.json
+        run: |
+          set -euo pipefail
+          pnpm formal:check
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.formal-tlc-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/linger-formal-verification
+          key: ${{ steps.formal-tlc-cache.outputs.cache-primary-key }}
+
+  evaluator_guard:
+    name: check (evaluator-guard)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          install: false
+          go: false
+      - name: Enforce protected evaluator path tamper guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          EVENT_PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels) || '[]' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            pr_labels="$EVENT_PR_LABELS"
+            if [ -n "$PR_NUMBER" ] && [ -n "$GH_TOKEN" ]; then
+              live_pr="$(curl -fsSL \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" 2>/dev/null || true)"
+              parsed_labels=""
+              if [ -n "$live_pr" ]; then
+                parsed_labels="$(node -e 'const d = JSON.parse(process.argv[1]); if (!Array.isArray(d?.labels)) process.exit(1); process.stdout.write(JSON.stringify(d.labels));' "$live_pr" 2>/dev/null || true)"
+              fi
+              if [ -n "$parsed_labels" ]; then
+                pr_labels="$parsed_labels"
+              else
+                echo "::warning::Could not refresh live PR labels from GitHub API; falling back to webhook event labels."
+              fi
+            fi
+            node evolution/evaluator-guard.mjs \
+              --base "$BASE" \
+              --head HEAD \
+              --approved-label "$pr_labels"
+          else
+            # Protected PR edits are enforced on pull_request before merge;
+            # on push/merge_group/workflow_dispatch, verify policy and CLI load cleanly.
+            node evolution/evaluator-guard.mjs --base HEAD --head HEAD
+          fi
+
   web-lint:
     name: web lint
     needs: changes
@@ -1039,9 +1123,9 @@ jobs:
           create table teamhub_test_sentinel(run_token text primary key);
           insert into teamhub_test_sentinel(run_token) values (:'run_token');
           SQL
-      - name: Apply every migration to an empty database
+      - name: Apply every migration to an empty database and run v0.9.0 upgrade/rollback rehearsal
         working-directory: apps/teamhub
-        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^TestFreshPostgresMigration$'
+        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^(TestFreshPostgresMigration|TestStableV090UpgradeAndRollbackRehearsal)$'
 
   # The daemon ships on Windows, and its Windows-only files build and run only
   # there. The same paths as check (computer-go) select it.
@@ -1282,6 +1366,7 @@ jobs:
   prune-caches:
     needs:
       - repository-gate
+      - formal_check
       - web-lint
       - web-typecheck-doctor
       - packages
@@ -1338,6 +1423,7 @@ jobs:
             --keep-latest pnpm-verified-Linux- \
             --keep-latest pnpm-verified-Windows- \
             --keep-latest teamhub-tools-Linux- \
+            --keep-latest formal-tlc-Linux- \
             --keep-latest native-runtimes-Linux- \
             --keep-latest toolcache-node-Linux-X64- \
             --keep-latest toolcache-node-Windows-X64- \

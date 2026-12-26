@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const (
@@ -14,12 +17,15 @@ const (
 	DefaultTailscaleProbeTimeout = 3000 * time.Millisecond
 )
 
-// RoutePreference controls 3-tier transport selection order.
+// RoutePreference controls multi-tier transport selection order.
 const (
-	RouteAuto      = "auto"
-	RouteLAN       = "lan"
-	RouteTailscale = "tailscale"
-	RouteRelay     = "relay"
+	RouteAuto           = "auto"
+	RouteLAN            = "lan"
+	RouteTailscale      = "tailscale"
+	RouteVPN            = "vpn"
+	RouteVirtualLANOnly = "virtual_lan_only"
+	RouteSkipVirtualLAN = "skip_virtual_lan"
+	RouteRelay          = "relay"
 )
 
 // EndpointTarget describes one candidate transport endpoint for a host.
@@ -90,13 +96,40 @@ func ResolveReachableEndpoint(
 	return ReachableResult{}, errors.New("discovery: no candidate endpoints provided")
 }
 
-// ResolveThreeTierEndpoint probes endpoints in 3-tier order (LAN direct ->
-// Tailscale -> E2EE Relay), respecting preferredRoute when pinned to a single
-// tier ("lan", "tailscale", or "relay").
+// ResolveThreeTierEndpoint probes endpoints in multi-tier order while
+// honoring all route preferences ("auto", "lan", "tailscale", "vpn",
+// "virtual_lan_only", "skip_virtual_lan", and "relay").
 func ResolveThreeTierEndpoint(
 	ctx context.Context,
 	lan *EndpointTarget,
 	tailscale *EndpointTarget,
+	relay *EndpointTarget,
+	preferredRoute string,
+	probe ProbeFunc,
+	lanTimeout time.Duration,
+	tailscaleTimeout time.Duration,
+) (ReachableResult, error) {
+	return ResolveFourTierEndpoint(
+		ctx,
+		lan,
+		tailscale,
+		nil,
+		relay,
+		preferredRoute,
+		probe,
+		lanTimeout,
+		tailscaleTimeout,
+	)
+}
+
+// ResolveFourTierEndpoint probes endpoints in 4-tier order (LAN direct ->
+// Tailscale -> Virtual LAN VPN -> E2EE Relay), respecting preferredRoute
+// semantics identically to relaytransport.Transport.
+func ResolveFourTierEndpoint(
+	ctx context.Context,
+	lan *EndpointTarget,
+	tailscale *EndpointTarget,
+	vpn []*EndpointTarget,
 	relay *EndpointTarget,
 	preferredRoute string,
 	probe ProbeFunc,
@@ -113,20 +146,67 @@ func ResolveThreeTierEndpoint(
 		tailscaleTimeout = DefaultTailscaleProbeTimeout
 	}
 
-	var plan []probeAttempt
-	switch preferredRoute {
-	case RouteLAN:
-		plan = []probeAttempt{{name: "lan", target: lan, timeout: 0}}
-	case RouteTailscale:
-		plan = []probeAttempt{{name: "tailscale", target: tailscale, timeout: 0}}
-	case RouteRelay:
-		plan = []probeAttempt{{name: "relay", target: relay, timeout: 0}}
-	default:
-		plan = []probeAttempt{
-			{name: "lan", target: lan, timeout: lanTimeout},
-			{name: "tailscale", target: tailscale, timeout: tailscaleTimeout},
-			{name: "relay", target: relay, timeout: 0},
+	var (
+		lanTargets       []*EndpointTarget
+		tailscaleTargets []*EndpointTarget
+		vpnTargets       []*EndpointTarget
+	)
+	if lan != nil && strings.TrimSpace(lan.URL) != "" {
+		switch {
+		case strings.EqualFold(strings.TrimSpace(lan.Via), RouteVPN):
+			vpnTargets = append(vpnTargets, lan)
+		case isTailscaleHostURL(lan.URL):
+			tailscaleTargets = append(tailscaleTargets, lan)
+		default:
+			lanTargets = append(lanTargets, lan)
 		}
+	}
+	if tailscale != nil && strings.TrimSpace(tailscale.URL) != "" {
+		if strings.EqualFold(strings.TrimSpace(tailscale.Via), RouteVPN) {
+			vpnTargets = append(vpnTargets, tailscale)
+		} else {
+			tailscaleTargets = append(tailscaleTargets, tailscale)
+		}
+	}
+	for _, entry := range vpn {
+		if entry == nil || strings.TrimSpace(entry.URL) == "" {
+			continue
+		}
+		if isTailscaleHostURL(entry.URL) {
+			tailscaleTargets = append(tailscaleTargets, entry)
+		} else {
+			vpnTargets = append(vpnTargets, entry)
+		}
+	}
+
+	appendTier := func(plan []probeAttempt, name string, targets []*EndpointTarget, timeout time.Duration) []probeAttempt {
+		for _, target := range targets {
+			plan = append(plan, probeAttempt{name: name, target: target, timeout: timeout})
+		}
+		return plan
+	}
+
+	var plan []probeAttempt
+	switch relaytransport.NormalizePreferredRoute(preferredRoute) {
+	case RouteLAN:
+		plan = appendTier(plan, "lan", lanTargets, lanTimeout)
+	case RouteTailscale:
+		plan = appendTier(plan, "tailscale", tailscaleTargets, tailscaleTimeout)
+	case RouteVPN:
+		plan = appendTier(plan, "vpn", vpnTargets, tailscaleTimeout)
+	case RouteVirtualLANOnly:
+		plan = appendTier(plan, "tailscale", tailscaleTargets, tailscaleTimeout)
+		plan = appendTier(plan, "vpn", vpnTargets, tailscaleTimeout)
+	case RouteSkipVirtualLAN:
+		plan = appendTier(plan, "lan", lanTargets, lanTimeout)
+		plan = append(plan, probeAttempt{name: "relay", target: relay, timeout: 0})
+	case RouteRelay:
+		plan = append(plan, probeAttempt{name: "relay", target: relay, timeout: 0})
+	default:
+		plan = appendTier(plan, "lan", lanTargets, lanTimeout)
+		plan = appendTier(plan, "tailscale", tailscaleTargets, tailscaleTimeout)
+		plan = appendTier(plan, "vpn", vpnTargets, tailscaleTimeout)
+		plan = append(plan, probeAttempt{name: "relay", target: relay, timeout: 0})
 	}
 
 	var errs []error

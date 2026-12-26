@@ -75,6 +75,11 @@ const LazyHerdrCoreComputerDialog = lazy(() =>
     default: module.HerdrCoreComputerDialog,
   })),
 );
+const LazyRearviewLedgerCard = lazy(() =>
+  import("@/features/rearview-lingerx/rearview-card").then((module) => ({
+    default: module.RearviewLedgerCard,
+  })),
+);
 
 function computersPath(tenantId: string) {
   return `/t/${tenantId}/settings/computers`;
@@ -725,6 +730,10 @@ function EverydayPrivacyStoragePage({
             </SettingRow>
           </SettingsCard>
         </SettingsSection>
+
+        <Suspense fallback={<Skeleton className="h-44 w-full rounded-2xl" />}>
+          <LazyRearviewLedgerCard tenantId={tenantId} />
+        </Suspense>
 
         <Suspense fallback={<Skeleton className="h-48 w-full rounded-xl" />}>
           <StorageManagerTab tenantId={tenantId} />

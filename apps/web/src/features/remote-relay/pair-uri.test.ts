@@ -104,10 +104,22 @@ describe("parsePairUri", () => {
   it("classifies Tailscale CGNAT and .ts.net endpoints accurately", () => {
     expect(isTailscaleHostUrl("ws://100.64.0.1:7787")).toBe(true);
     expect(isTailscaleHostUrl("ws://100.127.255.254:7787")).toBe(true);
+    expect(isTailscaleHostUrl("ws://[fd7a:115c:a1e0::1]:7787")).toBe(true);
     expect(isTailscaleHostUrl("wss://studio.tailnet.ts.net")).toBe(true);
+    expect(isTailscaleHostUrl("wss://mac.tail123.ts.net.")).toBe(true);
+    expect(isTailscaleHostUrl("wss://evil.ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://.ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://a..ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://mac.tail123.ts.net..")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.064.0.1:7787")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.0100.0.1:7787")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.64.00.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://100.63.0.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://100.128.0.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://192.168.1.20:7787")).toBe(false);
+    expect(
+      isTailscaleHostUrl("ws://192.168.1.20:7787/mac.tail123.ts.net"),
+    ).toBe(false);
   });
 
   it("rejects malformed, unsafe, or incomplete pairing URIs with structured codes", () => {
@@ -182,5 +194,58 @@ describe("parsePairUri", () => {
       expect(caught, input).toBeInstanceOf(PairUriError);
       expect((caught as PairUriError).code, input).toBe(expectedCode);
     }
+  });
+
+  it("parses optional vpn endpoints, routes Tailscale URLs out of vpn, and stays backward-compatible with legacy URIs", () => {
+    const uriWithVpn = formatPairUri({
+      name: "Studio Mac",
+      hostKey: SAMPLE_HOST_KEY,
+      invite: "invite_vpn_1",
+      lan: ["ws://192.168.1.20:39081"],
+      vpn: [
+        "ws://10.126.126.2:39081/",
+        "ws://100.88.1.2:39081",
+        "ws://10.200.0.2:39081",
+      ],
+      relays: [
+        { id: "r1", url: "wss://relay.lingerx.example", label: "Cloud" },
+      ],
+    });
+    const parsedWithVpn = parsePairUri(uriWithVpn);
+    expect(parsedWithVpn.lan).toEqual(["ws://192.168.1.20:39081"]);
+    expect(parsedWithVpn.tailscale).toEqual(["ws://100.88.1.2:39081"]);
+    expect(parsedWithVpn.vpn).toEqual([
+      "ws://10.126.126.2:39081",
+      "ws://10.200.0.2:39081",
+    ]);
+
+    const vpnOnly = parsePairUri(
+      formatPairUri({
+        name: "EasyTier Host",
+        hostKey: SAMPLE_HOST_KEY,
+        invite: "invite_vpn_only",
+        vpn: ["ws://10.126.126.9:39081"],
+      }),
+    );
+    expect(vpnOnly.lan).toEqual([]);
+    expect(vpnOnly.relays).toEqual([]);
+    expect(vpnOnly.vpn).toEqual(["ws://10.126.126.9:39081"]);
+
+    // Legacy URI with no vpn field parses with empty vpn[] and formatPairUri omits vpn when empty.
+    const legacyNoVpnUri = formatPairUri({
+      name: "Legacy Host",
+      hostKey: SAMPLE_HOST_KEY,
+      invite: "invite_legacy",
+      lan: ["ws://192.168.1.20:39081"],
+    });
+    const parsedLegacy = parsePairUri(legacyNoVpnUri);
+    expect(parsedLegacy.vpn).toEqual([]);
+    const rawPayload = JSON.parse(
+      Buffer.from(
+        new URL(legacyNoVpnUri).searchParams.get("d")!,
+        "base64url",
+      ).toString("utf8"),
+    ) as Record<string, unknown>;
+    expect("vpn" in rawPayload).toBe(false);
   });
 });

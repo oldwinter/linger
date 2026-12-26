@@ -326,6 +326,7 @@ type desktopBridge struct {
 	onModuleSet              func(module string, enabled bool) error
 	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
+	onPrepareShutdown        func(stopManagedServices bool)
 	statusSource             desktopStatusSource
 	shutdown                 func(reason string)
 	shutdownOnce             sync.Once
@@ -869,14 +870,24 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		if line.Reason != "" {
 			b.preparedShutdownReason = line.Reason
 		}
+		cb := b.onPrepareShutdown
+		stopManagedServices := line.StopManagedServices
 		b.mu.Unlock()
+		if cb != nil && stopManagedServices {
+			cb(true)
+		}
 		return false
 	case "shutdown":
 		reason := line.Reason
 		if reason == "" {
 			reason = b.preparedShutdownReason
 		}
+		cb := b.onPrepareShutdown
+		stopManagedServices := line.StopManagedServices
 		b.mu.Unlock()
+		if cb != nil {
+			cb(stopManagedServices)
+		}
 		slog.Info("desktop_bridge.shutdown_requested", "reason", reason)
 		b.requestShutdown(reason)
 		return false

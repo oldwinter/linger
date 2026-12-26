@@ -5,7 +5,7 @@ import {
 } from "node:http";
 import path from "node:path";
 
-import { requestBodyText } from "@linger/service-kit";
+import { requestBodyText, requestUrlText } from "@linger/service-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
@@ -1629,6 +1629,90 @@ async function createReliabilityFixture(
 }
 
 describe("PocketHandoffModule reliability and timeout cascade fixes", () => {
+  it("uses the fresh inbox at the lock deadline even if Herdr is still sampling", async () => {
+    vi.useFakeTimers();
+    let slow = false;
+    const dispatch = vi.fn();
+    const f = await createReliabilityFixture({
+      minRefreshGapMs: 60_000,
+      lockRefreshTimeoutMs: 100,
+      readHerdrActivity: async () => {
+        if (slow) await new Promise((resolve) => setTimeout(resolve, 500));
+        return { available: true, workingCount: slow ? 2 : 0, blockedCount: 0 };
+      },
+      fetcher: async (input) => {
+        const url = requestUrlText(input);
+        if (url.endsWith("/inbox/needs-you"))
+          return jsonResponse({ decisions: [makePendingDecision()] });
+        if (url.endsWith("/handoff-state")) dispatch();
+        return jsonResponse({});
+      },
+    });
+    try {
+      await f.module.refreshNow();
+      slow = true;
+      f.screenLock.emit("lock-screen");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(dispatch).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(f.module.snapshot().herdrWorkingCount).toBe(0);
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it.each(["fetch", "body"])(
+    "releases a stalled background-task %s and allows another refresh",
+    async (stage) => {
+      vi.useFakeTimers();
+      let stall = false;
+      const f = await createReliabilityFixture({
+        inboxTimeoutMs: 100,
+        config: {
+          powerAwake: {
+            mode: "prevent-app-suspension",
+            pauseOnLowBattery: true,
+          },
+        },
+        fetcher: async (input) => {
+          const url = requestUrlText(input);
+          if (url.endsWith("/room-activity"))
+            return jsonResponse({
+              running_tasks: [
+                { task_id: "t", origin_room_id: "room", status: "running" },
+              ],
+            });
+          if (!url.endsWith("/background-tasks")) return jsonResponse({});
+          if (!stall)
+            return jsonResponse({ items: [{ id: "t", status: "running" }] });
+          if (stage === "fetch") return new Promise<Response>(() => {});
+          const response = jsonResponse({});
+          response.json = () => new Promise(() => {});
+          return response;
+        },
+      });
+      try {
+        await f.module.refreshNow();
+        const initial = f.module.powerAwakeActivity().remoteObservedAtMs;
+        expect(initial).toBeDefined();
+        stall = true;
+        const settled = vi.fn();
+        void f.module.refreshNow().then(settled);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(settled).toHaveBeenCalledOnce();
+        expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBe(initial);
+        stall = false;
+        await f.module.refreshNow();
+        expect(f.module.powerAwakeActivity().remoteObservedAtMs).toBe(
+          Date.now(),
+        );
+      } finally {
+        await f.host.stop("quit");
+      }
+    },
+  );
+
   it("real loopback HTTP: slow auxiliary endpoints never cascade TimeoutError onto fast core inbox and room-activity", async () => {
     const server = await startLoopbackServer((req, res) => {
       const url = req.url ?? "";

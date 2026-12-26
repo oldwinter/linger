@@ -285,6 +285,17 @@ func (s *ViewStore) deleteValidatedSharedTaskLinksLocked(
 			if _, lErr := os.Lstat(cand.row.targetPath); !errors.Is(lErr, os.ErrNotExist) {
 				continue
 			}
+			// A target can be temporarily offline. Forgetting a still-managed
+			// link would make it look like a user-owned conflict on resume.
+			info, linkErr := os.Lstat(cand.row.linkPath)
+			if linkErr == nil && directoryLink(info) {
+				target, readErr := os.Readlink(cand.row.linkPath)
+				if readErr != nil || filepath.Clean(target) == filepath.Clean(cand.row.targetPath) {
+					continue
+				}
+			} else if linkErr != nil && !errors.Is(linkErr, os.ErrNotExist) {
+				continue
+			}
 		case deleteReasonLinkMissing:
 			if _, lErr := os.Lstat(cand.row.linkPath); !errors.Is(lErr, os.ErrNotExist) {
 				continue

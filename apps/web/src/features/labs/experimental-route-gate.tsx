@@ -67,6 +67,7 @@ export function ExperimentalRouteGate({
   const labs = useExperimentalFeaturesControl();
   const definition = getExperimentalFeatureDefinition(featureId);
   const enabled = labs.isRawEnabled(featureId);
+  const showSimpleNotice = labs.isSimpleMode && featureId !== "live-studio";
   const featureName = t(FEATURE_TITLE_MESSAGES[featureId]);
 
   const LazyTarget = useMemo(
@@ -119,7 +120,7 @@ export function ExperimentalRouteGate({
             <p className="text-sm leading-6 text-muted-foreground">
               {t(m.routeGateDescription)}
             </p>
-            {labs.isSimpleMode ? (
+            {showSimpleNotice ? (
               <p className="mt-2 rounded-lg border border-border/70 bg-muted/50 px-3 py-2 text-xs leading-5 text-muted-foreground">
                 {t(m.routeGateSimpleModeHint)}
               </p>
@@ -166,7 +167,7 @@ export function ExperimentalRouteGate({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {labs.isSimpleMode ? (
+      {showSimpleNotice ? (
         <div
           className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-muted/45 px-4 py-2 text-xs text-muted-foreground"
           data-testid="experimental-route-simple-banner"

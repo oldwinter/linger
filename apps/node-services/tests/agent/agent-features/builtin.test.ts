@@ -1,6 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createAgentMemoryServices } from "../../../src/agent/agent-features/agent-memory/index.js";
+import { RearviewLedger } from "../../../src/agent/agent-features/rearview-lingerx/ledger.js";
 import { createUserMemoryTracker } from "../../../src/agent/agent-features/user-memory/index.js";
 import { createBuiltinAgentFeatures } from "../../../src/agent/agent-features/builtin.js";
 import { AGENT_FEATURE_MODULES } from "../../../src/agent/agent-features/catalog.generated.js";
@@ -60,60 +65,91 @@ const flashbackClient = () => ({
   record: vi.fn(async () => undefined),
 });
 
-const fullServices = () => ({
-  logger: logger(),
-  runWakes: registrar(),
-  flashback: {
-    client: flashbackClient(),
-    settings: {
-      claimWaitMs: 0,
-      followUpMinScore: 0.6,
-      followUpWindowMs: 60_000,
-    },
-  },
-  proactive: {
-    client: {
-      window: vi.fn(async () => undefined),
-      finish: vi.fn(async () => true),
-      queueWake: vi.fn(async () => undefined),
-    },
-  },
-  taskProgress: {
-    client: {
-      read: vi.fn(async () => ({ live_foreground: false, tasks: [] })),
-    },
-  },
-  roomReplyGuard: {
-    readReplyStatus: vi.fn(async () => ({ replied: true })),
-  },
-  agentMemory: {
-    agentMemory: {
-      recordRun: vi.fn(async () => undefined),
-      wake: vi.fn(async () => undefined),
-    },
-    agentMemoryProjection: {
-      prepare: vi.fn(async () => ({ summary: "memory summary" })),
-    },
-  },
-  contextRestart: {},
-  resolveUserMemory: vi.fn(async () => ({ version: 3, markdown: "# Memory" })),
-  userMemories: createUserMemoryTracker(),
-  replyRhythm: {
-    settings: {
-      activationRate: 1,
-      enabled: true,
-      maxMessageCount: 4,
-      minMessageCount: 2,
-      version: "v1",
-    },
-  },
-  soulGrowth: {
-    registerAgent: vi.fn(),
-    refreshCache: vi.fn(async () => ({ enabled: true, traits: [] })),
-    getCachedInjectionTraits: vi.fn(() => ({ enabled: true, traits: [] })),
-    recordDirectUserMessage: vi.fn(async () => undefined),
-  },
+const createdRearviewFixtures: Array<{
+  readonly dir: string;
+  readonly ledger: RearviewLedger;
+}> = [];
+
+afterEach(async () => {
+  while (createdRearviewFixtures.length > 0) {
+    const fixture = createdRearviewFixtures.pop()!;
+    await fixture.ledger.close();
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
 });
+
+const fullServices = () => {
+  const rearviewDir = mkdtempSync(
+    path.join(os.tmpdir(), "linger-builtin-rearview-"),
+  );
+  const rearviewLedger = new RearviewLedger({
+    directory: rearviewDir,
+    disableStaleTimer: true,
+    flushDelayMs: 0,
+  });
+  createdRearviewFixtures.push({ dir: rearviewDir, ledger: rearviewLedger });
+
+  return {
+    logger: logger(),
+    runWakes: registrar(),
+    flashback: {
+      client: flashbackClient(),
+      settings: {
+        claimWaitMs: 0,
+        followUpMinScore: 0.6,
+        followUpWindowMs: 60_000,
+      },
+    },
+    proactive: {
+      client: {
+        window: vi.fn(async () => undefined),
+        finish: vi.fn(async () => true),
+        queueWake: vi.fn(async () => undefined),
+      },
+    },
+    taskProgress: {
+      client: {
+        read: vi.fn(async () => ({ live_foreground: false, tasks: [] })),
+      },
+    },
+    roomReplyGuard: {
+      readReplyStatus: vi.fn(async () => ({ replied: true })),
+    },
+    agentMemory: {
+      agentMemory: {
+        recordRun: vi.fn(async () => undefined),
+        wake: vi.fn(async () => undefined),
+      },
+      agentMemoryProjection: {
+        prepare: vi.fn(async () => ({ summary: "memory summary" })),
+      },
+    },
+    contextRestart: {},
+    resolveUserMemory: vi.fn(async () => ({
+      version: 3,
+      markdown: "# Memory",
+    })),
+    userMemories: createUserMemoryTracker(),
+    replyRhythm: {
+      settings: {
+        activationRate: 1,
+        enabled: true,
+        maxMessageCount: 4,
+        minMessageCount: 2,
+        version: "v1",
+      },
+    },
+    soulGrowth: {
+      registerAgent: vi.fn(),
+      refreshCache: vi.fn(async () => ({ enabled: true, traits: [] })),
+      getCachedInjectionTraits: vi.fn(() => ({ enabled: true, traits: [] })),
+      recordDirectUserMessage: vi.fn(async () => undefined),
+    },
+    rearview: {
+      ledger: rearviewLedger,
+    },
+  };
+};
 
 const boundContext = (
   overrides: Parameters<typeof makeTestFeatureContext>[0] = {},

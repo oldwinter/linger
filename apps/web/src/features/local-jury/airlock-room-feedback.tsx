@@ -4,7 +4,7 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -13,7 +13,9 @@ import { showToast } from "@/components/ui/toast-store";
 import {
   createPrivacyRouterClient,
   ENTITY_CATEGORIES,
+  normalizeAirlockDecisionReceipt,
   type AirlockAuditEvent,
+  type AirlockDecisionReceipt,
   type DecisionChoice,
   type PendingAirlockDecision,
   type PrivacyRouterClient,
@@ -24,7 +26,15 @@ import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  canOfferDecisionAutoResume,
+  filterAirlockDecisionsForRoom,
+  resolveVerifiedOriginRoomId,
+  type AirlockAutoResumeResult,
+  type AirlockManualContinueNotice,
+} from "./airlock-decision-scope";
 import { localJuryMessages as m } from "./local-jury.messages";
+import { privacyShieldIsolationMessages as iso } from "./privacy-shield-isolation.messages";
 import type { PrivacyChannelStatus } from "./privacy-channel";
 import type { AirlockRedactionPreview } from "./redaction-preview";
 import { useVolatileAirlockRunReceipt } from "./volatile-airlock-store";
@@ -372,26 +382,38 @@ export function ComposerHighRiskSendGuard({
 /**
  * Inline Room confirmation card rendered right above the composer whenever the
  * local Airlock pauses or blocks a high-risk outbound request during a Run
- * (for example, when an Agent reads a private key from a local file).
+ * belonging strictly to the currently viewed Room.
  */
 export function RoomAirlockDecisionBanner({
   client: clientOverride,
   computerId,
+  currentRoomId,
   decisions,
   onAutoResume,
+  onManualContinueRequired,
   tenantId,
 }: {
   readonly tenantId: string;
   readonly computerId: string;
+  readonly currentRoomId?: string;
   readonly decisions: readonly PendingAirlockDecision[];
   readonly onAutoResume?: (
     decision: PendingAirlockDecision,
-  ) => Promise<void> | void;
+    receipt: AirlockDecisionReceipt,
+  ) => Promise<AirlockAutoResumeResult | void> | AirlockAutoResumeResult | void;
+  readonly onManualContinueRequired?: (
+    notice: AirlockManualContinueNotice,
+  ) => void;
   readonly client?: PrivacyRouterClient;
 }) {
   const t = useT();
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const submittingIdsRef = useRef<Set<string>>(new Set());
+  const latestRoomIdRef = useRef(currentRoomId?.trim() ?? "");
+
+  useEffect(() => {
+    latestRoomIdRef.current = currentRoomId?.trim() ?? "";
+  }, [currentRoomId]);
 
   const client = useMemo(
     () =>
@@ -408,11 +430,12 @@ export function RoomAirlockDecisionBanner({
     computerId,
   );
 
-  const safeDecisions: readonly PendingAirlockDecision[] = Array.isArray(
-    decisions,
-  )
-    ? decisions
-    : [];
+  const safeDecisions: readonly PendingAirlockDecision[] =
+    currentRoomId !== undefined
+      ? filterAirlockDecisionsForRoom(decisions, currentRoomId)
+      : Array.isArray(decisions)
+        ? decisions.filter(Boolean)
+        : [];
 
   if (safeDecisions.length === 0) return null;
 
@@ -424,23 +447,77 @@ export function RoomAirlockDecisionBanner({
     if (submittingIdsRef.current.has(decisionId)) return;
     submittingIdsRef.current.add(decisionId);
     setSubmittingId(decisionId);
+    const initiatedRoomId = latestRoomIdRef.current;
     try {
-      await submitDecision.mutateAsync({
+      const rawReceipt = await submitDecision.mutateAsync({
+        decisionId,
+        choice,
+      });
+      const receipt = normalizeAirlockDecisionReceipt(rawReceipt, {
         decisionId,
         choice,
       });
       if (choice === "pseudonymize_and_send") {
-        if (decision.in_flight) {
+        if (
+          receipt.in_flight ||
+          (decision.in_flight &&
+            receipt.auto_resume_reason === "in_flight_resumed_directly")
+        ) {
           showToast({
             message: t(m.shieldInlineDecisionResumedToast),
             tone: "success",
           });
         } else {
-          showToast({
-            message: t(m.shieldInlineDecisionAutoResumeToast),
-            tone: "success",
-          });
-          await onAutoResume?.(decision);
+          const roomStillMatches =
+            initiatedRoomId.length > 0 &&
+            latestRoomIdRef.current === initiatedRoomId &&
+            receipt.room_id === initiatedRoomId;
+          const sessionMatches =
+            Boolean(receipt.session_id) &&
+            (!decision.session_id ||
+              receipt.session_id === decision.session_id);
+          const canInvokeAutoResume =
+            receipt.auto_resume_allowed &&
+            receipt.origin_verified &&
+            roomStillMatches &&
+            Boolean(receipt.run_id) &&
+            sessionMatches &&
+            typeof onAutoResume === "function";
+
+          if (canInvokeAutoResume) {
+            const outcome = await onAutoResume(decision, receipt);
+            if (outcome?.resumed === true) {
+              showToast({
+                message: t(m.shieldInlineDecisionAutoResumeToast),
+                tone: "success",
+              });
+            } else {
+              showToast({
+                message: t(iso.manualContinueToast),
+                tone: "neutral",
+              });
+              onManualContinueRequired?.({
+                decisionId,
+                originRoomId:
+                  outcome?.originRoomId ??
+                  resolveVerifiedOriginRoomId(decision, receipt),
+                reason: "redeliver_not_confirmed",
+              });
+            }
+          } else {
+            showToast({
+              message: t(iso.manualContinueToast),
+              tone: "neutral",
+            });
+            onManualContinueRequired?.({
+              decisionId,
+              originRoomId: resolveVerifiedOriginRoomId(decision, receipt),
+              reason:
+                initiatedRoomId && latestRoomIdRef.current !== initiatedRoomId
+                  ? "room_switched"
+                  : receipt.auto_resume_reason,
+            });
+          }
         }
       } else if (choice === "fallback_local") {
         showToast({
@@ -475,6 +552,10 @@ export function RoomAirlockDecisionBanner({
     >
       {safeDecisions.map((decision) => {
         const isInFlight = Boolean(decision.in_flight);
+        const offersAutoResume = canOfferDecisionAutoResume(
+          decision,
+          currentRoomId,
+        );
         const busy =
           submitDecision.isPending && submittingId === decision.decision_id;
         const categories = ENTITY_CATEGORIES.filter(
@@ -533,7 +614,9 @@ export function RoomAirlockDecisionBanner({
                 <p className="mt-0.5 text-[11px] leading-relaxed text-app-muted">
                   {isInFlight
                     ? t(m.shieldInlineDecisionInFlightBody)
-                    : t(m.shieldInlineDecisionBlockedBody)}
+                    : offersAutoResume
+                      ? t(m.shieldInlineDecisionBlockedBody)
+                      : t(iso.unverifiedOriginBlockedBody)}
                 </p>
               </div>
             </div>
@@ -566,7 +649,9 @@ export function RoomAirlockDecisionBanner({
               >
                 {isInFlight
                   ? t(m.shieldInlineDecisionResumeInFlight)
-                  : t(m.shieldInlineDecisionApproveAndResume)}
+                  : offersAutoResume
+                    ? t(m.shieldInlineDecisionApproveAndResume)
+                    : t(iso.approveMaskOnlyAction)}
               </Button>
               {allowFallbackLocal ? (
                 <Button
@@ -594,5 +679,82 @@ export function RoomAirlockDecisionBanner({
         );
       })}
     </div>
+  );
+}
+
+/**
+ * Calm, fail-closed notice rendered above the composer when a Privacy Airlock
+ * approval succeeds without confirmed automatic continuation (for example,
+ * legacy 204 responses, Room switches, or unavailable Run redelivery). Never
+ * sends synthetic chat messages; offers a safe same-tenant shortcut when the
+ * verified origin Room is known and differs from the active Room.
+ */
+export function AirlockManualContinueBanner({
+  onDismiss,
+  onNavigateToOriginRoom,
+  originRoomName,
+}: {
+  readonly originRoomName?: string;
+  readonly onNavigateToOriginRoom?: () => void;
+  readonly onDismiss: () => void;
+}) {
+  const t = useT();
+  const hasOriginJump = Boolean(originRoomName && onNavigateToOriginRoom);
+
+  return (
+    <section
+      aria-label={t(iso.manualContinueBannerTitle)}
+      className="mb-2 flex flex-col gap-2 rounded-2xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3.5 py-3 text-xs shadow-xs"
+      data-room-airlock-manual-continue-notice="true"
+      role="status"
+    >
+      <div className="flex items-start gap-2.5">
+        <Icon
+          className="mt-0.5 shrink-0 text-(--app-status-warning-text)"
+          icon={ShieldCheckIcon}
+          size={16}
+        />
+        <div className="min-w-0 flex-1">
+          <p className="font-semibold text-app-ink">
+            {t(iso.manualContinueBannerTitle)}
+          </p>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-app-muted">
+            {hasOriginJump
+              ? t(iso.manualContinueBannerBodyOtherRoom, {
+                  roomName: originRoomName!,
+                })
+              : t(iso.manualContinueBannerBody)}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {hasOriginJump ? (
+          <Button
+            aria-label={t(iso.manualContinueGoToOriginRoomAria, {
+              roomName: originRoomName!,
+            })}
+            data-room-airlock-go-origin="true"
+            onClick={onNavigateToOriginRoom}
+            size="compact"
+            tone="primary"
+          >
+            {t(iso.manualContinueGoToOriginRoom, {
+              roomName: originRoomName!,
+            })}
+          </Button>
+        ) : null}
+        <Button
+          aria-label={t(iso.manualContinueDismissAria)}
+          data-room-airlock-manual-continue-dismiss="true"
+          data-voice-close=""
+          onClick={onDismiss}
+          size="compact"
+          tone="secondary"
+        >
+          {t(iso.manualContinueDismiss)}
+        </Button>
+      </div>
+    </section>
   );
 }

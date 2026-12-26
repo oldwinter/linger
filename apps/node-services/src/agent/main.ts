@@ -40,6 +40,7 @@ import {
   setAgentLogDirectory,
 } from "./observability/agent-log.js";
 import {
+  createSoulGrowthAuthorizationResolver,
   mountSoulGrowthRoutes,
   SoulGrowthService,
 } from "./agent-features/soul-growth-lingerx/index.js";
@@ -235,6 +236,13 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
     soulGrowthService = new SoulGrowthService({
       storageDir: config.soulGrowthDir,
       logger: soulGrowthLogger,
+      authorizationResolver: createSoulGrowthAuthorizationResolver({
+        baseUrl: roomBaseUrl,
+        serviceToken,
+        runtimeStateClient,
+        requestTimeoutMs: roomRequestTimeoutMs,
+        logger: soulGrowthLogger,
+      }),
       ...(modelCall ? { modelCall } : {}),
       ...(runnerGateway
         ? {
@@ -261,6 +269,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       runnerGateway,
       localContextRuntime,
       contextHostRoot: config.contextHostRoot,
+      rearviewDir: config.rearviewDir,
       roomBaseUrl,
       operationalReadiness: createAgentManagerOperationalReadiness({
         teamHubBaseUrl: roomBaseUrl,

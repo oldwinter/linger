@@ -48,6 +48,93 @@ func (q *Queries) CanHideGalleryDocumentVersion(ctx context.Context, arg CanHide
 	return column_1, err
 }
 
+const canRestoreGalleryDocumentVersion = `-- name: CanRestoreGalleryDocumentVersion :one
+SELECT EXISTS (
+    SELECT 1
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
+      ON access.tenant_id = v.tenant_id
+     AND access.can_read
+    WHERE v.id = $2::text
+      AND v.tenant_id = $3::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+      AND EXISTS (
+          SELECT 1
+          FROM messages m
+          JOIN rooms r
+            ON r.id = m.room_id
+           AND r.tenant_id = m.tenant_id
+           AND r.deletion_started_at IS NULL
+           AND r.deleted_at IS NULL
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = r.parent_room_id
+           AND parent_room.tenant_id = r.tenant_id
+          JOIN active_room_members arm
+            ON arm.room_id = collaboration_membership_room_id(r.id)
+           AND arm.tenant_id = m.tenant_id
+           AND arm.actor_id = $4::text
+          JOIN actors author
+            ON author.id = m.author_actor_id
+           AND author.tenant_id = m.tenant_id
+          WHERE m.tenant_id = v.tenant_id
+            AND m.message_kind = 'conversation'
+            AND m.attachments <> '[]'::jsonb
+            AND (
+                r.parent_room_id IS NULL
+                OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(m.attachments) item(value)
+                WHERE item.value->>'document_id' = d.id
+                  AND item.value->>'document_version_id' = v.id
+            )
+            AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(m.segments) segment(value)
+                WHERE segment.value->>'document_id' = d.id
+                  AND (
+                      (segment.value->>'type' = 'file'
+                       AND segment.value->>'document_version_id' = v.id)
+                      OR (segment.value->>'type' = 'document'
+                          AND segment.value->>'presentation' = 'card')
+                  )
+            )
+      )
+)::boolean
+`
+
+type CanRestoreGalleryDocumentVersionParams struct {
+	AccountID         string `json:"account_id"`
+	DocumentVersionID string `json:"document_version_id"`
+	TenantID          string `json:"tenant_id"`
+	ActorID           string `json:"actor_id"`
+}
+
+func (q *Queries) CanRestoreGalleryDocumentVersion(ctx context.Context, arg CanRestoreGalleryDocumentVersionParams) (bool, error) {
+	row := q.db.QueryRow(ctx, canRestoreGalleryDocumentVersion,
+		arg.AccountID,
+		arg.DocumentVersionID,
+		arg.TenantID,
+		arg.ActorID,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const clearLibraryGalleryItems = `-- name: ClearLibraryGalleryItems :execrows
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
 SELECT DISTINCT
@@ -156,6 +243,88 @@ func (q *Queries) ClearLibraryGalleryItems(ctx context.Context, arg ClearLibrary
 	return result.RowsAffected(), nil
 }
 
+const countLibraryGalleryHiddenImages = `-- name: CountLibraryGalleryHiddenImages :one
+SELECT count(DISTINCT v.id)::bigint
+FROM gallery_hidden_items hidden
+JOIN document_versions v
+  ON v.id = hidden.document_version_id
+ AND v.tenant_id = hidden.tenant_id
+JOIN documents d
+  ON d.id = v.document_id
+ AND d.tenant_id = v.tenant_id
+ AND d.status = 'active'
+ AND d.purged_at IS NULL
+JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
+  ON access.tenant_id = v.tenant_id
+ AND access.can_read
+WHERE hidden.account_id = $1::text
+  AND hidden.tenant_id = $2::text
+  AND lower(split_part(v.media_type, ';', 1)) IN (
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/avif'
+  )
+  AND lower(v.filename) NOT LIKE '%.svg'
+  AND EXISTS (
+      SELECT 1
+      FROM messages m
+      JOIN rooms r
+        ON r.id = m.room_id
+       AND r.tenant_id = m.tenant_id
+       AND r.deletion_started_at IS NULL
+       AND r.deleted_at IS NULL
+      LEFT JOIN rooms parent_room
+        ON parent_room.id = r.parent_room_id
+       AND parent_room.tenant_id = r.tenant_id
+      JOIN active_room_members arm
+        ON arm.room_id = collaboration_membership_room_id(r.id)
+       AND arm.tenant_id = m.tenant_id
+       AND arm.actor_id = $3::text
+      JOIN actors author
+        ON author.id = m.author_actor_id
+       AND author.tenant_id = m.tenant_id
+      WHERE m.tenant_id = v.tenant_id
+        AND m.message_kind = 'conversation'
+        AND m.attachments <> '[]'::jsonb
+        AND (
+            r.parent_room_id IS NULL
+            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.attachments) item(value)
+            WHERE item.value->>'document_id' = d.id
+              AND item.value->>'document_version_id' = v.id
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.segments) segment(value)
+            WHERE segment.value->>'document_id' = d.id
+              AND (
+                  (segment.value->>'type' = 'file'
+                   AND segment.value->>'document_version_id' = v.id)
+                  OR (segment.value->>'type' = 'document'
+                      AND segment.value->>'presentation' = 'card')
+              )
+        )
+  )
+`
+
+type CountLibraryGalleryHiddenImagesParams struct {
+	AccountID string `json:"account_id"`
+	TenantID  string `json:"tenant_id"`
+	ActorID   string `json:"actor_id"`
+}
+
+func (q *Queries) CountLibraryGalleryHiddenImages(ctx context.Context, arg CountLibraryGalleryHiddenImagesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countLibraryGalleryHiddenImages, arg.AccountID, arg.TenantID, arg.ActorID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countLibraryGalleryImages = `-- name: CountLibraryGalleryImages :one
 WITH accessible_images AS (
     SELECT DISTINCT v.id AS document_version_id
@@ -199,7 +368,10 @@ WITH accessible_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT $4::boolean AND hidden.document_version_id IS NULL)
+          OR ($4::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -220,28 +392,28 @@ WITH accessible_images AS (
             )
       )
       AND (
-          $4::text = ''
-          OR m.room_id = $4::text
-          OR r.parent_room_id = $4::text
+          $5::text = ''
+          OR m.room_id = $5::text
+          OR r.parent_room_id = $5::text
       )
       AND (
-          $5::text = 'all'
+          $6::text = 'all'
           OR (
-              $5::text = 'generated'
+              $6::text = 'generated'
               AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
           )
           OR (
-              $5::text = 'uploaded'
+              $6::text = 'uploaded'
               AND d.owner_actor_kind <> 'agent'
               AND author.kind <> 'agent'
           )
       )
       AND (
-          $6::text = ''
-          OR v.filename ILIKE $6::text ESCAPE '\'
-          OR d.title ILIKE $6::text ESCAPE '\'
-          OR r.name ILIKE $6::text ESCAPE '\'
-          OR COALESCE(parent_room.name, '') ILIKE $6::text ESCAPE '\'
+          $7::text = ''
+          OR v.filename ILIKE $7::text ESCAPE '\'
+          OR d.title ILIKE $7::text ESCAPE '\'
+          OR r.name ILIKE $7::text ESCAPE '\'
+          OR COALESCE(parent_room.name, '') ILIKE $7::text ESCAPE '\'
       )
 )
 SELECT count(*)::bigint FROM accessible_images
@@ -251,6 +423,7 @@ type CountLibraryGalleryImagesParams struct {
 	ActorID       string `json:"actor_id"`
 	AccountID     string `json:"account_id"`
 	TenantID      string `json:"tenant_id"`
+	HiddenOnly    bool   `json:"hidden_only"`
 	RoomIDFilter  string `json:"room_id_filter"`
 	OriginFilter  string `json:"origin_filter"`
 	SearchPattern string `json:"search_pattern"`
@@ -261,6 +434,7 @@ func (q *Queries) CountLibraryGalleryImages(ctx context.Context, arg CountLibrar
 		arg.ActorID,
 		arg.AccountID,
 		arg.TenantID,
+		arg.HiddenOnly,
 		arg.RoomIDFilter,
 		arg.OriginFilter,
 		arg.SearchPattern,
@@ -354,7 +528,10 @@ WITH accessible_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT $8::boolean AND hidden.document_version_id IS NULL)
+          OR ($8::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -375,28 +552,28 @@ WITH accessible_images AS (
             )
       )
       AND (
-          $8::text = ''
-          OR m.room_id = $8::text
-          OR r.parent_room_id = $8::text
+          $9::text = ''
+          OR m.room_id = $9::text
+          OR r.parent_room_id = $9::text
       )
       AND (
-          $9::text = 'all'
+          $10::text = 'all'
           OR (
-              $9::text = 'generated'
+              $10::text = 'generated'
               AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
           )
           OR (
-              $9::text = 'uploaded'
+              $10::text = 'uploaded'
               AND d.owner_actor_kind <> 'agent'
               AND author.kind <> 'agent'
           )
       )
       AND (
-          $10::text = ''
-          OR v.filename ILIKE $10::text ESCAPE '\'
-          OR d.title ILIKE $10::text ESCAPE '\'
-          OR r.name ILIKE $10::text ESCAPE '\'
-          OR COALESCE(parent_room.name, '') ILIKE $10::text ESCAPE '\'
+          $11::text = ''
+          OR v.filename ILIKE $11::text ESCAPE '\'
+          OR d.title ILIKE $11::text ESCAPE '\'
+          OR r.name ILIKE $11::text ESCAPE '\'
+          OR COALESCE(parent_room.name, '') ILIKE $11::text ESCAPE '\'
       )
     ORDER BY v.id, m.created_at DESC, m.id DESC
 )
@@ -435,6 +612,7 @@ type ListLibraryGalleryImagesParams struct {
 	ActorID         string             `json:"actor_id"`
 	AccountID       string             `json:"account_id"`
 	TenantID        string             `json:"tenant_id"`
+	HiddenOnly      bool               `json:"hidden_only"`
 	RoomIDFilter    string             `json:"room_id_filter"`
 	OriginFilter    string             `json:"origin_filter"`
 	SearchPattern   string             `json:"search_pattern"`
@@ -469,6 +647,7 @@ func (q *Queries) ListLibraryGalleryImages(ctx context.Context, arg ListLibraryG
 		arg.ActorID,
 		arg.AccountID,
 		arg.TenantID,
+		arg.HiddenOnly,
 		arg.RoomIDFilter,
 		arg.OriginFilter,
 		arg.SearchPattern,
@@ -556,7 +735,10 @@ WITH accessible_room_images AS (
           r.parent_room_id IS NULL
           OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
       )
-      AND hidden.document_version_id IS NULL
+      AND (
+          (NOT $4::boolean AND hidden.document_version_id IS NULL)
+          OR ($4::boolean AND hidden.document_version_id IS NOT NULL)
+      )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
           'image/jpeg',
@@ -577,13 +759,13 @@ WITH accessible_room_images AS (
             )
       )
       AND (
-          $4::text = 'all'
+          $5::text = 'all'
           OR (
-              $4::text = 'generated'
+              $5::text = 'generated'
               AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
           )
           OR (
-              $4::text = 'uploaded'
+              $5::text = 'uploaded'
               AND d.owner_actor_kind <> 'agent'
               AND author.kind <> 'agent'
           )
@@ -603,6 +785,7 @@ type ListLibraryGalleryRoomsParams struct {
 	ActorID      string `json:"actor_id"`
 	AccountID    string `json:"account_id"`
 	TenantID     string `json:"tenant_id"`
+	HiddenOnly   bool   `json:"hidden_only"`
 	OriginFilter string `json:"origin_filter"`
 }
 
@@ -617,6 +800,7 @@ func (q *Queries) ListLibraryGalleryRooms(ctx context.Context, arg ListLibraryGa
 		arg.ActorID,
 		arg.AccountID,
 		arg.TenantID,
+		arg.HiddenOnly,
 		arg.OriginFilter,
 	)
 	if err != nil {
@@ -657,4 +841,111 @@ func (q *Queries) ResolveGalleryHumanActor(ctx context.Context, arg ResolveGalle
 	var id string
 	err := row.Scan(&id)
 	return id, err
+}
+
+const restoreAllLibraryGalleryItems = `-- name: RestoreAllLibraryGalleryItems :one
+WITH deleted AS (
+    DELETE FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $2::text
+      AND hidden.tenant_id = $1::text
+    RETURNING hidden.document_version_id
+)
+SELECT count(DISTINCT v.id)::bigint
+FROM deleted del
+JOIN document_versions v
+  ON v.id = del.document_version_id
+ AND v.tenant_id = $1::text
+JOIN documents d
+  ON d.id = v.document_id
+ AND d.tenant_id = v.tenant_id
+ AND d.status = 'active'
+ AND d.purged_at IS NULL
+JOIN LATERAL resolve_human_document_access_v2($2::text, d.id) access
+  ON access.tenant_id = v.tenant_id
+ AND access.can_read
+WHERE lower(split_part(v.media_type, ';', 1)) IN (
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/avif'
+)
+  AND lower(v.filename) NOT LIKE '%.svg'
+  AND EXISTS (
+      SELECT 1
+      FROM messages m
+      JOIN rooms r
+        ON r.id = m.room_id
+       AND r.tenant_id = m.tenant_id
+       AND r.deletion_started_at IS NULL
+       AND r.deleted_at IS NULL
+      LEFT JOIN rooms parent_room
+        ON parent_room.id = r.parent_room_id
+       AND parent_room.tenant_id = r.tenant_id
+      JOIN active_room_members arm
+        ON arm.room_id = collaboration_membership_room_id(r.id)
+       AND arm.tenant_id = m.tenant_id
+       AND arm.actor_id = $3::text
+      JOIN actors author
+        ON author.id = m.author_actor_id
+       AND author.tenant_id = m.tenant_id
+      WHERE m.tenant_id = v.tenant_id
+        AND m.message_kind = 'conversation'
+        AND m.attachments <> '[]'::jsonb
+        AND (
+            r.parent_room_id IS NULL
+            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.attachments) item(value)
+            WHERE item.value->>'document_id' = d.id
+              AND item.value->>'document_version_id' = v.id
+        )
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(m.segments) segment(value)
+            WHERE segment.value->>'document_id' = d.id
+              AND (
+                  (segment.value->>'type' = 'file'
+                   AND segment.value->>'document_version_id' = v.id)
+                  OR (segment.value->>'type' = 'document'
+                      AND segment.value->>'presentation' = 'card')
+              )
+        )
+  )
+`
+
+type RestoreAllLibraryGalleryItemsParams struct {
+	TenantID  string `json:"tenant_id"`
+	AccountID string `json:"account_id"`
+	ActorID   string `json:"actor_id"`
+}
+
+func (q *Queries) RestoreAllLibraryGalleryItems(ctx context.Context, arg RestoreAllLibraryGalleryItemsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, restoreAllLibraryGalleryItems, arg.TenantID, arg.AccountID, arg.ActorID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const restoreLibraryGalleryItem = `-- name: RestoreLibraryGalleryItem :execrows
+DELETE FROM gallery_hidden_items
+WHERE account_id = $1::text
+  AND tenant_id = $2::text
+  AND document_version_id = $3::text
+`
+
+type RestoreLibraryGalleryItemParams struct {
+	AccountID         string `json:"account_id"`
+	TenantID          string `json:"tenant_id"`
+	DocumentVersionID string `json:"document_version_id"`
+}
+
+func (q *Queries) RestoreLibraryGalleryItem(ctx context.Context, arg RestoreLibraryGalleryItemParams) (int64, error) {
+	result, err := q.db.Exec(ctx, restoreLibraryGalleryItem, arg.AccountID, arg.TenantID, arg.DocumentVersionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -12,6 +12,12 @@ import {
   normalizeLoopbackChatCompletionsUrl,
   OMLX_CACHE_STORE_HEADER,
 } from "../local-arena/types.js";
+import {
+  isHealthyTopLevelApiStatus,
+  isReadyModelStatus,
+  raceWithAbortSignal,
+  readBoundedStreamBytes,
+} from "./hardening-lingerx.js";
 import type {
   HybridRouterRuntimeBridge,
   LocalRuntimeAvailabilitySnapshot,
@@ -197,23 +203,14 @@ function decodeCatalogEntry(
     .toLowerCase();
 
   let loaded = defaultLoaded;
-  if (typeof raw.loaded === "boolean") {
+  if (statusLower.length > 0 && !isReadyModelStatus(statusLower)) {
+    loaded = false;
+  } else if (typeof raw.loaded === "boolean") {
     loaded = raw.loaded;
   } else if (typeof raw.is_loaded === "boolean") {
     loaded = raw.is_loaded;
-  } else if (
-    statusLower === "loaded" ||
-    statusLower === "ready" ||
-    statusLower === "running"
-  ) {
+  } else if (statusLower.length > 0) {
     loaded = true;
-  } else if (
-    statusLower === "idle" ||
-    statusLower === "unloaded" ||
-    statusLower === "loading" ||
-    statusLower === "stopped"
-  ) {
-    loaded = false;
   }
 
   const memoryBytes =
@@ -319,20 +316,39 @@ function decodeModelsStatusPayload(payload: unknown): {
 
 function decodeApiStatusPayload(payload: unknown): {
   readonly ok: boolean;
+  readonly serverUnhealthy: boolean;
   readonly loadedModels: readonly DecodedStatusModel[];
   readonly loadedCountHint?: number;
   readonly poolUsedBytes: number;
 } {
   if (!isRecord(payload)) {
-    return { ok: false, loadedModels: [], poolUsedBytes: 0 };
+    return {
+      ok: false,
+      serverUnhealthy: false,
+      loadedModels: [],
+      poolUsedBytes: 0,
+    };
   }
   const poolUsedBytes = extractTopLevelMemoryBytes(payload);
+  const topStatus =
+    typeof payload.status === "string"
+      ? payload.status.trim().toLowerCase()
+      : "";
+  if (topStatus.length > 0 && !isHealthyTopLevelApiStatus(topStatus)) {
+    return {
+      ok: true,
+      serverUnhealthy: true,
+      loadedModels: [],
+      poolUsedBytes,
+    };
+  }
   const loadedModels: DecodedStatusModel[] = [];
 
   const appendModelsList = (rawList: unknown, defaultLoaded: boolean): void => {
     if (!Array.isArray(rawList)) return;
     for (const item of rawList) {
       if (typeof item === "string") {
+        if (!defaultLoaded) continue;
         const id = sanitizeModelId(item);
         if (id) {
           loadedModels.push({
@@ -381,6 +397,7 @@ function decodeApiStatusPayload(payload: unknown): {
 
   return {
     ok: recognized,
+    serverUnhealthy: false,
     loadedModels,
     ...(loadedCountHint !== undefined ? { loadedCountHint } : {}),
     poolUsedBytes,
@@ -405,6 +422,7 @@ function decodeLegacyModelsList(payload: unknown): {
 async function readBoundedResponseJson(
   response: Response,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const declared = response.headers.get("content-length");
   if (declared !== null) {
@@ -415,31 +433,14 @@ async function readBoundedResponseJson(
     }
   }
   if (!response.body) {
-    const text = await response.text();
+    const text = await raceWithAbortSignal(response.text(), signal);
     if (Buffer.byteLength(text, "utf8") > maxBytes) return undefined;
     return JSON.parse(text) as unknown;
   }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          return undefined;
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = Buffer.concat(chunks, totalBytes).toString("utf8");
-  return JSON.parse(merged) as unknown;
+  const merged = await readBoundedStreamBytes(response.body, maxBytes, {
+    ...(signal ? { signal } : {}),
+  });
+  return JSON.parse(merged.toString("utf8")) as unknown;
 }
 
 async function fetchLoopbackStatusJson(options: {
@@ -474,12 +475,15 @@ async function fetchLoopbackStatusJson(options: {
     : timeoutSignal;
 
   try {
-    const response = await options.fetchImpl(validated, {
-      method: "GET",
-      headers,
-      redirect: "error",
+    const response = await raceWithAbortSignal(
+      options.fetchImpl(validated, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+      }),
       signal,
-    });
+    );
     if (
       response.type === "opaqueredirect" ||
       (response.status >= 300 && response.status < 400)
@@ -502,6 +506,7 @@ async function fetchLoopbackStatusJson(options: {
     const payload = await readBoundedResponseJson(
       response,
       MAX_OMLX_STATUS_RESPONSE_BYTES,
+      signal,
     );
     if (payload === undefined) {
       return { outcome: "unreachable" };
@@ -574,7 +579,11 @@ export async function probeLoopbackOmlxAvailability(options: {
         });
         if (apiStatusRes.outcome === "ok") {
           const apiDecoded = decodeApiStatusPayload(apiStatusRes.payload);
-          if (apiDecoded.ok && apiDecoded.poolUsedBytes > 0) {
+          if (
+            apiDecoded.ok &&
+            !apiDecoded.serverUnhealthy &&
+            apiDecoded.poolUsedBytes > 0
+          ) {
             activeBytes = apiDecoded.poolUsedBytes;
           }
         }
@@ -612,8 +621,14 @@ export async function probeLoopbackOmlxAvailability(options: {
   if (apiRes.outcome === "ok") {
     const decoded = decodeApiStatusPayload(apiRes.payload);
     if (decoded.ok) {
+      if (decoded.serverUnhealthy) {
+        return offline;
+      }
       apiStatusMemoryBytes = decoded.poolUsedBytes;
       apiStatusLoadedHint = decoded.loadedCountHint;
+      if (apiStatusLoadedHint === 0) {
+        return offline;
+      }
       const selected = selectPreferredLoadedModel(
         decoded.loadedModels,
         options.descriptorChatModel,
@@ -628,9 +643,6 @@ export async function probeLoopbackOmlxAvailability(options: {
           activeLocalModelId: selected.id,
           activeLocalModelBytes: Math.max(apiStatusMemoryBytes, sumBytes),
         };
-      }
-      if (apiStatusLoadedHint === 0) {
-        return offline;
       }
     }
   } else if (apiRes.outcome === "unreachable") {

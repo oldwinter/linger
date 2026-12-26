@@ -17,6 +17,8 @@ import {
   type WrappedSummary,
 } from "./wrapped-model";
 import { SHADER_PRESETS } from "./wrapped-shaders";
+import type { WrappedStyleId } from "./wrapped-storage";
+import { WrappedStyleSwitcher } from "./wrapped-style-switcher";
 import {
   AfterHoursKeycapsVisual,
   AgentBokehOrbit,
@@ -174,6 +176,8 @@ export function IntroStage({
   onSelectYear,
   onEnableSample,
   onStart,
+  styleId,
+  onSelectStyle,
 }: {
   readonly active: boolean;
   readonly period: WrappedPeriod;
@@ -188,6 +192,8 @@ export function IntroStage({
   readonly onSelectYear: (year: number) => void;
   readonly onEnableSample: () => void;
   readonly onStart: () => void;
+  readonly styleId?: WrappedStyleId;
+  readonly onSelectStyle?: (next: WrappedStyleId) => void;
 }) {
   const t = useT();
   const topA = t(m.introTitleTopA);
@@ -256,6 +262,17 @@ export function IntroStage({
         <p className="lxw-intro-subtitle">
           {period === "30d" ? t(m.introSubtitle30d) : t(m.introSubtitleYear)}
         </p>
+
+        {/* Style Switcher + Period Switcher */}
+        {styleId && onSelectStyle ? (
+          <div className="lxw-intro-style-slot">
+            <WrappedStyleSwitcher
+              onChange={onSelectStyle}
+              tone="dark"
+              value={styleId}
+            />
+          </div>
+        ) : null}
 
         {/* Period Switcher (Full Year / Last 30 Days + selectable years) */}
         <div

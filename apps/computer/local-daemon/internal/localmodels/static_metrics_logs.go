@@ -455,6 +455,7 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 	var lastPromptTokens uint64
 	hasPrompt := false
 	promptAmbiguous := false
+	sawRequest := false
 
 	resetPrompt := func() {
 		lastPromptTokens = 0
@@ -465,13 +466,17 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 	for _, rawLine := range strings.Split(text, "\n") {
 		line := sanitizeLogLine(rawLine)
 		if strataServerBootRE.MatchString(line) {
-			if len(sessions[len(sessions)-1]) > 0 || len(sessions) == 1 {
+			// Coalesce adjacent startup banners, but keep a boot with only
+			// pending or cancelled requests even though it has no usable rows.
+			if sawRequest || len(sessions) == 1 {
 				sessions = append(sessions, []parsedLogRow{})
 			}
+			sawRequest = false
 			resetPrompt()
 			continue
 		}
 		if rm := strataServerReadingRE.FindStringSubmatch(line); rm != nil {
+			sawRequest = true
 			if pt, err := parseCommaUint64(rm[1]); err == nil && pt > 0 {
 				if promptAmbiguous {
 					continue
@@ -493,6 +498,7 @@ func parseStrataServerRawSessions(text string) [][]parsedLogRow {
 		if dm == nil {
 			continue
 		}
+		sawRequest = true
 		if strings.Contains(strings.ToLower(dm[4]), "cancel=true") {
 			resetPrompt()
 			continue
@@ -566,27 +572,12 @@ func mergeStrataBatchedSessions(engineSessions, serverDoneSessions [][]parsedLog
 		merged[sIdx] = outSess
 	}
 
-	// Reconcile each non-empty engine session against its matching server
-	// session (aligned from the tail so a rotated engine.log pairs with the
-	// most recent server.log boot sessions). Never append unmatched server.log
-	// rows onto engine.log.
-	nonEmptyEngine := make([]int, 0, len(merged))
-	for i, s := range merged {
-		if len(s) > 0 {
-			nonEmptyEngine = append(nonEmptyEngine, i)
-		}
-	}
-	nonEmptyServer := make([]int, 0, len(serverDoneSessions))
-	for i, s := range serverDoneSessions {
-		if len(s) > 0 {
-			nonEmptyServer = append(nonEmptyServer, i)
-		}
-	}
-
-	pairCount := min(len(nonEmptyEngine), len(nonEmptyServer))
+	// Align boots from the tail for rotated logs. An empty boot still takes
+	// a slot, or a previous completion can be assigned to a pending request.
+	pairCount := min(len(merged), len(serverDoneSessions))
 	for offset := 1; offset <= pairCount; offset++ {
-		eIdx := nonEmptyEngine[len(nonEmptyEngine)-offset]
-		sIdx := nonEmptyServer[len(nonEmptyServer)-offset]
+		eIdx := len(merged) - offset
+		sIdx := len(serverDoneSessions) - offset
 		reconcileStrataSession(merged[eIdx], serverDoneSessions[sIdx], eIdx > 0)
 	}
 	return merged, "engine.log"

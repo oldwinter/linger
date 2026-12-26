@@ -107,6 +107,7 @@ describe("UpdaterModule failure phase classification", () => {
           "Error: Refusing direct update connection to restricted IP address",
         phase: "check",
         errorKind: "network",
+        errorCode: "unknown",
       });
 
       mode = "up-to-date";
@@ -121,6 +122,7 @@ describe("UpdaterModule failure phase classification", () => {
         phase: "download",
         version: "0.8.0",
         errorKind: "http",
+        errorCode: "server",
         bytesTotal: PACKAGE.length,
         attempts: 1,
       });

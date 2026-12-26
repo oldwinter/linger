@@ -17,18 +17,17 @@ export const EVERYDAY_PRIMARY_NAV_IDS = [
 
 /**
  * Everyday Mode overflow ("More") destinations.
- * Live Studio (`studio`) and developer connectors (`connectors`) are
- * Engineering-only and intentionally excluded here.
+ * Developer connectors remain Engineering-only.
  */
 export const EVERYDAY_MORE_NAV_IDS = [
   "wiki",
   "pulse",
   "briefing",
   "dashboard",
+  "studio",
 ] as const satisfies readonly PrimaryNavItemId[];
 
 export const ENGINEERING_ONLY_NAV_IDS = [
-  "studio",
   "connectors",
 ] as const satisfies readonly PrimaryNavItemId[];
 
@@ -334,23 +333,15 @@ export function resolvePrimaryNavForPolicy(
 
 /**
  * Returns true when an Everyday user has landed directly on an Engineering-only
- * route (for example Live Studio / Herdr or developer connectors) via deep link
+ * route (for example developer connectors) via deep link
  * or bookmark.
  */
 export function isEngineeringOnlyRoute(
   pathname: string,
   tenantId: string,
 ): boolean {
-  const prefixes = [`/t/${tenantId}`, `/t/${encodeURIComponent(tenantId)}`];
-  for (const prefix of prefixes) {
-    if (
-      pathname === `${prefix}/studio` ||
-      pathname.startsWith(`${prefix}/studio/`) ||
-      pathname === `${prefix}/apps` ||
-      pathname.startsWith(`${prefix}/apps/`)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  // Match the full connectors segment, including direct links to its children.
+  return [tenantId, encodeURIComponent(tenantId)].some((id) =>
+    (pathname + "/").startsWith("/t/" + id + "/apps/"),
+  );
 }

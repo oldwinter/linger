@@ -1414,19 +1414,23 @@ function RoutineDialogForm({
                               type="number"
                               value={draft.missedRunGraceMinutes}
                             />
-                            {GRACE_PRESETS.map(([presetValue, label]) => (
+                            {GRACE_PRESETS.map((preset) => (
                               <button
                                 aria-pressed={
-                                  draft.missedRunGraceMinutes === presetValue
+                                  draft.missedRunGraceMinutes === preset.value
                                 }
                                 className="select-pill"
-                                key={presetValue || "none"}
+                                key={preset.value || "none"}
                                 onClick={() =>
-                                  update({ missedRunGraceMinutes: presetValue })
+                                  update({
+                                    missedRunGraceMinutes: preset.value,
+                                  })
                                 }
                                 type="button"
                               >
-                                {label || t(m.missedRunGraceNone)}
+                                {preset.label && preset.count !== undefined
+                                  ? t(preset.label, { count: preset.count })
+                                  : t(m.missedRunGraceNone)}
                               </button>
                             ))}
                           </div>

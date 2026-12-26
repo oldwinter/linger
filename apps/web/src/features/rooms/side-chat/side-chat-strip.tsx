@@ -356,16 +356,6 @@ export function SideChatStrip({
   const defaultTabTitle = t(
     isGroup ? sideChatMessages.newGroupThread : sideChatMessages.newSideChat,
   );
-  const { closedStack, reopenClosedSideChat, reopenPending } =
-    useReopenClosedSideChat({
-      accountId,
-      client,
-      defaultSideChatTitle: defaultTabTitle,
-      directRoomId,
-      queryClient,
-      tenantId,
-    });
-
   const archivedOpen = ui.archivedMenuRoomId === currentRoom.id;
   const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
   const activeContextMenu =
@@ -683,6 +673,19 @@ export function SideChatStrip({
     },
   });
 
+  const mutationPending =
+    updateMutation.isPending || batchArchiveMutation.isPending;
+  const { closedStack, reopenClosedSideChat, reopenPending } =
+    useReopenClosedSideChat({
+      accountId,
+      busy: mutationPending || creating,
+      client,
+      defaultSideChatTitle: defaultTabTitle,
+      directRoomId,
+      queryClient,
+      tenantId,
+    });
+
   if (closedStack.length === 0 && !isSideChat && activeItems.length === 0) {
     return null;
   }
@@ -718,14 +721,10 @@ export function SideChatStrip({
     : [];
 
   const mainChatRunning = runningRoomIds.includes(directRoomId);
-  const mutating = updateMutation.isPending || batchArchiveMutation.isPending;
+  const mutating = mutationPending || reopenPending;
 
   function submitRename() {
-    if (
-      !activeRename ||
-      updateMutation.isPending ||
-      renameSubmittingRef.current
-    ) {
+    if (!activeRename || mutating || renameSubmittingRef.current) {
       return;
     }
     const trimmed = activeRename.draft.trim();

@@ -34,7 +34,6 @@ import {
   hasRecentSoulGrowthTrait,
   SOUL_GROWTH_CADENCE_OPTIONS,
   soulGrowthQueryKey,
-  type SoulGrowthConfigPatchInput,
   type SoulGrowthOutcome,
   type SoulGrowthRunNowOutcome,
   type SoulGrowthStatusResponse,
@@ -118,7 +117,16 @@ function mapRunNowFeedback(
  * Desktop preload bridge (`window.lingerDesktop.soulGrowth`) and degrades
  * gracefully in plain browser sessions without errors.
  */
-export function SoulGrowthCard({
+export function SoulGrowthCard(props: SoulGrowthCardProps) {
+  return (
+    <ScopedSoulGrowthCard
+      key={JSON.stringify([props.tenantId, props.agentId])}
+      {...props}
+    />
+  );
+}
+
+function ScopedSoulGrowthCard({
   agentId,
   compact = false,
   context = "helper",
@@ -134,23 +142,66 @@ export function SoulGrowthCard({
   const [replacedOpen, setReplacedOpen] = useState(false);
   const [pendingTraitId, setPendingTraitId] = useState<string | null>(null);
   const actionInFlightRef = useRef(false);
+  const cardRef = useRef<HTMLElement>(null);
+  const tenantKey = ["soul-growth-lingerx", tenantId];
+  const queryKey = soulGrowthQueryKey(tenantId, agentId);
 
   const statusQuery = useQuery({
-    queryKey: soulGrowthQueryKey(tenantId, agentId),
+    queryKey,
     queryFn: () => bridge!.getStatus({ tenantId, agentId }),
     enabled: Boolean(bridge && tenantId && agentId),
     retry: false,
     staleTime: 15_000,
   });
 
+  function captureStatus() {
+    const query = queryClient.getQueryCache().find({ queryKey });
+    return { query, updates: query?.state.dataUpdateCount };
+  }
+
+  function applyStatus(
+    status: SoulGrowthStatusResponse,
+    start: ReturnType<typeof captureStatus> | undefined,
+  ) {
+    const current = captureStatus();
+    if (!start?.query || start.query !== current.query) return;
+    // Another card may have saved newer habits or tenant settings in the meantime.
+    if (current.updates !== start.updates) {
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+      return;
+    }
+    // A background read started before this write may resolve after it.
+    void queryClient.cancelQueries({ queryKey, exact: true });
+    queryClient.setQueryData(queryKey, status);
+  }
+
   const updateConfigMutation = useMutation({
-    mutationFn: (patch: Omit<SoulGrowthConfigPatchInput, "tenantId">) =>
-      bridge!.updateConfig({ tenantId, ...patch }),
+    scope: { id: JSON.stringify(tenantKey) },
+    mutationFn: (action: "toggle" | { everyDays: number }) => {
+      // A queued toggle must use the preceding save's result, not the click-time value.
+      const current =
+        queryClient.getQueryData<SoulGrowthStatusResponse>(queryKey);
+      if (!cardRef.current || !current)
+        throw new Error("Reflection card closed");
+      return bridge!.updateConfig({
+        tenantId,
+        ...(action === "toggle"
+          ? { enabled: !current.config.enabled }
+          : action),
+      });
+    },
     onSuccess: (nextConfig) => {
-      queryClient.setQueryData<SoulGrowthStatusResponse>(
-        soulGrowthQueryKey(tenantId, agentId),
+      void queryClient.cancelQueries({ queryKey: tenantKey });
+      queryClient.setQueriesData<SoulGrowthStatusResponse>(
+        { queryKey: tenantKey },
         (prev) => (prev ? { ...prev, config: nextConfig } : prev),
       );
+      // Restart canceled first reads that had no cached status to update.
+      void queryClient.refetchQueries({
+        queryKey: tenantKey,
+        type: "active",
+        predicate: (query) => query.state.status === "pending",
+      });
       setFeedback(null);
     },
     onError: () => {
@@ -163,11 +214,9 @@ export function SoulGrowthCard({
 
   const runNowMutation = useMutation({
     mutationFn: () => bridge!.runNow({ tenantId, agentId }),
-    onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+    onMutate: captureStatus,
+    onSuccess: (result, _variables, start) => {
+      applyStatus(result.status, start);
       setFeedback(mapRunNowFeedback(result.outcome, t));
     },
     onError: () => {
@@ -181,11 +230,9 @@ export function SoulGrowthCard({
   const deleteTraitMutation = useMutation({
     mutationFn: (traitId: string) =>
       bridge!.deleteTrait({ tenantId, agentId, traitId }),
-    onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+    onMutate: captureStatus,
+    onSuccess: (result, _variables, start) => {
+      applyStatus(result.status, start);
       setFeedback(null);
     },
     onError: () => {
@@ -200,11 +247,9 @@ export function SoulGrowthCard({
   const toggleLockMutation = useMutation({
     mutationFn: (traitId: string) =>
       bridge!.toggleLockTrait({ tenantId, agentId, traitId }),
-    onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+    onMutate: captureStatus,
+    onSuccess: (result, _variables, start) => {
+      applyStatus(result.status, start);
       setFeedback(null);
     },
     onError: () => {
@@ -218,11 +263,9 @@ export function SoulGrowthCard({
 
   const restoreReplacedMutation = useMutation({
     mutationFn: () => bridge!.restoreReplacedTrait({ tenantId, agentId }),
-    onSuccess: (result) => {
-      queryClient.setQueryData(
-        soulGrowthQueryKey(tenantId, agentId),
-        result.status,
-      );
+    onMutate: captureStatus,
+    onSuccess: (result, _variables, start) => {
+      applyStatus(result.status, start);
       if (result.restored) {
         setReplacedOpen(false);
         setFeedback({ tone: "success", text: t(m.feedbackRestored) });
@@ -253,7 +296,7 @@ export function SoulGrowthCard({
       return;
     }
     actionInFlightRef.current = true;
-    updateConfigMutation.mutate({ enabled: !statusQuery.data.config.enabled });
+    updateConfigMutation.mutate("toggle");
   }
 
   function handleCadenceChange(rawValue: string) {
@@ -310,6 +353,7 @@ export function SoulGrowthCard({
 
   return (
     <section
+      ref={cardRef}
       aria-labelledby={headingId}
       className={wrapperClass}
       data-soul-growth-agent={agentId}

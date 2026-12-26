@@ -50,13 +50,21 @@ type prunableOperationLedger interface {
 
 type managedIdleMemorySweeper struct {
 	stop         func()
+	ownerDone    <-chan struct{}
 	processOwned bool
 }
 
-var (
-	idleMemorySweepersMu sync.Mutex
-	idleMemorySweepers   = make(map[*Daemon]*managedIdleMemorySweeper)
-)
+func (s *managedIdleMemorySweeper) active() bool {
+	if s == nil {
+		return false
+	}
+	select {
+	case <-s.ownerDone:
+		return false
+	default:
+		return true
+	}
+}
 
 type idleMemorySweepConfig struct {
 	scanKeepIdleTTL          time.Duration
@@ -177,74 +185,55 @@ func (d *Daemon) StartIdleMemorySweeper(ctx context.Context, interval time.Durat
 // reversible full <-> gateway_only mode transitions and terminate cleanly when
 // StopManagedIdleMemorySweeper is called on shutdown.
 func (d *Daemon) StartManagedIdleMemorySweeper(ctx context.Context, interval time.Duration) {
-	if d == nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.ensureIdleMemorySweeper(ctx, interval, true)
+}
+
+func (d *Daemon) ensureRunScopedIdleMemorySweeper(ctx context.Context) {
+	d.ensureIdleMemorySweeper(ctx, defaultIdleMemorySweepInterval, false)
+}
+
+func (d *Daemon) ensureIdleMemorySweeper(ctx context.Context, interval time.Duration, processOwned bool) {
+	if d == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
-	var prevStop func()
-	idleMemorySweepersMu.Lock()
-	if existing := idleMemorySweepers[d]; existing != nil {
-		if existing.processOwned {
-			idleMemorySweepersMu.Unlock()
+	d.idleSweeperMu.Lock()
+	defer d.idleSweeperMu.Unlock()
+	if current := d.idleSweeper; current != nil {
+		if current.active() && (current.processOwned || !processOwned) {
 			return
 		}
-		prevStop = existing.stop
+		// Join the old loop before replacing a canceled or run-scoped owner.
+		current.stop()
 	}
-	stopFn := d.StartIdleMemorySweeper(ctx, interval)
-	idleMemorySweepers[d] = &managedIdleMemorySweeper{
-		stop:         stopFn,
-		processOwned: true,
-	}
-	idleMemorySweepersMu.Unlock()
-	if prevStop != nil {
-		prevStop()
+	d.idleSweeper = &managedIdleMemorySweeper{
+		stop:         d.StartIdleMemorySweeper(ctx, interval),
+		ownerDone:    ctx.Done(),
+		processOwned: processOwned,
 	}
 }
 
 // StopManagedIdleMemorySweeper terminates any managed idle memory sweeper
 // associated with this Daemon and waits for its goroutine to exit.
 func (d *Daemon) StopManagedIdleMemorySweeper() {
-	if d == nil {
-		return
-	}
-	idleMemorySweepersMu.Lock()
-	existing := idleMemorySweepers[d]
-	delete(idleMemorySweepers, d)
-	idleMemorySweepersMu.Unlock()
-	if existing != nil && existing.stop != nil {
-		existing.stop()
-	}
-}
-
-func (d *Daemon) ensureRunScopedIdleMemorySweeper(ctx context.Context) {
-	if d == nil || ctx == nil || ctx.Err() != nil {
-		return
-	}
-	idleMemorySweepersMu.Lock()
-	if idleMemorySweepers[d] != nil {
-		idleMemorySweepersMu.Unlock()
-		return
-	}
-	stopFn := d.StartIdleMemorySweeper(ctx, defaultIdleMemorySweepInterval)
-	idleMemorySweepers[d] = &managedIdleMemorySweeper{
-		stop:         stopFn,
-		processOwned: false,
-	}
-	idleMemorySweepersMu.Unlock()
+	d.stopIdleMemorySweeper(false)
 }
 
 func (d *Daemon) stopRunScopedIdleMemorySweeper() {
+	d.stopIdleMemorySweeper(true)
+}
+
+func (d *Daemon) stopIdleMemorySweeper(runOnly bool) {
 	if d == nil {
 		return
 	}
-	var stopFn func()
-	idleMemorySweepersMu.Lock()
-	if existing := idleMemorySweepers[d]; existing != nil && !existing.processOwned {
-		stopFn = existing.stop
-		delete(idleMemorySweepers, d)
-	}
-	idleMemorySweepersMu.Unlock()
-	if stopFn != nil {
-		stopFn()
+	d.idleSweeperMu.Lock()
+	defer d.idleSweeperMu.Unlock()
+	if current := d.idleSweeper; current != nil && (!runOnly || !current.processOwned) {
+		current.stop()
+		d.idleSweeper = nil
 	}
 }
 
@@ -252,7 +241,7 @@ func (d *Daemon) hasActiveManagedIdleMemorySweeper() bool {
 	if d == nil {
 		return false
 	}
-	idleMemorySweepersMu.Lock()
-	defer idleMemorySweepersMu.Unlock()
-	return idleMemorySweepers[d] != nil
+	d.idleSweeperMu.Lock()
+	defer d.idleSweeperMu.Unlock()
+	return d.idleSweeper.active()
 }

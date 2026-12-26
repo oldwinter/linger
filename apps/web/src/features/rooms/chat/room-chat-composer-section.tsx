@@ -24,11 +24,21 @@ import { Link } from "react-router";
 
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
+import {
+  evaluateAirlockAutoResumeGate,
+  filterAirlockDecisionsForRoom,
+  type AirlockAutoResumeResult,
+  type AirlockManualContinueNotice,
+} from "@/features/local-jury/airlock-decision-scope";
 import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
-import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
+import type {
+  AirlockDecisionReceipt,
+  PendingAirlockDecision,
+  PrivacyRouterOverview,
+} from "@/features/privacy-router/api";
 import {
   readRecentSkillKeys,
   recordRecentSkillKey,
@@ -191,6 +201,11 @@ const ComposerHighRiskSendGuard = lazy(async () => ({
 const RoomAirlockDecisionBanner = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .RoomAirlockDecisionBanner,
+}));
+
+const AirlockManualContinueBanner = lazy(async () => ({
+  default: (await import("@/features/local-jury/airlock-room-feedback"))
+    .AirlockManualContinueBanner,
 }));
 
 const JuryComposerDialog = lazy(async () => ({
@@ -1257,65 +1272,84 @@ export function RoomChatComposerSection({
     [interactions.composerRef, privacy, sendGuardedMessage, slashCommands],
   );
 
-  const handleAutoResumeAfterDecision = useCallback(async () => {
-    if (!privacy.allowed()) return;
-    const reversedRuns = [...agentStreaming.runStatuses].reverse();
-    const latestStopped =
-      reversedRuns.find((run) => run.status === "aborted") ??
-      reversedRuns.find((run) => !isRunWorking(run));
-    if (latestStopped && dock.redeliverRoomRun) {
+  const currentRoomIdRef = useRef(roomId);
+  useEffect(() => {
+    currentRoomIdRef.current = roomId;
+  }, [roomId]);
+
+  const [manualContinueNotice, setManualContinueNotice] = useState<
+    (AirlockManualContinueNotice & { readonly shownInRoomId: string }) | null
+  >(null);
+  const handleManualContinueRequired = useCallback(
+    (notice: AirlockManualContinueNotice) => {
+      setManualContinueNotice({
+        ...notice,
+        shownInRoomId: currentRoomIdRef.current,
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    setManualContinueNotice((current) => {
+      if (!current) return null;
+      if (current.originRoomId && current.originRoomId === roomId) {
+        return null;
+      }
+      if (current.shownInRoomId !== roomId) {
+        return null;
+      }
+      return current;
+    });
+  }, [roomId]);
+
+  const handleAutoResumeAfterDecision = useCallback(
+    async (
+      decision: PendingAirlockDecision,
+      receipt: AirlockDecisionReceipt,
+    ): Promise<AirlockAutoResumeResult> => {
+      const initiatedRoomId = roomId;
+      if (!privacy.allowed()) {
+        return {
+          resumed: false,
+          originRoomId: receipt.origin_verified ? receipt.room_id : undefined,
+        };
+      }
+      const resumableRunIds = new Set(
+        agentStreaming.runStatuses
+          .filter((run) => !isRunWorking(run) && Boolean(run.run_id))
+          .map((run) => run.run_id),
+      );
+      const gate = evaluateAirlockAutoResumeGate({
+        decision,
+        receipt,
+        initiatedRoomId,
+        currentRoomId: currentRoomIdRef.current,
+        resumableRunIds,
+      });
+      if (!gate.allowed || !dock.redeliverRoomRun) {
+        return {
+          resumed: false,
+          originRoomId: gate.allowed ? gate.roomId : gate.originRoomId,
+        };
+      }
       try {
-        const result = await dock.redeliverRoomRun(latestStopped.run_id);
-        if (result.status === "redelivered") {
-          return;
+        const result = await dock.redeliverRoomRun(gate.runId);
+        if (
+          result.status === "redelivered" &&
+          currentRoomIdRef.current === initiatedRoomId
+        ) {
+          return { resumed: true };
         }
       } catch {
-        // Fall through to sending a clean resume prompt when redeliver is unavailable.
+        // Fail closed: never fall back to sending a synthetic chat message.
       }
-    }
-    const basePrompt = translate(
-      localJuryEntryMessages.shieldInlineDecisionAutoResumePrompt,
-    );
-    if (room.kind === "direct") {
-      await sendMessage({
-        expectedMembership: privacy.audience,
-        body: basePrompt,
-        files: [],
-        mentions: [],
-      });
-      return;
-    }
-    const targetAgent =
-      (latestStopped
-        ? memberMentionOptions.find(
-            (actor) =>
-              actor.kind === "agent" && actor.id === latestStopped.agent.id,
-          )
-        : undefined) ??
-      memberMentionOptions.find((actor) => actor.kind === "agent");
-    if (targetAgent) {
-      await sendMessage({
-        expectedMembership: privacy.audience,
-        body: `@${targetAgent.display_name} ${basePrompt}`,
-        files: [],
-        mentions: [targetAgent],
-      });
-      return;
-    }
-    await sendMessage({
-      expectedMembership: privacy.audience,
-      body: basePrompt,
-      files: [],
-      mentions: [],
-    });
-  }, [
-    agentStreaming.runStatuses,
-    dock,
-    memberMentionOptions,
-    room.kind,
-    sendMessage,
-    privacy,
-  ]);
+      return {
+        resumed: false,
+        originRoomId: gate.roomId,
+      };
+    },
+    [agentStreaming.runStatuses, dock, privacy, roomId],
+  );
   if (!shareableDocuments.isError && dismissedDocsErrorKey !== undefined) {
     setDismissedDocsErrorKey(undefined);
   }
@@ -1402,11 +1436,25 @@ export function RoomChatComposerSection({
       recordOnboardingMilestone("first_chat");
     }
   }, [hasSent, recordOnboardingMilestone]);
-  const pendingAirlockDecisions = Array.isArray(
-    airlockOverview?.pending_decisions,
-  )
-    ? airlockOverview.pending_decisions
-    : [];
+  const pendingAirlockDecisions = useMemo(
+    () =>
+      filterAirlockDecisionsForRoom(airlockOverview?.pending_decisions, roomId),
+    [airlockOverview?.pending_decisions, roomId],
+  );
+  const manualContinueOriginRoomId =
+    manualContinueNotice?.originRoomId &&
+    manualContinueNotice.originRoomId !== roomId
+      ? manualContinueNotice.originRoomId
+      : undefined;
+  const manualContinueOriginRoomName =
+    manualContinueOriginRoomId &&
+    roomNamesById &&
+    Object.prototype.hasOwnProperty.call(
+      roomNamesById,
+      manualContinueOriginRoomId,
+    )
+      ? roomNamesById[manualContinueOriginRoomId]?.trim() || undefined
+      : undefined;
   const busy = Boolean(
     status === "offline" ||
     status === "reconnecting" ||
@@ -1580,9 +1628,29 @@ export function RoomChatComposerSection({
           <Suspense fallback={null}>
             <RoomAirlockDecisionBanner
               computerId={airlockOverview.computer_id}
+              currentRoomId={roomId}
               decisions={pendingAirlockDecisions}
               onAutoResume={handleAutoResumeAfterDecision}
+              onManualContinueRequired={handleManualContinueRequired}
               tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null}
+        {manualContinueNotice ? (
+          <Suspense fallback={null}>
+            <AirlockManualContinueBanner
+              onDismiss={() => setManualContinueNotice(null)}
+              onNavigateToOriginRoom={
+                manualContinueOriginRoomId && manualContinueOriginRoomName
+                  ? () => {
+                      setManualContinueNotice(null);
+                      void navigate(
+                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(manualContinueOriginRoomId)}/chat`,
+                      );
+                    }
+                  : undefined
+              }
+              originRoomName={manualContinueOriginRoomName}
             />
           </Suspense>
         ) : null}

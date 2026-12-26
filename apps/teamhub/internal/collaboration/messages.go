@@ -233,6 +233,7 @@ func (s *Service) CreateMessageWithTxGuard(
 		return idempotency.Result{}, err
 	}
 	deliveryMode := content.deliveryMode
+	cancelGoal := content.cancelGoal
 	if deliveryMode == string(httpapi.MessageDeliveryModeSteer) {
 		inboxID := "room:" + room.ID
 		if room.ParentRoomID.Valid {
@@ -256,6 +257,7 @@ func (s *Service) CreateMessageWithTxGuard(
 		}
 		if !canSteer {
 			deliveryMode = string(httpapi.MessageDeliveryModeQueue)
+			cancelGoal = false
 		}
 	}
 	// The Human front checked the content against the Message contract and its
@@ -263,6 +265,8 @@ func (s *Service) CreateMessageWithTxGuard(
 	message, err := messagecreation.Persist(ctx, queries, messagecreation.Draft{
 		ID: messageID, TenantID: room.TenantID, RoomID: room.ID, Author: actor,
 		DeliveryMode:      deliveryMode,
+		RuntimeDirectives: content.runtimeDirectives,
+		CancelGoal:        cancelGoal,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
 		Validated: true, Mentions: mentionTargets, MentionEveryone: mentionEveryone,

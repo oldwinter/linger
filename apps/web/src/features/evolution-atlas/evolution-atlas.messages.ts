@@ -990,6 +990,94 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "When a reply felt slow, it was hard to tell how much time passed before the first word appeared.",
   node_local_model_metrics_v014_after:
     "If your bot uses a managed local Pi model, open Request metrics on a completed reply. If a matching request is available, you can see the time to first token.",
+  node_everyday_engineering_modes_v014_title:
+    "Switch Everyday and Engineering modes",
+  node_everyday_engineering_modes_v014_summary:
+    "Use calm Everyday Mode with three clear settings groups, or switch into Engineering Mode without restarting.",
+  node_everyday_engineering_modes_v014_before:
+    "Everyday chats shared the same crowded controls and topbar indicators as deep developer workflows.",
+  node_everyday_engineering_modes_v014_after:
+    "Hot-switch modes while keeping drafts, open documents, and running tasks intact. Keep-awake and memory capsules move cleanly into the system tray.",
+  node_one_line_installers_v014_title: "Install with one command",
+  node_one_line_installers_v014_summary:
+    "Get LingerX Desktop on macOS, Linux, or Windows from a single terminal command or the new homepage.",
+  node_one_line_installers_v014_before:
+    "First-time setup meant picking the right archive by hand and verifying downloads manually.",
+  node_one_line_installers_v014_after:
+    "The installer checks integrity, retries flaky release fetches, and supports a zero-disk dry-run preview before writing anything.",
+  node_image_gallery_v014_title: "Browse images across chats",
+  node_image_gallery_v014_summary:
+    "Open Image Gallery in Library to filter, zoom, annotate, and jump back to images from any conversation.",
+  node_image_gallery_v014_before:
+    "Finding a generated image meant remembering which conversation it lived in and scrolling back through history.",
+  node_image_gallery_v014_after:
+    "Remove an image from the gallery to tidy the grid locally while keeping the original intact in its conversation.",
+  node_watch_pip_v014_title: "Follow browser work in Watch PiP",
+  node_watch_pip_v014_summary:
+    "Pop out a floating desktop preview window while an assistant browses in Open Kitchen.",
+  node_watch_pip_v014_before:
+    "Checking an assistant’s browsing progress meant switching back to LingerX and interrupting your current app.",
+  node_watch_pip_v014_after:
+    "Sign-in and verification pages blur automatically for privacy, and the floating window stays clear of screen sharing and full-screen apps.",
+  node_model_runtime_presets_v014_title: "Tune local models before loading",
+  node_model_runtime_presets_v014_summary:
+    "Save context length, output limits, and per-model oMLX memory and KV cache caps without loading the model first.",
+  node_model_runtime_presets_v014_before:
+    "Adjusting a local model’s memory budget or context limit meant waiting for it to load first.",
+  node_model_runtime_presets_v014_after:
+    "Save presets offline for the next load, or apply and reload a running model right away. External engines remain read-only with copyable reference config.",
+  node_local_reading_progress_v014_title: "See honest local model progress",
+  node_local_reading_progress_v014_summary:
+    "When a local model reads a long prompt for more than 10 seconds, see real progress and how long it has been working.",
+  node_local_reading_progress_v014_before:
+    "A long silent pause while reading a big prompt made it hard to tell whether the local model was still working or stuck.",
+  node_local_reading_progress_v014_after:
+    "LingerX shows reading percentage, remaining input size, and elapsed wait time, while keeping cloud and proxy speed metrics honest.",
+  node_focus_writing_v014_title: "Expand into Focus Writing",
+  node_focus_writing_v014_summary:
+    "Draft longer messages in a spacious writing sheet and choose whether Enter or Cmd/Ctrl+Enter sends.",
+  node_focus_writing_v014_before:
+    "Editing multi-paragraph prompts in a compact input box felt cramped, and pressing Enter could send too early.",
+  node_focus_writing_v014_after:
+    "Collapse the sheet with Escape without losing your draft or cursor position. Input method composition never triggers an accidental send.",
+  node_archive_search_reopen_v014_title:
+    "Search archives and reopen side chats",
+  node_archive_search_reopen_v014_summary:
+    "Filter archived conversations inline and restore the most recently closed side chat in one click.",
+  node_archive_search_reopen_v014_before:
+    "Finding an archived thread or undoing an accidental side-chat close took several extra steps.",
+  node_archive_search_reopen_v014_after:
+    "Archived search falls back cleanly to local titles and summaries offline, and closed side chats reopen in last-closed-first order.",
+  node_assistant_rapport_v014_title: "Grow assistant rapport gently",
+  node_assistant_rapport_v014_summary:
+    "On desktop, assistants can quietly note up to 15 everyday collaboration preferences when idle.",
+  node_assistant_rapport_v014_before:
+    "Small communication habits either stayed unwritten or cluttered the hard rules list.",
+  node_assistant_rapport_v014_after:
+    "Lock, delete, or restore any noted habit from Settings. Rapport always stays below your hard rules and never stores private facts.",
+  node_terminal_workbench_v014_title: "Stream rich sessions in the terminal",
+  node_terminal_workbench_v014_summary:
+    "Follow terminal conversations with rich streaming cards, a subagent drawer, image lightbox, and multi-file quote tray.",
+  node_terminal_workbench_v014_before:
+    "Long terminal runs mixed raw output with status prompts and made reviewing changed files tedious.",
+  node_terminal_workbench_v014_after:
+    "Repair desktop sessions in one click, spot quota or slot warnings early, and use opt-in sleep, read-only archive, and command discovery.",
+  node_verification_apps_stop_v014_title:
+    "Review checks, apps, and stop status",
+  node_verification_apps_stop_v014_summary:
+    "See multi-agent verification rollups in chat, discover unconnected apps in the @ menu, and retry slow stops.",
+  node_verification_apps_stop_v014_before:
+    "Comparing findings across helpers meant hopping between threads, and an unconfirmed stop left you guessing.",
+  node_verification_apps_stop_v014_after:
+    "Jump straight back to a helper’s source thread to follow up, connect apps from the @ picker, and get 8-second stop-retry feedback that survives compaction.",
+  node_daemon_quota_hygiene_v014_title:
+    "Steadier memory, quota, and proxy routing",
+  node_daemon_quota_hygiene_v014_summary:
+    "Background services reclaim idle memory, refresh stale Antigravity quota proactively, and route cleanly behind TUN proxies.",
+  node_daemon_quota_hygiene_v014_before:
+    "Long sessions could accumulate background caches, and stale quota files or TUN proxies could stall requests.",
+  node_daemon_quota_hygiene_v014_after:
+    "Idle eviction and streaming bounds hold daemon memory steady, Antigravity refreshes quota and sign-in checks reliably, and web search and relays work behind proxy setups.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {

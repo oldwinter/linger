@@ -35,14 +35,16 @@ type Entitlement struct {
 
 // RelayStatus mirrors TeamHub's CompanionRelayStatusResponse schema.
 type RelayStatus struct {
-	Enabled            bool     `json:"enabled"`
-	AirGapped          bool     `json:"air_gapped"`
-	RelayURL           string   `json:"relay_url"`
-	StaticPublicKey    string   `json:"static_public_key"`
-	SPKIPins           []string `json:"spki_pins"`
-	Connected          bool     `json:"connected"`
-	LANAddresses       []string `json:"lan_addresses"`
-	TailscaleAddresses []string `json:"tailscale_addresses"`
+	Enabled               bool     `json:"enabled"`
+	AirGapped             bool     `json:"air_gapped"`
+	RelayURL              string   `json:"relay_url"`
+	StaticPublicKey       string   `json:"static_public_key"`
+	SPKIPins              []string `json:"spki_pins"`
+	Connected             bool     `json:"connected"`
+	LANAddresses          []string `json:"lan_addresses"`
+	TailscaleAddresses    []string `json:"tailscale_addresses"`
+	VPNAddresses          []string `json:"vpn_addresses,omitempty"`
+	ManualVirtualNetHosts []string `json:"manual_virtual_net_hosts,omitempty"`
 }
 
 // GardenDeployment captures the read-only summary fields of a hosted Garden.
@@ -136,6 +138,8 @@ type ReadOnlySummary struct {
 	HostRelaySPKIPinCount int               `json:"host_relay_spki_pin_count"`
 	LANAddresses          []string          `json:"lan_addresses"`
 	TailscaleAddresses    []string          `json:"tailscale_addresses"`
+	VPNAddresses          []string          `json:"vpn_addresses"`
+	ManualVirtualNetHosts []string          `json:"manual_virtual_net_hosts"`
 	FetchedAt             time.Time         `json:"fetched_at"`
 }
 
@@ -204,6 +208,10 @@ func BuildReadOnlySummary(status StatusResponse, snapshots []SnapshotSummary, no
 	copy(lanAddrs, status.Relay.LANAddresses)
 	tsAddrs := make([]string, len(status.Relay.TailscaleAddresses))
 	copy(tsAddrs, status.Relay.TailscaleAddresses)
+	vpnAddrs := make([]string, len(status.Relay.VPNAddresses))
+	copy(vpnAddrs, status.Relay.VPNAddresses)
+	manualVirtualNetHosts := make([]string, len(status.Relay.ManualVirtualNetHosts))
+	copy(manualVirtualNetHosts, status.Relay.ManualVirtualNetHosts)
 
 	mode := strings.TrimSpace(status.Mode)
 	if mode == "" {
@@ -254,6 +262,8 @@ func BuildReadOnlySummary(status StatusResponse, snapshots []SnapshotSummary, no
 		HostRelaySPKIPinCount: len(status.Relay.SPKIPins),
 		LANAddresses:          lanAddrs,
 		TailscaleAddresses:    tsAddrs,
+		VPNAddresses:          vpnAddrs,
+		ManualVirtualNetHosts: manualVirtualNetHosts,
 		FetchedAt:             now.UTC(),
 	}
 }
