@@ -23,6 +23,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { roomSurfaceMessages as m } from "../../room-surface.messages";
+import { truncateCodePointsSafe } from "../followup-lingerx/followup-extractor";
+import { uxCoreChatW8bMessages as ux } from "../ux-core-chat-w8b.messages";
 
 import { roomPinsQueryOptions } from "../../room-queries";
 import { PinnedMessageLinkCopy } from "./pinned-message-link-copy";
@@ -48,7 +50,8 @@ export function PinnedMessagesControl({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [openedRoom, setOpenedRoom] = useState<string>();
-  const [open, setOpen] = useState(false);
+  const [openRoomId, setOpenRoomId] = useState<string | null>(null);
+  const open = openRoomId === roomId;
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { data, isError, isPending, refetch } = useQuery(
@@ -76,8 +79,12 @@ export function PinnedMessagesControl({
     ? data.items.filter((pin): pin is MessagePin => Boolean(pin?.message?.id))
     : [];
   // The filter is view state for this opening in this Room; closing the panel
-  // or opening another Room starts it over.
-  const [query, setQuery] = useState("");
+  // or opening another Room starts it over without cascading effect state.
+  const [scopedQuery, setScopedQuery] = useState<{
+    roomId: string;
+    value: string;
+  }>({ roomId, value: "" });
+  const query = open && scopedQuery.roomId === roomId ? scopedQuery.value : "";
   const listRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef(0);
   const restoreScroll = useRef(false);
@@ -151,8 +158,12 @@ export function PinnedMessagesControl({
         event.target instanceof Node &&
         !rootRef.current.contains(event.target) &&
         !panelRef.current?.contains(event.target)
-      )
-        setOpen(false);
+      ) {
+        setOpenRoomId(null);
+        setScopedQuery({ roomId, value: "" });
+        scrollRef.current = 0;
+        restoreScroll.current = false;
+      }
     }
     function onKeyDown(event: KeyboardEvent) {
       onEscape(event);
@@ -163,11 +174,6 @@ export function PinnedMessagesControl({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
-  useEffect(() => {
-    setQuery("");
-    scrollRef.current = 0;
-    restoreScroll.current = false;
   }, [open, roomId]);
   useLayoutEffect(() => {
     if (!restoreScroll.current) return;
@@ -177,7 +183,10 @@ export function PinnedMessagesControl({
   const filtering = query.trim().length > 0;
   const search = searchPinnedMessages(pins, query);
   function closePanel() {
-    setOpen(false);
+    setOpenRoomId(null);
+    setScopedQuery({ roomId, value: "" });
+    scrollRef.current = 0;
+    restoreScroll.current = false;
     rootRef.current
       ?.querySelector<HTMLButtonElement>(":scope > button")
       ?.focus();
@@ -185,7 +194,7 @@ export function PinnedMessagesControl({
   function changeQuery(next: string) {
     // Clearing returns the list the person had scrolled through before.
     if (!next.trim() && filtering) restoreScroll.current = true;
-    setQuery(next);
+    setScopedQuery({ roomId, value: next });
   }
   function rememberScroll(event: UIEvent<HTMLDivElement>) {
     if (!filtering) scrollRef.current = event.currentTarget.scrollTop;
@@ -202,7 +211,10 @@ export function PinnedMessagesControl({
         className="!rounded-lg border-0 text-app-muted"
         onClick={() => {
           setOpenedRoom(roomId);
-          setOpen((current) => !current);
+          setScopedQuery({ roomId, value: "" });
+          scrollRef.current = 0;
+          restoreScroll.current = false;
+          setOpenRoomId((current) => (current === roomId ? null : roomId));
         }}
         size="compactIcon"
         title={
@@ -341,6 +353,17 @@ export function PinnedMessagesControl({
                         const unpinFailed =
                           unpin.isError &&
                           unpin.variables?.message.id === pin.message.id;
+                        const plainText =
+                          markdownPlainText(pin.message.raw_message) ||
+                          (typeof pin.message.raw_message === "string"
+                            ? pin.message.raw_message
+                            : "");
+                        const targetPreview = truncateCodePointsSafe(
+                          plainText.trim() ||
+                            pin.message.author?.display_name?.trim() ||
+                            pin.message.id,
+                          48,
+                        );
                         return (
                           <li
                             className="rounded-md p-2 hover:bg-accent"
@@ -353,22 +376,18 @@ export function PinnedMessagesControl({
                               />
                             </p>
                             <p className="line-clamp-2 text-xs text-app-ink [overflow-wrap:anywhere]">
-                              <HighlightedText
-                                query={query}
-                                text={
-                                  markdownPlainText(pin.message.raw_message) ||
-                                  (typeof pin.message.raw_message === "string"
-                                    ? pin.message.raw_message
-                                    : "")
-                                }
-                              />
+                              <HighlightedText query={query} text={plainText} />
                             </p>
                             <div className="mt-1 flex items-center gap-1">
                               <Button
+                                aria-label={t(ux.goToPinnedMessageTarget, {
+                                  preview: targetPreview,
+                                })}
                                 className="justify-start"
                                 onClick={() => {
                                   onJump(pin.message.id);
-                                  setOpen(false);
+                                  setOpenRoomId(null);
+                                  setScopedQuery({ roomId, value: "" });
                                 }}
                                 size="compact"
                                 tone="ghost"
@@ -376,6 +395,9 @@ export function PinnedMessagesControl({
                                 {t(m.goToMessage)}
                               </Button>
                               <Button
+                                aria-label={t(ux.unpinMessageTarget, {
+                                  preview: targetPreview,
+                                })}
                                 data-voice-risk="never"
                                 disabled={unpinning}
                                 onClick={() => {

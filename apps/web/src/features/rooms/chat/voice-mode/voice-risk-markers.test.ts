@@ -193,6 +193,10 @@ const notActions: Record<string, string> = {
     "folds the inline webhook deliveries log in place; it closes no dialog or panel",
   "/src/features/webhooks/webhooks-management-section.tsx: webhooks.hideDeliveries":
     "folds the inline webhook deliveries log in place; it closes no dialog or panel",
+  "/src/features/rooms/side-chat/side-chat-strip.tsx: sideChat.archivedToggle":
+    "expands or collapses the read-only archived side chats dropdown in place; it archives nothing",
+  "/src/features/rooms/side-chat/side-chat-strip.tsx: sideChat.archivedBadge":
+    "read-only Archived status badge inside a side chat tab switcher; clicking only switches tabs",
 };
 
 type Need = "confirm" | "never" | "close";
