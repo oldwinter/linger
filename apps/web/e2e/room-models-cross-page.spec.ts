@@ -7,6 +7,7 @@ import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client
 import {
   buildMetrics,
   installComputerProbes,
+  runAndAwaitResponse,
   runWithModelErrorObservation,
 } from "./local-model-test-support";
 
@@ -57,18 +58,23 @@ async function signIn(page: Page, tenantId: string) {
   const isLocalOrigin = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
     new URL(page.url()).hostname,
   );
-  const initialPolicy = isLocalOrigin
-    ? page.waitForResponse(
-        (response) =>
-          response.request().method() === "GET" &&
-          new URL(response.url()).pathname ===
-            `/v0/tenants/${tenantId}/enterprise/security-policy`,
-      )
-    : undefined;
-  initialPolicy?.catch(() => undefined);
-  await page.getByRole("button", { name: "Log in", exact: true }).click();
-  await expect(page).toHaveURL(/\/t\/[^/]+\//);
-  await initialPolicy;
+  const doLogin = async () => {
+    await page.getByRole("button", { name: "Log in", exact: true }).click();
+    await expect(page).toHaveURL(/\/t\/[^/]+\//);
+  };
+  if (isLocalOrigin) {
+    await runAndAwaitResponse(
+      page,
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname ===
+          `/v0/tenants/${tenantId}/enterprise/security-policy`,
+      doLogin,
+      { description: `/v0/tenants/${tenantId}/enterprise/security-policy` },
+    );
+  } else {
+    await doLogin();
+  }
 }
 
 function absentFirstLocalModelsSnapshot(
@@ -401,22 +407,29 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
           new RegExp(`/t/${tenantId}/settings/general$`),
         );
 
-        const localModelsLoaded = page.waitForResponse(
+        await runAndAwaitResponse(
+          page,
           (response) =>
             response.request().method() === "GET" &&
             response.status() === 200 &&
             new URL(response.url()).pathname ===
               `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
+          async () => {
+            await page
+              .getByRole("navigation", {
+                name: "Settings sections",
+                exact: true,
+              })
+              .getByRole("link", { name: "Models", exact: true })
+              .click();
+            await expect(page).toHaveURL(
+              new RegExp(`/t/${tenantId}/settings/models`),
+            );
+          },
+          {
+            description: `/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`,
+          },
         );
-        void localModelsLoaded.catch(() => undefined);
-        await page
-          .getByRole("navigation", { name: "Settings sections", exact: true })
-          .getByRole("link", { name: "Models", exact: true })
-          .click();
-        await expect(page).toHaveURL(
-          new RegExp(`/t/${tenantId}/settings/models`),
-        );
-        await localModelsLoaded;
 
         expect(localModelsGetCount).toBeGreaterThanOrEqual(1);
         await expect(

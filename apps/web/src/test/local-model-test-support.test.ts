@@ -11,6 +11,7 @@ import {
   navigateAndAwaitEnterprise,
   observeModelErrors,
   parseErrorCodeFromBody,
+  runAndAwaitResponse,
   runWithModelErrorObservation,
 } from "../../e2e/local-model-test-support";
 
@@ -954,6 +955,81 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     expect(h.activeListenerCount()).toBe(0);
   });
 
+  it("clears expected fragment on literal empty # in redirect Location (/A -> /B#old -> 302 /A#)", async () => {
+    const startUrl =
+      "http://127.0.0.1:3008/t/tenant_acme/settings/models?computer=A&tab=local";
+    const targetWithOldHash =
+      "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat#old";
+    const targetNoHash =
+      "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat";
+    const h = createFakePage({ initialUrl: startUrl });
+
+    let done = false;
+    const navPromise = navigateAndAwaitEnterprise(
+      h.page,
+      "tenant_acme",
+      targetWithOldHash,
+      {
+        includeStatus: true,
+        settleObservedRequests: async () => undefined,
+        timeoutMs: 1_000,
+      },
+      async () => undefined,
+    ).then(() => {
+      done = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const navReq1 = makeRequest(targetNoHash, "GET", null, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq1);
+    h.emitResponse(
+      makeResponse(navReq1, 302, "", targetNoHash, {
+        Location: "/t/tenant_acme/settings/models?computer=A&tab=local#",
+      }),
+    );
+    const navReq2 = makeRequest(startUrl, "GET", navReq1, {
+      frame: h.mainFrame,
+      isNavigationRequest: true,
+    });
+    h.emitRequest(navReq2);
+
+    // #old was cleared by the literal `#`, so #old + both responses must NOT commit or resolve.
+    h.emitFrameNavigated(`${startUrl}#old`);
+    const staleStatus = makeRequest(ENTERPRISE_STATUS_URL);
+    const stalePolicy = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(staleStatus);
+    h.emitRequest(stalePolicy);
+    h.emitResponse(
+      makeResponse(staleStatus, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    h.emitResponse(
+      makeResponse(stalePolicy, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(done).toBe(false);
+
+    // Committing on startUrl (empty fragment) accepts post-commit responses and resolves.
+    h.emitFrameNavigated(startUrl);
+    const postStatus = makeRequest(ENTERPRISE_STATUS_URL);
+    const postPolicy = makeRequest(SECURITY_POLICY_URL);
+    h.emitRequest(postStatus);
+    h.emitRequest(postPolicy);
+    h.emitResponse(
+      makeResponse(postStatus, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+    h.emitResponse(
+      makeResponse(postPolicy, 404, jsonError("ENTERPRISE_MODE_DISABLED")),
+    );
+
+    await navPromise;
+    expect(done).toBe(true);
+    expect(h.activeListenerCount()).toBe(0);
+  });
+
   it("detaches all listeners immediately when navigate() rejects or post-commit wait times out", async () => {
     const hReject = createFakePage({
       initialUrl: "http://127.0.0.1:3008/t/tenant_acme/rooms/room_1/chat",
@@ -1005,5 +1081,81 @@ describe("navigateAndAwaitEnterprise (post-commit enterprise wait)", () => {
     );
     expect(hTimeout.activeListenerCount()).toBe(0);
     expect(hTimeout.offCalls).toHaveLength(hTimeout.onCalls.length);
+  });
+});
+
+describe("runAndAwaitResponse (cancellable response wait)", () => {
+  it("resolves on matching response during or after action, times out cleanly, and detaches on action error", async () => {
+    // 1. Resolves when response arrives during action.
+    const hDuring = createFakePage();
+    const duringReq = makeRequest(SECURITY_POLICY_URL);
+    const duringRes = makeResponse(
+      duringReq,
+      404,
+      jsonError("ENTERPRISE_MODE_DISABLED"),
+    );
+    const matchedDuring = await runAndAwaitResponse(
+      hDuring.page,
+      (res) =>
+        res.request().method() === "GET" &&
+        new URL(res.url()).pathname ===
+          "/v0/tenants/tenant_acme/enterprise/security-policy",
+      async () => {
+        hDuring.emitResponse(duringRes);
+      },
+      { description: "security-policy", timeoutMs: 200 },
+    );
+    expect(matchedDuring).toBe(duringRes);
+    expect(hDuring.activeListenerCount()).toBe(0);
+    expect(hDuring.offCalls).toHaveLength(hDuring.onCalls.length);
+
+    // 2. Resolves when response arrives asynchronously after action returns.
+    const hAfter = createFakePage();
+    const afterReq = makeRequest(SECURITY_POLICY_URL);
+    const afterRes = makeResponse(
+      afterReq,
+      404,
+      jsonError("ENTERPRISE_MODE_DISABLED"),
+    );
+    const afterPromise = runAndAwaitResponse(
+      hAfter.page,
+      (res) =>
+        res.request().method() === "GET" &&
+        new URL(res.url()).pathname ===
+          "/v0/tenants/tenant_acme/enterprise/security-policy",
+      async () => undefined,
+      { description: "security-policy", timeoutMs: 500 },
+    );
+    setTimeout(() => hAfter.emitResponse(afterRes), 10);
+    expect(await afterPromise).toBe(afterRes);
+    expect(hAfter.activeListenerCount()).toBe(0);
+
+    // 3. Times out cleanly with description and detaches listener.
+    const hTimeout = createFakePage();
+    await expect(
+      runAndAwaitResponse(
+        hTimeout.page,
+        () => false,
+        async () => undefined,
+        { description: "local-models", timeoutMs: 25 },
+      ),
+    ).rejects.toThrow(/Timed out after 25ms waiting for local-models/);
+    expect(hTimeout.activeListenerCount()).toBe(0);
+    expect(hTimeout.offCalls).toHaveLength(hTimeout.onCalls.length);
+
+    // 4. Detaches listener immediately when action throws.
+    const hThrow = createFakePage();
+    await expect(
+      runAndAwaitResponse(
+        hThrow.page,
+        () => true,
+        async () => {
+          throw new Error("click failed");
+        },
+        { description: "local-models", timeoutMs: 500 },
+      ),
+    ).rejects.toThrow(/click failed/);
+    expect(hThrow.activeListenerCount()).toBe(0);
+    expect(hThrow.offCalls).toHaveLength(hThrow.onCalls.length);
   });
 });

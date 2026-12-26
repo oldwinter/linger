@@ -413,7 +413,7 @@ export async function navigateAndAwaitEnterprise(
       const loc = locKey ? headers[locKey] : undefined;
       if (loc) {
         const locUrl = URL.parse(loc, res.url());
-        if (locUrl?.hash) expectedHash = locUrl.hash;
+        if (locUrl && loc.includes("#")) expectedHash = locUrl.hash;
       }
     }
     if (!postCommitRequests.has(req) || req.method() !== "GET") return;
@@ -446,6 +446,53 @@ export async function navigateAndAwaitEnterprise(
     page.off("request", onRequest);
     page.off("requestfailed", onRequestFailed);
     page.off("framenavigated", onFrameNavigated);
+    page.off("response", onResponse);
+  }
+}
+
+export async function runAndAwaitResponse(
+  page: Page,
+  predicate: (response: Response) => boolean,
+  action: () => Promise<unknown>,
+  {
+    description = "matching response",
+    timeoutMs = 15_000,
+  }: { description?: string; timeoutMs?: number } = {},
+): Promise<Response> {
+  let matched: Response | undefined;
+  let resolveMatched!: (res: Response) => void;
+  const matchedPromise = new Promise<Response>((resolve) => {
+    resolveMatched = resolve;
+  });
+  const onResponse = (res: Response) => {
+    if (matched) return;
+    try {
+      if (!predicate(res)) return;
+    } catch {
+      return;
+    }
+    matched = res;
+    resolveMatched(res);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    page.on("response", onResponse);
+    await action();
+    if (matched) return matched;
+    const result = await Promise.race([
+      matchedPromise,
+      new Promise<typeof TIMED_OUT>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs, TIMED_OUT);
+      }),
+    ]);
+    if (result === TIMED_OUT) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for ${description}`,
+      );
+    }
+    return result;
+  } finally {
+    clearTimeout(timer);
     page.off("response", onResponse);
   }
 }

@@ -11,6 +11,7 @@ import {
   buildMetrics,
   installComputerProbes,
   navigateAndAwaitEnterprise,
+  runAndAwaitResponse,
   runWithModelErrorObservation,
 } from "./local-model-test-support";
 
@@ -1199,18 +1200,27 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         const isLocalOrigin = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
           new URL(page.url()).hostname,
         );
-        const initialPolicy = isLocalOrigin
-          ? page.waitForResponse(
-              (response) =>
-                response.request().method() === "GET" &&
-                new URL(response.url()).pathname ===
-                  `/v0/tenants/${tenantId}/enterprise/security-policy`,
-            )
-          : undefined;
-        initialPolicy?.catch(() => undefined);
-        await page.getByRole("button", { name: "Log in", exact: true }).click();
-        await expect(page).toHaveURL(/\/t\/[^/]+\//);
-        await initialPolicy;
+        const doLogin = async () => {
+          await page
+            .getByRole("button", { name: "Log in", exact: true })
+            .click();
+          await expect(page).toHaveURL(/\/t\/[^/]+\//);
+        };
+        if (isLocalOrigin) {
+          await runAndAwaitResponse(
+            page,
+            (response) =>
+              response.request().method() === "GET" &&
+              new URL(response.url()).pathname ===
+                `/v0/tenants/${tenantId}/enterprise/security-policy`,
+            doLogin,
+            {
+              description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
+            },
+          );
+        } else {
+          await doLogin();
+        }
 
         // An outstanding decision intentionally suppresses the ambient notice.
         const inbox = `/v0/tenants/${tenantId}/inbox/needs-you`;
