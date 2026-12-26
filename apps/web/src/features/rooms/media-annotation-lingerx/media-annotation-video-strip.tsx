@@ -300,7 +300,7 @@ function VideoLocalAsrDrawer({
             value={asr.query}
           />
           {filteredSegments.length > 0 ? (
-            <ul className="workspace-scrollbar max-h-36 divide-y divide-app-border/60 overflow-y-auto rounded-lg border border-app-border bg-background">
+            <ul className="workspace-scrollbar max-h-36 divide-y divide-border/60 overflow-y-auto rounded-lg border border-app-border bg-background">
               {filteredSegments.map((segment) => {
                 const stamp = formatTimestamp(segment.startSec, {
                   includeTenths: true,
@@ -312,7 +312,7 @@ function VideoLocalAsrDrawer({
                         text: segment.text,
                         time: stamp,
                       })}
-                      className="flex w-full items-start gap-2.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-surface-soft focus-visible:bg-app-selected focus-visible:outline-none"
+                      className="flex w-full items-start gap-2.5 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-surface-soft focus-visible:bg-muted focus-visible:outline-none"
                       data-testid={`media-annotation-video-asr-hit-${segment.id}`}
                       onClick={() => onSeek(segment.startSec)}
                       type="button"

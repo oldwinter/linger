@@ -154,6 +154,12 @@ type DragInteraction =
 const DRAG_CLICK_THRESHOLD_PX = 4;
 const POPOVER_TARGET_WIDTH_PX = 272;
 const POPOVER_EDGE_MARGIN_PX = 12;
+// Keep the mask palette in the lazy studio instead of generating global utilities.
+const MOSAIC_PREVIEW_STYLE = {
+  backgroundColor: "#18181b",
+  backgroundImage: "repeating-conic-gradient(#18181b 0% 25%, #27272a 0% 50%)",
+  backgroundSize: "12px 12px",
+};
 
 /**
  * Interactive Pin & Box annotation stage. Keeps the interactive overlay locked
@@ -946,10 +952,7 @@ export function MediaAnnotationStage({
               tool === "redact"
                 ? {
                     ...draftPreviewRect,
-                    backgroundColor: "#18181b",
-                    backgroundImage:
-                      "repeating-conic-gradient(#18181b 0% 25%, #27272a 0% 50%)",
-                    backgroundSize: "12px 12px",
+                    ...MOSAIC_PREVIEW_STYLE,
                     borderColor: "#e4e4e7",
                   }
                 : tool === "ocr"
@@ -1216,7 +1219,7 @@ function RedactMarker({
     >
       <button
         aria-label={label}
-        className={`h-full w-full cursor-move rounded-sm border border-zinc-300/80 shadow-sm transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait ${
+        className={`h-full w-full cursor-move rounded-sm border shadow-sm transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait ${
           selected ? "ring-2 ring-app-focus" : ""
         }`}
         disabled={disabled}
@@ -1233,22 +1236,24 @@ function RedactMarker({
           }
         }}
         onPointerDown={onPointerDownMove}
-        style={{
-          backgroundColor: "#18181b",
-          backgroundImage:
-            "repeating-conic-gradient(#18181b 0% 25%, #27272a 0% 50%)",
-          backgroundSize: "12px 12px",
-        }}
+        style={{ ...MOSAIC_PREVIEW_STYLE, borderColor: "#d4d4d8cc" }}
         title={label}
         type="button"
       >
-        <span className="pointer-events-none absolute top-1 left-1 inline-flex size-5 items-center justify-center rounded-full bg-zinc-900/90 text-zinc-100 ring-1 ring-white/40">
+        <span
+          className="pointer-events-none absolute top-1 left-1 inline-flex size-5 items-center justify-center rounded-full text-zinc-100"
+          style={{
+            backgroundColor:
+              "color-mix(in oklab, var(--color-zinc-900) 90%, transparent)",
+            boxShadow: "0 0 0 1px #fff6",
+          }}
+        >
           <Icon icon={ShieldCheckIcon} size={11} />
         </span>
       </button>
       <button
         aria-label={t(m.deleteRedactAria, { number: mask.number })}
-        className="absolute -top-2 -right-2 inline-flex size-5 items-center justify-center rounded-full border border-white/80 bg-zinc-900 text-zinc-100 shadow-sm transition-colors hover:bg-destructive hover:text-destructive-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+        className="absolute -top-2 -right-2 inline-flex size-5 items-center justify-center rounded-full border bg-zinc-900 text-zinc-100 shadow-sm transition-colors hover:bg-destructive hover:text-destructive-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
         data-annotation-interactive="true"
         data-testid={`annotation-redact-delete-${mask.number}`}
         data-voice-risk="never"
@@ -1257,6 +1262,7 @@ function RedactMarker({
           event.stopPropagation();
           onDelete();
         }}
+        style={{ borderColor: "#fffc" }}
         title={t(m.deleteRedactAria, { number: mask.number })}
         type="button"
       >
@@ -1264,10 +1270,11 @@ function RedactMarker({
       </button>
       <button
         aria-label={t(m.resizeRedactAria, { number: mask.number })}
-        className="absolute -right-2 -bottom-2 size-4 cursor-nwse-resize rounded-full border-2 border-white bg-zinc-800 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait"
+        className="absolute -right-2 -bottom-2 size-4 cursor-nwse-resize rounded-full border-2 border-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait"
         data-annotation-interactive="true"
         disabled={disabled}
         onPointerDown={onPointerDownResize}
+        style={{ backgroundColor: "#27272a" }}
         type="button"
       />
     </div>
