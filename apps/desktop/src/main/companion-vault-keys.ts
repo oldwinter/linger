@@ -24,7 +24,7 @@ import {
   parseManualVirtualNetHosts,
   validateManualVirtualNetHosts,
 } from "./companion/network.js";
-import { isValidCompanionEndpointUrl } from "./config.js";
+import { type DesktopConfig, isValidCompanionEndpointUrl } from "./config.js";
 import {
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
@@ -1241,6 +1241,7 @@ function stringArraysEqual(
 export async function syncManualVirtualNetHostsToTeamHub(options: {
   readonly serverUrl?: string;
   readonly hosts: readonly string[];
+  readonly readConfig?: () => Pick<DesktopConfig, "serverUrl" | "companion">;
   readonly mode?: ManualVirtualNetHostsSyncMode;
   readonly hasPendingSync?: boolean;
   readonly resolveAuthToken?: () => string | undefined;
@@ -1341,6 +1342,18 @@ export async function syncManualVirtualNetHostsToTeamHub(options: {
       }
     }
 
+    // A newer save may have completed while the capability GET was in flight.
+    const latest = options.readConfig?.();
+    if (
+      latest &&
+      (latest.serverUrl?.trim() !== serverUrl ||
+        !stringArraysEqual(
+          latest.companion?.manualVirtualNetHosts ?? [],
+          options.hosts,
+        ))
+    ) {
+      return { ok: false };
+    }
     const response = await fetchFn(target, {
       method: "PATCH",
       headers,

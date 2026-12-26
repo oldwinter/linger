@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,6 +309,66 @@ func TestClientProbeAndSelectEndpointHonorsVPNPreference(t *testing.T) {
 	}
 	if !vpnCalled || lanCalled || res.Target.Via != "vpn" || client.ActiveRouteTier() != relaytransport.RouteVPN {
 		t.Fatalf("vpn preference mismatch: vpnCalled=%v lanCalled=%v target=%+v tier=%q", vpnCalled, lanCalled, res.Target, client.ActiveRouteTier())
+	}
+}
+
+func TestMixedProbeVisitsEachNoiseRouteOnceAndReportsRelayFallback(t *testing.T) {
+	host, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	offline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			attempts.Add(1)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer offline.Close()
+	relay := startInlineNoiseServer(t, host, http.NotFoundHandler())
+	defer relay.Close()
+	relayURL := "ws" + relay.URL[len("http"):]
+	client, err := NewClient(ClientConfig{
+		BaseURL:         offline.URL,
+		VPNNoiseURLs:    []string{"ws" + offline.URL[len("http"):]},
+		RelayURL:        relayURL,
+		HostPublicKey:   relaytransport.EncodeKey(host.Public),
+		PhonePrivateKey: phone.Private,
+		Mode:            AuthModeCompanion,
+		AllowPlainHTTP:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	res, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Target.Via != relaytransport.RouteRelay || res.Target.URL != relayURL {
+		t.Errorf("reported %+v for active tier %q, want relay at %s", res.Target, client.ActiveRouteTier(), relayURL)
+	}
+	client.SetRelayRoutes("", nil)
+	attempts.Store(0)
+	if _, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second); err == nil {
+		t.Fatal("unexpected successful probe with all endpoints offline")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("offline VPN attempted %d times in one probe, want 1", got)
+	}
+
+	client.SetVPNEndpoints([]string{relayURL})
+	for _, pref := range []string{relaytransport.RouteVPN, relaytransport.RouteVirtualLANOnly} {
+		client.SetPreferredRoute(pref)
+		res, err := client.ProbeAndSelectEndpoint(t.Context(), time.Second)
+		if err != nil || res.Target.Via != relaytransport.RouteVPN || res.Target.URL != relayURL {
+			t.Fatalf("preference %s returned %+v, %v, want the live VPN", pref, res.Target, err)
+		}
 	}
 }
 

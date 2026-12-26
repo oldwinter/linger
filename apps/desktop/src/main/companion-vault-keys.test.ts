@@ -1623,6 +1623,29 @@ describe("DesktopIpcModule companion IPC handlers", () => {
     );
   });
 
+  it("drops a pending startup write when a newer save wins during the capability probe", async () => {
+    const serverUrl = "http://127.0.0.1:8080";
+    let saved = ["10.126.126.2"];
+    const methods: string[] = [];
+    const result = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl,
+      hosts: saved,
+      mode: "startup",
+      hasPendingSync: true,
+      readConfig: () => ({
+        serverUrl,
+        companion: { manualVirtualNetHosts: saved },
+      }),
+      fetchImpl: async (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        saved = ["10.126.126.5"];
+        return Response.json({ manual_virtual_net_hosts: saved });
+      },
+    });
+    expect(methods).toEqual(["GET"]);
+    expect(result.ok).toBe(false);
+  });
+
   it("refreshes Companion and Mesh modules on IPC update and reconciles startup sync without overwriting newer TeamHub state", async () => {
     const tmpDir = await makeTempDir();
     const configPath = path.join(tmpDir, "config.json");

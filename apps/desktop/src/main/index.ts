@@ -1501,6 +1501,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       syncManualVirtualNetHosts: (hosts, syncRequest) =>
         syncManualVirtualNetHostsToTeamHub({
           serverUrl: config.get().serverUrl,
+          readConfig: () => config.get(),
           hosts,
           ...(syncRequest?.mode ? { mode: syncRequest.mode } : {}),
           ...(syncRequest?.hasPendingSync !== undefined
