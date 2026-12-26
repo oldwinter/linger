@@ -1,0 +1,461 @@
+package opscanvas
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var canvasColorPattern = regexp.MustCompile(`^(?:[1-6]|#[0-9A-Fa-f]{6})$`)
+
+type persistedLayoutEnvelope struct {
+	SchemaVersion int    `json:"schemaVersion"`
+	TenantID      string `json:"tenantId"`
+	AccountID     string `json:"accountId"`
+	Layout        Layout `json:"layout"`
+}
+
+type persistedQueueRulesEnvelope struct {
+	SchemaVersion int         `json:"schemaVersion"`
+	TenantID      string      `json:"tenantId"`
+	Rules         []QueueRule `json:"rules"`
+}
+
+// sidecarStore persists per-tenant/account canvas layouts and per-tenant
+// queue-after rules locally with 0700 directory and 0600 atomic file writes.
+type sidecarStore struct {
+	root string
+	mu   sync.RWMutex
+}
+
+func newSidecarStore(root string) *sidecarStore {
+	return &sidecarStore{
+		root: strings.TrimSpace(root),
+	}
+}
+
+// DefaultLayout returns an empty normalized layout snapshot.
+func DefaultLayout(now time.Time) Layout {
+	return Layout{
+		Version:   1,
+		ViewMode:  ViewModeTopology,
+		Nodes:     map[string]NodeGeometry{},
+		Groups:    []GroupGeometry{},
+		UpdatedAt: now.UTC(),
+	}
+}
+
+func (s *sidecarStore) layoutPath(tenantID, accountID string) string {
+	sum := sha256.Sum256([]byte("layout\x00" + tenantID + "\x00" + accountID))
+	return filepath.Join(s.root, "layouts", hex.EncodeToString(sum[:])+".json")
+}
+
+func (s *sidecarStore) queueRulesPath(tenantID string) string {
+	sum := sha256.Sum256([]byte("queue-rules\x00" + tenantID))
+	return filepath.Join(s.root, "queue-rules", hex.EncodeToString(sum[:])+".json")
+}
+
+// LoadLayout returns the persisted layout for (tenantID, accountID), or a clean
+// empty default when none has been saved yet.
+func (s *sidecarStore) LoadLayout(tenantID, accountID string, now time.Time) (Layout, error) {
+	if s == nil || s.root == "" {
+		return DefaultLayout(now), nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	raw, err := os.ReadFile(s.layoutPath(tenantID, accountID))
+	if errors.Is(err, os.ErrNotExist) {
+		return DefaultLayout(now), nil
+	}
+	if err != nil {
+		return Layout{}, fmt.Errorf("read ops canvas layout: %w", err)
+	}
+	var env persistedLayoutEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return Layout{}, fmt.Errorf("decode ops canvas layout: %w", err)
+	}
+	if env.TenantID != tenantID || env.AccountID != accountID {
+		return DefaultLayout(now), nil
+	}
+	return normalizeStoredLayout(env.Layout, now), nil
+}
+
+// SaveLayout validates and atomically persists a layout file with 0600 mode.
+func (s *sidecarStore) SaveLayout(tenantID, accountID string, input Layout, now time.Time) (Layout, error) {
+	normalized, err := ValidateAndNormalizeLayout(input, now)
+	if err != nil {
+		return Layout{}, err
+	}
+	if s == nil || s.root == "" {
+		return normalized, nil
+	}
+	env := persistedLayoutEnvelope{
+		SchemaVersion: 1,
+		TenantID:      tenantID,
+		AccountID:     accountID,
+		Layout:        normalized,
+	}
+	encoded, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return Layout{}, fmt.Errorf("encode ops canvas layout: %w", err)
+	}
+	if len(encoded) > MaxLayoutBodyBytes*2 {
+		return Layout{}, ErrPayloadTooLarge
+	}
+	encoded = append(encoded, '\n')
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded); err != nil {
+		return Layout{}, err
+	}
+	return cloneLayout(normalized), nil
+}
+
+// LoadQueueRulesLocked reads the tenant's queue-after rules; caller holds lock
+// or calls via LoadQueueRules.
+func (s *sidecarStore) LoadQueueRules(tenantID string) ([]QueueRule, error) {
+	if s == nil || s.root == "" {
+		return []QueueRule{}, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.readQueueRulesUnlocked(tenantID)
+}
+
+func (s *sidecarStore) readQueueRulesUnlocked(tenantID string) ([]QueueRule, error) {
+	if s == nil || s.root == "" {
+		return []QueueRule{}, nil
+	}
+	raw, err := os.ReadFile(s.queueRulesPath(tenantID))
+	if errors.Is(err, os.ErrNotExist) {
+		return []QueueRule{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read ops canvas queue rules: %w", err)
+	}
+	var env persistedQueueRulesEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("decode ops canvas queue rules: %w", err)
+	}
+	if env.TenantID != tenantID {
+		return []QueueRule{}, nil
+	}
+	out := make([]QueueRule, 0, len(env.Rules))
+	for _, r := range env.Rules {
+		r.TenantID = tenantID
+		out = append(out, cloneQueueRule(r))
+	}
+	return out, nil
+}
+
+func (s *sidecarStore) writeQueueRulesUnlocked(tenantID string, rules []QueueRule) error {
+	if s == nil || s.root == "" {
+		return nil
+	}
+	copied := make([]QueueRule, len(rules))
+	for i := range rules {
+		copied[i] = cloneQueueRule(rules[i])
+	}
+	env := persistedQueueRulesEnvelope{
+		SchemaVersion: 1,
+		TenantID:      tenantID,
+		Rules:         copied,
+	}
+	encoded, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode ops canvas queue rules: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomic0600(s.queueRulesPath(tenantID), encoded)
+}
+
+// ValidateAndNormalizeLayout checks geometry bounds, node/group limits, and
+// redacts user-supplied group labels before persisting.
+func ValidateAndNormalizeLayout(input Layout, now time.Time) (Layout, error) {
+	if len(input.Nodes) > MaxLayoutNodes {
+		return Layout{}, fmt.Errorf("%w: nodes count %d exceeds %d", ErrLayoutLimitExceeded, len(input.Nodes), MaxLayoutNodes)
+	}
+	if len(input.Groups) > MaxLayoutGroups {
+		return Layout{}, fmt.Errorf("%w: groups count %d exceeds %d", ErrLayoutLimitExceeded, len(input.Groups), MaxLayoutGroups)
+	}
+	version := input.Version
+	if version == 0 {
+		version = 1
+	}
+	if version < 1 {
+		return Layout{}, fmt.Errorf("%w: layout version must be >= 1", ErrInvalidInput)
+	}
+	viewMode := input.ViewMode
+	if viewMode == "" {
+		viewMode = ViewModeTopology
+	}
+	if !ValidViewMode(viewMode) {
+		return Layout{}, fmt.Errorf("%w: unsupported viewMode %q", ErrInvalidInput, viewMode)
+	}
+
+	nodes := make(map[string]NodeGeometry, len(input.Nodes))
+	for rawID, geom := range input.Nodes {
+		nodeID := strings.TrimSpace(rawID)
+		if !validOpaqueID(nodeID, MaxNodeIDLength) {
+			return Layout{}, fmt.Errorf("%w: invalid layout node id", ErrInvalidInput)
+		}
+		if err := validateFiniteRange(geom.X, MinCoord, MaxCoord, "x"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(geom.Y, MinCoord, MaxCoord, "y"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(geom.Width, MinNodeSize, MaxNodeSize, "width"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(geom.Height, MinNodeSize, MaxNodeSize, "height"); err != nil {
+			return Layout{}, err
+		}
+		nodes[nodeID] = NodeGeometry{
+			X:      geom.X,
+			Y:      geom.Y,
+			Width:  geom.Width,
+			Height: geom.Height,
+		}
+	}
+
+	seenGroups := make(map[string]struct{}, len(input.Groups))
+	groups := make([]GroupGeometry, 0, len(input.Groups))
+	for _, g := range input.Groups {
+		gid := strings.TrimSpace(g.ID)
+		if !validOpaqueID(gid, 128) {
+			return Layout{}, fmt.Errorf("%w: invalid group id", ErrInvalidInput)
+		}
+		if _, dup := seenGroups[gid]; dup {
+			return Layout{}, fmt.Errorf("%w: duplicate group id %q", ErrInvalidInput, gid)
+		}
+		seenGroups[gid] = struct{}{}
+
+		label := SanitizeSingleLine(g.Label, MaxTitleRunes)
+		if label == "" {
+			return Layout{}, fmt.Errorf("%w: group %q label is required", ErrInvalidInput, gid)
+		}
+		if err := validateFiniteRange(g.X, MinCoord, MaxCoord, "group.x"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(g.Y, MinCoord, MaxCoord, "group.y"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(g.Width, MinGroupSize, MaxGroupSize, "group.width"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(g.Height, MinGroupSize, MaxGroupSize, "group.height"); err != nil {
+			return Layout{}, err
+		}
+		color := strings.TrimSpace(g.Color)
+		if color != "" && !canvasColorPattern.MatchString(color) {
+			return Layout{}, fmt.Errorf("%w: invalid group color %q", ErrInvalidInput, color)
+		}
+		if len(g.NodeIDs) > MaxGroupNodeIDs {
+			return Layout{}, fmt.Errorf("%w: group %q nodeIds exceeds %d", ErrLayoutLimitExceeded, gid, MaxGroupNodeIDs)
+		}
+		var nodeIDs []string
+		if len(g.NodeIDs) > 0 {
+			seenMembers := make(map[string]struct{}, len(g.NodeIDs))
+			nodeIDs = make([]string, 0, len(g.NodeIDs))
+			for _, member := range g.NodeIDs {
+				id := strings.TrimSpace(member)
+				if !validOpaqueID(id, MaxNodeIDLength) {
+					return Layout{}, fmt.Errorf("%w: invalid group member node id", ErrInvalidInput)
+				}
+				if _, dup := seenMembers[id]; dup {
+					continue
+				}
+				seenMembers[id] = struct{}{}
+				nodeIDs = append(nodeIDs, id)
+			}
+			sort.Strings(nodeIDs)
+		}
+		groups = append(groups, GroupGeometry{
+			ID:      gid,
+			Label:   label,
+			X:       g.X,
+			Y:       g.Y,
+			Width:   g.Width,
+			Height:  g.Height,
+			Color:   color,
+			NodeIDs: nodeIDs,
+		})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		return groups[i].ID < groups[j].ID
+	})
+
+	var viewport *Viewport
+	if input.Viewport != nil {
+		if err := validateFiniteRange(input.Viewport.X, MinCoord, MaxCoord, "viewport.x"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(input.Viewport.Y, MinCoord, MaxCoord, "viewport.y"); err != nil {
+			return Layout{}, err
+		}
+		if err := validateFiniteRange(input.Viewport.Zoom, MinZoom, MaxZoom, "viewport.zoom"); err != nil {
+			return Layout{}, err
+		}
+		vp := *input.Viewport
+		viewport = &vp
+	}
+
+	return Layout{
+		Version:   version,
+		ViewMode:  viewMode,
+		Nodes:     nodes,
+		Groups:    groups,
+		Viewport:  viewport,
+		UpdatedAt: now.UTC(),
+	}, nil
+}
+
+func normalizeStoredLayout(layout Layout, now time.Time) Layout {
+	if layout.Version < 1 {
+		layout.Version = 1
+	}
+	if !ValidViewMode(layout.ViewMode) {
+		layout.ViewMode = ViewModeTopology
+	}
+	if layout.Nodes == nil {
+		layout.Nodes = map[string]NodeGeometry{}
+	}
+	if layout.Groups == nil {
+		layout.Groups = []GroupGeometry{}
+	}
+	if layout.UpdatedAt.IsZero() {
+		layout.UpdatedAt = now.UTC()
+	} else {
+		layout.UpdatedAt = layout.UpdatedAt.UTC()
+	}
+	return cloneLayout(layout)
+}
+
+func cloneLayout(in Layout) Layout {
+	out := Layout{
+		Version:   in.Version,
+		ViewMode:  in.ViewMode,
+		Nodes:     make(map[string]NodeGeometry, len(in.Nodes)),
+		Groups:    make([]GroupGeometry, len(in.Groups)),
+		UpdatedAt: in.UpdatedAt.UTC(),
+	}
+	for k, v := range in.Nodes {
+		out.Nodes[k] = v
+	}
+	for i, g := range in.Groups {
+		copied := g
+		if len(g.NodeIDs) > 0 {
+			copied.NodeIDs = append([]string(nil), g.NodeIDs...)
+		}
+		out.Groups[i] = copied
+	}
+	if in.Viewport != nil {
+		vp := *in.Viewport
+		out.Viewport = &vp
+	}
+	return out
+}
+
+func cloneQueueRule(in QueueRule) QueueRule {
+	out := in
+	out.CreatedAt = in.CreatedAt.UTC()
+	out.UpdatedAt = in.UpdatedAt.UTC()
+	if in.TriggeredAt != nil {
+		ts := in.TriggeredAt.UTC()
+		out.TriggeredAt = &ts
+	}
+	if in.CancelledAt != nil {
+		ts := in.CancelledAt.UTC()
+		out.CancelledAt = &ts
+	}
+	return out
+}
+
+func validateFiniteRange(v, minVal, maxVal float64, field string) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("%w: %s must be finite", ErrInvalidInput, field)
+	}
+	if v < minVal || v > maxVal {
+		return fmt.Errorf("%w: %s out of bounds [%g, %g]", ErrInvalidInput, field, minVal, maxVal)
+	}
+	return nil
+}
+
+func validOpaqueID(id string, maxLen int) bool {
+	if id == "" || len(id) > maxLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c < 0x20 || c == 0x7f || c == '\r' || c == '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+// writeFileAtomic0600 writes data to a temporary sibling file with 0600 mode,
+// calls fsync before renaming into place, and syncs the parent directory.
+func writeFileAtomic0600(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create ops canvas storage dir: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".ops-canvas-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create ops canvas temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod ops canvas temp file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write ops canvas temp file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("fsync ops canvas temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close ops canvas temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("atomic rename ops canvas file: %w", err)
+	}
+	cleanup = false
+	_ = os.Chmod(targetPath, 0o600)
+	syncDirectoryBestEffort(dir)
+	return nil
+}
+
+func syncDirectoryBestEffort(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
+}

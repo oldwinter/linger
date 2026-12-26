@@ -9328,6 +9328,16 @@ paths:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
   /v0/tenants/{tenantId}/wrapped:
     $ref: '../paths/teamhub-public-wrapped-lingerx.yaml#/tenantWrappedSummary'
+  /v0/tenants/{tenantId}/ops-canvas/snapshot:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasSnapshot'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfter'
+  /v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasQueueAfterRule'
+  /v0/tenants/{tenantId}/ops-canvas/layout:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasLayout'
+  /v0/tenants/{tenantId}/ops-canvas/export.canvas:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasExport'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

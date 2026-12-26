@@ -6055,3 +6055,38 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Read-only theatrical annual and 30-day LingerX Wrapped visual review summary for browser and desktop UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/snapshot
+    operation_id: getOpsCanvasSnapshot
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Read-only Agent Operations Canvas 2D topology snapshot for the interactive browser and desktop canvas.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/queue-after
+    operation_id: createOpsCanvasQueueAfter
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas queue-after dependency orchestration rule creation.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/queue-after/{ruleId}
+    operation_id: cancelOpsCanvasQueueAfter
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas queue-after dependency rule cancellation.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/ops-canvas/layout
+    operation_id: putOpsCanvasLayout
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned 2D canvas node coordinates, group frames, viewport, and view mode persistence.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/export.canvas
+    operation_id: exportOpsCanvasDocument
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Redacted Obsidian JSON Canvas 1.0 (.canvas) downloadable attachment export.

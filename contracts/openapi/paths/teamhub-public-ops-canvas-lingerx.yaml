@@ -1,0 +1,178 @@
+tenantOpsCanvasSnapshot:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: getOpsCanvasSnapshot
+    summary: Read the signed-in Human's tenant-scoped Agent Operations Canvas topology snapshot.
+    description: >-
+      Aggregates real observable Rooms, Side Chats, Agents, Tasks, Approvals,
+      and Automations strictly scoped to the authenticated Human's Tenant and
+      Room memberships, alongside honest concurrent occupancy conflicts,
+      active queue-after dependency rules, and persisted canvas layout.
+      Realtime invalidations arrive over GET /v0/events as resource.invalidated
+      with resource ops-canvas.
+    responses:
+      "200":
+        description: Tenant-scoped Agent Operations Canvas snapshot payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasSnapshotResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantOpsCanvasQueueAfter:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [OpsCanvas]
+    operationId: createOpsCanvasQueueAfter
+    summary: Create or idempotently replay a queue-after dependency rule on the Agent Operations Canvas.
+    description: >-
+      Queues queuedNodeId to wake once waitForNodeId enters terminal done state.
+      Enforces per-tenant node visibility, rejects self-dependencies (400
+      OPS_CANVAS_SELF_DEPENDENCY) and multi-hop dependency cycles (409
+      OPS_CANVAS_DEPENDENCY_CYCLE), and preserves idempotency by
+      (tenantId, operationId).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/CreateOpsCanvasQueueAfterRequest"
+    responses:
+      "200":
+        description: Idempotent replay of an already created queue-after rule.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasQueueAfterMutationResponse"
+      "201":
+        description: Newly created queue-after rule.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasQueueAfterMutationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantOpsCanvasQueueAfterRule:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: ruleId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [OpsCanvas]
+    operationId: cancelOpsCanvasQueueAfter
+    summary: Cancel an existing queue-after dependency rule.
+    description: >-
+      Cancels a queued rule so the queued node will never be woken by this rule,
+      returning terminal status cancelled. Re-cancelling an already cancelled
+      rule is idempotent.
+    responses:
+      "200":
+        description: Cancelled queue-after rule confirmation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasQueueAfterCancelResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantOpsCanvasLayout:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [OpsCanvas]
+    operationId: putOpsCanvasLayout
+    summary: Persist the signed-in Human's Agent Operations Canvas node and group geometry locally.
+    description: >-
+      Validates bounded node coordinates, group geometries, viewport, and view
+      mode preference and persists them atomically to tenant-and-account
+      isolated 0600 local sidecar storage.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasLayoutUpdateRequest"
+    responses:
+      "200":
+        description: Persisted normalized Agent Operations Canvas layout.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/OpsCanvasLayout"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+tenantOpsCanvasExport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [OpsCanvas]
+    operationId: exportOpsCanvasDocument
+    summary: Export the Agent Operations Canvas as a strictly redacted Obsidian JSON Canvas 1.0 (.canvas) file.
+    description: >-
+      Builds a JSON Canvas 1.0 document containing only redacted titles,
+      minimal-disclosure status summaries, group frames, and safe edge labels.
+      Strips API keys, GitHub/Slack/JWT/Bearer tokens, Cookie headers, PEM
+      private keys, and credentialed URLs before emission.
+    responses:
+      "200":
+        description: Redacted JSON Canvas 1.0 document attachment.
+        headers:
+          Content-Disposition:
+            description: Attachment filename lingerx-ops-canvas.canvas.
+            schema:
+              type: string
+        content:
+          application/json:
+            schema:
+              $ref: "../components/ops-canvas-lingerx.yaml#/components/schemas/ObsidianJsonCanvasDocument"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

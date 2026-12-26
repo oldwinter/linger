@@ -1,0 +1,687 @@
+components:
+  schemas:
+    OpsCanvasNodeKind:
+      type: string
+      enum:
+        - room
+        - side_chat
+        - agent
+        - task
+        - automation
+        - approval
+      x-enum-varnames:
+        - OpsCanvasNodeKindRoom
+        - OpsCanvasNodeKindSideChat
+        - OpsCanvasNodeKindAgent
+        - OpsCanvasNodeKindTask
+        - OpsCanvasNodeKindAutomation
+        - OpsCanvasNodeKindApproval
+      description: Topology node category represented on the Agent Operations Canvas.
+
+    OpsCanvasNodeStatus:
+      type: string
+      enum:
+        - working
+        - needs_you
+        - waiting
+        - done
+        - error
+      x-enum-varnames:
+        - OpsCanvasNodeStatusWorking
+        - OpsCanvasNodeStatusNeedsYou
+        - OpsCanvasNodeStatusWaiting
+        - OpsCanvasNodeStatusDone
+        - OpsCanvasNodeStatusError
+      description: Real observable lifecycle status of a topology node.
+
+    OpsCanvasEdgeKind:
+      type: string
+      enum:
+        - contains
+        - side_chat_of
+        - assigned_to
+        - triggers
+        - blocks
+        - queued_after
+        - approval_for
+        - conflict
+      x-enum-varnames:
+        - OpsCanvasEdgeKindContains
+        - OpsCanvasEdgeKindSideChatOf
+        - OpsCanvasEdgeKindAssignedTo
+        - OpsCanvasEdgeKindTriggers
+        - OpsCanvasEdgeKindBlocks
+        - OpsCanvasEdgeKindQueuedAfter
+        - OpsCanvasEdgeKindApprovalFor
+        - OpsCanvasEdgeKindConflict
+      description: Directed relationship kind connecting two topology nodes.
+
+    OpsCanvasConflictReasonKind:
+      type: string
+      enum:
+        - workspace_overlap
+        - worktree_overlap
+        - branch_overlap
+        - resource_lock
+      x-enum-varnames:
+        - OpsCanvasConflictReasonWorkspaceOverlap
+        - OpsCanvasConflictReasonWorktreeOverlap
+        - OpsCanvasConflictReasonBranchOverlap
+        - OpsCanvasConflictReasonResourceLock
+      description: Real observable concurrent resource occupancy conflict cause.
+
+    OpsCanvasConflictSeverity:
+      type: string
+      enum:
+        - warning
+        - critical
+      x-enum-varnames:
+        - OpsCanvasConflictSeverityWarning
+        - OpsCanvasConflictSeverityCritical
+      description: Severity of a detected concurrent occupancy conflict.
+
+    OpsCanvasQueueRuleStatus:
+      type: string
+      enum:
+        - queued
+        - ready
+        - dispatched
+        - cancelled
+      x-enum-varnames:
+        - OpsCanvasQueueRuleStatusQueued
+        - OpsCanvasQueueRuleStatusReady
+        - OpsCanvasQueueRuleStatusDispatched
+        - OpsCanvasQueueRuleStatusCancelled
+      description: Lifecycle status of an idempotent queue-after dependency rule.
+
+    OpsCanvasViewMode:
+      type: string
+      enum:
+        - topology
+        - lanes
+        - compact
+        - focus
+      x-enum-varnames:
+        - OpsCanvasViewModeTopology
+        - OpsCanvasViewModeLanes
+        - OpsCanvasViewModeCompact
+        - OpsCanvasViewModeFocus
+      description: Persisted canvas view mode preference.
+
+    OpsCanvasTrigger:
+      type: object
+      additionalProperties: false
+      required:
+        - source
+      properties:
+        source:
+          type: string
+          minLength: 1
+          maxLength: 160
+          description: Redacted trigger source descriptor (for example schedule:daily, event:webhook, handoff).
+        targetRoomId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        targetAgentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        deliveryTarget:
+          type: string
+          minLength: 1
+          maxLength: 240
+
+    OpsCanvasNode:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - title
+        - status
+        - summary
+        - blockedBy
+        - triggers
+        - updatedAt
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Canonical node identifier scoped within the tenant snapshot (for example room:<id>, task:<id>).
+        kind:
+          $ref: "#/components/schemas/OpsCanvasNodeKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Redacted display title for the node.
+        status:
+          $ref: "#/components/schemas/OpsCanvasNodeStatus"
+        summary:
+          type: string
+          maxLength: 240
+          description: Minimal-disclosure redacted single-line status summary.
+        roomId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        taskId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        approvalId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        agentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        parentRoomId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        runId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        automationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        blockedBy:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        triggers:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasTrigger"
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasEdge:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - fromNodeId
+        - toNodeId
+        - kind
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 240
+        fromNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        toNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/OpsCanvasEdgeKind"
+        label:
+          type: string
+          maxLength: 160
+
+    OpsCanvasConflict:
+      type: object
+      additionalProperties: false
+      required:
+        - conflictId
+        - nodeA
+        - nodeB
+        - reasonKind
+        - resourceKey
+        - severity
+      properties:
+        conflictId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        nodeA:
+          type: string
+          minLength: 1
+          maxLength: 200
+        nodeB:
+          type: string
+          minLength: 1
+          maxLength: 200
+        reasonKind:
+          $ref: "#/components/schemas/OpsCanvasConflictReasonKind"
+        resourceKey:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: Redacted canonical resource identifier shared by both active nodes.
+        severity:
+          $ref: "#/components/schemas/OpsCanvasConflictSeverity"
+
+    OpsCanvasQueueRule:
+      type: object
+      additionalProperties: false
+      required:
+        - ruleId
+        - operationId
+        - waitForNodeId
+        - queuedNodeId
+        - status
+        - createdAt
+        - updatedAt
+      properties:
+        ruleId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        waitForNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        queuedNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          $ref: "#/components/schemas/OpsCanvasQueueRuleStatus"
+        note:
+          type: string
+          maxLength: 500
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        triggeredAt:
+          type: string
+          format: date-time
+        cancelledAt:
+          type: string
+          format: date-time
+
+    OpsCanvasNodeGeometry:
+      type: object
+      additionalProperties: false
+      required:
+        - x
+        - y
+        - width
+        - height
+      properties:
+        x:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        y:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        width:
+          type: number
+          format: double
+          minimum: 40
+          maximum: 10000
+        height:
+          type: number
+          format: double
+          minimum: 40
+          maximum: 10000
+
+    OpsCanvasGroupGeometry:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - label
+        - x
+        - y
+        - width
+        - height
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        label:
+          type: string
+          minLength: 1
+          maxLength: 200
+        x:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        y:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        width:
+          type: number
+          format: double
+          minimum: 80
+          maximum: 20000
+        height:
+          type: number
+          format: double
+          minimum: 80
+          maximum: 20000
+        color:
+          type: string
+          maxLength: 16
+        nodeIds:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+
+    OpsCanvasViewport:
+      type: object
+      additionalProperties: false
+      required:
+        - x
+        - y
+        - zoom
+      properties:
+        x:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        y:
+          type: number
+          format: double
+          minimum: -1000000
+          maximum: 1000000
+        zoom:
+          type: number
+          format: double
+          minimum: 0.05
+          maximum: 8
+
+    OpsCanvasLayout:
+      type: object
+      additionalProperties: false
+      required:
+        - version
+        - viewMode
+        - nodes
+        - groups
+        - updatedAt
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        viewMode:
+          $ref: "#/components/schemas/OpsCanvasViewMode"
+        nodes:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/OpsCanvasNodeGeometry"
+        groups:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/OpsCanvasGroupGeometry"
+        viewport:
+          $ref: "#/components/schemas/OpsCanvasViewport"
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasLayoutUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - nodes
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        viewMode:
+          $ref: "#/components/schemas/OpsCanvasViewMode"
+        nodes:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/OpsCanvasNodeGeometry"
+        groups:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/OpsCanvasGroupGeometry"
+        viewport:
+          $ref: "#/components/schemas/OpsCanvasViewport"
+
+    OpsCanvasSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generatedAt
+        - revision
+        - nodes
+        - edges
+        - conflicts
+        - queueRules
+        - layout
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        revision:
+          type: string
+          minLength: 1
+          maxLength: 128
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasEdge"
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasConflict"
+        queueRules:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasQueueRule"
+        layout:
+          $ref: "#/components/schemas/OpsCanvasLayout"
+
+    CreateOpsCanvasQueueAfterRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - operationId
+        - waitForNodeId
+        - queuedNodeId
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        waitForNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        queuedNodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        note:
+          type: string
+          maxLength: 500
+
+    OpsCanvasQueueAfterMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - rule
+        - idempotentReplay
+      properties:
+        rule:
+          $ref: "#/components/schemas/OpsCanvasQueueRule"
+        idempotentReplay:
+          type: boolean
+
+    OpsCanvasQueueAfterCancelResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ruleId
+        - status
+        - cancelledAt
+        - rule
+      properties:
+        ruleId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          $ref: "#/components/schemas/OpsCanvasQueueRuleStatus"
+        cancelledAt:
+          type: string
+          format: date-time
+        rule:
+          $ref: "#/components/schemas/OpsCanvasQueueRule"
+
+    ObsidianJsonCanvasNodeType:
+      type: string
+      enum:
+        - text
+        - group
+      x-enum-varnames:
+        - ObsidianJsonCanvasNodeTypeText
+        - ObsidianJsonCanvasNodeTypeGroup
+
+    ObsidianJsonCanvasSide:
+      type: string
+      enum:
+        - top
+        - right
+        - bottom
+        - left
+      x-enum-varnames:
+        - ObsidianJsonCanvasSideTop
+        - ObsidianJsonCanvasSideRight
+        - ObsidianJsonCanvasSideBottom
+        - ObsidianJsonCanvasSideLeft
+
+    ObsidianJsonCanvasEnd:
+      type: string
+      enum:
+        - none
+        - arrow
+      x-enum-varnames:
+        - ObsidianJsonCanvasEndNone
+        - ObsidianJsonCanvasEndArrow
+
+    ObsidianJsonCanvasNode:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - type
+        - x
+        - y
+        - width
+        - height
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        type:
+          $ref: "#/components/schemas/ObsidianJsonCanvasNodeType"
+        x:
+          type: integer
+        y:
+          type: integer
+        width:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 1
+        color:
+          type: string
+          maxLength: 16
+        text:
+          type: string
+          maxLength: 4000
+        label:
+          type: string
+          maxLength: 200
+
+    ObsidianJsonCanvasEdge:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - fromNode
+        - toNode
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 240
+        fromNode:
+          type: string
+          minLength: 1
+          maxLength: 200
+        fromSide:
+          $ref: "#/components/schemas/ObsidianJsonCanvasSide"
+        fromEnd:
+          $ref: "#/components/schemas/ObsidianJsonCanvasEnd"
+        toNode:
+          type: string
+          minLength: 1
+          maxLength: 200
+        toSide:
+          $ref: "#/components/schemas/ObsidianJsonCanvasSide"
+        toEnd:
+          $ref: "#/components/schemas/ObsidianJsonCanvasEnd"
+        color:
+          type: string
+          maxLength: 16
+        label:
+          type: string
+          maxLength: 160
+
+    ObsidianJsonCanvasDocument:
+      type: object
+      additionalProperties: false
+      required:
+        - nodes
+        - edges
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObsidianJsonCanvasNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObsidianJsonCanvasEdge"
+      description: >-
+        JSON Canvas 1.0 specification document containing only redacted titles,
+        minimal-disclosure status summaries, group frames, and safe edge labels.
