@@ -226,7 +226,6 @@ interface GoalSummaryValues {
 
 interface GoalSummaryBaselineState {
   readonly buckets: GoalBucketsByStatus;
-  readonly fallbackActive: boolean;
   readonly tenantId: string;
 }
 
@@ -476,43 +475,14 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     Boolean(activeResponse) && hasPositiveGoalSummary(serverSummary);
   const scopedFallback =
     fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
-  const needsSummaryFallback =
-    Boolean(activeResponse) &&
-    !hasServerSummary &&
-    (activeGoals.length > 0 || activeResponse?.summary == null);
   const shouldFetchAllBaseline =
-    statusFilter !== "all" &&
-    !hasServerSummary &&
-    (needsSummaryFallback || Boolean(scopedFallback?.fallbackActive));
+    statusFilter !== "all" && Boolean(activeResponse) && !hasServerSummary;
   const allGoalsFallbackQuery = usePersonalGoals(tenantId, "all", {
     enabled: shouldFetchAllBaseline,
   });
   const allFallbackResponse = allGoalsFallbackQuery.isPlaceholderData
     ? undefined
     : allGoalsFallbackQuery.data;
-
-  useEffect(() => {
-    if (!allFallbackResponse) return;
-    const allServerSummary = normalizeGoalSummary(allFallbackResponse.summary);
-    const nextBuckets = buildGoalBuckets(safeList(allFallbackResponse.items));
-    const nextFallbackActive = !hasPositiveGoalSummary(allServerSummary);
-    setFallbackBaseline((prev) => {
-      if (
-        prev &&
-        prev.tenantId === tenantId &&
-        prev.fallbackActive === nextFallbackActive &&
-        goalBucketsEqual(prev.buckets, nextBuckets)
-      ) {
-        return prev;
-      }
-      return {
-        buckets: nextBuckets,
-        fallbackActive: nextFallbackActive,
-        tenantId,
-      };
-    });
-  }, [allFallbackResponse, tenantId]);
-
   const activeUpdatedAt = goalsQuery.isPlaceholderData
     ? 0
     : goalsQuery.dataUpdatedAt;
@@ -521,43 +491,57 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     : allGoalsFallbackQuery.dataUpdatedAt;
 
   useEffect(() => {
-    if (!activeResponse) return;
-    if (hasServerSummary) {
-      setFallbackBaseline((prev) => {
-        if (!prev || prev.tenantId !== tenantId || !prev.fallbackActive) {
-          return prev;
-        }
-        return {
-          ...prev,
-          fallbackActive: false,
-        };
-      });
-      return;
-    }
-    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
-      return;
-    }
-    const derived = buildGoalBuckets(activeGoals);
-    const activeFallback =
-      activeGoals.length > 0 || activeResponse.summary == null;
+    if (!allFallbackResponse) return;
+    const nextBuckets = buildGoalBuckets(safeList(allFallbackResponse.items));
+    const hasPositiveAll = hasPositiveGoalSummary(
+      summarizeGoalBuckets(nextBuckets),
+    );
     setFallbackBaseline((prev) => {
-      const base =
-        prev?.tenantId === tenantId ? prev.buckets : createEmptyGoalBuckets();
-      const wasFallbackActive =
-        prev?.tenantId === tenantId ? prev.fallbackActive : false;
-      const nextBuckets = mergeFilteredGoalBuckets(base, statusFilter, derived);
-      const nextFallbackActive = wasFallbackActive || activeFallback;
+      if (!hasPositiveAll) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
       if (
         prev &&
         prev.tenantId === tenantId &&
-        prev.fallbackActive === nextFallbackActive &&
         goalBucketsEqual(prev.buckets, nextBuckets)
       ) {
         return prev;
       }
       return {
         buckets: nextBuckets,
-        fallbackActive: nextFallbackActive,
+        tenantId,
+      };
+    });
+  }, [allFallbackResponse, allFallbackUpdatedAt, tenantId]);
+
+  useEffect(() => {
+    if (!activeResponse) return;
+    if (hasServerSummary) {
+      setFallbackBaseline((prev) =>
+        prev?.tenantId === tenantId ? null : prev,
+      );
+      return;
+    }
+    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+      return;
+    }
+    const derived = buildGoalBuckets(activeGoals);
+    setFallbackBaseline((prev) => {
+      const base =
+        prev?.tenantId === tenantId ? prev.buckets : createEmptyGoalBuckets();
+      const nextBuckets = mergeFilteredGoalBuckets(base, statusFilter, derived);
+      if (!hasPositiveGoalSummary(summarizeGoalBuckets(nextBuckets))) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        goalBucketsEqual(prev.buckets, nextBuckets)
+      ) {
+        return prev;
+      }
+      return {
+        buckets: nextBuckets,
         tenantId,
       };
     });
@@ -571,6 +555,63 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     tenantId,
   ]);
 
+  const lastActiveSyncRef = useRef<{
+    readonly allUpdatedAt: number;
+    readonly fetchStatus: typeof goalsQuery.fetchStatus;
+    readonly statusFilter: GoalStatusFilter;
+    readonly tenantId: string;
+    readonly updatedAt: number;
+  } | null>(null);
+  const refetchAllFallback = allGoalsFallbackQuery.refetch;
+  const allFallbackFetchStatus = allGoalsFallbackQuery.fetchStatus;
+  useEffect(() => {
+    const prev = lastActiveSyncRef.current;
+    const finishedSameTabRefetch =
+      prev !== null &&
+      prev.tenantId === tenantId &&
+      prev.statusFilter === statusFilter &&
+      ((prev.fetchStatus === "fetching" && goalsQuery.fetchStatus === "idle") ||
+        activeUpdatedAt > prev.updatedAt);
+    lastActiveSyncRef.current = {
+      allUpdatedAt: allFallbackUpdatedAt,
+      fetchStatus: goalsQuery.fetchStatus,
+      statusFilter,
+      tenantId,
+      updatedAt: activeUpdatedAt,
+    };
+    if (
+      finishedSameTabRefetch &&
+      Boolean(activeResponse) &&
+      !hasServerSummary &&
+      statusFilter !== "all" &&
+      allFallbackUpdatedAt > 0 &&
+      allFallbackUpdatedAt <= (prev?.allUpdatedAt ?? 0) &&
+      allFallbackFetchStatus === "idle"
+    ) {
+      void refetchAllFallback({ cancelRefetch: false });
+    }
+  }, [
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackFetchStatus,
+    allFallbackUpdatedAt,
+    goalsQuery.fetchStatus,
+    hasServerSummary,
+    refetchAllFallback,
+    statusFilter,
+    tenantId,
+  ]);
+
+  async function handleRefreshGoals() {
+    const result = await goalsQuery.refetch();
+    if (
+      statusFilter !== "all" &&
+      !hasPositiveGoalSummary(normalizeGoalSummary(result.data?.summary))
+    ) {
+      await refetchAllFallback({ cancelRefetch: false });
+    }
+  }
+
   const summary = useMemo(() => {
     if (hasServerSummary) {
       return serverSummary;
@@ -581,7 +622,10 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
         ? summarizeGoalBuckets(base)
         : normalizeGoalSummary(goalsQuery.data?.summary);
     }
-    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+    if (statusFilter === "all") {
+      return summarizeGoalBuckets(buildGoalBuckets(activeGoals));
+    }
+    if (allFallbackUpdatedAt > activeUpdatedAt) {
       return summarizeGoalBuckets(base);
     }
     const derived = buildGoalBuckets(activeGoals);
@@ -704,13 +748,16 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               className="rounded-lg"
-              loading={goalsQuery.isFetching}
-              onClick={() => void goalsQuery.refetch()}
+              loading={
+                goalsQuery.isFetching || allGoalsFallbackQuery.isFetching
+              }
+              onClick={() => void handleRefreshGoals()}
               size="compact"
               tone="secondary"
               type="button"
             >
-              {goalsQuery.isFetching ? null : (
+              {goalsQuery.isFetching ||
+              allGoalsFallbackQuery.isFetching ? null : (
                 <Icon icon={RefreshIcon} size={13} />
               )}
               {t(m.refresh)}
@@ -822,7 +869,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
               className="rounded-lg"
-              onClick={() => void goalsQuery.refetch()}
+              onClick={() => void handleRefreshGoals()}
               size="compact"
               tone="secondary"
               type="button"

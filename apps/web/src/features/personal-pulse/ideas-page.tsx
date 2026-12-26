@@ -171,7 +171,6 @@ interface IdeaStatusCounts {
 
 interface IdeaCountBaselineState {
   readonly counts: IdeaStatusCounts;
-  readonly fallbackActive: boolean;
   readonly tenantId: string;
 }
 
@@ -351,20 +350,20 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     Boolean(activeResponse) && hasPositiveIdeaCounts(serverCounts);
   const scopedFallback =
     fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
-  const needsCountsFallback =
-    Boolean(activeResponse) &&
-    !hasServerCounts &&
-    (activeItems.length > 0 || activeResponse?.counts == null);
   const shouldFetchAllBaseline =
-    statusFilter !== "all" &&
-    !hasServerCounts &&
-    (needsCountsFallback || Boolean(scopedFallback?.fallbackActive));
+    statusFilter !== "all" && Boolean(activeResponse) && !hasServerCounts;
   const allIdeasFallbackQuery = usePersonalIdeas(tenantId, "all", {
     enabled: shouldFetchAllBaseline,
   });
   const allFallbackResponse = allIdeasFallbackQuery.isPlaceholderData
     ? undefined
     : allIdeasFallbackQuery.data;
+  const activeUpdatedAt = ideasQuery.isPlaceholderData
+    ? 0
+    : ideasQuery.dataUpdatedAt;
+  const allFallbackUpdatedAt = allIdeasFallbackQuery.isPlaceholderData
+    ? 0
+    : allIdeasFallbackQuery.dataUpdatedAt;
 
   useEffect(() => {
     if (!allFallbackResponse) return;
@@ -376,75 +375,52 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
             ? allFallbackResponse.items
             : [],
         );
-    const nextFallbackActive = !hasPositiveIdeaCounts(allServerCounts);
     setFallbackBaseline((prev) => {
+      if (!hasPositiveIdeaCounts(nextCounts)) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
       if (
         prev &&
         prev.tenantId === tenantId &&
-        prev.fallbackActive === nextFallbackActive &&
         ideaCountsEqual(prev.counts, nextCounts)
       ) {
         return prev;
       }
       return {
         counts: nextCounts,
-        fallbackActive: nextFallbackActive,
         tenantId,
       };
     });
-  }, [allFallbackResponse, tenantId]);
-
-  const activeUpdatedAt = ideasQuery.isPlaceholderData
-    ? 0
-    : ideasQuery.dataUpdatedAt;
-  const allFallbackUpdatedAt = allIdeasFallbackQuery.isPlaceholderData
-    ? 0
-    : allIdeasFallbackQuery.dataUpdatedAt;
+  }, [allFallbackResponse, allFallbackUpdatedAt, tenantId]);
 
   useEffect(() => {
     if (!activeResponse) return;
     if (hasServerCounts) {
-      setFallbackBaseline((prev) => {
-        if (
-          prev &&
-          prev.tenantId === tenantId &&
-          !prev.fallbackActive &&
-          ideaCountsEqual(prev.counts, serverCounts)
-        ) {
-          return prev;
-        }
-        return {
-          counts: serverCounts,
-          fallbackActive: false,
-          tenantId,
-        };
-      });
+      setFallbackBaseline((prev) =>
+        prev?.tenantId === tenantId ? null : prev,
+      );
       return;
     }
     if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
       return;
     }
     const derived = countIdeasByStatus(activeItems);
-    const activeFallback =
-      activeItems.length > 0 || activeResponse.counts == null;
     setFallbackBaseline((prev) => {
       const base =
         prev?.tenantId === tenantId ? prev.counts : EMPTY_IDEA_COUNTS;
-      const wasFallbackActive =
-        prev?.tenantId === tenantId ? prev.fallbackActive : false;
       const nextCounts = mergeFilteredIdeaCounts(base, statusFilter, derived);
-      const nextFallbackActive = wasFallbackActive || activeFallback;
+      if (!hasPositiveIdeaCounts(nextCounts)) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
       if (
         prev &&
         prev.tenantId === tenantId &&
-        prev.fallbackActive === nextFallbackActive &&
         ideaCountsEqual(prev.counts, nextCounts)
       ) {
         return prev;
       }
       return {
         counts: nextCounts,
-        fallbackActive: nextFallbackActive,
         tenantId,
       };
     });
@@ -454,7 +430,53 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     activeUpdatedAt,
     allFallbackUpdatedAt,
     hasServerCounts,
-    serverCounts,
+    statusFilter,
+    tenantId,
+  ]);
+
+  const lastActiveSyncRef = useRef<{
+    readonly allUpdatedAt: number;
+    readonly fetchStatus: typeof ideasQuery.fetchStatus;
+    readonly statusFilter: IdeaStatusFilter;
+    readonly tenantId: string;
+    readonly updatedAt: number;
+  } | null>(null);
+  const refetchAllFallback = allIdeasFallbackQuery.refetch;
+  const allFallbackFetchStatus = allIdeasFallbackQuery.fetchStatus;
+  useEffect(() => {
+    const prev = lastActiveSyncRef.current;
+    const finishedSameTabRefetch =
+      prev !== null &&
+      prev.tenantId === tenantId &&
+      prev.statusFilter === statusFilter &&
+      ((prev.fetchStatus === "fetching" && ideasQuery.fetchStatus === "idle") ||
+        activeUpdatedAt > prev.updatedAt);
+    lastActiveSyncRef.current = {
+      allUpdatedAt: allFallbackUpdatedAt,
+      fetchStatus: ideasQuery.fetchStatus,
+      statusFilter,
+      tenantId,
+      updatedAt: activeUpdatedAt,
+    };
+    if (
+      finishedSameTabRefetch &&
+      Boolean(activeResponse) &&
+      !hasServerCounts &&
+      statusFilter !== "all" &&
+      allFallbackUpdatedAt > 0 &&
+      allFallbackUpdatedAt <= (prev?.allUpdatedAt ?? 0) &&
+      allFallbackFetchStatus === "idle"
+    ) {
+      void refetchAllFallback({ cancelRefetch: false });
+    }
+  }, [
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackFetchStatus,
+    allFallbackUpdatedAt,
+    hasServerCounts,
+    ideasQuery.fetchStatus,
+    refetchAllFallback,
     statusFilter,
     tenantId,
   ]);
@@ -469,7 +491,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
         ? base
         : normalizeIdeaCounts(ideasQuery.data?.counts);
     }
-    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+    if (statusFilter === "all") {
+      return countIdeasByStatus(activeItems);
+    }
+    if (allFallbackUpdatedAt > activeUpdatedAt) {
       return base;
     }
     const derived = countIdeasByStatus(activeItems);
@@ -1032,7 +1057,18 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
               className="rounded-lg"
-              onClick={() => void ideasQuery.refetch()}
+              onClick={() => {
+                void ideasQuery.refetch().then((result) => {
+                  if (
+                    statusFilter !== "all" &&
+                    !hasPositiveIdeaCounts(
+                      normalizeIdeaCounts(result.data?.counts),
+                    )
+                  ) {
+                    void refetchAllFallback({ cancelRefetch: false });
+                  }
+                });
+              }}
               size="compact"
               tone="secondary"
               type="button"

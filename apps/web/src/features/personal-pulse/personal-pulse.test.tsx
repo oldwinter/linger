@@ -2026,4 +2026,247 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
       expect(screen.getByText("0 / 1")).toBeVisible();
     });
   });
+
+  it("clears Ideas counts to zero on empty filtered tab after external deletion and populates other buckets on cold start under StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let items: PersonalIdea[] = [
+      makeIdea(tenantId, {
+        id: "idea_inc_cold",
+        status: "incubating",
+        title: "Cold Incubating Idea",
+      }),
+      makeIdea(tenantId, {
+        id: "idea_prom_cold",
+        status: "promoted",
+        title: "Cold Promoted Idea",
+      }),
+    ];
+    let returnPositiveServerCounts = false;
+    let allFetchCount = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (request): PersonalIdeaListResponse => {
+        const statusParam = request.query.get("status") ?? "all";
+        if (statusParam === "all") allFetchCount += 1;
+        const filtered =
+          statusParam === "all"
+            ? items
+            : items.filter((item) => item.status === statusParam);
+        const counts = returnPositiveServerCounts
+          ? {
+              dismissed: items.filter((i) => i.status === "dismissed").length,
+              fresh: items.filter((i) => i.status === "fresh").length,
+              incubating: items.filter((i) => i.status === "incubating").length,
+              promoted: items.filter((i) => i.status === "promoted").length,
+            }
+          : { dismissed: 0, fresh: 0, incubating: 0, promoted: 0 };
+        return { counts, items: filtered };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [{ element: <IdeasPage />, path: "/t/:tenantId/ideas" }],
+      { initialEntries: [`/t/${tenantId}/ideas`] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // 1. Cold start lands on empty default "fresh" tab with explicit all-zero counts;
+    // must automatically query "all" and reflect incubating/promoted items without clicking All.
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Fresh (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Incubating (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Promoted (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (2)" })).toBeVisible();
+    });
+
+    // 2. External deletion removes all items while staying on empty "fresh" tab -> refresh resets to 0.
+    items = [];
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "ideas", tenantId, { status: "fresh" }],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Fresh (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Incubating (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Promoted (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (0)" })).toBeVisible();
+    });
+
+    // 3. Server starts returning positive counts (non-fallback), then externally deletes last item -> must reset to 0.
+    items = [
+      makeIdea(tenantId, {
+        id: "idea_inc_2",
+        status: "incubating",
+        title: "Temporary Incubating Idea",
+      }),
+    ];
+    returnPositiveServerCounts = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "ideas", tenantId],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Incubating (1)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (1)" })).toBeVisible();
+    });
+
+    items = [];
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "ideas", tenantId, { status: "fresh" }],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Fresh (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Incubating (0)" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "All (0)" })).toBeVisible();
+    });
+    expect(allFetchCount).toBeGreaterThanOrEqual(2);
+    expect(allFetchCount).toBeLessThanOrEqual(6);
+  });
+
+  it("clears Goals summary to zero on empty filtered tab after external deletion and populates other buckets on cold start under StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let goalsStore: PersonalGoal[] = [
+      makeGoal(tenantId, {
+        checkpoints: [
+          { id: "cp_done_1", kind: "manual", title: "Done 1", verified: true },
+          { id: "cp_done_2", kind: "manual", title: "Done 2", verified: true },
+        ],
+        contract_locked: true,
+        id: "goal_cold_achieved",
+        status: "achieved",
+        title: "Cold Achieved Goal",
+      }),
+    ];
+    let returnPositiveServerSummary = false;
+    let allFetchCount = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (request): PersonalGoalListResponse => {
+        const statusParam = request.query.get("status") ?? "all";
+        if (statusParam === "all") allFetchCount += 1;
+        const filtered =
+          statusParam === "all"
+            ? goalsStore
+            : goalsStore.filter((goal) => goal.status === statusParam);
+        const summary = returnPositiveServerSummary
+          ? {
+              achieved: goalsStore.filter((g) => g.status === "achieved")
+                .length,
+              active: goalsStore.filter((g) => g.status === "active").length,
+              locked_contracts: goalsStore.filter((g) => g.contract_locked)
+                .length,
+              total_checkpoints: goalsStore.reduce(
+                (sum, g) => sum + (g.checkpoints?.length ?? 0),
+                0,
+              ),
+              verified_checkpoints: goalsStore.reduce(
+                (sum, g) =>
+                  sum +
+                  (g.checkpoints?.filter((cp) => cp.verified).length ?? 0),
+                0,
+              ),
+            }
+          : {
+              achieved: 0,
+              active: 0,
+              locked_contracts: 0,
+              total_checkpoints: 0,
+              verified_checkpoints: 0,
+            };
+        return { items: filtered, summary };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [{ element: <GoalsPage />, path: "/t/:tenantId/goals" }],
+      { initialEntries: [`/t/${tenantId}/goals`] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // 1. Cold start lands on empty default "active" tab with explicit all-zero summary;
+    // must automatically query "all" and display Achieved (1) and 2 / 2 proofs.
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+      expect(screen.getByText("2 / 2")).toBeVisible();
+    });
+
+    // 2. External deletion removes the last goal while staying on empty "active" tab -> Refresh resets to 0.
+    goalsStore = [];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved" })).toBeVisible();
+      expect(screen.getByText("0 / 0")).toBeVisible();
+    });
+
+    // 3. Server returns positive summary (non-fallback), then externally deletes last goal -> Refresh resets to 0.
+    goalsStore = [
+      makeGoal(tenantId, {
+        checkpoints: [
+          { id: "cp_done_3", kind: "manual", title: "Done 3", verified: true },
+        ],
+        contract_locked: true,
+        id: "goal_ach_2",
+        status: "achieved",
+        title: "Temporary Achieved Goal",
+      }),
+    ];
+    returnPositiveServerSummary = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Achieved (1)" })).toBeVisible();
+      expect(screen.getByText("1 / 1")).toBeVisible();
+    });
+
+    goalsStore = [];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Active" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Achieved" })).toBeVisible();
+      expect(screen.getByText("0 / 0")).toBeVisible();
+    });
+    expect(allFetchCount).toBeGreaterThanOrEqual(2);
+    expect(allFetchCount).toBeLessThanOrEqual(6);
+  });
 });
