@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -264,6 +266,7 @@ func runBoundedGit(ctx context.Context, dir string, args ...string) (string, err
 	// .git/index.lock or refreshes .git/index mtime during preview/cleanup.
 	fullArgs := append([]string{"--no-optional-locks", "-C", dir}, args...)
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	process.Prepare(cmd)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=",

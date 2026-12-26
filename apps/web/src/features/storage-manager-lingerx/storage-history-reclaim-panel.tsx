@@ -572,6 +572,7 @@ export function StorageHistoryReclaimPanel({
               </div>
             </div>
             <Button
+              data-voice-close=""
               onClick={() => setReceipt(null)}
               size="compact"
               tone="ghost"
@@ -629,6 +630,7 @@ export function StorageHistoryReclaimPanel({
 
               <Button
                 data-testid="history-reclaim-clean-caches-button"
+                data-voice-risk="never"
                 disabled={controlsDisabled || !staleHasWork}
                 loading={actionBusy}
                 onClick={() =>
@@ -819,6 +821,7 @@ export function StorageHistoryReclaimPanel({
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       data-testid="history-archived-delete-permanent-button"
+                      data-voice-risk="never"
                       disabled={
                         controlsDisabled || selectedArchivedList.length === 0
                       }
@@ -831,6 +834,7 @@ export function StorageHistoryReclaimPanel({
                     </Button>
                     <Button
                       data-testid="history-archived-move-trash-button"
+                      data-voice-risk="never"
                       disabled={
                         controlsDisabled || selectedArchivedList.length === 0
                       }
@@ -974,6 +978,7 @@ export function StorageHistoryReclaimPanel({
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       data-testid="history-context-delete-permanent-button"
+                      data-voice-risk="never"
                       disabled={
                         controlsDisabled || selectedContextList.length === 0
                       }
@@ -986,6 +991,7 @@ export function StorageHistoryReclaimPanel({
                     </Button>
                     <Button
                       data-testid="history-context-move-trash-button"
+                      data-voice-risk="never"
                       disabled={
                         controlsDisabled || selectedContextList.length === 0
                       }
@@ -1021,6 +1027,7 @@ export function StorageHistoryReclaimPanel({
             <div className="flex items-center justify-end gap-2">
               <Button
                 data-testid="history-confirm-permanent-cancel"
+                data-voice-close=""
                 onClick={() => setPendingPermanent(null)}
                 size="compact"
                 tone="secondary"
@@ -1029,6 +1036,7 @@ export function StorageHistoryReclaimPanel({
               </Button>
               <Button
                 data-testid="history-confirm-permanent-proceed"
+                data-voice-risk="never"
                 disabled={actionBusy}
                 onClick={() => void handleConfirmPermanentDelete()}
                 size="compact"
