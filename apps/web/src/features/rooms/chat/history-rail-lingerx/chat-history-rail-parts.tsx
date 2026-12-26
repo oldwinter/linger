@@ -4,6 +4,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   memo,
+  useEffect,
+  useRef,
+  useState,
   type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from "react";
@@ -12,6 +15,12 @@ import { createPortal } from "react-dom";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import {
+  primeHaptics,
+  resetHistoryTickCadence,
+  triggerConfirm,
+  triggerHistoryTick,
+} from "@/lib/haptics-lingerx";
 
 import { chatHistoryRailMessages as m } from "./chat-history-rail.messages";
 import type { RailTickSlot } from "./prompt-projection";
@@ -46,6 +55,20 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
   ticks,
 }: HistoryRailTickStripProps) {
   const t = useT();
+  const [hoveredTickId, setHoveredTickId] = useState<string | null>(null);
+  const lastHapticTickIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    primeHaptics();
+  }, []);
+
+  const handleRailLeave = () => {
+    setHoveredTickId(null);
+    lastHapticTickIdRef.current = null;
+    resetHistoryTickCadence();
+    onPointerLeave();
+  };
+
   return (
     <nav
       aria-label={t(m.railAriaLabel)}
@@ -53,9 +76,9 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
       data-open={isOpen}
       data-testid="chat-history-rail"
       onMouseEnter={onPointerEnter}
-      onMouseLeave={onPointerLeave}
+      onMouseLeave={handleRailLeave}
       onPointerEnter={onPointerEnter}
-      onPointerLeave={onPointerLeave}
+      onPointerLeave={handleRailLeave}
       onWheel={onWheel}
       ref={railRef}
     >
@@ -63,12 +86,17 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
         className={cn(
           "flex flex-col items-end rounded-full py-1.5 pr-1 pl-1.5 transition-opacity duration-150 motion-reduce:transition-none",
           ticks.length > 18 ? "gap-1" : "gap-1.5",
-          isOpen ? "opacity-100" : "opacity-75 hover:opacity-100",
+          isOpen || hoveredTickId !== null
+            ? "opacity-100"
+            : "opacity-75 hover:opacity-100",
         )}
       >
-        {ticks.map((tick) => {
+        {ticks.map((tick, index) => {
+          const isFirst = index === 0;
+          const isLast = index === ticks.length - 1;
           const isHighlightedTick =
-            isOpen && highlightedId === tick.targetMessageId;
+            hoveredTickId === tick.targetMessageId ||
+            (isOpen && highlightedId === tick.targetMessageId);
           return (
             <button
               aria-current={tick.isActive ? "location" : undefined}
@@ -78,10 +106,21 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
               })}
               className="group flex h-2 w-5 cursor-pointer items-center justify-end border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               data-active={tick.isActive}
+              data-highlighted={isHighlightedTick}
               data-tick-message-id={tick.targetMessageId}
               key={tick.key}
-              onClick={() => onSelectPrompt(tick.targetMessageId)}
-              onMouseEnter={() => onHoverTick(tick.targetMessageId)}
+              onClick={() => {
+                triggerConfirm();
+                onSelectPrompt(tick.targetMessageId);
+              }}
+              onMouseEnter={() => {
+                setHoveredTickId(tick.targetMessageId);
+                onHoverTick(tick.targetMessageId);
+                if (lastHapticTickIdRef.current !== tick.targetMessageId) {
+                  lastHapticTickIdRef.current = tick.targetMessageId;
+                  triggerHistoryTick(isFirst || isLast);
+                }
+              }}
               title={t(m.openButtonTooltip, { shortcut: shortcutLabel })}
               type="button"
             >
@@ -90,9 +129,9 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
                 className={cn(
                   "rounded-full transition-all duration-150 motion-reduce:transition-none",
                   tick.isActive
-                    ? "h-0.5 w-3.5 bg-foreground/80"
+                    ? "h-0.5 w-3.5 bg-foreground/85"
                     : isHighlightedTick
-                      ? "h-0.5 w-3 bg-foreground/55"
+                      ? "h-0.5 w-3 bg-foreground/65"
                       : "h-0.5 w-2 bg-foreground/20 group-hover:w-3 group-hover:bg-foreground/45",
                 )}
               />

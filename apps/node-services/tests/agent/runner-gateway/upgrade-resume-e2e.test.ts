@@ -2440,6 +2440,8 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           `preCodexRun failed: ${JSON.stringify(preCodexRun.terminal)}\ndaemon1=${daemon1.getStderr()}`,
         ).toBe("succeeded");
 
+        expect(preAgyRun.replyMessageIds).toHaveLength(1);
+        expect(preCodexRun.replyMessageIds).toHaveLength(1);
         const agySessionBefore = await stack.getPersistedSession(agyContextKey);
         const codexSessionBefore =
           await stack.getPersistedSession(codexContextKey);
@@ -2988,6 +2990,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         "succeeded",
       );
 
+      for (const run of [legacyRun1, roomARun1, defRun1]) {
+        expect(run.replyMessageIds).toHaveLength(1);
+      }
       const roomASessionBeforeSwitch =
         await stack.getPersistedSession(roomACtxKey);
       const defSessionBeforeSwitch =
@@ -3096,6 +3101,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         "succeeded",
       );
 
+      for (const run of [legacyRun2, roomARun2, defRun2, roomBRun1]) {
+        expect(run.replyMessageIds).toHaveLength(1);
+      }
       // Strong assertions on original session IDs, inherited context, files, and DB replies!
       const [legacyReply2, roomAReply2, defReply2, roomBReply1] =
         await Promise.all([
@@ -3132,9 +3140,14 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       expect(legacyS3Records.some((r) => r.method === "session/new")).toBe(
         false,
       );
-      for (const rec of legacyS3Records.filter(
+      const legacyPrompts = legacyS3Records.filter(
         (r) => r.method === "session/prompt",
-      )) {
+      );
+      expect(legacyPrompts.map((rec) => rec.turnToken)).toEqual([
+        "s3a_leg1",
+        "s3a_leg2",
+      ]);
+      for (const rec of legacyPrompts) {
         expect(rec.sessionMode).toBe("resume");
         expect(rec.sessionId).toBe(legacySessionId);
       }
@@ -3807,6 +3820,7 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       expect(agyRunBatch2.runId).not.toBe(agyRun1.runId);
       expect(agyRunBatch2.runId).not.toBe(agyRun2.runId);
       expect(agyRunBatch3.runId).not.toBe(agyRun1.runId);
+      expect(agyRunBatch3.runId).not.toBe(agyRun2.runId);
       expect(agyRunBatch3.runId).not.toBe(agyRunBatch2.runId);
       expect(agyRunBatch2.replyMessageIds[0]).not.toBe(
         agyRun1.replyMessageIds[0],
@@ -3821,7 +3835,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         stack.getMessageViaApi(agyRoomId, agyRunBatch3.replyMessageIds[0]!),
       ]);
       // Pre-readiness queued messages s4_fifo_1 & s4_fifo_2 both delivered in exact FIFO order!
+      const orderedReplies = [{ run: agyRun1, reply: agyReply1 }];
       if (agyRun1.runId === agyRun2.runId) {
+        expect(agyRun2.replyMessageIds).toEqual(agyRun1.replyMessageIds);
         expect(agyReply1.body).toContain("tokens=s4_fifo_1,s4_fifo_2");
       } else {
         const agyReply2 = await stack.getMessageViaApi(
@@ -3830,7 +3846,9 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         );
         expect(agyReply1.body).toContain("token=s4_fifo_1");
         expect(agyReply2.body).toContain("token=s4_fifo_2");
-        expect(agyReply2.room_seq!).toBeGreaterThan(agyReply1.room_seq!);
+        expect(agyReply2.body).toContain("mode=resume");
+        expect(agyReply2.body).toContain(`session=${agySessionId}`);
+        orderedReplies.push({ run: agyRun2, reply: agyReply2 });
       }
       expect(agyReply1.body).toContain("mode=resume");
       expect(agyReply1.body).toContain(`session=${agySessionId}`);
@@ -3853,24 +3871,22 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       expect(agyReplyBatch3.body).toContain("S4_FIFO_2_DONE");
       expect(agyReplyBatch3.body).toContain("S4_BATCH_2_DONE");
 
-      // Verify strict monotonic room_seq and timeline order `1 < 2 < 3` in real TeamHub!
-      expect(agyReplyBatch2.room_seq!).toBeGreaterThan(agyReply1.room_seq!);
-      expect(agyReplyBatch3.room_seq!).toBeGreaterThan(
-        agyReplyBatch2.room_seq!,
+      // A split first batch has two separate replies before Batch 2.
+      orderedReplies.push(
+        { run: agyRunBatch2, reply: agyReplyBatch2 },
+        { run: agyRunBatch3, reply: agyReplyBatch3 },
       );
       const timeline = await stack.listRoomMessagesViaApi(agyRoomId);
-      const idx1 = timeline.findIndex(
-        (m) => m.id === agyRun1.replyMessageIds[0],
-      );
-      const idx2 = timeline.findIndex(
-        (m) => m.id === agyRunBatch2.replyMessageIds[0],
-      );
-      const idx3 = timeline.findIndex(
-        (m) => m.id === agyRunBatch3.replyMessageIds[0],
-      );
-      expect(idx1).toBeGreaterThanOrEqual(0);
-      expect(idx2).toBeGreaterThan(idx1);
-      expect(idx3).toBeGreaterThan(idx2);
+      let previousIndex = -1;
+      let previousSeq = -1;
+      for (const { run, reply } of orderedReplies) {
+        expect(reply.id).toBe(run.replyMessageIds[0]);
+        const index = timeline.findIndex((m) => m.id === reply.id);
+        expect(index).toBeGreaterThan(previousIndex);
+        expect(reply.room_seq!).toBeGreaterThan(previousSeq);
+        previousIndex = index;
+        previousSeq = reply.room_seq!;
+      }
 
       // Verify exact flattened FIFO token order across runtime execution records,
       // 0 session/new / thread/start rebuilds, and strict sessionMode === "resume" (P1-2)!
@@ -3903,7 +3919,11 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       )!.workspacePath;
       const codexRecords = readRuntimeRecords(codexViewDir);
       expect(codexRecords.some((r) => r.method === "thread/start")).toBe(false);
-      for (const rec of codexRecords.filter((r) => r.method === "turn/start")) {
+      const codexTurns = codexRecords.filter((r) => r.method === "turn/start");
+      expect(codexTurns.map((rec) => rec.turnToken)).toEqual([
+        "s4_codex_unblocked",
+      ]);
+      for (const rec of codexTurns) {
         expect(rec.sessionMode).toBe("resume");
         expect(rec.sessionId).toBe(codexThreadId);
       }

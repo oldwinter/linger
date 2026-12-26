@@ -266,6 +266,23 @@ final class RunStopRetryStateTests: XCTestCase {
         XCTAssertEqual(stoppingB.reconcileActiveRun(activeRoomId: "room_1", activeRunId: "run_b", activeRunIsTerminal: true).phase, .idle)
     }
 
+    func testSelectActiveStopTargetRunComparesInstantsBeforeBreakingTies() {
+        let older = RoomRunStatusDTO(
+            runId: "z", roomId: "room_1", status: "active",
+            createdAt: "2026-12-24T10:00:00Z", updatedAt: "2026-12-24T10:00:00.123Z"
+        )
+        let newer = RoomRunStatusDTO(
+            runId: "a", roomId: "room_1", status: "active",
+            createdAt: "2026-12-24T10:00:00.5Z"
+        )
+        let updated = RoomRunStatusDTO(
+            runId: "a", roomId: "room_1", status: "active",
+            createdAt: "2026-12-24T10:00:00.000Z", updatedAt: "2026-12-24T10:00:00.123456Z"
+        )
+        XCTAssertEqual(selectActiveStopTargetRun(runs: [older, newer], roomId: "room_1"), newer)
+        XCTAssertEqual(selectActiveStopTargetRun(runs: [updated, older], roomId: "room_1"), updated)
+    }
+
     func testSelectActiveStopTargetRunPreservesStopAcrossCompactionAndFollowUp() {
         let repliedCompaction = RoomRunStatusDTO(
             runId: "run_compact_1",

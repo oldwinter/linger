@@ -386,6 +386,37 @@ func TestAgyEngineSkipsAuxFullWhenNoTruncatedFieldsAndBackfillsOnAppend(t *testi
 	}
 }
 
+func TestScanLinesRangeOversizedRowsKeepPhysicalLineNumbers(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// One row overflows at its newline. Another overflows in the middle
+	// and ends with a suffix that must not be parsed as a standalone row.
+	const second = maxLineBytes + 1
+	const suffix = second + maxLineBytes + lineScanBufSize
+	if _, err := f.WriteAt([]byte("\n"), maxLineBytes); err != nil {
+		t.Fatal(err)
+	}
+	end, err := f.WriteAt([]byte("suffix\nlast\n"), suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []string
+	_, err = ScanLinesRange(t.Context(), f, 0, suffix+int64(end), func(start, _ int64, line []byte) bool {
+		rows = append(rows, fmt.Sprintf("%d:%s", start, line))
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[0] != "0:" || rows[1] != fmt.Sprintf("%d:", second) ||
+		rows[2] != fmt.Sprintf("%d:last", suffix+len("suffix\n")) {
+		t.Fatalf("misaligned rows after overflow: %.100q", rows)
+	}
+}
+
 func TestScanLinesRangeGiantLineCarryShrink(t *testing.T) {
 	t.Parallel()
 

@@ -236,7 +236,7 @@ function sentMessage(roomId: string): TeamHubMessage {
 
 async function openPeek() {
   fireEvent.click(
-    await screen.findByRole("link", { name: /Fix login failure/ }),
+    await screen.findByRole("link", { name: "Fix login failure" }),
   );
   return screen.findByRole("dialog", { name: "Fix login failure" });
 }

@@ -5587,6 +5587,52 @@ describe("RunLoop background wake retry bounds", () => {
     harness.state.close();
   });
 
+  it.each(["", "saved-room-thread"])(
+    "resumes a fresh Routine after yielding without checkpointing Room thread %j",
+    async (threadId) => {
+      const room = { threadId };
+      const { state, provider, execution } = createHarness(
+        undefined,
+        undefined,
+        undefined,
+        room,
+      );
+      const claim = state.claimLocalRun.bind(state);
+      vi.spyOn(state, "claimLocalRun").mockImplementation(() => {
+        const run = claim();
+        return run && { ...run, freshSession: true };
+      });
+      const checkpoint = vi.spyOn(state, "setRuntimeSession");
+      const id = enqueue(state, routineMessage("fresh-routine"));
+      const first = new FakeRun();
+      const resumed = new FakeRun();
+      provider.initializeThreadId = "routine-thread";
+      provider.runs.push(first, resumed);
+      execution.start();
+      try {
+        await vi.waitFor(() => expect(first.waitCalls).toBe(1));
+        provider.initializeThreadId = undefined;
+        first.fail(new ProviderRunYieldedError({ threadId: "routine-thread" }));
+        await vi.waitFor(() => expect(resumed.waitCalls).toBe(1));
+        expect(provider.starts[1]!.session).toEqual({
+          threadId: "routine-thread",
+        });
+        expect(provider.starts[1]!.spec.freshSession).toBe(true);
+        resumed.complete("done");
+        await execution.drain({ cancelActive: false });
+        expect(state.getLocalRun(id)).toMatchObject({
+          status: "succeeded",
+          attemptCount: 1,
+        });
+        expect(room).toEqual({ threadId });
+        expect(checkpoint).not.toHaveBeenCalled();
+      } finally {
+        await execution.drain({ cancelActive: true });
+        state.close();
+      }
+    },
+  );
+
   it("caps single-claim yields for a routine wake, persists session before requeuing, and fails on attempt 5", async () => {
     const harness = createHarness();
     const routineId = enqueue(

@@ -326,14 +326,8 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 				s.roomDraftSeq[roomID]++
 			}
 			s.mu.Unlock()
-			if st, sErr := cs.Stats(ctx); sErr == nil {
-				s.mu.Lock()
-				if s.cacheStore == cs {
-					s.cacheStats = st
-				}
-				s.mu.Unlock()
-			}
-			s.SetStatusMessage(i18n.T("state.toast.offline_queued_outbox"))
+			s.RefreshCacheStats(ctx, session)
+			s.setStatusMessageForSession(session, i18n.T("state.toast.offline_queued_outbox"))
 			return api.Message{}, nil
 		}
 		return api.Message{}, errors.New(i18n.T("state.err.not_connected"))
@@ -384,13 +378,7 @@ func (s *AppStore) QueueHelperMessage(ctx context.Context, helperID, agentID, te
 	if err := session.Cache.EnqueueOutbox(ctx, fmt.Sprintf("mob_%d", time.Now().UnixNano()), "message.create", agentID, pl); err != nil {
 		return err
 	}
-	if stats, err := session.Cache.Stats(ctx); err == nil {
-		s.mu.Lock()
-		if s.workspaceGen == session.Generation {
-			s.cacheStats = stats
-		}
-		s.mu.Unlock()
-	}
+	s.RefreshCacheStats(ctx, session)
 	s.notify()
 	return nil
 }
@@ -486,13 +474,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		return nil
 	})
 	if sent > 0 || err != nil {
-		if st, sErr := session.Cache.Stats(ctx); sErr == nil {
-			s.mu.Lock()
-			if s.cacheStore == session.Cache {
-				s.cacheStats = st
-			}
-			s.mu.Unlock()
-		}
+		s.RefreshCacheStats(ctx, session)
 		s.notify()
 	}
 	return sent, err

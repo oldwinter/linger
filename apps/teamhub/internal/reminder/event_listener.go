@@ -435,7 +435,8 @@ func (s *Service) fireOrFoldEventListener(
 	if delivery.FallbackNote != "" {
 		runSummary = formatFireDetail(runSummary + "; " + delivery.FallbackNote)
 	}
-	if finalizeErr := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary); finalizeErr != nil {
+	finalRunStatus, finalizeErr := finalizeRoutineRunDeliveryTx(ctx, queries, runRecord, delivery, now, runSummary)
+	if finalizeErr != nil {
 		return EventListenerTriggerResult{}, false, finalizeErr
 	}
 	if err := recordReminderFireOutcomeTx(ctx, queries, record.ID, "event_triggered", now, runSummary); err != nil {
@@ -446,6 +447,9 @@ func (s *Service) fireOrFoldEventListener(
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return EventListenerTriggerResult{}, false, err
+	}
+	if finalRunStatus != RunStatusRunning {
+		s.notifyRoutineRunSettled(ctx, record.TenantID, record.ID, finalRunStatus)
 	}
 	return EventListenerTriggerResult{
 		RoutineID:        record.ID,

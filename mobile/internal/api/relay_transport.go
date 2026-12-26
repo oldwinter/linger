@@ -17,8 +17,10 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 	pubRaw := strings.TrimSpace(cfg.HostPublicKey)
 	allRelays := mergeRelayURLs(cfg.RelayURL, cfg.RelayURLs)
 	lanNoise, tsNoise := splitNoiseDirectURLs(cfg.LANNoiseURLs)
+	vpnNoise, tsFromVPN := splitNoiseDirectURLs(cfg.VPNNoiseURLs)
+	tsNoise = append(tsNoise, tsFromVPN...)
 
-	if pubRaw == "" || len(cfg.PhonePrivateKey) == 0 || (len(allRelays) == 0 && len(lanNoise) == 0 && len(tsNoise) == 0) {
+	if pubRaw == "" || len(cfg.PhonePrivateKey) == 0 || (len(allRelays) == 0 && len(lanNoise) == 0 && len(tsNoise) == 0 && len(vpnNoise) == 0) {
 		return nil, "", nil
 	}
 	hostPub, err := relaytransport.ParseKey(pubRaw)
@@ -34,6 +36,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		PhoneKey:              phoneKey,
 		LANEndpoints:          lanNoise,
 		TailscaleEndpoints:    tsNoise,
+		VPNEndpoints:          vpnNoise,
 		RelayEndpoints:        allRelays,
 		ManualRelayURL:        cfg.RelayURL,
 		RelaySPKIPins:         cfg.RelaySPKIPins,
@@ -80,7 +83,14 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				}
 			}
 		},
-		OnWelcome:  cfg.OnRelayWelcome,
+		OnWelcome: func(welcome relaytransport.WelcomePayload) {
+			if c != nil && welcome.VPN != nil {
+				c.applyWelcomeVPNEndpoints(welcome.VPN)
+			}
+			if cfg.OnRelayWelcome != nil {
+				cfg.OnRelayWelcome(welcome)
+			}
+		},
 		OnApproved: cfg.OnRelayApproved,
 		OnRevoked:  cfg.OnRelayRevoked,
 	})
@@ -94,6 +104,8 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		primaryRelay = lanNoise[0]
 	} else if len(tsNoise) > 0 {
 		primaryRelay = tsNoise[0]
+	} else if len(vpnNoise) > 0 {
+		primaryRelay = vpnNoise[0]
 	}
 	return tr, primaryRelay, nil
 }
@@ -125,8 +137,7 @@ func splitNoiseDirectURLs(urls []string) (lan, ts []string) {
 		if trimmed == "" {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, ".ts.net") || strings.Contains(lower, "://100.") {
+		if relaytransport.IsTailscaleEndpointURL(trimmed) {
 			ts = append(ts, trimmed)
 		} else {
 			lan = append(lan, trimmed)
@@ -203,6 +214,8 @@ func (c *Client) ActiveRouteTier() string {
 	switch via {
 	case "fallback", "tailscale":
 		return relaytransport.RouteTailscale
+	case "vpn":
+		return relaytransport.RouteVPN
 	case "relay":
 		return relaytransport.RouteRelay
 	default:
@@ -279,6 +292,8 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 	switch via {
 	case "fallback", "tailscale":
 		tier = relaytransport.RouteTailscale
+	case "vpn":
+		tier = relaytransport.RouteVPN
 	case "relay":
 		tier = relaytransport.RouteRelay
 	}
@@ -462,10 +477,90 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 	return sess, welcome, nil
 }
 
+func isWebSocketEndpointURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://")
+}
+
+func normalizeUniqueURLs(urls []string) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(urls))
+	out := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// VPNEndpoints returns a defensive copy of the client's current virtual LAN
+// endpoints, combining any non-Noise companion URLs with live Noise VPN
+// endpoints tracked by the relay transport.
+func (c *Client) VPNEndpoints() []string {
+	c.mu.RLock()
+	stored := append([]string(nil), c.vpnURLs...)
+	relayTr := c.relayTransport
+	c.mu.RUnlock()
+
+	if relayTr == nil {
+		return normalizeUniqueURLs(stored)
+	}
+	merged := make([]string, 0, len(stored))
+	for _, u := range stored {
+		if !isWebSocketEndpointURL(u) {
+			merged = append(merged, u)
+		}
+	}
+	merged = append(merged, relayTr.VPNEndpoints()...)
+	return normalizeUniqueURLs(merged)
+}
+
+// SetVPNEndpoints atomically replaces the client's virtual LAN candidate URLs
+// and keeps the underlying Noise relay transport synchronized.
+func (c *Client) SetVPNEndpoints(urls []string) {
+	cleaned := normalizeUniqueURLs(urls)
+	var wsURLs []string
+	for _, u := range cleaned {
+		if isWebSocketEndpointURL(u) {
+			wsURLs = append(wsURLs, u)
+		}
+	}
+	c.mu.Lock()
+	c.vpnURLs = cleaned
+	relayTr := c.relayTransport
+	c.mu.Unlock()
+	if relayTr != nil {
+		relayTr.SetVPNEndpoints(wsURLs)
+	}
+}
+
+func (c *Client) applyWelcomeVPNEndpoints(welcomeVPN []string) {
+	vpnOnly, _ := splitNoiseDirectURLs(welcomeVPN)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var preservedHTTP []string
+	for _, u := range c.vpnURLs {
+		if !isWebSocketEndpointURL(u) {
+			preservedHTTP = append(preservedHTTP, u)
+		}
+	}
+	c.vpnURLs = normalizeUniqueURLs(append(preservedHTTP, vpnOnly...))
+}
+
 func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (discovery.ReachableResult, error) {
 	c.mu.RLock()
 	primary := c.primaryURL
 	fallback := c.fallbackURL
+	storedVPNURLs := append([]string(nil), c.vpnURLs...)
 	relayURL := c.relayURL
 	fp := c.tlsFingerprint
 	allowHTTP := c.allowPlainHTTP
@@ -475,8 +570,8 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	onRouteChanged := c.onRouteChanged
 	c.mu.RUnlock()
 
-	// Pure Noise_XK Relay host delegates 3-tier LAN Noise -> Tailscale Noise -> Relay
-	// directly to relayTransport.
+	// Pure Noise_XK Relay host delegates 4-tier LAN Noise -> Tailscale Noise ->
+	// Virtual LAN Noise -> Relay directly to relayTransport.
 	if mode == AuthModeRelay && primary == "" {
 		if relayTr == nil {
 			return discovery.ReachableResult{}, errors.New("api: relay transport is not configured")
@@ -521,8 +616,31 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			Via:            "fallback",
 		}
 	}
+	var vpnTargets []*discovery.EndpointTarget
+	for _, rawVPN := range normalizeUniqueURLs(storedVPNURLs) {
+		if isWebSocketEndpointURL(rawVPN) {
+			continue
+		}
+		vpnTargets = append(vpnTargets, &discovery.EndpointTarget{
+			URL:            rawVPN,
+			TLS:            strings.HasPrefix(strings.ToLower(rawVPN), "https://"),
+			TLSFingerprint: fp,
+			AllowPlainHTTP: allowHTTP,
+			Via:            discovery.RouteVPN,
+		})
+	}
 	var relayTarget *discovery.EndpointTarget
-	if relayTr != nil {
+	// ProbeAndSelect already walks every eligible Noise endpoint. Schedule it
+	// once, including when a pinned overlay preference excludes the relay step.
+	if relayTr != nil && (pref == discovery.RouteVPN || pref == discovery.RouteVirtualLANOnly || pref == discovery.RouteTailscale) {
+		if candidates := relayTr.Candidates(); len(candidates) > 0 {
+			vpnTargets = append(vpnTargets, &discovery.EndpointTarget{
+				URL: candidates[0].URL,
+				TLS: true,
+				Via: discovery.RouteRelay,
+			})
+		}
+	} else if relayTr != nil {
 		targetURL := relayURL
 		if targetURL == "" {
 			targetURL = "wss://relay.invalid"
@@ -540,27 +658,20 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
-	var probedRelayEP string
+	var noiseTier, noiseEndpoint string
 
-	res, err := discovery.ResolveThreeTierEndpoint(
+	res, err := discovery.ResolveFourTierEndpoint(
 		ctx,
 		lanTarget,
 		tsTarget,
+		vpnTargets,
 		relayTarget,
 		pref,
 		func(pCtx context.Context, target discovery.EndpointTarget) error {
-			if target.Via == "relay" {
-				if relayTr == nil {
-					return errors.New("relay transport unavailable")
-				}
-				_, ep, err := relayTr.ProbeAndSelect(pCtx)
-				if err != nil {
-					return err
-				}
-				if ep != "" {
-					probedRelayEP = ep
-				}
-				return nil
+			if target.Via == discovery.RouteRelay {
+				var probeErr error
+				noiseTier, noiseEndpoint, probeErr = relayTr.ProbeAndSelect(pCtx)
+				return probeErr
 			}
 			req, err := c.buildRequest(pCtx, http.MethodGet, target.URL+probePath, nil, nil)
 			if err != nil {
@@ -586,23 +697,19 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	c.mu.Lock()
-	if res.Target.Via == "relay" {
+	if res.Target.Via == discovery.RouteRelay {
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
 		}
-		ep := probedRelayEP
-		if _, activeEP := relayTr.ActiveRoute(); activeEP != "" {
-			ep = activeEP
-		}
-		if ep != "" {
-			res.Target.URL = ep
-			c.activeEndpoint = ep
-		}
+		res.Target.Via = noiseTier
+		res.Target.URL = noiseEndpoint
+		c.activeEndpoint = noiseEndpoint
+		c.activeVia = "relay"
 	} else {
 		c.baseURL = res.Target.URL
 		c.activeEndpoint = res.Target.URL
+		c.activeVia = res.Target.Via
 	}
-	c.activeVia = res.Target.Via
 	c.lastRTT = res.RTT
 	c.mu.Unlock()
 

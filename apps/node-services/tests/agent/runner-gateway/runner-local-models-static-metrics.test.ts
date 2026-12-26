@@ -793,6 +793,178 @@ describe("readAllAgentModelRequests isolation, LRU cache, and collectConfirmedKe
 });
 
 describe("RunnerGateway static metrics command gating & end-to-end merge", () => {
+  async function repeatedRequests(
+    logSource: "engine.log" | "server.log" = "engine.log",
+    readTokens = 300,
+  ) {
+    const logDirectory = await mkdtemp(join(tmpdir(), "repeated-requests-"));
+    tempDirs.push(logDirectory);
+    const dir = join(logDirectory, "agents", "agent_alpha");
+    await mkdir(dir, { recursive: true });
+    const first = 1_700_000_000_000;
+    const options = {
+      tenantId: "tenant_01",
+      ownerActorId: "actor_owner",
+      computerId: "computer_01",
+      allowedAgentIds: ["agent_alpha"],
+      roomId: "room_chat",
+      agentId: "agent_alpha",
+    };
+    const model = "localmodels-lib-qwen35-9b/qwen35-9b";
+    // Physical file order differs from response order. The oldest request
+    // has aged out of the engine log and must use its own Agent timings.
+    const times = [first, first + 120_000, first + 240_000];
+    await writeFile(
+      join(dir, "events.ndjson"),
+      [1, 2, 0]
+        .map((i) =>
+          JSON.stringify({
+            event: "agent.model_request",
+            agentId: options.agentId,
+            roomId: options.roomId,
+            contextKind: "meta",
+            model,
+            time: new Date(times[i]!).toISOString(),
+            usage_cache_read: 2_000,
+            usage_input: 300,
+            usage_output: 90,
+            first_item_ms: 500,
+            duration_ms: 5_000,
+          }),
+        )
+        .join("\n"),
+    );
+    const gateway = createTestRunnerGateway({
+      logDirectory,
+      heartbeatIntervalMs: 60_000,
+    });
+    const send = vi.fn(async (frame: AgentToDaemonEnvelope) => {
+      if (
+        frame.type !== "execute" ||
+        frame.kind !== "local_models_static_metrics"
+      )
+        return;
+      await connection.receive({
+        type: "executed",
+        kind: frame.kind,
+        protocol_version: frame.protocol_version,
+        command_id: frame.command_id,
+        runner_id: frame.runner_id,
+        tenant_id: frame.tenant_id,
+        owner_actor_id: frame.owner_actor_id,
+        connection_epoch: frame.connection_epoch,
+        expires_at: frame.expires_at,
+        outcome: "succeeded",
+        metrics: {
+          captured_at: "2026-12-22T09:00:00.000Z",
+          vram_budget: {
+            limit_bytes: 1,
+            pool_kind: "metal",
+            total_ram_bytes: 2,
+          },
+          models: [
+            {
+              id: "qwen35-9b",
+              catalog_id: "qwen35-9b",
+              pi_model: model,
+              display_name: "Qwen",
+              log_source: logSource,
+              recent_rows: [30, 60].map((speed, i) => ({
+                prompt_tokens:
+                  logSource === "engine.log" || readTokens === 0 ? 2300 : 300,
+                read_tokens: readTokens,
+                gen_tokens: 90,
+                gen_tok_per_sec: speed,
+                ttft_ms: 900 * (i + 1),
+              })),
+            },
+          ],
+        },
+      });
+    });
+    const connection: RunnerGatewayConnection = await gateway.acceptConnection(
+      {
+        runnerId: options.computerId,
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: options.tenantId, ownerActorId: options.ownerActorId },
+        ],
+      },
+      createHello(),
+      { send, close: vi.fn() },
+    );
+    connections.push(connection);
+    send.mockClear();
+    return { gateway, options, times, send };
+  }
+
+  it.each([
+    ["engine.log", 300],
+    ["server.log", 0],
+    ["server.log", 300],
+  ] as const)(
+    "pairs repeated token counts once each, newest first, from %s with %i read tokens",
+    async (logSource, readTokens) => {
+      const { gateway, options, times } = await repeatedRequests(
+        logSource,
+        readTokens,
+      );
+      const results = [];
+      for (const messageCreatedAtMs of times) {
+        const { matched } = await gateway.readLocalModelRequestMetrics({
+          ...options,
+          messageCreatedAtMs,
+        });
+        results.push([matched?.generation_speed, matched?.ttft_seconds]);
+      }
+      expect(results).toEqual([
+        [20, 0.5],
+        [30, 0.9],
+        [60, 1.8],
+      ]);
+    },
+  );
+
+  it("rejects an in-flight query on cancellation and accepts the next one", async () => {
+    const { gateway, options, times, send } = await repeatedRequests();
+    const controller = new AbortController();
+    const reason = new Error("closed after dispatch");
+    send.mockImplementationOnce(async () => controller.abort(reason));
+    const query = { ...options, messageCreatedAtMs: times[1]! };
+    await expect(
+      gateway.readLocalModelRequestMetrics({
+        ...query,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(reason);
+    const next = await gateway.readLocalModelRequestMetrics(query);
+    expect(next.matched?.generation_speed).toBe(30);
+  });
+
+  it.each(["overview", "message", "offline message"])(
+    "honors cancellation during the %s log read before dispatch or fallback",
+    async (kind) => {
+      const { gateway, options, times, send } = await repeatedRequests();
+      const controller = new AbortController();
+      const reason = new Error("closed the metrics view");
+      const { signal } = controller;
+      const pending =
+        kind === "overview"
+          ? gateway.readLocalModelsStaticMetrics({ ...options, signal })
+          : gateway.readLocalModelRequestMetrics({
+              ...options,
+              computerId: kind === "message" ? options.computerId : "offline",
+              messageCreatedAtMs: times[0]!,
+              signal,
+            });
+      // The first file stat has yielded. The Daemon waiter does not exist yet.
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      expect(send).not.toHaveBeenCalled();
+      expect(getAgentRequestLogCacheKeys()).toEqual([]);
+    },
+  );
+
   it("returns available=false without sending execute frame to Daemons below 0.87.0", async () => {
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
     const sent: AgentToDaemonEnvelope[] = [];

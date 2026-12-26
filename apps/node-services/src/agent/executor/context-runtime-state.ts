@@ -1,6 +1,10 @@
 import { nextWaitingSnapshotTick } from "../agent-features/inbox-source/types.js";
 import { logAgentEvent } from "../observability/agent-log.js";
-import { acceptedNotificationInput } from "../prompt/accepted-notification.js";
+import {
+  acceptedNotificationInput,
+  runtimeDirectivesApplyToRuntime,
+  selectBatchRuntimeDirectives,
+} from "../prompt/accepted-notification.js";
 import type { RecentContextMessages } from "../prompt/inbox-notification.js";
 import {
   encodeExecutionContextRef,
@@ -491,9 +495,16 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   #hasQueuedRuns = false;
   #hasPendingWork = false;
   #messageSteers: readonly MessageSteer[] = [];
-  // Steers handed to the executor stay here until a later read no longer lists
-  // them, so overlapping reads never hand one steer out twice.
-  readonly #takenSteerGroups = new Set<string>();
+  #messageSteersSeq = 0;
+  // Keep each handoff suppressed until TeamHub stops listing it or a fresh
+  // read confirms a failed slash-command enqueue still needs delivery.
+  readonly #takenSteerGroups = new Map<
+    string,
+    {
+      readonly steer: MessageSteer;
+      retryAfter?: number;
+    }
+  >();
   // Bumped whenever a committed TeamHub command proves queued work. A
   // work-state read that started before the bump may predate that commit.
   #queuedWorkMark = 0;
@@ -501,6 +512,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   // older concurrent getWorkState response cannot overwrite newer state.
   #workStateSeq = 0;
   #appliedWorkStateSeq = 0;
+  #lastWorkStateReadSeq = 0;
+  #unavailableSettlementSeq = 0;
   readonly #acceptedAt = new Map<string, number>();
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
@@ -963,7 +976,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           };
           continue;
         }
-        if (!isTransientTerminalFailure(error) || signal.aborted) throw error;
+        if (!isTransientRuntimeStateFailure(error) || signal.aborted)
+          throw error;
         try {
           await waitForTerminalRetry(delayMs, signal);
         } catch {
@@ -978,7 +992,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     try {
       await this.#refreshWorkState();
     } catch (error) {
-      if (!isTransientTerminalFailure(error)) throw error;
+      if (!isTransientRuntimeStateFailure(error)) throw error;
     }
     return upstreamCanceled ? "upstream_canceled" : undefined;
   }
@@ -1081,11 +1095,27 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     messages: NonEmptyReadonlyArray<Message>,
   ): Promise<string> {
     this.#assertOpen();
-    const result = await this.#client.enqueueSteer({
-      context_key: this.#contextKey,
-      epoch: this.#epoch,
-      group_id: groupId,
-    });
+    let result;
+    try {
+      result = await this.#client.enqueueSteer({
+        context_key: this.#contextKey,
+        epoch: this.#epoch,
+        group_id: groupId,
+      });
+    } catch (error) {
+      const taken = this.#takenSteerGroups.get(groupId);
+      if (
+        isTransientRuntimeStateFailure(error) &&
+        taken &&
+        taken.steer.message === messages[0] &&
+        this.#isPendingCommand(taken.steer)
+      ) {
+        // The receipt may have been lost. Reads already in flight can still
+        // see the group before TeamHub committed its idempotent enqueue.
+        taken.retryAfter = this.#workStateSeq;
+      }
+      throw error;
+    }
     this.#recordAcceptedRun(result.run_id);
     this.#locallyQueuedRuns.set(result.run_id, collectSourceInboxIds(messages));
     this.#recordQueuedWork();
@@ -1377,6 +1407,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   > {
     this.#assertOpen();
     if (!this.#client.failUnavailableWaiting) return "unsupported";
+    const mark = this.#queuedWorkMark;
+    const appliedAtStart = this.#appliedWorkStateSeq;
     try {
       const result = await this.#client.failUnavailableWaiting(
         {
@@ -1401,7 +1433,26 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       );
       this.#waitingInputSnapshotFresh = false;
       this.#waitingInputSnapshotTick = undefined;
-      if (result.remaining_waiting_count === 0) {
+      // A read started during the RPC can still see the pre-commit queue.
+      const refreshed = this.#lastWorkStateReadSeq > appliedAtStart;
+      this.#appliedWorkStateSeq = ++this.#workStateSeq;
+      this.#unavailableSettlementSeq = this.#appliedWorkStateSeq;
+      for (const runId of result.failed_run_ids) {
+        this.#locallyQueuedRuns.delete(runId);
+        this.#acceptedAt.delete(runId);
+        if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
+      }
+      // Keep a refresh only if it observed work outside this settlement.
+      const newerWork =
+        mark !== this.#queuedWorkMark ||
+        (refreshed &&
+          (this.#nextQueuedRun !== null ||
+            this.#messageSteers.some(
+              ({ inputId }) =>
+                result.settled_steer_count === 0 ||
+                input.allowedInputIds?.includes(inputId) === false,
+            )));
+      if (result.remaining_waiting_count === 0 && !newerWork) {
         this.#hasQueuedRuns = false;
         this.#hasPendingWork = false;
         this.#nextQueuedRun = null;
@@ -1509,7 +1560,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     await this.#refreshWorkState();
   }
 
-  async #refreshWorkState(): Promise<{
+  async #refreshWorkState(recheckSettlement = true): Promise<{
     readonly state: Awaited<
       ReturnType<TeamHubRuntimeStateClient["getWorkState"]>
     >;
@@ -1521,10 +1572,22 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     const state = await this.#client.getWorkState(this.#contextKey);
     const invalidatedMeanwhile =
       readStartedAtTick < this.#minValidWaitingSnapshotTick;
-    if (this.#closed || seq < this.#appliedWorkStateSeq) {
+    if (this.#closed) return { state, stale: true };
+    if (seq < this.#appliedWorkStateSeq) {
+      // A positive read may be on either side of the settlement commit.
+      // Starting one fresh read advances the sequence for every late peer.
+      if (
+        recheckSettlement &&
+        state.has_pending_work &&
+        mark === this.#queuedWorkMark &&
+        this.#workStateSeq === this.#unavailableSettlementSeq
+      ) {
+        return this.#refreshWorkState(false);
+      }
       return { state, stale: true };
     }
     this.#appliedWorkStateSeq = seq;
+    this.#lastWorkStateReadSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
     // stale positive only costs one empty claim, which refreshes again.
     const queuedMeanwhile = mark !== this.#queuedWorkMark;
@@ -1587,18 +1650,44 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           ]
         : [],
     );
-    const listed = new Set(steers.map((steer) => steer.groupId));
-    for (const groupId of this.#takenSteerGroups)
-      if (!listed.has(groupId)) this.#takenSteerGroups.delete(groupId);
     this.#messageSteers = steers;
+    this.#messageSteersSeq = snapshotStale ? 0 : seq;
+    const listed = new Set(steers.map((steer) => steer.groupId));
+    for (const [groupId, { retryAfter }] of this.#takenSteerGroups) {
+      if (
+        !listed.has(groupId) &&
+        (retryAfter === undefined || this.#messageSteersSeq > retryAfter)
+      )
+        this.#takenSteerGroups.delete(groupId);
+    }
     return { state, stale: snapshotStale };
   }
 
-  takeMessageSteers(): readonly MessageSteer[] {
-    const steers = this.#messageSteers.filter(
-      (steer) => !this.#takenSteerGroups.has(steer.groupId),
+  #isPendingCommand(steer: MessageSteer): boolean {
+    return (
+      !steer.runId &&
+      !steer.message.runtimeResponses?.length &&
+      runtimeDirectivesApplyToRuntime(
+        selectBatchRuntimeDirectives([steer.message]),
+        this.#nativeProviderType ?? this.#providerKind,
+      )
     );
-    for (const steer of steers) this.#takenSteerGroups.add(steer.groupId);
+  }
+
+  takeMessageSteers(): readonly MessageSteer[] {
+    const steers = this.#messageSteers.filter((next) => {
+      const taken = this.#takenSteerGroups.get(next.groupId);
+      return (
+        !taken ||
+        (taken.retryAfter !== undefined &&
+          this.#messageSteersSeq > taken.retryAfter &&
+          next.inputId === taken.steer.inputId &&
+          next.inboxId === taken.steer.inboxId &&
+          this.#isPendingCommand(next))
+      );
+    });
+    for (const steer of steers)
+      this.#takenSteerGroups.set(steer.groupId, { steer });
     return steers;
   }
 
@@ -1751,7 +1840,7 @@ const extractPersistedSessionIdentity = (
   return { providerType: fallbackProviderType, sessionId };
 };
 
-const isTransientTerminalFailure = (error: unknown): boolean =>
+const isTransientRuntimeStateFailure = (error: unknown): boolean =>
   error instanceof TeamHubRuntimeStateError &&
   error.retryable &&
   (error.status === null || error.status >= 500);

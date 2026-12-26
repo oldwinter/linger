@@ -63,11 +63,20 @@ export function mimeForImageName(name: string): string | null {
 export function resolveHerdrCoreImagesDir(
   overrideDir?: string,
   env: NodeJS.ProcessEnv = process.env,
+  daemonStateDirectory?: string,
 ): string {
   if (overrideDir && overrideDir.trim()) {
     return path.resolve(overrideDir.trim());
   }
   const xdgState = env.XDG_STATE_HOME?.trim();
+  // Mirror getHerdrCoreTranscript when the bundled daemon owns the store.
+  if (
+    !xdgState &&
+    daemonStateDirectory &&
+    path.isAbsolute(daemonStateDirectory)
+  ) {
+    return path.join(daemonStateDirectory, "herdr-core", "images");
+  }
   if (xdgState && path.isAbsolute(xdgState)) {
     return path.join(path.resolve(xdgState), "linger", "herdr-core", "images");
   }

@@ -662,6 +662,10 @@ html[lang="zh-CN"] .hero-title {
     transform 120ms ease;
 }
 
+.btn[hidden] {
+  display: none;
+}
+
 .btn:active {
   transform: scale(0.98);
 }
@@ -917,6 +921,12 @@ html[lang="zh-CN"] .hero-title {
   color: var(--ink-secondary);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+/* Keep in-page download destinations clear of the sticky header. */
+#downloads,
+#mobile-downloads {
+  scroll-margin-top: 68px;
 }
 
 /* Downloads Grid */

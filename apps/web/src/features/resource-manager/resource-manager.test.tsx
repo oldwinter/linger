@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -26,6 +27,7 @@ import {
   type WebDesktopResourcesApi,
 } from "./resource-manager-client";
 import { formatActionFeedback } from "./resource-manager-format";
+import { useResourceHealth } from "./use-resource-manager";
 import { ResourceHealthCapsule } from "./resource-health-capsule";
 import { ResourceManagerTab } from "./resource-manager-tab";
 import { ResourcesSettingsPage } from "./resources-settings-route";
@@ -1102,6 +1104,33 @@ describe("Direct Resource Manager routing independence (P1-11)", () => {
 });
 
 describe("Shared single in-flight health polling (P2-19)", () => {
+  it("does not rearm snooze when a pending sample arrives after the last unmount", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      const client = makeMockClient();
+      let resolve!: (sample: ResourceHealth) => void;
+      vi.mocked(client.getHealth).mockReturnValueOnce(
+        new Promise<ResourceHealth>((done) => {
+          resolve = done;
+        }),
+      );
+      const { result, unmount } = renderHook(() =>
+        useResourceHealth({ client }),
+      );
+      act(() => result.current.snoozeCriticalAlert());
+      const pending = result.current.refresh();
+      unmount();
+      const timers = vi.getTimerCount();
+      resolve(makeHealth({ hostMemoryPressure: "critical" }));
+      await pending;
+      expect(vi.getTimerCount()).toBe(timers);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("deduplicates health polling to a single IPC call across simultaneous desktop and compact capsule mounts", async () => {
     const client = makeMockClient(
       makeHealth({

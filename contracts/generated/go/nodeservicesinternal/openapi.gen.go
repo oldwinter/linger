@@ -2342,6 +2342,27 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingSummaryStatus.
+const (
+	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
+	MeetingSummaryStatusReady       MeetingSummaryStatus = "ready"
+	MeetingSummaryStatusUnavailable MeetingSummaryStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryStatus enum.
+func (e MeetingSummaryStatus) Valid() bool {
+	switch e {
+	case MeetingSummaryStatusPending:
+		return true
+	case MeetingSummaryStatusReady:
+		return true
+	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MemoryCalendarFailureTask.
 const (
 	MemoryCalendarFailureTaskDaily        MemoryCalendarFailureTask = "daily"
@@ -2753,6 +2774,24 @@ func (e ProactiveMandateStrength) Valid() bool {
 	case Create:
 		return true
 	case CreateAndDelegate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PromptOptimizeMode.
+const (
+	PromptOptimizeModeChat  PromptOptimizeMode = "chat"
+	PromptOptimizeModeHerdr PromptOptimizeMode = "herdr"
+)
+
+// Valid indicates whether the value is a known member of the PromptOptimizeMode enum.
+func (e PromptOptimizeMode) Valid() bool {
+	switch e {
+	case PromptOptimizeModeChat:
+		return true
+	case PromptOptimizeModeHerdr:
 		return true
 	default:
 		return false
@@ -4364,10 +4403,13 @@ type LocalAsrTranscribeRequest struct {
 
 // LocalAsrTranscribeResponse defines model for LocalAsrTranscribeResponse.
 type LocalAsrTranscribeResponse struct {
-	Duration        *float32                     `json:"duration,omitempty"`
-	EffectiveDevice *LocalSpeechEffectiveDevice  `json:"effective_device,omitempty"`
-	FallbackReason  *LocalSpeechFallbackReason   `json:"fallback_reason,omitempty"`
-	Language        *string                      `json:"language,omitempty"`
+	Duration        *float32                    `json:"duration,omitempty"`
+	EffectiveDevice *LocalSpeechEffectiveDevice `json:"effective_device,omitempty"`
+	FallbackReason  *LocalSpeechFallbackReason  `json:"fallback_reason,omitempty"`
+	Language        *string                     `json:"language,omitempty"`
+
+	// LoopDetected A guarded preview must be decoded again at finalization.
+	LoopDetected    *bool                        `json:"loop_detected,omitempty"`
 	Model           string                       `json:"model"`
 	RequestedDevice LocalSpeechRequestedDevice   `json:"requested_device"`
 	Segments        *[]LocalAsrTranscribeSegment `json:"segments,omitempty"`
@@ -4951,6 +4993,8 @@ type ManifestEntry struct {
 
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
+	// CanRegenerate True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary.
+	CanRegenerate       *bool     `json:"can_regenerate,omitempty"`
 	CaptureId           string    `json:"capture_id"`
 	RecordingDocumentId string    `json:"recording_document_id"`
 	RecordingFilename   string    `json:"recording_filename"`
@@ -4958,14 +5002,30 @@ type MeetingFiles struct {
 	StartedAt           time.Time `json:"started_at"`
 
 	// SummaryPath Reader-facing Markdown path under timeline/meetings in the personal memory tree.
-	SummaryPath  *string `json:"summary_path,omitempty"`
-	SummaryReady bool    `json:"summary_ready"`
+	SummaryPath   *string               `json:"summary_path,omitempty"`
+	SummaryReady  bool                  `json:"summary_ready"`
+	SummaryStatus *MeetingSummaryStatus `json:"summary_status,omitempty"`
 
 	// Title Generated meeting title from ready quick notes when available.
 	Title                *string `json:"title,omitempty"`
 	TranscriptDocumentId string  `json:"transcript_document_id"`
 	TranscriptVersionId  string  `json:"transcript_version_id"`
 }
+
+// MeetingSummaryRegenerateRequest defines model for MeetingSummaryRegenerateRequest.
+type MeetingSummaryRegenerateRequest struct {
+	OwnerActorId AgentId `json:"owner_actor_id"`
+	TenantId     AgentId `json:"tenant_id"`
+}
+
+// MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
+type MeetingSummaryRegenerateResult struct {
+	CaptureId     string               `json:"capture_id"`
+	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+}
+
+// MeetingSummaryStatus defines model for MeetingSummaryStatus.
+type MeetingSummaryStatus string
 
 // MemoryCalendarFailure defines model for MemoryCalendarFailure.
 type MemoryCalendarFailure struct {
@@ -5572,6 +5632,36 @@ type ProactiveShadowRule struct {
 type ProfileMemorySyncRequest struct {
 	OwnerActorId AgentId `json:"owner_actor_id"`
 	TenantId     AgentId `json:"tenant_id"`
+}
+
+// PromptOptimizeInvocation defines model for PromptOptimizeInvocation.
+type PromptOptimizeInvocation struct {
+	AgentId          string                          `json:"agent_id"`
+	ComputerId       string                          `json:"computer_id"`
+	LocalOnly        bool                            `json:"local_only"`
+	LocalRuntimeType *string                         `json:"local_runtime_type,omitempty"`
+	Mode             *PromptOptimizeMode             `json:"mode,omitempty"`
+	OwnerActorId     string                          `json:"owner_actor_id"`
+	PreferredRoutes  *[]PromptOptimizeRouteCandidate `json:"preferred_routes,omitempty"`
+	Prompt           string                          `json:"prompt"`
+	RuntimeModel     *string                         `json:"runtime_model,omitempty"`
+	TenantId         string                          `json:"tenant_id"`
+}
+
+// PromptOptimizeMode defines model for PromptOptimizeMode.
+type PromptOptimizeMode string
+
+// PromptOptimizeResponse defines model for PromptOptimizeResponse.
+type PromptOptimizeResponse struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+}
+
+// PromptOptimizeRouteCandidate defines model for PromptOptimizeRouteCandidate.
+type PromptOptimizeRouteCandidate struct {
+	ComputerId       string  `json:"computer_id"`
+	LocalRuntimeType string  `json:"local_runtime_type"`
+	RuntimeModel     *string `json:"runtime_model,omitempty"`
 }
 
 // PublishedWikiGraphUpdateRequest defines model for PublishedWikiGraphUpdateRequest.
@@ -6531,6 +6621,9 @@ type InternalStreamLocalArenaDebateJSONRequestBody = JsonObjectPayload
 // RevokeLocalMcpRelayJSONRequestBody defines body for RevokeLocalMcpRelay for application/json ContentType.
 type RevokeLocalMcpRelayJSONRequestBody = InternalRevokeLocalMcpRelayRequest
 
+// RegenerateMeetingSummaryJSONRequestBody defines body for RegenerateMeetingSummary for application/json ContentType.
+type RegenerateMeetingSummaryJSONRequestBody = MeetingSummaryRegenerateRequest
+
 // GetPersonalKnowledgeGraphVisualizationJSONRequestBody defines body for GetPersonalKnowledgeGraphVisualization for application/json ContentType.
 type GetPersonalKnowledgeGraphVisualizationJSONRequestBody = PersonalKnowledgeGraphVisualizationRequest
 
@@ -6542,6 +6635,9 @@ type RefreshPocketNoteTrackingItemsJSONRequestBody = PocketNoteTrackingRefreshRe
 
 // SyncProfileMemoryJSONRequestBody defines body for SyncProfileMemory for application/json ContentType.
 type SyncProfileMemoryJSONRequestBody = ProfileMemorySyncRequest
+
+// InvokePromptOptimizeJSONRequestBody defines body for InvokePromptOptimize for application/json ContentType.
+type InvokePromptOptimizeJSONRequestBody = PromptOptimizeInvocation
 
 // UpdateGraphForPublishedWikiJSONRequestBody defines body for UpdateGraphForPublishedWiki for application/json ContentType.
 type UpdateGraphForPublishedWikiJSONRequestBody = PublishedWikiGraphUpdateRequest
@@ -7803,6 +7899,11 @@ type ClientInterface interface {
 	// GetMemoryEntry request
 	GetMemoryEntry(ctx context.Context, entryId string, params *GetMemoryEntryParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// RegenerateMeetingSummaryWithBody request with any body
+	RegenerateMeetingSummaryWithBody(ctx context.Context, captureSessionId AgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	RegenerateMeetingSummary(ctx context.Context, captureSessionId AgentId, body RegenerateMeetingSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetPersonalKnowledgeGraphVisualizationWithBody request with any body
 	GetPersonalKnowledgeGraphVisualizationWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -7822,6 +7923,11 @@ type ClientInterface interface {
 	SyncProfileMemoryWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	SyncProfileMemory(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// InvokePromptOptimizeWithBody request with any body
+	InvokePromptOptimizeWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	InvokePromptOptimize(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// UpdateGraphForPublishedWikiWithBody request with any body
 	UpdateGraphForPublishedWikiWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -8396,6 +8502,30 @@ func (c *Client) GetMemoryEntry(ctx context.Context, entryId string, params *Get
 	return c.Client.Do(req)
 }
 
+func (c *Client) RegenerateMeetingSummaryWithBody(ctx context.Context, captureSessionId AgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRegenerateMeetingSummaryRequestWithBody(c.Server, captureSessionId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) RegenerateMeetingSummary(ctx context.Context, captureSessionId AgentId, body RegenerateMeetingSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRegenerateMeetingSummaryRequest(c.Server, captureSessionId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 func (c *Client) GetPersonalKnowledgeGraphVisualizationWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetPersonalKnowledgeGraphVisualizationRequestWithBody(c.Server, contentType, body)
 	if err != nil {
@@ -8482,6 +8612,30 @@ func (c *Client) SyncProfileMemoryWithBody(ctx context.Context, contentType stri
 
 func (c *Client) SyncProfileMemory(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSyncProfileMemoryRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokePromptOptimizeWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokePromptOptimizeRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) InvokePromptOptimize(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInvokePromptOptimizeRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -10427,6 +10581,53 @@ func NewGetMemoryEntryRequest(server string, entryId string, params *GetMemoryEn
 	return req, nil
 }
 
+// NewRegenerateMeetingSummaryRequest calls the generic RegenerateMeetingSummary builder with application/json body
+func NewRegenerateMeetingSummaryRequest(server string, captureSessionId AgentId, body RegenerateMeetingSummaryJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRegenerateMeetingSummaryRequestWithBody(server, captureSessionId, "application/json", bodyReader)
+}
+
+// NewRegenerateMeetingSummaryRequestWithBody generates requests for RegenerateMeetingSummary with any type of body
+func NewRegenerateMeetingSummaryRequestWithBody(server string, captureSessionId AgentId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "capture_session_id", captureSessionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/memory/meetings/%s/regenerate", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewGetPersonalKnowledgeGraphVisualizationRequest calls the generic GetPersonalKnowledgeGraphVisualization builder with application/json body
 func NewGetPersonalKnowledgeGraphVisualizationRequest(server string, body GetPersonalKnowledgeGraphVisualizationJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -10568,6 +10769,46 @@ func NewSyncProfileMemoryRequestWithBody(server string, contentType string, body
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/profile-memory-syncs")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewInvokePromptOptimizeRequest calls the generic InvokePromptOptimize builder with application/json body
+func NewInvokePromptOptimizeRequest(server string, body InvokePromptOptimizeJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewInvokePromptOptimizeRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewInvokePromptOptimizeRequestWithBody generates requests for InvokePromptOptimize with any type of body
+func NewInvokePromptOptimizeRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/prompt-optimize")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -13655,6 +13896,11 @@ type ClientWithResponsesInterface interface {
 	// GetMemoryEntryWithResponse request
 	GetMemoryEntryWithResponse(ctx context.Context, entryId string, params *GetMemoryEntryParams, reqEditors ...RequestEditorFn) (*GetMemoryEntryResponse, error)
 
+	// RegenerateMeetingSummaryWithBodyWithResponse request with any body
+	RegenerateMeetingSummaryWithBodyWithResponse(ctx context.Context, captureSessionId AgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RegenerateMeetingSummaryResponse, error)
+
+	RegenerateMeetingSummaryWithResponse(ctx context.Context, captureSessionId AgentId, body RegenerateMeetingSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*RegenerateMeetingSummaryResponse, error)
+
 	// GetPersonalKnowledgeGraphVisualizationWithBodyWithResponse request with any body
 	GetPersonalKnowledgeGraphVisualizationWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GetPersonalKnowledgeGraphVisualizationResponse, error)
 
@@ -13674,6 +13920,11 @@ type ClientWithResponsesInterface interface {
 	SyncProfileMemoryWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SyncProfileMemoryResponse, error)
 
 	SyncProfileMemoryWithResponse(ctx context.Context, body SyncProfileMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*SyncProfileMemoryResponse, error)
+
+	// InvokePromptOptimizeWithBodyWithResponse request with any body
+	InvokePromptOptimizeWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error)
+
+	InvokePromptOptimizeWithResponse(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error)
 
 	// UpdateGraphForPublishedWikiWithBodyWithResponse request with any body
 	UpdateGraphForPublishedWikiWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateGraphForPublishedWikiResponse, error)
@@ -14446,6 +14697,41 @@ func (r GetMemoryEntryResponse) ContentType() string {
 	return ""
 }
 
+type RegenerateMeetingSummaryResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *MeetingSummaryRegenerateResult
+	JSON400      *MemoryError
+	JSON401      *MemoryError
+	JSON404      *MemoryError
+	JSON409      *MemoryError
+	JSON503      *MemoryError
+}
+
+// Status returns HTTPResponse.Status
+func (r RegenerateMeetingSummaryResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RegenerateMeetingSummaryResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RegenerateMeetingSummaryResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetPersonalKnowledgeGraphVisualizationResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -14571,6 +14857,40 @@ func (r SyncProfileMemoryResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r SyncProfileMemoryResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type InvokePromptOptimizeResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *PromptOptimizeResponse
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r InvokePromptOptimizeResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InvokePromptOptimizeResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InvokePromptOptimizeResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16882,6 +17202,23 @@ func (c *ClientWithResponses) GetMemoryEntryWithResponse(ctx context.Context, en
 	return ParseGetMemoryEntryResponse(rsp)
 }
 
+// RegenerateMeetingSummaryWithBodyWithResponse request with arbitrary body returning *RegenerateMeetingSummaryResponse
+func (c *ClientWithResponses) RegenerateMeetingSummaryWithBodyWithResponse(ctx context.Context, captureSessionId AgentId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RegenerateMeetingSummaryResponse, error) {
+	rsp, err := c.RegenerateMeetingSummaryWithBody(ctx, captureSessionId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRegenerateMeetingSummaryResponse(rsp)
+}
+
+func (c *ClientWithResponses) RegenerateMeetingSummaryWithResponse(ctx context.Context, captureSessionId AgentId, body RegenerateMeetingSummaryJSONRequestBody, reqEditors ...RequestEditorFn) (*RegenerateMeetingSummaryResponse, error) {
+	rsp, err := c.RegenerateMeetingSummary(ctx, captureSessionId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRegenerateMeetingSummaryResponse(rsp)
+}
+
 // GetPersonalKnowledgeGraphVisualizationWithBodyWithResponse request with arbitrary body returning *GetPersonalKnowledgeGraphVisualizationResponse
 func (c *ClientWithResponses) GetPersonalKnowledgeGraphVisualizationWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GetPersonalKnowledgeGraphVisualizationResponse, error) {
 	rsp, err := c.GetPersonalKnowledgeGraphVisualizationWithBody(ctx, contentType, body, reqEditors...)
@@ -16948,6 +17285,23 @@ func (c *ClientWithResponses) SyncProfileMemoryWithResponse(ctx context.Context,
 		return nil, err
 	}
 	return ParseSyncProfileMemoryResponse(rsp)
+}
+
+// InvokePromptOptimizeWithBodyWithResponse request with arbitrary body returning *InvokePromptOptimizeResponse
+func (c *ClientWithResponses) InvokePromptOptimizeWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error) {
+	rsp, err := c.InvokePromptOptimizeWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokePromptOptimizeResponse(rsp)
+}
+
+func (c *ClientWithResponses) InvokePromptOptimizeWithResponse(ctx context.Context, body InvokePromptOptimizeJSONRequestBody, reqEditors ...RequestEditorFn) (*InvokePromptOptimizeResponse, error) {
+	rsp, err := c.InvokePromptOptimize(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInvokePromptOptimizeResponse(rsp)
 }
 
 // UpdateGraphForPublishedWikiWithBodyWithResponse request with arbitrary body returning *UpdateGraphForPublishedWikiResponse
@@ -18427,6 +18781,67 @@ func ParseGetMemoryEntryResponse(rsp *http.Response) (*GetMemoryEntryResponse, e
 	return response, nil
 }
 
+// ParseRegenerateMeetingSummaryResponse parses an HTTP response from a RegenerateMeetingSummaryWithResponse call
+func ParseRegenerateMeetingSummaryResponse(rsp *http.Response) (*RegenerateMeetingSummaryResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RegenerateMeetingSummaryResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest MeetingSummaryRegenerateResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseGetPersonalKnowledgeGraphVisualizationResponse parses an HTTP response from a GetPersonalKnowledgeGraphVisualizationWithResponse call
 func ParseGetPersonalKnowledgeGraphVisualizationResponse(rsp *http.Response) (*GetPersonalKnowledgeGraphVisualizationResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -18598,6 +19013,60 @@ func ParseSyncProfileMemoryResponse(rsp *http.Response) (*SyncProfileMemoryRespo
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseInvokePromptOptimizeResponse parses an HTTP response from a InvokePromptOptimizeWithResponse call
+func ParseInvokePromptOptimizeResponse(rsp *http.Response) (*InvokePromptOptimizeResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InvokePromptOptimizeResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PromptOptimizeResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

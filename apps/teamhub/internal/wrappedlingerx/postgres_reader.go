@@ -213,6 +213,29 @@ func (r *postgresReader) ReadSnapshot(ctx context.Context, input QueryInput, bou
 	}
 	snap.Channels = channels
 
+	// 10. Connected devices (local computers + paired phones) for Story Deck hardware slide.
+	devices, err := r.readDevices(ctx, input.TenantID, input.AccountID, input.HumanActorID)
+	if err != nil {
+		return RawSnapshot{}, fmt.Errorf("wrapped read devices: %w", err)
+	}
+	snap.Devices = devices
+
+	// 11. Highlight room daily message cadence for Story Deck folded thread ribbon.
+	if bestRoomID := selectHighlightRoomID(roomSummaries); bestRoomID != "" {
+		roomDaily, dailyErr := r.readHighlightRoomDaily(ctx, input.TenantID, input.HumanActorID, bestRoomID, bounds)
+		if dailyErr != nil {
+			return RawSnapshot{}, fmt.Errorf("wrapped read highlight room daily: %w", dailyErr)
+		}
+		snap.HighlightRoomDaily = roomDaily
+	}
+
+	// 12. Bounded agent run durations for Story Deck busiest workday orbital clock.
+	runDurations, err := r.readRunDurations(ctx, input.TenantID, input.HumanActorID, bounds)
+	if err != nil {
+		return RawSnapshot{}, fmt.Errorf("wrapped read run durations: %w", err)
+	}
+	snap.RunDurations = runDurations
+
 	return snap, nil
 }
 
@@ -804,12 +827,14 @@ func (r *postgresReader) readModelUsage(ctx context.Context, tenantID, humanActo
 	agentVis := visibleAgentPredicate("reg", "$2")
 
 	query := accessibleRoomsCTE + fmt.Sprintf(`
-		SELECT b.provider,
+		SELECT to_char(b.bucket_day, 'YYYY-MM-DD') AS bucket_day,
+		       b.provider,
 		       b.model,
 		       COALESCE(SUM(b.run_count), 0)::int AS run_count,
 		       COALESCE(SUM(b.local_tokens), 0)::bigint AS local_tokens,
 		       COALESCE(SUM(b.cloud_tokens), 0)::bigint AS cloud_tokens,
-		       COALESCE(SUM(b.input_tokens + b.cache_read_tokens + b.cache_write_tokens + b.output_tokens), 0)::bigint AS total_tokens
+		       COALESCE(SUM(b.input_tokens + b.cache_read_tokens + b.cache_write_tokens + b.output_tokens), 0)::bigint AS total_tokens,
+		       COALESCE(SUM(b.estimated_cost_microusd), 0)::bigint AS estimated_cost_microusd
 		FROM agent_usage_buckets b
 		LEFT JOIN agent_registrations reg
 		  ON reg.actor_id = b.agent_actor_id
@@ -828,7 +853,7 @@ func (r *postgresReader) readModelUsage(ctx context.Context, tenantID, humanActo
 		      b.room_id = ''
 		      OR (ar.room_id IS NOT NULL AND ar.left_at IS NULL)
 		  )
-		GROUP BY b.provider, b.model
+		GROUP BY b.bucket_day, b.provider, b.model
 	`, agentVis)
 
 	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, startDay, endDay)
@@ -844,7 +869,16 @@ func (r *postgresReader) readModelUsage(ctx context.Context, tenantID, humanActo
 	var out []ModelUsageFact
 	for rows.Next() {
 		var f ModelUsageFact
-		if scanErr := rows.Scan(&f.Provider, &f.Model, &f.RunCount, &f.LocalTokens, &f.CloudTokens, &f.TotalTokens); scanErr != nil {
+		if scanErr := rows.Scan(
+			&f.BucketDay,
+			&f.Provider,
+			&f.Model,
+			&f.RunCount,
+			&f.LocalTokens,
+			&f.CloudTokens,
+			&f.TotalTokens,
+			&f.EstimatedCostMicroUSD,
+		); scanErr != nil {
 			return nil, scanErr
 		}
 		out = append(out, f)
@@ -1050,6 +1084,202 @@ func (r *postgresReader) readChannels(ctx context.Context, tenantID, accountID, 
 	}
 
 	return channels, nil
+}
+
+func selectHighlightRoomID(rooms []RoomActivityFact) string {
+	var best RoomActivityFact
+	for _, rm := range rooms {
+		if rm.MessageCount <= 0 || strings.TrimSpace(rm.RoomID) == "" {
+			continue
+		}
+		if best.RoomID == "" || rm.MessageCount > best.MessageCount ||
+			(rm.MessageCount == best.MessageCount && rm.RoomID < best.RoomID) {
+			best = rm
+		}
+	}
+	return best.RoomID
+}
+
+func deviceKindFromPlatform(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "darwin":
+		return DeviceKindLaptop
+	case "win32":
+		return DeviceKindDesktop
+	case "linux":
+		return DeviceKindServer
+	default:
+		return DeviceKindLaptop
+	}
+}
+
+func (r *postgresReader) readDevices(ctx context.Context, tenantID, accountID, humanActorID string) ([]DeviceFact, error) {
+	var devices []DeviceFact
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT computer_id,
+		       display_name,
+		       COALESCE(platform, '') AS platform,
+		       COALESCE(status, 'offline') AS status
+		FROM local_computers
+		WHERE owner_tenant_id = $1
+		  AND owner_actor_id = $2
+		  AND removed_at IS NULL
+		ORDER BY (status = 'online') DESC, last_seen_at DESC NULLS LAST, computer_id ASC
+		LIMIT 12
+	`, tenantID, humanActorID)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, label, platform, status string
+			if scanErr := rows.Scan(&id, &label, &platform, &status); scanErr != nil {
+				return nil, scanErr
+			}
+			normStatus := "offline"
+			if strings.EqualFold(strings.TrimSpace(status), "online") {
+				normStatus = "online"
+			}
+			devices = append(devices, DeviceFact{
+				ID:     id,
+				Label:  strings.TrimSpace(label),
+				Kind:   deviceKindFromPlatform(platform),
+				Status: normStatus,
+			})
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return nil, rowsErr
+		}
+	} else if !isUndefinedTableOrColumn(err) {
+		return nil, err
+	}
+
+	if strings.TrimSpace(accountID) != "" {
+		phones, phoneErr := r.optionalCount(ctx, `
+			SELECT COUNT(*)::int
+			FROM paired_phones
+			WHERE account_id = $1 AND approved_at IS NOT NULL AND removed_at IS NULL
+		`, accountID)
+		if phoneErr != nil {
+			return nil, phoneErr
+		}
+		if phones > 0 {
+			devices = append(devices, DeviceFact{
+				ID:     "paired_mobile",
+				Label:  "Mobile App",
+				Kind:   DeviceKindMobile,
+				Status: "online",
+			})
+		}
+	}
+
+	return devices, nil
+}
+
+func (r *postgresReader) readHighlightRoomDaily(
+	ctx context.Context,
+	tenantID, humanActorID, roomID string,
+	bounds WindowBounds,
+) ([]RoomDailyCountFact, error) {
+	localTS, tzArg := localTimestampSQL("m.created_at", 6, bounds)
+	authorVis := visibleMessageAuthorPredicate("a", "reg", "$2")
+	query := accessibleRoomsCTE + fmt.Sprintf(`
+		SELECT to_char(%s, 'YYYY-MM-DD') AS local_date,
+		       COUNT(*)::int AS msg_count
+		FROM accessible_rooms ar
+		JOIN messages m
+		  ON m.room_id = ar.room_id
+		 AND m.tenant_id = $1
+		LEFT JOIN actors a
+		  ON a.id = m.author_actor_id
+		 AND a.tenant_id = m.tenant_id
+		LEFT JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
+		WHERE ar.room_id = $3
+		  AND m.message_kind = 'conversation'
+		  AND m.created_at >= $4
+		  AND m.created_at < $5
+		  AND %s
+		  AND %s
+		GROUP BY 1
+		ORDER BY 1 ASC
+	`, localTS, visibleMessageCutoff, authorVis)
+
+	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, roomID, bounds.StartUTC, bounds.EndUTC, tzArg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []RoomDailyCountFact
+	for rows.Next() {
+		var item RoomDailyCountFact
+		if scanErr := rows.Scan(&item.LocalDate, &item.Count); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (r *postgresReader) readRunDurations(
+	ctx context.Context,
+	tenantID, humanActorID string,
+	bounds WindowBounds,
+) ([]RunDurationFact, error) {
+	localTS, tzArg := localTimestampSQL("COALESCE(run.started_at, run.created_at)", 5, bounds)
+	agentVis := visibleAgentPredicate("reg", "$2")
+	// Exclude runs longer than 3 hours (likely waiting for external/user input rather than active work).
+	query := accessibleRoomsCTE + fmt.Sprintf(`
+		SELECT to_char(%s, 'YYYY-MM-DD') AS local_date,
+		       COALESCE(NULLIF(btrim(ar.room_title), ''), NULLIF(btrim(a.display_name), ''), 'Agent') AS seg_label,
+		       COALESCE(SUM(EXTRACT(EPOCH FROM (run.finished_at - run.started_at)) / 3600.0), 0)::double precision AS total_hours,
+		       COUNT(*)::int AS run_count
+		FROM agent_local_runs run
+		JOIN agent_execution_contexts ctx
+		  ON ctx.context_key = run.context_key
+		JOIN agent_registrations reg
+		  ON reg.actor_id = ctx.agent_actor_id
+		 AND reg.tenant_id = ctx.tenant_id
+		LEFT JOIN actors a
+		  ON a.id = ctx.agent_actor_id
+		 AND a.tenant_id = ctx.tenant_id
+		LEFT JOIN accessible_rooms ar
+		  ON ar.room_id = COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''))
+		WHERE ctx.tenant_id = $1
+		  AND run.created_at >= $3
+		  AND run.created_at < $4
+		  AND run.started_at IS NOT NULL
+		  AND run.finished_at IS NOT NULL
+		  AND run.finished_at > run.started_at
+		  AND (run.finished_at - run.started_at) <= interval '3 hours'
+		  AND %s
+		  AND (
+		      COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, '')) IS NULL
+		      OR (ar.room_id IS NOT NULL AND ar.left_at IS NULL)
+		  )
+		GROUP BY 1, 2
+	`, localTS, agentVis)
+
+	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, tzArg)
+	if err != nil {
+		if isUndefinedTableOrColumn(err) {
+			r.logger.Debug("wrapped: optional agent_local_runs duration query skipped", "error", err)
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []RunDurationFact
+	for rows.Next() {
+		var item RunDurationFact
+		if scanErr := rows.Scan(&item.LocalDate, &item.Label, &item.Hours, &item.Count); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // optionalCount returns 0 only when the queried optional table/column does not exist

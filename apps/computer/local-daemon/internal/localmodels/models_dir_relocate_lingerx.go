@@ -224,6 +224,9 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 		}
 	}
 	source := r.currentSourceDir()
+	if !filepath.IsAbs(source) {
+		return RelocationPreflight{}, fmt.Errorf("%w: current models folder must be absolute", ErrRelocationInvalidPath)
+	}
 	info, err := os.Lstat(source)
 	if err != nil {
 		return RelocationPreflight{}, fmt.Errorf("%w: current models folder is unavailable", ErrRelocationInvalidPath)
@@ -526,15 +529,28 @@ func (r *DirRelocator) runSameFilesystem(ctx context.Context, source, target str
 func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target string, preflight RelocationPreflight) {
 	parent := filepath.Dir(target)
 	staging := filepath.Join(parent, ".linger-models-staging-"+randomSuffix())
-	cleaned := false
-	defer func() {
-		if !cleaned {
-			_ = os.RemoveAll(staging)
-		}
-	}()
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCopying })
 	manifest, err := r.copyTree(ctx, source, staging, &preflight)
+	// A verified staging file may be the only intact copy if the original
+	// changed before publication. Apply the same checks as config rollback
+	// before reporting the terminal status.
+	cleanupStaging := func() {
+		if _, err := os.Lstat(staging); os.IsNotExist(err) {
+			return
+		}
+		// A cancellation stops copying, but checking completed files can take time.
+		r.setStatus(func(s *RelocationStatus) {
+			s.Phase = RelocationPhaseCleaning
+			s.CurrentFile = ""
+		})
+		if kept, err := cleanupManifestTree(staging, source, manifest, true); err != nil || len(kept) != 0 {
+			r.setStatus(func(s *RelocationStatus) {
+				s.Warning = "Relocation retained files for recovery in " + staging
+			})
+		}
+	}
 	if err != nil {
+		cleanupStaging()
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
 			return
@@ -544,6 +560,7 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 	}
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseVerifying })
 	if err := verifyTreesIdentical(ctx, source, staging); err != nil {
+		cleanupStaging()
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
 			return
@@ -552,14 +569,17 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 		return
 	}
 	if r.busyNow() {
+		cleanupStaging()
 		r.fail("MODELS_BUSY", ErrRelocationBusyModels)
 		return
 	}
 	if !r.tryBeginCommit() {
+		cleanupStaging()
 		r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCancelled })
 		return
 	}
 	if err := publishStagingDir(staging, target); err != nil {
+		cleanupStaging()
 		code := "SWITCH_RENAME_FAILED"
 		if errors.Is(err, errTargetConflict) {
 			code = "TARGET_NOT_EMPTY"
@@ -567,12 +587,11 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 		r.fail(code, err)
 		return
 	}
-	cleaned = true // staging path no longer exists; target owns the data now.
 	if err := r.persist(context.Background(), target); err != nil {
 		// Manifest-only rollback: remove solely unchanged, positively
 		// identified copies; late user files in the published tree stay
 		// untouched and are reported. The source remains the live copy.
-		keptRollback, _ := cleanupManifestTree(target, manifest, true)
+		keptRollback, _ := cleanupManifestTree(target, source, manifest, true)
 		if len(keptRollback) > 0 {
 			r.fail("CONFIG_SWITCH_FAILED", fmt.Errorf("%w; rollback retained files at: %s", err, strings.Join(keptRollback, ", ")))
 		} else {
@@ -582,8 +601,25 @@ func (r *DirRelocator) runCrossFilesystem(ctx context.Context, source, target st
 	}
 	r.afterSwitch(context.Background(), target)
 	r.setStatus(func(s *RelocationStatus) { s.Phase = RelocationPhaseCleaning })
-	kept, cerr := cleanupManifestTree(source, manifest, false)
+	// Publication and the live refresh can outlast a removable drive.
+	// Check the entire published copy before removing even one original.
+	if err := verifyPublishedModels(target, manifest); err != nil {
+		if rollbackErr := r.persist(context.Background(), source); rollbackErr != nil {
+			r.fail("VERIFY_FAILED_ROLLBACK_FAILED", fmt.Errorf("%w; originals retained at %s but config rollback failed: %w", err, source, rollbackErr))
+			return
+		}
+		r.afterSwitch(context.Background(), source)
+		r.fail("VERIFY_FAILED", err)
+		return
+	}
+	kept, cerr := cleanupManifestTree(source, target, manifest, false)
 	if len(kept) > 0 {
+		// Cleanup may have stopped keeping pace with the target volume.
+		// Only suggest manual cleanup when the retained copy still verifies.
+		if err := verifyPublishedModels(target, manifest); err != nil {
+			r.fail("VERIFY_FAILED", fmt.Errorf("%w; retained originals: %s", err, strings.Join(kept, ", ")))
+			return
+		}
 		r.setStatus(func(s *RelocationStatus) {
 			s.Phase = RelocationPhaseDone
 			s.Warning = fmt.Sprintf("Some files appeared in the old models folder during the move and were left untouched: %s. Nothing was lost; delete them manually when ready.", strings.Join(kept, ", "))
@@ -623,13 +659,20 @@ func publishStagingDir(staging, target string) error {
 // copiedFileRecord identifies one verified copied file for manifest-only
 // cleanup of the source tree.
 type copiedFileRecord struct {
-	Size            int64
-	ModTimeUnixNano int64
-	SHA256          string
-	SrcDev          uint64
-	SrcIno          uint64
-	DstDev          uint64
-	DstIno          uint64
+	Source, Destination os.FileInfo
+	SHA256              string
+}
+
+func verifyPublishedModels(target string, manifest map[string]copiedFileRecord) error {
+	if info, err := os.Lstat(target); err != nil || !info.IsDir() {
+		return errors.New("published models folder is unavailable")
+	}
+	for rel, rec := range manifest {
+		if !manifestMatches(filepath.Join(target, rel), rec, true) {
+			return fmt.Errorf("published model file changed or is unavailable: %s", rel)
+		}
+	}
+	return nil
 }
 
 // cleanupManifestTree removes only positively identified manifest entries:
@@ -638,7 +681,7 @@ type copiedFileRecord struct {
 // unlinked. New, changed, replaced, or unverifiable entries are preserved
 // untouched (restored to their path, or kept at the isolation path when the
 // original path was retaken) and reported in kept.
-func cleanupManifestTree(root string, manifest map[string]copiedFileRecord, useDestIdentity bool) ([]string, error) {
+func cleanupManifestTree(root, retainedRoot string, manifest map[string]copiedFileRecord, useDestIdentity bool) ([]string, error) {
 	var kept []string
 	var dirs []string
 	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -670,7 +713,7 @@ func cleanupManifestTree(root string, manifest map[string]copiedFileRecord, useD
 			kept = append(kept, rel)
 			return nil
 		}
-		removed, keptPath := unlinkManifestVerified(path, rec, useDestIdentity)
+		removed, keptPath := unlinkManifestVerified(path, filepath.Join(retainedRoot, rel), rec, useDestIdentity)
 		if !removed {
 			kept = append(kept, keptPath)
 		}
@@ -696,23 +739,26 @@ func cleanupManifestTree(root string, manifest map[string]copiedFileRecord, useD
 	return kept, nil
 }
 
-func manifestIdentity(rec copiedFileRecord, useDestIdentity bool) (uint64, uint64) {
-	if useDestIdentity {
-		return rec.DstDev, rec.DstIno
-	}
-	return rec.SrcDev, rec.SrcIno
-}
-
 // unlinkManifestVerified isolates path via a same-directory rename and
 // unlinks it only when identity and SHA-256 still match the manifest. On
 // any mismatch it restores the file to its original path when possible and
 // otherwise keeps it at the isolation path, which it returns as keptPath.
-func unlinkManifestVerified(path string, rec copiedFileRecord, useDestIdentity bool) (bool, string) {
+func unlinkManifestVerified(path, retainedPath string, rec copiedFileRecord, useDestIdentity bool) (bool, string) {
+	// Avoid moving or hashing a large file if its peer is already missing.
+	if !manifestMetadataMatches(retainedPath, rec, !useDestIdentity) {
+		return false, path
+	}
 	isolated := filepath.Join(filepath.Dir(path), ".linger-relocate-isolate-"+randomSuffix())
 	if err := os.Rename(path, isolated); err != nil {
 		return false, path
 	}
-	if manifestMatches(isolated, rec, useDestIdentity) && os.Remove(isolated) == nil {
+	// An open file can still be read after its path disappears. Check the
+	// paths again after streaming both files, immediately before removal.
+	if manifestMatches(isolated, rec, useDestIdentity) &&
+		manifestMatches(retainedPath, rec, !useDestIdentity) &&
+		manifestMetadataMatches(isolated, rec, useDestIdentity) &&
+		manifestMetadataMatches(retainedPath, rec, !useDestIdentity) &&
+		os.Remove(isolated) == nil {
 		return true, ""
 	}
 	// Atomic no-replace restore: never overwrite a file that appeared at
@@ -723,20 +769,33 @@ func unlinkManifestVerified(path string, rec copiedFileRecord, useDestIdentity b
 	return false, isolated
 }
 
-func manifestMatches(path string, rec copiedFileRecord, useDestIdentity bool) bool {
+func manifestMetadataMatches(path string, rec copiedFileRecord, useDestIdentity bool) bool {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
+	want := rec.Source
+	if useDestIdentity {
+		want = rec.Destination
 	}
-	if info.Size() != rec.Size {
-		return false
+	return err == nil && sameRelocationFile(want, info)
+}
+
+func sameRelocationFile(want, info os.FileInfo) bool {
+	return want != nil && info.Mode().IsRegular() && info.Size() == want.Size() &&
+		info.ModTime().Equal(want.ModTime()) && sameRelocationIdentity(want, info)
+}
+
+func sameRelocationIdentity(want, info os.FileInfo) bool {
+	// Two unknown inode numbers are not proof of identity. On Windows,
+	// SameFile checks the volume and file ID instead of a Unix inode.
+	if runtime.GOOS != "windows" {
+		if _, ino := fileIdentityOf(want); ino == 0 {
+			return false
+		}
 	}
-	dev, ino := fileIdentityOf(info)
-	wantDev, wantIno := manifestIdentity(rec, useDestIdentity)
-	if wantIno != 0 && (dev != wantDev || ino != wantIno) {
-		return false
-	}
-	if rec.SHA256 == "" {
+	return os.SameFile(want, info)
+}
+
+func manifestMatches(path string, rec copiedFileRecord, useDestIdentity bool) bool {
+	if rec.SHA256 == "" || !manifestMetadataMatches(path, rec, useDestIdentity) {
 		return false
 	}
 	digest, err := sha256OfFile(context.Background(), path)
@@ -797,18 +856,14 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 			return ierr
 		}
 		r.setStatus(func(s *RelocationStatus) { s.CurrentFile = rel })
-		digest, cerr := copyFileStreaming(ctx, path, dest, info.Mode().Perm(), buf)
+		rec, cerr := copyFileStreaming(ctx, path, dest, info, buf)
+		// A cancellation during the final write or sync can still leave a
+		// complete file. Register it for two-sided cleanup before stopping.
+		if rec.SHA256 != "" {
+			manifest[rel] = rec
+		}
 		if cerr != nil {
 			return cerr
-		}
-		srcDev, srcIno := fileIdentityOf(info)
-		var dstDev, dstIno uint64
-		if dinfo, derr := os.Stat(dest); derr == nil {
-			dstDev, dstIno = fileIdentityOf(dinfo)
-		}
-		manifest[rel] = copiedFileRecord{
-			Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano(), SHA256: digest,
-			SrcDev: srcDev, SrcIno: srcIno, DstDev: dstDev, DstIno: dstIno,
 		}
 		copiedFiles++
 		copiedBytes += info.Size()
@@ -839,24 +894,31 @@ func (r *DirRelocator) copyTree(ctx context.Context, source, staging string, pre
 	return manifest, nil
 }
 
-func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, buf []byte) (string, error) {
+func copyFileStreaming(ctx context.Context, src, dest string, info os.FileInfo, buf []byte) (copiedFileRecord, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return "", err
+		return copiedFileRecord{}, err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return "", err
-	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	source, err := in.Stat()
 	if err != nil {
-		return "", err
+		return copiedFileRecord{}, err
 	}
+	if !sameRelocationFile(info, source) {
+		return copiedFileRecord{}, fmt.Errorf("source changed before copy: %s", src)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return copiedFileRecord{}, err
+	}
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, source.Mode().Perm())
+	if err != nil {
+		return copiedFileRecord{}, err
+	}
+	var total int64
 	hasher := sha256.New()
 	var copyErr error
 	for {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			copyErr = ctxErr
+		if ctx.Err() != nil {
 			break
 		}
 		n, rerr := in.Read(buf)
@@ -865,6 +927,7 @@ func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, 
 			for written < n {
 				m, werr := out.Write(buf[written:n])
 				written += m
+				total += int64(m)
 				if werr != nil {
 					copyErr = werr
 					break
@@ -884,20 +947,34 @@ func copyFileStreaming(ctx context.Context, src, dest string, perm os.FileMode, 
 		}
 	}
 	syncErr := out.Sync()
+	output, statErr := out.Stat()
 	closeErr := out.Close()
-	if copyErr != nil {
-		return "", copyErr
+
+	// A name can be taken over while the output handle is open. Never
+	// adopt or remove a replacement, even if its size and contents match.
+	current, pathErr := os.Lstat(dest)
+	if err := errors.Join(statErr, pathErr); err != nil {
+		return copiedFileRecord{}, err
 	}
-	if syncErr != nil {
-		return "", syncErr
+	if !current.Mode().IsRegular() || !sameRelocationIdentity(output, current) {
+		return copiedFileRecord{}, fmt.Errorf("staging file changed during copy: %s", dest)
 	}
-	if closeErr != nil {
-		return "", closeErr
+	if total < source.Size() && current.Size() == total {
+		// Discard a known short write only if the original still matches.
+		if original, err := os.Lstat(src); err == nil && sameRelocationFile(source, original) {
+			_ = os.Remove(dest)
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return "", err
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		return copiedFileRecord{}, err
 	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	if total != source.Size() || current.Size() != total {
+		if err := ctx.Err(); err != nil {
+			return copiedFileRecord{}, err
+		}
+		return copiedFileRecord{}, fmt.Errorf("size changed during copy: %s", src)
+	}
+	return copiedFileRecord{Source: source, Destination: current, SHA256: hex.EncodeToString(hasher.Sum(nil))}, ctx.Err()
 }
 
 func verifyTreesIdentical(ctx context.Context, source, staging string) error {
