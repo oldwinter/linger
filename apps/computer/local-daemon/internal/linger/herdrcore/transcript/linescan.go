@@ -12,7 +12,8 @@ import (
 const (
 	lineScanBufSize         = 1 << 20  // 1 MiB pooled scan buffer
 	maxLineBytes            = 16 << 20 // 16 MiB single-line safety cap
-	largeFileScanThreshold  = 8 << 20  // >8 MiB files acquire a bounded background scan slot
+	maxRetainedCarryCap     = 256 << 10
+	largeFileScanThreshold  = 8 << 20 // >8 MiB files acquire a bounded background scan slot
 	maxConcurrentLargeScans = 4
 )
 
@@ -99,8 +100,12 @@ func ScanLinesRange(
 					if len(carry)+len(chunk) <= maxLineBytes {
 						carry = append(carry, chunk...)
 					} else {
-						// Oversized single line: preserve cap and continue until next newline.
-						carry = carry[:0]
+						// Oversized single line: drop buffered bytes and release huge backing arrays.
+						if cap(carry) > maxRetainedCarryCap {
+							carry = nil
+						} else {
+							carry = carry[:0]
+						}
 					}
 					break
 				}
@@ -124,7 +129,11 @@ func ScanLinesRange(
 						return bytesRead, nil
 					}
 				}
-				carry = carry[:0]
+				if cap(carry) > maxRetainedCarryCap {
+					carry = nil
+				} else {
+					carry = carry[:0]
+				}
 				chunk = chunk[nl+1:]
 				chunkPos = nextPos
 			}

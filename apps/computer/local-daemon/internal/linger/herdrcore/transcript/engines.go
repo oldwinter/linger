@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,10 +16,13 @@ import (
 )
 
 const (
-	maxTextBytes      = 16 << 10
-	maxToolResultText = 12 << 10
-	maxDiffText       = 16 << 10
+	maxTextBytes              = 16 << 10
+	maxToolResultText         = 12 << 10
+	maxDiffText               = 16 << 10
+	maxAgyFullTranscriptBytes = 16 << 20
 )
+
+var truncatedFieldsMarker = []byte(`"truncated_fields"`)
 
 type jsonObj map[string]any
 
@@ -141,6 +145,7 @@ func (p *parserState) seedFromCheckpoint(cp *FileCheckpoint) {
 		}
 	}
 	p.hasActiveGoal = cp.HasActiveGoal
+	p.lineNum = cp.LineNum
 	if cp.HasAskUser {
 		p.pendingAskQ = cp.AskUserPrompt
 		p.pendingAskID = "restored"
@@ -1206,25 +1211,66 @@ func extractSubagentConversationID(result string) string {
 	return ""
 }
 
-func loadAgyFullTranscriptLines(fullPath string) map[int]jsonObj {
-	if fullPath == "" {
+func lineNeedsAgyFullBackfill(line []byte) bool {
+	if !bytes.Contains(line, truncatedFieldsMarker) {
+		return false
+	}
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var probe struct {
+		TruncatedFields []json.RawMessage `json:"truncated_fields"`
+	}
+	if json.Unmarshal(trimmed, &probe) != nil {
+		return false
+	}
+	return len(probe.TruncatedFields) > 0
+}
+
+func loadAgyFullTranscriptLines(ctx context.Context, fullPath string, neededLines map[int]struct{}) map[int]jsonObj {
+	if fullPath == "" || len(neededLines) == 0 {
 		return nil
 	}
-	data, _, err := ReadRegularBounded(filepath.Dir(fullPath), filepath.Base(fullPath), 16<<20)
+	maxNeeded := -1
+	for lineIdx := range neededLines {
+		if lineIdx > maxNeeded {
+			maxNeeded = lineIdx
+		}
+	}
+	if maxNeeded < 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	f, info, err := OpenRegularUnderRoot(filepath.Dir(fullPath), filepath.Base(fullPath))
 	if err != nil {
 		return nil
 	}
-	out := make(map[int]jsonObj)
+	defer f.Close()
+	if info.Size() <= 0 || info.Size() > maxAgyFullTranscriptBytes {
+		return nil
+	}
+
+	out := make(map[int]jsonObj, len(neededLines))
 	idx := 0
-	for line := range bytes.Lines(data) {
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			var rec jsonObj
-			if json.Unmarshal(trimmed, &rec) == nil {
-				out[idx] = rec
+	_, _ = ScanLinesRange(ctx, f, 0, info.Size(), func(_, _ int64, line []byte) bool {
+		lineIdx := idx
+		idx++
+		if _, needed := neededLines[lineIdx]; needed {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var rec jsonObj
+				if json.Unmarshal(trimmed, &rec) == nil {
+					out[lineIdx] = rec
+				}
 			}
 		}
-		idx++
+		return lineIdx < maxNeeded
+	})
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

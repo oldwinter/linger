@@ -655,15 +655,29 @@ func (l *MemoryLedger) matchLocked(identity OperationIdentity) (*ledgerOperation
 	return operation, nil
 }
 
+// Prune forgets terminal Operations whose every event was acknowledged longer
+// ago than the retention window and returns the number of evicted records.
+func (l *MemoryLedger) Prune() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.pruneLocked()
+}
+
 // pruneLocked forgets terminal Operations whose every event was acknowledged
 // longer ago than the retention.
-func (l *MemoryLedger) pruneLocked() {
+func (l *MemoryLedger) pruneLocked() int {
 	cutoff := l.now().Add(-acknowledgedOperationRetention)
+	pruned := 0
 	for operationID, operation := range l.operations {
 		if operation.terminal != nil && operation.lastAcked == operation.lastEmitted && operation.updatedAt.Before(cutoff) {
 			delete(l.operations, operationID)
+			pruned++
 		}
 	}
+	return pruned
 }
 
 func preparationDigest(command protocol.Command) (string, error) {
