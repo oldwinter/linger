@@ -1960,4 +1960,44 @@ describe("PR #2474 R3 review fix (literal %25 preservation)", () => {
     expect(asrSelfRes.status).toBe(503);
     expect(asrFetchSpy).not.toHaveBeenCalled();
   });
+
+  it("R4: rejects nested invalid and overlong UTF-8 hex escapes in companion proxy and ASR endpoint normalization", async () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const { logger } = makeLogger();
+
+    for (const badNestedUtf8 of [
+      "%25C0%25AE",
+      "%25E0%25A4%25A",
+      "foo%25E0%25A4%25A",
+      "foo%25E0%252fbar%25",
+    ]) {
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(
+          `http://127.0.0.1:4319/v1/voice-companion/voices/${badNestedUtf8}`,
+          {
+            headers: { authorization: `Bearer ${INTERNAL_CREDENTIAL}` },
+          },
+        ),
+        credential: INTERNAL_CREDENTIAL,
+        target: () => ({ port: 41_100, token: WORKER_TOKEN }),
+        logger,
+        fetchImpl: fetchSpy,
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("INVALID_REQUEST_URL");
+
+      const asrRes = await handleCompanionLocalAsrRequest({
+        request: makeMultipartAsrRequest({}),
+        token: "asr-cap-token-0123456789",
+        getReconciledLocalAsrUrl: () =>
+          `http://127.0.0.1:18771/models/${badNestedUtf8}`,
+        environment: {},
+        fetchImpl: fetchSpy,
+        logger,
+      });
+      expect(asrRes.status).toBe(503);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

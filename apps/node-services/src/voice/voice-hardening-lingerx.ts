@@ -104,28 +104,40 @@ export function isRedirectResponse(response: Response): boolean {
   );
 }
 
+const PERCENT_HEX_RUN_PATTERN = /(?:%[0-9a-fA-F]{2})+/gu;
+
 /**
- * Re-decodes valid percent-escape runs on already wire-decoded text without
- * rejecting literal `%` characters produced by wire `%25`, falling back to
- * individual 7-bit ASCII escapes when a run contains invalid multi-byte UTF-8.
+ * Decodes every nested hex percent-escape run (`%[0-9a-fA-F]{2}+`) as strict
+ * UTF-8 via `decodeURIComponent`, returning `undefined` if any run contains
+ * invalid or overlong UTF-8 byte sequences (e.g. `%C0%AE`, `%E0%A4%A`,
+ * `%E0%2f`), while leaving literal `%` characters not followed by two hex
+ * digits untouched.
  */
-function decodeValidPercentEscapesLenient(value: string): string {
-  return value.replace(/(?:%[0-9a-fA-F]{2})+/gu, (match) => {
+function decodeNestedPercentRunsStrictUtf8(value: string): string | undefined {
+  let invalid = false;
+  const decoded = value.replace(PERCENT_HEX_RUN_PATTERN, (match) => {
+    if (invalid) return match;
     try {
       return decodeURIComponent(match);
     } catch {
-      return match.replace(/%[0-7][0-9a-fA-F]/gu, (asciiEscape) =>
-        String.fromCharCode(Number.parseInt(asciiEscape.slice(1), 16)),
-      );
+      invalid = true;
+      return match;
     }
   });
+  return invalid ? undefined : decoded;
 }
 
 /**
- * Iteratively percent-decodes `input` up to `maxRounds` until a fixed point,
- * enforcing strict `decodeURIComponent` on wire round 0 and lenient run-level
- * decoding on rounds >= 1 so literal `%25` (e.g. `100%25`) succeeds while
- * smuggled nested traversal and >=5x deep nesting remain rejected.
+ * Iteratively percent-decodes `input` up to `maxRounds` until a fixed point
+ * under explicit RFC 3986 semantics:
+ * - Round 0 strictly validates wire percent-encoding (`decodeURIComponent`),
+ *   rejecting any malformed wire escape (`%ZZ`, `%E0%A4%A`, `%C0%AE`, bare `%`).
+ * - Rounds >= 1 strictly decode every nested hex percent-escape run
+ *   (`%[0-9a-fA-F]{2}+`) as valid UTF-8, rejecting nested invalid/overlong
+ *   UTF-8 escapes (`%25C0%25AE`, `%25E0%25A4%25A`) and nesting deeper than
+ *   `maxRounds`, while preserving literal `%` characters produced by valid wire
+ *   `%25` when not followed by two hex digits (e.g. `100%25`, `discount-50%25-off`,
+ *   `a%25b`).
  */
 function iterativePercentDecode(
   input: string,
@@ -137,7 +149,7 @@ function iterativePercentDecode(
     if (!current.includes("%")) {
       return forms;
     }
-    let next: string;
+    let next: string | undefined;
     if (round === 0) {
       try {
         next = decodeURIComponent(current);
@@ -145,7 +157,10 @@ function iterativePercentDecode(
         return undefined;
       }
     } else {
-      next = decodeValidPercentEscapesLenient(current);
+      next = decodeNestedPercentRunsStrictUtf8(current);
+      if (next === undefined) {
+        return undefined;
+      }
     }
     if (next === current) {
       return forms;
@@ -153,11 +168,11 @@ function iterativePercentDecode(
     forms.push(next);
     current = next;
   }
-  if (
-    current.includes("%") &&
-    decodeValidPercentEscapesLenient(current) !== current
-  ) {
-    return undefined;
+  if (current.includes("%")) {
+    const probe = decodeNestedPercentRunsStrictUtf8(current);
+    if (probe === undefined || probe !== current) {
+      return undefined;
+    }
   }
   return forms;
 }
