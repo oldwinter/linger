@@ -442,7 +442,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--gateway-url",
         stub.baseUrl,
         "--duration-sec",
-        "0.2",
+        "0.35",
         "--format",
         "json",
       ]);
@@ -523,7 +523,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--target-pid",
         "4242",
         "--duration-sec",
-        "0.2",
+        "0.35",
         "--format",
         "json",
       ]);
@@ -590,7 +590,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
             "--gateway-url",
             stub.baseUrl,
             "--duration-sec",
-            "0.15",
+            "0.6",
             "--format",
             "json",
           ],
@@ -622,7 +622,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--gateway-url",
         stub.baseUrl,
         "--duration-sec",
-        "0.2",
+        "0.35",
       ]);
       const { report } = await runMultimodalSoak(opts);
       expect(report.metrics.chat.total).toBe(0);
@@ -650,7 +650,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--gateway-url",
         stub.baseUrl,
         "--duration-sec",
-        "0.2",
+        "0.35",
       ]);
       const { report } = await runMultimodalSoak(opts);
       expect(report.gates.chat).toBe("fail");
@@ -671,7 +671,7 @@ describe("scripts/local-multimodal-soak.mjs", () => {
         "--target-pid",
         "4242",
         "--duration-sec",
-        "0.2",
+        "0.35",
       ]);
       const tree = computeProcessTreeMetrics("4242 1 1024 Ss", opts.targetPids);
       const { report } = await runMultimodalSoak(opts, {
