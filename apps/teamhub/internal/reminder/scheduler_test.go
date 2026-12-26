@@ -70,6 +70,24 @@ func TestIsPreviousOccurrenceUnfinished(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "terminal message with pending human decision within 24h keeps overlap skip active",
+			state: store.GetRoutineLatestOccurrenceStateRow{
+				LatestMessageCreatedAt:  ts(now.Add(-15 * time.Minute)),
+				LatestMessageTerminal:   true,
+				HasPendingHumanDecision: true,
+			},
+			want: true,
+		},
+		{
+			name: "pending human decision older than 24h does not block forever",
+			state: store.GetRoutineLatestOccurrenceStateRow{
+				LatestMessageCreatedAt:  ts(now.Add(-24*time.Hour - time.Second)),
+				LatestMessageTerminal:   true,
+				HasPendingHumanDecision: true,
+			},
+			want: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

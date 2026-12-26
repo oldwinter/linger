@@ -33,13 +33,14 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if s.isPaused() {
 		return ScheduleResult{}, false, nil
 	}
-	// Evaluate an optional precheck command outside the row lock so slow
-	// external checks never hold PostgreSQL locks.
+	// Evaluate an optional precheck command and high-quota guard outside the
+	// row lock so external RPCs/checks never hold PostgreSQL locks.
 	var precheckRan bool
 	var precheckPassed, precheckRejected bool
 	var precheckDetail string
 	var precheckOutput string
 	var precheckCmd string
+	var quotaDecision QuotaGuardDecision
 	peek, err := store.New(s.pool).GetDueRoomReminderOccurrence(ctx, store.GetDueRoomReminderOccurrenceParams{
 		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
 	})
@@ -49,30 +50,41 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
-	if peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" &&
-		!isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
-		precheckRan = true
-		precheckCmd = peek.PrecheckCommand.String
-		precheckRunner := s.getPrecheck()
-		if precheckRunner == nil {
-			precheckPassed = false
-			precheckDetail = "precheck runner is not configured"
-		} else {
-			precheckCtx, cancel := context.WithTimeout(ctx, precheckTimeout)
-			res, runErr := precheckRunner(precheckCtx, reminderFromRecord(peek))
-			cancel()
-			if runErr != nil {
-				return ScheduleResult{}, false, runErr
+	if !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
+		if !(peek.CadenceKind.String == "once_wait" && peek.WaitEventSource.String == QuotaWaitEventSource) {
+			if quotaGuard := s.getQuotaGuard(); quotaGuard != nil {
+				guardCtx, cancel := context.WithTimeout(ctx, DefaultQuotaGuardTimeout)
+				decision, guardErr := quotaGuard(guardCtx, reminderFromRecord(peek))
+				cancel()
+				if guardErr == nil && decision.Available {
+					quotaDecision = decision
+				}
 			}
-			precheckPassed = res.Passed
-			precheckRejected = res.RejectedByPolicy
-			if res.Passed {
-				precheckOutput = res.Output
+		}
+		if !quotaDecision.Blocked && peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" {
+			precheckRan = true
+			precheckCmd = peek.PrecheckCommand.String
+			precheckRunner := s.getPrecheck()
+			if precheckRunner == nil {
+				precheckPassed = false
+				precheckDetail = "precheck runner is not configured"
 			} else {
-				if strings.TrimSpace(res.Detail) != "" {
-					precheckDetail = res.Detail
+				precheckCtx, cancel := context.WithTimeout(ctx, precheckTimeout)
+				res, runErr := precheckRunner(precheckCtx, reminderFromRecord(peek))
+				cancel()
+				if runErr != nil {
+					return ScheduleResult{}, false, runErr
+				}
+				precheckPassed = res.Passed
+				precheckRejected = res.RejectedByPolicy
+				if res.Passed {
+					precheckOutput = res.Output
 				} else {
-					precheckDetail = fmt.Sprintf("precheck exited with status %d", res.ExitCode)
+					if strings.TrimSpace(res.Detail) != "" {
+						precheckDetail = res.Detail
+					} else {
+						precheckDetail = fmt.Sprintf("precheck exited with status %d", res.ExitCode)
+					}
 				}
 			}
 		}
@@ -98,24 +110,30 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		return ScheduleResult{}, false, err
 	}
 	now := s.currentTime()
-	advance, err := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, now)
-	if err != nil {
-		return ScheduleResult{}, false, err
-	}
-	nextRunAtTime := advance.NextRunAt
-	recordOutcome := func(fireStatus, detail string) (string, string) {
-		if advance.RRuleCompleted {
-			combined := advance.RRuleDetail
-			if detail != "" {
-				combined = formatFireDetail(detail + "; " + advance.RRuleDetail)
-			}
-			return "rrule_completed", combined
-		}
-		return fireStatus, detail
-	}
 	triggerKind := scheduledTriggerKind(record)
+	advanceSchedule := func(deferUntil *time.Time) (advanceResult, func(fireStatus, detail string) (string, string), error) {
+		adv, advErr := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, now, deferUntil)
+		if advErr != nil {
+			return advanceResult{}, nil, advErr
+		}
+		recordOutcome := func(fireStatus, detail string) (string, string) {
+			if adv.RRuleCompleted {
+				combined := adv.RRuleDetail
+				if detail != "" {
+					combined = formatFireDetail(detail + "; " + adv.RRuleDetail)
+				}
+				return "rrule_completed", combined
+			}
+			return fireStatus, detail
+		}
+		return adv, recordOutcome, nil
+	}
 	// No active Agent speaks for this copy: skip the occurrence, keep the schedule.
 	if status != "active" {
+		_, recordOutcome, err := advanceSchedule(nil)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
 		outStatus, outDetail := recordOutcome(RunStatusSkippedInactive, "")
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 			ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
@@ -136,6 +154,10 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	// If the occurrence is past missed_run_grace_minutes, skip instead of backfilling.
 	if isMissedRunGraceExceeded(record, dueAt, now) {
+		advance, recordOutcome, err := advanceSchedule(nil)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
 		detail := formatFireDetail(fmt.Sprintf(
 			"missed run grace window of %d minute(s) exceeded (due %s)",
 			record.MissedRunGraceMinutes.Int32, dueAt.UTC().Format(time.RFC3339),
@@ -157,7 +179,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			return ScheduleResult{}, false, err
 		}
 		return ScheduleResult{
-			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: advance.NextRunAt,
 			RoomID: record.RoomID, FireStatus: outStatus,
 		}, false, tx.Commit(ctx)
 	}
@@ -168,6 +190,10 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			return ScheduleResult{}, false, err
 		}
 		if closed {
+			_, recordOutcome, err := advanceSchedule(nil)
+			if err != nil {
+				return ScheduleResult{}, false, err
+			}
 			outStatus, outDetail := recordOutcome("skipped_closed", "")
 			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 				ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
@@ -195,7 +221,17 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		return ScheduleResult{}, false, err
 	}
 	if isPreviousOccurrenceUnfinished(occurrenceState, now) {
-		outStatus, outDetail := recordOutcome("skipped_overlap", "")
+		_, recordOutcome, err := advanceSchedule(nil)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
+		overlapDetail := ""
+		overlapSummary := "previous occurrence still unfinished"
+		if occurrenceState.HasPendingHumanDecision {
+			overlapDetail = pendingApprovalOverlapDetail
+			overlapSummary = pendingApprovalOverlapDetail
+		}
+		outStatus, outDetail := recordOutcome("skipped_overlap", overlapDetail)
 		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 			ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
 		}); err != nil {
@@ -207,12 +243,50 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			Status:      RunStatusSkippedOverlap,
 			StartedAt:   now,
 			FinishedAt:  &now,
-			Summary:     "previous occurrence still unfinished",
+			Summary:     overlapSummary,
 		}); err != nil {
 			return ScheduleResult{}, false, err
 		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
+	// Defer automatically without waking the Agent when live Antigravity quota
+	// reaches the protection threshold, keeping enabled=true for auto-resume.
+	if quotaDecision.Available && quotaDecision.Blocked {
+		deferUntil := QuotaGuardDeferUntil(record.ID, quotaDecision, now)
+		advance, recordOutcome, err := advanceSchedule(deferUntil)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
+		detail := formatFireDetail(quotaDecision.Detail)
+		if detail == "" {
+			detail = formatQuotaGuardDetail(quotaDecision)
+		}
+		outStatus, outDetail := recordOutcome(RunStatusSkippedPrecheck, detail)
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+			Record:      record,
+			TriggerKind: triggerKind,
+			Status:      RunStatusSkippedPrecheck,
+			StartedAt:   now,
+			FinishedAt:  &now,
+			Summary:     detail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{
+			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: advance.NextRunAt,
+			RoomID: record.RoomID, FireStatus: outStatus,
+		}, false, tx.Commit(ctx)
+	}
+	advance, recordOutcome, err := advanceSchedule(nil)
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	nextRunAtTime := advance.NextRunAt
 	// Fail loud before waking the Agent when a structured bound source is known
 	// to be disconnected, expired, or disabled so stale context is never reused.
 	sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record)
@@ -404,16 +478,23 @@ func scheduledTriggerKind(record store.RoomReminder) string {
 	return RunTriggerScheduled
 }
 
+const pendingApprovalOverlapDetail = "Pending approval: previous run is still waiting for human confirmation."
+
 // isPreviousOccurrenceUnfinished reports whether the Routine still has an
-// undelivered quiet wake or a non-terminal trigger Message within the 24-hour
-// expiry window.
+// undelivered quiet wake, a non-terminal trigger Message, or a pending human
+// decision card within the 24-hour expiry window.
 func isPreviousOccurrenceUnfinished(state store.GetRoutineLatestOccurrenceStateRow, now time.Time) bool {
 	cutoff := now.UTC().Add(-unfinishedOccurrenceTTL)
 	if state.LatestUndeliveredWakeAt.Valid && state.LatestUndeliveredWakeAt.Time.After(cutoff) {
 		return true
 	}
-	if state.LatestMessageCreatedAt.Valid && state.LatestMessageCreatedAt.Time.After(cutoff) && !state.LatestMessageTerminal {
-		return true
+	if state.LatestMessageCreatedAt.Valid && state.LatestMessageCreatedAt.Time.After(cutoff) {
+		if !state.LatestMessageTerminal {
+			return true
+		}
+		if state.HasPendingHumanDecision {
+			return true
+		}
 	}
 	return false
 }
@@ -438,7 +519,7 @@ func (s *Service) skipOccurrence(ctx context.Context, reminderID string, dueAt t
 		return false, err
 	}
 	now := s.currentTime()
-	if _, err := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, now); err != nil {
+	if _, err := advanceOccurrenceTx(ctx, tx, queries, record, dueAt, now, nil); err != nil {
 		return false, err
 	}
 	errSummary := "delivery_retries_exhausted"
@@ -467,23 +548,85 @@ type advanceResult struct {
 
 // advanceOccurrenceTx moves a locked Reminder to its next occurrence and enqueues
 // that occurrence in the caller's transaction. A one-shot, once_wait, or
-// exhausted RRULE Routine is disabled cleanly with nothing more scheduled.
-func advanceOccurrenceTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, dueAt, now time.Time) (advanceResult, error) {
+// exhausted RRULE Routine is disabled cleanly with nothing more scheduled,
+// unless deferUntil is provided (for example, by the high-quota guard), in
+// which case enabled stays true and next_run_at is deferred to at least deferUntil.
+func advanceOccurrenceTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, dueAt, now time.Time, deferUntil *time.Time) (advanceResult, error) {
+	hasDefer := deferUntil != nil && !deferUntil.IsZero()
 	if record.CadenceKind.String == "once" || record.CadenceKind.String == "once_wait" {
+		if hasDefer {
+			next := deferUntil.UTC()
+			if _, err := queries.AdvanceRoomReminderSchedule(ctx, store.AdvanceRoomReminderScheduleParams{
+				NextRunAt: requiredTimestamptz(next), ID: record.ID,
+				ExpectedNextRunAt: record.NextRunAt,
+			}); err != nil {
+				return advanceResult{}, err
+			}
+			if err := enqueueFireTx(ctx, tx, record.ID, next); err != nil {
+				return advanceResult{}, err
+			}
+			return advanceResult{NextRunAt: next}, nil
+		}
 		_, err := queries.FinishRoomReminderSchedule(ctx, store.FinishRoomReminderScheduleParams{
 			ID: record.ID, ExpectedNextRunAt: record.NextRunAt,
 		})
 		return advanceResult{}, err
 	}
 	if record.CadenceKind.String == "rrule" {
+		if hasDefer {
+			return advanceRRuleScheduleDeferredTx(ctx, tx, queries, record, dueAt, now, deferUntil.UTC())
+		}
 		return advanceRRuleScheduleTx(ctx, tx, queries, record, dueAt, now, "")
 	}
 	next, err := nextOccurrenceAt(cadenceFromRecord(record), dueAt, now)
 	if err != nil {
 		return advanceResult{}, err
 	}
+	if hasDefer && deferUntil.UTC().After(next) {
+		next = deferUntil.UTC()
+	}
 	if _, err := queries.AdvanceRoomReminderSchedule(ctx, store.AdvanceRoomReminderScheduleParams{
 		NextRunAt: requiredTimestamptz(next), ID: record.ID,
+		ExpectedNextRunAt: record.NextRunAt,
+	}); err != nil {
+		return advanceResult{}, err
+	}
+	if err := enqueueFireTx(ctx, tx, record.ID, next); err != nil {
+		return advanceResult{}, err
+	}
+	return advanceResult{NextRunAt: next}, nil
+}
+
+// advanceRRuleScheduleDeferredTx defers an RRULE Routine to max(normalNext, deferUntil)
+// without consuming COUNT or disabling the Routine so it auto-resumes after quota reset.
+func advanceRRuleScheduleDeferredTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	record store.RoomReminder,
+	dueAt, now, deferUntil time.Time,
+) (advanceResult, error) {
+	next := deferUntil.UTC()
+	cadence := cadenceFromRecord(record)
+	if parsed, err := ParseRRule(cadence.RRule); err == nil {
+		tz := strings.TrimSpace(cadence.Timezone)
+		if tz == "" {
+			tz = "UTC"
+		}
+		if loc, locErr := time.LoadLocation(tz); locErr == nil {
+			dtstart := dueAt.UTC().Truncate(time.Second)
+			if cadence.RRuleDTStart != nil {
+				dtstart = cadence.RRuleDTStart.UTC().Truncate(time.Second)
+			}
+			if adv, advErr := parsed.AdvanceThrough(dueAt, now, dtstart, loc, int(record.RruleFireCount)); advErr == nil && !adv.Exhausted && adv.NextRunAt.After(next) {
+				next = adv.NextRunAt
+			}
+		}
+	}
+	if _, err := queries.AdvanceRoomReminderRRuleSchedule(ctx, store.AdvanceRoomReminderRRuleScheduleParams{
+		NextRunAt:         requiredTimestamptz(next),
+		FireDelta:         0,
+		ID:                record.ID,
 		ExpectedNextRunAt: record.NextRunAt,
 	}); err != nil {
 		return advanceResult{}, err

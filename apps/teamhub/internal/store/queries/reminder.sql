@@ -500,7 +500,7 @@ WITH latest_wake AS (
     LIMIT 1
 ),
 latest_message AS (
-    SELECT m.id, m.created_at, m.mentioned_actor_ids
+    SELECT m.id, m.room_id, m.created_at, m.mentioned_actor_ids
     FROM messages m
     WHERE (
         m.room_id=sqlc.arg(room_id)::text
@@ -555,7 +555,22 @@ SELECT
             )
         )
         FROM latest_message lm
-    ), false)::boolean AS latest_message_terminal;
+    ), false)::boolean AS latest_message_terminal,
+    coalesce((
+        SELECT EXISTS (
+            SELECT 1
+            FROM decisions d
+            WHERE d.room_id=lm.room_id
+              AND d.status='pending'
+              AND (d.expires_at IS NULL OR d.expires_at>clock_timestamp())
+              AND d.created_at>=lm.created_at
+              AND (
+                  d.requested_by_actor_id=ANY(lm.mentioned_actor_ids)
+                  OR cardinality(lm.mentioned_actor_ids)=0
+              )
+        )
+        FROM latest_message lm
+    ), false)::boolean AS has_pending_human_decision;
 
 -- name: PauseAgentTemplateOriginRoutines :many
 UPDATE room_reminders

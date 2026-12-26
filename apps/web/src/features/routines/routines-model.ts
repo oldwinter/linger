@@ -657,25 +657,140 @@ export function groupRoutinesByRoom(
   });
 }
 
+export type RoutineTargetIneligibleReason =
+  | "room_archived"
+  | "agent_archived"
+  | "agent_inactive"
+  | "left_room"
+  | "thread_room";
+
+export interface ClassifiedCreationTargetRoom {
+  readonly room: TeamHubRoomListItem;
+  readonly eligible: boolean;
+  readonly reason?: RoutineTargetIneligibleReason;
+}
+
+export interface IneligibleCreationTargetRoom {
+  readonly room: TeamHubRoomListItem;
+  readonly reason: RoutineTargetIneligibleReason;
+}
+
+/**
+ * Classifies a Room for Automation creation strictly 1:1 with backend rules.
+ * Active group rooms remain eligible; only thread rooms, departed rooms,
+ * archived rooms, archived assistants, and disabled assistants are ineligible.
+ */
+export function classifyCreationTargetRoom(
+  room: TeamHubRoomListItem,
+): ClassifiedCreationTargetRoom {
+  if (room.kind === "thread") {
+    return { room, eligible: false, reason: "thread_room" };
+  }
+  if (room.participation === "left") {
+    return { room, eligible: false, reason: "left_room" };
+  }
+  if (room.archived_at) {
+    return { room, eligible: false, reason: "room_archived" };
+  }
+  if (room.direct_peer_archived) {
+    return { room, eligible: false, reason: "agent_archived" };
+  }
+  if (room.kind === "direct" && room.direct_peer_active === false) {
+    return { room, eligible: false, reason: "agent_inactive" };
+  }
+  return { room, eligible: true };
+}
+
+function compareCreationTargetRooms(
+  left: TeamHubRoomListItem,
+  right: TeamHubRoomListItem,
+): number {
+  const leftDirect = left.kind === "direct" ? 0 : 1;
+  const rightDirect = right.kind === "direct" ? 0 : 1;
+  if (leftDirect !== rightDirect) return leftDirect - rightDirect;
+  return roomLabelFor(left, left.id ?? "").localeCompare(
+    roomLabelFor(right, right.id ?? ""),
+  );
+}
+
 export function selectableCreationRooms(
   rooms: readonly TeamHubRoomListItem[],
 ): TeamHubRoomListItem[] {
   return rooms
-    .filter(
-      (room) =>
-        room != null &&
-        !isRoutineTargetArchived(room) &&
-        room.kind !== "thread" &&
-        room.participation !== "left",
-    )
-    .sort((left, right) => {
-      const leftDirect = left.kind === "direct" ? 0 : 1;
-      const rightDirect = right.kind === "direct" ? 0 : 1;
-      if (leftDirect !== rightDirect) return leftDirect - rightDirect;
-      return roomLabelFor(left, left.id ?? "").localeCompare(
-        roomLabelFor(right, right.id ?? ""),
-      );
-    });
+    .filter((room) => room != null && classifyCreationTargetRoom(room).eligible)
+    .sort(compareCreationTargetRooms);
+}
+
+export function ineligibleCreationRooms(
+  rooms: readonly TeamHubRoomListItem[],
+): IneligibleCreationTargetRoom[] {
+  const result: IneligibleCreationTargetRoom[] = [];
+  for (const room of rooms) {
+    if (room == null) continue;
+    const classified = classifyCreationTargetRoom(room);
+    if (!classified.eligible && classified.reason) {
+      result.push({ room, reason: classified.reason });
+    }
+  }
+  return result.sort((left, right) =>
+    compareCreationTargetRooms(left.room, right.room),
+  );
+}
+
+export const QUOTA_GUARD_DETAIL_PREFIX = "Quota guard:";
+export const PENDING_APPROVAL_OVERLAP_PREFIX = "Pending approval:";
+
+export interface ParsedQuotaGuardDetail {
+  readonly usedPercent?: number;
+  readonly thresholdPercent?: number;
+  readonly resetsAt?: string;
+}
+
+export function isQuotaGuardReceipt(
+  detail: string | null | undefined,
+): boolean {
+  return (
+    typeof detail === "string" &&
+    detail.trimStart().startsWith(QUOTA_GUARD_DETAIL_PREFIX)
+  );
+}
+
+export function parseQuotaGuardDetail(
+  detail: string | null | undefined,
+): ParsedQuotaGuardDetail | null {
+  if (!isQuotaGuardReceipt(detail) || typeof detail !== "string") {
+    return null;
+  }
+  const usedMatch = /\b(\d{1,3})%/u.exec(detail);
+  const thresholdMatch = />=\s*(\d{1,3})%/u.exec(detail);
+  const resetMatch =
+    /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))\b/u.exec(
+      detail,
+    );
+  const usedPercent = usedMatch
+    ? Number.parseInt(usedMatch[1]!, 10)
+    : undefined;
+  const thresholdPercent = thresholdMatch
+    ? Number.parseInt(thresholdMatch[1]!, 10)
+    : undefined;
+  return {
+    ...(usedPercent !== undefined && Number.isFinite(usedPercent)
+      ? { usedPercent }
+      : {}),
+    ...(thresholdPercent !== undefined && Number.isFinite(thresholdPercent)
+      ? { thresholdPercent }
+      : {}),
+    ...(resetMatch?.[1] ? { resetsAt: resetMatch[1] } : {}),
+  };
+}
+
+export function isPendingApprovalOverlapReceipt(
+  detail: string | null | undefined,
+): boolean {
+  return (
+    typeof detail === "string" &&
+    detail.trimStart().startsWith(PENDING_APPROVAL_OVERLAP_PREFIX)
+  );
 }
 
 export function formatRelativeTimeDelta(
