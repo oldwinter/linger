@@ -383,7 +383,7 @@ func TestRunCommunicationPrepareShapeMatchesRunWithoutStartingBridge(t *testing.
 			if postErr != nil {
 				t.Fatal(postErr)
 			}
-			response.Body.Close()
+			_ = response.Body.Close()
 			if response.StatusCode != http.StatusOK || upstreamHits.Load() != 1 {
 				t.Fatalf("bridge call status=%d upstreamHits=%d, want 200 and 1", response.StatusCode, upstreamHits.Load())
 			}
