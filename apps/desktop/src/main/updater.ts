@@ -4090,14 +4090,13 @@ export class UpdaterModule implements Module {
         attemptAbort.abort(deadline.error);
         return;
       }
-      idleTimer = setTimeout(
-        () => {
-          attemptAbort.abort(
-            new DownloadTimeoutError(`${url.pathname} timed out`),
-          );
-        },
-        Math.min(idleTimeoutMs, remainingMs),
-      );
+      // The deadline already aborts the reader when it expires first.
+      if (remainingMs <= idleTimeoutMs) return;
+      idleTimer = setTimeout(() => {
+        attemptAbort.abort(
+          new DownloadTimeoutError(`${url.pathname} timed out`),
+        );
+      }, idleTimeoutMs);
       idleTimer.unref?.();
     };
 
