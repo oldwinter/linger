@@ -3,6 +3,7 @@ import {
   ArrowDown01Icon,
   Cancel01Icon,
   Loading03Icon,
+  LockIcon,
   Mic01Icon,
   PauseIcon,
   PlayIcon,
@@ -63,14 +64,16 @@ import {
   wordsStillBeingSaid,
 } from "./words-still-being-said";
 import { describeVoiceAsrFailure } from "./voice-asr-failure";
+import { meetingWorkspaceEntryMessages as mwEntry } from "@/features/memory/meeting-workspace-lingerx/meeting-workspace-entry.messages";
 
-export type RecordingView = "transcript" | "ask" | "coach";
+export type RecordingView = "transcript" | "memo" | "ask" | "coach";
 
 /** What a running recording adds beyond its transcript. */
 export interface RecordingPanels {
   ask: ReactNode;
   askComposer: ReactNode;
   coach?: ReactNode;
+  memo?: ReactNode;
 }
 
 /**
@@ -391,6 +394,9 @@ export function VoiceFocusSurface({
     captureActive && titleMessage !== m.titleListening ? title : undefined;
   const tabs: { id: RecordingView; label: string }[] = [
     { id: "transcript", label: t(m.transcriptTab) },
+    ...(panels?.memo
+      ? [{ id: "memo" as const, label: t(mwEntry.memoTab) }]
+      : []),
     { id: "ask", label: t(m.askTab) },
     ...(panels?.coach ? [{ id: "coach" as const, label: t(m.coachTab) }] : []),
   ];
@@ -734,6 +740,17 @@ export function VoiceFocusSurface({
           </div>
         </VoiceTranscriptViewport>
       </div>
+      {panels?.memo ? (
+        <div
+          aria-labelledby={`${tabIdPrefix}-tab-memo`}
+          className="flex min-h-0 flex-1 flex-col"
+          hidden={bodyView !== "memo"}
+          id={`${tabIdPrefix}-panel-memo`}
+          role="tabpanel"
+        >
+          {panels.memo}
+        </div>
+      ) : null}
       {panels && bodyView === "ask" ? (
         <div
           aria-labelledby={`${tabIdPrefix}-tab-ask`}
@@ -801,6 +818,21 @@ export function VoiceFocusSurface({
                 </h1>
               )}
               <span className="flex-1" />
+              {captureActive ? (
+                <span className="hidden items-center gap-1 rounded-full bg-app-surface-soft px-2 py-0.5 text-[11px] text-app-muted sm:inline-flex">
+                  <Icon className="shrink-0" icon={LockIcon} size={11} />
+                  <span className="truncate">
+                    {t(
+                      policy?.active_speech_provider === "local" ||
+                        policy?.speech_provider === "local"
+                        ? mwEntry.privacyPillLocal
+                        : policy?.active_speech_provider === "cloud"
+                          ? mwEntry.privacyPillCloud
+                          : mwEntry.privacyPillPrivate,
+                    )}
+                  </span>
+                </span>
+              ) : null}
               {captureActive ? (
                 <button
                   aria-label={t(paused ? m.resumeRecording : m.pauseRecording)}
