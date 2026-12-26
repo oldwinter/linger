@@ -1,7 +1,9 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
 
 import {
+  act,
   cleanup,
+  within,
   fireEvent,
   render,
   screen,
@@ -197,6 +199,7 @@ describe("browser-env-lingerx", () => {
     cleanup();
     resetOpenKitchenStoreForTests();
     delete (window as OpenKitchenWindow).lingerDesktop;
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -205,6 +208,37 @@ describe("browser-env-lingerx", () => {
     expect(getBrowserEnvColorStyle("__proto__")).toEqual(neutral);
     expect(getBrowserEnvColorStyle("constructor")).toEqual(neutral);
     expect(getBrowserEnvColorStyle("blue").hex).toBe("#3b82f6");
+  });
+
+  it("keeps the current environment visible after a delayed sign-out in a previous tab", async () => {
+    const bridge = createEnvBridge();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(bridge.clearSiteSession).mockImplementationOnce(async () => {
+      await pending;
+      return {
+        ok: true,
+        profileSites: { envId: "default", profileIsolated: true, sites: [] },
+      };
+    });
+    (window as OpenKitchenWindow).lingerDesktop = { openKitchen: bridge };
+    render(<OpenKitchenSessionsSection compact />);
+    const site = await screen.findByText("legacy.org");
+    fireEvent.click(within(site.closest("li")!).getByRole("button"));
+    expect(bridge.clearSiteSession).toHaveBeenCalledWith(
+      "legacy.org",
+      "default",
+    );
+    fireEvent.click(screen.getByTestId("browser-env-tab-work"));
+    await screen.findByText("github.com");
+    await act(async () => {
+      finish();
+      await pending;
+    });
+    expect(screen.queryByText("github.com")).not.toBeNull();
+    expect(screen.queryByText("legacy.org")).toBeNull();
   });
 
   it("switches environments, creates and deletes custom envs with confirmation, and isolates sites", async () => {
@@ -323,6 +357,14 @@ describe("browser-env-lingerx", () => {
 
   it("switches isolated preview partition in UrlPreviewPanel when selecting an environment", async () => {
     const bridge = createEnvBridge();
+    const place = vi.fn(async () => undefined);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        return this.closest("section")
+          ? DOMRect.fromRect({ x: 20, y: 60, width: 400, height: 280 })
+          : DOMRect.fromRect({});
+      },
+    );
     const open = vi.fn(async () => undefined);
     (
       window as unknown as {
@@ -347,7 +389,7 @@ describe("browser-env-lingerx", () => {
         onFrameRefused: () => () => {},
         view: {
           open,
-          place: vi.fn(async () => undefined),
+          place,
           hide: vi.fn(async () => undefined),
           command: vi.fn(async () => undefined),
           close: vi.fn(async () => undefined),
@@ -358,6 +400,7 @@ describe("browser-env-lingerx", () => {
 
     render(<UrlPreviewPanel url="https://github.com/oldwinter/linger" />);
 
+    await waitFor(() => expect(place).toHaveBeenCalledTimes(1));
     const switcher = await screen.findByTestId("url-preview-env-switcher");
     fireEvent.click(switcher);
     const workOption = await screen.findByTestId("url-preview-env-option-work");
@@ -370,5 +413,10 @@ describe("browser-env-lingerx", () => {
         "work",
       );
     });
+    // A new partition creates a hidden native view even at identical bounds.
+    await waitFor(() => expect(place).toHaveBeenCalledTimes(2));
+    expect(place.mock.invocationCallOrder[1]).toBeGreaterThan(
+      open.mock.invocationCallOrder[1]!,
+    );
   });
 });

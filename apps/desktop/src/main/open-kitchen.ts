@@ -45,6 +45,18 @@ import {
   importManualCookiesToPreviewPartition,
 } from "./preview-views.js";
 
+// The daemon sends a named browser swatch. Watch PiP expects a CSS hex color.
+const browserEnvSwatches: Readonly<Record<BrowserEnvironmentColor, string>> = {
+  blue: "#3b82f6",
+  green: "#10b981",
+  orange: "#f97316",
+  red: "#f43f5e",
+  purple: "#a855f7",
+  pink: "#ec4899",
+  teal: "#14b8a6",
+  yellow: "#eab308",
+};
+
 const VALID_STATES = new Set<OpenKitchenSessionState>([
   "idle",
   "browsing",
@@ -189,8 +201,11 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   const browserEnvId = asString(obj.browser_env_id);
   const browserEnvName = asString(obj.browser_env_name);
   const browserEnvColor = asString(obj.browser_env_color);
-  const envColor = asString(obj.env_color);
-  const envLabel = asString(obj.env_label);
+  const swatch = browserEnvColor?.trim().toLowerCase();
+  const envColor =
+    asString(obj.env_color) ||
+    (isValidBrowserEnvColor(swatch) ? browserEnvSwatches[swatch] : undefined);
+  const envLabel = asString(obj.env_label) || browserEnvName;
   const vaultFillActive =
     typeof obj.vault_fill_active === "boolean"
       ? obj.vault_fill_active

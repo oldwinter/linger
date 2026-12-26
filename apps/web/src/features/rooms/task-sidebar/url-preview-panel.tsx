@@ -425,7 +425,7 @@ function NativeUrlPreview({
             {t(m.enterUrlToPreview)}
           </p>
         ) : (
-          <NativeViewSurface hidden={hidden} id={id} view={view} />
+          <NativeViewSurface hidden={hidden} id={id} key={envId} view={view} />
         )}
       </div>
     </section>

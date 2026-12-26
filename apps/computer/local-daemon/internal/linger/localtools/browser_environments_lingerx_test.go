@@ -4,10 +4,12 @@ package localtools
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -472,5 +474,72 @@ func TestOpenKitchenEnvironmentsHTTPRoutes(t *testing.T) {
 	rec = doReq(http.MethodDelete, "/open-kitchen/environments/work", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 deleting work, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBrowserEnvironmentsPreferStableIDToDisplayName(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	first, _, err := m.CreateBrowserEnvironment("First", "blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := m.CreateBrowserEnvironment("Team Space", "green")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.UpdateBrowserEnvironment(first.ID, strings.ToUpper(second.ID), "blue"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{second.ID, strings.ToUpper(second.ID), second.Name} {
+		env, err := m.ResolveBrowserEnvironment(ref)
+		if err != nil || env.ID != second.ID {
+			t.Fatalf("reference %q resolved to %q, want %q, err=%v", ref, env.ID, second.ID, err)
+		}
+	}
+}
+
+func TestBrowserEnvironmentsCancelledSwitchKeepsRunningCall(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
+		t.Fatal(err)
+	}
+	op := &operation{manager: m}
+	release, err := op.holdBrowserCalls(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = op.nativeBrowserCallUnchecked(ctx, "browser_snapshot", json.RawMessage(`{"browser_env":"work"}`))
+	if !errors.Is(err, errNotSent) {
+		t.Fatalf("expected unsent call, got %v", err)
+	}
+	if id := op.getBrowserEnvID(); id != DefaultBrowserEnvironmentID {
+		t.Fatalf("cancelled switch changed the active environment to %q", id)
+	}
+}
+
+func TestBrowserEnvironmentsNamedContextDoesNotReuseDefaultConnection(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	op := &operation{manager: m}
+	op.setUserChrome(&browserConnection{})
+	op.setBrowserEnvID("work")
+	conn, err := op.resolveUserChrome(t.Context())
+	if err != nil || conn != nil || op.getUserChrome() != nil {
+		t.Fatalf("named environment retained a default connection, err=%v", err)
+	}
+}
+
+func TestBrowserEnvironmentsSwitchPreservesPendingReturn(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	if _, _, err := m.CreateBrowserEnvironment("Work", "blue"); err != nil {
+		t.Fatal(err)
+	}
+	op := &operation{manager: m}
+	op.pages.returnedID = "original"
+	_, err := op.nativeBrowserCallUnchecked(t.Context(), "browser_snapshot", json.RawMessage(`{"browser_env":"work"}`))
+	if !errors.Is(err, errNotSent) || op.getBrowserEnvID() != DefaultBrowserEnvironmentID || op.pages.returnedID != "original" {
+		t.Fatalf("environment switch disturbed the pending return, err=%v", err)
 	}
 }

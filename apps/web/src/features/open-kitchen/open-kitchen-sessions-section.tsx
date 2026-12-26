@@ -92,6 +92,7 @@ export function OpenKitchenSessionsSection({
   const clearingAllRef = useRef(false);
   const installingPackRef = useRef(false);
   const loadSeqRef = useRef(0);
+  const selectionSeqRef = useRef(0);
 
   const bridge = getOpenKitchenBridge();
   const supportsEnvs = Boolean(bridge?.listEnvironments);
@@ -141,6 +142,18 @@ export function OpenKitchenSessionsSection({
   }, [supported, loadEnvironments]);
 
   useEffect(() => {
+    // Retire pending mutations even when a user switches back to the same tab.
+    selectionSeqRef.current++;
+    loadSeqRef.current++;
+    setData(null);
+    setStatusNotice(null);
+    setSigningOutDomain(null);
+    setClearingAll(false);
+    signingOutRef.current = false;
+    clearingAllRef.current = false;
+  }, [selectedEnvId]);
+
+  useEffect(() => {
     if (!supported) return;
     void loadSites(selectedEnvId);
   }, [supported, selectedEnvId, loadSites]);
@@ -161,14 +174,15 @@ export function OpenKitchenSessionsSection({
     : activeEnv.name;
   const customEnvCount = environments.filter((env) => !env.isDefault).length;
 
-  const sites = Array.isArray(data?.sites)
-    ? data.sites.filter(
-        (entry): entry is OpenKitchenProfileSite =>
-          Boolean(entry) &&
-          typeof entry === "object" &&
-          typeof entry.domain === "string",
-      )
-    : [];
+  const sites =
+    (!data?.envId || data.envId === selectedEnvId) && Array.isArray(data?.sites)
+      ? data.sites.filter(
+          (entry): entry is OpenKitchenProfileSite =>
+            Boolean(entry) &&
+            typeof entry === "object" &&
+            typeof entry.domain === "string",
+        )
+      : [];
   const packMissing = Boolean(snapshot && !snapshot.packInstalled);
   const airgapEnabled = Boolean(snapshot?.airgapEnabled);
   const optionalPacks =
@@ -178,6 +192,7 @@ export function OpenKitchenSessionsSection({
 
   async function handleSignOut(domain: string) {
     if (signingOutRef.current || clearingAllRef.current || clearingAll) return;
+    const selection = selectionSeqRef.current;
     signingOutRef.current = true;
     setSigningOutDomain(domain);
     setErrorText(null);
@@ -187,6 +202,7 @@ export function OpenKitchenSessionsSection({
         domain,
         supportsEnvs ? selectedEnvId : undefined,
       );
+      if (selection !== selectionSeqRef.current) return;
       if (!res.ok) {
         setErrorText(t(m.sessionsError));
         return;
@@ -197,13 +213,16 @@ export function OpenKitchenSessionsSection({
         await loadSites(selectedEnvId);
       }
     } finally {
-      signingOutRef.current = false;
-      setSigningOutDomain(null);
+      if (selection === selectionSeqRef.current) {
+        signingOutRef.current = false;
+        setSigningOutDomain(null);
+      }
     }
   }
 
   async function handleClearAll() {
-    if (clearingAllRef.current || clearingAll) return;
+    if (signingOutRef.current || clearingAllRef.current || clearingAll) return;
+    const selection = selectionSeqRef.current;
     clearingAllRef.current = true;
     setClearingAll(true);
     setErrorText(null);
@@ -212,6 +231,7 @@ export function OpenKitchenSessionsSection({
       const res = await clearAllOpenKitchenSessions(
         supportsEnvs ? selectedEnvId : undefined,
       );
+      if (selection !== selectionSeqRef.current) return;
       setConfirmClearAll(false);
       if (!res.ok) {
         setErrorText(t(m.sessionsError));
@@ -224,8 +244,10 @@ export function OpenKitchenSessionsSection({
       }
       void refreshOpenKitchenSnapshot();
     } finally {
-      clearingAllRef.current = false;
-      setClearingAll(false);
+      if (selection === selectionSeqRef.current) {
+        clearingAllRef.current = false;
+        setClearingAll(false);
+      }
     }
   }
 
@@ -357,7 +379,7 @@ export function OpenKitchenSessionsSection({
             </Button>
           ) : null}
           <Button
-            disabled={loading}
+            disabled={loading || clearingAll || signingOutDomain !== null}
             onClick={() => void loadSites(selectedEnvId)}
             size="compact"
             tone="ghost"
@@ -368,7 +390,7 @@ export function OpenKitchenSessionsSection({
           {sites.length > 0 && !confirmClearAll ? (
             <Button
               data-voice-risk="never"
-              disabled={clearingAll}
+              disabled={clearingAll || signingOutDomain !== null}
               onClick={() => setConfirmClearAll(true)}
               size="compact"
               tone="subtle"
@@ -537,7 +559,7 @@ export function OpenKitchenSessionsSection({
           <div className="flex items-center gap-2">
             <Button
               data-voice-close=""
-              disabled={clearingAll}
+              disabled={clearingAll || signingOutDomain !== null}
               onClick={() => setConfirmClearAll(false)}
               size="compact"
               tone="ghost"
@@ -546,7 +568,7 @@ export function OpenKitchenSessionsSection({
             </Button>
             <Button
               data-voice-risk="never"
-              disabled={clearingAll}
+              disabled={clearingAll || signingOutDomain !== null}
               onClick={() => void handleClearAll()}
               size="compact"
               tone="danger"
@@ -615,7 +637,7 @@ export function OpenKitchenSessionsSection({
                 </div>
                 <Button
                   data-voice-risk="never"
-                  disabled={busy || clearingAll}
+                  disabled={signingOutDomain !== null || clearingAll}
                   onClick={() => void handleSignOut(site.domain)}
                   size="compact"
                   tone="ghost"

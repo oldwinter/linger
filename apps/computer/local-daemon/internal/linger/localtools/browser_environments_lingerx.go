@@ -338,7 +338,13 @@ func (m *Manager) ResolveBrowserEnvironment(rawRef string) (BrowserEnvironment, 
 	}
 	snap := m.ListBrowserEnvironments()
 	for _, env := range snap.Environments {
-		if strings.EqualFold(env.ID, trimmed) || strings.EqualFold(env.Name, trimmed) {
+		if strings.EqualFold(env.ID, trimmed) {
+			return env, nil
+		}
+	}
+	// A mutable display name must never shadow another environment's stable ID.
+	for _, env := range snap.Environments {
+		if strings.EqualFold(env.Name, trimmed) {
 			return env, nil
 		}
 	}

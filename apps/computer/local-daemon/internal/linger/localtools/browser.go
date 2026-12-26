@@ -90,22 +90,6 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 		return nil, envParseErr
 	}
 	args = strippedArgs
-	if requestedEnvRef != "" {
-		resolvedEnv, resolveErr := op.manager.ResolveBrowserEnvironment(requestedEnvRef)
-		if resolveErr != nil {
-			return nil, resolveErr
-		}
-		prevEnvID := op.getBrowserEnvID()
-		if prevEnvID != resolvedEnv.ID {
-			if op.getNativeBrowser() != nil || op.browser != nil {
-				if err := op.dropBrowserSession(); err != nil {
-					return nil, err
-				}
-				op.setNativeBrowser(nil)
-			}
-			op.setBrowserEnvID(resolvedEnv.ID)
-		}
-	}
 	args, err := op.rewriteWorkspaceFileNavigate(name, args)
 	if err != nil {
 		return nil, err
@@ -128,6 +112,29 @@ func (op *operation) nativeBrowserCallUnchecked(ctx context.Context, name string
 	resuming := op.pages.returnedID != ""
 	if resuming && name != "browser_snapshot" {
 		return nil, fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab with ui.page() without a URL first: %w", errNotSent)
+	}
+	if requestedEnvRef != "" {
+		resolvedEnv, resolveErr := op.manager.ResolveBrowserEnvironment(requestedEnvRef)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		prevEnvID := op.getBrowserEnvID()
+		if prevEnvID != resolvedEnv.ID {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("browser environment switch cancelled (%v): %w", err, errNotSent)
+			}
+			if resuming {
+				return nil, fmt.Errorf("BROWSER_OBSERVE_REQUIRED: read the returned tab in its original environment first: %w", errNotSent)
+			}
+			if op.getNativeBrowser() != nil || op.browser != nil {
+				if err := op.dropBrowserSession(); err != nil {
+					return nil, err
+				}
+				op.setNativeBrowser(nil)
+			}
+			op.pages.forgetBeforeReturn()
+			op.setBrowserEnvID(resolvedEnv.ID)
+		}
 	}
 	chrome, err := op.resolveUserChrome(ctx)
 	if err != nil {
@@ -500,6 +507,13 @@ var errUserChromeRequired = codedError("BROWSER_CONNECTION_REQUIRED", "the user 
 func (op *operation) resolveUserChrome(ctx context.Context) (*browserConnection, error) {
 	op.connectMu.Lock()
 	defer op.connectMu.Unlock()
+	// Named environments always use their isolated profile, even when the
+	// default environment has an owner connection available.
+	if op.getBrowserEnvID() != DefaultBrowserEnvironmentID {
+		op.setUserChrome(nil)
+		op.userChromeVerified = false
+		return nil, nil
+	}
 	owner := browserOwner(op.spec.TenantID, op.spec.OwnerActorID)
 	rejected := op.userChromeRejected.Load()
 	disconnected := false
