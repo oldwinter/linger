@@ -1752,4 +1752,116 @@ describe("Gate Round 1 P1/P2 regressions (StrictMode)", () => {
     expect(screen.queryByTestId("approval-expand-guard")).toBeNull();
     expect(sendBtn).toBeEnabled();
   });
+
+  it("Gate R2: never swallows Enter during 500ms cooldown for non-empty draft, open modal, unrelated input, or focused Don't allow button", async () => {
+    vi.useFakeTimers();
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const onSend = vi.fn().mockResolvedValue(true);
+
+    render(
+      <StrictMode>
+        <ApprovalKeyboardHost roomId="room_r2_cooldown" tenantId="tenant_1">
+          <RoomMessageCard
+            card={makeShortCommandCard({ decision_id: "dec_r2_cooldown" })}
+            currentActorId={sponsor.id}
+            messageId="msg_r2_cooldown"
+            onDecision={onDecision}
+            roomId="room_r2_cooldown"
+            tenantId="tenant_1"
+          />
+          <MessageComposer onSend={onSend} placeholder="Composer R2" />
+          <input aria-label="Other search input" type="text" />
+        </ApprovalKeyboardHost>
+      </StrictMode>,
+    );
+
+    await flushLazyCard();
+    const approveBtn = screen.getByRole("button", { name: "Allow once" });
+    const denyBtn = screen.getByRole("button", { name: "Don't allow" });
+    const composer =
+      screen.getByPlaceholderText<HTMLTextAreaElement>("Composer R2");
+    const otherInput =
+      screen.getByLabelText<HTMLInputElement>("Other search input");
+
+    // Verify we are strictly inside the 500ms cooldown window.
+    expect(approveBtn).toBeDisabled();
+    expect(approveBtn).toHaveAttribute("data-approval-cooldown", "active");
+
+    // 1. Non-empty composer draft: capture host MUST NOT swallow Enter (defaultPrevented === false at textarea, onSend fires).
+    fireEvent.change(composer, { target: { value: "Hold on a second" } });
+    composer.focus();
+    let preventedBeforeComposerHandler: boolean | null = null;
+    const captureArrivalCheck = (event: KeyboardEvent) => {
+      preventedBeforeComposerHandler = event.defaultPrevented;
+    };
+    composer.addEventListener("keydown", captureArrivalCheck);
+    const nonEmptyEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    await act(async () => {
+      composer.dispatchEvent(nonEmptyEnter);
+    });
+    composer.removeEventListener("keydown", captureArrivalCheck);
+    expect(preventedBeforeComposerHandler).toBe(false);
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Ensure composer is empty for the remaining overlay/focus checks.
+    fireEvent.change(composer, { target: { value: "" } });
+
+    // 2. Open role="dialog" aria-modal="true" overlay: Enter MUST NOT be prevented.
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    const dialogButton = document.createElement("button");
+    dialogButton.type = "button";
+    dialogButton.textContent = "Confirm inside dialog";
+    dialog.appendChild(dialogButton);
+    document.body.appendChild(dialog);
+    dialogButton.focus();
+    const dialogEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    dialogButton.dispatchEvent(dialogEnter);
+    expect(dialogEnter.defaultPrevented).toBe(false);
+    expect(onDecision).not.toHaveBeenCalled();
+    dialog.remove();
+
+    // 3. Focus in unrelated <input>: Enter MUST NOT be prevented.
+    otherInput.focus();
+    const inputEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    otherInput.dispatchEvent(inputEnter);
+    expect(inputEnter.defaultPrevented).toBe(false);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // 4. Focus on the "Don't allow" button (native interactive target): Enter MUST NOT be prevented.
+    denyBtn.focus();
+    const denyEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    denyBtn.dispatchEvent(denyEnter);
+    expect(denyEnter.defaultPrevented).toBe(false);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Sanity check: when composer IS empty & focused with no overlay during cooldown, Enter IS suppressed.
+    composer.focus();
+    const emptyCooldownEnter = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Enter",
+    });
+    composer.dispatchEvent(emptyCooldownEnter);
+    expect(emptyCooldownEnter.defaultPrevented).toBe(true);
+    expect(onDecision).not.toHaveBeenCalled();
+  });
 });

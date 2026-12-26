@@ -342,21 +342,6 @@ export function ApprovalKeyboardHost({
         return;
       }
 
-      // Guardrail 7b (strict alignment with hidden `<kbd>` hints):
-      // - While collapsed/truncated, do not intercept 1-4 or Enter at all so typing works normally.
-      // - During 500ms cooldown, block ALL keyboard shortcuts (approve, remember, deny, and secondary)
-      //   so rapid sequential keypresses cannot silently reject or discard while `<kbd>` hints are hidden.
-      if (card.requiresExpandBeforeApprove) {
-        return;
-      }
-      if (card.cooldownActive) {
-        if (isEnter) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-        return;
-      }
-
       // Guardrail 4: Never steal keys from open modals, dialogs, menus, listboxes, or popovers.
       if (hasBlockingOverlayOpen()) return;
 
@@ -385,6 +370,22 @@ export function ApprovalKeyboardHost({
 
       // Critical A11y guard: Never hijack Enter when focus is on a button, link, checkbox, or other interactive control.
       if (isEnter && isNativeInteractiveEnterTarget(activeEl)) {
+        return;
+      }
+
+      // Guardrail 7b (strict alignment with hidden `<kbd>` hints, checked ONLY after Guardrails 4/5/6
+      // and native interactive Enter target checks so Enter is never swallowed outside eligible shortcuts):
+      // - While collapsed/truncated, do not intercept 1-4 or Enter at all so typing works normally.
+      // - During 500ms cooldown, block ALL keyboard shortcuts (approve, remember, deny, and secondary)
+      //   so rapid sequential keypresses cannot silently reject or discard while `<kbd>` hints are hidden.
+      if (card.requiresExpandBeforeApprove) {
+        return;
+      }
+      if (card.cooldownActive) {
+        if (isEnter) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
         return;
       }
 
