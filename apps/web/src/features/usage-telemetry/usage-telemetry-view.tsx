@@ -57,9 +57,11 @@ function formatPercentValue(
   value: number | null | undefined,
   digits: number,
 ): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? `${value.toFixed(digits)}%`
-    : "—";
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "—";
+  }
+  const clamped = Math.min(100, Math.max(0, value));
+  return `${clamped.toFixed(digits)}%`;
 }
 
 const FAILURE_CODE_MESSAGES: Record<string, Message<string>> = {

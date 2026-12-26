@@ -4,7 +4,23 @@ import type {
   TeamHubTenantUsageFailureCodeCount,
   TeamHubTenantUsageKpiSummary,
   TeamHubTenantUsageModelBreakdown,
+  TeamHubTenantUsageRecentRun,
 } from "@/features/teamhub/teamhub-types";
+
+const RECENT_RUN_STATUSES: ReadonlySet<TeamHubTenantUsageRecentRun["status"]> =
+  new Set(["succeeded", "failed", "canceled", "running", "queued"]);
+
+function normalizeRecentRunStatus(
+  value: unknown,
+): TeamHubTenantUsageRecentRun["status"] {
+  if (
+    typeof value === "string" &&
+    RECENT_RUN_STATUSES.has(value as TeamHubTenantUsageRecentRun["status"])
+  ) {
+    return value as TeamHubTenantUsageRecentRun["status"];
+  }
+  return "succeeded";
+}
 
 export function isPlainRecord(
   value: unknown,
@@ -18,10 +34,11 @@ export function nonNegativeFinite(value: unknown): number {
     : 0;
 }
 
-export function finiteNumberOrNaN(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? value
-    : Number.NaN;
+export function clampPercentOrNaN(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return Number.NaN;
+  }
+  return Math.min(100, Math.max(0, value));
 }
 
 function clampPercentOrZero(value: unknown): number {
@@ -44,7 +61,7 @@ export function normalizeUsageKpi(raw: unknown): TeamHubTenantUsageKpiSummary {
     local_tokens: nonNegativeFinite(source?.local_tokens),
     cloud_tokens: nonNegativeFinite(source?.cloud_tokens),
     cache_read_tokens: nonNegativeFinite(source?.cache_read_tokens),
-    cache_hit_pct: finiteNumberOrNaN(source?.cache_hit_pct),
+    cache_hit_pct: clampPercentOrNaN(source?.cache_hit_pct),
     compaction_count: nonNegativeFinite(source?.compaction_count),
     total_runs: nonNegativeFinite(source?.total_runs),
     succeeded_runs: nonNegativeFinite(source?.succeeded_runs),
@@ -89,9 +106,11 @@ export function normalizeFailureCodes(
     if (!isPlainRecord(item)) continue;
     const code = nonEmptyString(item.code);
     if (!code) continue;
+    const count = nonNegativeFinite(item.count);
+    if (count === 0) continue;
     items.push({
       code,
-      count: nonNegativeFinite(item.count),
+      count,
     });
   }
   return items;
@@ -116,7 +135,7 @@ export function normalizeAgentBreakdowns(
       total_tokens: nonNegativeFinite(item.total_tokens),
       local_tokens: nonNegativeFinite(item.local_tokens),
       cloud_tokens: nonNegativeFinite(item.cloud_tokens),
-      cache_hit_pct: finiteNumberOrNaN(item.cache_hit_pct),
+      cache_hit_pct: clampPercentOrNaN(item.cache_hit_pct),
       compactions: nonNegativeFinite(item.compactions),
       runs: nonNegativeFinite(item.runs),
       failed_runs: nonNegativeFinite(item.failed_runs),
@@ -144,9 +163,9 @@ export function normalizeModelBreakdowns(
     models.push({
       provider,
       model,
-      is_local: Boolean(item.is_local),
+      is_local: item.is_local === true,
       total_tokens: nonNegativeFinite(item.total_tokens),
-      cache_hit_pct: finiteNumberOrNaN(item.cache_hit_pct),
+      cache_hit_pct: clampPercentOrNaN(item.cache_hit_pct),
       runs: nonNegativeFinite(item.runs),
       estimated_cloud_cost_usd: nonNegativeFinite(
         item.estimated_cloud_cost_usd,
@@ -180,9 +199,34 @@ export function normalizeModelBreakdowns(
           }
         : {}),
       ...(item.pricing_estimated !== undefined
-        ? { pricing_estimated: Boolean(item.pricing_estimated) }
+        ? { pricing_estimated: item.pricing_estimated === true }
         : {}),
     });
   }
   return models;
+}
+
+export function normalizeRecentRuns(
+  raw: unknown,
+): TeamHubTenantUsageRecentRun[] {
+  if (!Array.isArray(raw)) return [];
+  const runs: TeamHubTenantUsageRecentRun[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index];
+    if (!isPlainRecord(item)) continue;
+    const roomId = nonEmptyString(item.room_id);
+    const failureCode = nonEmptyString(item.failure_code);
+    runs.push({
+      run_id: nonEmptyString(item.run_id) ?? `run-${index}`,
+      agent_actor_id: nonEmptyString(item.agent_actor_id) ?? "",
+      ...(roomId ? { room_id: roomId } : {}),
+      status: normalizeRecentRunStatus(item.status),
+      prompt_tokens: nonNegativeFinite(item.prompt_tokens),
+      output_tokens: nonNegativeFinite(item.output_tokens),
+      duration_ms: nonNegativeFinite(item.duration_ms),
+      ...(failureCode ? { failure_code: failureCode } : {}),
+      created_at: nonEmptyString(item.created_at) ?? "",
+    });
+  }
+  return runs;
 }

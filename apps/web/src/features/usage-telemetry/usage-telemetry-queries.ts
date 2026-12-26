@@ -7,7 +7,11 @@ import type {
   TeamHubTenantUsageSummaryRange,
 } from "@/features/teamhub/teamhub-types";
 
-import { isPlainRecord, normalizeUsageKpi } from "./usage-telemetry-normalize";
+import {
+  isPlainRecord,
+  normalizeRecentRuns,
+  normalizeUsageKpi,
+} from "./usage-telemetry-normalize";
 
 export interface TenantUsageSummaryFilters {
   readonly range?: TeamHubTenantUsageSummaryRange;
@@ -85,11 +89,7 @@ export function tenantUsageSummaryQueryOptions(
         by_model: Array.isArray(raw.by_model)
           ? (raw.by_model as TeamHubTenantUsageSummary["by_model"])
           : [],
-        recent_runs: Array.isArray(raw.recent_runs)
-          ? (raw.recent_runs as NonNullable<
-              TeamHubTenantUsageSummary["recent_runs"]
-            >)
-          : [],
+        recent_runs: normalizeRecentRuns(raw.recent_runs),
         ...(pricingCatalogVersion !== undefined
           ? { pricing_catalog_version: pricingCatalogVersion }
           : {}),

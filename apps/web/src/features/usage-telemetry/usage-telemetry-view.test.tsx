@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubTenantUsageSummary } from "@/features/teamhub/teamhub-types";
@@ -738,7 +738,9 @@ describe("UsageTelemetryView", () => {
       "claude-sonnet-4-5",
     );
     const failureBadges = screen.getAllByTestId("usage-failure-code-badge");
-    expect(failureBadges).toHaveLength(2);
+    expect(failureBadges).toHaveLength(1);
+    expect(failureBadges[0]).toHaveTextContent("rate limited");
+    expect(failureBadges[0]).toHaveTextContent("1");
     expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
 
     // Direct DailyTokenBarChart call with malformed buckets also sanitizes safely.
@@ -770,5 +772,175 @@ describe("UsageTelemetryView", () => {
     expect(directContainer.textContent).not.toMatch(
       /\b(?:NaN|null|undefined)\b/,
     );
+  });
+
+  it.each([
+    ["top-level null", null],
+    ["top-level array", []],
+    ["non-object kpi string", { kpi: "bad" }],
+    ["non-object kpi array", { kpi: [1, 2, 3] }],
+    [
+      "zero-count malformed failure codes only",
+      {
+        kpi: null,
+        daily: [],
+        by_agent: [],
+        by_model: [],
+        by_failure_code: [
+          { code: "timeout", count: 0 },
+          { code: "rate_limited", count: null },
+          { code: "network_error", count: -3 },
+        ],
+      },
+    ],
+  ])(
+    "renders zeroed KPIs and empty state for %s (#2570)",
+    async (_label, payload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () => payload,
+      );
+
+      const { container } = render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <UsageTelemetryView tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const kpi = await screen.findByTestId("usage-kpi-ribbon");
+      expect(kpi).toHaveTextContent("0 local · 0 cloud");
+      expect(kpi).toHaveTextContent("—");
+      expect(kpi).toHaveTextContent("$0.00");
+      expect(screen.getByText("No Agent runs in this window")).toBeVisible();
+      expect(screen.queryAllByTestId("usage-failure-code-badge")).toHaveLength(
+        0,
+      );
+      expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+    },
+  );
+
+  it("clamps out-of-range cache_hit_pct, treats string is_local='false' as Cloud, and handles duplicate agent_actor_id cleanly (#2570)", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+        tenant_id: "tenant-1",
+        range: "7d",
+        generated_at: "2026-12-12T12:00:00Z",
+        kpi: {
+          total_tokens: 30_000,
+          local_tokens: 0,
+          cloud_tokens: 30_000,
+          cache_read_tokens: 15_000,
+          cache_hit_pct: 145.6,
+          compaction_count: 0,
+          total_runs: 3,
+          succeeded_runs: 3,
+          failed_runs: 0,
+          canceled_runs: 0,
+          estimated_cloud_cost_usd: 0.3,
+          local_savings_usd: 0,
+        },
+        daily: [],
+        by_agent: [
+          {
+            agent_actor_id: "actor-dup",
+            agent_display_name: "Alpha Agent",
+            total_tokens: 18_000,
+            local_tokens: 0,
+            cloud_tokens: 18_000,
+            cache_hit_pct: -12,
+            compactions: 0,
+            runs: 2,
+            failed_runs: 0,
+            avg_duration_ms: 1_200,
+            local_share_pct: 0,
+            estimated_cloud_cost_usd: 0.18,
+            local_savings_usd: 0,
+          },
+          {
+            agent_actor_id: "actor-dup",
+            agent_display_name: "Beta Agent",
+            total_tokens: 12_000,
+            local_tokens: 0,
+            cloud_tokens: 12_000,
+            cache_hit_pct: 180,
+            compactions: 0,
+            runs: 1,
+            failed_runs: 0,
+            avg_duration_ms: 900,
+            local_share_pct: 0,
+            estimated_cloud_cost_usd: 0.12,
+            local_savings_usd: 0,
+          },
+        ],
+        by_model: [
+          {
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            is_local: "false",
+            pricing_estimated: "false",
+            total_tokens: 30_000,
+            cache_hit_pct: -5,
+            runs: 3,
+            estimated_cloud_cost_usd: 0.3,
+            local_savings_usd: 0,
+          },
+        ],
+        by_failure_code: [],
+      }));
+
+      const { container } = render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <UsageTelemetryView tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const kpi = await screen.findByTestId("usage-kpi-ribbon");
+      expect(kpi).toHaveTextContent("100.0%");
+      expect(kpi).not.toHaveTextContent("145.6%");
+
+      const agentTable = screen.getByTestId("usage-by-agent-table");
+      expect(agentTable).toHaveTextContent("Alpha Agent");
+      expect(agentTable).toHaveTextContent("Beta Agent");
+      expect(agentTable).toHaveTextContent("0%");
+      expect(agentTable).toHaveTextContent("100%");
+      expect(agentTable).not.toHaveTextContent("-12%");
+      expect(agentTable).not.toHaveTextContent("180%");
+
+      const modelTable = screen.getByTestId("usage-by-model-table");
+      expect(modelTable).toHaveTextContent("Cloud");
+      expect(modelTable).not.toHaveTextContent("Local");
+      expect(
+        screen.queryByTestId("usage-model-estimated-rate-badge"),
+      ).toBeNull();
+      expect(modelTable).toHaveTextContent("0%");
+      expect(modelTable).not.toHaveTextContent("-5%");
+
+      expect(container.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });
