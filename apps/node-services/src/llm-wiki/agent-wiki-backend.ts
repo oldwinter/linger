@@ -1523,6 +1523,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
           page.definition,
           payload,
           this.#previous(page.path),
+          page.removedRefs,
           meta?.model,
           rejections,
         );
@@ -1544,6 +1545,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
     definition: PersonalWikiNodeType,
     payload: Readonly<Record<string, unknown>>,
     previous: string | undefined,
+    deletedRefs?: readonly string[],
     compilerModel?: string,
     rejections?: PageRejectionRecord[],
   ): Promise<AgentObservation> {
@@ -1556,6 +1558,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         new Date(),
         this.request.outputLanguage,
         compilerModel,
+        deletedRefs,
       );
       const file = join(this.directory, path);
       await mkdir(dirname(file), { recursive: true });
@@ -2180,14 +2183,6 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         });
       }
     }
-    const removedUrls = new Set(
-      changes.removed.map((source) => canonicalRawSourceUrl(source.sourceUrl)),
-    );
-    const requiredSourceUrlsByPage = new Map<string, string[]>();
-    for (const [page, urls] of this.existingUrls) {
-      const kept = urls.filter((url) => !removedUrls.has(url));
-      if (kept.length > 0) requiredSourceUrlsByPage.set(page, kept);
-    }
     const inspection = await inspectWikiCandidate(this.directory, {
       contentBaseline: this.baseline,
       expectedTargetPaths: [...targetSourceUrls.keys()],
@@ -2556,6 +2551,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
           task.definition,
           payload,
           previous,
+          undefined,
           meta?.model,
           rejections,
         );
