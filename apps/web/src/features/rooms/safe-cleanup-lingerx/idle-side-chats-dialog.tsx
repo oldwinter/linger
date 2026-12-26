@@ -13,9 +13,18 @@ import {
   readRoomComposerDraft,
 } from "../room-drafts";
 import { teamHubIdentityQueryOptions } from "../room-queries";
-import { roomSideChatsQueryOptions } from "../side-chat/side-chat-queries";
+import {
+  fetchRoomSideChats,
+  roomSideChatsQueryOptions,
+} from "../side-chat/side-chat-queries";
 import { useDraftRoomIds } from "../use-draft-room-ids";
-import { useRoomActivity } from "../use-room-activity";
+import {
+  groupRunningTasksByRoom,
+  indexFailedRoomsById,
+  fetchRoomActivity,
+  useRoomActivity,
+} from "../use-room-activity";
+import { captureCleanupSession } from "./cleanup-session";
 import { archiveSideChats } from "./archive-side-chats";
 import { activeStandardSideChats, isIdleSideChat } from "./idle-side-chats";
 import { cleanupMessages as m } from "./safe-cleanup.messages";
@@ -49,8 +58,67 @@ export function IdleSideChatsDialog({
     retry: false,
   });
   const archive = useMutation({
-    mutationFn: (ids: string[]) =>
-      archiveSideChats(client, queryClient, tenantId, parentId, ids),
+    mutationFn: async ({
+      ids,
+      isCurrent,
+    }: {
+      ids: string[];
+      isCurrent: () => boolean;
+    }) => {
+      if (!isCurrent()) return;
+      // The dialog closes on confirmation. Recheck server activity and local
+      // drafts, without ever expanding the selection beyond the preview.
+      const latest = await Promise.all([
+        fetchRoomSideChats(client, parentId, true),
+        fetchRoomActivity(client, tenantId),
+      ]).catch(() => undefined);
+      if (!isCurrent()) return;
+      if (!latest) {
+        showToast({ message: t(m.unavailable), tone: "danger" });
+        return;
+      }
+      const [list, current] = latest;
+      const freshProtection = {
+        activeRoomId,
+        draftRoomIds: new Set(
+          draftKeysByRoom(
+            draftStorageEntries(),
+            identity.data!.account.id,
+            tenantId,
+          ).keys(),
+        ),
+        runningRoomIds: new Set([
+          ...runningRoomIds,
+          ...(current.running_room_ids ?? []),
+          ...groupRunningTasksByRoom(current.running_tasks ?? []).keys(),
+        ]),
+        failedRoomIds: new Set([
+          ...failedRoomIds,
+          ...(current.failed_room_ids ?? []),
+          ...indexFailedRoomsById(current.failed_rooms ?? []).keys(),
+        ]),
+      };
+      const selected = new Set(ids);
+      const remaining = activeStandardSideChats(list.items, parentId)
+        .filter(
+          (item) =>
+            selected.has(item.id) &&
+            isIdleSideChat(item, freshProtection) &&
+            !hasUnsentWork(item.id),
+        )
+        .map((item) => item.id);
+      if (!remaining.length) {
+        showToast({ message: t(m.nothingIdle) });
+        return;
+      }
+      return archiveSideChats(
+        client,
+        queryClient,
+        tenantId,
+        parentId,
+        remaining,
+      );
+    },
   });
   const protection = {
     activeRoomId,
@@ -124,7 +192,11 @@ export function IdleSideChatsDialog({
               const ids = idle
                 .map((item) => item.id)
                 .filter((id) => !drafts.has(id) && !hasUnsentWork(id));
-              if (ids.length) archive.mutate(ids);
+              if (ids.length)
+                archive.mutate({
+                  ids,
+                  isCurrent: captureCleanupSession(queryClient, tenantId),
+                });
               else showToast({ message: t(m.nothingIdle) });
               onClose();
             }}
