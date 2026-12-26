@@ -690,7 +690,9 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     expect(savedAfterTakeOver.projects[0]?.tabs[0]?.tree.owned).toBe(true);
 
     // 2. Switch to Transcript -> sees Release control, clicking it reverts pane.owned=false and sends observe:true.
-    fireEvent.click(screen.getByRole("button", { name: "Transcript" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Transcript for shell-obs" }),
+    );
     const lightView = await screen.findByTestId("herdr-light-view");
     const releaseBtn = within(lightView).getByRole("button", {
       name: "Release control",

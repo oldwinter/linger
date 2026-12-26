@@ -5,7 +5,14 @@ import {
   SentIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useId, useMemo, useState } from "react";
+import {
+  type FormEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -15,6 +22,8 @@ import type {
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { uxCloseoutW9bMessages } from "@/i18n/ux-closeout-w9b.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
@@ -78,7 +87,12 @@ const EMPTY_EVENTS: readonly TeamHubRuntimePresentationEventRecord[] = [];
  * the reader expands an active run. Shows the live plan checklist and an inline
  * steering follow-up field without duplicating the status row's own controls.
  */
-export function LiveRunDetailsPanel({
+export function LiveRunDetailsPanel(props: LiveRunDetailsPanelProps) {
+  const runScopeKey = `${props.tenantId}:${props.roomId}:${props.run.id}`;
+  return <LiveRunDetailsPanelBody key={runScopeKey} {...props} />;
+}
+
+function LiveRunDetailsPanelBody({
   client,
   displayMode,
   now,
@@ -102,6 +116,7 @@ export function LiveRunDetailsPanel({
   const showCliDetails =
     resolvedDisplayMode === "expert" && layoutPolicy.showLiveRunCliDetails;
   const technicalDetailsId = useId();
+  const mountedRef = useRef(true);
   const [expandedDetailsRunId, setExpandedDetailsRunId] = useState<
     string | null
   >(null);
@@ -109,6 +124,13 @@ export function LiveRunDetailsPanel({
   const [steerPending, setSteerPending] = useState(false);
   const [steerSentFor, setSteerSentFor] = useState<string | null>(null);
   const [steerError, setSteerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!steerSentFor) return;
@@ -225,16 +247,20 @@ export function LiveRunDetailsPanel({
         files: [],
         mentions,
       });
+      if (!mountedRef.current) return;
       setSteerDraft("");
       setSteerSentFor(agent.display_name);
     } catch (cause) {
+      if (!mountedRef.current) return;
       setSteerError(
         cause instanceof Error && cause.message.trim()
           ? cause.message
           : t(m.steerFailed),
       );
     } finally {
-      setSteerPending(false);
+      if (mountedRef.current) {
+        setSteerPending(false);
+      }
     }
   }
 
@@ -335,13 +361,17 @@ export function LiveRunDetailsPanel({
                 const label = activity.panelLabel ?? activity.dockLabel;
                 if (!label) return null;
                 const tooltip = activity.fullCommand ?? label;
+                const ariaTarget = compactAriaTarget(label, 60);
+                const locateAriaLabel = ariaTarget
+                  ? t(uxCloseoutW9bMessages.locateCommandTarget, {
+                      target: ariaTarget,
+                    })
+                  : t(runtimeStatusMessages.waitingBackgroundLocateCommand);
                 return (
                   <li key={activity.activityId}>
                     {onViewActivity ? (
                       <button
-                        aria-label={t(
-                          runtimeStatusMessages.waitingBackgroundLocateCommand,
-                        )}
+                        aria-label={locateAriaLabel}
                         className={cn(
                           "inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left font-mono text-[11px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
                           waitingBackgroundElapsed.isStale
