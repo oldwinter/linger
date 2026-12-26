@@ -10,9 +10,9 @@ import (
 
 type noopTestWire struct{}
 
-func (noopTestWire) Read(context.Context) ([]byte, error)  { return nil, ErrSessionClosed }
-func (noopTestWire) Write(context.Context, []byte) error   { return ErrSessionClosed }
-func (noopTestWire) Close(int, string)                     {}
+func (noopTestWire) Read(context.Context) ([]byte, error) { return nil, ErrSessionClosed }
+func (noopTestWire) Write(context.Context, []byte) error  { return ErrSessionClosed }
+func (noopTestWire) Close(int, string)                    {}
 
 func TestTransportVPNRouteOrderingPoliciesAndAirplaneMode(t *testing.T) {
 	t.Parallel()

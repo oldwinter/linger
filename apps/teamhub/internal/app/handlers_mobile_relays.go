@@ -36,7 +36,13 @@ func (a *App) writeMobileRelayNodeList(c *gin.Context, masterEnabled bool, nodes
 	for _, node := range nodes {
 		items = append(items, a.relayNodeView(node, masterEnabled))
 	}
-	buckets := a.mobileGateway.DirectAddressBuckets()
+	includeManualHosts := !isPhoneOrRemoteVirtualNetCaller(c.Request)
+	var buckets mobilegateway.DirectAddressBuckets
+	if includeManualHosts {
+		buckets = a.mobileGateway.DirectAddressBuckets()
+	} else {
+		buckets = a.mobileGateway.AutoDirectAddressBuckets()
+	}
 	lanAddresses := buckets.LAN
 	tailscaleAddresses := buckets.Tailscale
 	vpnAddresses := buckets.VPN
@@ -48,7 +54,7 @@ func (a *App) writeMobileRelayNodeList(c *gin.Context, masterEnabled bool, nodes
 		TailscaleAddresses: &tailscaleAddresses,
 		VpnAddresses:       &vpnAddresses,
 	}
-	if !isPhoneOrRemoteVirtualNetCaller(c.Request) {
+	if includeManualHosts {
 		manualVirtualNetHosts := a.mobileGateway.ManualVirtualNetHosts()
 		resp.ManualVirtualNetHosts = &manualVirtualNetHosts
 	}

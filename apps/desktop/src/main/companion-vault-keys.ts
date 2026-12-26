@@ -1322,7 +1322,7 @@ export async function syncManualVirtualNetHostsToTeamHub(options: {
           };
         }
       } else {
-        if (remoteHosts && remoteHosts.length > 0) {
+        if (remoteHosts !== undefined) {
           return {
             ok: true,
             status: probeResponse.status,
@@ -1335,7 +1335,7 @@ export async function syncManualVirtualNetHostsToTeamHub(options: {
             ok: true,
             status: probeResponse.status,
             skippedPush: true,
-            remoteHosts: remoteHosts ?? [],
+            remoteHosts: [],
           };
         }
       }
@@ -1400,6 +1400,7 @@ export function registerCompanionVaultIpc(options: {
     | Promise<ManualVirtualNetHostsSyncResult | void>
     | ManualVirtualNetHostsSyncResult
     | void;
+  readonly onManualVirtualNetHostsWritten?: () => void;
   readonly onManualVirtualNetHostsChanged?: (
     hosts: readonly string[],
   ) => Promise<void> | void;
@@ -1528,6 +1529,9 @@ export function registerCompanionVaultIpc(options: {
     }
     if (Object.keys(nextPatch).length > 0) {
       ctx.config.update(nextPatch);
+      if (validatedManualVirtualNetHosts !== undefined) {
+        options.onManualVirtualNetHostsWritten?.();
+      }
     }
     if (
       validatedManualVirtualNetHosts !== undefined &&

@@ -245,10 +245,12 @@ function encodeSanExtension(
   const seenIp = new Set<string>();
   for (const raw of ipAddresses) {
     const ip = raw.trim().split("%", 1)[0]?.toLowerCase() ?? "";
-    if (!ip || seenIp.has(ip)) continue;
+    if (!ip) continue;
     const ipBytes = parseIpv4Bytes(ip) ?? parseIpv6Bytes(ip);
     if (!ipBytes) continue;
-    seenIp.add(ip);
+    const canonical = canonicalizeIpSan(ip);
+    if (!canonical || seenIp.has(canonical)) continue;
+    seenIp.add(canonical);
     // GeneralName iPAddress: [7] IMPLICIT OCTET STRING (tag 0x87).
     entries.push(derTag(0x87, ipBytes));
   }
@@ -406,34 +408,82 @@ function canonicalizeIpSan(ip: string): string | null {
   return groups.join(":");
 }
 
+function parseCertificateSans(cert: X509Certificate): {
+  readonly dns: ReadonlySet<string>;
+  readonly ips: ReadonlySet<string>;
+} {
+  const dns = new Set<string>();
+  const ips = new Set<string>();
+  const rawSan = cert.subjectAltName ?? "";
+  for (const part of rawSan.split(",")) {
+    const entry = part.trim();
+    if (entry.startsWith("DNS:")) {
+      const name = entry.slice(4).trim().toLowerCase().replace(/\.$/u, "");
+      if (name) dns.add(name);
+    } else if (entry.startsWith("IP Address:")) {
+      const canonical = canonicalizeIpSan(entry.slice("IP Address:".length));
+      if (canonical) ips.add(canonical);
+    }
+  }
+  return { dns, ips };
+}
+
+function normalizeExpectedSans(
+  dnsNames: readonly string[],
+  ipAddresses: readonly string[],
+): {
+  readonly dns: ReadonlySet<string>;
+  readonly ips: ReadonlySet<string>;
+} {
+  const dns = new Set<string>();
+  for (const raw of dnsNames) {
+    const name = raw.trim().toLowerCase().replace(/\.$/u, "");
+    if (!name || !isValidDnsName(name)) continue;
+    dns.add(name);
+  }
+  const ips = new Set<string>();
+  for (const raw of ipAddresses) {
+    const canonical = canonicalizeIpSan(raw);
+    if (!canonical) continue;
+    ips.add(canonical);
+  }
+  return { dns, ips };
+}
+
 export function certificateCoversSans(
   cert: X509Certificate,
   dnsNames: readonly string[],
   ipAddresses: readonly string[],
 ): boolean {
-  const existingDns = new Set<string>();
-  const existingIps = new Set<string>();
-  const rawSan = cert.subjectAltName ?? "";
-  for (const part of rawSan.split(",")) {
-    const entry = part.trim();
-    if (entry.startsWith("DNS:")) {
-      const dns = entry.slice(4).trim().toLowerCase().replace(/\.$/u, "");
-      if (dns) existingDns.add(dns);
-    } else if (entry.startsWith("IP Address:")) {
-      const canonical = canonicalizeIpSan(entry.slice("IP Address:".length));
-      if (canonical) existingIps.add(canonical);
-    }
+  const existing = parseCertificateSans(cert);
+  const expected = normalizeExpectedSans(dnsNames, ipAddresses);
+  for (const name of expected.dns) {
+    if (!existing.dns.has(name)) return false;
   }
+  for (const ip of expected.ips) {
+    if (!existing.ips.has(ip)) return false;
+  }
+  return true;
+}
 
-  for (const raw of dnsNames) {
-    const dns = raw.trim().toLowerCase().replace(/\.$/u, "");
-    if (!dns || !isValidDnsName(dns)) continue;
-    if (!existingDns.has(dns)) return false;
+export function certificateMatchesSans(
+  cert: X509Certificate,
+  dnsNames: readonly string[],
+  ipAddresses: readonly string[],
+): boolean {
+  const existing = parseCertificateSans(cert);
+  const expected = normalizeExpectedSans(dnsNames, ipAddresses);
+  if (
+    existing.dns.size !== expected.dns.size ||
+    existing.ips.size !== expected.ips.size
+  ) {
+    return false;
   }
-  for (const raw of ipAddresses) {
-    const canonical = canonicalizeIpSan(raw);
-    if (!canonical) continue;
-    if (!existingIps.has(canonical)) return false;
+  for (const name of expected.dns) {
+    if (!existing.dns.has(name)) return false;
+  }
+  for (const ip of expected.ips) {
+    if (!existing.ips.has(ip)) return false;
   }
   return true;
 }
@@ -526,7 +576,10 @@ export function ensureTlsMaterial(
   const existing = !options.forceRegenerate
     ? loadExistingTlsMaterial(certPath, keyPath, now)
     : undefined;
-  if (existing && certificateCoversSans(existing.cert, dnsNames, ipAddresses)) {
+  if (
+    existing &&
+    certificateMatchesSans(existing.cert, dnsNames, ipAddresses)
+  ) {
     return existing.material;
   }
 

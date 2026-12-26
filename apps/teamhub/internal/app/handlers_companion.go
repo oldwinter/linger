@@ -607,14 +607,15 @@ func (a *App) toCompanionRelayStatusResponseForRequest(req *http.Request, r comp
 	includeManualHosts := !isPhoneOrRemoteVirtualNetCaller(req)
 	connected := false
 	if a.mobileGateway != nil {
-		buckets := a.mobileGateway.DirectAddressBuckets()
-		lanAddrs = buckets.LAN
-		tailscaleAddrs = buckets.Tailscale
-		vpnAddrs = buckets.VPN
+		buckets := a.mobileGateway.AutoDirectAddressBuckets()
 		if includeManualHosts {
+			buckets = a.mobileGateway.DirectAddressBuckets()
 			hosts := a.mobileGateway.ManualVirtualNetHosts()
 			manualVirtualNetHosts = &hosts
 		}
+		lanAddrs = buckets.LAN
+		tailscaleAddrs = buckets.Tailscale
+		vpnAddrs = buckets.VPN
 		if r.Enabled && !r.AirGapped && r.RelayURL != "" {
 			if origin, err := companionclient.ValidatePublicRelayURL(r.RelayURL); err == nil {
 				connected = a.mobileGateway.RelayConnected(origin)

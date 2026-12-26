@@ -77,24 +77,63 @@ interface RawPairPayload {
 }
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._~-]+$/u;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const STRICT_IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/u;
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 const textEncoder = new TextEncoder();
+
+function extractRawAuthorityHost(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep <= 0) return null;
+  let rest = trimmed.slice(schemeSep + 3);
+  const endIdx = rest.search(/[/?#]/u);
+  if (endIdx !== -1) rest = rest.slice(0, endIdx);
+  const atIdx = rest.lastIndexOf("@");
+  if (atIdx !== -1) rest = rest.slice(atIdx + 1);
+  if (!rest) return null;
+  if (rest.startsWith("[")) {
+    const closeIdx = rest.indexOf("]");
+    return closeIdx > 0 ? rest.slice(0, closeIdx + 1) : null;
+  }
+  const colonIdx = rest.indexOf(":");
+  return colonIdx === -1 ? rest : rest.slice(0, colonIdx);
+}
 
 export function isTailscaleHostUrl(rawUrl: string): boolean {
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(rawUrl.trim());
   } catch {
     return false;
   }
-  const hostname = parsed.hostname.toLowerCase();
-  if (hostname.endsWith(".ts.net")) {
-    return true;
+  const rawHost = extractRawAuthorityHost(rawUrl);
+  if (!rawHost) return false;
+  const parsedHost = parsed.hostname.toLowerCase();
+
+  // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48.
+  if (parsedHost.startsWith("[") && parsedHost.endsWith("]")) {
+    const ipv6 = parsedHost.slice(1, -1);
+    return ipv6.startsWith("fd7a:115c:a1e0:");
   }
-  const parts = hostname.split(".");
+
+  // Strip at most one trailing DNS root dot before checking `.ts.net`.
+  const rawLower = rawHost.toLowerCase();
+  const hostname = rawLower.endsWith(".") ? rawLower.slice(0, -1) : rawLower;
+  if (!hostname) return false;
+
+  if (hostname.endsWith(".ts.net")) {
+    const prefix = hostname.slice(0, -".ts.net".length);
+    const labels = prefix.split(".");
+    if (labels.length < 2) return false;
+    return labels.every((label) => DNS_LABEL_RE.test(label));
+  }
+
+  // Strict RFC 6598 CGNAT IPv4 (100.64.0.0/10) without octal/leading-zero octets.
+  const parts = rawLower.split(".");
   if (parts.length !== 4) return false;
   const octets = parts.map((part) => {
-    if (!/^\d{1,3}$/u.test(part)) return -1;
+    if (!STRICT_IPV4_OCTET_RE.test(part)) return -1;
     const n = Number(part);
     return n >= 0 && n <= 255 ? n : -1;
   });

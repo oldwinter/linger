@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import {
   discoverAddresses,
   extractHostName,
+  ipv4Subnet24Cidr,
   isAllowedHostHeader,
   isIpv4InCidr,
   isLoopbackHost,
@@ -500,6 +501,11 @@ export class TailscaleMeshGateway {
   } {
     const discovered = this.#discoveredAddresses();
     const lanSet = new Set(discovered.lan);
+    const lanSlash24Set = new Set<string>();
+    for (const lanIp of discovered.lan) {
+      const slash24 = ipv4Subnet24Cidr(lanIp);
+      if (slash24) lanSlash24Set.add(slash24);
+    }
     const vpnIpsList = (discovered.vpn ?? []).filter(
       (ip) => this.#allowLanPeers || !lanSet.has(ip),
     );
@@ -522,7 +528,11 @@ export class TailscaleMeshGateway {
       if (isTailscaleIpv4(validated)) {
         ips.add(validated);
       } else if (isRfc1918Ipv4(validated) || isPrivateLanIpv6(validated)) {
-        if (this.#allowLanPeers || !lanSet.has(validated)) {
+        const manualSlash24 = ipv4Subnet24Cidr(validated);
+        const overlapsPhysicalLan =
+          lanSet.has(validated) ||
+          (manualSlash24 !== null && lanSlash24Set.has(manualSlash24));
+        if (this.#allowLanPeers || !overlapsPhysicalLan) {
           ips.add(validated);
           vpnIpSet.add(validated);
         }

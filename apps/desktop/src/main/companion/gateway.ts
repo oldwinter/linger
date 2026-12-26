@@ -31,6 +31,7 @@ import {
   discoverAddresses,
   isAllowedHostHeader,
   isLoopbackHost,
+  validateManualVirtualNetHost,
   type DiscoveredAddresses,
 } from "./network.js";
 import { extractSessionFromSetCookie, type PairingManager } from "./pairing.js";
@@ -1261,6 +1262,24 @@ export class CompanionGateway {
         return;
       }
       const addrs = this.#addresses();
+      const manualHostSet = new Set(
+        (this.#options.getManualVirtualNetHosts?.() ?? [])
+          .map((raw) => validateManualVirtualNetHost(raw))
+          .filter((host): host is string => host !== null),
+      );
+      // Never expose host-configured manual virtual LAN hostnames/IPs on the
+      // unauthenticated /companion/v1/info probe; only report auto-discovered
+      // interface addresses.
+      const publicTailscale = addrs.autoTailscale
+        ? addrs.autoTailscale
+        : addrs.tailscale.filter(
+            (addr) => !manualHostSet.has(addr.toLowerCase()),
+          );
+      const publicVpn = addrs.autoVpn
+        ? addrs.autoVpn
+        : (addrs.vpn ?? []).filter(
+            (addr) => !manualHostSet.has(addr.toLowerCase()),
+          );
       writeJson(res, 200, {
         protocol_version: 1,
         host_id: this.#options.hostId,
@@ -1271,8 +1290,8 @@ export class CompanionGateway {
         tls_fingerprint: this.tlsFingerprint(),
         addresses: {
           lan: addrs.lan,
-          tailscale: addrs.tailscale,
-          ...(addrs.vpn && addrs.vpn.length > 0 ? { vpn: addrs.vpn } : {}),
+          tailscale: publicTailscale,
+          ...(publicVpn.length > 0 ? { vpn: publicVpn } : {}),
         },
       });
       return;

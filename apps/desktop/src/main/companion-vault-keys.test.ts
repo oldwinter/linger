@@ -1393,8 +1393,10 @@ describe("DesktopIpcModule companion IPC handlers", () => {
         new DesktopIpcModule({
           defaultDisplayName: "test-host",
           companionVaultKeys: keyStore,
-          syncManualVirtualNetHosts: (hosts) => {
-            syncedSnapshots.push([...hosts]);
+          syncManualVirtualNetHosts: (hosts, req) => {
+            if (req?.mode !== "startup") {
+              syncedSnapshots.push([...hosts]);
+            }
           },
         }),
       ],
@@ -1574,8 +1576,38 @@ describe("DesktopIpcModule companion IPC handlers", () => {
     });
     expect(requests.map((r) => r.method)).toEqual(["GET"]);
 
-    // 5. Startup sync WITH pending explicit empty clear [] sends PATCH [] to clear TeamHub.
+    // 4b. Startup sync does NOT overwrite an explicit remote empty clear [] when no local change is pending.
     requests.length = 0;
+    probePayload = {
+      items: [],
+      links_off: false,
+      vpn_addresses: [],
+      manual_virtual_net_hosts: [],
+    };
+    const startupRespectRemoteClear = await syncManualVirtualNetHostsToTeamHub({
+      serverUrl: "http://127.0.0.1:8080",
+      hosts: ["10.126.126.1"],
+      mode: "startup",
+      hasPendingSync: false,
+      resolveAuthToken: () => "local-secret-token",
+      fetchImpl: fetchMock,
+    });
+    expect(startupRespectRemoteClear).toEqual({
+      ok: true,
+      status: 200,
+      skippedPush: true,
+      remoteHosts: [],
+    });
+    expect(requests.map((r) => r.method)).toEqual(["GET"]);
+
+    // 5. Startup sync WITH pending explicit empty clear [] sends PATCH [] to clear non-empty TeamHub state.
+    requests.length = 0;
+    probePayload = {
+      items: [],
+      links_off: false,
+      vpn_addresses: ["10.126.126.9"],
+      manual_virtual_net_hosts: ["10.126.126.9"],
+    };
     const startupClear = await syncManualVirtualNetHostsToTeamHub({
       serverUrl: "http://127.0.0.1:8080",
       hosts: [],
@@ -1748,6 +1780,185 @@ describe("DesktopIpcModule companion IPC handlers", () => {
         mode: "startup",
         hasPendingSync: true,
       });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("adopts remote manual hosts on startup when local config is undefined and discards stale startup adoption if user saves concurrently", async () => {
+    const tmpDir = await makeTempDir();
+    const configPath = path.join(tmpDir, "config.json");
+    const config = new ConfigStore(configPath);
+    const SERVER = "http://127.0.0.1:8080";
+    config.update({ serverUrl: SERVER }); // companion.manualVirtualNetHosts is intentionally undefined
+    const keyStore = new CompanionVaultKeyStore({
+      storageDir: path.join(tmpDir, "vault"),
+      downloadsDir: path.join(tmpDir, "downloads"),
+      safeStorage: createMockAesSafeStorage(),
+    });
+    const companionRefresh = vi.fn(async () => undefined);
+    const meshRefresh = vi.fn(async () => undefined);
+
+    ipcHandlers.clear();
+    const mainFrame = { origin: SERVER };
+    const contents = {
+      mainFrame,
+      getURL: () => SERVER,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    };
+    const validEvent = { sender: contents, senderFrame: mainFrame };
+    const bus = new EventBus();
+
+    const powerGuard = {
+      ...stubModule("PowerGuard"),
+      active: () => false,
+      alwaysOn: () => false,
+      setAlwaysOn: vi.fn(),
+    };
+    const computerDaemon = {
+      ...stubModule("ComputerDaemon"),
+      connection: () => "connected",
+      state: () => "ready",
+      running: () => 0,
+      networkActivity: { read: vi.fn(async () => null) },
+    };
+    const workspaceGrants = {
+      ...stubModule("WorkspaceGrants"),
+      list: () => [],
+      pick: async () => null,
+      revoke: vi.fn(),
+    };
+    const updater = {
+      ...stubModule("Updater"),
+      state: () => ({ kind: "idle" }),
+    };
+    const windowManager = {
+      ...stubModule("WindowManager"),
+      webContents: () => contents,
+      window: () => undefined,
+      show: vi.fn(),
+    };
+
+    let startupCall = 0;
+    let resolveSlowStartup:
+      | ((res: {
+          ok: boolean;
+          status: number;
+          skippedPush?: boolean;
+          remoteHosts?: string[];
+        }) => void)
+      | undefined;
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        stubModule("Enrollment"),
+        powerGuard,
+        computerDaemon,
+        stubModule("Diagnostics"),
+        workspaceGrants,
+        updater,
+        new LanguageModule({ systemLanguages: () => ["en"] }),
+        windowManager,
+        new DesktopIpcModule({
+          defaultDisplayName: "test-host",
+          companionVaultKeys: keyStore,
+          mobileCompanion: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            show: vi.fn(),
+            refreshManualVirtualNetHosts: companionRefresh,
+          },
+          tailscaleMesh: {
+            state: () => ({}) as never,
+            runCommand: async () => ({}) as never,
+            refreshManualVirtualNetHosts: meshRefresh,
+          },
+          syncManualVirtualNetHosts: async (hosts, req) => {
+            if (req?.mode === "startup" && !req.hasPendingSync) {
+              startupCall += 1;
+              if (startupCall === 1) {
+                // First startup pass: local saved === undefined, adopt external browser host.
+                return {
+                  ok: true,
+                  status: 200,
+                  skippedPush: true,
+                  remoteHosts: ["easytier.home.arpa"],
+                };
+              }
+              if (startupCall === 2) {
+                // Second pass: external browser cleared remote hosts to [].
+                return {
+                  ok: true,
+                  status: 200,
+                  skippedPush: true,
+                  remoteHosts: [],
+                };
+              }
+              // Third pass: slow startup GET races with concurrent local IPC save.
+              return await new Promise((resolve) => {
+                resolveSlowStartup = resolve;
+              });
+            }
+            return { ok: true, status: 200, remoteHosts: [...hosts] };
+          },
+        }),
+      ],
+      {
+        config,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus,
+      },
+    );
+
+    await host.start();
+    try {
+      // 1. Even when saved === undefined, startup GET adopts remote hosts configured in browser.
+      await vi.waitFor(() => {
+        expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+          "easytier.home.arpa",
+        ]);
+      });
+      expect(companionRefresh).toHaveBeenCalledTimes(1);
+      expect(meshRefresh).toHaveBeenCalledTimes(1);
+
+      // 2. When another browser clears remote hosts to [], startup adopts [] cleanly.
+      bus.emit("local-server.changed");
+      await vi.waitFor(() => {
+        expect(config.get().companion?.manualVirtualNetHosts).toEqual([]);
+      });
+      expect(companionRefresh).toHaveBeenCalledTimes(2);
+      expect(meshRefresh).toHaveBeenCalledTimes(2);
+
+      // 3. Concurrent race: slow startup GET starts, user saves ["10.126.126.5"] via IPC
+      // (and explicit PATCH even finishes & clears pendingSync), then stale GET resolves ->
+      // stale remote ["stale.easytier.local"] MUST NOT overwrite user's saved list!
+      bus.emit("local-server.changed");
+      await vi.waitFor(() => {
+        expect(resolveSlowStartup).toBeDefined();
+      });
+      const invoke = async <T>(channel: string, ...args: unknown[]) =>
+        (await ipcHandlers.get(channel)!(validEvent, ...args)) as T;
+      await invoke(IPC.companionUpdateSettings, {
+        manualVirtualNetHosts: ["10.126.126.5"],
+      });
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.5",
+      ]);
+
+      resolveSlowStartup?.({
+        ok: true,
+        status: 200,
+        skippedPush: true,
+        remoteHosts: ["stale.easytier.local"],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(config.get().companion?.manualVirtualNetHosts).toEqual([
+        "10.126.126.5",
+      ]);
+      expect(companionRefresh).toHaveBeenCalledTimes(3);
+      expect(meshRefresh).toHaveBeenCalledTimes(3);
     } finally {
       await host.stop("quit");
     }

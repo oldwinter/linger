@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
@@ -208,42 +209,148 @@ func TestUpdateMobileRelaysManualVirtualNetHostsSecurityAndValidation(t *testing
 		}
 	})
 
-	// 7. GET /v0/mobile/relays and Companion status omit manual_virtual_net_hosts for PhoneSession and remote callers.
+	// 7. GET /v0/mobile/relays and Companion status omit manual_virtual_net_hosts AND strip host-configured
+	// manual entries from vpn_addresses / tailscale_addresses for PhoneSession and remote callers.
 	t.Run("redacts_manual_virtual_net_hosts_on_phone_and_remote_reads", func(t *testing.T) {
-		// Local host GET still sees manual_virtual_net_hosts.
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		gwKey, err := mobilegateway.NewStaticKey(secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := mobilegateway.New(mobilegateway.Config{
+			Key:          gwKey,
+			ComputerName: "StudioMac",
+			LANAddress:   ":0",
+			InterfaceAddrsFunc: func() []mobilegateway.InterfaceAddrEntry {
+				return []mobilegateway.InterfaceAddrEntry{
+					{Name: "en0", Address: "192.168.1.42", PrefixBits: 24},
+					{Name: "et_0", Address: "10.126.126.2", PrefixBits: 24},
+					{Name: "utun4", Address: "100.88.1.2", PrefixBits: 32},
+				}
+			},
+		}, http.NotFoundHandler(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		runCtx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			gw.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-runDone
+		})
+		for range 100 {
+			if len(gw.AutoDirectAddressBuckets().VPN) > 0 {
+				break
+			}
+			// Yield briefly until serveLAN binds the ephemeral port.
+			select {
+			case <-runDone:
+				t.Fatal("gateway exited before binding LAN port")
+			default:
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(gw.AutoDirectAddressBuckets().VPN) == 0 {
+			t.Fatal("gateway did not bind ephemeral LAN port in time")
+		}
+		redactApp := &App{
+			mobileRelays:  &testMobileRelayStore{enabled: true},
+			mobileGateway: gw,
+		}
+		if _, err := redactApp.mobileGateway.SetManualVirtualNetHosts([]string{
+			"10.126.126.9",
+			"easytier.home.arpa",
+			"mac-mini.tail123.ts.net",
+		}); err != nil {
+			t.Fatalf("SetManualVirtualNetHosts: %v", err)
+		}
+
+		// Local host GET still sees manual_virtual_net_hosts and merged vpn_addresses.
 		lc, lrec := loopbackRelayGinContext(http.MethodGet, "/v0/mobile/relays", "")
-		a.listMobileRelayNodes(lc)
+		redactApp.listMobileRelayNodes(lc)
 		if lrec.Code != http.StatusOK || !strings.Contains(lrec.Body.String(), `"manual_virtual_net_hosts"`) {
 			t.Fatalf("local GET = %d %s, want manual_virtual_net_hosts present", lrec.Code, lrec.Body.String())
 		}
+		var localList httpapi.MobileRelayNodeList
+		if err := json.Unmarshal(lrec.Body.Bytes(), &localList); err != nil {
+			t.Fatal(err)
+		}
+		if localList.VpnAddresses == nil || !slices.Contains(*localList.VpnAddresses, "easytier.home.arpa") || !slices.Contains(*localList.VpnAddresses, "10.126.126.2") {
+			t.Fatalf("local GET VpnAddresses = %v, want manual + auto VPN", localList.VpnAddresses)
+		}
 
-		// Paired Phone session GET must NOT leak manual_virtual_net_hosts.
+		// Paired Phone session GET must NOT leak manual_virtual_net_hosts OR any manual host string anywhere in response.
 		pc, prec := loopbackRelayGinContext(http.MethodGet, "/v0/mobile/relays", "")
 		pc.Request = pc.Request.WithContext(mobilegateway.WithPhoneSession(pc.Request.Context(), []byte("phone_digest")))
-		a.listMobileRelayNodes(pc)
+		redactApp.listMobileRelayNodes(pc)
 		if prec.Code != http.StatusOK {
 			t.Fatalf("phone GET = %d %s", prec.Code, prec.Body.String())
 		}
-		if strings.Contains(prec.Body.String(), `"manual_virtual_net_hosts"`) {
-			t.Fatalf("phone GET unexpectedly leaked manual_virtual_net_hosts: %s", prec.Body.String())
+		phoneBody := prec.Body.String()
+		for _, secretHost := range []string{`"manual_virtual_net_hosts"`, "10.126.126.9", "easytier.home.arpa", "mac-mini.tail123.ts.net"} {
+			if strings.Contains(phoneBody, secretHost) {
+				t.Fatalf("phone GET unexpectedly leaked %s: %s", secretHost, phoneBody)
+			}
+		}
+		var phoneList httpapi.MobileRelayNodeList
+		if err := json.Unmarshal(prec.Body.Bytes(), &phoneList); err != nil {
+			t.Fatal(err)
+		}
+		if phoneList.VpnAddresses == nil || !slices.Equal(*phoneList.VpnAddresses, []string{"10.126.126.2"}) {
+			t.Fatalf("phone GET VpnAddresses = %v, want only auto-discovered [10.126.126.2]", phoneList.VpnAddresses)
+		}
+		if phoneList.TailscaleAddresses == nil || !slices.Equal(*phoneList.TailscaleAddresses, []string{"100.88.1.2"}) {
+			t.Fatalf("phone GET TailscaleAddresses = %v, want only auto-discovered [100.88.1.2]", phoneList.TailscaleAddresses)
 		}
 
-		// Companion status response for PhoneSession / remote request must NOT leak manual_virtual_net_hosts.
-		phoneRelayResp := a.toCompanionRelayStatusResponseForRequest(pc.Request, companionclient.RelayStatusView{Enabled: true})
+		// Companion status response for PhoneSession must NOT leak manual_virtual_net_hosts or manual hosts in vpn_addresses.
+		phoneRelayResp := redactApp.toCompanionRelayStatusResponseForRequest(pc.Request, companionclient.RelayStatusView{Enabled: true})
 		if phoneRelayResp.ManualVirtualNetHosts != nil {
 			t.Fatalf("phone CompanionRelayStatusResponse leaked ManualVirtualNetHosts = %v", phoneRelayResp.ManualVirtualNetHosts)
 		}
+		phoneCompanionJSON, err := json.Marshal(phoneRelayResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secretHost := range []string{`"manual_virtual_net_hosts"`, "10.126.126.9", "easytier.home.arpa", "mac-mini.tail123.ts.net"} {
+			if strings.Contains(string(phoneCompanionJSON), secretHost) {
+				t.Fatalf("phone CompanionRelayStatusResponse unexpectedly leaked %s: %s", secretHost, string(phoneCompanionJSON))
+			}
+		}
+		if phoneRelayResp.VpnAddresses == nil || !slices.Equal(*phoneRelayResp.VpnAddresses, []string{"10.126.126.2"}) {
+			t.Fatalf("phone CompanionRelayStatusResponse.VpnAddresses = %v, want [10.126.126.2]", phoneRelayResp.VpnAddresses)
+		}
 
-		// Non-loopback remote GET must NOT leak manual_virtual_net_hosts.
+		// Non-loopback remote GET must NOT leak manual_virtual_net_hosts or manual hosts in vpn_addresses.
 		rc, rrec := companionGinContext(http.MethodGet, "/v0/mobile/relays", "")
 		rc.Request.RemoteAddr = "192.168.1.99:5555"
 		rc.Request.Host = "192.168.1.42:8080"
-		a.listMobileRelayNodes(rc)
+		redactApp.listMobileRelayNodes(rc)
 		if rrec.Code != http.StatusOK {
 			t.Fatalf("remote GET = %d %s", rrec.Code, rrec.Body.String())
 		}
-		if strings.Contains(rrec.Body.String(), `"manual_virtual_net_hosts"`) {
-			t.Fatalf("remote GET unexpectedly leaked manual_virtual_net_hosts: %s", rrec.Body.String())
+		remoteBody := rrec.Body.String()
+		for _, secretHost := range []string{`"manual_virtual_net_hosts"`, "10.126.126.9", "easytier.home.arpa", "mac-mini.tail123.ts.net"} {
+			if strings.Contains(remoteBody, secretHost) {
+				t.Fatalf("remote GET unexpectedly leaked %s: %s", secretHost, remoteBody)
+			}
+		}
+		var remoteList httpapi.MobileRelayNodeList
+		if err := json.Unmarshal(rrec.Body.Bytes(), &remoteList); err != nil {
+			t.Fatal(err)
+		}
+		if remoteList.VpnAddresses == nil || !slices.Equal(*remoteList.VpnAddresses, []string{"10.126.126.2"}) {
+			t.Fatalf("remote GET VpnAddresses = %v, want [10.126.126.2]", remoteList.VpnAddresses)
+		}
+
+		// PhoneSession PATCH still returns 403 RELAY_PRIVATE_FROM_PHONE.
+		pp, pprec := loopbackRelayGinContext(http.MethodPatch, "/v0/mobile/relays", `{"manual_virtual_net_hosts":["10.126.126.55"]}`)
+		pp.Request = pp.Request.WithContext(mobilegateway.WithPhoneSession(pp.Request.Context(), []byte("phone_digest")))
+		redactApp.updateMobileRelays(pp)
+		if pprec.Code != http.StatusForbidden || !strings.Contains(pprec.Body.String(), "RELAY_PRIVATE_FROM_PHONE") {
+			t.Fatalf("phone PATCH = %d %s, want 403 RELAY_PRIVATE_FROM_PHONE", pprec.Code, pprec.Body.String())
 		}
 	})
 

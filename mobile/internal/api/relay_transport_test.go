@@ -18,6 +18,23 @@ import (
 )
 
 func startInlineNoiseServer(t *testing.T, hostKey relaytransport.KeyPair, handler http.Handler) *httptest.Server {
+	return startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_api_1",
+			Name:    "API Test Host",
+			LAN:     []string{},
+			Relays:  []relaytransport.RelayEndpoint{},
+		}
+	}, handler)
+}
+
+func startInlineNoiseServerWithWelcome(
+	t *testing.T,
+	hostKey relaytransport.KeyPair,
+	welcomeFn func() relaytransport.WelcomePayload,
+	handler http.Handler,
+) *httptest.Server {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
@@ -58,13 +75,7 @@ func startInlineNoiseServer(t *testing.T, hostKey relaytransport.KeyPair, handle
 		if err != nil {
 			return
 		}
-		welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{
-			Type:    "welcome",
-			PhoneID: "phone_api_1",
-			Name:    "API Test Host",
-			LAN:     []string{},
-			Relays:  []relaytransport.RelayEndpoint{},
-		})
+		welcomeBytes, _ := json.Marshal(welcomeFn())
 		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
 		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
 			return
@@ -297,5 +308,116 @@ func TestClientProbeAndSelectEndpointHonorsVPNPreference(t *testing.T) {
 	}
 	if !vpnCalled || lanCalled || res.Target.Via != "vpn" || client.ActiveRouteTier() != relaytransport.RouteVPN {
 		t.Fatalf("vpn preference mismatch: vpnCalled=%v lanCalled=%v target=%+v tier=%q", vpnCalled, lanCalled, res.Target, client.ActiveRouteTier())
+	}
+}
+
+func TestClientDynamicWelcomeUpdatesVPNEndpointsAndProbe(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vpnHit := make(chan struct{}, 4)
+	vpnNoiseSrv := startInlineNoiseServer(t, hostKey, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case vpnHit <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	vpnWSURL := "ws" + vpnNoiseSrv.URL[len("http"):]
+
+	var (
+		welcomeMu  sync.Mutex
+		welcomeVPN = []string{vpnWSURL}
+	)
+	relayNoiseSrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		welcomeMu.Lock()
+		vpnCopy := append([]string{}, welcomeVPN...)
+		welcomeMu.Unlock()
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_dyn_vpn",
+			Name:    "Dynamic VPN Host",
+			LAN:     []string{},
+			VPN:     vpnCopy,
+			Relays:  []relaytransport.RelayEndpoint{},
+		}
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	relayWSURL := "ws" + relayNoiseSrv.URL[len("http"):]
+
+	// Construct client with a LAN BaseURL + RelayURL, and NO initial VPNNoiseURLs.
+	client, err := NewClient(ClientConfig{
+		BaseURL:         "http://127.0.0.1:1",
+		RelayURL:        relayWSURL,
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteVPN,
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok",
+		AllowPlainHTTP:  true,
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Before welcome advertises VPN, RouteVPN probe fails because no VPN endpoints exist.
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err == nil {
+		t.Fatal("expected ProbeAndSelectEndpoint(vpn) to fail before welcome advertises VPN endpoints")
+	}
+
+	// Connect once over auto (falls back to Relay) and receive dynamic welcome with VPN endpoint.
+	client.SetPreferredRoute(relaytransport.RouteAuto)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(auto): %v", err)
+	}
+	if got := client.VPNEndpoints(); len(got) != 1 || got[0] != vpnWSURL {
+		t.Fatalf("client.VPNEndpoints() after welcome = %v, want [%s]", got, vpnWSURL)
+	}
+
+	// Switch to virtual_lan_only and vpn preferences: ProbeAndSelectEndpoint must now hit the dynamically advertised VPN Noise endpoint.
+	for _, pref := range []string{relaytransport.RouteVirtualLANOnly, relaytransport.RouteVPN} {
+		client.SetPreferredRoute(pref)
+		res, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond)
+		if err != nil {
+			t.Fatalf("ProbeAndSelectEndpoint(%s) after dynamic welcome failed: %v", pref, err)
+		}
+		if res.Target.URL != vpnWSURL || client.ActiveEndpoint() != vpnWSURL {
+			t.Fatalf("pref=%s target=%q active=%q, want %q", pref, res.Target.URL, client.ActiveEndpoint(), vpnWSURL)
+		}
+	}
+
+	// Dynamic welcome with explicit empty VPN slice [] clears Client.vpnURLs so stale endpoints are not probed.
+	welcomeMu.Lock()
+	welcomeVPN = []string{}
+	welcomeMu.Unlock()
+	client.SetPreferredRoute(relaytransport.RouteRelay)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(relay) for clear welcome: %v", err)
+	}
+	if got := client.VPNEndpoints(); len(got) != 0 {
+		t.Fatalf("client.VPNEndpoints() after explicit empty welcome = %v, want empty", got)
+	}
+	client.SetPreferredRoute(relaytransport.RouteVPN)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err == nil {
+		t.Fatal("expected ProbeAndSelectEndpoint(vpn) to fail after welcome cleared VPN endpoints")
+	}
+
+	// Concurrency-safe SetVPNEndpoints restores VPN probe capability immediately.
+	client.SetVPNEndpoints([]string{vpnWSURL})
+	res, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ProbeAndSelectEndpoint(vpn) after SetVPNEndpoints: %v", err)
+	}
+	if res.Target.URL != vpnWSURL {
+		t.Fatalf("target=%q after SetVPNEndpoints, want %q", res.Target.URL, vpnWSURL)
 	}
 }

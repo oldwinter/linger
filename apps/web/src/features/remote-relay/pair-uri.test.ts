@@ -104,10 +104,22 @@ describe("parsePairUri", () => {
   it("classifies Tailscale CGNAT and .ts.net endpoints accurately", () => {
     expect(isTailscaleHostUrl("ws://100.64.0.1:7787")).toBe(true);
     expect(isTailscaleHostUrl("ws://100.127.255.254:7787")).toBe(true);
+    expect(isTailscaleHostUrl("ws://[fd7a:115c:a1e0::1]:7787")).toBe(true);
     expect(isTailscaleHostUrl("wss://studio.tailnet.ts.net")).toBe(true);
+    expect(isTailscaleHostUrl("wss://mac.tail123.ts.net.")).toBe(true);
+    expect(isTailscaleHostUrl("wss://evil.ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://.ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://a..ts.net")).toBe(false);
+    expect(isTailscaleHostUrl("wss://mac.tail123.ts.net..")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.064.0.1:7787")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.0100.0.1:7787")).toBe(false);
+    expect(isTailscaleHostUrl("ws://100.64.00.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://100.63.0.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://100.128.0.1:7787")).toBe(false);
     expect(isTailscaleHostUrl("ws://192.168.1.20:7787")).toBe(false);
+    expect(
+      isTailscaleHostUrl("ws://192.168.1.20:7787/mac.tail123.ts.net"),
+    ).toBe(false);
   });
 
   it("rejects malformed, unsafe, or incomplete pairing URIs with structured codes", () => {

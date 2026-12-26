@@ -23,13 +23,17 @@ export interface DirectAddressClassification {
 export interface DiscoveredAddresses {
   readonly lan: readonly string[];
   readonly tailscale: readonly string[];
+  readonly autoTailscale?: readonly string[];
   readonly vpn?: readonly string[];
+  readonly autoVpn?: readonly string[];
   readonly vpnCidrs?: readonly string[];
   readonly allIps: readonly string[];
 }
 
 export interface DiscoveredAddressesResult extends DiscoveredAddresses {
+  readonly autoTailscale: readonly string[];
   readonly vpn: readonly string[];
+  readonly autoVpn: readonly string[];
   readonly vpnCidrs: readonly string[];
 }
 
@@ -495,6 +499,16 @@ export function isRfc1918Ipv4(ip: string): boolean {
   );
 }
 
+// Returns the containing `/24` network CIDR (e.g. `10.126.126.0/24`) for a
+// canonical IPv4 address, or null if invalid.
+export function ipv4Subnet24Cidr(ip: string): string | null {
+  const trimmed = ip.trim();
+  if (!net.isIPv4(trimmed)) return null;
+  const parts = trimmed.split(".");
+  if (parts.length !== 4) return null;
+  return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+}
+
 // Private LAN IPv6 Unique Local Addresses (`fc00::/7`), excluding Tailscale's
 // `fd7a:115c:a1e0::/48` overlay prefix which is matched by `isTailscaleIpv6`.
 export function isPrivateLanIpv6(ip: string): boolean {
@@ -575,13 +589,29 @@ export function discoverAddresses(
   }
 
   const classified = classifyInterfaceEntries(ipv4Entries);
+  const lanSlash24Set = new Set<string>();
+  for (const lanIp of classified.lan) {
+    const slash24 = ipv4Subnet24Cidr(lanIp);
+    if (slash24) lanSlash24Set.add(slash24);
+  }
   const acceptedVpnSet = new Set(classified.vpn);
   const vpnCidrSet = new Set<string>();
   for (const entry of ipv4Entries) {
-    const { bucket, canonicalIp } = classifyInterfaceEntry(entry);
+    const { bucket, isMesh, canonicalIp } = classifyInterfaceEntry(entry);
     if (bucket === "vpn" && acceptedVpnSet.has(canonicalIp)) {
       const bits =
         entry.prefixBits >= 1 && entry.prefixBits <= 32 ? entry.prefixBits : 32;
+      // Dedicated mesh adapters (EasyTier, ZeroTier, NetBird, Nebula) on
+      // macOS/Windows frequently assign a host `/32` address on a shared `/24`
+      // virtual overlay. Safely widen `/32` to its `/24` ONLY when that `/24`
+      // does not overlap any physical LAN `/24` (preventing allowLan=false bypass).
+      if (isMesh && bits === 32 && isRfc1918Ipv4(canonicalIp)) {
+        const slash24 = ipv4Subnet24Cidr(canonicalIp);
+        if (slash24 && !lanSlash24Set.has(slash24)) {
+          vpnCidrSet.add(slash24);
+          continue;
+        }
+      }
       vpnCidrSet.add(`${canonicalIp}/${bits}`);
     }
   }
@@ -610,7 +640,9 @@ export function discoverAddresses(
   return {
     lan: merged.lan,
     tailscale: merged.tailscale,
+    autoTailscale,
     vpn: merged.vpn,
+    autoVpn: classified.vpn,
     vpnCidrs,
     allIps,
   };

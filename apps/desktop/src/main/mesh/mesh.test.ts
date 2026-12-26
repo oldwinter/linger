@@ -16,6 +16,7 @@ import {
   localIdentityKeyFile,
 } from "@linger/local-installation/instance";
 
+import { discoverAddresses } from "../companion/network.js";
 import { ConfigStore } from "../config.js";
 import { EventBus, LOCAL_INSTANCE, type ModuleContext } from "../modules.js";
 import {
@@ -2284,6 +2285,72 @@ describe("TailscaleMeshModule Hub-and-Spoke lifecycle", () => {
     expect(
       (await requestAsPeer(port2, "100.64.10.2", `100.64.10.1:${port2}`))
         .status,
+    ).toBe(200);
+
+    // Case 3: Real discoverAddresses() with /32 EasyTier mesh interface (et_0 10.126.126.5/32)
+    // safely allows EasyTier /24 sibling peer 10.126.126.9 while STILL rejecting physical LAN
+    // peer 192.168.1.50 (403) and blocking any manual IP inside the physical LAN /24!
+    const gwSlash32Mesh = new TailscaleMeshGateway({
+      bindHost: "127.0.0.1",
+      port: 0,
+      hostName: () => "Studio Hub",
+      hostname: "studio-hub",
+      getUpstreamOrigin: () => upstreamOrigin,
+      getAddresses: () =>
+        discoverAddresses({
+          en0: [
+            {
+              address: "192.168.1.42",
+              netmask: "255.255.255.0",
+              family: "IPv4",
+              mac: "00:11:22:33:44:55",
+              internal: false,
+              cidr: "192.168.1.42/24",
+            },
+          ],
+          et_0: [
+            {
+              address: "10.126.126.5",
+              netmask: "255.255.255.255",
+              family: "IPv4",
+              mac: "00:11:22:33:44:56",
+              internal: false,
+              cidr: "10.126.126.5/32",
+            },
+          ],
+        }),
+      getManualVirtualNetHosts: () => ["192.168.1.50", "10.200.0.9"],
+      invites: new MeshInviteManager(),
+      mintSession: async () => "cookie",
+      allowLoopbackPeers: false,
+      allowLanPeers: false,
+      allowVpnPeers: true,
+      getPeerAddress: (req) => String(req.headers["x-test-peer"] ?? ""),
+    });
+    const port3 = await gwSlash32Mesh.start();
+    cleanups.push(() => gwSlash32Mesh.stop());
+
+    // EasyTier /24 peer 10.126.126.9 is allowed via safe /32 -> /24 expansion.
+    expect(
+      (await requestAsPeer(port3, "10.126.126.9", `10.126.126.5:${port3}`))
+        .status,
+    ).toBe(200);
+    // Physical LAN peer 192.168.1.50 MUST still return 403 even if listed manually!
+    const lanBypassAttempt = await requestAsPeer(
+      port3,
+      "192.168.1.50",
+      `10.126.126.5:${port3}`,
+    );
+    expect(lanBypassAttempt.status).toBe(403);
+    expect(lanBypassAttempt.body.error).toBe("MESH_PEER_FORBIDDEN");
+    // Unrelated RFC1918 peer outside EasyTier /24 still returns 403.
+    expect(
+      (await requestAsPeer(port3, "10.126.127.9", `10.126.126.5:${port3}`))
+        .status,
+    ).toBe(403);
+    // Non-overlapping manual RFC1918 IP 10.200.0.9 keeps exact minimal allow.
+    expect(
+      (await requestAsPeer(port3, "10.200.0.9", `10.200.0.9:${port3}`)).status,
     ).toBe(200);
   });
 

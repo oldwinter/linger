@@ -1278,6 +1278,26 @@ describe("MobileCompanionModule", () => {
           ["10.126.126.9"],
         ),
       ).toBe(true);
+
+      // Removing manual virtual LAN hosts MUST re-sign (preserving SPKI fingerprint)
+      // and revoke deleted hosts from the live certificate SANs.
+      host.ctx.config.update({
+        companion: {
+          manualVirtualNetHosts: [],
+        },
+      });
+      await module.refreshManualVirtualNetHosts();
+
+      expect(capturedOptions.length).toBe(3);
+      const clearedOpts = capturedOptions[2]!;
+      expect(clearedOpts.getManualVirtualNetHosts?.()).toEqual([]);
+      expect(clearedOpts.tlsMaterial!.fingerprint).toBe(initialFingerprint);
+      expect(clearedOpts.tlsMaterial!.certPem).not.toBe(
+        refreshedOpts.tlsMaterial!.certPem,
+      );
+      const clearedCert = new X509Certificate(clearedOpts.tlsMaterial!.certPem);
+      expect(clearedCert.subjectAltName).not.toContain("studio.easytier.local");
+      expect(clearedCert.subjectAltName).not.toContain("10.126.126.9");
     } finally {
       await host.stop("quit");
     }

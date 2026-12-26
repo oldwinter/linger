@@ -434,4 +434,27 @@ describe("virtual LAN 4-bucket shared golden vectors (Go/TS parity)", () => {
     expect(isIpv4InCidr("192.168.1.50", "10.126.126.2/24")).toBe(false);
     expect(isIpv4InCidr("10.126.126.9", "10.126.126.2/0")).toBe(false);
   });
+
+  it("safely widens /32 mesh virtual LAN adapters to /24 unless overlapping a physical LAN /24", () => {
+    const safeMesh = discoverAddresses(
+      {
+        en0: [ifaceWithPrefix("192.168.1.42", 24)],
+        et_0: [ifaceWithPrefix("10.126.126.5", 32)],
+      },
+      { manualVirtualNetHosts: ["easytier.home.arpa"] },
+    );
+    expect(safeMesh.lan).toEqual(["192.168.1.42"]);
+    expect(safeMesh.autoVpn).toEqual(["10.126.126.5"]);
+    expect(safeMesh.vpn).toEqual(["easytier.home.arpa", "10.126.126.5"]);
+    expect(safeMesh.vpnCidrs).toEqual(["10.126.126.0/24"]);
+
+    // When a /32 mesh adapter shares the physical LAN /24, NEVER widen it to /24.
+    const overlappingMesh = discoverAddresses({
+      en0: [ifaceWithPrefix("192.168.1.42", 24)],
+      et_0: [ifaceWithPrefix("192.168.1.50", 32)],
+    });
+    expect(overlappingMesh.lan).toEqual(["192.168.1.42"]);
+    expect(overlappingMesh.vpn).toEqual(["192.168.1.50"]);
+    expect(overlappingMesh.vpnCidrs).toEqual(["192.168.1.50/32"]);
+  });
 });

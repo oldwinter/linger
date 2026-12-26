@@ -1534,6 +1534,9 @@ export class DesktopIpcModule implements Module {
       ]);
     };
 
+    let manualVirtualNetHostsEpoch = 0;
+    let startupSyncRunId = 0;
+
     registerCompanionVaultIpc({
       handle: handleMainFrame,
       ctx,
@@ -1550,6 +1553,9 @@ export class DesktopIpcModule implements Module {
       ...(this.#syncManualVirtualNetHosts
         ? { syncManualVirtualNetHosts: this.#syncManualVirtualNetHosts }
         : {}),
+      onManualVirtualNetHostsWritten: () => {
+        manualVirtualNetHostsEpoch += 1;
+      },
       onManualVirtualNetHostsChanged: () => refreshVirtualNetModules(),
     });
 
@@ -1559,10 +1565,12 @@ export class DesktopIpcModule implements Module {
       const syncSavedManualHosts = (): void => {
         const companionCfg = ctx.config.get().companion;
         const saved = companionCfg?.manualVirtualNetHosts;
+        const hadSaved = saved !== undefined;
         const hasPendingSync =
           companionCfg?.manualVirtualNetHostsPendingSync === true;
-        if (saved === undefined && !hasPendingSync) return;
         const hostsToSync = saved ?? [];
+        const startEpoch = manualVirtualNetHostsEpoch;
+        const runId = ++startupSyncRunId;
         void Promise.resolve(
           this.#syncManualVirtualNetHosts?.(hostsToSync, {
             mode: "startup",
@@ -1571,26 +1579,47 @@ export class DesktopIpcModule implements Module {
         )
           .then(async (result) => {
             if (!result || !result.ok) return;
+            // Discard stale startup responses if a newer startup pass started
+            // or the user saved manual hosts locally while GET/PATCH was in flight.
+            if (
+              runId !== startupSyncRunId ||
+              manualVirtualNetHostsEpoch !== startEpoch
+            ) {
+              return;
+            }
             const latestCompanion = ctx.config.get().companion;
-            const latestSaved = latestCompanion?.manualVirtualNetHosts ?? [];
-            if (hasPendingSync && sameHosts(latestSaved, hostsToSync)) {
-              ctx.config.update({
-                companion: {
-                  ...latestCompanion,
-                  manualVirtualNetHosts: [...latestSaved],
-                  manualVirtualNetHostsPendingSync: undefined,
-                },
-              });
+            const latestSaved = latestCompanion?.manualVirtualNetHosts;
+            const latestPending =
+              latestCompanion?.manualVirtualNetHostsPendingSync === true;
+            if (hasPendingSync) {
+              if (latestPending && sameHosts(latestSaved ?? [], hostsToSync)) {
+                ctx.config.update({
+                  companion: {
+                    ...latestCompanion,
+                    manualVirtualNetHosts: [...hostsToSync],
+                    manualVirtualNetHostsPendingSync: undefined,
+                  },
+                });
+              }
+              return;
             }
             if (
-              !hasPendingSync &&
+              !latestPending &&
               result.skippedPush &&
-              Array.isArray(result.remoteHosts)
+              Array.isArray(result.remoteHosts) &&
+              (hadSaved
+                ? sameHosts(latestSaved ?? [], hostsToSync)
+                : latestSaved === undefined)
             ) {
               const validated = validateManualVirtualNetHosts(
                 result.remoteHosts,
               );
-              if (validated.ok && !sameHosts(latestSaved, validated.hosts)) {
+              if (
+                validated.ok &&
+                (latestSaved === undefined
+                  ? validated.hosts.length > 0
+                  : !sameHosts(latestSaved, validated.hosts))
+              ) {
                 ctx.config.update({
                   companion: {
                     ...latestCompanion,

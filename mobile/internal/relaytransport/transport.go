@@ -497,6 +497,17 @@ func (t *Transport) SetVPNEndpoints(vpn []string) {
 	t.mu.Unlock()
 }
 
+// VPNEndpoints returns a defensive copy of the current virtual LAN candidate
+// endpoints (including dynamic updates advertised by host welcome payloads).
+func (t *Transport) VPNEndpoints() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if len(t.vpnEndpoints) == 0 {
+		return nil
+	}
+	return append([]string(nil), t.vpnEndpoints...)
+}
+
 // Candidates returns the ordered list of endpoints to try given the current
 // PreferredRoute. In airplane mode or with zero configured endpoints it returns
 // an empty non-nil slice without panicking.

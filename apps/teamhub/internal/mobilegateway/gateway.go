@@ -444,6 +444,42 @@ func (g *Gateway) SetManualVirtualNetHosts(rawHosts []string) ([]string, error) 
 	return validated, nil
 }
 
+func (g *Gateway) autoDirectAddressBuckets(
+	port int,
+	urls []string,
+	ifaceFn func() []InterfaceAddrEntry,
+) DirectAddressBuckets {
+	if port != 0 {
+		var entries []InterfaceAddrEntry
+		if ifaceFn != nil {
+			entries = ifaceFn()
+		} else {
+			entries = collectOSInterfaceEntries()
+		}
+		return ClassifyInterfaceEntries(entries)
+	}
+	lan, tailscale := classifyDirectAddresses(urls)
+	return DirectAddressBuckets{
+		LAN:       lan,
+		Tailscale: tailscale,
+		VPN:       []string{},
+		Excluded:  []string{},
+	}
+}
+
+// AutoDirectAddressBuckets lists active lan, tailscale, vpn, and excluded host
+// addresses discovered from OS interfaces only, excluding host-configured
+// manual virtual LAN addresses.
+func (g *Gateway) AutoDirectAddressBuckets() DirectAddressBuckets {
+	g.mu.Lock()
+	port := g.lanPort
+	urls := append([]string{}, g.lanURLs...)
+	ifaceFn := g.interfaceAddrsFn
+	g.mu.Unlock()
+
+	return g.autoDirectAddressBuckets(port, urls, ifaceFn)
+}
+
 // DirectAddressBuckets lists active lan, tailscale, vpn, and excluded host
 // addresses with host-configured manual virtual LAN addresses merged ahead of
 // auto-discovered candidates.
@@ -455,22 +491,7 @@ func (g *Gateway) DirectAddressBuckets() DirectAddressBuckets {
 	ifaceFn := g.interfaceAddrsFn
 	g.mu.Unlock()
 
-	if port != 0 {
-		var entries []InterfaceAddrEntry
-		if ifaceFn != nil {
-			entries = ifaceFn()
-		} else {
-			entries = collectOSInterfaceEntries()
-		}
-		return MergeManualVirtualNetHosts(ClassifyInterfaceEntries(entries), manualHosts)
-	}
-	lan, tailscale := classifyDirectAddresses(urls)
-	return MergeManualVirtualNetHosts(DirectAddressBuckets{
-		LAN:       lan,
-		Tailscale: tailscale,
-		VPN:       []string{},
-		Excluded:  []string{},
-	}, manualHosts)
+	return MergeManualVirtualNetHosts(g.autoDirectAddressBuckets(port, urls, ifaceFn), manualHosts)
 }
 
 // DirectAddresses lists the active private LAN (RFC 1918) and shared overlay
