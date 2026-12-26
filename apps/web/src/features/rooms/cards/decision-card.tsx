@@ -38,6 +38,7 @@ import { formatDateTime } from "@/lib/date-format";
 
 import { CardRow, DecisionActions } from "./guarded-approval-actions";
 import { CardRowDetails } from "./approval-card-parts";
+import { supportsApprovalRerequest } from "./card-lifecycle";
 import { decisionCardHeading } from "./card-prompts";
 import {
   CardActions,
@@ -352,6 +353,7 @@ function ApprovalDecision({
   const canDecide = state === "pending" && authorized;
   const canRerequestExpired =
     state === "expired" &&
+    supportsApprovalRerequest(card) &&
     typeof insertComposerDraft === "function" &&
     authorized;
 
