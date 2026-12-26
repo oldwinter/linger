@@ -185,6 +185,9 @@ func (g *Gateway) newSafeDefaultTransport() *http.Transport {
 		tr = &http.Transport{}
 	}
 	tr.Proxy = nil
+	tr.Dial = nil
+	tr.DialTLS = nil
+	tr.DialTLSContext = nil
 	tr.ResponseHeaderTimeout = defaultHeaderTimeout
 	tr.MaxIdleConnsPerHost = 4
 	tr.DialContext = g.dialContext()
@@ -199,10 +202,11 @@ func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) *http.Client {
 		baseRT = g.newSafeDefaultTransport()
 	case *http.Transport:
 		trCopy := tr.Clone()
-		if trCopy.DialContext == nil && trCopy.DialTLSContext == nil {
-			trCopy.Proxy = nil
-			trCopy.DialContext = g.dialContext()
-		}
+		trCopy.Proxy = nil
+		trCopy.Dial = nil
+		trCopy.DialTLS = nil
+		trCopy.DialTLSContext = nil
+		trCopy.DialContext = g.dialContext()
 		baseRT = trCopy
 	default:
 		baseRT = tr

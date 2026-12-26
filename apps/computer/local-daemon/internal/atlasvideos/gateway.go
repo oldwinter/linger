@@ -456,7 +456,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 // CORS, constant-time Bearer token auth, and the Atlas Videos endpoints.
 func (g *Gateway) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "" && !isLoopbackRequestHost(r.Host) {
+		if strings.TrimSpace(r.Host) == "" || !isLoopbackRequestHost(r.Host) {
 			writeJSONError(w, http.StatusForbidden, "forbidden_host", "Atlas Videos gateway accepts loopback Host headers only.")
 			return
 		}

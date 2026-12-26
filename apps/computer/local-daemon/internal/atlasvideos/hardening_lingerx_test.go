@@ -1,12 +1,14 @@
 package atlasvideos
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -1657,5 +1660,264 @@ func TestHardeningBodyReadPanicCleansUpTempFileAndActiveSet(t *testing.T) {
 	_ = okResp.Body.Close()
 	if okResp.StatusCode != http.StatusOK || !bytes.Equal(got, validPayload) {
 		t.Fatalf("expected 200 valid payload after panic recovery, got status=%d len=%d", okResp.StatusCode, len(got))
+	}
+}
+
+func TestHardening2610ClonedDefaultTransportClearsProxyAndEnforcesDialGuard(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		http.Error(w, "proxy reached", http.StatusTeapot)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	// 1) Injected cloned http.DefaultTransport (which has non-nil DialContext and
+	//    Proxy: http.ProxyFromEnvironment) must clear Proxy and enforce SSRF/Airgap dial guard.
+	clonedDefault := http.DefaultTransport.(*http.Transport).Clone()
+	origClient := &http.Client{
+		Transport: clonedDefault,
+		Timeout:   2 * time.Second,
+	}
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "proxy-bypass-token",
+		BaseURL:        "https://videos.example.com",
+		Manifest:       testManifestWithHashes([]byte("video"), []byte("poster")),
+		HTTPClient:     origClient,
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	if clonedDefault.Proxy == nil || clonedDefault.DialContext == nil {
+		t.Fatal("NewGateway mutated caller-provided cloned *http.Transport")
+	}
+
+	guarded, ok := gw.httpClient.Transport.(*guardedRoundTripper)
+	if !ok {
+		t.Fatalf("expected *guardedRoundTripper, got %T", gw.httpClient.Transport)
+	}
+	trCopy, ok := guarded.base.(*http.Transport)
+	if !ok || trCopy == clonedDefault {
+		t.Fatalf("expected cloned *http.Transport, got %T (same=%v)", guarded.base, trCopy == clonedDefault)
+	}
+	if trCopy.Proxy != nil {
+		t.Fatal("expected trCopy.Proxy to be nil on injected *http.Transport")
+	}
+	if trCopy.Dial != nil || trCopy.DialTLS != nil || trCopy.DialTLSContext != nil {
+		t.Fatal("expected legacy/TLS dial hooks to be cleared on injected *http.Transport")
+	}
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://videos.example.com/atlas/demo.mp4", nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	resp, doErr := gw.httpClient.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("ambient HTTPS_PROXY was reached via cloned DefaultTransport: proxyHits=%d err=%v", proxyHits.Load(), doErr)
+	}
+	if doErr == nil {
+		t.Fatal("expected request to videos.example.com to fail without proxy, got nil error")
+	}
+
+	for _, blockedAddr := range []string{"127.0.0.1:443", "10.0.0.1:443", "169.254.169.254:443"} {
+		if _, dialErr := trCopy.DialContext(context.Background(), "tcp", blockedAddr); !errors.Is(dialErr, errAtlasSSRFBlocked) {
+			t.Fatalf("cloned transport DialContext(%q) got %v, want errAtlasSSRFBlocked", blockedAddr, dialErr)
+		}
+	}
+
+	gw.SetAirGapped(true)
+	if _, dialErr := trCopy.DialContext(context.Background(), "tcp", "93.184.216.34:443"); !errors.Is(dialErr, airgap.ErrBlocked) {
+		t.Fatalf("cloned transport DialContext under Air-Gap got %v, want airgap.ErrBlocked", dialErr)
+	}
+	gw.SetAirGapped(false)
+
+	// 2) Injected *http.Transport with custom Dial / DialTLS / DialTLSContext hooks
+	//    must clear all of them and enforce g.dialContext() without mutating caller's transport.
+	var customDialHits atomic.Int32
+	customTr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		Dial: func(network, addr string) (net.Conn, error) {
+			customDialHits.Add(1)
+			return nil, errors.New("custom dial invoked")
+		},
+		DialTLS: func(network, addr string) (net.Conn, error) {
+			customDialHits.Add(1)
+			return nil, errors.New("custom dialtls invoked")
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			customDialHits.Add(1)
+			return nil, errors.New("custom dialcontext invoked")
+		},
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			customDialHits.Add(1)
+			return nil, errors.New("custom dialtlscontext invoked")
+		},
+	}
+	gwCustom, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache-custom"),
+		BearerToken:    "custom-dial-token",
+		BaseURL:        "https://videos.example.com",
+		Manifest:       testManifestWithHashes([]byte("video"), []byte("poster")),
+		HTTPClient:     &http.Client{Transport: customTr, Timeout: 2 * time.Second},
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway custom transport failed: %v", err)
+	}
+	if customTr.Proxy == nil || customTr.Dial == nil || customTr.DialTLS == nil || customTr.DialContext == nil || customTr.DialTLSContext == nil {
+		t.Fatal("NewGateway mutated caller-provided custom *http.Transport")
+	}
+	customGuarded := gwCustom.httpClient.Transport.(*guardedRoundTripper)
+	customCopy := customGuarded.base.(*http.Transport)
+	if customCopy.Proxy != nil || customCopy.Dial != nil || customCopy.DialTLS != nil || customCopy.DialTLSContext != nil {
+		t.Fatal("expected Proxy and all legacy/TLS dial hooks cleared on custom *http.Transport")
+	}
+	if _, dialErr := customCopy.DialContext(context.Background(), "tcp", "127.0.0.1:443"); !errors.Is(dialErr, errAtlasSSRFBlocked) {
+		t.Fatalf("custom transport DialContext(loopback) got %v, want errAtlasSSRFBlocked", dialErr)
+	}
+	if customDialHits.Load() != 0 {
+		t.Fatalf("caller custom dial hook was invoked %d times, want 0", customDialHits.Load())
+	}
+
+	// 3) Legitimate loopback BaseURL with cloned DefaultTransport still works with HTTPS_PROXY set.
+	payload := []byte("loopback-media-payload")
+	loopUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(payload)
+	}))
+	defer loopUpstream.Close()
+
+	gwLoop, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache-loop"),
+		BearerToken:    "loop-ok-token",
+		BaseURL:        loopUpstream.URL,
+		Manifest:       testManifestWithHashes(payload, []byte("poster")),
+		HTTPClient:     &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone(), Timeout: 5 * time.Second},
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway loopback failed: %v", err)
+	}
+	loopSrv := httptest.NewServer(gwLoop.Handler())
+	defer loopSrv.Close()
+
+	loopResp, err := http.Get(loopSrv.URL + "/v0/atlas-videos/media/v0.9.0/video?token=loop-ok-token")
+	if err != nil {
+		t.Fatalf("loopback media request failed: %v", err)
+	}
+	got, _ := io.ReadAll(loopResp.Body)
+	_ = loopResp.Body.Close()
+	if loopResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("expected 200 loopback payload, got status=%d len=%d", loopResp.StatusCode, len(got))
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("ambient proxy was hit during loopback request: proxyHits=%d", proxyHits.Load())
+	}
+}
+
+func TestHardening2610RejectsEmptyHostHTTP10AndPreservesLoopbackHost(t *testing.T) {
+	gw, err := NewGateway(GatewayOptions{
+		CacheDirectory: filepath.Join(t.TempDir(), "cache"),
+		BearerToken:    "host-guard-token",
+		BaseURL:        "https://videos.example.com",
+		Manifest:       testManifestWithHashes([]byte("video"), []byte("poster")),
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	handler := gw.Handler()
+
+	// 1) Direct handler requests with empty or whitespace-only Host must fail closed (403 forbidden_host).
+	for _, tc := range []struct {
+		name string
+		host string
+	}{
+		{name: "empty host HTTP/1.0", host: ""},
+		{name: "whitespace host HTTP/1.0", host: "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v0/atlas-videos/status", nil)
+			req.Proto = "HTTP/1.0"
+			req.ProtoMajor = 1
+			req.ProtoMinor = 0
+			req.Host = tc.host
+			req.Header.Set("Authorization", "Bearer host-guard-token")
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("got status %d, want 403; body=%s", rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode error JSON: %v", err)
+			}
+			if body["code"] != "forbidden_host" {
+				t.Fatalf("got error code %v, want forbidden_host", body["code"])
+			}
+		})
+	}
+
+	// 2) Normal loopback Host values remain allowed (200 OK).
+	for _, host := range []string{"127.0.0.1:9999", "localhost:9999", "[::1]:9999"} {
+		req := httptest.NewRequest(http.MethodGet, "/v0/atlas-videos/status", nil)
+		req.Host = host
+		req.Header.Set("Authorization", "Bearer host-guard-token")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("loopback host %q got status %d, want 200; body=%s", host, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3) Real raw TCP HTTP/1.0 request without Host header against live listener must return 403.
+	if err := gw.Start(); err != nil {
+		t.Fatalf("gw.Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = gw.Close(ctx)
+	}()
+
+	addr := strings.TrimPrefix(gw.BaseURL(), "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial live gateway failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	rawReq := "GET /v0/atlas-videos/status HTTP/1.0\r\nAuthorization: Bearer host-guard-token\r\n\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write raw HTTP/1.0 request failed: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read HTTP/1.0 response failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusForbidden {
+		rawBody, _ := io.ReadAll(resp.Body)
+		t.Fatalf("raw HTTP/1.0 without Host got status %d, want 403; body=%s", resp.StatusCode, string(rawBody))
 	}
 }
