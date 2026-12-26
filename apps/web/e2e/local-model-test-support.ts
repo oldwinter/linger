@@ -1,5 +1,11 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import type { ConsoleMessage, Page, Request, Response } from "@playwright/test";
+import type {
+  ConsoleMessage,
+  Frame,
+  Page,
+  Request,
+  Response,
+} from "@playwright/test";
 import { expect } from "@playwright/test";
 
 type Metrics = components["schemas"]["LocalHealthWindowMetrics"];
@@ -80,6 +86,14 @@ const TIMED_OUT = Symbol("timed_out");
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pathOf = (u: string) => URL.parse(u)?.pathname ?? u;
 const hrefOf = (u: string) => URL.parse(u)?.href ?? u;
+const stripHash = (u: string) => {
+  const parsed = URL.parse(u);
+  if (!parsed) return u;
+  parsed.hash = "";
+  return parsed.href;
+};
+const isLocalHost = (hostname: string) =>
+  /^(127\.0\.0\.1|localhost|\[::1\])$/.test(hostname);
 const prevReq = (r: Request) =>
   typeof r.redirectedFrom === "function" ? r.redirectedFrom() : null;
 const isSessionChain = (req: Request, path: string) => {
@@ -303,4 +317,99 @@ export async function runWithModelErrorObservation(
       : new Error(`${errMsg(err)}\n[cleanup errors: ${msg}]`, { cause: err });
   }
   if (primary) throw primary.error;
+}
+
+export async function navigateAndAwaitEnterprise(
+  page: Page,
+  tenantId: string,
+  targetUrl: string,
+  {
+    includeStatus = false,
+    requirePolicy = false,
+    settleObservedRequests,
+  }: {
+    includeStatus?: boolean;
+    requirePolicy?: boolean;
+    settleObservedRequests: () => Promise<void>;
+  },
+  navigate: () => Promise<unknown>,
+) {
+  await settleObservedRequests();
+  const beforeNoHash = stripHash(page.url());
+  const resolvedTarget = new URL(targetUrl, page.url());
+  const targetNoHash = stripHash(resolvedTarget.href);
+  const mainFrame = page.mainFrame();
+  const navChain = new Set<Request>();
+  const postCommitRequests = new WeakSet<Request>();
+  let latestNavReq: Request | null = null;
+  let expectedCommitUrl: string | null = null;
+  let committed = false;
+
+  const onRequest = (req: Request) => {
+    if (!committed && req.isNavigationRequest() && req.frame() === mainFrame) {
+      const prev = prevReq(req);
+      const reqNoHash = stripHash(req.url());
+      if (
+        (navChain.size === 0 && reqNoHash === targetNoHash) ||
+        (prev !== null && navChain.has(prev))
+      ) {
+        navChain.add(req);
+        latestNavReq = req;
+        expectedCommitUrl = reqNoHash;
+      }
+    }
+    if (committed) postCommitRequests.add(req);
+  };
+  const onRequestFailed = (req: Request) => {
+    if (req !== latestNavReq) return;
+    navChain.clear();
+    latestNavReq = null;
+    expectedCommitUrl = null;
+  };
+  const onFrameNavigated = (frame: Frame) => {
+    if (
+      committed ||
+      frame !== mainFrame ||
+      navChain.size === 0 ||
+      expectedCommitUrl === null
+    ) {
+      return;
+    }
+    const expectedUrl = resolvedTarget.hash
+      ? `${expectedCommitUrl}${resolvedTarget.hash}`
+      : expectedCommitUrl;
+    const matchesCommit =
+      expectedCommitUrl === beforeNoHash
+        ? frame.url() === expectedUrl
+        : stripHash(frame.url()) === expectedCommitUrl;
+    if (matchesCommit) committed = true;
+  };
+
+  try {
+    page.on("request", onRequest);
+    page.on("requestfailed", onRequestFailed);
+    page.on("framenavigated", onFrameNavigated);
+    const waitPath = (suffix: "status" | "security-policy") => {
+      const responsePromise = page.waitForResponse(
+        (response) =>
+          postCommitRequests.has(response.request()) &&
+          response.request().method() === "GET" &&
+          pathOf(response.url()) ===
+            `/v0/tenants/${tenantId}/enterprise/${suffix}`,
+      );
+      void responsePromise.catch(() => undefined);
+      return responsePromise;
+    };
+    const waits: Promise<unknown>[] = [];
+    if (includeStatus) waits.push(waitPath("status"));
+    if (requirePolicy || isLocalHost(resolvedTarget.hostname)) {
+      waits.push(waitPath("security-policy"));
+    }
+    await navigate();
+    await Promise.all(waits);
+  } finally {
+    page.off("request", onRequest);
+    page.off("requestfailed", onRequestFailed);
+    page.off("framenavigated", onFrameNavigated);
+  }
 }

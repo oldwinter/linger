@@ -1,14 +1,7 @@
 import { createServer, type Server } from "node:http";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import {
-  expect,
-  test,
-  type Frame,
-  type Page,
-  type Request,
-  type Route,
-} from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 import { createStaticHost } from "../static-host.mjs";
 import { blockExternalFonts as blockGoogleFonts } from "./room-document-collaboration-test-support";
@@ -17,6 +10,7 @@ import { RoomDocumentE2EHarnessClient as RealStackHarnessClient } from "./room-d
 import {
   buildMetrics,
   installComputerProbes,
+  navigateAndAwaitEnterprise,
   runWithModelErrorObservation,
 } from "./local-model-test-support";
 
@@ -1154,71 +1148,6 @@ async function installStandaloneBaseTeamHubRoutes(
   });
 }
 
-const isLocalHost = (targetUrl: string, baseUrl: string) =>
-  /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
-    new URL(targetUrl, baseUrl).hostname,
-  );
-
-async function navigateAndAwaitEnterprise(
-  page: Page,
-  tenantId: string,
-  targetUrl: string,
-  {
-    includeStatus = false,
-    requirePolicy = false,
-    settleObservedRequests,
-  }: {
-    includeStatus?: boolean;
-    requirePolicy?: boolean;
-    settleObservedRequests: () => Promise<void>;
-  },
-  navigate: () => Promise<unknown>,
-) {
-  await settleObservedRequests();
-  const resolvedTarget = new URL(targetUrl, page.url());
-  const mainFrame = page.mainFrame();
-  const postCommitRequests = new WeakSet<Request>();
-  let sawDocNavRequest = false;
-  let committed = false;
-
-  const onRequest = (req: Request) => {
-    if (req.isNavigationRequest() && req.frame() === mainFrame) {
-      sawDocNavRequest = true;
-    }
-    if (committed) postCommitRequests.add(req);
-  };
-  const onFrameNavigated = (frame: Frame) => {
-    if (frame !== mainFrame || !sawDocNavRequest) return;
-    if (frame.url() === resolvedTarget.href) committed = true;
-  };
-
-  try {
-    page.on("request", onRequest);
-    page.on("framenavigated", onFrameNavigated);
-    const waitPath = (suffix: "status" | "security-policy") => {
-      const responsePromise = page.waitForResponse(
-        (response) =>
-          postCommitRequests.has(response.request()) &&
-          response.request().method() === "GET" &&
-          new URL(response.url()).pathname ===
-            `/v0/tenants/${tenantId}/enterprise/${suffix}`,
-      );
-      void responsePromise.catch(() => undefined);
-      return responsePromise;
-    };
-    const waits: Promise<unknown>[] = [];
-    if (includeStatus) waits.push(waitPath("status"));
-    if (requirePolicy || isLocalHost(targetUrl, page.url())) {
-      waits.push(waitPath("security-policy"));
-    }
-    await navigate();
-    await Promise.all(waits);
-  } finally {
-    page.off("request", onRequest);
-    page.off("framenavigated", onFrameNavigated);
-  }
-}
-
 test.afterEach(async ({ request }) => {
   if (!STANDALONE_MODE) {
     await new RealStackHarnessClient(request).cleanup();
@@ -1267,7 +1196,10 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         await page
           .getByLabel("Password", { exact: true })
           .fill("teamhub-dev-alice");
-        const initialPolicy = isLocalHost(page.url(), page.url())
+        const isLocalOrigin = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(
+          new URL(page.url()).hostname,
+        );
+        const initialPolicy = isLocalOrigin
           ? page.waitForResponse(
               (response) =>
                 response.request().method() === "GET" &&
