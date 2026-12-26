@@ -22,6 +22,7 @@ const (
 // modes. Any matching rule forces sensitive_skipped=true (fail-closed).
 type PrivacyExclusionPolicy string
 
+// PrivacyExclusionBlockAll and PrivacyExclusionNoScreenshot both suppress takeover capture on a match.
 const (
 	PrivacyExclusionBlockAll     PrivacyExclusionPolicy = "block_all"
 	PrivacyExclusionNoScreenshot PrivacyExclusionPolicy = "no_screenshot"
