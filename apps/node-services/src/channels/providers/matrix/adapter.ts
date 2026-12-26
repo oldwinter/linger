@@ -189,22 +189,52 @@ export class MatrixAdapter implements ChannelAdapter {
               fetchImpl: this.#fetchImpl,
               ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
             });
-            consecutiveFailures = 0;
             this.#updateAccountData(first);
             const processed = await this.#processSync(
               first,
               ctx,
               controller.signal,
             );
-            if (processed) this.#syncSince = first.next_batch;
-            if (this.#syncSince) {
-              await ctx.onStatus({
-                runtimeStatus: "connected",
-                errorCode: null,
-                cooldownUntil: null,
-                adapterStatePatch: { sync_since: this.#syncSince },
+            if (processed) {
+              consecutiveFailures = 0;
+              this.#syncSince = first.next_batch;
+              if (this.#syncSince) {
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                  adapterStatePatch: { sync_since: this.#syncSince },
+                });
+                markedConnected = true;
+              }
+            } else {
+              if (
+                controller.signal.aborted ||
+                ctx.signal.aborted ||
+                isNodeAirgapBlockingOutbound()
+              ) {
+                return;
+              }
+              consecutiveFailures += 1;
+              const backoffMs = computeJitteredBackoffMs({
+                attempt: consecutiveFailures,
+                baseMs: 1_000,
+                maxMs: 30_000,
+                random: this.#randomImpl,
               });
-              markedConnected = true;
+              this.#logger.log(
+                "warn",
+                "channels.matrix_inbound_retry_backoff",
+                {
+                  binding_id: this.#bindingId,
+                  failures: consecutiveFailures,
+                  backoff_ms: backoffMs,
+                },
+              );
+              await this.#sleepImpl(backoffMs, controller.signal).catch(
+                () => undefined,
+              );
+              continue;
             }
           }
           if (!markedConnected) {
@@ -230,28 +260,57 @@ export class MatrixAdapter implements ChannelAdapter {
               fetchImpl: this.#fetchImpl,
               ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
             });
-            consecutiveFailures = 0;
-            if (!markedConnected) {
-              await ctx.onStatus({
-                runtimeStatus: "connected",
-                errorCode: null,
-                cooldownUntil: null,
-              });
-              markedConnected = true;
-            }
             const processed = await this.#processSync(
               response,
               ctx,
               controller.signal,
             );
-            if (processed && response.next_batch) {
-              this.#syncSince = response.next_batch;
-              await ctx.onStatus({
-                runtimeStatus: "connected",
-                errorCode: null,
-                cooldownUntil: null,
-                adapterStatePatch: { sync_since: this.#syncSince },
+            if (processed) {
+              consecutiveFailures = 0;
+              if (response.next_batch) {
+                this.#syncSince = response.next_batch;
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                  adapterStatePatch: { sync_since: this.#syncSince },
+                });
+                markedConnected = true;
+              } else if (!markedConnected) {
+                await ctx.onStatus({
+                  runtimeStatus: "connected",
+                  errorCode: null,
+                  cooldownUntil: null,
+                });
+                markedConnected = true;
+              }
+            } else {
+              if (
+                controller.signal.aborted ||
+                ctx.signal.aborted ||
+                isNodeAirgapBlockingOutbound()
+              ) {
+                break;
+              }
+              consecutiveFailures += 1;
+              const backoffMs = computeJitteredBackoffMs({
+                attempt: consecutiveFailures,
+                baseMs: 1_000,
+                maxMs: 30_000,
+                random: this.#randomImpl,
               });
+              this.#logger.log(
+                "warn",
+                "channels.matrix_inbound_retry_backoff",
+                {
+                  binding_id: this.#bindingId,
+                  failures: consecutiveFailures,
+                  backoff_ms: backoffMs,
+                },
+              );
+              await this.#sleepImpl(backoffMs, controller.signal).catch(
+                () => undefined,
+              );
             }
           }
         } catch (error) {
@@ -362,11 +421,18 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#retryAttempts.clear();
   }
 
+  #markEventCompleted(externalId: string): void {
+    this.#completed.add(externalId);
+    while (this.#completed.size > 2_000) {
+      this.#completed.delete(this.#completed.values().next().value!);
+    }
+  }
+
   #transientEventResult(externalId: string, markCompleted = true): boolean {
     const attempts = (this.#retryAttempts.get(externalId) ?? 0) + 1;
     if (attempts >= 3) {
       this.#retryAttempts.delete(externalId);
-      if (markCompleted) this.#completed.add(externalId);
+      if (markCompleted) this.#markEventCompleted(externalId);
       return true;
     }
     this.#retryAttempts.set(externalId, attempts);
@@ -435,7 +501,6 @@ export class MatrixAdapter implements ChannelAdapter {
     if (this.#remoteUserId && event.sender !== this.#remoteUserId) return true;
     this.#inFlight.add(externalId);
     try {
-      let transientFailure = false;
       const content = event.content ?? {};
       const body = typeof content.body === "string" ? content.body : "";
       const code = extractMatrixPairingCode(body);
@@ -518,7 +583,6 @@ export class MatrixAdapter implements ChannelAdapter {
             !(error instanceof SelfHostedUrlError) &&
             (!(error instanceof MatrixApiError) || error.retryable)
           ) {
-            transientFailure = true;
             if (!this.#transientEventResult(externalId, false)) return false;
           }
           // The bounded retry budget is exhausted. Deliver the text with its
@@ -539,15 +603,18 @@ export class MatrixAdapter implements ChannelAdapter {
       };
       const accepted = await ctx.onInbound(message);
       if (!accepted) {
-        this.#transientEventResult(externalId, false);
+        if (this.#transientEventResult(externalId, true)) {
+          this.#logger.log("warn", "channels.matrix_inbound_dropped", {
+            binding_id: this.#bindingId,
+            reason: "inbound_rejected",
+          });
+          return true;
+        }
         return false;
       }
-      if (transientFailure) return false;
       this.#roomId = item.roomId;
       this.#retryAttempts.delete(externalId);
-      this.#completed.add(externalId);
-      while (this.#completed.size > 2_000)
-        this.#completed.delete(this.#completed.values().next().value!);
+      this.#markEventCompleted(externalId);
       return true;
     } catch (error) {
       this.#logger.log("warn", "channels.matrix_inbound_failed", {
@@ -557,7 +624,13 @@ export class MatrixAdapter implements ChannelAdapter {
             ? `HTTP_${String(error.httpStatus)}`
             : "MATRIX_INBOUND_ERROR",
       });
-      this.#transientEventResult(externalId, false);
+      if (this.#transientEventResult(externalId, true)) {
+        this.#logger.log("warn", "channels.matrix_inbound_dropped", {
+          binding_id: this.#bindingId,
+          reason: "inbound_error",
+        });
+        return true;
+      }
       return false;
     } finally {
       this.#inFlight.delete(externalId);

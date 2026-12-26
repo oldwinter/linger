@@ -650,10 +650,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     if ((resp.ret && resp.ret !== 0) || (resp.errcode && resp.errcode !== 0)) {
       return {
         ok: false,
-        retryable: false,
-        permanentRejection: true,
+        retryable: true,
         confirmedNotSent: true,
-        errorCode: "WECHAT_SEND_REJECTED",
+        errorCode: "WECHAT_API_ERROR",
       };
     }
     const persisted = this.#rememberQuote(
@@ -693,6 +692,23 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         retryable: false,
         errorCode: "WECHAT_CONFLICT",
         runtimeStatus: "conflict",
+      };
+    }
+    if (
+      err instanceof HttpStatusError &&
+      err.status >= 400 &&
+      err.status < 500 &&
+      err.status !== 401 &&
+      err.status !== 408 &&
+      err.status !== 409 &&
+      err.status !== 429
+    ) {
+      return {
+        ok: false,
+        retryable: false,
+        permanentRejection: true,
+        confirmedNotSent: true,
+        errorCode: "WECHAT_SEND_REJECTED",
       };
     }
     this.#logger.log("warn", event, {
@@ -781,7 +797,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         reference_id: cacheMissReferenceId,
       });
     }
-    const attachments = await this.#downloadInboundAttachments(msg);
+    const attachments = await this.#downloadInboundAttachments(msg, ctx.signal);
     if (!text && attachments.length === 0) return;
 
     if (!this.#remoteUserIdPersisted) {
@@ -814,12 +830,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
 
   async #downloadInboundAttachments(
     msg: WeixinMessage,
+    signal?: AbortSignal,
   ): Promise<InboundChannelAttachment[]> {
     if (msg.message_type !== MESSAGE_TYPE_USER || msg.group_id?.trim()) {
       return [];
     }
     const out: InboundChannelAttachment[] = [];
     for (const item of msg.item_list ?? []) {
+      if (signal?.aborted) break;
       if (out.length >= MAX_INBOUND_MEDIA_ITEMS) break;
       const attachment = await downloadWeChatMediaItem({
         bindingId: this.#bindingId,
@@ -828,10 +846,11 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         imageOrdinal: out.length + 1,
         logger: this.#logger,
         fetchImpl: this.#fetchImpl,
+        ...(signal ? { abortSignal: signal } : {}),
       });
       if (attachment) out.push(attachment);
     }
-    if (out.length === 0) {
+    if (out.length === 0 && !signal?.aborted) {
       const refItem = findReferenceMessage(msg)?.message_item;
       if (refItem) {
         const refAttachment = await downloadWeChatMediaItem({
@@ -841,6 +860,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
           imageOrdinal: 1,
           logger: this.#logger,
           fetchImpl: this.#fetchImpl,
+          ...(signal ? { abortSignal: signal } : {}),
         });
         if (refAttachment) out.push(refAttachment);
       }

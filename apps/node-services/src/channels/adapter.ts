@@ -304,6 +304,8 @@ export function isRateLimitRuntimeErrorCode(
     errorCode === "SLACK_RATE_LIMITED" ||
     errorCode === "FEISHU_RATE_LIMITED" ||
     errorCode === "DINGTALK_RATE_LIMITED" ||
+    errorCode === "MATRIX_RATE_LIMITED" ||
+    errorCode === "MATTERMOST_RATE_LIMITED" ||
     errorCode === "WECHAT_SESSION_COOLDOWN"
   );
 }

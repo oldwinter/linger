@@ -175,11 +175,21 @@ export async function downloadWeChatMediaItem(
     return undefined;
   }
 
+  if (options.abortSignal?.aborted) {
+    return undefined;
+  }
+
   try {
+    const fetchSignal = options.abortSignal
+      ? AbortSignal.any([
+          AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
+          options.abortSignal,
+        ])
+      : AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS);
     const res = await options.fetchImpl(downloadUrl, {
       method: "GET",
       redirect: "error",
-      signal: AbortSignal.timeout(DEFAULT_CDN_TIMEOUT_MS),
+      signal: fetchSignal,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);

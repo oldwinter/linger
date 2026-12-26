@@ -6,6 +6,7 @@ import {
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
+import { graphemeSafeSliceLength } from "./channel-resilience-lingerx.js";
 import type { OutboundRunnerState } from "./outbound-delivery.js";
 import { constantTimeStringEqual } from "./reaction-approval-lingerx.js";
 import { isPendingCardSuperseded } from "./supervisor-room-state.js";
@@ -93,8 +94,16 @@ function formatDuration(createdAt: string): string {
   return `${String(hours)}h ${String(minutes % 60)}m`;
 }
 
+function truncateGraphemeSafe(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return value.slice(0, graphemeSafeSliceLength(value, maxChars));
+}
+
 function formatAgentLabel(run: ChannelRunSummary): string {
-  return run.agent_name.replace(/\s+/g, " ").trim().slice(0, 64) || "Linger";
+  return (
+    truncateGraphemeSafe(run.agent_name.replace(/\s+/g, " ").trim(), 64) ||
+    "Linger"
+  );
 }
 
 function formatPhaseLabel(phase: ChannelRunSummary["phase"]): string {
@@ -115,7 +124,10 @@ function formatPendingPromptLine(
   card: PendingCardState | undefined,
 ): string | undefined {
   if (!card) return undefined;
-  const title = card.title.replace(/\s+/g, " ").trim().slice(0, 120);
+  const title = truncateGraphemeSafe(
+    card.title.replace(/\s+/g, " ").trim(),
+    120,
+  );
   if (!title) return undefined;
   if (card.kind === "approval") {
     return `Waiting for your approval: ${title} (react \u{1F44D}/\u{1F44E} or reply 1 to approve, 2 to deny)`;

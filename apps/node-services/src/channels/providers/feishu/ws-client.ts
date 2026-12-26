@@ -27,13 +27,29 @@ import {
   type FeishuFrame,
   type FeishuRegion,
 } from "./protocol.js";
-import { readFeishuResponseJson } from "./rest.js";
+import { FeishuTransientError, readFeishuResponseJson } from "./rest.js";
 
 export { FeishuPermanentError } from "./protocol.js";
 
 const WS_OPEN = 1;
+const FEISHU_WS_HEALTHY_DWELL_MS = 5_000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function parseRetryAfterSeconds(response: Response): number | undefined {
+  const raw = response.headers.get("retry-after")?.trim();
+  if (!raw) return undefined;
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.min(numeric, 60);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const deltaSec = Math.ceil((dateMs - Date.now()) / 1_000);
+    return deltaSec >= 0 ? Math.min(deltaSec, 60) : 0;
+  }
+  return undefined;
+}
 
 export interface FeishuWebSocketLike {
   readonly readyState: number;
@@ -122,6 +138,27 @@ export async function fetchFeishuWsEndpoint(options: {
       cause: error,
     });
   }
+  if (
+    response.status === 408 ||
+    response.status === 429 ||
+    response.status >= 500
+  ) {
+    const retryAfterSec = parseRetryAfterSeconds(response);
+    await response.body?.cancel().catch(() => undefined);
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received: 0,
+      state: mergedSignal.aborted ? "cancelled" : "failed",
+    });
+    throw new FeishuTransientError(
+      `Feishu long-connection endpoint returned HTTP ${String(response.status)}`,
+      retryAfterSec,
+    );
+  }
   let json: Record<string, unknown>;
   let received = 0;
   try {
@@ -139,6 +176,26 @@ export async function fetchFeishuWsEndpoint(options: {
       received,
       state: mergedSignal.aborted ? "cancelled" : "failed",
     });
+    if (!response.ok) {
+      if (response.status === 401) {
+        throw new FeishuPermanentError(
+          "FEISHU_UNAUTHORIZED",
+          "Feishu rejected the App ID or App Secret.",
+        );
+      }
+      if (response.status === 403) {
+        throw new FeishuPermanentError(
+          "FEISHU_LONG_CONNECTION_DISABLED",
+          "Enable Feishu's long connection event mode and publish the app.",
+        );
+      }
+      if (response.status >= 400 && response.status < 500) {
+        throw new FeishuPermanentError(
+          "FEISHU_CONFIGURATION_ERROR",
+          "Feishu rejected long-connection startup. Verify region, app status, bot capability, permissions, and event mode.",
+        );
+      }
+    }
     throw new FeishuPermanentError(
       "FEISHU_WS_ENDPOINT_INVALID",
       "Feishu returned an invalid long-connection response.",
@@ -173,7 +230,10 @@ export async function fetchFeishuWsEndpoint(options: {
         "Feishu rejected long-connection startup. Verify region, app status, bot capability, permissions, and event mode.",
       );
     }
-    throw new Error("Feishu could not start the long connection");
+    throw new FeishuTransientError(
+      "Feishu could not start the long connection",
+      parseRetryAfterSeconds(response),
+    );
   }
   const url =
     typeof json.URL === "string"
@@ -191,6 +251,13 @@ export async function fetchFeishuWsEndpoint(options: {
       received,
       state: mergedSignal.aborted ? "cancelled" : "failed",
     });
+    const code = typeof json.code === "number" ? json.code : undefined;
+    if (code === 99991400 || code === 11232) {
+      throw new FeishuTransientError(
+        "Feishu rate-limited long-connection startup",
+        parseRetryAfterSeconds(response),
+      );
+    }
     throw new FeishuPermanentError(
       "FEISHU_WS_ENDPOINT_INVALID",
       "Feishu did not return a WebSocket URL.",
@@ -354,6 +421,8 @@ export interface FeishuWsClientOptions {
   readonly webSocketFactory?: FeishuWebSocketFactory;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly randomImpl?: () => number;
+  readonly nowMs?: () => number;
+  readonly healthyDwellMs?: number;
   readonly connectTimeoutMs?: number;
   readonly baseOriginOverride?: string;
   readonly onData: (
@@ -404,6 +473,8 @@ export class FeishuWsClient {
   readonly #wsFactory: FeishuWebSocketFactory;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
+  readonly #nowMs: () => number;
+  readonly #healthyDwellMs: number;
   readonly #connectTimeoutMs: number;
   readonly #assembler = new FeishuFragmentAssembler();
   #socket: FeishuWebSocketLike | undefined;
@@ -418,6 +489,11 @@ export class FeishuWsClient {
     this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#nowMs = options.nowMs ?? Date.now;
+    this.#healthyDwellMs = Math.max(
+      0,
+      options.healthyDwellMs ?? FEISHU_WS_HEALTHY_DWELL_MS,
+    );
     this.#connectTimeoutMs = Math.max(
       10,
       options.connectTimeoutMs ?? FEISHU_WS_CONNECT_TIMEOUT_MS,
@@ -427,7 +503,10 @@ export class FeishuWsClient {
   async start(signal: AbortSignal): Promise<void> {
     let failures = 0;
     while (!signal.aborted && !isNodeAirgapBlockingOutbound()) {
-      let openedThisAttempt = false;
+      let openedAtMs: number | undefined;
+      const isHealthySession = (): boolean =>
+        openedAtMs !== undefined &&
+        this.#nowMs() - openedAtMs >= this.#healthyDwellMs;
       try {
         const endpoint = await fetchFeishuWsEndpoint({
           region: this.#options.region,
@@ -444,17 +523,31 @@ export class FeishuWsClient {
           endpoint.clientConfig,
           signal,
           () => {
-            openedThisAttempt = true;
-            failures = 0;
+            if (openedAtMs === undefined) openedAtMs = this.#nowMs();
           },
         );
-        if (!openedThisAttempt && !signal.aborted) {
+        if (signal.aborted || isNodeAirgapBlockingOutbound()) return;
+        if (isHealthySession()) {
+          failures = 0;
+          const baseDelayMs = computeJitteredBackoffMs({
+            attempt: 1,
+            baseMs: 1_000,
+            maxMs: 60_000,
+            random: this.#randomImpl,
+          });
+          await this.#sleepImpl(baseDelayMs, signal).catch(() => undefined);
+        } else {
           failures += 1;
           const backoffMs = computeJitteredBackoffMs({
             attempt: failures,
             baseMs: 1_000,
             maxMs: 60_000,
             random: this.#randomImpl,
+          });
+          this.#options.logger.log("warn", "channels.feishu_ws_reconnect", {
+            binding_id: this.#options.bindingId,
+            failures,
+            backoff_ms: backoffMs,
           });
           await this.#sleepImpl(backoffMs, signal).catch(() => undefined);
         }
@@ -465,19 +558,25 @@ export class FeishuWsClient {
           await this.#options.onFatalError(error);
           return;
         }
-        failures = openedThisAttempt ? 1 : failures + 1;
+        failures = isHealthySession() ? 1 : failures + 1;
         const backoffMs = computeJitteredBackoffMs({
           attempt: failures,
           baseMs: 1_000,
           maxMs: 60_000,
           random: this.#randomImpl,
         });
+        const retryAfterMs =
+          error instanceof FeishuTransientError &&
+          error.retryAfterSec !== undefined
+            ? Math.round(error.retryAfterSec * 1_000)
+            : 0;
+        const delayMs = Math.max(backoffMs, retryAfterMs);
         this.#options.logger.log("warn", "channels.feishu_ws_reconnect", {
           binding_id: this.#options.bindingId,
           failures,
-          backoff_ms: backoffMs,
+          backoff_ms: delayMs,
         });
-        await this.#sleepImpl(backoffMs, signal).catch(() => undefined);
+        await this.#sleepImpl(delayMs, signal).catch(() => undefined);
       }
     }
   }

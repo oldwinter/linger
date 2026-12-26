@@ -48,6 +48,8 @@ import {
   type MattermostWebSocketFactory,
 } from "./ws-client.js";
 
+const MATTERMOST_WS_HEALTHY_DWELL_MS = 5_000;
+
 export interface MattermostAdapterOptions {
   readonly bindingId: string;
   readonly serverUrl: string;
@@ -63,6 +65,8 @@ export interface MattermostAdapterOptions {
   readonly webSocketFactory?: MattermostWebSocketFactory;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly randomImpl?: () => number;
+  readonly nowMs?: () => number;
+  readonly healthyDwellMs?: number;
 }
 
 export class MattermostAdapter implements ChannelAdapter {
@@ -78,6 +82,8 @@ export class MattermostAdapter implements ChannelAdapter {
   readonly #webSocketFactory: MattermostWebSocketFactory | undefined;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
+  readonly #nowMs: () => number;
+  readonly #healthyDwellMs: number;
   #botId: string | undefined;
   #remoteUserId: string | undefined;
   #channelId: string | undefined;
@@ -108,6 +114,11 @@ export class MattermostAdapter implements ChannelAdapter {
     this.#webSocketFactory = options.webSocketFactory;
     this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#nowMs = options.nowMs ?? Date.now;
+    this.#healthyDwellMs = Math.max(
+      0,
+      options.healthyDwellMs ?? MATTERMOST_WS_HEALTHY_DWELL_MS,
+    );
   }
   canSend(): SendPreflight {
     return isNodeAirgapBlockingOutbound()
@@ -134,19 +145,20 @@ export class MattermostAdapter implements ChannelAdapter {
     let consecutiveFailures = 0;
     try {
       while (!ctx.signal.aborted && !isNodeAirgapBlockingOutbound()) {
-        let connectedThisAttempt = false;
+        let authenticatedAtMs: number | undefined;
+        const isHealthySession = (): boolean =>
+          authenticatedAtMs !== undefined &&
+          this.#nowMs() - authenticatedAtMs >= this.#healthyDwellMs;
         try {
-          if (!this.#botId) {
-            const me = await mattermostWhoAmI({
-              serverUrl: this.#serverUrl,
-              accessToken: this.#accessToken,
-              allowPrivateNetwork: this.#allowPrivateNetwork,
-              abortSignal: ctx.signal,
-              fetchImpl: this.#fetchImpl,
-              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
-            });
-            this.#botId = me.id;
-          }
+          const me = await mattermostWhoAmI({
+            serverUrl: this.#serverUrl,
+            accessToken: this.#accessToken,
+            allowPrivateNetwork: this.#allowPrivateNetwork,
+            abortSignal: ctx.signal,
+            fetchImpl: this.#fetchImpl,
+            ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+          });
+          this.#botId = me.id;
           if (this.#remoteUserId && !this.#verifiedDirectChannels.size) {
             const channel = await mattermostGetDirectChannel({
               serverUrl: this.#serverUrl,
@@ -187,8 +199,7 @@ export class MattermostAdapter implements ChannelAdapter {
             },
           });
           await this.#ws.connect();
-          connectedThisAttempt = true;
-          consecutiveFailures = 0;
+          authenticatedAtMs = this.#nowMs();
           await ctx.onStatus({
             runtimeStatus: "connected",
             errorCode: null,
@@ -198,7 +209,9 @@ export class MattermostAdapter implements ChannelAdapter {
           this.#ws.close();
           this.#ws = undefined;
           if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) return;
-          consecutiveFailures = 1;
+          consecutiveFailures = isHealthySession()
+            ? 1
+            : consecutiveFailures + 1;
           const reconnectMs = computeJitteredBackoffMs({
             attempt: consecutiveFailures,
             baseMs: 2_000,
@@ -257,6 +270,7 @@ export class MattermostAdapter implements ChannelAdapter {
             error instanceof MattermostApiError &&
             (error.httpStatus === 401 || error.httpStatus === 403);
           if (auth) {
+            this.#clearRuntimeState();
             await ctx.onStatus({
               runtimeStatus: "auth_expired",
               errorCode: "MATTERMOST_AUTH_EXPIRED",
@@ -274,7 +288,7 @@ export class MattermostAdapter implements ChannelAdapter {
             });
             return;
           }
-          consecutiveFailures = connectedThisAttempt
+          consecutiveFailures = isHealthySession()
             ? 1
             : consecutiveFailures + 1;
           const backoffMs = computeJitteredBackoffMs({

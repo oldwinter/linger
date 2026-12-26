@@ -533,6 +533,8 @@ export function isPermanentSendRejection(
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
     outcome.errorCode === "FEISHU_RATE_LIMITED" ||
     outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
+    outcome.errorCode === "MATRIX_RATE_LIMITED" ||
+    outcome.errorCode === "MATTERMOST_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
@@ -630,6 +632,8 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "SLACK_RATE_LIMITED" ||
     outcome.errorCode === "FEISHU_RATE_LIMITED" ||
     outcome.errorCode === "DINGTALK_RATE_LIMITED" ||
+    outcome.errorCode === "MATRIX_RATE_LIMITED" ||
+    outcome.errorCode === "MATTERMOST_RATE_LIMITED" ||
     outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
     outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||

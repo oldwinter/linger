@@ -19,6 +19,7 @@ import {
 import { fetchSlackSocketUrl } from "./rest.js";
 
 const WS_OPEN = 1;
+const SLACK_WS_HEALTHY_DWELL_MS = 5_000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -44,6 +45,8 @@ export interface SlackSocketClientOptions {
   readonly webSocketFactory?: SlackWebSocketFactory;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly randomImpl?: () => number;
+  readonly nowMs?: () => number;
+  readonly healthyDwellMs?: number;
   readonly baseOriginOverride?: string;
   readonly pingIntervalMs?: number;
   readonly connectTimeoutMs?: number;
@@ -123,6 +126,8 @@ export class SlackSocketClient {
   readonly #wsFactory: SlackWebSocketFactory;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
+  readonly #nowMs: () => number;
+  readonly #healthyDwellMs: number;
   #ws: SlackWebSocketLike | undefined;
   #connectionClose: (() => void) | undefined;
   #pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -134,6 +139,11 @@ export class SlackSocketClient {
     this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#nowMs = options.nowMs ?? Date.now;
+    this.#healthyDwellMs = Math.max(
+      0,
+      options.healthyDwellMs ?? SLACK_WS_HEALTHY_DWELL_MS,
+    );
   }
 
   close(): void {
@@ -257,9 +267,12 @@ export class SlackSocketClient {
     });
     return new Promise((resolve) => {
       let settled = false;
-      let connected = false;
+      let helloReceivedAtMs: number | undefined;
       let closeRecorded = false;
       let closing = false;
+      const isHealthySession = (): boolean =>
+        helloReceivedAtMs !== undefined &&
+        this.#nowMs() - helloReceivedAtMs >= this.#healthyDwellMs;
       const cleanup = () => {
         if (this.#connectTimer !== undefined) clearTimeout(this.#connectTimer);
         this.#connectTimer = undefined;
@@ -353,7 +366,6 @@ export class SlackSocketClient {
       }, this.#options.connectTimeoutMs ?? SLACK_WS_CONNECT_TIMEOUT_MS);
       this.#connectTimer.unref?.();
       ws.onopen = () => {
-        connected = true;
         recordNodeNetworkActivity({
           source: "channel",
           kind: "socket_open",
@@ -400,10 +412,13 @@ export class SlackSocketClient {
                 : undefined;
           const permanent = permanentForDisconnect(reason, undefined);
           closeSocket(permanent ? "complete" : "cancelled");
-          finish(permanent ?? (connected ? "disconnected" : "closed"));
+          finish(permanent ?? (isHealthySession() ? "disconnected" : "closed"));
           return;
         }
         if (envelope.type === "hello") {
+          if (helloReceivedAtMs === undefined) {
+            helloReceivedAtMs = this.#nowMs();
+          }
           this.#options.onEnvelope(envelope);
           return;
         }
@@ -427,7 +442,7 @@ export class SlackSocketClient {
           targetUrlOrHost: host,
           state: "complete",
         });
-        finish(permanent ?? (connected ? "disconnected" : "closed"));
+        finish(permanent ?? (isHealthySession() ? "disconnected" : "closed"));
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
