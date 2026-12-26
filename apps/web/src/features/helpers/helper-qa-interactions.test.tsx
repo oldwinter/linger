@@ -29,9 +29,14 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { helperOverviewQueryKey } from "./helper-overview";
 import { HelperRoomWorkspace } from "./helper-room-workspace";
+import {
+  RoomShellHelpersHost,
+  useRoomShellHelpers,
+} from "./room-shell-helpers-host";
 import { SidebarHelperDialogsHost } from "./helper-sidebar-sections";
 import { resolveHelperProfile } from "./profile";
 import { useSidebarHelpers } from "./use-sidebar-helpers";
@@ -648,5 +653,358 @@ describe("My Helpers QA interaction paths", () => {
       }
     });
     await assertReuseSuggestionAppearsAndClose();
+  });
+
+  it("blocks same-tick double clicks on HelperRoomWorkspace archive and restore dialogs and unlocks on failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const agent = makeAgent("actor-lock", "Archive Target", {
+      configuration_revision: 4,
+    });
+    const room = makeDirectRoom("room-lock", "actor-lock", "Archive Target");
+
+    let resolveArchiveFirst!: (value: unknown) => void;
+    let archiveCalls = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+      () => ({
+        active_run_count: 0,
+        agent,
+        knowledge_sources: [],
+        pending_decisions: [],
+        routines: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview",
+      () => ({
+        active_runs: [],
+        configuration_revision: 4,
+        open_work_items: [],
+        pending_decisions: [],
+        routines_to_pause: [],
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [],
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/archive",
+      () => {
+        archiveCalls += 1;
+        if (archiveCalls === 1) {
+          return new Promise((resolve) => {
+            resolveArchiveFirst = resolve;
+          });
+        }
+        return {
+          agent: { ...agent, configuration_revision: 5, status: "archived" },
+        };
+      },
+    );
+
+    const onCloseArchive = vi.fn();
+    const onCloseRestore = vi.fn();
+    const queryClient = createAppQueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperRoomWorkspace
+              accountId="acc-1"
+              agentActorId="actor-lock"
+              archiveOpen
+              currentActorId="actor-owner"
+              directAgent={agent}
+              editOpen={false}
+              isRunning={false}
+              onCloseArchive={onCloseArchive}
+              onCloseEdit={vi.fn()}
+              onCloseRestore={onCloseRestore}
+              onOpenRestore={vi.fn()}
+              onOpenRoutines={vi.fn()}
+              onOpenTaskPanel={vi.fn()}
+              restoreOpen={false}
+              room={room}
+              rooms={[room]}
+              tenantAgents={[agent]}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const confirmArchiveBtn = await screen.findByRole("button", {
+      name: "Confirm archive",
+    });
+    fireEvent.click(confirmArchiveBtn);
+    fireEvent.click(confirmArchiveBtn);
+
+    await waitFor(() => expect(archiveCalls).toBe(1));
+
+    // Reject first archive attempt and verify retry works once unlocked.
+    resolveArchiveFirst(
+      teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Archive unavailable"),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Archive unavailable",
+    );
+
+    const retryArchiveBtn = screen.getByRole("button", {
+      name: "Confirm archive",
+    });
+    fireEvent.click(retryArchiveBtn);
+    fireEvent.click(retryArchiveBtn);
+    await waitFor(() => expect(onCloseArchive).toHaveBeenCalledOnce());
+    expect(archiveCalls).toBe(2);
+
+    // Verify restore dialog lock and unlock on failure.
+    let resolveRestoreFirst!: (value: unknown) => void;
+    let restoreCalls = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/restore",
+      () => {
+        restoreCalls += 1;
+        if (restoreCalls === 1) {
+          return new Promise((resolve) => {
+            resolveRestoreFirst = resolve;
+          });
+        }
+        return {
+          agent: { ...agent, configuration_revision: 6, status: "active" },
+        };
+      },
+    );
+
+    const archivedAgent = {
+      ...agent,
+      archived_at: "2026-12-02T00:00:00Z",
+      configuration_revision: 5,
+      status: "archived" as const,
+    };
+    const archivedRoom = {
+      ...room,
+      archived_at: "2026-12-02T00:00:00Z",
+      direct_peer_archived: true,
+    };
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperRoomWorkspace
+              accountId="acc-1"
+              agentActorId="actor-lock"
+              archiveOpen={false}
+              currentActorId="actor-owner"
+              directAgent={archivedAgent}
+              editOpen={false}
+              isRunning={false}
+              onCloseArchive={onCloseArchive}
+              onCloseEdit={vi.fn()}
+              onCloseRestore={onCloseRestore}
+              onOpenRestore={vi.fn()}
+              onOpenRoutines={vi.fn()}
+              onOpenTaskPanel={vi.fn()}
+              restoreOpen
+              room={archivedRoom}
+              rooms={[archivedRoom]}
+              tenantAgents={[archivedAgent]}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const confirmRestoreBtn = await screen.findByRole("button", {
+      name: "Confirm restore",
+    });
+    fireEvent.click(confirmRestoreBtn);
+    fireEvent.click(confirmRestoreBtn);
+    await waitFor(() => expect(restoreCalls).toBe(1));
+
+    resolveRestoreFirst(
+      teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Restore unavailable"),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Restore unavailable",
+    );
+
+    const retryRestoreBtn = screen.getByRole("button", {
+      name: "Confirm restore",
+    });
+    fireEvent.click(retryRestoreBtn);
+    fireEvent.click(retryRestoreBtn);
+    await waitFor(() => expect(onCloseRestore).toHaveBeenCalledOnce());
+    expect(restoreCalls).toBe(2);
+  });
+
+  it("blocks same-tick double clicks in sidebar and shell helper archive/restore hosts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const agent = makeAgent("actor-sidebar-lock", "Sidebar Helper", {
+      configuration_revision: 2,
+    });
+    const room = makeDirectRoom(
+      "room-sidebar-lock",
+      "actor-sidebar-lock",
+      "Sidebar Helper",
+    );
+    const archivedRoom = makeDirectRoom(
+      "room-shell-restore",
+      "actor-shell-restore",
+      "Shell Archived Helper",
+      {
+        archived_at: "2026-12-02T00:00:00Z",
+        direct_peer_archived: true,
+      },
+    );
+
+    let resolveSidebarArchive!: (value: unknown) => void;
+    let sidebarArchiveCalls = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview",
+      () => ({
+        active_runs: [],
+        configuration_revision: 2,
+        open_work_items: [],
+        pending_decisions: [],
+        routines_to_pause: [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/archive",
+      () => {
+        sidebarArchiveCalls += 1;
+        return new Promise((resolve) => {
+          resolveSidebarArchive = resolve;
+        });
+      },
+    );
+
+    let resolveShellRestore!: (value: unknown) => void;
+    let shellRestoreCalls = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/restore",
+      () => {
+        shellRestoreCalls += 1;
+        return new Promise((resolve) => {
+          resolveShellRestore = resolve;
+        });
+      },
+    );
+
+    function Harness() {
+      const { client } = useTeamHubRuntime();
+      const t = useT();
+      const sidebarState = useSidebarHelpers({
+        accountId: "acc-1",
+        actorId: "actor-owner",
+        agents: [agent],
+        client,
+        restoreRoomArchive: vi.fn().mockResolvedValue(undefined),
+        rooms: [room],
+        t,
+        tenantId: "t-1",
+      });
+      const shellController = useRoomShellHelpers({
+        rooms: [archivedRoom],
+        tenantId: "t-1",
+      });
+
+      return (
+        <div>
+          <button
+            onClick={() =>
+              sidebarState.setArchiveHelperTarget({
+                agent,
+                isWorking: false,
+                room,
+              })
+            }
+            type="button"
+          >
+            Open sidebar archive
+          </button>
+          <button
+            onClick={() =>
+              shellController.requestRestore({
+                actorId: "actor-shell-restore",
+                configurationRevision: 3,
+                isArchivedAgent: true,
+                name: "Shell Archived Helper",
+                roomId: archivedRoom.id,
+              })
+            }
+            type="button"
+          >
+            Open shell restore
+          </button>
+          <SidebarHelperDialogsHost
+            accountId="acc-1"
+            actorId="actor-owner"
+            archivedChats={[]}
+            canArchiveOrRestoreRoom={() => true}
+            onOpenAdvancedTemplates={vi.fn()}
+            state={sidebarState}
+            tenantId="t-1"
+          />
+          <RoomShellHelpersHost
+            accountId="acc-1"
+            controller={shellController}
+            tenantId="t-1"
+          />
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <Harness />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open sidebar archive" }),
+    );
+    const confirmArchiveBtn = await screen.findByRole("button", {
+      name: "Confirm archive",
+    });
+    fireEvent.click(confirmArchiveBtn);
+    fireEvent.click(confirmArchiveBtn);
+    await waitFor(() => expect(sidebarArchiveCalls).toBe(1));
+    resolveSidebarArchive({
+      agent: { ...agent, configuration_revision: 3, status: "archived" },
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("helper-archive-dialog")).toBeNull(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open shell restore" }));
+    const confirmRestoreBtn = await screen.findByRole("button", {
+      name: "Confirm restore",
+    });
+    fireEvent.click(confirmRestoreBtn);
+    fireEvent.click(confirmRestoreBtn);
+    await waitFor(() => expect(shellRestoreCalls).toBe(1));
+    resolveShellRestore({
+      agent: makeAgent("actor-shell-restore", "Shell Archived Helper", {
+        configuration_revision: 4,
+      }),
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("helper-restore-dialog")).toBeNull(),
+    );
   });
 });

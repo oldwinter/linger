@@ -10,6 +10,7 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import {
   HelperArchiveDialog,
@@ -858,5 +859,127 @@ describe("helper lifecycle dialogs", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Confirm restore" }));
     expect(onConfirmRestore).toHaveBeenCalledOnce();
+  });
+
+  it("blocks same-tick double submits in HelperNewGoalDialog and unlocks after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectFirst!: (reason: unknown) => void;
+    let createCalls = 0;
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/work-items", () => {
+      createCalls += 1;
+      if (createCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return makeWorkItem({ id: "wi-retry", title: "Ship release checklist" });
+    });
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperNewGoalDialog
+            assigneeActorId="actor-1"
+            helperName="Move Helper"
+            onClose={onClose}
+            onCreated={onCreated}
+            roomId="room-1"
+            tenantId="t-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("Goal"), {
+      target: { value: "Ship release checklist" },
+    });
+    const submitBtn = screen.getByRole("button", { name: "Add goal" });
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(createCalls).toBe(1));
+
+    rejectFirst(
+      teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Transient backend lag"),
+    );
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add goal" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(createCalls).toBe(2);
+    expect(onCreated).toHaveBeenCalledOnce();
+  });
+
+  it("blocks same-tick double clicks in HelperCompleteGoalDialog and unlocks after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveFirst!: (value: unknown) => void;
+    let completeCalls = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
+      () => {
+        completeCalls += 1;
+        if (completeCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return {
+          agent: { actor: { id: "actor-1", display_name: "Move Helper" } },
+          suggested_handoff_targets: [],
+          work_item: makeWorkItem({
+            resolution: "completed",
+            state: "resolved",
+          }),
+        };
+      },
+    );
+    const onClose = vi.fn();
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperCompleteGoalDialog
+            candidates={[]}
+            helpers={[makeHelper()]}
+            onClose={onClose}
+            roomId="room-1"
+            sourceHelperActorId="actor-1"
+            sourceHelperName="Move Helper"
+            tenantId="t-1"
+            workItem={makeWorkItem()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm completion",
+    });
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(completeCalls).toBe(1));
+
+    resolveFirst(
+      teamHubErrorResponse(
+        503,
+        "SERVICE_UNAVAILABLE",
+        "Goal completion failed",
+      ),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Goal completion failed",
+    );
+
+    const retryBtn = screen.getByRole("button", {
+      name: "Confirm completion",
+    });
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(completeCalls).toBe(2);
   });
 });

@@ -123,6 +123,8 @@ export function HelperRoomWorkspace({
     ReadonlySet<string>
   >(() => new Set());
   const deletingKnowledgeIdsRef = useRef<Set<string>>(new Set());
+  const archiveInFlightRef = useRef(false);
+  const restoreInFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -344,6 +346,9 @@ export function HelperRoomWorkspace({
         roomId: room.id,
         tenantId,
       }),
+    onSettled: () => {
+      archiveInFlightRef.current = false;
+    },
     onSuccess: () => {
       showToast({
         message: t(sm.archiveSuccess, { name: helper.name }),
@@ -361,6 +366,9 @@ export function HelperRoomWorkspace({
         roomId: room.id,
         tenantId,
       }),
+    onSettled: () => {
+      restoreInFlightRef.current = false;
+    },
     onSuccess: () => {
       showToast({
         message: t(sm.restoreSuccess, { name: helper.name }),
@@ -369,6 +377,18 @@ export function HelperRoomWorkspace({
       onCloseRestore();
     },
   });
+
+  function handleConfirmArchive() {
+    if (archiveInFlightRef.current || archiveMutation.isPending) return;
+    archiveInFlightRef.current = true;
+    archiveMutation.mutate();
+  }
+
+  function handleConfirmRestore() {
+    if (restoreInFlightRef.current || restoreMutation.isPending) return;
+    restoreInFlightRef.current = true;
+    restoreMutation.mutate();
+  }
 
   const deleteKnowledgeMutation = useMutation({
     mutationFn: (sourceId: string) =>
@@ -555,10 +575,11 @@ export function HelperRoomWorkspace({
           helperName={helper.name}
           isPending={archiveMutation.isPending}
           onClose={() => {
+            if (archiveInFlightRef.current || archiveMutation.isPending) return;
             archiveMutation.reset();
             onCloseArchive();
           }}
-          onConfirmArchive={() => archiveMutation.mutate()}
+          onConfirmArchive={handleConfirmArchive}
           pendingDecisionsCount={pendingDecisionsCount}
           purpose={helper.purpose}
           routines={routines}
@@ -573,10 +594,11 @@ export function HelperRoomWorkspace({
           helperName={helper.name}
           isPending={restoreMutation.isPending}
           onClose={() => {
+            if (restoreInFlightRef.current || restoreMutation.isPending) return;
             restoreMutation.reset();
             onCloseRestore();
           }}
-          onConfirmRestore={() => restoreMutation.mutate()}
+          onConfirmRestore={handleConfirmRestore}
         />
       ) : null}
     </>

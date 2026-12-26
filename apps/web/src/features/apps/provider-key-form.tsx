@@ -1,6 +1,6 @@
 import { ViewIcon, ViewOffIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -72,9 +72,13 @@ export function useProviderKeyForm({
   const formId = useId();
   const [apiKey, setApiKey] = useState("");
   const [visible, setVisible] = useState(false);
+  const saveInFlightRef = useRef(false);
 
   const mutation = useMutation({
     mutationFn: (value: string) => save(value),
+    onSettled: () => {
+      saveInFlightRef.current = false;
+    },
     onSuccess: () => {
       setApiKey("");
       setVisible(false);
@@ -84,6 +88,7 @@ export function useProviderKeyForm({
   const error = mutation.error ? describeError(mutation.error) : undefined;
 
   function cancel() {
+    if (saveInFlightRef.current || mutation.isPending) return;
     setApiKey("");
     setVisible(false);
     mutation.reset();
@@ -112,8 +117,10 @@ export function useProviderKeyForm({
       id={formId}
       onSubmit={(event) => {
         event.preventDefault();
-        if (apiKey.trim() && !mutation.isPending)
-          mutation.mutate(apiKey.trim());
+        const trimmed = apiKey.trim();
+        if (!trimmed || saveInFlightRef.current || mutation.isPending) return;
+        saveInFlightRef.current = true;
+        mutation.mutate(trimmed);
       }}
     >
       <Field
