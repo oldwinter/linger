@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearTeamHubQueries } from "@/features/rooms/bootstrap-queries";
 import { createTeamHubApi } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -526,6 +527,122 @@ describe("activity-group summary-lingerx", () => {
       activitySummaryStore.request(api, "other-room", sampleItem());
       await vi.advanceTimersByTimeAsync(100);
       expect(fetchRequest).toHaveBeenCalledTimes(route ? 1 : 2);
+    },
+  );
+
+  it.each([200, 404])(
+    "ignores a late %i after session clear on the same API",
+    async (status) => {
+      vi.useFakeTimers();
+      const item = sampleItem();
+      const response = (en: string) => ({
+        data: { summaries: { [item.segment_key]: { zh: "", en } } },
+        response: new Response(null, { status: 200 }),
+      });
+      let finish!: (result: unknown) => void;
+      const late = new Promise<unknown>((resolve) => {
+        finish = resolve;
+      });
+      const post = vi
+        .fn()
+        .mockReturnValueOnce(late)
+        .mockResolvedValue(response("New session"));
+      const { api } = createTestTeamHubRuntime().client;
+      api.POST = post as typeof api.POST;
+      activitySummaryStore.request(api, ROOM_ID, item);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(post).toHaveBeenCalledTimes(1);
+
+      clearTeamHubQueries({ removeQueries: vi.fn() });
+      activitySummaryStore.request(api, ROOM_ID, item);
+      activitySummaryStore.request(api, ROOM_ID, item);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(post).toHaveBeenCalledTimes(2);
+      finish(
+        status === 200
+          ? response("Old session")
+          : { response: new Response(null, { status }) },
+      );
+      await vi.advanceTimersByTimeAsync(1);
+      expect(activitySummaryStore.get(ROOM_ID, item.segment_key)?.en).toBe(
+        "New session",
+      );
+      activitySummaryStore.request(api, "other-room", item);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(post).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it.each(["cached", "offline", "disabled", "pending"])(
+    "starts a fresh lookup for the next account on the same API (%s)",
+    async (prior) => {
+      vi.useFakeTimers();
+      const entries = [
+        makeCommEntry("m1", "Prepare"),
+        makeCommEntry("m2", "Export"),
+      ];
+      const runtime = createTestTeamHubRuntime();
+      const key = sampleItem().segment_key;
+      const success = (en: string) => ({
+        data: { summaries: { [key]: { en, zh: "" } } },
+        response: new Response(null, { status: 200 }),
+      });
+      const post = vi.fn();
+      if (prior === "offline") post.mockRejectedValueOnce(new Error("offline"));
+      if (prior === "disabled")
+        post.mockResolvedValueOnce({
+          response: new Response(null, { status: 404 }),
+        });
+      if (prior === "pending")
+        post.mockResolvedValueOnce({
+          data: { pending: [key] },
+          response: new Response(null, { status: 200 }),
+        });
+      if (prior === "cached")
+        post.mockResolvedValueOnce(success("Old session"));
+      post.mockResolvedValue(success("New session"));
+      runtime.client.api.POST = post as typeof runtime.client.api.POST;
+      const group = (actor: string, items: ActivityEntry[] = entries) => (
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentActivityGroup
+            actorDisplayNames={DISPLAY_NAMES}
+            currentActorId={actor}
+            entries={items}
+            groupKey="export"
+            onInspectEntry={vi.fn()}
+            onOpenProfile={vi.fn()}
+            roomId={ROOM_ID}
+            settled
+          />
+        </TeamHubRuntimeProvider>
+      );
+      const view = render(group("account-a"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      if (prior === "cached")
+        expect(screen.getByText("Old session")).toBeInTheDocument();
+      view.unmount();
+      clearTeamHubQueries({ removeQueries: vi.fn() });
+      const next = render(group("account-b"));
+      expect(screen.queryByText("Old session")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(screen.getByText("New session")).toBeInTheDocument();
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post.mock.calls[1]![1].body.read_only).toBe(false);
+
+      act(() => clearTeamHubQueries({ removeQueries: vi.fn() }));
+      expect(screen.queryByText("New session")).toBeNull();
+      next.rerender(
+        group("account-b", [...entries, makeCommEntry("m3", "Verify")]),
+      );
+      act(() => clearTeamHubQueries({ removeQueries: vi.fn() }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(post).toHaveBeenCalledTimes(2);
     },
   );
 

@@ -6,6 +6,7 @@
  * ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
  */
 
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { ActivitySummaryRequestItem } from "./payload-builder";
@@ -183,7 +184,7 @@ class ActivitySummaryStore {
     return this.#rooms.size;
   }
 
-  /** Clears all cached entries and timers (test helper). */
+  /** Discard pending work and cached results when the TeamHub session ends. */
   reset(): void {
     for (const roomState of this.#rooms.values()) {
       if (roomState.batchTimer) clearTimeout(roomState.batchTimer);
@@ -193,6 +194,7 @@ class ActivitySummaryStore {
     this.#cache.clear();
     this.#retryAfter.clear();
     this.#endpointDisabled = false;
+    for (const key of [...this.#listeners.keys()]) this.#emit(key);
   }
 
   #getOrCreateRoomState(roomId: string, api: TeamHubApi): RoomBatchState {
@@ -440,6 +442,9 @@ async function postActivityGroupSummaryBatch(
 }
 
 export const activitySummaryStore = new ActivitySummaryStore();
+
+// The browser API instance survives sign-out and reauthentication.
+registerTeamHubCacheCleaner(() => activitySummaryStore.reset());
 
 /**
  * Triggers an immediate read-only refresh for pending collapsed activity group
