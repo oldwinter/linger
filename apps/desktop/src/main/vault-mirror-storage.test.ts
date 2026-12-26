@@ -4,6 +4,8 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { openObsidianPathWithXdg } from "./linux-desktop-open.js";
+import { openWithXdg } from "./open-url.js";
 import {
   VaultMirrorStorage,
   storageHosts,
@@ -374,4 +376,122 @@ describe("VaultMirrorStorage (Windows \\\\?\\ normalization & Linux headless gua
     expect(await wayland.openFolder(targetDir)).toEqual({ ok: true });
     expect(openWithXdg).toHaveBeenCalledExactlyOnceWith(targetDir);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "opens Obsidian vault mirror on Linux via allowlisted openObsidianWithXdg while openWithXdg rejects obsidian://",
+    async () => {
+      const activeLingerHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "linger-linux-obsidian-home-"),
+      );
+      tempDirs.push(activeLingerHome);
+
+      const mirrorDir = path.join(
+        activeLingerHome,
+        "instances",
+        "desktop",
+        "data",
+        "vault-mirror",
+        "ten_linux",
+        "act_owner",
+      );
+      await fs.mkdir(mirrorDir, { recursive: true });
+      const expectedRealDir = await fs.realpath(mirrorDir);
+
+      const captureFile = path.join(activeLingerHome, "xdg-capture.json");
+      const fakeXdg = path.join(activeLingerHome, "xdg-open");
+      await fs.writeFile(
+        fakeXdg,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const prev = fs.existsSync(${JSON.stringify(captureFile)})
+  ? JSON.parse(fs.readFileSync(${JSON.stringify(captureFile)}, "utf8"))
+  : [];
+prev.push(process.argv.slice(2));
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(prev));
+process.exit(0);
+`,
+        { mode: 0o700 },
+      );
+
+      // Reproduces the legacy broken wiring: openWithXdg rejects obsidian:// URLs.
+      const broken = new VaultMirrorStorage({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        resolveLocalHomeDir: () =>
+          path.join(activeLingerHome, "instances", "desktop"),
+        openPath: vi.fn(async () => ""),
+        openWithXdg: (target) => openWithXdg(target, { command: fakeXdg }),
+        showItemInFolder: vi.fn(),
+        openExternal: (url) => openWithXdg(url, { command: fakeXdg }),
+      });
+      expect(await broken.openInObsidian(mirrorDir)).toEqual({
+        ok: false,
+        code: "OPEN_FAILED",
+        message: "Refusing unsupported xdg-open URL",
+      });
+
+      // Fixed production wiring via storageHosts: openFolder uses openWithXdg and
+      // openInObsidian uses openObsidianPathWithXdg on Linux.
+      const { vaultMirrorStorage } = storageHosts(
+        { localmodelsBaseDirectory: () => undefined },
+        { home: activeLingerHome },
+        { openPath: vi.fn(async () => ""), showItemInFolder: vi.fn() },
+        (target) => openWithXdg(target, { command: fakeXdg }),
+        (url) => openWithXdg(url, { command: fakeXdg }),
+        {
+          platform: "linux",
+          env: { DISPLAY: ":0" },
+          openObsidianWithXdg: (url) =>
+            openObsidianPathWithXdg(url, { command: fakeXdg }),
+        },
+      );
+
+      expect(await vaultMirrorStorage.openFolder(mirrorDir)).toEqual({
+        ok: true,
+      });
+      expect(await vaultMirrorStorage.openInObsidian(mirrorDir)).toEqual({
+        ok: true,
+      });
+
+      const calls = JSON.parse(
+        await fs.readFile(captureFile, "utf8"),
+      ) as string[][];
+      expect(calls).toEqual([
+        [expectedRealDir],
+        [`obsidian://open?path=${encodeURIComponent(expectedRealDir)}`],
+      ]);
+
+      // Symlink escape remains blocked before invoking the Linux Obsidian opener.
+      const outsideDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "linger-outside-obsidian-"),
+      );
+      tempDirs.push(outsideDir);
+      const escapeLink = path.join(mirrorDir, "escape-link");
+      await fs.symlink(outsideDir, escapeLink);
+      expect(await vaultMirrorStorage.openInObsidian(escapeLink)).toEqual({
+        ok: false,
+        code: "OUTSIDE_ROOT",
+      });
+
+      // Headless Linux without DISPLAY / WAYLAND_DISPLAY fails closed before spawning xdg-open.
+      const headlessObsidian = vi.fn(async () => {});
+      const { vaultMirrorStorage: headlessMirror } = storageHosts(
+        { localmodelsBaseDirectory: () => undefined },
+        { home: activeLingerHome },
+        { openPath: vi.fn(async () => ""), showItemInFolder: vi.fn() },
+        (target) => openWithXdg(target, { command: fakeXdg }),
+        (url) => openWithXdg(url, { command: fakeXdg }),
+        {
+          platform: "linux",
+          env: {},
+          openObsidianWithXdg: headlessObsidian,
+        },
+      );
+      expect(await headlessMirror.openInObsidian(mirrorDir)).toMatchObject({
+        ok: false,
+        code: "OPEN_FAILED",
+      });
+      expect(headlessObsidian).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -131,6 +131,10 @@ import {
   ensureLinuxDesktopEntry,
   LINUX_DESKTOP_ENTRY_NAME,
 } from "./linux-desktop-entry.js";
+import {
+  openObsidianPathWithXdg,
+  openSafeArtifactFileWithXdg,
+} from "./linux-desktop-open.js";
 import { fileLogger, type Logger } from "./log.js";
 import { macRelaunchEnv, scheduleMacAppRelaunch } from "./macos-relaunch.js";
 import { MacPermissions } from "./mac-permissions.js";
@@ -1573,7 +1577,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
-      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
+      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal, {
+        openObsidianWithXdg: openObsidianPathWithXdg,
+      }),
       artifactFiles: new ArtifactFiles({
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
@@ -1581,7 +1587,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openExternal,
-        openWithXdg,
+        openFileWithXdg: openSafeArtifactFileWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
       agentPackages: createWindowAgentPackages(

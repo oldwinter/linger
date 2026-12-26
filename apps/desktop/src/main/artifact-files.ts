@@ -86,6 +86,7 @@ export interface ArtifactFilesOptions {
   ) => Promise<Response>;
   readonly openPath: (filePath: string) => Promise<string>;
   readonly openExternal?: (url: string) => Promise<void>;
+  readonly openFileWithXdg?: (filePath: string) => Promise<void>;
   readonly openWithXdg?: (filePath: string) => Promise<void>;
   readonly showItemInFolder: (targetPath: string) => void;
   readonly fetchTimeoutMs?: number;
@@ -150,6 +151,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
   ) => Promise<Response>;
   readonly #openPath: (filePath: string) => Promise<string>;
   readonly #openExternal?: (url: string) => Promise<void>;
+  readonly #openFileWithXdg?: (filePath: string) => Promise<void>;
   readonly #openWithXdg?: (filePath: string) => Promise<void>;
   readonly #showItemInFolder: (targetPath: string) => void;
   readonly #fetchTimeoutMs: number;
@@ -174,6 +176,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
     this.#fetchFile = options.fetchFile;
     this.#openPath = options.openPath;
     this.#openExternal = options.openExternal;
+    this.#openFileWithXdg = options.openFileWithXdg;
     this.#openWithXdg = options.openWithXdg;
     this.#showItemInFolder = options.showItemInFolder;
     this.#fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
@@ -958,9 +961,19 @@ export class ArtifactFiles implements ArtifactFilesHost {
         path: cleanTarget,
       };
     }
+    if (
+      isBlockedExecutableFile(
+        path.basename(cleanTarget),
+        undefined,
+        this.#platform,
+      )
+    ) {
+      return { ok: false, code: "EXECUTABLE_BLOCKED" };
+    }
     try {
-      if (this.#platform === "linux" && this.#openWithXdg) {
-        await this.#openWithXdg(cleanTarget);
+      const linuxFileOpener = this.#openFileWithXdg ?? this.#openWithXdg;
+      if (this.#platform === "linux" && linuxFileOpener) {
+        await linuxFileOpener(cleanTarget);
         return { ok: true, path: cleanTarget, cached };
       }
       const errMsg = await this.#openPath(cleanTarget);
