@@ -77,7 +77,8 @@ import dev.oldwinter.lingerx.core.isOfflineFullFallbackToSlim
 import dev.oldwinter.lingerx.core.phase
 import dev.oldwinter.lingerx.core.resolveTransparentRoute
 import dev.oldwinter.lingerx.core.routeOptions
-import dev.oldwinter.lingerx.ui.components.ExploreEntry
+import dev.oldwinter.lingerx.core.InterfaceMode
+import dev.oldwinter.lingerx.ui.components.InterfaceLayoutSwitcherCard
 import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -305,18 +306,9 @@ fun MoreScreen(
                             }
                             TownHairline(startInset = 37.dp)
                             WorkspaceRow(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings), { page = MorePage.SETTINGS })
-                            ExploreEntry()
                         }
-                        var desktopToolsOpen by rememberSaveable { mutableStateOf(false) }
-                        val toolsVisible = modes?.session?.simple == false || core.blockedTerminalCount > 0
-                        if (toolsVisible) {
+                        if (modes?.session?.policy?.showTerminals != false) {
                             SectionEyebrow(stringResource(R.string.workspace_more_section))
-                        } else {
-                            SettingsDisclosure(stringResource(R.string.workspace_more_section), desktopToolsOpen) {
-                                desktopToolsOpen = !desktopToolsOpen
-                            }
-                        }
-                        if (desktopToolsOpen || toolsVisible) {
                             Column {
                                 WorkspaceRow(R.drawable.ic_town_folder, stringResource(R.string.graphite_device_files), onOpenWorkspace)
                                 TownHairline(startInset = 37.dp)
@@ -626,11 +618,11 @@ fun MoreScreen(
                                     val label = stringResource(item.label)
                                     when (item) {
                                         PreferenceItem.MODE -> if (modes != null) {
-                                            WorkspaceRow(item.icon, label, modes.open, stringResource(when {
-                                                modes.session.preview -> R.string.mode_previewing
-                                                modes.session.simple -> R.string.mode_simple
-                                                else -> R.string.mode_expert
-                                            }))
+                                            InterfaceLayoutSwitcherCard(
+                                                activeMode = modes.session.effectiveMode,
+                                                onSelect = { next -> modes.session.choose(next) },
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                            )
                                         }
                                         PreferenceItem.APPEARANCE -> PreferenceChoice(
                                             item.icon, label,
@@ -806,6 +798,22 @@ fun MoreScreen(
                                         dotColor = if (nativeCoreActive) colors.successDot else colors.warn,
                                     )
                                 }
+                            }
+                        }
+                        if (modes != null && modes.session.policy.isEveryday && query.isBlank()) {
+                            SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+                                Text(
+                                    text = stringResource(R.string.mode_settings_engineering_cue),
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                )
+                                TownCompactButton(
+                                    label = stringResource(R.string.mode_switch_to_engineering),
+                                    onClick = {
+                                        haptics?.tick()
+                                        modes.session.choose(InterfaceMode.EXPERT)
+                                    },
+                                )
                             }
                         }
                         if (visible.isEmpty() && !showConnection && filtered.isEmpty() && !cacheVisible &&

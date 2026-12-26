@@ -12,7 +12,91 @@ import java.security.MessageDigest
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicBoolean
 
-enum class InterfaceMode { SIMPLE, EXPERT }
+enum class InterfaceMode {
+    SIMPLE,
+    EXPERT;
+
+    val layoutKind: InterfaceLayoutKind
+        get() = if (this == SIMPLE) InterfaceLayoutKind.EVERYDAY else InterfaceLayoutKind.ENGINEERING
+
+    fun toggled(): InterfaceMode = if (this == SIMPLE) EXPERT else SIMPLE
+}
+
+enum class InterfaceLayoutKind {
+    EVERYDAY,
+    ENGINEERING,
+}
+
+/**
+ * Declarative capability policy mapping persisted [InterfaceMode.SIMPLE] / [InterfaceMode.EXPERT]
+ * preferences to Everyday Mode vs Engineering Mode capabilities (parity with Web `layout-policy.ts`
+ * and iOS `InterfaceLayoutPolicy`).
+ */
+data class InterfaceLayoutPolicy(
+    val mode: InterfaceMode,
+    val layoutKind: InterfaceLayoutKind,
+    val showTerminals: Boolean,
+    val showWorkspaceBrowser: Boolean,
+    val showChatStatusTelemetry: Boolean,
+    val showContextTelemetryMenu: Boolean,
+    val showHardwareTelemetry: Boolean,
+    val showRawCodeDiffs: Boolean,
+    val showRawCliToolTraces: Boolean,
+    val simplifyApprovalCards: Boolean,
+    val showRoomOrganizeMenu: Boolean,
+    val showAdvancedRoomFilters: Boolean,
+    val showLibraryAndAutomations: Boolean,
+    val showPendingApprovals: Boolean,
+    val showGraduationPrompts: Boolean,
+    val showPreviewBanner: Boolean,
+) {
+    val isEveryday: Boolean get() = layoutKind == InterfaceLayoutKind.EVERYDAY
+    val isEngineering: Boolean get() = layoutKind == InterfaceLayoutKind.ENGINEERING
+
+    companion object {
+        val EVERYDAY = InterfaceLayoutPolicy(
+            mode = InterfaceMode.SIMPLE,
+            layoutKind = InterfaceLayoutKind.EVERYDAY,
+            showTerminals = false,
+            showWorkspaceBrowser = false,
+            showChatStatusTelemetry = false,
+            showContextTelemetryMenu = false,
+            showHardwareTelemetry = false,
+            showRawCodeDiffs = false,
+            showRawCliToolTraces = false,
+            simplifyApprovalCards = true,
+            showRoomOrganizeMenu = false,
+            showAdvancedRoomFilters = false,
+            showLibraryAndAutomations = true,
+            showPendingApprovals = true,
+            showGraduationPrompts = false,
+            showPreviewBanner = false,
+        )
+
+        val ENGINEERING = InterfaceLayoutPolicy(
+            mode = InterfaceMode.EXPERT,
+            layoutKind = InterfaceLayoutKind.ENGINEERING,
+            showTerminals = true,
+            showWorkspaceBrowser = true,
+            showChatStatusTelemetry = true,
+            showContextTelemetryMenu = true,
+            showHardwareTelemetry = true,
+            showRawCodeDiffs = true,
+            showRawCliToolTraces = true,
+            simplifyApprovalCards = false,
+            showRoomOrganizeMenu = true,
+            showAdvancedRoomFilters = true,
+            showLibraryAndAutomations = true,
+            showPendingApprovals = true,
+            showGraduationPrompts = false,
+            showPreviewBanner = false,
+        )
+
+        fun resolve(mode: InterfaceMode): InterfaceLayoutPolicy =
+            if (mode == InterfaceMode.SIMPLE) EVERYDAY else ENGINEERING
+    }
+}
+
 enum class AdvancedAction { ROUTINE, TERMINAL, JURY }
 
 @Serializable
@@ -71,7 +155,11 @@ class ModeSession(
         private set
     var preview by mutableStateOf(false)
         private set
-    val simple get() = !preview && history.mode == InterfaceMode.SIMPLE
+    val effectiveMode: InterfaceMode get() = history.mode
+    val simple: Boolean get() = history.mode == InterfaceMode.SIMPLE
+    val policy: InterfaceLayoutPolicy get() = InterfaceLayoutPolicy.resolve(effectiveMode)
+    val canShowGraduationPrompt: Boolean get() = false
+    val canShowPreviewBanner: Boolean get() = false
 
     private fun update(next: ModeHistory) {
         if (next != history) {
@@ -83,15 +171,28 @@ class ModeSession(
     fun active() = update(history.active(today()))
     fun explored() = update(history.copy(explored = true, activeDays = emptySet()))
     fun completed(action: AdvancedAction) = update(history.completed(today(), action))
-    fun invitation() = history.invitation(today())
+    fun invitation(): AdvancedAction? = null
     fun shown() = update(history.finish())
     fun choose(mode: InterfaceMode) {
         update(history.finish(mode))
         preview = false
     }
 
-    fun previewExpert() { preview = true }
-    fun returnToSimple() { preview = false }
+    fun toggleMode(): InterfaceMode {
+        val next = effectiveMode.toggled()
+        choose(next)
+        return next
+    }
+
+    @Deprecated("Temporary preview bar is retired; use choose(InterfaceMode.EXPERT) directly.")
+    fun previewExpert() {
+        choose(InterfaceMode.EXPERT)
+    }
+
+    @Deprecated("Temporary preview bar is retired; use choose(InterfaceMode.SIMPLE) directly.")
+    fun returnToSimple() {
+        choose(InterfaceMode.SIMPLE)
+    }
 }
 
 internal fun localKey(vararg parts: String): String =

@@ -1,26 +1,29 @@
 package dev.oldwinter.lingerx.ui.components
 
-import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -28,19 +31,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActionReceipt
 import dev.oldwinter.lingerx.core.AdvancedAction
-import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.ContextAvailability
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.ExperimentalFeaturesSession
+import dev.oldwinter.lingerx.core.InterfaceLayoutKind
 import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
@@ -48,10 +59,8 @@ import dev.oldwinter.lingerx.core.ModeSession
 import dev.oldwinter.lingerx.core.RoomAgentContextTelemetryDto
 import dev.oldwinter.lingerx.core.RoomsScopeDto
 import dev.oldwinter.lingerx.core.RootTab
-import dev.oldwinter.lingerx.core.canInvite
 import dev.oldwinter.lingerx.core.pendingCount
 import dev.oldwinter.lingerx.ui.theme.TownTheme
-import kotlinx.coroutines.delay
 
 internal class ModeControls(
     val session: ModeSession,
@@ -77,34 +86,20 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
     }
     key(session.target) {
         var picking by remember { mutableStateOf(false) }
-        val quickTalk by viewModel.companion.quickTalk.collectAsState()
         val controls = ModeControls(
-            session, core, state.pendingCount(), !quickTalk.open && !picking && state.canInvite(),
-            { picking = true }, viewModel::openTool, viewModel::beginAction,
+            session = session,
+            core = core,
+            pending = state.pendingCount(),
+            canInvite = false,
+            open = { picking = true },
+            tool = viewModel::openTool,
+            begin = viewModel::beginAction,
         )
         CompositionLocalProvider(
             LocalModes provides controls,
             LocalExperimentalFeatures provides labsSession,
         ) {
-            val previewBar = session.preview && state.route !is AppRoute.Connect && state.route !is AppRoute.Voice
-            Column {
-                if (previewBar) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().background(TownTheme.colors.muted)
-                            .statusBarsPadding().padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        TownCompactButton(stringResource(R.string.mode_return), session::returnToSimple)
-                        TownCompactButton(stringResource(R.string.mode_default), {
-                            session.choose(InterfaceMode.EXPERT)
-                        }, primary = true)
-                    }
-                }
-                Box(if (previewBar) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier) {
-                    content()
-                }
-            }
-            BackHandler(enabled = previewBar && !picking) { session.returnToSimple() }
+            content()
             if (picking && !core.biometricLocked) {
                 TownModalSheet(
                     onDismissRequest = { picking = false },
@@ -112,25 +107,158 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
                     subtitle = stringResource(R.string.mode_local),
                     scrollable = true,
                 ) {
-                    InterfaceMode.entries.forEach { mode ->
-                        val simple = mode == InterfaceMode.SIMPLE
-                        TownSheetActionRow(
-                            iconRes = if (simple) R.drawable.ic_town_rooms else R.drawable.ic_town_work,
-                            label = stringResource(if (simple) R.string.mode_simple else R.string.mode_expert),
-                            subtitle = stringResource(if (simple) R.string.mode_simple_hint else R.string.mode_expert_hint),
-                            subtitleMaxLines = Int.MAX_VALUE,
-                            trailingText = if (session.history.mode == mode) stringResource(R.string.mode_current) else null,
-                            showChevron = false,
-                            onClick = { session.choose(mode); picking = false },
+                    InterfaceLayoutSwitcherCard(
+                        activeMode = session.effectiveMode,
+                        showHeader = false,
+                        onSelect = { mode ->
+                            session.choose(mode)
+                            picking = false
+                        },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Raycast x Orca two-card inline Interface Layout hot-switcher.
+ * Switches instantaneously between Everyday Mode and Engineering Mode with zero restart
+ * while keeping composer drafts and active conversations intact.
+ */
+@Composable
+internal fun InterfaceLayoutSwitcherCard(
+    activeMode: InterfaceMode,
+    onSelect: (InterfaceMode) -> Unit,
+    modifier: Modifier = Modifier,
+    showHeader: Boolean = true,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (showHeader) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.mode_title),
+                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                )
+                Text(
+                    text = stringResource(R.string.mode_local),
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Max),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            InterfaceMode.entries.forEach { mode ->
+                val isEveryday = mode == InterfaceMode.SIMPLE
+                val isSelected = activeMode == mode
+                val title = stringResource(if (isEveryday) R.string.mode_simple else R.string.mode_expert)
+                val summary = stringResource(if (isEveryday) R.string.mode_simple_hint else R.string.mode_expert_hint)
+                val shape = RoundedCornerShape(12.dp)
+                val borderColor = if (isSelected) colors.ink.copy(alpha = 0.45f) else colors.borderHairline
+                val borderWidth = if (isSelected) 1.5.dp else 0.75.dp
+                val bgColor = if (isSelected) colors.surface else colors.muted.copy(alpha = 0.65f)
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(shape)
+                        .background(bgColor)
+                        .border(borderWidth, borderColor, shape)
+                        .semantics {
+                            selected = isSelected
+                            contentDescription = "$title. $summary"
+                        }
+                        .clickable(role = Role.RadioButton) {
+                            if (activeMode != mode) {
+                                haptics?.tick()
+                                onSelect(mode)
+                            }
+                        }
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        LayoutWireframePreview(
+                            kind = mode.layoutKind,
+                            selected = isSelected,
                         )
+                        if (isSelected) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(5.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.ink)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                TownIcon(
+                                    resId = R.drawable.ic_town_check,
+                                    contentDescription = null,
+                                    size = 9.5.dp,
+                                    tint = colors.surface,
+                                )
+                                Text(
+                                    text = stringResource(R.string.mode_current),
+                                    style = TownTheme.typography.badge.copy(
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = colors.surface,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surface.copy(alpha = 0.85f))
+                                    .border(1.25.dp, colors.inkSubtle.copy(alpha = 0.65f), CircleShape),
+                            )
+                        }
                     }
-                    if (session.simple) {
-                        TownCompactButton(
-                            stringResource(R.string.mode_preview),
-                            { session.previewExpert(); picking = false },
-                            fillWidth = true,
-                        )
-                    }
+
+                    Text(
+                        text = title,
+                        style = TownTheme.typography.rowTitle.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Text(
+                        text = summary,
+                        style = TownTheme.typography.badge.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Normal,
+                            lineHeight = 15.5.sp,
+                        ),
+                        color = colors.inkMuted,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -138,80 +266,163 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
 }
 
 @Composable
+private fun LayoutWireframePreview(
+    kind: InterfaceLayoutKind,
+    selected: Boolean,
+) {
+    val colors = TownTheme.colors
+    val ink = colors.ink
+    val shape = RoundedCornerShape(8.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .clip(shape)
+            .background(colors.canvas.copy(alpha = 0.9f))
+            .border(0.6.dp, colors.borderHairline, shape),
+    ) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(62.dp)) {
+            val w = size.width
+            val h = size.height
+            val dp1 = 1.dp.toPx()
+
+            fun fillBox(x: Float, y: Float, bw: Float, bh: Float, radius: Float, alpha: Float) {
+                drawRoundRect(
+                    color = ink.copy(alpha = alpha),
+                    topLeft = Offset(x, y),
+                    size = Size(bw, bh),
+                    cornerRadius = CornerRadius(radius, radius),
+                )
+            }
+
+            if (kind == InterfaceLayoutKind.EVERYDAY) {
+                // Calm single-column conversation + clean artifact preview card + composer bar
+                fillBox(6 * dp1, 6 * dp1, w * 0.34f, 4.5f * dp1, 2 * dp1, if (selected) 0.36f else 0.24f)
+                fillBox(w - 18 * dp1, 6 * dp1, 12 * dp1, 4.5f * dp1, 2 * dp1, 0.14f)
+
+                fillBox(6 * dp1, 16 * dp1, w * 0.62f, 5 * dp1, 2 * dp1, 0.16f)
+                fillBox(6 * dp1, 23 * dp1, w * 0.44f, 4 * dp1, 2 * dp1, 0.10f)
+
+                fillBox(6 * dp1, 31 * dp1, w - 12 * dp1, 15 * dp1, 4 * dp1, if (selected) 0.09f else 0.06f)
+                fillBox(11 * dp1, 35 * dp1, w * 0.32f, 3.5f * dp1, 1.5f * dp1, 0.26f)
+                fillBox(11 * dp1, 40.5f * dp1, w * 0.52f, 2.5f * dp1, 1.2f * dp1, 0.14f)
+
+                drawRoundRect(
+                    color = ink.copy(alpha = if (selected) 0.28f else 0.18f),
+                    topLeft = Offset(6 * dp1, h - 12 * dp1),
+                    size = Size(w - 12 * dp1, 7.5f * dp1),
+                    cornerRadius = CornerRadius(4 * dp1, 4 * dp1),
+                    style = Stroke(width = dp1),
+                )
+            } else {
+                // Engineering workbench: split rail + telemetry strip + chat/diff + terminal pane
+                val railW = w * 0.20f
+                fillBox(5 * dp1, 5 * dp1, railW, h - 10 * dp1, 3 * dp1, 0.07f)
+                fillBox(8 * dp1, 9 * dp1, railW - 6 * dp1, 4 * dp1, 1.5f * dp1, 0.28f)
+                fillBox(8 * dp1, 16 * dp1, railW - 8 * dp1, 3 * dp1, 1.5f * dp1, 0.16f)
+                fillBox(8 * dp1, 22 * dp1, railW - 6 * dp1, 3 * dp1, 1.5f * dp1, 0.16f)
+                fillBox(8 * dp1, 28 * dp1, railW - 10 * dp1, 3 * dp1, 1.5f * dp1, 0.14f)
+
+                val mainX = railW + 9 * dp1
+                val mainW = w - mainX - 5 * dp1
+                fillBox(mainX, 5 * dp1, mainW * 0.28f, 4.5f * dp1, 2 * dp1, if (selected) 0.34f else 0.22f)
+                fillBox(mainX + mainW * 0.32f, 5 * dp1, mainW * 0.24f, 4.5f * dp1, 2 * dp1, 0.16f)
+                fillBox(mainX + mainW * 0.60f, 5 * dp1, mainW * 0.24f, 4.5f * dp1, 2 * dp1, 0.16f)
+
+                fillBox(mainX, 13 * dp1, mainW, 21 * dp1, 3 * dp1, 0.06f)
+                fillBox(mainX + 4 * dp1, 17 * dp1, mainW * 0.56f, 3.5f * dp1, 1.5f * dp1, 0.20f)
+                fillBox(mainX + 4 * dp1, 23 * dp1, mainW * 0.72f, 3 * dp1, 1.5f * dp1, 0.14f)
+
+                fillBox(mainX, 37 * dp1, mainW, h - 42 * dp1, 3 * dp1, if (selected) 0.14f else 0.10f)
+                fillBox(mainX + 4 * dp1, 41 * dp1, mainW * 0.34f, 2.5f * dp1, dp1, 0.38f)
+                fillBox(mainX + 4 * dp1, 46 * dp1, mainW * 0.58f, 2.5f * dp1, dp1, 0.24f)
+                fillBox(mainX + 4 * dp1, 51 * dp1, mainW * 0.44f, 2.5f * dp1, dp1, 0.20f)
+            }
+        }
+    }
+}
+
+/** Compact top-bar pill for symmetric one-tap Everyday <-> Engineering hot-switching. */
+@Composable
+internal fun InterfaceLayoutModePill(
+    modifier: Modifier = Modifier,
+) {
+    val controls = LocalModes.current ?: return
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val isEveryday = controls.session.policy.isEveryday
+    val shortLabel = stringResource(if (isEveryday) R.string.mode_everyday_short else R.string.mode_engineering_short)
+    val switchA11y = stringResource(
+        if (isEveryday) R.string.mode_switch_to_engineering else R.string.mode_switch_to_everyday,
+    )
+
+    Box(
+        modifier = modifier
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .semantics { contentDescription = "$switchA11y ($shortLabel)" }
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                controls.session.toggleMode()
+            }
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(colors.muted)
+                .border(0.6.dp, colors.borderHairline, CircleShape)
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (isEveryday) colors.inkMuted else colors.infoDot),
+            )
+            Text(
+                text = shortLabel,
+                style = TownTheme.typography.badge.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                color = colors.inkSecondary,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** One-tap symmetric hot-switch entry inside chat options sheets. */
+@Composable
 internal fun ModeMenuRow(onClose: () -> Unit = {}) {
     val controls = LocalModes.current ?: return
+    val haptics = TownTheme.haptics
+    val isEveryday = controls.session.policy.isEveryday
     TownSheetActionRow(
-        iconRes = R.drawable.ic_town_settings,
-        label = stringResource(R.string.mode_title),
-        trailingText = stringResource(when {
-            controls.session.preview -> R.string.mode_previewing
-            controls.session.simple -> R.string.mode_simple
-            else -> R.string.mode_expert
-        }),
-        onClick = { onClose(); controls.open() },
+        iconRes = R.drawable.ic_graphite_monitor,
+        label = stringResource(
+            if (isEveryday) R.string.mode_switch_to_engineering else R.string.mode_switch_to_everyday,
+        ),
+        trailingText = stringResource(
+            if (isEveryday) R.string.mode_everyday_short else R.string.mode_engineering_short,
+        ),
+        showChevron = false,
+        onClick = {
+            haptics?.tick()
+            controls.session.toggleMode()
+            onClose()
+        },
     )
 }
 
+/** Retired passive exploration row retained as a no-op compatibility stub. */
 @Composable
-internal fun ExploreEntry() {
-    val controls = LocalModes.current ?: return
-    val session = controls.session
-    var show by remember(session) { mutableStateOf(false) }
-    LaunchedEffect(session.history.canExplore) {
-        if (session.history.canExplore) show = true
-    }
-    if (show && session.simple && session.history.eligible && !controls.core.biometricLocked) {
-        TownSheetActionRow(
-            iconRes = R.drawable.ic_town_live,
-            label = stringResource(R.string.mode_explore),
-            onClick = session::previewExpert,
-        )
-        LaunchedEffect(session) { session.explored() }
-    }
-}
+internal fun ExploreEntry() = Unit
 
+/** Retired graduation invitation banner retained as a no-op compatibility stub. */
 @Composable
-internal fun ModeInvitation(idle: Boolean) {
-    val controls = LocalModes.current ?: return
-    val session = controls.session
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    if (!idle || !controls.canInvite || !session.simple || lifecycle != Lifecycle.State.RESUMED) return
-    var displayed by remember(session) { mutableStateOf<AdvancedAction?>(null) }
-    val reason = displayed ?: session.invitation() ?: return
-    LaunchedEffect(session, reason) {
-        delay(1200)
-        if (session.invitation() == reason) displayed = reason
-    }
-    if (displayed == null) return
-    LaunchedEffect(session) { session.shown() }
-    Column(Modifier.fillMaxWidth().background(TownTheme.colors.muted).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                stringResource(when (reason) {
-                    AdvancedAction.ROUTINE -> R.string.mode_why_routine
-                    AdvancedAction.TERMINAL -> R.string.mode_why_terminal
-                    AdvancedAction.JURY -> R.string.mode_why_jury
-                }),
-                modifier = Modifier.weight(1f),
-                style = TownTheme.typography.rowTitle,
-                color = TownTheme.colors.ink,
-            )
-            TownCompactIconButton(R.drawable.ic_town_close, stringResource(R.string.common_close), {
-                displayed = null
-            })
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TownCompactButton(stringResource(R.string.mode_stay), {
-                session.choose(InterfaceMode.SIMPLE)
-                displayed = null
-            })
-            TownCompactButton(stringResource(R.string.mode_preview), {
-                session.previewExpert()
-                displayed = null
-            }, primary = true)
-        }
-    }
-}
+internal fun ModeInvitation(idle: Boolean) = Unit
 
 @Composable
 internal fun ChatStatus(items: List<RoomAgentContextTelemetryDto>, onContext: () -> Unit) {

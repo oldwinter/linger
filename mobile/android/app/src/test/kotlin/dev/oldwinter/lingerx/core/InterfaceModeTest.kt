@@ -36,6 +36,111 @@ class InterfaceModeTest {
     }
 
     @Test
+    fun zeroMigrationLegacySharedPreferencesJsonDeserialization() {
+        // Legacy persisted JSON payloads stored under SharedPreferences("interface_modes_v1")
+        // with raw enum names "SIMPLE" / "EXPERT" and historical graduation fields must decode cleanly.
+        val legacySimpleJson =
+            """{"choice":"SIMPLE","upgraded":false,"activeDays":[20450,20451,20452,20453,20454],"operations":{"20454":3},"lastAction":"TERMINAL","explored":false,"prompted":false}"""
+        val decodedSimple = CoreBridgeJson.decodeFromString<ModeHistory>(legacySimpleJson)
+        assertEquals(InterfaceMode.SIMPLE, decodedSimple.mode)
+        val simpleSession = ModeSession("device", decodedSimple, { day }) {}
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, simpleSession.policy)
+        assertNull(simpleSession.invitation())
+        assertFalse(simpleSession.canShowGraduationPrompt)
+        assertFalse(simpleSession.canShowPreviewBanner)
+
+        val legacyExpertJson =
+            """{"choice":"EXPERT","upgraded":true,"activeDays":[],"operations":{},"explored":true,"prompted":true}"""
+        val decodedExpert = CoreBridgeJson.decodeFromString<ModeHistory>(legacyExpertJson)
+        assertEquals(InterfaceMode.EXPERT, decodedExpert.mode)
+        val expertSession = ModeSession("device", decodedExpert, { day }) {}
+        assertEquals(InterfaceLayoutPolicy.ENGINEERING, expertSession.policy)
+    }
+
+    @Test
+    fun declarativeLayoutPolicyCapabilities() {
+        val everyday = InterfaceLayoutPolicy.resolve(InterfaceMode.SIMPLE)
+        assertEquals(InterfaceMode.SIMPLE, everyday.mode)
+        assertEquals(InterfaceLayoutKind.EVERYDAY, everyday.layoutKind)
+        assertTrue(everyday.isEveryday)
+        assertFalse(everyday.isEngineering)
+        assertFalse(everyday.showTerminals)
+        assertFalse(everyday.showWorkspaceBrowser)
+        assertFalse(everyday.showChatStatusTelemetry)
+        assertFalse(everyday.showContextTelemetryMenu)
+        assertFalse(everyday.showHardwareTelemetry)
+        assertFalse(everyday.showRawCodeDiffs)
+        assertFalse(everyday.showRawCliToolTraces)
+        assertTrue(everyday.simplifyApprovalCards)
+        assertTrue(everyday.showLibraryAndAutomations)
+        assertTrue(everyday.showPendingApprovals)
+        assertFalse(everyday.showGraduationPrompts)
+        assertFalse(everyday.showPreviewBanner)
+
+        val engineering = InterfaceLayoutPolicy.resolve(InterfaceMode.EXPERT)
+        assertEquals(InterfaceMode.EXPERT, engineering.mode)
+        assertEquals(InterfaceLayoutKind.ENGINEERING, engineering.layoutKind)
+        assertTrue(engineering.isEngineering)
+        assertFalse(engineering.isEveryday)
+        assertTrue(engineering.showTerminals)
+        assertTrue(engineering.showWorkspaceBrowser)
+        assertTrue(engineering.showChatStatusTelemetry)
+        assertTrue(engineering.showContextTelemetryMenu)
+        assertTrue(engineering.showHardwareTelemetry)
+        assertTrue(engineering.showRawCodeDiffs)
+        assertTrue(engineering.showRawCliToolTraces)
+        assertFalse(engineering.simplifyApprovalCards)
+        assertTrue(engineering.showLibraryAndAutomations)
+        assertTrue(engineering.showPendingApprovals)
+        assertFalse(engineering.showGraduationPrompts)
+        assertFalse(engineering.showPreviewBanner)
+    }
+
+    @Test
+    fun symmetricHotSwitchPersistsDirectlyAndNeverActivatesPreviewOrGraduation() {
+        var disk = ModeHistory()
+        var saves = 0
+        val session = ModeSession("phone", disk, { day }) {
+            disk = it
+            saves++
+        }
+        assertEquals(InterfaceMode.SIMPLE, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, session.policy)
+        assertFalse(session.preview)
+        assertFalse(session.canShowPreviewBanner)
+        assertFalse(session.canShowGraduationPrompt)
+
+        // Toggle Everyday -> Engineering
+        assertEquals(InterfaceMode.EXPERT, session.toggleMode())
+        assertEquals(InterfaceMode.EXPERT, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.ENGINEERING, session.policy)
+        assertEquals(InterfaceMode.EXPERT, disk.mode)
+        assertFalse(session.preview)
+        assertEquals(1, saves)
+
+        // Toggle Engineering -> Everyday
+        assertEquals(InterfaceMode.SIMPLE, session.toggleMode())
+        assertEquals(InterfaceMode.SIMPLE, session.effectiveMode)
+        assertEquals(InterfaceLayoutPolicy.EVERYDAY, session.policy)
+        assertEquals(InterfaceMode.SIMPLE, disk.mode)
+        assertFalse(session.preview)
+        assertEquals(2, saves)
+    }
+
+    @Test
+    fun graduationExamPromptsRemainSuppressedEvenAfterHeavyUsage() {
+        var history = ModeHistory()
+        repeat(6) { idx ->
+            history = history.active(day + idx).completed(day + idx, terminal)
+        }
+        val session = ModeSession("phone", history, { day + 5 }) {}
+        assertNull(session.invitation())
+        assertFalse(session.canShowGraduationPrompt)
+        assertFalse(session.canShowPreviewBanner)
+        assertFalse(session.preview)
+    }
+
+    @Test
     fun upgradeIncludesExistingAccountsOnlyAndSupportsOldHostProfiles() {
         val next = studio.copy(id = "office", accountId = "sam")
         val legacy = legacyOwners(listOf(studio, next, HostProfileDto(id = "old")))
@@ -61,37 +166,6 @@ class InterfaceModeTest {
         assertNotEquals(draft(online), draft(otherAccount))
         assertNotEquals(draft(online), draft(online.copy(tenantId = "two")))
         assertNull(CoreScopeDto().modeAccount())
-    }
-
-    @Test
-    fun fiveDistinctDaysOfferOnlyPassiveExplorationAndDoNotSpendInvitation() {
-        var history = ModeHistory()
-        repeat(4) { history = history.active(day + it).active(day + it) }
-        assertFalse(history.canExplore)
-        history = history.active(day + 40)
-        assertTrue(history.canExplore)
-        assertNull(history.invitation(day + 40))
-        val session = ModeSession("phone", history, { day + 41 }) {}
-        session.explored()
-        session.completed(routine)
-        assertFalse(session.history.canExplore)
-        assertTrue(session.simple)
-        assertFalse(session.history.prompted)
-        val later = session.history.completed(day + 42, terminal).completed(day + 42, jury)
-        assertEquals(jury, later.invitation(day + 42))
-    }
-
-    @Test
-    fun sevenLocalCalendarDaysIncludeDaySixAndExcludeDaySevenAcrossYearEnd() {
-        val first = ModeHistory().completed(day - 6, routine)
-        assertNull(first.invitation(day))
-        val twice = first.completed(day, routine)
-        assertNull(twice.invitation(day))
-        val enough = twice.completed(day, terminal)
-        assertEquals(terminal, enough.invitation(day))
-        assertNull(enough.invitation(day + 1))
-        assertNull(enough.invitation(day - 1))
-        assertEquals(setOf(day, day + 1), enough.completed(day + 1, jury).operations.keys)
     }
 
     @Test
@@ -155,63 +229,6 @@ class InterfaceModeTest {
         controller.runRoutineNow(item, "done")
         controller.deleteRoutine(item, "deleted")
         assertEquals(3, count)
-    }
-
-    @Test
-    fun previewAndReturnDoNotSaveAndShowingOnceSurvivesRestart() {
-        val ready = ModeHistory().completed(day - 1, routine).completed(day, jury).completed(day, terminal)
-        var disk = ready
-        var saves = 0
-        val session = ModeSession("phone", ready, { day }) { disk = it; saves++ }
-        session.previewExpert()
-        assertTrue(session.preview)
-        assertFalse(session.simple)
-        assertTrue(ModeSession("phone", disk) {}.simple)
-        session.returnToSimple()
-        assertEquals(0, saves)
-        session.shown()
-        session.shown()
-        assertEquals(1, saves)
-        assertTrue(disk.operations.isEmpty())
-        val restarted = ModeSession("phone", disk, { day }) {}
-        repeat(10) { restarted.completed(jury) }
-        assertNull(restarted.invitation())
-        assertFalse(restarted.history.canExplore)
-    }
-
-    @Test
-    fun decliningOrManuallySwitchingBackSilencesBothDiscoveryPaths() {
-        for (initial in listOf(ModeHistory(), ModeHistory(choice = InterfaceMode.EXPERT))) {
-            val session = ModeSession("phone", initial) {}
-            session.choose(InterfaceMode.SIMPLE)
-            var saved = session.history
-            repeat(10) { saved = saved.active(day + it).completed(day + it, terminal) }
-            assertFalse(saved.canExplore)
-            assertNull(saved.invitation(day + 9))
-            assertTrue(saved.operations.isEmpty())
-        }
-    }
-
-    @Test
-    fun inviteWaitsForForegroundHistoryWithoutActivityOrPendingDecisions() {
-        val idle = LingerUiState(core = paired)
-        assertTrue(idle.canInvite())
-        assertFalse(idle.copy(route = AppRoute.RoomChat("r")).canInvite())
-        assertFalse(idle.copy(route = AppRoute.Main(RootTab.MORE)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(suspended = true)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(online = false)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(biometricLocked = true)).canInvite())
-        assertFalse(idle.copy(core = paired.copy(phase = "reconnecting")).canInvite())
-        assertFalse(idle.copy(core = paired.copy(blockedTerminalCount = 1)).canInvite())
-        assertFalse(idle.copy(liveScope = LiveScopeDto(activeRuns = listOf(RoomRunStatusDto()))).canInvite())
-        val pending = listOf(PendingDecisionDto(roomId = "elsewhere"))
-        val busy = idle.copy(
-            core = paired.copy(pendingDecisionCount = 1),
-            roomsScope = RoomsScopeDto(pendingDecisions = pending),
-            liveScope = LiveScopeDto(pendingDecisions = pending, blockedTerminals = listOf(BlockedTerminalDto())),
-        )
-        assertFalse(busy.canInvite())
-        assertEquals(2, busy.pendingCount())
     }
 
     @Test

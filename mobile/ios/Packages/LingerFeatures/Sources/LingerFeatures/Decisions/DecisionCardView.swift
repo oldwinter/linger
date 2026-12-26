@@ -467,6 +467,7 @@ public struct DecisionCardView: View {
 private struct RuntimePermissionBody: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
+    @Environment(\.interfaceLayoutPolicy) private var layoutPolicy
 
     let card: DecisionCardDTO
     let payload: RuntimePermissionPayload
@@ -507,9 +508,24 @@ private struct RuntimePermissionBody: View {
     }
 
     var body: some View {
+        let simplify = layoutPolicy.simplifyApprovalCards
         let appLabel = payload.computerApp.map { $0.appName.isEmpty ? $0.bundleId : $0.appName } ?? ""
+        let everydayAppLabel = payload.computerApp?.appName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasTechnicalDetails = payload.hasExpandableDetails
+            || !payload.input.isEmpty
+            || (payload.cwd?.isEmpty == false)
+            || !payload.tool.isEmpty
         VStack(alignment: .leading, spacing: 8) {
-            if !payload.tool.isEmpty || !payload.kind.isEmpty || !appLabel.isEmpty {
+            if simplify {
+                if !everydayAppLabel.isEmpty {
+                    TownFlowLayout(spacing: 6, lineSpacing: 6) {
+                        TownBadge(
+                            label: TownL10n.format("decisions_computer_app_target", language: language, everydayAppLabel),
+                            dotColor: colors.infoDot
+                        )
+                    }
+                }
+            } else if !payload.tool.isEmpty || !payload.kind.isEmpty || !appLabel.isEmpty {
                 TownFlowLayout(spacing: 6, lineSpacing: 6) {
                     if !payload.tool.isEmpty {
                         TownBadge(label: TownL10n.format("decisions_tool_label", language: language, payload.tool))
@@ -534,7 +550,18 @@ private struct RuntimePermissionBody: View {
                     .lineLimit(2)
             }
 
-            if !payload.input.isEmpty {
+            if simplify {
+                let summaryKey = (payload.patch?.isEmpty == false)
+                    ? "mode_approval_file_change_summary"
+                    : "mode_approval_run_action_summary"
+                Text(TownL10n.string(summaryKey, language: language))
+                    .font(TownTypography.meta.weight(.medium))
+                    .foregroundStyle(colors.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
+            } else if !payload.input.isEmpty {
                 HStack(spacing: 8) {
                     Text(payload.input)
                         .font(TownTypography.code)
@@ -553,9 +580,11 @@ private struct RuntimePermissionBody: View {
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
             }
 
-            if payload.hasExpandableDetails {
+            if simplify ? hasTechnicalDetails : payload.hasExpandableDetails {
                 DecisionDetailsToggleRow(
-                    label: TownL10n.string("decisions_details", language: language),
+                    label: simplify
+                        ? TownL10n.string(expanded ? "mode_approval_hide_details" : "mode_approval_view_details", language: language)
+                        : TownL10n.string("decisions_details", language: language),
                     expanded: expanded
                 ) {
                     withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
@@ -563,13 +592,23 @@ private struct RuntimePermissionBody: View {
 
                 if expanded {
                     VStack(alignment: .leading, spacing: 8) {
-                        if !payload.input.isEmpty && (payload.input.contains("\n") || payload.input.count > 48) {
-                            Text(payload.input)
-                                .font(TownTypography.code)
-                                .foregroundStyle(colors.ink)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
+                        if simplify && !payload.tool.isEmpty {
+                            TownBadge(label: TownL10n.format("decisions_tool_label", language: language, payload.tool))
+                        }
+                        if !payload.input.isEmpty && (simplify || payload.input.contains("\n") || payload.input.count > 48) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(payload.input)
+                                    .font(TownTypography.code)
+                                    .foregroundStyle(colors.ink)
+                                if simplify, let cwd = payload.cwd, !cwd.isEmpty {
+                                    Text(cwd)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(colors.inkMuted)
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
                         }
                         if let patch = payload.patch, !patch.isEmpty {
                             DecisionDiffPlate(diff: patch)
@@ -1561,6 +1600,7 @@ private struct ExternalAccessRequestBody: View {
 private struct CliActionConfirmationBody: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
+    @Environment(\.interfaceLayoutPolicy) private var layoutPolicy
 
     let decoded: DecodedDecisionCard
     let payload: CliActionConfirmationPayload
@@ -1641,7 +1681,7 @@ private struct CliActionConfirmationBody: View {
                         dotColor: colors.dangerDot
                     )
                 }
-                if !payload.actionCode.isEmpty {
+                if !layoutPolicy.simplifyApprovalCards && !payload.actionCode.isEmpty {
                     TownBadge(label: payload.actionCode)
                 }
                 if pending, let cd = decoded.expiryCountdown(now: now) {
@@ -1687,11 +1727,20 @@ private struct CliActionConfirmationBody: View {
                 }
             } else {
                 // Layer 2: Server-frozen verified details
+                let simplify = layoutPolicy.simplifyApprovalCards
                 if !payload.targetSummary.isEmpty {
                     Text(TownL10n.format("decisions_target_label", language: language, payload.targetSummary))
                         .font(TownTypography.meta.weight(.medium))
                         .foregroundStyle(colors.ink)
                         .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(colors.muted))
+                } else if simplify {
+                    Text(TownL10n.string("mode_approval_run_action_summary", language: language))
+                        .font(TownTypography.meta.weight(.medium))
+                        .foregroundStyle(colors.inkSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1710,7 +1759,9 @@ private struct CliActionConfirmationBody: View {
                 let hasExpandable = !payload.frozenDiff.isEmpty || !payload.commandPreview.isEmpty || payload.targetSummary.count > 64
                 if hasExpandable {
                     DecisionDetailsToggleRow(
-                        label: TownL10n.string("decisions_cli_verified_details", language: language),
+                        label: simplify
+                            ? TownL10n.string(detailsExpanded ? "mode_approval_hide_details" : "mode_approval_view_details", language: language)
+                            : TownL10n.string("decisions_cli_verified_details", language: language),
                         expanded: detailsExpanded
                     ) {
                         withAnimation(.easeInOut(duration: 0.18)) { detailsExpanded.toggle() }

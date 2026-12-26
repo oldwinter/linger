@@ -211,11 +211,12 @@ fun LiveApprovalsScreen(
         onRefresh()
     }
 
-    val totalPending = scope.pendingDecisions.size + scope.blockedTerminals.size
+    val showTerminals = dev.oldwinter.lingerx.ui.components.LocalModes.current?.session?.policy?.showTerminals != false
     val visibleDecisions = scope.pendingDecisions
-    val visibleTerminals = scope.blockedTerminals
+    val visibleTerminals = if (showTerminals) scope.blockedTerminals else emptyList()
     val snoozedDecisions = scope.snoozedDecisions
-    val snoozedTerminals = scope.snoozedTerminals
+    val snoozedTerminals = if (showTerminals) scope.snoozedTerminals else emptyList()
+    val totalPending = visibleDecisions.size + visibleTerminals.size
     val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
 
@@ -284,27 +285,29 @@ fun LiveApprovalsScreen(
             .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
         WorkspaceHeader(stringResource(R.string.live_title), onHost, actions = {
-            Box(contentAlignment = Alignment.Center) {
-                TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_terminal,
-                    contentDescription = stringResource(R.string.terminals_nav_a11y),
-                    onClick = {
-                        haptics?.tick()
-                        onOpenTerminals()
-                    },
-                )
-                if (scope.blockedTerminals.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 10.dp, end = 9.dp)
-                            .size(9.5.dp)
-                            .clip(CircleShape)
-                            .background(colors.canvasFlush)
-                            .padding(1.25.dp)
-                            .clip(CircleShape)
-                            .background(colors.dangerDot),
+            if (showTerminals) {
+                Box(contentAlignment = Alignment.Center) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_terminal,
+                        contentDescription = stringResource(R.string.terminals_nav_a11y),
+                        onClick = {
+                            haptics?.tick()
+                            onOpenTerminals()
+                        },
                     )
+                    if (scope.blockedTerminals.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 9.dp)
+                                .size(9.5.dp)
+                                .clip(CircleShape)
+                                .background(colors.canvasFlush)
+                                .padding(1.25.dp)
+                                .clip(CircleShape)
+                                .background(colors.dangerDot),
+                        )
+                    }
                 }
             }
             TownCompactIconButton(

@@ -380,17 +380,6 @@ public struct MoreShellView: View {
             ) {
                 store.moreSubPage = .settings
             }
-
-            if store.modeSession.isSimple && store.modeSession.history.canExplore && !store.lockController.isLocked {
-                TownHairline(startInset: 38)
-                workspaceRow(
-                    icon: .townLive,
-                    title: TownL10n.string("mode_explore", language: language)
-                ) {
-                    store.modeSession.markExplored()
-                    store.previewExpertMode()
-                }
-            }
         }
 
         // Companion Surfaces (Voice, Morning Briefing, World Radio, Pinned Cards)
@@ -436,29 +425,10 @@ public struct MoreShellView: View {
             }
         }
 
-        // Desktop tools (visible in Expert mode or when blocked terminals exist; collapsible in Simple mode)
-        let toolsVisible = !store.isSimpleMode || store.core.blockedTerminalCount > 0
-        if toolsVisible {
+        // Desktop tools (Engineering Mode only; hidden in Everyday Mode for zero geek noise)
+        if store.layoutPolicy.showTerminals {
             sectionEyebrow(TownL10n.string("workspace_more_section", language: language))
-        } else {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    desktopToolsExpanded.toggle()
-                }
-            } label: {
-                HStack {
-                    Text(TownL10n.string("workspace_more_section", language: language))
-                        .font(TownTypography.rowTitle)
-                        .foregroundStyle(colors.ink)
-                    Spacer()
-                    TownIcon(desktopToolsExpanded ? .townChevronUp : .townChevronDown, size: 15, tint: colors.inkMuted)
-                }
-                .padding(.vertical, 8)
-            }
-            .buttonStyle(.plain)
-        }
 
-        if toolsVisible || desktopToolsExpanded {
             VStack(spacing: 0) {
                 workspaceRow(
                     icon: .townFolder,
@@ -933,22 +903,31 @@ public struct MoreShellView: View {
             liveCoreHealthCard
                 .id("coreHealth")
         }
+
+        if store.layoutPolicy.isEveryday && !searchResult.isSearching {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(TownL10n.string("mode_settings_engineering_cue", language: language))
+                    .font(TownTypography.meta)
+                    .foregroundStyle(colors.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                TownCompactButton(
+                    label: TownL10n.string("mode_switch_to_engineering", language: language)
+                ) {
+                    store.setInterfaceMode(.expert)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(cardSurface)
+        }
     }
 
     @ViewBuilder
     private func preferenceRowContent(_ item: SettingsPreferenceItem) -> some View {
         switch item {
         case .mode:
-            let modeDetail: String = {
-                if store.modeSession.preview { return TownL10n.string("mode_previewing", language: language) }
-                return TownL10n.string(store.isSimpleMode ? "mode_simple" : "mode_expert", language: language)
-            }()
-            workspaceRow(
-                icon: .graphiteMonitor,
-                title: TownL10n.string("mode_title", language: language),
-                detail: modeDetail
-            ) {
-                store.showModePicker = true
+            InterfaceLayoutSwitcherCard(activeMode: store.interfaceMode) { next in
+                store.setInterfaceMode(next)
             }
 
         case .appearance:

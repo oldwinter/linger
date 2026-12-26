@@ -8,6 +8,89 @@ public enum InterfaceMode: String, CaseIterable, Codable, Sendable, Identifiable
     case expert
 
     public var id: String { rawValue }
+
+    public var layoutKind: InterfaceLayoutKind {
+        self == .simple ? .everyday : .engineering
+    }
+
+    public var toggled: InterfaceMode {
+        self == .simple ? .expert : .simple
+    }
+}
+
+public enum InterfaceLayoutKind: String, Equatable, Sendable {
+    case everyday
+    case engineering
+}
+
+/// Declarative capability policy mapping persisted `.simple` / `.expert`
+/// preferences to Everyday Mode vs Engineering Mode capabilities (parity with
+/// Web `layout-policy.ts`).
+public struct InterfaceLayoutPolicy: Equatable, Sendable {
+    public let mode: InterfaceMode
+    public let layoutKind: InterfaceLayoutKind
+    public let showTerminals: Bool
+    public let showWorkspaceBrowser: Bool
+    public let showChatStatusTelemetry: Bool
+    public let showContextTelemetryMenu: Bool
+    public let showHardwareTelemetry: Bool
+    public let showRawCodeDiffs: Bool
+    public let showRawCliToolTraces: Bool
+    public let simplifyApprovalCards: Bool
+    public let showRoomOrganizeMenu: Bool
+    public let showAdvancedRoomFilters: Bool
+    public let showAgentOpsLoadingIndicators: Bool
+    public let showLibraryAndAutomations: Bool
+    public let showPendingApprovals: Bool
+    public let showGraduationPrompts: Bool
+    public let showPreviewBanner: Bool
+
+    public var isEveryday: Bool { layoutKind == .everyday }
+    public var isEngineering: Bool { layoutKind == .engineering }
+
+    public static let everyday = InterfaceLayoutPolicy(
+        mode: .simple,
+        layoutKind: .everyday,
+        showTerminals: false,
+        showWorkspaceBrowser: false,
+        showChatStatusTelemetry: false,
+        showContextTelemetryMenu: false,
+        showHardwareTelemetry: false,
+        showRawCodeDiffs: false,
+        showRawCliToolTraces: false,
+        simplifyApprovalCards: true,
+        showRoomOrganizeMenu: false,
+        showAdvancedRoomFilters: false,
+        showAgentOpsLoadingIndicators: false,
+        showLibraryAndAutomations: true,
+        showPendingApprovals: true,
+        showGraduationPrompts: false,
+        showPreviewBanner: false
+    )
+
+    public static let engineering = InterfaceLayoutPolicy(
+        mode: .expert,
+        layoutKind: .engineering,
+        showTerminals: true,
+        showWorkspaceBrowser: true,
+        showChatStatusTelemetry: true,
+        showContextTelemetryMenu: true,
+        showHardwareTelemetry: true,
+        showRawCodeDiffs: true,
+        showRawCliToolTraces: true,
+        simplifyApprovalCards: false,
+        showRoomOrganizeMenu: true,
+        showAdvancedRoomFilters: true,
+        showAgentOpsLoadingIndicators: true,
+        showLibraryAndAutomations: true,
+        showPendingApprovals: true,
+        showGraduationPrompts: false,
+        showPreviewBanner: false
+    )
+
+    public static func resolve(for mode: InterfaceMode) -> InterfaceLayoutPolicy {
+        mode == .simple ? .everyday : .engineering
+    }
 }
 
 public enum AdvancedAction: String, Codable, Sendable {
@@ -288,11 +371,25 @@ public final class ModeSession {
     private let save: (ModeHistory) -> Void
 
     public var isSimple: Bool {
-        !preview && history.mode == .simple
+        history.mode == .simple
     }
 
     public var effectiveMode: InterfaceMode {
-        isSimple ? .simple : .expert
+        history.mode
+    }
+
+    public var policy: InterfaceLayoutPolicy {
+        InterfaceLayoutPolicy.resolve(for: effectiveMode)
+    }
+
+    /// Graduation exam prompts are permanently retired in favor of symmetric hot-switching.
+    public var canShowGraduationPrompt: Bool {
+        false
+    }
+
+    /// Temporary expert preview bar is permanently retired in favor of symmetric hot-switching.
+    public var canShowPreviewBanner: Bool {
+        false
     }
 
     public init(
@@ -326,8 +423,9 @@ public final class ModeSession {
         update(history.recordingCompleted(day: today(), action: action))
     }
 
+    /// Always returns `nil`: graduation invitation banners are retired.
     public func invitation() -> AdvancedAction? {
-        history.invitation(day: today())
+        nil
     }
 
     public func markInvitationShown() {
@@ -339,12 +437,21 @@ public final class ModeSession {
         preview = false
     }
 
-    public func previewExpert() {
-        preview = true
+    @discardableResult
+    public func toggleMode() -> InterfaceMode {
+        let next = effectiveMode.toggled
+        choose(next)
+        return next
     }
 
+    @available(*, deprecated, message: "Temporary preview bar is retired; use choose(.expert) directly.")
+    public func previewExpert() {
+        choose(.expert)
+    }
+
+    @available(*, deprecated, message: "Temporary preview bar is retired; use choose(.simple) directly.")
     public func returnToSimple() {
-        preview = false
+        choose(.simple)
     }
 }
 

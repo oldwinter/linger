@@ -495,12 +495,31 @@ private fun RuntimePermissionBody(
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
+    val simplify = LocalModes.current?.session?.policy?.simplifyApprovalCards == true
     var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     var lightboxPreview by remember(card.decisionId) { mutableStateOf<ImageBitmap?>(null) }
     var showLightbox by remember(card.decisionId) { mutableStateOf(false) }
 
     val appLabel = payload.computerApp?.let { it.appName.ifBlank { it.bundleId } }.orEmpty()
-    if (payload.tool.isNotBlank() || payload.kind.isNotBlank() || appLabel.isNotBlank()) {
+    val everydayAppLabel = payload.computerApp?.appName?.trim().orEmpty()
+    val hasTechnicalDetails = payload.hasExpandableDetails ||
+        payload.input.isNotBlank() ||
+        !payload.cwd.isNullOrBlank() ||
+        payload.tool.isNotBlank()
+
+    if (simplify) {
+        if (everydayAppLabel.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TownBadge(
+                    label = stringResource(R.string.decisions_computer_app_target, everydayAppLabel),
+                    dotColor = colors.infoDot,
+                )
+            }
+        }
+    } else if (payload.tool.isNotBlank() || payload.kind.isNotBlank() || appLabel.isNotBlank()) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -535,7 +554,23 @@ private fun RuntimePermissionBody(
         )
     }
 
-    if (payload.input.isNotBlank()) {
+    if (simplify) {
+        val summaryRes = if (!payload.patch.isNullOrBlank()) {
+            R.string.mode_approval_file_change_summary
+        } else {
+            R.string.mode_approval_run_action_summary
+        }
+        Text(
+            text = stringResource(summaryRes),
+            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+            color = colors.inkSecondary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.muted)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+    } else if (payload.input.isNotBlank()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -564,26 +599,46 @@ private fun RuntimePermissionBody(
         }
     }
 
-    if (payload.hasExpandableDetails) {
+    if (if (simplify) hasTechnicalDetails else payload.hasExpandableDetails) {
         DecisionDetailsToggleRow(
-            label = stringResource(R.string.decisions_details),
+            label = stringResource(
+                if (simplify) {
+                    if (expanded) R.string.mode_approval_hide_details else R.string.mode_approval_view_details
+                } else {
+                    R.string.decisions_details
+                },
+            ),
             expanded = expanded,
             onToggle = { expanded = !expanded },
         )
 
         AnimatedVisibility(visible = expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (payload.input.isNotBlank() && (payload.input.contains('\n') || payload.input.length > 48)) {
-                    Text(
-                        text = payload.input,
-                        style = TownTheme.typography.code,
-                        color = colors.ink,
+                if (simplify && payload.tool.isNotBlank()) {
+                    TownBadge(label = stringResource(R.string.decisions_tool_label, payload.tool))
+                }
+                if (payload.input.isNotBlank() && (simplify || payload.input.contains('\n') || payload.input.length > 48)) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
                             .background(colors.muted)
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = payload.input,
+                            style = TownTheme.typography.code,
+                            color = colors.ink,
+                        )
+                        if (simplify && !payload.cwd.isNullOrBlank()) {
+                            Text(
+                                text = payload.cwd,
+                                style = TownTheme.typography.code.copy(fontSize = 10.5.sp),
+                                color = colors.inkMuted,
+                            )
+                        }
+                    }
                 }
                 if (!payload.patch.isNullOrBlank()) {
                     DecisionDiffPlate(diff = payload.patch)
@@ -1450,6 +1505,7 @@ private fun CliActionConfirmationBody(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val simplify = LocalModes.current?.session?.policy?.simplifyApprovalCards == true
     val card = decoded.raw
     var detailsExpanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     var rationaleExpanded by remember(card.decisionId) { mutableStateOf(false) }
@@ -1477,7 +1533,7 @@ private fun CliActionConfirmationBody(
                 dotColor = colors.dangerDot,
             )
         }
-        if (payload.actionCode.isNotEmpty()) {
+        if (!simplify && payload.actionCode.isNotEmpty()) {
             TownBadge(label = payload.actionCode)
         }
         if (pending) {
@@ -1558,6 +1614,17 @@ private fun CliActionConfirmationBody(
                 .background(colors.muted)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
         )
+    } else if (simplify) {
+        Text(
+            text = stringResource(R.string.mode_approval_run_action_summary),
+            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+            color = colors.inkSecondary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.muted)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        )
     } else if (payload.commandPreview.isNotEmpty()) {
         Text(
             text = payload.commandPreview,
@@ -1588,7 +1655,13 @@ private fun CliActionConfirmationBody(
 
     if (hasExpandableCliDetails) {
         DecisionDetailsToggleRow(
-            label = stringResource(R.string.decisions_cli_verified_details),
+            label = stringResource(
+                if (simplify) {
+                    if (detailsExpanded) R.string.mode_approval_hide_details else R.string.mode_approval_view_details
+                } else {
+                    R.string.decisions_cli_verified_details
+                },
+            ),
             expanded = detailsExpanded,
             onToggle = { detailsExpanded = !detailsExpanded },
         )
