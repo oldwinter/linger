@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import uxA11yW2Zh from "@/i18n/locales/lingerx/ux-a11y-w2.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { formatDateTime } from "@/lib/date-format";
 import { TeamHubTestServer } from "@/test/teamhub-test-server";
@@ -133,10 +134,20 @@ describe("Document comments in the language on screen", () => {
 
     expect(screen.getByText("Looks good")).toBeVisible();
     expect(
-      screen.getByRole("button", { name: comments.editComment }),
+      screen.getByRole("button", {
+        name: uxA11yW2Zh.uxA11yW2.editCommentByTarget.replace(
+          "{author}",
+          author.display_name,
+        ),
+      }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: comments.deleteComment }),
+      screen.getByRole("button", {
+        name: uxA11yW2Zh.uxA11yW2.deleteCommentByTarget.replace(
+          "{author}",
+          author.display_name,
+        ),
+      }),
     ).toHaveAttribute("data-voice-risk", "never");
   });
 });

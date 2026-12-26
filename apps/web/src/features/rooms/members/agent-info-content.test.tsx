@@ -266,7 +266,7 @@ describe("Agent Info", () => {
       expect.objectContaining({ params: { roomId: "room-1" } }),
     );
     expect(
-      screen.getAllByRole("switch", { name: "Pause automation" }),
+      screen.getAllByRole("switch", { name: /^Pause automation:/ }),
     ).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "New automation" }));
     expect(screen.queryByRole("combobox", { name: "Mention" })).toBeNull();

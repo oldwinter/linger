@@ -123,7 +123,11 @@ describe("WikiProposalsPanel", () => {
       screen.getByRole("link", { name: "document://doc_1" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/documents/doc_1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Accept & merge" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Accept proposal: Use River for background queues",
+      }),
+    );
 
     expect(await screen.findByRole("status")).toHaveTextContent(
       'Merged "Use River for background queues" into Wiki curation and queued an incremental refresh.',
@@ -172,11 +176,17 @@ describe("WikiProposalsPanel", () => {
     expect(await screen.findByText("Outdated port")).toBeVisible();
     expect(screen.getByText("New page")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Add note" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Add decision note for Outdated port",
+      }),
+    );
     fireEvent.change(screen.getByLabelText("Decision note (optional)"), {
       target: { value: "Port 8080 is still active" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reject proposal: Outdated port" }),
+    );
 
     expect(await screen.findByRole("status")).toHaveTextContent(
       'Rejected proposal "Outdated port".',
@@ -258,10 +268,10 @@ describe("WikiProposalsPanel", () => {
     const row1 = (await screen.findByText("Proposal One")).closest("li")!;
     const row2 = screen.getByText("Proposal Two").closest("li")!;
     const accept1 = within(row1).getByRole("button", {
-      name: "Accept & merge",
+      name: "Accept proposal: Proposal One",
     });
     const accept2 = within(row2).getByRole("button", {
-      name: "Accept & merge",
+      name: "Accept proposal: Proposal Two",
     });
 
     fireEvent.click(accept1);
@@ -323,7 +333,9 @@ describe("WikiProposalsPanel", () => {
 
     expect(await screen.findByText("Already decided")).toBeVisible();
     const initialGetCount = getCount;
-    fireEvent.click(screen.getByRole("button", { name: "Accept & merge" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Accept proposal: Already decided" }),
+    );
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(
@@ -362,7 +374,9 @@ describe("WikiProposalsPanel", () => {
     renderPanel(runtime);
 
     expect(await screen.findByText("Limit proposal")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Accept & merge" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Accept proposal: Limit proposal" }),
+    );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Annotation limit reached. Remove an old pinned fact or correction before accepting more proposals.",
