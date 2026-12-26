@@ -29,26 +29,92 @@ import {
 } from "@linger/local-installation/windows-private";
 
 import type {
+  SetupByokConfig,
   SetupByokProtocol,
   SetupModelOption,
+  SetupProfile,
   SetupTransferSubject,
 } from "../shared/setup.js";
 import type { DesktopConfig } from "./config.js";
-import type {
-  LocalRuntime,
-  LocalServerFailure,
-  LocalServerPlan,
-  LocalServerStep,
-  RuntimeLoginMethod,
-  RuntimeLoginReason,
-  Transfer,
-} from "./local-server.js";
 import { answers, pollDelayMs } from "./local-server-archive-fs.js";
 import { parseSetCookie } from "./local-server-auth.js";
 import type { Logger } from "./log.js";
 import { LOCAL_INSTANCE } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
+import type { ProviderKeyChanges } from "./provider-keys.js";
 import type { DefaultWorkspaceGrantFailure } from "./workspace-grants.js";
+
+// A download under way: its bytes so far and in all, and the rate when the
+// source reports one. partial: the counts cover only the file downloading
+// now, so nothing says what remains.
+export interface Transfer {
+  readonly completed: number;
+  readonly total?: number;
+  readonly bytesPerSecond?: number;
+  readonly partial?: boolean;
+  // What the bytes are; `bundled` copies from the package, with no network.
+  readonly subject?: SetupTransferSubject;
+  readonly name?: string;
+}
+
+// What to install, chosen on the setup page; the installer applies it at once.
+export interface LocalServerPlan {
+  // "local" runs tasks on an inference model deployed on this computer.
+  readonly runtime:
+    | "recommended"
+    | "codex"
+    | "claude"
+    | "pi"
+    | "antigravity"
+    | "local";
+  // Optional BYOK configuration connected directly to Linger's bundled Pi.
+  readonly byok?: SetupByokConfig;
+  // Provider keys edited on the page, saved before the installer runs.
+  readonly keys?: ProviderKeyChanges;
+  // Other subscription runtimes signed in here that the installation also
+  // configures beside the one it runs by default (codex, claude, or antigravity).
+  readonly linkedRuntimes?: readonly ("codex" | "claude" | "antigravity")[];
+  // The local model picked on the page (`<catalog id>:<quant>`); the local
+  // runtime installs exactly it.
+  readonly localModel?: string;
+  // Optional profile (name and avatar data URL) to apply once signed in.
+  readonly profile?: SetupProfile;
+}
+
+// The steps the setup page shows, in order. "download" shows only when
+// something big is downloaded: the source package.
+// "signin" shows only when the AI runtime has no sign-in on this computer.
+export const LOCAL_STEPS = [
+  "prepare",
+  "download",
+  "services",
+  "workspace",
+  "signin",
+  "connect",
+  "agents",
+] as const;
+export type LocalServerStep = (typeof LOCAL_STEPS)[number];
+
+export type LocalRuntime = "codex" | "claude" | "pi" | "antigravity";
+
+// unavailable: no native sign-in for this runtime; timed_out: nobody
+// finished it in time; ended: the login stopped without a sign-in.
+export type RuntimeLoginReason = "unavailable" | "timed_out" | "ended";
+
+// Why an installation stopped, for failures the setup page words itself:
+// the runtime lookup outlasted RUNTIME_LOOKUP_LIMIT_MS, the installer
+// stopped answering while that lookup ran or while the job ran, or the
+// graphics card lacked the free memory the local model needs.
+export type LocalServerFailure =
+  | "runtime_lookup_timed_out"
+  | "runtime_lookup_unreachable"
+  | "installer_unreachable"
+  | "local_model_gpu_memory";
+
+// Codex's two logins: browser calls back to this computer, so the browser
+// must run here; device shows a code to enter in any browser, which needs
+// device-code sign-in turned on in the person's ChatGPT settings.
+export type RuntimeLoginMethod = "browser" | "device";
 
 // The single JSON line `installer.js --resume` prints.
 export interface ResumeOutcome {

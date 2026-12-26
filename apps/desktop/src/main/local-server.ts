@@ -200,7 +200,6 @@ import type {
   SetupProfile,
   SetupReason,
   SetupRuntimeRow,
-  SetupTransferSubject,
 } from "../shared/setup.js";
 
 import {
@@ -258,6 +257,7 @@ import {
   isByokProtocol,
   isManagedLocalServerConfig,
   isTransientRuntimeLoginPollError,
+  LOCAL_STEPS,
   localModelNotReadyMessage,
   localServerFailure,
   ORPHANED_SERVER_PROBE_MS,
@@ -276,9 +276,16 @@ import {
   type AnotherMePlacementBlocker,
   type InstanceRuntime,
   type LocalRecord,
+  type LocalRuntime,
+  type LocalServerFailure,
+  type LocalServerPlan,
+  type LocalServerStep,
   type ReportedComputer,
   type ResumeOutcome,
   type RuntimeLogin,
+  type RuntimeLoginMethod,
+  type RuntimeLoginReason,
+  type Transfer,
 } from "./local-server-installer-api.js";
 
 export {
@@ -323,11 +330,19 @@ export {
   formatInstallJobFailure,
   InstallerApi,
   isManagedLocalServerConfig,
+  LOCAL_STEPS,
   RUNTIME_LOOKUP_HINT_MS,
   RUNTIME_LOOKUP_LIMIT_MS,
   setupModelOptions,
   type AnotherMePlacementBlocker,
   type AnotherMePlacementRuntimeStatus,
+  type LocalRuntime,
+  type LocalServerFailure,
+  type LocalServerPlan,
+  type LocalServerStep,
+  type RuntimeLoginMethod,
+  type RuntimeLoginReason,
+  type Transfer,
   type Reconnect,
   type ReportedComputer,
 } from "./local-server-installer-api.js";
@@ -402,43 +417,6 @@ export type LocalModelsCheck =
       readonly runtimes?: readonly SetupDetectedRuntime[];
     };
 
-// A download under way: its bytes so far and in all, and the rate when the
-// source reports one. partial: the counts cover only the file downloading
-// now, so nothing says what remains.
-export interface Transfer {
-  readonly completed: number;
-  readonly total?: number;
-  readonly bytesPerSecond?: number;
-  readonly partial?: boolean;
-  // What the bytes are; `bundled` copies from the package, with no network.
-  readonly subject?: SetupTransferSubject;
-  readonly name?: string;
-}
-
-// What to install, chosen on the setup page; the installer applies it at once.
-export interface LocalServerPlan {
-  // "local" runs tasks on an inference model deployed on this computer.
-  readonly runtime:
-    | "recommended"
-    | "codex"
-    | "claude"
-    | "pi"
-    | "antigravity"
-    | "local";
-  // Optional BYOK configuration connected directly to Linger's bundled Pi.
-  readonly byok?: SetupByokConfig;
-  // Provider keys edited on the page, saved before the installer runs.
-  readonly keys?: ProviderKeyChanges;
-  // Other subscription runtimes signed in here that the installation also
-  // configures beside the one it runs by default (codex, claude, or antigravity).
-  readonly linkedRuntimes?: readonly ("codex" | "claude" | "antigravity")[];
-  // The local model picked on the page (`<catalog id>:<quant>`); the local
-  // runtime installs exactly it.
-  readonly localModel?: string;
-  // Optional profile (name and avatar data URL) to apply once signed in.
-  readonly profile?: SetupProfile;
-}
-
 // What setup's Install asks for: a plan, or "subscription" for the runtimes
 // signed in on the page (Codex by default when both are, the other linked).
 export interface LocalServerRequest extends Omit<
@@ -477,20 +455,6 @@ export function hasNativePostgres(
   }
 }
 
-// The steps the setup page shows, in order. "download" shows only when
-// something big is downloaded: the source package.
-// "signin" shows only when the AI runtime has no sign-in on this computer.
-export const LOCAL_STEPS = [
-  "prepare",
-  "download",
-  "services",
-  "workspace",
-  "signin",
-  "connect",
-  "agents",
-] as const;
-export type LocalServerStep = (typeof LOCAL_STEPS)[number];
-
 export type LocalServerPreparing = "updating" | "starting";
 
 export type LocalServerPhase =
@@ -515,8 +479,6 @@ export interface LocalServerLocation {
   // Base free space required for services before any local model disk budget.
   readonly minFreeBytes?: number;
 }
-
-export type LocalRuntime = "codex" | "claude" | "pi" | "antigravity";
 
 // The AI runtime's own sign-in, which the installer runs; while the setup
 // page waits for it. No secret passes through here: the person signs in on
@@ -546,28 +508,9 @@ export interface RuntimeSignIn {
   readonly browserFailed?: boolean;
 }
 
-// unavailable: no native sign-in for this runtime; timed_out: nobody
-// finished it in time; ended: the login stopped without a sign-in.
-export type RuntimeLoginReason = "unavailable" | "timed_out" | "ended";
-
-// Why an installation stopped, for failures the setup page words itself:
-// the runtime lookup outlasted RUNTIME_LOOKUP_LIMIT_MS, the installer
-// stopped answering while that lookup ran or while the job ran, or the
-// graphics card lacked the free memory the local model needs.
-export type LocalServerFailure =
-  | "runtime_lookup_timed_out"
-  | "runtime_lookup_unreachable"
-  | "installer_unreachable"
-  | "local_model_gpu_memory";
-
 // What a running step still waits on once it has taken a while; the page
 // says so, since the bar does not move meanwhile.
 export type LocalServerWaiting = "runtime";
-
-// Codex's two logins: browser calls back to this computer, so the browser
-// must run here; device shows a code to enter in any browser, which needs
-// device-code sign-in turned on in the person's ChatGPT settings.
-export type RuntimeLoginMethod = "browser" | "device";
 
 export interface LocalServerStatus {
   // Source installs ship for macOS arm64, Linux x64 and Windows x64 only, and need the
