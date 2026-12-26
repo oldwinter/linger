@@ -130,8 +130,8 @@ export function classifyFile(rawPath) {
   if (file.startsWith("evolution/")) {
     return { file, mode: "skip", category: "evolution" };
   }
-  if (file.startsWith("apps/web/src/i18n/")) {
-    return { file, mode: "skip", category: "web-i18n" };
+  if (file.startsWith("apps/web/src/i18n/locales/") && file.endsWith(".json")) {
+    return { file, mode: "skip", category: "web-i18n-locales" };
   }
   if (EVOLUTION_ATLAS_SKIP_PATHS.has(file)) {
     return { file, mode: "skip", category: "evolution-atlas-metadata" };

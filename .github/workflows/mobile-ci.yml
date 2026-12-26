@@ -1,5 +1,11 @@
 name: Mobile Companion CI
 
+# Self-hosted runner security note: same-repo `runs-on` guards are
+# defense-in-depth for unmodified baseline workflows only; public repos MUST
+# also enforce `approval_policy = all_external_contributors` and manually
+# review `.github/workflows/**` before approving external fork PR runs.
+# Android SDK jobs use `vars.CI_ANDROID_LINUX_RUNNER` (separate from
+# `vars.CI_LINUX_RUNNER`) so hosts without an Android SDK never receive them.
 on:
   workflow_dispatch:
   pull_request:
@@ -155,7 +161,7 @@ jobs:
     name: Mobile Android Debug Unit Tests & APKs
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_ANDROID_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -212,8 +218,10 @@ jobs:
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
           if [ ! -d "$sdk/platform-tools" ] || [ ! -d "$sdk/platforms/android-36" ] || [ ! -d "$sdk/build-tools/36.0.0" ] || [ ! -d "$sdk/ndk/27.2.12479018" ] || [ ! -d "$sdk/cmake/3.22.1" ]; then
             if command -v flock >/dev/null 2>&1; then
-              mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
-              exec 9>"${XDG_CACHE_HOME:-$HOME/.cache}/linger-android-sdkmanager.lock"
+              # Use host-shared $HOME/.cache (not per-slot XDG_CACHE_HOME) so
+              # concurrent slots synchronize on the same shared Android SDK.
+              mkdir -p "$HOME/.cache"
+              exec 9>"$HOME/.cache/linger-android-sdkmanager.lock"
               flock 9
             fi
             yes | "$sdkmanager" --licenses >/dev/null || true
@@ -310,7 +318,7 @@ jobs:
     name: Mobile Android Release APK & Voice Pack
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_ANDROID_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -367,8 +375,10 @@ jobs:
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
           if [ ! -d "$sdk/platform-tools" ] || [ ! -d "$sdk/platforms/android-36" ] || [ ! -d "$sdk/build-tools/36.0.0" ] || [ ! -d "$sdk/ndk/27.2.12479018" ] || [ ! -d "$sdk/cmake/3.22.1" ]; then
             if command -v flock >/dev/null 2>&1; then
-              mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
-              exec 9>"${XDG_CACHE_HOME:-$HOME/.cache}/linger-android-sdkmanager.lock"
+              # Use host-shared $HOME/.cache (not per-slot XDG_CACHE_HOME) so
+              # concurrent slots synchronize on the same shared Android SDK.
+              mkdir -p "$HOME/.cache"
+              exec 9>"$HOME/.cache/linger-android-sdkmanager.lock"
               flock 9
             fi
             yes | "$sdkmanager" --licenses >/dev/null || true

@@ -2,14 +2,16 @@ name: Evolution Ratchet
 
 # Runs the zero-dependency Node test suites under evolution/ on pull requests
 # and merge groups, and publishes a daily offline fitness scorecard summary
-# and artifact.
+# and artifact. Keep pull_request unfiltered by `paths:` because live-repo
+# ratchets scan apps/, packages/, skills/, mobile/, and .github/CODEOWNERS.
+#
+# Self-hosted runner security note: the same-repo `runs-on` guard below is
+# defense-in-depth for unmodified baseline workflows only; public repos MUST
+# also enforce `approval_policy = all_external_contributors` and review
+# `.github/workflows/**` before approving any external fork PR run.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "evolution/**"
-      - "scripts/ci/**"
-      - ".github/workflows/evolution-ratchet.yml"
   merge_group:
     types: [checks_requested]
   schedule:

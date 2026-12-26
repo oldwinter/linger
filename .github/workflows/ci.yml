@@ -1,5 +1,11 @@
 name: CI
 
+# Self-hosted runner security note: same-repo `runs-on` guards below are
+# defense-in-depth for unmodified baseline workflows only; public repos MUST
+# also enforce `approval_policy = all_external_contributors` and manually
+# review `.github/workflows/**` before approving external fork PR runs (see
+# docs/agent-verification.md).
+#
 # The repository gate runs on every pull request and merge-queue build; each
 # app's fast check runs only when its paths change; the web check is split
 # into parallel lint, typecheck+doctor, build+budgets, and two test shards
@@ -121,10 +127,6 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
-    env:
-      # Give @linger/web ESLint enough V8 heap headroom to avoid 4 GB default
-      # heap OOM flakes.
-      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -136,7 +138,18 @@ jobs:
           key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
           restore-keys: |
             web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
-      - run: mkdir -p .cache && make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+      - name: Lint @linger/web
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Default to 6 GiB V8 heap on hosted runners, while preserving any
+          # lower heap cap injected by a self-hosted runner's .env.
+          case " ${NODE_OPTIONS:-} " in
+            *--max-old-space-size*) ;;
+            *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
+          esac
+          mkdir -p .cache
+          make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -149,8 +162,6 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
-    env:
-      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - uses: actions/checkout@v7
         with:
@@ -164,7 +175,15 @@ jobs:
           key: web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
           restore-keys: |
             web-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/web/tsconfig.json', 'pnpm-lock.yaml') }}-
-      - run: make check-web-typecheck-doctor BASE="$BASE"
+      - name: Typecheck and React Doctor @linger/web
+        shell: bash
+        run: |
+          set -euo pipefail
+          case " ${NODE_OPTIONS:-} " in
+            *--max-old-space-size*) ;;
+            *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
+          esac
+          make check-web-typecheck-doctor BASE="$BASE"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:

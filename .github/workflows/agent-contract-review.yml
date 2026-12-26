@@ -1,6 +1,8 @@
 name: Agent contract review
 
 # Metadata only. Never check out the PR, import its code or install dependencies.
+# Same-repo `runs-on` guard is defense-in-depth alongside repository
+# `approval_policy = all_external_contributors` (see docs/agent-verification.md).
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
