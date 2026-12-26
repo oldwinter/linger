@@ -9415,6 +9415,24 @@ paths:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireApprove'
   /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireReject'
+  /v0/tenants/{tenantId}/ops-canvas/zones:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZones'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZone'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneMembers'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneMember'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZonePause'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneResume'
+  /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZoneArchive'
+  /v0/tenants/{tenantId}/ops-canvas/context:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasMountedContext'
+  /v0/tenants/{tenantId}/ops-canvas/mobile-outline:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasMobileOutline'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

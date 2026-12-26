@@ -29,19 +29,24 @@ import (
 // status transition.
 type RoutineRunSettledHook func(ctx context.Context, tenantID, routineID, status string) error
 
+// RoutinePauseChecker reports whether a Room Routine in (tenantID, roomID,
+// agentActorID) is halted by a paused enclosing Project Context Zone.
+type RoutinePauseChecker func(tenantID, roomID, agentActorID string) (paused bool, reason string)
+
 type Service struct {
-	pool              *pgxpool.Pool
-	instanceID        string
-	mu                sync.RWMutex
-	now               func() time.Time
-	feishuMail        FeishuMailFeed
-	precheck          PrecheckRunner
-	quotaTaskResumer  QuotaTaskResumer
-	runCanceler       RunCanceler
-	externalDeliverer ExternalDeliveryDispatcher
-	activityLedger    *networkactivity.Ledger
-	paused            func() bool
-	runSettledHooks   []RoutineRunSettledHook
+	pool                *pgxpool.Pool
+	instanceID          string
+	mu                  sync.RWMutex
+	now                 func() time.Time
+	feishuMail          FeishuMailFeed
+	precheck            PrecheckRunner
+	quotaTaskResumer    QuotaTaskResumer
+	runCanceler         RunCanceler
+	externalDeliverer   ExternalDeliveryDispatcher
+	activityLedger      *networkactivity.Ledger
+	paused              func() bool
+	routinePauseChecker RoutinePauseChecker
+	runSettledHooks     []RoutineRunSettledHook
 
 	cancelMu                 sync.Mutex
 	inFlightCancelTokens     map[string]struct{}
@@ -110,6 +115,31 @@ func (s *Service) isPaused() bool {
 	fn := s.paused
 	s.mu.RUnlock()
 	return fn != nil && fn()
+}
+
+// SetRoutinePauseChecker configures an optional room/agent-scoped pause
+// predicate (used by Ops Canvas Project Context Zones) so scheduled and
+// event-driven routines inside a paused zone cleanly skip without waking agents.
+func (s *Service) SetRoutinePauseChecker(fn RoutinePauseChecker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.routinePauseChecker = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) isRoutinePausedByZone(tenantID, roomID, agentActorID string) (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	s.mu.RLock()
+	fn := s.routinePauseChecker
+	s.mu.RUnlock()
+	if fn == nil {
+		return false, ""
+	}
+	return fn(tenantID, roomID, agentActorID)
 }
 
 // SetPrecheckRunner configures the controlled precheck hook invoked before a
