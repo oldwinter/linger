@@ -340,7 +340,7 @@ func (b *Bridge) executeLocked(ctx context.Context, toolName string, rawArgs jso
 	switch state {
 	case Denied:
 		b.deniedLatch.Store(true)
-	case Unknown:
+	case Unknown, Conflict:
 		if req.Action != "status" {
 			b.writeUncertain.Store(true)
 		}
@@ -406,6 +406,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      map[string]any  `json:"_meta,omitempty"`
 		}
 		dec := json.NewDecoder(bytes.NewReader(rpc.Params))
 		dec.DisallowUnknownFields()

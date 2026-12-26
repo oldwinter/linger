@@ -61,6 +61,33 @@ func postBridgeRPC(t *testing.T, url string, payload map[string]any) (int, map[s
 	return res.StatusCode, decoded
 }
 
+func TestBridgeCallWithMCPMetadataAndConflictingReceipt(t *testing.T) {
+	var hits atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer hub.Close()
+	bridge, err := StartBridge(BridgeOptions{Runtime: "pi", Client: newTestRunClient(t, hub.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	_, response := postBridgeRPC(t, bridge.URL(), map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "teamhub_run_reply", "arguments": map[string]any{"text": "Hello"},
+			"_meta": map[string]any{"progressToken": 42}},
+	})
+	if response["result"] == nil || hits.Load() != 1 {
+		t.Errorf("MCP request with progress metadata did not reach TeamHub: %v", response)
+	}
+	bridge.ExecuteToolCall(t.Context(), "teamhub_run_reply", json.RawMessage(`{"text":"Hello"}`))
+	bridge.ExecuteToolCall(t.Context(), "teamhub_run_reply", json.RawMessage(`{"text":"Hello"}`))
+	if hits.Load() != 1 {
+		t.Errorf("conflicting write allowed replay, got %d requests", hits.Load())
+	}
+}
+
 func TestBridgeMCPHandshakeToolsListCallTamperAndLatches(t *testing.T) {
 	var upstreamHits atomic.Int32
 	var forceStatus atomic.Int32

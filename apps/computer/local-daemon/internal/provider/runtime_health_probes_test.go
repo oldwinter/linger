@@ -56,6 +56,9 @@ func TestEvaluateRunCommunicationAndSandboxProbesNeverFakeGreen(t *testing.T) {
 
 	// Permission reviewer in read_only_sweep mode disables probe cleanly.
 	sweepReviewer := &permission.Reviewer{Environment: permission.Environment{PolicyMode: permission.PolicyModeReadOnlySweep}}
+	if obs := EvaluateRunCommunicationProbe("pi", client, &permission.Reviewer{}, false, true); obs.State == HealthStateHealthy {
+		t.Fatal("incomplete reviewer cannot mount the bridge")
+	}
 	if obs := EvaluateRunCommunicationProbe("dsh", client, sweepReviewer, false, true); obs.State == HealthStateHealthy {
 		t.Fatalf("read_only_sweep reviewer falsely reported healthy: %+v", obs)
 	}

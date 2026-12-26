@@ -104,15 +104,17 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 
 			profile := Profile{ManagedMCPExtension: "/abs/pi-managed-mcp-ext.mjs"}
 			review := &runCommunicationReviewer{verdict: permission.Allow}
+			audits := make(chan runcommunication.BridgeAuditEvent, 16)
 			reviewer := &permission.Reviewer{
 				Requester:   review,
 				Environment: permission.Environment{RuntimeVersion: "1.0.0"},
 			}
 			spec := RunSpec{
-				Communication:      newParityRunClient(t, hub.URL, true),
-				PermissionReviewer: reviewer,
-				SystemPrompt:       "Base system prompt.",
-				MCPServers:         json.RawMessage(`{"mcpServers":{"existing":{"type":"http","url":"http://127.0.0.1:9999/mcp"}}}`),
+				Communication:        newParityRunClient(t, hub.URL, true),
+				ObserveCommunication: func(a runcommunication.BridgeAuditEvent) { audits <- a },
+				PermissionReviewer:   reviewer,
+				SystemPrompt:         "Base system prompt.",
+				MCPServers:           json.RawMessage(`{"mcpServers":{"existing":{"type":"http","url":"http://127.0.0.1:9999/mcp"}}}`),
 			}
 			if kind == "claude" {
 				spec.ClaudePolicy = &ClaudeToolPolicy{Workspace: t.TempDir()}
@@ -160,6 +162,9 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 				t.Fatalf("%s missing existing or %s server: %+v", kind, RunCommunicationMCPServerName, servers)
 			}
 			bridgeURL := servers[RunCommunicationMCPServerName].(map[string]any)["url"].(string)
+			if kind == "pi" && servers[RunCommunicationMCPServerName].(map[string]any)["exposure"] != "direct" {
+				t.Fatal("Pi would defer the run tools behind tool search")
+			}
 
 			// Verify residentMCPShape compatibility (Claude, Antigravity, Pi) and ACP compatibility (Antigravity, DSH).
 			shape, targets, eligible := residentMCPShape(inner.seenSpec.MCPServers)
@@ -216,6 +221,19 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 				t.Fatalf("%s expected denied error on 403", kind)
 			}
 			hitsAfterDeny := upstreamHits.Load()
+			for _, want := range []runcommunication.State{runcommunication.Denied, runcommunication.Confirmed, runcommunication.Denied} {
+				select {
+				case a := <-audits:
+					events := CommunicationEvents("call", a)
+					if a.State != want || events[0].ToolName != "teamhub_run_"+a.Action ||
+						events[0].Input["run_communication_action"] != a.Action || len(events[0].Input) != 1 ||
+						events[1].IsError != (want != runcommunication.Confirmed) {
+						t.Fatalf("missing typed communication receipt: %+v", events)
+					}
+				default:
+					t.Fatal("bridge did not publish its receipt")
+				}
+			}
 			statusCode.Store(http.StatusOK)
 			_, latchedResp := callTool(4, "teamhub_run_progress", map[string]any{"text": "retry should latch"})
 			if latchedResp["result"].(map[string]any)["isError"] != true || upstreamHits.Load() != hitsAfterDeny {
@@ -244,6 +262,56 @@ func TestRunCommunicationFiveRuntimeParityMatrix(t *testing.T) {
 				t.Fatalf("%s bridge was not revoked after Operation outcome settled", kind)
 			}
 		})
+	}
+}
+
+func TestRunCommunicationCancelRevokesBeforeOutcome(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	inner := &stubInnerRuntime{outcome: make(chan Outcome, 1)}
+	wrapped := wrapRunCommunicationRuntime("claude", Profile{}, inner)
+	run, err := wrapped.Start(ctx, "hello", RunSpec{Communication: newParityRunClient(t, "http://127.0.0.1:1", true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer close(inner.outcome)
+	_, servers, _ := decodeMCPDocument(inner.seenSpec.MCPServers)
+	url := servers[RunCommunicationMCPServerName].(map[string]any)["url"].(string)
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		resp, err := http.Get(url)
+		if err != nil {
+			break
+		}
+		resp.Body.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("bridge still reachable while waiting for cancellation outcome")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	inner.outcome <- Outcome{Status: "canceled"}
+	if out := <-run.Outcome; out.Status != "canceled" {
+		t.Fatal("cancellation lost the terminal outcome")
+	}
+}
+
+func TestRunCommunicationResolvedInstructions(t *testing.T) {
+	base, developer := "base", "developer"
+	for _, kind := range []string{"claude", "antigravity", "pi", "dsh"} {
+		spec, err := augmentSpecWithRunCommunicationBridge(kind, RunSpec{
+			BaseInstructions: &base, DeveloperInstructions: &developer, SystemPrompt: base + "\n" + developer,
+		}, "http://127.0.0.1:1/mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompt := spec.SystemPrompt
+		if kind == "dsh" {
+			prompt = byorComposePrompt("hello", spec, false)
+		}
+		if strings.Count(prompt, runToolInstructions) != 1 {
+			t.Errorf("%s did not get the run instructions exactly once", kind)
+		}
 	}
 }
 

@@ -1317,15 +1317,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		var reviewMu sync.Mutex
 		var reviews []native.Event
 		reviewWake := make(chan struct{}, 1)
+		queueEvents := func(events ...native.Event) {
+			reviewMu.Lock()
+			reviews = append(reviews, events...)
+			reviewMu.Unlock()
+			select {
+			case reviewWake <- struct{}{}:
+			default:
+			}
+		}
 		observeReview := func(title string) func(string, string) {
 			return func(id, outcome string) {
-				reviewMu.Lock()
-				reviews = append(reviews, native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
-				reviewMu.Unlock()
-				select {
-				case reviewWake <- struct{}{}:
-				default:
-				}
+				queueEvents(native.Event{Kind: native.EventReview, ID: id, Title: title, Status: outcome})
 			}
 		}
 		var reviewer *permission.Reviewer
@@ -1354,8 +1357,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if runtimeHome != nil {
 			runtimeHomePath = runtimeHome.Path
 		}
+		var communicationSeq atomic.Uint64
 		runSpec := native.RunSpec{
-			Communication:         spec.Communication,
+			Communication: spec.Communication,
+			ObserveCommunication: func(a runcommunication.BridgeAuditEvent) {
+				// Runtime-specific MCP events lack the typed receipt marker that
+				// suppresses another send after an uncertain or refused write.
+				id := fmt.Sprintf("run-communication-%d", communicationSeq.Add(1))
+				queueEvents(native.CommunicationEvents(id, a)...)
+			},
 			CodexVersion:          spec.CodexVersion,
 			HumanInteraction:      questions,
 			WaitingForHuman:       spec.WaitingForHuman,

@@ -44,7 +44,7 @@ func EvaluateRunCommunicationProbe(
 			Next:          "verify_teamhub_run_communication_capability",
 		}
 	}
-	if reviewer == nil && !client.Standard() {
+	if (reviewer == nil && !client.Standard()) || (reviewer != nil && reviewer.Requester == nil) {
 		return HealthObservation{
 			State:         HealthStateFailed,
 			Evidence:      "run_communication_reviewer_required",

@@ -163,9 +163,10 @@ type RunSpec struct {
 	AntigravityQuotaBlocked func(apiKey bool) bool `json:"-"`
 	AntigravityKeyExpected  bool                   `json:"-"`
 
-	CodexVersion  string
-	Communication *runcommunication.Client `json:"-"`
-	Dir           string
+	CodexVersion         string
+	Communication        *runcommunication.Client                `json:"-"`
+	ObserveCommunication func(runcommunication.BridgeAuditEvent) `json:"-"`
+	Dir                  string
 	// SkillsDir optionally overrides where `.agents/skills` lives when Dir is
 	// an isolated Git worktree distinct from the Context View workspace.
 	SkillsDir    string

@@ -15,6 +15,17 @@ import (
 // mounted across Claude, Antigravity, Pi, and DeepSeek Harness (dsh).
 const RunCommunicationMCPServerName = runcommunication.BridgeMCPServerName
 
+// CommunicationEvents pairs a bridge receipt with its action, without
+// publishing arguments or duplicating the runtime's own MCP activity.
+func CommunicationEvents(id string, a runcommunication.BridgeAuditEvent) []Event {
+	return []Event{
+		{Kind: EventToolCall, InvocationID: id, ToolName: a.ToolName, ActivityKind: ActivityNone,
+			Input: map[string]any{"run_communication_action": a.Action}},
+		{Kind: EventToolOutput, InvocationID: id, ToolName: a.ToolName,
+			IsError: a.State != runcommunication.Confirmed, Output: string(a.State)},
+	}
+}
+
 // RuntimeSupportsRunCommunication reports whether runtime kind participates in
 // the unified 5-runtime isolated run communication contract (Codex native tool
 // RPC + loopback MCP bridge for Claude, Antigravity, Pi, and DeepSeek dsh).
@@ -98,6 +109,7 @@ func StartRunCommunicationBridgeForSpec(kind string, profile Profile, spec RunSp
 		Runtime:  kind,
 		Client:   spec.Communication,
 		Reviewer: reviewerFn,
+		OnAudit:  spec.ObserveCommunication,
 	})
 	if err != nil {
 		return nil, spec, false, err
@@ -112,7 +124,7 @@ func StartRunCommunicationBridgeForSpec(kind string, profile Profile, spec RunSp
 }
 
 func augmentSpecWithRunCommunicationBridge(kind string, spec RunSpec, bridgeURL string) (RunSpec, error) {
-	mergedMCP, err := mergeRunCommunicationMCPServer(spec.MCPServers, bridgeURL)
+	mergedMCP, err := mergeRunCommunicationMCPServer(spec.MCPServers, bridgeURL, kind == "pi")
 	if err != nil {
 		return spec, err
 	}
@@ -130,13 +142,16 @@ func augmentSpecWithRunCommunicationBridge(kind string, spec RunSpec, bridgeURL 
 		spec.ClaudePolicy = &clonedPolicy
 	}
 
-	if spec.DeveloperInstructions != nil {
-		cur := *spec.DeveloperInstructions
-		if !strings.Contains(cur, "teamhub_run_reply") {
-			joined := appendRunToolInstructions(cur)
-			spec.DeveloperInstructions = &joined
+	// Only DSH composes the base and developer fields separately. The
+	// other adapters consume the resolver's already assembled system prompt.
+	if kind == "dsh" && (spec.DeveloperInstructions != nil || spec.BaseInstructions != nil) {
+		var current string
+		if spec.DeveloperInstructions != nil {
+			current = *spec.DeveloperInstructions
 		}
-	} else if !strings.Contains(spec.SystemPrompt, "teamhub_run_reply") {
+		joined := appendRunToolInstructions(current)
+		spec.DeveloperInstructions = &joined
+	} else {
 		spec.SystemPrompt = appendRunToolInstructions(spec.SystemPrompt)
 	}
 	return spec, nil
@@ -150,7 +165,7 @@ func appendRunToolInstructions(base string) string {
 	return trimmed + "\n\n" + runToolInstructions
 }
 
-func mergeRunCommunicationMCPServer(raw json.RawMessage, bridgeURL string) (json.RawMessage, error) {
+func mergeRunCommunicationMCPServer(raw json.RawMessage, bridgeURL string, direct bool) (json.RawMessage, error) {
 	normalized := mcpNamespace(raw)
 	doc, servers, ok := decodeMCPDocument(normalized)
 	if !ok {
@@ -160,10 +175,14 @@ func mergeRunCommunicationMCPServer(raw json.RawMessage, bridgeURL string) (json
 	for name, cfg := range servers {
 		clonedServers[name] = cfg
 	}
-	clonedServers[RunCommunicationMCPServerName] = map[string]any{
+	server := map[string]any{
 		"type": "http",
 		"url":  bridgeURL,
 	}
+	if direct {
+		server["exposure"] = "direct"
+	}
+	clonedServers[RunCommunicationMCPServerName] = server
 	doc["mcpServers"] = clonedServers
 	encoded, err := json.Marshal(doc)
 	if err != nil {
@@ -198,8 +217,10 @@ func (r *runCommunicationRuntime) Start(ctx context.Context, prompt string, spec
 		return r.inner.Start(ctx, prompt, spec)
 	}
 
+	stop := context.AfterFunc(ctx, bridge.Close)
 	run, err := r.inner.Start(ctx, prompt, augmented)
 	if err != nil {
+		stop()
 		bridge.Close()
 		return nil, err
 	}
@@ -209,22 +230,15 @@ func (r *runCommunicationRuntime) Start(ctx context.Context, prompt string, spec
 	wrappedOutcome := make(chan Outcome, 1)
 	go func() {
 		defer close(wrappedOutcome)
-		defer bridge.Close()
-		if run.Outcome == nil {
-			return
+		defer stop()
+		var out Outcome
+		var ok bool
+		if run.Outcome != nil {
+			out, ok = <-run.Outcome
 		}
-		select {
-		case out, ok := <-run.Outcome:
-			if ok {
-				wrappedOutcome <- out
-			}
-		case <-ctx.Done():
-			// Wait briefly for the underlying runtime's terminal outcome after
-			// revoking the bridge so callers still receive the Outcome frame.
-			bridge.Close()
-			if out, ok := <-run.Outcome; ok {
-				wrappedOutcome <- out
-			}
+		bridge.Close()
+		if ok {
+			wrappedOutcome <- out
 		}
 	}()
 
