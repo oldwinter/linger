@@ -2,18 +2,229 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	smnative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
+
+const (
+	dropInboxQueueDirName       = "drop-inbox-queue"
+	dropInboxQueueSchemaVersion = 1
+)
+
+type dropInboxQueuedTrigger struct {
+	SchemaVersion  int                               `json:"schema_version"`
+	TriggerID      string                            `json:"trigger_id"`
+	InstanceID     string                            `json:"instance_id,omitempty"`
+	AgentID        string                            `json:"agent_id"`
+	WorkspaceDir   string                            `json:"workspace_dir"`
+	InboxDir       string                            `json:"inbox_dir"`
+	OutboxDir      string                            `json:"outbox_dir"`
+	PolicyGuard    storagemanager.DropPolicyGuard    `json:"policy_guard"`
+	Rules          storagemanager.DropRules          `json:"rules"`
+	Files          []storagemanager.DroppedFileItem  `json:"files"`
+	RejectedFiles  []storagemanager.RejectedDropFile `json:"rejected_files,omitempty"`
+	BatchSHA256    string                            `json:"batch_sha256"`
+	PromptEnvelope string                            `json:"prompt_envelope"`
+	DispatchedAt   time.Time                         `json:"dispatched_at"`
+	QueuedAt       time.Time                         `json:"queued_at"`
+}
+
+func daemonDropInboxQueueDir(stateDir, instanceID string) (string, error) {
+	cleanState := strings.TrimSpace(stateDir)
+	if cleanState == "" {
+		return "", storagemanager.ErrStateDirectoryMissing
+	}
+	cleanState = filepath.Clean(cleanState)
+	inst := strings.TrimSpace(instanceID)
+	if inst == "" {
+		return filepath.Join(cleanState, dropInboxQueueDirName), nil
+	}
+	if !computerconfig.IsValidOpaqueAssistantID(inst) {
+		return "", fmt.Errorf("invalid assistant workspaces instance id: %q", inst)
+	}
+	return filepath.Join(cleanState, "assistant-workspaces-instances", inst, dropInboxQueueDirName), nil
+}
+
+func isValidHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDropBatchPolicyGuard(batch storagemanager.DropBatchEvent) error {
+	if !computerconfig.IsValidOpaqueAssistantID(batch.AgentID) {
+		return fmt.Errorf("%w: %q", storagemanager.ErrInvalidAgentID, batch.AgentID)
+	}
+	if len(batch.Files) == 0 {
+		return errors.New("drop batch contains no files")
+	}
+	if !isValidHexSHA256(batch.BatchSHA256) {
+		return errors.New("drop batch has invalid batch_sha256")
+	}
+	if batch.PolicyGuard.TrustClassification != storagemanager.TrustClassificationExternalUntrustedFile ||
+		!batch.PolicyGuard.RequireTierCForWrites ||
+		!batch.PolicyGuard.ForbidConfigMutation ||
+		!batch.PolicyGuard.ForbidBypassApproval {
+		return errors.New("drop batch missing mandatory ExternalUntrustedFile policy guard")
+	}
+	for _, f := range batch.Files {
+		if f.TrustClassification != storagemanager.TrustClassificationExternalUntrustedFile ||
+			strings.TrimSpace(f.Name) == "" ||
+			!isValidHexSHA256(f.SHA256) {
+			return errors.New("drop batch file missing mandatory ExternalUntrustedFile trust metadata")
+		}
+	}
+	return nil
+}
+
+// newDaemonDropBatchDispatcher persists each validated, ExternalUntrustedFile-
+// guarded drop batch atomically into an os.Root-confined, instance-isolated
+// local trigger queue under StateDirectory. Any policy, lock, airgap, or disk
+// failure returns an error so WorkspaceDropWatcher never falsely marks files
+// processed or archives them.
+func newDaemonDropBatchDispatcher(
+	computer computerconfig.Config,
+	getDaemon func() *daemon.Daemon,
+	logger *slog.Logger,
+) storagemanager.DropBatchDispatcher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return func(ctx context.Context, batch storagemanager.DropBatchEvent) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateDropBatchPolicyGuard(batch); err != nil {
+			return err
+		}
+		effectiveAirgap := batch.PolicyGuard.AirgapOnly || batch.Rules.AirgapOnly || airgap.Enabled()
+		enforced := batch
+		enforced.PolicyGuard.AirgapOnly = effectiveAirgap
+		enforced.Rules.AirgapOnly = effectiveAirgap
+
+		if localDaemon := getDaemon(); localDaemon != nil {
+			release, ok := localDaemon.TryAcquireAgentMigrationLock(batch.AgentID)
+			if !ok {
+				return errors.New("assistant workspace migration in progress; deferring drop batch")
+			}
+			defer release()
+		}
+
+		queueDir, err := daemonDropInboxQueueDir(computer.StateDirectory, computer.AssistantWorkspacesInstanceID)
+		if err != nil {
+			return err
+		}
+		if err := privatefs.EnsureDir(queueDir); err != nil {
+			return fmt.Errorf("ensure drop inbox queue dir: %w", err)
+		}
+		queueRoot, err := os.OpenRoot(queueDir)
+		if err != nil {
+			return fmt.Errorf("open drop inbox queue root: %w", err)
+		}
+		defer queueRoot.Close()
+
+		targetName := fmt.Sprintf("%s-%s.json", batch.AgentID, batch.BatchSHA256[:16])
+		if info, statErr := queueRoot.Lstat(targetName); statErr == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("existing drop batch trigger %q is not a regular file", targetName)
+			}
+			return nil
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return statErr
+		}
+
+		record := dropInboxQueuedTrigger{
+			SchemaVersion:  dropInboxQueueSchemaVersion,
+			TriggerID:      batch.BatchSHA256,
+			InstanceID:     strings.TrimSpace(computer.AssistantWorkspacesInstanceID),
+			AgentID:        batch.AgentID,
+			WorkspaceDir:   batch.WorkspaceDir,
+			InboxDir:       batch.InboxDir,
+			OutboxDir:      batch.OutboxDir,
+			PolicyGuard:    enforced.PolicyGuard,
+			Rules:          enforced.Rules,
+			Files:          batch.Files,
+			RejectedFiles:  batch.RejectedFiles,
+			BatchSHA256:    batch.BatchSHA256,
+			PromptEnvelope: storagemanager.BuildUntrustedDropBatchPrompt(enforced),
+			DispatchedAt:   batch.DispatchedAt.UTC(),
+			QueuedAt:       time.Now().UTC(),
+		}
+		payload, err := json.MarshalIndent(record, "", "  ")
+		if err != nil {
+			return err
+		}
+		payload = append(payload, '\n')
+
+		var nonce [8]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return err
+		}
+		tmpName := ".drop-batch." + hex.EncodeToString(nonce[:]) + ".tmp"
+		tmpFile, err := queueRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = queueRoot.Remove(tmpName)
+			}
+		}()
+		if _, err := tmpFile.Write(payload); err != nil {
+			_ = tmpFile.Close()
+			return err
+		}
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			return err
+		}
+		if err := tmpFile.Close(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := queueRoot.Rename(tmpName, targetName); err != nil {
+			return err
+		}
+		committed = true
+		logger.Info(
+			"drop_watcher.batch_queued",
+			"agent_id", batch.AgentID,
+			"batch_sha256", batch.BatchSHA256,
+			"file_count", len(batch.Files),
+			"airgap_only", effectiveAirgap,
+		)
+		return nil
+	}
+}
 
 func configureViewStoreInstanceOwnership(
 	ctx context.Context,
@@ -60,6 +271,11 @@ func newDaemonStorageManager(
 		// newDaemonStorageManager free of duplicate SQLite write transactions.
 		views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
 	}
+	logger := slog.Default()
+	dropWatcher := storagemanager.NewWorkspaceDropWatcher(storagemanager.DropWatcherOptions{
+		Logger:  logger,
+		OnBatch: newDaemonDropBatchDispatcher(computer, getDaemon, logger),
+	})
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory:                       computer.StateDirectory,
 		ConfigPath:                           configPath,
@@ -68,7 +284,8 @@ func newDaemonStorageManager(
 		InitialDefaultAssistantWorkspaceRoot: computer.DefaultAssistantWorkspaceRoot,
 		InitialAssistantWorkspaceOverrides:   computer.AssistantWorkspaceOverrides,
 		AssistantWorkspacesInstanceID:        computer.AssistantWorkspacesInstanceID,
-		Logger:                               slog.Default(),
+		Logger:                               logger,
+		DropWatcher:                          dropWatcher,
 		AgentContexts: func(ctx context.Context) ([]storagemanager.AgentContextSnapshot, error) {
 			if views == nil {
 				return nil, nil

@@ -116,16 +116,18 @@ type DropWatcherOptions struct {
 
 type pendingFileObservation struct {
 	info       fs.FileInfo
+	changeTag  dropFileChangeTag
 	stableSeen bool
 }
 
 type processedFileStat struct {
-	info    fs.FileInfo
-	archive bool
+	info      fs.FileInfo
+	changeTag dropFileChangeTag
+	archive   bool
 }
 
 func sameDropFile(a, b fs.FileInfo) bool {
-	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b) && samePlatformDropFile(a, b)
 }
 
 type watchedAssistantState struct {
@@ -140,14 +142,15 @@ type watchedAssistantState struct {
 	processedOrder     []string
 	processedSet       map[string]struct{}
 	rejectedCache      map[string]string
+	lastRulesErr       string
 	lastBatchAt        time.Time
 	processedCount     int
 	rejectedCount      int
 }
 
 // WorkspaceDropWatcher monitors explicitly opted-in assistant Inbox/ folders
-// with os.Root confinement, symlink/bomb rejection, batch debouncing, SHA-256
-// idempotency, and ExternalUntrustedFile injection guards.
+// with os.Root confinement, symlink/hardlink/bomb rejection, batch debouncing,
+// SHA-256 idempotency, and ExternalUntrustedFile injection guards.
 //
 // Global default is OFF: nothing is watched until explicitly registered AND
 // Inbox/_RULES.md has `enabled: true`. Outbox/ and workspace root are NEVER
@@ -166,6 +169,7 @@ type WorkspaceDropWatcher struct {
 	onRejected       func(agentID string, rejected RejectedDropFile)
 	targets          map[string]*watchedAssistantState
 	hashCount        atomic.Int64
+	hashBytes        atomic.Int64
 
 	cancel      context.CancelFunc
 	stopping    <-chan struct{}
@@ -258,6 +262,18 @@ func (w *WorkspaceDropWatcher) Unregister(agentID string) {
 		delete(w.targets, id)
 	}
 	w.mu.Unlock()
+}
+
+// TargetIDs returns a sorted snapshot of currently registered assistant IDs.
+func (w *WorkspaceDropWatcher) TargetIDs() []string {
+	w.mu.Lock()
+	ids := make([]string, 0, len(w.targets))
+	for id := range w.targets {
+		ids = append(ids, id)
+	}
+	w.mu.Unlock()
+	slices.Sort(ids)
+	return ids
 }
 
 func (st *watchedAssistantState) closeCursor() {
@@ -367,6 +383,11 @@ func (w *WorkspaceDropWatcher) ScanOnce(ctx context.Context) {
 	}
 }
 
+type observedDropFile struct {
+	info      fs.FileInfo
+	changeTag dropFileChangeTag
+}
+
 func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string, epoch uint64) {
 	w.mu.Lock()
 	st := w.targets[agentID]
@@ -403,9 +424,14 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	defer inboxRoot.Close()
 	rules, _, exists, err := readDropRules(inboxRoot)
 	if err != nil {
-		w.logger.Warn("drop_watcher.rules_error", "agent_id", agentID, "error", err)
+		errMsg := err.Error()
+		if st.lastRulesErr != errMsg {
+			st.lastRulesErr = errMsg
+			w.logger.Warn("drop_watcher.rules_error", "agent_id", agentID, "error", err)
+		}
 		return
 	}
+	st.lastRulesErr = ""
 	if !exists || !rules.Enabled {
 		// Fail-closed: default OFF unless _RULES.md explicitly sets enabled: true.
 		return
@@ -462,8 +488,8 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 	}
 
 	var batchToDispatch *DropBatchEvent
-	var readyItems []fs.FileInfo
-	var duplicateItems []fs.FileInfo
+	var readyItems []observedDropFile
+	var duplicateItems []observedDropFile
 	var toArchive []fs.FileInfo
 	var rejectedNow []RejectedDropFile
 
@@ -500,6 +526,14 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			delete(st.pending, name)
 			continue
 		}
+		if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+			if st.rejectedCache[name] != "hardlink_rejected" {
+				st.rejectedCache[name] = "hardlink_rejected"
+				rejectedNow = append(rejectedNow, RejectedDropFile{Name: name, Reason: "hardlink_rejected"})
+			}
+			delete(st.pending, name)
+			continue
+		}
 		if info.Size() > w.maxFileBytes || info.Size() > w.maxBatchBytes {
 			if st.rejectedCache[name] != "file_too_large" {
 				st.rejectedCache[name] = "file_too_large"
@@ -512,11 +546,14 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		// File passed basic metadata checks; clear any stale rejection record.
 		delete(st.rejectedCache, name)
 
+		changeTag := readDropFileChangeTag(inboxRoot, name, info)
+
 		// Short-circuit unchanged files that were already processed (for example
-		// when move_to_processed is false) without re-enqueuing, refreshing
-		// batchDirtyAt, or repeatedly re-hashing up to 100 MiB every debounce window.
+		// when move_to_processed is false) only when size, mtime, inode, and
+		// reliable platform change time all match so same-size + same-mtime
+		// in-place edits are never missed.
 		if prev, done := st.processedFileStats[name]; done {
-			if sameDropFile(prev.info, info) {
+			if sameDropFile(prev.info, info) && canTrustDropStatCache(prev.info, info, prev.changeTag, changeTag) {
 				if prev.archive && rules.MoveToProcessed {
 					toArchive = append(toArchive, info)
 				}
@@ -527,14 +564,14 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 		}
 
 		obs, exists := st.pending[name]
-		if !exists || !sameDropFile(obs.info, info) {
+		if !exists || !sameDropFile(obs.info, info) || obs.changeTag != changeTag {
 			if recheck {
 				// Observe changing files afresh on the next sweep. They must
 				// not indefinitely hold up later pages.
 				delete(st.pending, name)
 				continue
 			}
-			st.pending[name] = &pendingFileObservation{info: info}
+			st.pending[name] = &pendingFileObservation{info: info, changeTag: changeTag}
 			st.batchDirtyAt = now
 		} else {
 			obs.stableSeen = true
@@ -567,21 +604,29 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			var readyFiles []DroppedFileItem
 			var batchRejected []RejectedDropFile
 			var batchBytes int64
+			var hashedFiles int
+			var hashedBytes int64
 			batchHash := sha256.New()
 			batchDigests := make(map[string]bool)
 
 			for _, name := range names {
-				if ctx.Err() != nil || len(readyFiles) >= w.maxBatchFiles {
+				if ctx.Err() != nil || len(readyFiles) >= w.maxBatchFiles || hashedFiles >= w.maxBatchFiles {
 					// Leave remaining files queued for the next debounced batch.
 					break
 				}
-				info := st.pending[name].info
+				obs := st.pending[name]
+				info := obs.info
 				sizeBytes := info.Size()
-				if sizeBytes > w.maxBatchBytes-batchBytes {
+				if sizeBytes > w.maxBatchBytes-batchBytes || sizeBytes > w.maxBatchBytes-hashedBytes {
 					break
 				}
-				digest, hashErr := w.hashRootRegularFile(inboxRoot, name, info)
+				hashedFiles++
+				hashedBytes += sizeBytes
+				digest, hashErr := w.hashRootRegularFile(ctx, inboxRoot, name, info)
 				if hashErr != nil {
+					if errors.Is(hashErr, context.Canceled) || errors.Is(hashErr, context.DeadlineExceeded) || ctx.Err() != nil {
+						break
+					}
 					reason := classifyDropReadError(hashErr)
 					st.rejectedCache[name] = reason
 					rej := RejectedDropFile{Name: name, Reason: reason}
@@ -591,15 +636,22 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 					continue
 				}
 				if _, dup := st.processedSet[digest]; dup {
-					// SHA-256 idempotency: already processed identical content -> 0 trigger,
-					// and cache (size, mtime) so subsequent scans short-circuit without re-hashing.
-					st.processedFileStats[name] = processedFileStat{info: info}
+					// SHA-256 idempotency: already processed identical content -> 0 trigger.
+					// Cache stat with archive flag and move immediately when move_to_processed is true.
+					st.processedFileStats[name] = processedFileStat{
+						info:      info,
+						changeTag: obs.changeTag,
+						archive:   rules.MoveToProcessed,
+					}
+					if rules.MoveToProcessed {
+						toArchive = append(toArchive, info)
+					}
 					delete(st.pending, name)
 					continue
 				}
 				if batchDigests[digest] {
-					// Commit the copy's stat only when its batch succeeds.
-					duplicateItems = append(duplicateItems, info)
+					// Commit the copy's stat and archive strictly after its batch succeeds.
+					duplicateItems = append(duplicateItems, observedDropFile{info: info, changeTag: obs.changeTag})
 					delete(st.pending, name)
 					continue
 				}
@@ -614,7 +666,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 					TrustClassification: TrustClassificationExternalUntrustedFile,
 				}
 				readyFiles = append(readyFiles, item)
-				readyItems = append(readyItems, info)
+				readyItems = append(readyItems, observedDropFile{info: info, changeTag: obs.changeTag})
 				delete(st.pending, name)
 			}
 
@@ -669,20 +721,33 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			return
 		}
 
-		// Only a successful callback commits digests and counters.
+		// Only a successful callback commits digests, counters, and archive flags.
 		for i, file := range files {
 			w.recordProcessedDigest(st, file.SHA256)
-			st.processedFileStats[file.Name] = processedFileStat{info: readyItems[i], archive: rules.MoveToProcessed}
+			st.processedFileStats[file.Name] = processedFileStat{
+				info:      readyItems[i].info,
+				changeTag: readyItems[i].changeTag,
+				archive:   rules.MoveToProcessed,
+			}
 		}
-		for _, info := range duplicateItems {
-			st.processedFileStats[info.Name()] = processedFileStat{info: info}
+		for _, dup := range duplicateItems {
+			st.processedFileStats[dup.info.Name()] = processedFileStat{
+				info:      dup.info,
+				changeTag: dup.changeTag,
+				archive:   rules.MoveToProcessed,
+			}
 		}
 		w.mu.Lock()
 		st.processedCount += len(files)
 		st.lastBatchAt = now.UTC()
 		w.mu.Unlock()
 		if rules.MoveToProcessed {
-			toArchive = append(toArchive, readyItems...)
+			for _, item := range readyItems {
+				toArchive = append(toArchive, item.info)
+			}
+			for _, dup := range duplicateItems {
+				toArchive = append(toArchive, dup.info)
+			}
 		}
 	}
 
@@ -755,10 +820,14 @@ func shouldIgnoreDropEntryName(name string) bool {
 var (
 	errDropSymlink    = errors.New("symlink_rejected")
 	errDropNonRegular = errors.New("non_regular_rejected")
+	errDropHardlink   = errors.New("hardlink_rejected")
 	errDropFileTooBig = errors.New("file_too_large")
 )
 
-func (w *WorkspaceDropWatcher) hashRootRegularFile(inboxRoot *os.Root, name string, observed fs.FileInfo) (string, error) {
+func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoot *os.Root, name string, observed fs.FileInfo) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	w.hashCount.Add(1)
 	info, err := inboxRoot.Lstat(name)
 	if err != nil {
@@ -770,6 +839,9 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(inboxRoot *os.Root, name stri
 	if !info.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
+	if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+		return "", errDropHardlink
+	}
 	if info.Size() > w.maxFileBytes {
 		return "", errDropFileTooBig
 	}
@@ -777,13 +849,13 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(inboxRoot *os.Root, name stri
 		return "", fs.ErrInvalid
 	}
 
-	f, err := inboxRoot.Open(name)
+	f, err := openRootRegularNoBlock(inboxRoot, name)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 
-	// Re-verify opened fd is still regular (TOCTOU guard).
+	// Re-verify opened fd is still regular and single-linked (TOCTOU guard).
 	fdInfo, err := f.Stat()
 	if err != nil {
 		return "", err
@@ -791,19 +863,40 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(inboxRoot *os.Root, name stri
 	if !fdInfo.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
+	if nlink, ok := dropOpenedFileNlink(f, fdInfo); ok && nlink > 1 {
+		return "", errDropHardlink
+	}
 	if !sameDropFile(fdInfo, observed) {
 		return "", fs.ErrInvalid
 	}
 
 	h := sha256.New()
 	buf := make([]byte, dropSafeCopyReadBufferSize)
-	written, err := io.CopyBuffer(h, io.LimitReader(f, observed.Size()), buf)
-	if err != nil {
-		return "", err
+	lr := io.LimitReader(f, observed.Size())
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, readErr := lr.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			written += int64(n)
+			w.hashBytes.Add(int64(n))
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", readErr
+		}
 	}
 	after, err := f.Stat()
 	if err != nil {
 		return "", err
+	}
+	if nlink, ok := dropOpenedFileNlink(f, after); ok && nlink > 1 {
+		return "", errDropHardlink
 	}
 	if written != observed.Size() || !sameDropFile(after, observed) {
 		return "", fs.ErrInvalid
@@ -817,6 +910,8 @@ func classifyDropReadError(err error) string {
 		return "symlink_rejected"
 	case errors.Is(err, errDropNonRegular):
 		return "non_regular_rejected"
+	case errors.Is(err, errDropHardlink):
+		return "hardlink_rejected"
 	case errors.Is(err, errDropFileTooBig):
 		return "file_too_large"
 	default:
@@ -876,201 +971,4 @@ func moveProcessedDropFiles(inboxRoot *os.Root, files []fs.FileInfo, now time.Ti
 		}
 	}
 	return firstErr
-}
-
-// DropInboxStatus is returned by GET/PUT /v1/storage/assistant-workspaces/drop-inbox
-// so the Web assistant-folder panel can toggle the watcher and open Inbox/_RULES.md
-// directly in the Markdown property editor with zero new settings pages.
-type DropInboxStatus struct {
-	AgentID        string    `json:"agent_id"`
-	WorkspacePath  string    `json:"workspace_path"`
-	InboxPath      string    `json:"inbox_path"`
-	OutboxPath     string    `json:"outbox_path"`
-	RulesPath      string    `json:"rules_path"`
-	RulesExists    bool      `json:"rules_exists"`
-	Enabled        bool      `json:"enabled"`
-	Rules          DropRules `json:"rules"`
-	RulesMarkdown  string    `json:"rules_markdown"`
-	WatcherRunning bool      `json:"watcher_running"`
-	WatcherActive  bool      `json:"watcher_active"`
-	LastBatchAtMs  int64     `json:"last_batch_at_ms,omitempty"`
-	ProcessedCount int       `json:"processed_count"`
-	RejectedCount  int       `json:"rejected_count"`
-}
-
-// DropInboxConfigUpdateRequest is accepted by PUT /v1/storage/assistant-workspaces/drop-inbox.
-type DropInboxConfigUpdateRequest struct {
-	AgentID       string  `json:"agent_id"`
-	Enabled       *bool   `json:"enabled,omitempty"`
-	RulesMarkdown *string `json:"rules_markdown,omitempty"`
-	// ScaffoldOnly creates Inbox/, Outbox/, and default _RULES.md (enabled: false)
-	// without enabling background watching.
-	ScaffoldOnly bool `json:"scaffold_only,omitempty"`
-}
-
-// AssistantDropInboxStatus returns the current drop-folder configuration and
-// watcher stats for one assistant without mutating disk or config state.
-func (s *Service) AssistantDropInboxStatus(ctx context.Context, agentID string) (DropInboxStatus, error) {
-	trimmed := strings.TrimSpace(agentID)
-	if trimmed == "" {
-		return DropInboxStatus{}, ErrInvalidAgentID
-	}
-	wsPath, found, err := s.resolveAssistantWorkspacePath(ctx, trimmed, false)
-	if err != nil {
-		return DropInboxStatus{}, err
-	}
-	if !found {
-		status := DropInboxStatus{
-			AgentID:     trimmed,
-			RulesExists: false,
-			Enabled:     false,
-			Rules:       DefaultDropRules(),
-		}
-		return status, nil
-	}
-	rules, raw, exists, err := readWorkspaceDropRules(wsPath)
-	if err != nil {
-		return DropInboxStatus{}, err
-	}
-	status := DropInboxStatus{
-		AgentID:       trimmed,
-		WorkspacePath: wsPath,
-		InboxPath:     filepath.Join(wsPath, DropInboxDirName),
-		OutboxPath:    filepath.Join(wsPath, DropOutboxDirName),
-		RulesPath:     filepath.Join(wsPath, DropInboxDirName, DropRulesFileName),
-		RulesExists:   exists,
-		Enabled:       exists && rules.Enabled,
-		Rules:         rules,
-		RulesMarkdown: string(raw),
-	}
-	s.attachDropWatcherStatus(&status)
-	return status, nil
-}
-
-// Enabled reflects the persisted rule. Only a live dispatcher registered for
-// this exact workspace can report that its Inbox is being watched.
-func (s *Service) attachDropWatcherStatus(status *DropInboxStatus) {
-	w := s.dropWatcher
-	if !status.Enabled || w == nil {
-		return
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	st := w.targets[status.AgentID]
-	if st == nil || st.workspaceDir != status.WorkspacePath {
-		return
-	}
-	status.WatcherRunning = w.done != nil && w.onBatch != nil
-	// A canceled loop may still be draining a callback before Stop returns.
-	select {
-	case <-w.stopping:
-		status.WatcherActive = false
-	default:
-		status.WatcherActive = status.WatcherRunning
-	}
-	status.ProcessedCount = st.processedCount
-	status.RejectedCount = st.rejectedCount
-	if !st.lastBatchAt.IsZero() {
-		status.LastBatchAtMs = st.lastBatchAt.UnixMilli()
-	}
-}
-
-// ConfigureAssistantDropInbox creates the scaffold, updates just the switch,
-// or saves the supplied rules document verbatim and returns the disk snapshot.
-func (s *Service) ConfigureAssistantDropInbox(ctx context.Context, req DropInboxConfigUpdateRequest) (DropInboxStatus, error) {
-	trimmed := strings.TrimSpace(req.AgentID)
-	if trimmed == "" {
-		return DropInboxStatus{}, ErrInvalidAgentID
-	}
-	// Validate before registering a workspace or creating any files.
-	if req.RulesMarkdown != nil {
-		if len(*req.RulesMarkdown) > maxDropRulesFileBytes {
-			return DropInboxStatus{}, errDropRulesTooLarge
-		}
-		if req.ScaffoldOnly || strings.TrimSpace(*req.RulesMarkdown) == "" {
-			return DropInboxStatus{}, errInvalidDropRules
-		}
-		rules, err := ParseDropRules([]byte(*req.RulesMarkdown))
-		if err != nil || (req.Enabled != nil && rules.Enabled != *req.Enabled) {
-			return DropInboxStatus{}, errInvalidDropRules
-		}
-	} else if req.Enabled == nil && !req.ScaffoldOnly {
-		return DropInboxStatus{}, errInvalidDropRules
-	}
-	wsPath, _, err := s.resolveAssistantWorkspacePath(ctx, trimmed, true)
-	if err != nil {
-		return DropInboxStatus{}, err
-	}
-	if req.RulesMarkdown != nil {
-		root, err := ensureDropInboxRoot(wsPath)
-		if err != nil {
-			return DropInboxStatus{}, err
-		}
-		defer root.Close()
-		if err := replaceDropRules(root, []byte(*req.RulesMarkdown)); err != nil {
-			return DropInboxStatus{}, err
-		}
-	} else if req.Enabled != nil && !req.ScaffoldOnly {
-		if _, _, err := WriteDropRulesEnabled(wsPath, *req.Enabled); err != nil {
-			return DropInboxStatus{}, err
-		}
-	} else {
-		if _, err := EnsureDropInboxScaffold(wsPath, DefaultDropRules()); err != nil {
-			return DropInboxStatus{}, err
-		}
-	}
-	status, err := s.AssistantDropInboxStatus(ctx, trimmed)
-	if err != nil {
-		return DropInboxStatus{}, err
-	}
-	if !status.RulesExists || strings.TrimSpace(status.RulesMarkdown) == "" || status.WorkspacePath != wsPath ||
-		(req.RulesMarkdown != nil && status.RulesMarkdown != *req.RulesMarkdown) ||
-		(!req.ScaffoldOnly && req.Enabled != nil && status.Enabled != *req.Enabled) {
-		return DropInboxStatus{}, errors.New("drop inbox rules changed before readback")
-	}
-	if s.dropWatcher != nil {
-		if status.Enabled {
-			if err := s.dropWatcher.Register(DropTarget{AgentID: trimmed, WorkspaceDir: status.WorkspacePath}); err != nil {
-				return DropInboxStatus{}, err
-			}
-			s.attachDropWatcherStatus(&status)
-		} else {
-			s.dropWatcher.Unregister(trimmed)
-		}
-	}
-	return status, nil
-}
-
-func (s *Service) resolveAssistantWorkspacePath(ctx context.Context, agentID string, allowCreate bool) (string, bool, error) {
-	summary, err := s.AssistantWorkspacesSummary(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	for _, item := range summary.Assistants {
-		if item.AgentID == agentID && item.Registered && strings.TrimSpace(item.EffectivePath) != "" {
-			path := filepath.Clean(item.EffectivePath)
-			if err := ValidateAssistantWorkspacePath(path, s.workspaceValidationOptions()); err != nil {
-				return "", false, err
-			}
-			return path, true, nil
-		}
-	}
-	if !allowCreate {
-		return "", false, nil
-	}
-	// If the assistant is not yet registered in summary, ensure an entry safely
-	// only for explicit mutating PUT requests.
-	updated, err := s.UpdateAssistantWorkspaceConfig(ctx, AssistantWorkspaceConfigUpdateRequest{
-		AgentID:     agentID,
-		EnsureAgent: true,
-	})
-	if err != nil {
-		return "", false, err
-	}
-	for _, item := range updated.Assistants {
-		if item.AgentID == agentID && strings.TrimSpace(item.EffectivePath) != "" {
-			return filepath.Clean(item.EffectivePath), true, nil
-		}
-	}
-	return "", false, ErrInvalidAgentID
 }

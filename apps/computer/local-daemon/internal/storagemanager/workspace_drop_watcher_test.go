@@ -674,6 +674,11 @@ func TestWorkspaceDropWatcherAdvancesPastRetainedPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inboxRoot, rootErr := openDropInbox(target.WorkspaceDir)
+	if rootErr != nil {
+		t.Fatal(rootErr)
+	}
+	defer inboxRoot.Close()
 	st := w.targets[target.AgentID]
 	var last string
 	for _, file := range files {
@@ -684,7 +689,10 @@ func TestWorkspaceDropWatcherAdvancesPastRetainedPage(t *testing.T) {
 			last = file.Name()
 			continue
 		}
-		st.processedFileStats[file.Name()] = processedFileStat{info: file}
+		st.processedFileStats[file.Name()] = processedFileStat{
+			info:      file,
+			changeTag: readDropFileChangeTag(inboxRoot, file.Name(), file),
+		}
 	}
 	if last == "" {
 		t.Fatal("fixture missing a second page")

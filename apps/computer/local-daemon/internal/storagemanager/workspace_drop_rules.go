@@ -160,18 +160,18 @@ func ParseDropRules(raw []byte) (DropRules, error) {
 		return defaults, errDropRulesTooLarge
 	}
 	if !utf8.Valid(raw) {
-		return defaults, errors.New("_RULES.md must be UTF-8")
+		return defaults, fmt.Errorf("%w: _RULES.md must be UTF-8", errInvalidDropRules)
 	}
 	frontmatter, body, err := splitDropRules(string(raw))
 	if err != nil {
-		return defaults, err
+		return defaults, fmt.Errorf("%w: %w", errInvalidDropRules, err)
 	}
 	parsed := defaults
 	if frontmatter != "" {
 		dec := yaml.NewDecoder(strings.NewReader(frontmatter))
 		dec.KnownFields(true)
 		if err := dec.Decode(&parsed); err != nil && !errors.Is(err, io.EOF) {
-			return defaults, fmt.Errorf("parse _RULES.md frontmatter: %w", err)
+			return defaults, fmt.Errorf("%w: parse _RULES.md frontmatter: %w", errInvalidDropRules, err)
 		}
 	}
 	parsed.Instructions = strings.ReplaceAll(body, "\r\n", "\n")
@@ -308,7 +308,7 @@ func readDropRules(inboxRoot *os.Root) (DropRules, []byte, bool, error) {
 		return DefaultDropRules(), nil, true, errDropRulesTooLarge
 	}
 
-	f, err := inboxRoot.Open(DropRulesFileName)
+	f, err := openRootRegularNoBlock(inboxRoot, DropRulesFileName)
 	if err != nil {
 		return DefaultDropRules(), nil, true, err
 	}
