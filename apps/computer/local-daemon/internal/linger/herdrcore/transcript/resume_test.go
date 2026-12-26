@@ -3,6 +3,7 @@ package transcript
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -142,7 +143,7 @@ func TestStreamResumesWithinMultiBlockRecord(t *testing.T) {
 		}
 		return nil
 	})
-	if err != context.Canceled || len(got) != maxPageLimit+1 || got[maxPageLimit-1].Text != "plan" || got[maxPageLimit].Text != "answer" {
+	if !errors.Is(err, context.Canceled) || len(got) != maxPageLimit+1 || got[maxPageLimit-1].Text != "plan" || got[maxPageLimit].Text != "answer" {
 		t.Fatalf("catch-up stopped with %d items, err=%v", len(got), err)
 	}
 }
