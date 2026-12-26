@@ -141,8 +141,6 @@ var mobileRoutes = []struct {
 	{"PUT", "/v0/me/phone/push-grant"},
 	{"DELETE", "/v0/me/phone/push-grant"},
 	{"PUT", "/v0/me/phone/push-preferences"},
-	{"GET", "/v0/account/notification-preferences"},
-	{"PUT", "/v0/account/notification-preferences"},
 	// The phone says it is looking at a Room, which holds back its pushes.
 	{"POST", "/v0/rooms/:/presence"},
 	{"GET", "/v0/mobile/relays"},
