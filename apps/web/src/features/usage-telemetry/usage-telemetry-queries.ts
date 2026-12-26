@@ -7,6 +7,8 @@ import type {
   TeamHubTenantUsageSummaryRange,
 } from "@/features/teamhub/teamhub-types";
 
+import { isPlainRecord, normalizeUsageKpi } from "./usage-telemetry-normalize";
+
 export interface TenantUsageSummaryFilters {
   readonly range?: TeamHubTenantUsageSummaryRange;
   readonly agentActorId?: string;
@@ -54,17 +56,43 @@ export function tenantUsageSummaryQueryOptions(
           signal,
         }),
       );
+      const raw: Record<string, unknown> = isPlainRecord(summary)
+        ? summary
+        : {};
+      const resolvedRange: TeamHubTenantUsageSummaryRange =
+        raw.range === "7d" || raw.range === "30d" || raw.range === "90d"
+          ? raw.range
+          : range;
+      const pricingCatalogVersion =
+        typeof raw.pricing_catalog_version === "string"
+          ? raw.pricing_catalog_version
+          : undefined;
       return {
-        ...summary,
-        daily: Array.isArray(summary?.daily) ? summary.daily : [],
-        by_failure_code: Array.isArray(summary?.by_failure_code)
-          ? summary.by_failure_code
+        tenant_id: typeof raw.tenant_id === "string" ? raw.tenant_id : "",
+        range: resolvedRange,
+        generated_at:
+          typeof raw.generated_at === "string" ? raw.generated_at : "",
+        kpi: normalizeUsageKpi(raw.kpi),
+        daily: Array.isArray(raw.daily)
+          ? (raw.daily as TeamHubTenantUsageSummary["daily"])
           : [],
-        by_agent: Array.isArray(summary?.by_agent) ? summary.by_agent : [],
-        by_model: Array.isArray(summary?.by_model) ? summary.by_model : [],
-        recent_runs: Array.isArray(summary?.recent_runs)
-          ? summary.recent_runs
+        by_failure_code: Array.isArray(raw.by_failure_code)
+          ? (raw.by_failure_code as TeamHubTenantUsageSummary["by_failure_code"])
           : [],
+        by_agent: Array.isArray(raw.by_agent)
+          ? (raw.by_agent as TeamHubTenantUsageSummary["by_agent"])
+          : [],
+        by_model: Array.isArray(raw.by_model)
+          ? (raw.by_model as TeamHubTenantUsageSummary["by_model"])
+          : [],
+        recent_runs: Array.isArray(raw.recent_runs)
+          ? (raw.recent_runs as NonNullable<
+              TeamHubTenantUsageSummary["recent_runs"]
+            >)
+          : [],
+        ...(pricingCatalogVersion !== undefined
+          ? { pricing_catalog_version: pricingCatalogVersion }
+          : {}),
       };
     },
     staleTime: 30_000,

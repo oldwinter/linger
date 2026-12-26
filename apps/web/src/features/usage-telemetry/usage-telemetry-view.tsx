@@ -30,14 +30,25 @@ import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-securi
 
 import { DailyTokenBarChart } from "./daily-token-bar-chart";
 import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
+import {
+  isPlainRecord,
+  nonNegativeFinite,
+  normalizeAgentBreakdowns,
+  normalizeDailyBuckets,
+  normalizeFailureCodes,
+  normalizeModelBreakdowns,
+  normalizeUsageKpi,
+} from "./usage-telemetry-normalize";
 import { tenantUsageSummaryQueryOptions } from "./usage-telemetry-queries";
 
 export interface UsageTelemetryViewProps {
   readonly tenantId: string;
 }
 
-function formatUsd(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return "$0.00";
+function formatUsd(amount: unknown): string {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+    return "$0.00";
+  }
   if (amount < 0.01) return `<$0.01`;
   return `$${amount.toFixed(2)}`;
 }
@@ -212,27 +223,17 @@ function UsageTelemetryContent({
   readonly summary: TeamHubTenantUsageSummary;
 }) {
   const t = useT();
-  const { kpi } = summary;
-  const daily = Array.isArray(summary.daily)
-    ? summary.daily.filter((item): item is NonNullable<typeof item> =>
-        Boolean(item),
-      )
-    : [];
-  const byFailureCode = Array.isArray(summary.by_failure_code)
-    ? summary.by_failure_code.filter((item): item is NonNullable<typeof item> =>
-        Boolean(item && typeof item.code === "string"),
-      )
-    : [];
-  const byAgent = Array.isArray(summary.by_agent)
-    ? summary.by_agent.filter((item): item is NonNullable<typeof item> =>
-        Boolean(item),
-      )
-    : [];
-  const byModel = Array.isArray(summary.by_model)
-    ? summary.by_model.filter((item): item is NonNullable<typeof item> =>
-        Boolean(item),
-      )
-    : [];
+  const safeSummary = isPlainRecord(summary) ? summary : null;
+  const kpi = normalizeUsageKpi(safeSummary?.kpi);
+  const daily = normalizeDailyBuckets(safeSummary?.daily);
+  const byFailureCode = normalizeFailureCodes(safeSummary?.by_failure_code);
+  const byAgent = normalizeAgentBreakdowns(safeSummary?.by_agent);
+  const byModel = normalizeModelBreakdowns(safeSummary?.by_model);
+  const pricingCatalogVersion =
+    typeof safeSummary?.pricing_catalog_version === "string" &&
+    safeSummary.pricing_catalog_version.trim().length > 0
+      ? safeSummary.pricing_catalog_version
+      : undefined;
   const terminalRuns = kpi.succeeded_runs + kpi.failed_runs + kpi.canceled_runs;
   const successRatePct =
     terminalRuns > 0
@@ -263,7 +264,23 @@ function UsageTelemetryContent({
     },
   ];
 
-  const isEmpty = kpi.total_runs === 0 && kpi.total_tokens === 0;
+  const hasDailyActivity = daily.some(
+    (bucket) =>
+      bucket.local_tokens > 0 ||
+      bucket.cloud_cached_tokens > 0 ||
+      bucket.cloud_uncached_tokens > 0 ||
+      bucket.output_tokens > 0 ||
+      bucket.runs > 0 ||
+      bucket.failures > 0,
+  );
+  const isEmpty =
+    kpi.total_runs === 0 &&
+    kpi.total_tokens === 0 &&
+    terminalRuns === 0 &&
+    byAgent.length === 0 &&
+    byModel.length === 0 &&
+    byFailureCode.length === 0 &&
+    !hasDailyActivity;
 
   return (
     <div className="space-y-4">
@@ -351,11 +368,11 @@ function UsageTelemetryContent({
             />
             {byFailureCode.length > 0 ? (
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                {byFailureCode.map((item) => (
+                {byFailureCode.map((item, index) => (
                   <span
                     className="town-badge town-badge-danger tabular-nums"
                     data-testid="usage-failure-code-badge"
-                    key={item.code}
+                    key={`${item.code}-${index}`}
                   >
                     <span>{formatFailureCodeLabel(item.code, t)}</span>
                     <span className="font-mono text-[10.5px]">
@@ -377,16 +394,16 @@ function UsageTelemetryContent({
               agents={byAgent}
               maxTokens={Math.max(
                 1,
-                ...byAgent.map((item) => item.total_tokens),
+                ...byAgent.map((item) => nonNegativeFinite(item.total_tokens)),
               )}
             />
             <ModelBreakdownCard
               maxTokens={Math.max(
                 1,
-                ...byModel.map((item) => item.total_tokens),
+                ...byModel.map((item) => nonNegativeFinite(item.total_tokens)),
               )}
               models={byModel}
-              pricingCatalogVersion={summary.pricing_catalog_version}
+              pricingCatalogVersion={pricingCatalogVersion}
             />
           </div>
         </>
@@ -468,10 +485,12 @@ function AgentBreakdownCard({
               </tr>
             </thead>
             <tbody className="divide-y divide-border/70">
-              {agents.map((agent) => {
-                const widthPct = Math.max(
-                  4,
-                  Math.round((agent.total_tokens / maxTokens) * 100),
+              {agents.map((agent, index) => {
+                const safeMaxTokens = Math.max(1, nonNegativeFinite(maxTokens));
+                const totalTokens = nonNegativeFinite(agent.total_tokens);
+                const widthPct = Math.min(
+                  100,
+                  Math.max(4, Math.round((totalTokens / safeMaxTokens) * 100)),
                 );
                 const localPct = Number.isFinite(agent.local_share_pct)
                   ? Math.min(
@@ -480,7 +499,7 @@ function AgentBreakdownCard({
                     )
                   : 0;
                 return (
-                  <tr key={agent.agent_actor_id}>
+                  <tr key={`${agent.agent_actor_id}-${index}`}>
                     <td className="py-2 pr-3 font-medium text-foreground">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span
@@ -602,17 +621,23 @@ function ModelBreakdownCard({
               </tr>
             </thead>
             <tbody className="divide-y divide-border/70">
-              {models.map((row) => {
-                const widthPct = Math.max(
-                  4,
-                  Math.round((row.total_tokens / maxTokens) * 100),
+              {models.map((row, index) => {
+                const safeMaxTokens = Math.max(1, nonNegativeFinite(maxTokens));
+                const totalTokens = nonNegativeFinite(row.total_tokens);
+                const widthPct = Math.min(
+                  100,
+                  Math.max(4, Math.round((totalTokens / safeMaxTokens) * 100)),
                 );
-                const cachedCost = row.estimated_cached_cost_usd ?? 0;
-                const uncachedCost = row.estimated_uncached_cost_usd ?? 0;
+                const cachedCost = nonNegativeFinite(
+                  row.estimated_cached_cost_usd,
+                );
+                const uncachedCost = nonNegativeFinite(
+                  row.estimated_uncached_cost_usd,
+                );
                 const hasCostSplit =
                   !row.is_local && (cachedCost > 0 || uncachedCost > 0);
                 return (
-                  <tr key={`${row.provider}:${row.model}`}>
+                  <tr key={`${row.provider}:${row.model}:${index}`}>
                     <td className="max-w-[240px] py-2 pr-3">
                       <div className="flex items-center gap-1.5">
                         <span
