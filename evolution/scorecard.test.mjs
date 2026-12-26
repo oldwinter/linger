@@ -1835,6 +1835,102 @@ describe("evolution/collect-scorecard.mjs", () => {
         expected: "fail",
         expectedCount: 1,
       },
+      // N-P2-3: Top-level single Tear wrappers carrying `report` must route through normalizeTearEntry
+      {
+        name: "N-P2-3 #1: top-level test+pass wrapper must not mask inner passed=false",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "pass", passed: false },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #2: top-level test+pass wrapper must not mask inner status=fail",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "fail" },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #3: top-level name+pass wrapper must not mask inner passed=false",
+        payload: {
+          name: "m",
+          status: "pass",
+          report: { passed: false },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #4: top-level status=pass wrapper must not mask inner full failure report",
+        payload: {
+          status: "pass",
+          report: {
+            testId: "m",
+            status: "fail",
+            passed: false,
+            failures: ["boom"],
+            verdict: "FAIL",
+            failedRuns: 2,
+            errors: ["boom"],
+          },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #5: top-level ok=true wrapper must not mask inner report failure",
+        payload: {
+          report: { testId: "m", status: "fail", passed: false },
+          ok: true,
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3: genuinely passing top-level Tear wrapper passes cleanly",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "pass", passed: true, failedRuns: 0 },
+        },
+        expected: "pass",
+      },
+      {
+        name: "N-P2-3: malformed non-object report string fails closed",
+        payload: { test: "m", status: "pass", report: "bad" },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: malformed non-object report array fails closed",
+        payload: { test: "m", status: "pass", report: [] },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: malformed report=null fails closed",
+        payload: { test: "m", status: "pass", report: null },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: bare report=null with ok=true fails closed",
+        payload: { report: null, ok: true },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: bare report='bad' with ok=true fails closed",
+        payload: { report: "bad", ok: true },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: empty report={} without pass/fail evidence fails closed",
+        payload: { report: {} },
+        expected: "invalid",
+      },
     ];
 
     for (const tc of matrix) {

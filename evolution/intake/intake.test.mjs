@@ -1063,36 +1063,60 @@ describe("ingest-findings", () => {
     assert.notEqual(hostileBatch.findings[1].id, hostileBatch.findings[2].id);
   });
 
-  it("preserves non-file URLs while stripping multi-slash, spaced, Unicode, quoted, and file:// host paths without ReDoS (N-P3-1)", () => {
+  it("preserves non-file URLs while stripping multi-slash, spaced, Unicode, quoted, UNC, and file: host paths without ReDoS (N-P3-1)", () => {
     const cases = [
       [
         "url http://127.0.0.1:3000/a/b failed",
         "url http://127.0.0.1:3000/a/b failed",
       ],
       [
-        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc",
-        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc",
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc and wss://example.com/ws",
+        "see https://github.com/oldwinter/linger/pull/2675 and ws://127.0.0.1:8080/rtc and wss://example.com/ws",
       ],
       ["file:///Users/me/secret.txt", "secret.txt"],
+      ["file:///Users/John Doe/secret.txt", "secret.txt"],
+      ["file://localhost/Users/me/secret.txt", "secret.txt"],
+      ["file:/Users/me/secret.txt", "secret.txt"],
+      ["file:///C:/Users/John Doe/secret.txt", "secret.txt"],
       [
         "file:///Users/me/linger/apps/web/src/room.tsx",
         "apps/web/src/room.tsx",
       ],
+      [
+        "file://localhost/Users/me/linger/apps/web/src/room.tsx",
+        "apps/web/src/room.tsx",
+      ],
       ["crash at ///Users/alice/secret/x.log", "crash at x.log"],
       ["//server/share/secret.log", "secret.log"],
+      ["/srv/My Folder/secret.txt", "secret.txt"],
       ["/Users/John Doe/secret/file.ts", "file.ts"],
       ["/Users/John Doe/My Secret Dir/file.ts", "file.ts"],
+      ["/Users/a b c d e/file.ts", "file.ts"],
+      ["/data/a b c d e/f.log", "f.log"],
       ["/Users/me/project+1/secret.tear.ts", "secret.tear.ts"],
       ["/Users/café/secret.tear.ts", "secret.tear.ts"],
       ["(see /Users/alice/app(1)/secret.log)", "(see secret.log)"],
       ["C:\\Program Files (x86)\\My App\\secret\\app.exe", "app.exe"],
+      ["C:\\a b c d e\\x.txt", "x.txt"],
+      ["\\\\server\\My Share\\secret\\x.txt", "x.txt"],
+      ["/tmp/a/x.ts and /tmp/b/y.ts", "x.ts and y.ts"],
+      ["/tmp/a/x and /tmp/b/y", "x and y"],
+      ['see "/tmp/a/x.ts and /tmp/b/y.ts" now', 'see "x.ts and y.ts" now'],
+      [
+        "Failed at /srv/My Folder/secret.txt: boom",
+        "Failed at secret.txt: boom",
+      ],
+      [
+        "http://localhost:3000/a/b and file:///Users/John Doe/secret.txt",
+        "http://localhost:3000/a/b and secret.txt",
+      ],
     ];
 
     for (const [input, expected] of cases) {
       assert.equal(sanitizeTextPaths(input), expected);
     }
 
-    // Quoted paths with spaces in repro_command never bypass sanitization.
+    // Quoted and unquoted spaced paths in repro_command never bypass sanitization.
     assert.equal(
       sanitizeReproCommand('cat "/Users/John Doe/secret/a.txt"', ""),
       'cat "a.txt"',
@@ -1105,21 +1129,50 @@ describe("ingest-findings", () => {
       "pnpm formal:check",
     );
     assert.equal(
+      sanitizeReproCommand("cat /srv/My Folder/secret.txt", ""),
+      "cat secret.txt",
+    );
+    assert.equal(
+      sanitizeReproCommand(
+        "cat /srv/My Folder/secret.txt",
+        "pnpm formal:check",
+      ),
+      "pnpm formal:check",
+    );
+    assert.equal(
+      sanitizeReproCommand("cat file:///Users/John Doe/secret.txt", ""),
+      "cat secret.txt",
+    );
+    assert.equal(
       sanitizeReproCommand(
         'node "/Users/John Doe/linger/scripts/formal/formal-gate.mjs"',
         "pnpm formal:check",
       ),
       'node "scripts/formal/formal-gate.mjs"',
     );
+    assert.equal(
+      sanitizeReproCommand(
+        "node /srv/My Folder/linger/scripts/formal/formal-gate.mjs",
+        "pnpm formal:check",
+      ),
+      "node scripts/formal/formal-gate.mjs",
+    );
 
-    // 200k-character adversarial stress inputs complete without ReDoS (< 20ms each).
+    // 300k-character adversarial stress inputs complete in linear time (< 20ms each).
     const stressInputs = [
-      "x".repeat(200_000),
-      "/".repeat(200_000),
-      `/Users/${"a ".repeat(100_000)}`,
-      `C:\\${"a ".repeat(100_000)}`,
-      `/Users/${"a(1) ".repeat(40_000)}`,
-      "/a/".repeat(66_000),
+      "x".repeat(300_000),
+      "/".repeat(300_000),
+      "\\".repeat(300_000),
+      `/a ${"word ".repeat(60_000)}`,
+      "/a ".repeat(100_000),
+      `\\\\s\\a ${"word ".repeat(60_000)}`,
+      `C:\\a ${"word ".repeat(60_000)}`,
+      `file:///a ${"word ".repeat(60_000)}`,
+      `/Users/${"a ".repeat(149_000)}a/x.ts`,
+      `/Users/${"a(1) ".repeat(60_000)}`,
+      "/tmp/a/b.ts ".repeat(25_000),
+      `"/a/b ${"x ".repeat(149_000)}"`,
+      "http://example.com/a ".repeat(14_500),
     ];
     for (const stress of stressInputs) {
       const start = performance.now();
@@ -1129,6 +1182,64 @@ describe("ingest-findings", () => {
         elapsedMs < 20,
         `sanitizeTextPaths took ${elapsedMs.toFixed(2)}ms (>= 20ms) on ${stress.length}-char stress input`,
       );
+    }
+  });
+
+  it("routes top-level Tear wrappers carrying report through fail-closed normalization and resolves outer name (N-P2-3)", () => {
+    const now = "2026-12-27T07:45:00.000Z";
+    const failingWrappers = [
+      {
+        test: "m",
+        status: "pass",
+        report: { testId: "m", status: "pass", passed: false },
+      },
+      {
+        test: "m",
+        status: "pass",
+        report: { testId: "m", status: "fail" },
+      },
+      {
+        name: "m",
+        status: "pass",
+        report: { passed: false },
+      },
+      {
+        status: "pass",
+        report: {
+          testId: "m",
+          status: "fail",
+          passed: false,
+          failures: ["boom"],
+          verdict: "FAIL",
+          failedRuns: 2,
+          errors: ["boom"],
+        },
+      },
+      {
+        report: { testId: "m", status: "fail", passed: false },
+        ok: true,
+      },
+    ];
+
+    for (const payload of failingWrappers) {
+      const batch = adaptFormalVerificationBatch(payload, { now });
+      assert.deepEqual(batch.errors, []);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.equal(batch.findings.length, 1);
+      assert.equal(batch.findings[0].severity, "p0");
+      assert.equal(batch.findings[0].source, "formal-verify");
+      assert.match(batch.findings[0].title, /tear\/m:/);
+      assert.equal(validateFinding(batch.findings[0], { now }).valid, true);
+    }
+
+    for (const badReport of ["bad", [], null]) {
+      const batch = adaptFormalVerificationBatch(
+        { test: "m", status: "pass", report: badReport },
+        { now },
+      );
+      assert.equal(batch.findings.length, 0);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.ok(batch.errors.length > 0);
     }
   });
 

@@ -8,6 +8,11 @@ import { fileURLToPath } from "node:url";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(MODULE_DIR, "..");
+const DEFAULT_REPO_ROOT_POSIX = DEFAULT_REPO_ROOT.replaceAll("\\", "/").replace(
+  /\/+$/,
+  "",
+);
+const MULTI_OR_NON_SPACE_WS_RE = /[\t\r\n]| {2}/;
 
 export const MAX_TITLE_LENGTH = 180;
 export const MAX_SUMMARY_LENGTH = 2000;
@@ -43,65 +48,12 @@ const UUID_RE =
 const LONG_HEX_RE = /\b(?:0x[0-9a-f]{4,}|[0-9a-f]{12,})\b/gi;
 const QUOTED_DOUBLE_RE = /"([^"\n]{1,4096})"/g;
 const QUOTED_SINGLE_RE = /'([^'\n]{1,4096})'/g;
-// Single-pass left-to-right token scanner:
-// 1) file:// URLs (sanitized as local paths)
-// 2) non-file URLs with 2+ char schemes (protected verbatim, never mangled)
-// 3) Windows drive paths (requiring non-alphanumeric before drive letter) & UNC paths
-// 4) Host-root POSIX paths that may contain spaces in directory segments
-// 5) General POSIX absolute & multi-slash/UNC-style paths (supporting +, Unicode, etc.)
-const UNQUOTED_PATH_OR_URL_RE = new RegExp(
-  [
-    // Group 1: file:// URL
-    String.raw`(\bfile:\/\/\/?[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;])`,
-    // Group 2: non-file URL (http://, https://, ws://, wss://, etc.) — preserved verbatim
-    String.raw`(\b[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{}]+)`,
-    // Group 3: Windows drive path (supporting spaced/parenthesized dirs like Program Files (x86)) or UNC path
-    String.raw`((?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:(?:[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;\\/\n]+(?: [^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;\\/\n]+){0,3}[\\/])+[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;\\/\n]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;\\/\n]|[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;])|\\\\[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;\\/\n]+[\\/][^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;])`,
-    // Group 4: Known host-root POSIX paths allowing spaced/parenthesized directory names
-    String.raw`((?<![:/\p{L}\p{N}._-])\/+(?:Users|home|Volumes|Library|Applications|var|tmp|opt|private|etc|root|mnt|abs)\/(?:[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;/]+(?: [^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;/]+){0,3}\/)+[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;/]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;/]\/?)`,
-    // Group 5: General POSIX absolute & multi-slash paths (///Users/..., //server/share/..., /abs/..., Unicode/+/parens)
-    String.raw`((?<![:/\p{L}\p{N}._-])\/+(?:[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;/]+\/)+[^\s"'` +
-      "`" +
-      String.raw`<>[\]{},;/]*[^\s"'` +
-      "`" +
-      String.raw`<>()[\]{},;/]\/?)`,
-  ].join("|"),
-  "giu",
-);
+const REPO_RELATIVE_PREFIX_RE =
+  /^(?:apps|packages|services|scripts|evolution|contracts|mobile|docs|skills|\.agents|\.github)\//;
+const COMMON_FILE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|jsonl|yaml|yml|toml|go|py|rs|kt|swift|java|c|cc|cpp|h|hpp|sh|bash|zsh|ps1|cmd|bat|md|txt|log|sql|html|css|svg|png|jpg|jpeg|webp|pdf|patch|diff|key|pem|crt|exe|dll|so|dylib|tla|cfg)(?::\d+(?::\d+)?)?$/i;
+const SECOND_PATH_IN_QUOTES_RE =
+  /\s(?:\/|\\\\|[A-Za-z]:[\\/]|file:\/|[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/)/i;
 
 export function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -129,20 +81,47 @@ function shortHash(text) {
 }
 
 function stripControlChars(text) {
-  let out = "";
-  for (let i = 0; i < text.length; i += 1) {
+  const n = text.length;
+  let firstBad = -1;
+  for (let i = 0; i < n; i += 1) {
     const code = text.charCodeAt(i);
-    if (code === 0x09 || code === 0x0a || code === 0x0d || code >= 0x20) {
-      if (code !== 0x7f) out += text[i];
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f
+    ) {
+      firstBad = i;
+      break;
     }
   }
-  return out;
+  if (firstBad === -1) return text;
+  const chunks = firstBad > 0 ? [text.slice(0, firstBad)] : [];
+  let start = firstBad + 1;
+  for (let i = firstBad + 1; i < n; i += 1) {
+    const code = text.charCodeAt(i);
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f
+    ) {
+      if (i > start) chunks.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < n) chunks.push(text.slice(start));
+  return chunks.join("");
 }
 
 function collapseWhitespace(text) {
-  return stripControlChars(String(text ?? ""))
-    .replace(/\s+/g, " ")
-    .trim();
+  const stripped = stripControlChars(String(text ?? ""));
+  if (MULTI_OR_NON_SPACE_WS_RE.test(stripped)) {
+    return stripped.replace(/\s+/g, " ").trim();
+  }
+  return stripped.trim();
+}
+
+function normalizeRepoRootPosix(repoRoot) {
+  if (!repoRoot) return "";
+  if (repoRoot === DEFAULT_REPO_ROOT) return DEFAULT_REPO_ROOT_POSIX;
+  return path.resolve(repoRoot).replaceAll("\\", "/").replace(/\/+$/, "");
 }
 
 export function truncateDeterministic(text, maxLength) {
@@ -153,20 +132,44 @@ export function truncateDeterministic(text, maxLength) {
   return `${clean.slice(0, keep).trimEnd()}${suffix}`;
 }
 
+function stripFileUriPrefix(posix) {
+  if (/^file:\/\//i.test(posix)) {
+    let rest = posix.slice("file://".length);
+    if (/^localhost\//i.test(rest)) {
+      rest = rest.slice("localhost".length);
+    } else if (!rest.startsWith("/")) {
+      rest = `//${rest}`;
+    }
+    if (/^\/+[A-Za-z]:\//.test(rest)) {
+      rest = rest.replace(/^\/+/, "");
+    }
+    return rest;
+  }
+  if (/^file:\//i.test(posix)) {
+    let rest = posix.slice("file:".length);
+    if (/^\/+[A-Za-z]:\//.test(rest)) {
+      rest = rest.replace(/^\/+/, "");
+    }
+    return rest;
+  }
+  return null;
+}
+
 function isAbsoluteLikePath(normalizedPosix) {
   return (
     normalizedPosix.startsWith("/") ||
     /^[A-Za-z]:\//.test(normalizedPosix) ||
-    /^file:\/\//i.test(normalizedPosix)
+    /^file:\//i.test(normalizedPosix)
   );
 }
 
 function disambiguateExternalAbsolutePath(rawPath) {
   const cleaned = stripControlChars(String(rawPath ?? "")).trim();
-  const normalizedPosix = cleaned
-    .replaceAll("\\", "/")
-    .replace(/^file:\/\//i, "")
-    .replace(/\/+$/, "");
+  const rawPosix = cleaned.replaceAll("\\", "/");
+  const normalizedPosix = (stripFileUriPrefix(rawPosix) ?? rawPosix).replace(
+    /\/+$/,
+    "",
+  );
   const base = safeBasename(normalizedPosix);
   if (!base) return null;
   return `${base}#${shortHash(normalizedPosix)}`;
@@ -200,24 +203,17 @@ export function sanitizeRepoRelativePath(
   if (cleaned.length === 0) return null;
 
   let posix = cleaned.replaceAll("\\", "/");
-  if (/^file:\/\//i.test(posix)) {
-    posix = posix.slice("file://".length);
-    if (/^\/[A-Za-z]:\//.test(posix)) {
-      posix = posix.slice(1);
-    }
+  const strippedFile = stripFileUriPrefix(posix);
+  if (strippedFile !== null) {
+    posix = strippedFile;
   }
 
   if (isAbsoluteLikePath(posix)) {
-    if (repoRoot) {
-      const repoPosix = path
-        .resolve(repoRoot)
-        .replaceAll("\\", "/")
-        .replace(/\/+$/, "");
-      if (posix.startsWith(`${repoPosix}/`)) {
-        const rel = posix.slice(repoPosix.length + 1);
-        if (rel.length > 0 && !hasParentTraversal(rel)) {
-          return truncateDeterministic(rel, MAX_EVIDENCE_PATH_LENGTH);
-        }
+    const repoPosix = normalizeRepoRootPosix(repoRoot);
+    if (repoPosix && posix.startsWith(`${repoPosix}/`)) {
+      const rel = posix.slice(repoPosix.length + 1);
+      if (rel.length > 0 && !hasParentTraversal(rel)) {
+        return truncateDeterministic(rel, MAX_EVIDENCE_PATH_LENGTH);
       }
     }
     const repoMatch = REPO_ROOT_SEGMENTS_RE.exec(posix);
@@ -243,13 +239,18 @@ function rewriteAbsolutePathToken(token, repoRoot, tracker = null) {
   const repoRel = sanitizeRepoRelativePath(token, repoRoot);
   if (repoRel) return repoRel;
   if (tracker) tracker.hadUnmappedAbsolute = true;
-  const posix = token.replaceAll("\\", "/").replace(/^file:\/\//i, "");
+  const rawPosix = token.replaceAll("\\", "/");
+  const posix = stripFileUriPrefix(rawPosix) ?? rawPosix;
   return safeBasename(posix) ?? "<path>";
 }
 
 function isWholeAbsolutePathCandidate(value) {
-  const posix = value.trim().replaceAll("\\", "/");
-  if (/^file:\/\//i.test(posix)) return true;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || SECOND_PATH_IN_QUOTES_RE.test(trimmed)) {
+    return false;
+  }
+  const posix = trimmed.replaceAll("\\", "/");
+  if (/^file:\//i.test(posix)) return true;
   if (/^[A-Za-z]:\//.test(posix)) return true;
   if (posix.startsWith("/") && posix.replace(/^\/+/, "").includes("/")) {
     return true;
@@ -257,24 +258,387 @@ function isWholeAbsolutePathCandidate(value) {
   return false;
 }
 
-function sanitizeUnquotedText(text, repoRoot, tracker = null) {
-  return text.replace(
-    UNQUOTED_PATH_OR_URL_RE,
-    (match, fileUrl, safeUrl, winPath, hostPosixPath, generalPosixPath) => {
-      if (safeUrl) return safeUrl;
-      const pathToken =
-        fileUrl ?? winPath ?? hostPosixPath ?? generalPosixPath ?? match;
-      return rewriteAbsolutePathToken(pathToken, repoRoot, tracker);
-    },
+function isAsciiLetterCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiWordCode(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95
   );
+}
+
+function isUrlBoundaryPrevCode(code) {
+  return (
+    code === -1 ||
+    (!isAsciiWordCode(code) && code !== 46 && code !== 45 && code !== 43)
+  );
+}
+
+function isPosixPathBoundaryPrevCode(code) {
+  return (
+    code === -1 ||
+    code === 32 || // space
+    code === 9 || // \t
+    code === 10 || // \n
+    code === 13 || // \r
+    code === 40 || // (
+    code === 91 || // [
+    code === 123 || // {
+    code === 34 || // "
+    code === 39 || // '
+    code === 96 || // `
+    code === 61 || // =
+    code === 59 || // ;
+    code === 44 || // ,
+    code === 60 || // <
+    code === 62 // >
+  );
+}
+
+function isPathHardStopCode(code) {
+  return (
+    code === 34 || // "
+    code === 39 || // '
+    code === 96 || // `
+    code === 60 || // <
+    code === 62 || // >
+    code === 91 || // [
+    code === 93 || // ]
+    code === 123 || // {
+    code === 125 || // }
+    code === 44 || // ,
+    code === 59 || // ;
+    code === 10 || // \n
+    code === 13 || // \r
+    code === 9 // \t
+  );
+}
+
+function isUrlStopCode(code) {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 34 ||
+    code === 39 ||
+    code === 96 ||
+    code === 60 ||
+    code === 62 ||
+    code === 40 ||
+    code === 41 ||
+    code === 91 ||
+    code === 93 ||
+    code === 123 ||
+    code === 125
+  );
+}
+
+function isUrlSchemeChar(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // +
+    code === 45 || // -
+    code === 46 // .
+  );
+}
+
+function hasFileUriAt(text, idx) {
+  if (idx + 5 >= text.length) return false;
+  if (text.charCodeAt(idx + 4) !== 58 || text.charCodeAt(idx + 5) !== 47) {
+    return false;
+  }
+  const c0 = text.charCodeAt(idx);
+  const c1 = text.charCodeAt(idx + 1);
+  const c2 = text.charCodeAt(idx + 2);
+  const c3 = text.charCodeAt(idx + 3);
+  return (
+    (c0 === 102 || c0 === 70) &&
+    (c1 === 105 || c1 === 73) &&
+    (c2 === 108 || c2 === 76) &&
+    (c3 === 101 || c3 === 69)
+  );
+}
+
+function hasNonFileUrlSchemeAt(text, idx) {
+  const n = text.length;
+  const maxEnd = Math.min(n - 3, idx + 16);
+  let k = idx + 1;
+  while (k < maxEnd) {
+    const code = text.charCodeAt(k);
+    if (code === 58) {
+      // ":"
+      return (
+        k >= idx + 2 &&
+        text.charCodeAt(k + 1) === 47 &&
+        text.charCodeAt(k + 2) === 47
+      );
+    }
+    if (!isUrlSchemeChar(code)) return false;
+    k += 1;
+  }
+  return false;
+}
+
+function startsNewPathOrUrlAt(text, idx) {
+  const n = text.length;
+  if (idx >= n) return false;
+  const code = text.charCodeAt(idx);
+  if (code === 47) return true; // "/"
+  if (code === 92 && idx + 1 < n && text.charCodeAt(idx + 1) === 92) {
+    return true; // "\\"
+  }
+  if (
+    isAsciiLetterCode(code) &&
+    idx + 2 < n &&
+    text.charCodeAt(idx + 1) === 58 &&
+    (text.charCodeAt(idx + 2) === 92 || text.charCodeAt(idx + 2) === 47)
+  ) {
+    return true;
+  }
+  if ((code === 102 || code === 70) && hasFileUriAt(text, idx)) return true;
+  if (isAsciiLetterCode(code) && hasNonFileUrlSchemeAt(text, idx)) return true;
+  if (
+    code === 46 || // .
+    code === 97 || // a
+    code === 112 || // p
+    code === 115 || // s
+    code === 101 || // e
+    code === 99 || // c
+    code === 109 || // m
+    code === 100 // d
+  ) {
+    if (REPO_RELATIVE_PREFIX_RE.test(text.slice(idx, idx + 16))) return true;
+  }
+  return false;
+}
+
+/**
+ * Scans a single unquoted path body in linear time, allowing unlimited spaces
+ * inside directory segments (whenever a matching separator follows before any
+ * hard stop, prose filename boundary, or new path/URL start) while stopping
+ * cleanly before trailing prose or unmatched closing parentheses.
+ */
+function scanPathBody(text, startIdx, allowBackslash, requireInteriorSep) {
+  const n = text.length;
+
+  let p = startIdx;
+  let parenDepth = 0;
+  let interiorSepCount = 0;
+  let segStart = startIdx;
+
+  while (p < n) {
+    const code = text.charCodeAt(p);
+    if (isPathHardStopCode(code)) break;
+    if (code === 58 && (p + 1 >= n || text.charCodeAt(p + 1) === 32)) break;
+
+    if (code === 40) {
+      parenDepth += 1;
+      p += 1;
+      continue;
+    }
+    if (code === 41) {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      p += 1;
+      continue;
+    }
+    if (code === 47 || (allowBackslash && code === 92)) {
+      if (p > segStart) {
+        interiorSepCount += 1;
+      }
+      p += 1;
+      segStart = p;
+      continue;
+    }
+
+    if (code === 32) {
+      // Never swallow spaces after a token that already ends like a filename with an extension.
+      if (
+        interiorSepCount > 0 &&
+        COMMON_FILE_EXT_RE.test(text.slice(segStart, p))
+      ) {
+        break;
+      }
+
+      // Look ahead for a separator belonging to the SAME directory segment.
+      let q = p;
+      let qParen = parenDepth;
+      let foundSep = false;
+      while (q < n) {
+        const qcode = text.charCodeAt(q);
+        if (isPathHardStopCode(qcode)) break;
+        if (qcode === 32) {
+          if (q + 1 >= n || startsNewPathOrUrlAt(text, q + 1)) break;
+          q += 1;
+          continue;
+        }
+        if (qcode === 40) {
+          qParen += 1;
+          q += 1;
+          continue;
+        }
+        if (qcode === 41) {
+          if (qParen === 0) break;
+          qParen -= 1;
+          q += 1;
+          continue;
+        }
+        if (qcode === 58 && (q + 1 >= n || text.charCodeAt(q + 1) === 32)) {
+          break;
+        }
+        if (qcode === 47 || (allowBackslash && qcode === 92)) {
+          foundSep = true;
+          break;
+        }
+        q += 1;
+      }
+
+      if (!foundSep) break;
+      // Consume directly up to and including the discovered directory separator.
+      interiorSepCount += 1;
+      parenDepth = qParen;
+      p = q + 1;
+      segStart = p;
+      continue;
+    }
+
+    p += 1;
+  }
+
+  if (requireInteriorSep && interiorSepCount === 0) {
+    return -1;
+  }
+  if (p <= startIdx) return -1;
+  return p;
+}
+
+function sanitizeUnquotedText(text, repoRoot, tracker = null) {
+  const n = text.length;
+  const chunks = [];
+  let lastFlushed = 0;
+  let i = 0;
+
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    const prevCode = i > 0 ? text.charCodeAt(i - 1) : -1;
+
+    // 1. file:/ | file:// | file:/// | file://localhost/ URIs
+    if (
+      (code === 102 || code === 70) &&
+      isUrlBoundaryPrevCode(prevCode) &&
+      hasFileUriAt(text, i)
+    ) {
+      let bodyStart = i + 5; // right at the first "/"
+      while (bodyStart < n && text.charCodeAt(bodyStart) === 47) bodyStart += 1;
+      const end = scanPathBody(text, bodyStart, true, false);
+      if (end > bodyStart) {
+        if (i > lastFlushed) chunks.push(text.slice(lastFlushed, i));
+        chunks.push(
+          rewriteAbsolutePathToken(text.slice(i, end), repoRoot, tracker),
+        );
+        lastFlushed = end;
+        i = end;
+        continue;
+      }
+    }
+
+    // 2. Non-file URLs (http://, https://, ws://, wss://, etc.) — preserved verbatim
+    if (
+      isAsciiLetterCode(code) &&
+      isUrlBoundaryPrevCode(prevCode) &&
+      hasNonFileUrlSchemeAt(text, i)
+    ) {
+      let end = i;
+      while (end < n && !isUrlStopCode(text.charCodeAt(end))) end += 1;
+      i = end;
+      continue;
+    }
+
+    // 3. Windows drive paths (C:\... or C:/...)
+    if (
+      isAsciiLetterCode(code) &&
+      !isAsciiWordCode(prevCode) &&
+      i + 2 < n &&
+      text.charCodeAt(i + 1) === 58 &&
+      (text.charCodeAt(i + 2) === 92 || text.charCodeAt(i + 2) === 47)
+    ) {
+      let bodyStart = i + 3;
+      while (
+        bodyStart < n &&
+        (text.charCodeAt(bodyStart) === 92 || text.charCodeAt(bodyStart) === 47)
+      ) {
+        bodyStart += 1;
+      }
+      const end = scanPathBody(text, bodyStart, true, false);
+      if (end > bodyStart) {
+        if (i > lastFlushed) chunks.push(text.slice(lastFlushed, i));
+        chunks.push(
+          rewriteAbsolutePathToken(text.slice(i, end), repoRoot, tracker),
+        );
+        lastFlushed = end;
+        i = end;
+        continue;
+      }
+    }
+
+    // 4. Windows UNC paths (\\server\share\...)
+    if (
+      code === 92 &&
+      i + 1 < n &&
+      text.charCodeAt(i + 1) === 92 &&
+      prevCode !== 92
+    ) {
+      let bodyStart = i + 2;
+      while (bodyStart < n && text.charCodeAt(bodyStart) === 92) bodyStart += 1;
+      const end = scanPathBody(text, bodyStart, true, true);
+      if (end > bodyStart) {
+        if (i > lastFlushed) chunks.push(text.slice(lastFlushed, i));
+        chunks.push(
+          rewriteAbsolutePathToken(text.slice(i, end), repoRoot, tracker),
+        );
+        lastFlushed = end;
+        i = end;
+        continue;
+      }
+    }
+
+    // 5. POSIX absolute & multi-slash paths (/..., //..., ///...)
+    if (code === 47 && isPosixPathBoundaryPrevCode(prevCode)) {
+      let bodyStart = i;
+      while (bodyStart < n && text.charCodeAt(bodyStart) === 47) bodyStart += 1;
+      const end = scanPathBody(text, bodyStart, false, true);
+      if (end > bodyStart) {
+        if (i > lastFlushed) chunks.push(text.slice(lastFlushed, i));
+        chunks.push(
+          rewriteAbsolutePathToken(text.slice(i, end), repoRoot, tracker),
+        );
+        lastFlushed = end;
+        i = end;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  if (chunks.length === 0) return text;
+  if (lastFlushed < n) chunks.push(text.slice(lastFlushed));
+  return chunks.join("");
 }
 
 /**
  * Sanitizes any absolute path occurrences inside free-form text (messages,
  * errors, repro commands) by preserving non-file URLs verbatim, rewriting
  * repo-scoped paths to repo-relative form, and collapsing arbitrary host paths
- * (including spaced quoted paths, multi-slash/UNC paths, and file:// URLs) to
- * their basename in linear time.
+ * (including spaced quoted/unquoted paths, multi-slash/UNC paths, and file:
+ * URIs) to their basename in linear time.
  */
 export function sanitizeTextPaths(
   text,
@@ -293,8 +657,13 @@ export function sanitizeTextPaths(
       return `${quote}${sanitizeUnquotedText(inner, repoRoot, tracker)}${quote}`;
     });
 
-  let result = sanitizeQuoted(clean, QUOTED_DOUBLE_RE, '"');
-  result = sanitizeQuoted(result, QUOTED_SINGLE_RE, "'");
+  let result = clean;
+  if (result.includes('"')) {
+    result = sanitizeQuoted(result, QUOTED_DOUBLE_RE, '"');
+  }
+  if (result.includes("'")) {
+    result = sanitizeQuoted(result, QUOTED_SINGLE_RE, "'");
+  }
   return sanitizeUnquotedText(result, repoRoot, tracker);
 }
 
@@ -311,43 +680,6 @@ function sanitizeIdentifier(raw, repoRoot = DEFAULT_REPO_ROOT) {
   return sanitizeTextPaths(cleaned, repoRoot);
 }
 
-function tokenizeShellArgs(command) {
-  const tokens = [];
-  let current = "";
-  let quote = null;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (quote) {
-      current += ch;
-      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
-        i += 1;
-        current += command[i];
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += ch;
-  }
-  if (current.length > 0) {
-    tokens.push(current);
-  }
-  return tokens;
-}
-
 export function sanitizeReproCommand(
   rawCommand,
   fallbackCommand,
@@ -358,37 +690,12 @@ export function sanitizeReproCommand(
   if (cleaned.length === 0) return fallbackCommand;
 
   const tracker = { hadUnmappedAbsolute: false };
-  const tokens = tokenizeShellArgs(cleaned);
-  const sanitizedTokens = tokens.map((token) => {
-    const wrappedDouble =
-      token.length >= 2 && token.startsWith('"') && token.endsWith('"');
-    const wrappedSingle =
-      token.length >= 2 && token.startsWith("'") && token.endsWith("'");
-    if (wrappedDouble || wrappedSingle) {
-      const quote = wrappedDouble ? '"' : "'";
-      const inner = token.slice(1, -1);
-      const posix = inner.trim().replaceAll("\\", "/");
-      if (isAbsoluteLikePath(posix)) {
-        const rewritten = rewriteAbsolutePathToken(inner, repoRoot, tracker);
-        return `${quote}${rewritten}${quote}`;
-      }
-      return `${quote}${sanitizeTextPaths(inner, repoRoot, tracker)}${quote}`;
-    }
-
-    const posix = token.replaceAll("\\", "/");
-    if (isAbsoluteLikePath(posix)) {
-      return rewriteAbsolutePathToken(token, repoRoot, tracker);
-    }
-    return sanitizeTextPaths(token, repoRoot, tracker);
-  });
+  const sanitized = sanitizeTextPaths(cleaned, repoRoot, tracker);
 
   if (tracker.hadUnmappedAbsolute && fallbackCommand) {
     return fallbackCommand;
   }
-  return truncateDeterministic(
-    sanitizedTokens.join(" "),
-    MAX_REPRO_COMMAND_LENGTH,
-  );
+  return truncateDeterministic(sanitized, MAX_REPRO_COMMAND_LENGTH);
 }
 
 function collectSanitizedEvidencePaths(
@@ -1269,7 +1576,6 @@ function normalizeTearEntry(rawEntry) {
   if (
     hasOwn(rawEntry, "report") &&
     rawEntry.report !== undefined &&
-    rawEntry.report !== null &&
     !isPlainObject(rawEntry.report)
   ) {
     return {
@@ -1315,7 +1621,14 @@ function normalizeTearEntry(rawEntry) {
 
     const merged = {
       ...rep,
-      id: rawEntry.test ?? rep.testId ?? rep.id ?? rep.name ?? rawEntry.id,
+      id:
+        rawEntry.test ??
+        rep.testId ??
+        rep.id ??
+        rep.name ??
+        rawEntry.id ??
+        rawEntry.testId ??
+        rawEntry.name,
       target: rep.target ?? rawEntry.target,
       status: mergeFailClosedStatus(rawEntry, rep),
       verdict: mergeFailClosedVerdict(rawEntry, rep),
@@ -1954,7 +2267,7 @@ function isScalarSummaryReport(item) {
 
 function isLegacyFormalResult(item) {
   return (
-    item.status === "updated_bug" ||
+    (item.status === "updated_bug" && !hasOwn(item, "report")) ||
     (typeof item.suite === "string" &&
       !hasOwn(item, "passed") &&
       !hasOwn(item, "failed_runs") &&
@@ -1963,7 +2276,8 @@ function isLegacyFormalResult(item) {
       !hasOwn(item, "target") &&
       !hasOwn(item, "failure") &&
       !hasOwn(item, "failures") &&
-      !hasOwn(item, "verdict"))
+      !hasOwn(item, "verdict") &&
+      !hasOwn(item, "report"))
   );
 }
 
@@ -1973,11 +2287,13 @@ function isSingleTearResult(item) {
     hasOwn(item, "failed_runs") ||
     hasOwn(item, "failedRuns") ||
     hasOwn(item, "testId") ||
+    hasOwn(item, "test") ||
     hasOwn(item, "target") ||
     hasOwn(item, "id") ||
     hasOwn(item, "failure") ||
     hasOwn(item, "failures") ||
-    hasOwn(item, "verdict")
+    hasOwn(item, "verdict") ||
+    hasOwn(item, "report")
   );
 }
 
