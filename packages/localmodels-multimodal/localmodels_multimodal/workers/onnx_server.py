@@ -1084,11 +1084,7 @@ class ONNXInferenceRuntime:
         # while a client disconnect mid-batch still aborts remaining items promptly.
         data: List[Dict[str, Any]] = []
         prompt_tokens = 0
-        env_override = os.environ.get("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", "").strip()
-        if env_override:
-            chunk_size = _resolve_embed_micro_batch_size(env_override)
-        else:
-            chunk_size = _resolve_embed_micro_batch_size(EMBED_MICRO_BATCH_SIZE)
+        chunk_size = _resolve_embed_micro_batch_size()
         for start in range(0, len(cleaned), chunk_size):
             _check_cancelled(cancel_check)
             chunk_texts = cleaned[start : start + chunk_size]

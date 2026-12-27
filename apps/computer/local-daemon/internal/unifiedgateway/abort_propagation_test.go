@@ -323,7 +323,9 @@ func TestUnifiedGatewayEmbeddingsAndTTSAbortPropagation(t *testing.T) {
 		if latency >= 200*time.Millisecond {
 			t.Fatalf("expected embeddings cancel latency < 200ms, got %v", latency)
 		}
-		<-errCh
+		if doErr := <-errCh; doErr == nil {
+			t.Fatal("expected cancelled embeddings request error")
+		}
 
 		waitUntilZero(t, 500*time.Millisecond, func() bool {
 			return up.activeRequests.Load() == 0 && svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
@@ -781,5 +783,136 @@ func TestUnifiedGatewayIndependentUpstreamTimeoutAndCancelNotMisclassifiedAs499(
 				t.Fatalf("metric = %+v, want status=502 state=failed (not 499/cancelled)", rec)
 			}
 		})
+	}
+}
+
+func TestUnifiedGatewayEnsureLoadedIndependentCancelAndTimeout(t *testing.T) {
+	endpoints := []struct {
+		name          string
+		path          string
+		nonStreamBody string
+		streamBody    string
+	}{
+		{
+			name:          "openai_chat",
+			path:          "/v1/chat/completions",
+			nonStreamBody: `{"model":"qwen-cold","stream":false,"messages":[{"role":"user","content":"hi"}]}`,
+			streamBody:    `{"model":"qwen-cold","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:          "openai_responses",
+			path:          "/v1/responses",
+			nonStreamBody: `{"model":"qwen-cold","stream":false,"input":"hi"}`,
+			streamBody:    `{"model":"qwen-cold","stream":true,"input":"hi"}`,
+		},
+		{
+			name:          "anthropic_messages",
+			path:          "/v1/messages",
+			nonStreamBody: `{"model":"qwen-cold","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+			streamBody:    `{"model":"qwen-cold","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+
+	scenarios := []struct {
+		name           string
+		loadErr        error
+		wantHTTPStatus int
+		secretNeedle   string
+	}{
+		{
+			name:           "independent_ensure_loaded_deadline_exceeded",
+			loadErr:        fmt.Errorf("internal /var/secret/socket timeout: %w", context.DeadlineExceeded),
+			wantHTTPStatus: http.StatusGatewayTimeout,
+			secretNeedle:   "/var/secret/socket",
+		},
+		{
+			name:           "independent_ensure_loaded_canceled",
+			loadErr:        fmt.Errorf("internal /var/secret/loader aborted: %w", context.Canceled),
+			wantHTTPStatus: http.StatusServiceUnavailable,
+			secretNeedle:   "/var/secret/loader",
+		},
+	}
+
+	for _, ep := range endpoints {
+		for _, sc := range scenarios {
+			t.Run(ep.name+"/"+sc.name, func(t *testing.T) {
+				cat := &fakeCatalog{
+					models: []ModelInfo{{
+						ID:             "qwen-cold",
+						Name:           "Qwen Cold",
+						Kind:           ModelKindLLM,
+						Capabilities:   []string{CapabilityChat},
+						PiModel:        "localmodels-lib/qwen-cold",
+						State:          "unloaded",
+						BaseURL:        "http://127.0.0.1:18080",
+						ServedModel:    "qwen-cold",
+						Installed:      true,
+						MaxConcurrency: 1,
+					}},
+					loadErr: sc.loadErr,
+				}
+				port := freeLoopbackPort(t)
+				svc, err := NewService(Options{
+					StateDirectory: t.TempDir(),
+					Catalog:        cat,
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				defer svc.Close(context.Background())
+				if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+					t.Fatalf("UpdateConfig: %v", err)
+				}
+				if _, err := svc.Start(); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				apiKey, _ := svc.SecretAPIKey()
+				client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+				for _, mode := range []struct {
+					label string
+					body  string
+				}{
+					{label: "non_stream", body: ep.nonStreamBody},
+					{label: "stream", body: ep.streamBody},
+				} {
+					req, err := http.NewRequestWithContext(
+						t.Context(),
+						http.MethodPost,
+						fmt.Sprintf("http://127.0.0.1:%d%s", port, ep.path),
+						strings.NewReader(mode.body),
+					)
+					if err != nil {
+						t.Fatalf("new request (%s): %v", mode.label, err)
+					}
+					req.Header.Set("Authorization", "Bearer "+apiKey)
+					req.Header.Set("Content-Type", "application/json")
+
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Fatalf("POST %s (%s): %v", ep.path, mode.label, err)
+					}
+					raw, readErr := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if readErr != nil {
+						t.Fatalf("read body (%s): %v", mode.label, readErr)
+					}
+					if resp.StatusCode != sc.wantHTTPStatus {
+						t.Fatalf("%s (%s): status=%d body=%q, want %d (must never be 500 or 499)", ep.name, mode.label, resp.StatusCode, string(raw), sc.wantHTTPStatus)
+					}
+					if strings.Contains(string(raw), sc.secretNeedle) {
+						t.Fatalf("%s (%s): leaked internal error detail %q in body %q", ep.name, mode.label, sc.secretNeedle, string(raw))
+					}
+					metrics := svc.Metrics()
+					if len(metrics.Recent) == 0 {
+						t.Fatalf("%s (%s): expected recorded metric", ep.name, mode.label)
+					}
+					rec := metrics.Recent[len(metrics.Recent)-1]
+					if rec.Status != sc.wantHTTPStatus || rec.State != "failed" {
+						t.Fatalf("%s (%s): metric=%+v, want status=%d state=failed", ep.name, mode.label, rec, sc.wantHTTPStatus)
+					}
+				}
+			})
+		}
 	}
 }

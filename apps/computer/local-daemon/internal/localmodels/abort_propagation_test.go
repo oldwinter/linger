@@ -527,3 +527,141 @@ func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
 		t.Fatal("non-network error must not be retryable")
 	}
 }
+
+func TestByokPathProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testing.T) {
+	cases := []struct {
+		name       string
+		upstreamEr error
+		wantStatus int
+	}{
+		{
+			name:       "upstream_context_canceled_returns_502_not_empty_200",
+			upstreamEr: context.Canceled,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:       "upstream_deadline_exceeded_returns_504_not_empty_200",
+			upstreamEr: context.DeadlineExceeded,
+			wantStatus: http.StatusGatewayTimeout,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy, err := startByokPathProxy(
+				ByokCredentials{
+					Protocol: "openai-chat",
+					BaseURL:  "http://127.0.0.1:18080",
+					Path:     "/v1",
+					Endpoint: "/chat/completions",
+				},
+				abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return nil, tc.upstreamEr
+				}),
+			)
+			if err != nil {
+				t.Fatalf("startByokPathProxy: %v", err)
+			}
+			defer proxy.Close()
+
+			endpoint := proxy.PiBaseURL("openai-chat") + "/chat/completions"
+			req, err := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				endpoint,
+				strings.NewReader(`{"model":"local-qwen","messages":[{"role":"user","content":"hi"}]}`),
+			)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("proxy do: %v", err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (must never return empty 200 to live client)", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestExternalGatewayProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testing.T) {
+	cases := []struct {
+		name       string
+		upstreamEr error
+		wantStatus int
+	}{
+		{
+			name:       "upstream_context_canceled_returns_502_not_empty_200",
+			upstreamEr: context.Canceled,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:       "upstream_deadline_exceeded_returns_504_not_empty_200",
+			upstreamEr: context.DeadlineExceeded,
+			wantStatus: http.StatusGatewayTimeout,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy, err := StartExternalGatewayProxy(ExternalGatewayProxyOptions{
+				UpstreamPort: 18081,
+				Transport: abortRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return nil, tc.upstreamEr
+				}),
+			})
+			if err != nil {
+				t.Fatalf("StartExternalGatewayProxy: %v", err)
+			}
+			defer proxy.Close()
+
+			lease, err := proxy.RegisterOperation(ExternalGatewayOperationSpec{
+				ShortAgentID:          "agent-live-err",
+				ConversationSessionID: "conv-live-err",
+			})
+			if err != nil {
+				t.Fatalf("RegisterOperation: %v", err)
+			}
+			defer lease.Revoke()
+
+			req, err := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				lease.OpenAIBaseURL()+"/chat/completions",
+				strings.NewReader(`{"model":"openai/gpt-5","messages":[{"role":"user","content":"hi"}]}`),
+			)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("extgw do: %v", err)
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read body: %v", readErr)
+			}
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d body=%q, want %d (must never return empty 200 to live client)", resp.StatusCode, string(raw), tc.wantStatus)
+			}
+			if !strings.Contains(string(raw), ExternalGatewayErrUpstreamUnavailable) {
+				t.Fatalf("expected structured external gateway error body, got %q", string(raw))
+			}
+			if strings.Contains(string(raw), "18081") {
+				t.Fatalf("error body leaked upstream port: %q", string(raw))
+			}
+		})
+	}
+}

@@ -422,11 +422,29 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			if r.Context().Err() != nil {
 				return
 			}
 			// Secret-free, port-free fail-fast error so Magpie's real port and
 			// raw upstream transport errors never leak to sandboxed clients.
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeExternalGatewayJSONError(
+					w,
+					http.StatusGatewayTimeout,
+					ExternalGatewayErrUpstreamUnavailable,
+					"Local model gateway timed out.",
+				)
+				return
+			}
+			if errors.Is(err, context.Canceled) {
+				writeExternalGatewayJSONError(
+					w,
+					http.StatusBadGateway,
+					ExternalGatewayErrUpstreamUnavailable,
+					"Local model gateway request was interrupted.",
+				)
+				return
+			}
 			writeExternalGatewayJSONError(
 				w,
 				http.StatusServiceUnavailable,

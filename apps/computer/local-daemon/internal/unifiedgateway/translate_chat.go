@@ -737,7 +737,7 @@ func (s *Service) writePrepError(clientCtx context.Context, cw *countingResponse
 	status := http.StatusInternalServerError
 	errType := "api_error"
 	code := "internal_error"
-	msg := err.Error()
+	msg := "Failed to prepare local model."
 	state := "failed"
 	metricTarget := "unknown"
 	if errors.As(err, &resErr) {
@@ -755,6 +755,11 @@ func (s *Service) writePrepError(clientCtx context.Context, cw *countingResponse
 		status = http.StatusGatewayTimeout
 		code = "upstream_timeout"
 		msg = "Timed out preparing local model."
+	} else if errors.Is(err, context.Canceled) {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = "model_load_cancelled"
+		msg = "Local model preparation was interrupted; retry shortly."
 	}
 	if state != "cancelled" {
 		if !sseHeadersSent {

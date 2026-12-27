@@ -235,8 +235,13 @@ class TestAbortHelpersAndBatchConfig(unittest.TestCase):
         self.assertEqual(onnx_server._resolve_embed_micro_batch_size("-7"), 1)
         self.assertEqual(onnx_server._resolve_embed_micro_batch_size("128"), 32)
         self.assertEqual(onnx_server._resolve_embed_micro_batch_size("not-a-number"), 4)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", None)
+            self.assertEqual(onnx_server._resolve_embed_micro_batch_size(), 4)
         with mock.patch.dict(os.environ, {"LINGER_ONNX_EMBED_MICRO_BATCH_SIZE": "6"}, clear=False):
             self.assertEqual(onnx_server._resolve_embed_micro_batch_size(), 6)
+        with mock.patch.dict(os.environ, {"LINGER_ONNX_EMBED_MICRO_BATCH_SIZE": "8"}, clear=False):
+            self.assertEqual(onnx_server._resolve_embed_micro_batch_size(), 8)
 
     def test_should_abort_on_eof_opt_in_contract(self) -> None:
         for fn in (onnx_server._should_abort_on_eof, _audio_http._should_abort_on_eof):
@@ -357,47 +362,103 @@ class TestONNXServerClientDisconnectAbort(unittest.TestCase):
         }
 
         texts = [f"document item {i}" for i in range(24)]
-        # Verify Go-http-client/1.1 keep-alive (controlled Linger client) triggers EOF abort.
-        sock = _make_raw_http_post(
-            self.port,
-            "/v1/embeddings",
-            self.token,
-            {"input": texts},
-            cancel_on_close=None,
-            connection_header=None,
-            extra_headers={"User-Agent": "Go-http-client/1.1"},
-        )
-        try:
-            self.assertTrue(sess.first_batch_started.wait(timeout=3.0), "first embedding micro-batch did not start")
-            disconnect_at = time.monotonic()
-            sock.close()
-        finally:
-            sess.allow_continue.set()
+        # Isolate the default micro-batch assertion from any host env override.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", None)
+            # Verify Go-http-client/1.1 keep-alive (controlled Linger client) triggers EOF abort.
+            sock = _make_raw_http_post(
+                self.port,
+                "/v1/embeddings",
+                self.token,
+                {"input": texts},
+                cancel_on_close=None,
+                connection_header=None,
+                extra_headers={"User-Agent": "Go-http-client/1.1"},
+            )
+            try:
+                self.assertTrue(sess.first_batch_started.wait(timeout=3.0), "first embedding micro-batch did not start")
+                disconnect_at = time.monotonic()
+                sock.close()
+            finally:
+                sess.allow_continue.set()
 
-        time.sleep(0.12)
-        with sess.lock:
-            calls_after_abort = sess.calls
-            observed_batches = list(sess.batch_sizes)
-        self.assertGreater(len(observed_batches), 0)
-        self.assertEqual(
-            observed_batches[0],
-            4,
-            f"expected vectorized micro-batch size 4 (>1), got {observed_batches}",
-        )
-        self.assertLessEqual(
-            calls_after_abort,
-            2,
-            f"expected batch abort after <=2 micro-batches out of 6, ran {calls_after_abort}",
-        )
+            time.sleep(0.12)
+            with sess.lock:
+                calls_after_abort = sess.calls
+                observed_batches = list(sess.batch_sizes)
+            self.assertGreater(len(observed_batches), 0)
+            self.assertEqual(
+                observed_batches[0],
+                4,
+                f"expected default vectorized micro-batch size 4 (>1), got {observed_batches}",
+            )
+            self.assertLessEqual(
+                calls_after_abort,
+                2,
+                f"expected batch abort after <=2 micro-batches out of 6, ran {calls_after_abort}",
+            )
 
-        # Very next request on the same worker must succeed cleanly with all items.
-        t_next = time.monotonic()
-        sess.per_batch_delay_s = 0.0
-        status, body = self._post_json("/v1/embeddings", {"input": ["alpha", "beta", "gamma", "delta", "epsilon"]})
-        self.assertEqual(status, 200)
-        self.assertEqual(len(body.get("data", [])), 5)
-        self.assertLess(time.monotonic() - disconnect_at, 1.0)
-        self.assertLess(time.monotonic() - t_next, 1.0)
+            # Very next request on the same worker must succeed cleanly with all items.
+            t_next = time.monotonic()
+            sess.per_batch_delay_s = 0.0
+            status, body = self._post_json("/v1/embeddings", {"input": ["alpha", "beta", "gamma", "delta", "epsilon"]})
+            self.assertEqual(status, 200)
+            self.assertEqual(len(body.get("data", [])), 5)
+            self.assertLess(time.monotonic() - disconnect_at, 1.0)
+            self.assertLess(time.monotonic() - t_next, 1.0)
+
+    @unittest.skipUnless(HAS_NUMPY, "requires numpy")
+    def test_embeddings_custom_micro_batch_env_override_and_abort(self) -> None:
+        sess = _SlowEmbeddingSession(per_batch_delay_s=0.05)
+        self.runtime._embed_bundle = {
+            "sess": sess,
+            "onnx_path": self.root / "embed.onnx",
+            "trusted_root": self.root,
+            "provider": "CPUExecutionProvider",
+            "tokenizer": _FakeTokenizer(),
+            "config": {"hidden_size": 4},
+            "padding_side": "right",
+            "pad_id": 0,
+            "eos_id": 2,
+            "hidden_size": 4,
+            "model_id": ONNX_MODEL_EMBEDDING_ID,
+        }
+
+        texts = [f"override item {i}" for i in range(24)]
+        with mock.patch.dict(os.environ, {"LINGER_ONNX_EMBED_MICRO_BATCH_SIZE": "8"}, clear=False):
+            sock = _make_raw_http_post(
+                self.port,
+                "/v1/embeddings",
+                self.token,
+                {"input": texts},
+                cancel_on_close=True,
+            )
+            try:
+                self.assertTrue(sess.first_batch_started.wait(timeout=3.0), "first custom micro-batch did not start")
+                sock.close()
+            finally:
+                sess.allow_continue.set()
+
+            time.sleep(0.12)
+            with sess.lock:
+                calls_after_abort = sess.calls
+                observed_batches = list(sess.batch_sizes)
+            self.assertGreater(len(observed_batches), 0)
+            self.assertEqual(
+                observed_batches[0],
+                8,
+                f"expected overridden micro-batch size 8, got {observed_batches}",
+            )
+            self.assertLessEqual(
+                calls_after_abort,
+                2,
+                f"expected custom-batch abort after <=2 micro-batches out of 3, ran {calls_after_abort}",
+            )
+
+            sess.per_batch_delay_s = 0.0
+            status, body = self._post_json("/v1/embeddings", {"input": [f"ok-{i}" for i in range(9)]})
+            self.assertEqual(status, 200)
+            self.assertEqual(len(body.get("data", [])), 9)
 
     @unittest.skipUnless(HAS_NUMPY, "requires numpy")
     def test_embeddings_generic_http_client_shut_wr_receives_full_200_response(self) -> None:

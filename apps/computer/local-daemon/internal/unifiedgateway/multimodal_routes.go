@@ -125,11 +125,21 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 			s.recordRequestMetric(started, "embeddings", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if isClientCancelled(r.Context(), cw) {
 			s.recordRequestMetric(started, "embeddings", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", prepErr.Error())
+		if isUpstreamTimeoutError(prepErr) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "api_error", "upstream_timeout", "Timed out preparing local embedding model.")
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusGatewayTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if errors.Is(prepErr, context.Canceled) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", "model_load_cancelled", "Local embedding model preparation was interrupted; retry shortly.")
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", "Local embedding model is unavailable.")
 		s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}

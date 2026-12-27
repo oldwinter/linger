@@ -179,10 +179,13 @@ type residency struct {
 	homeLeaseMu sync.Mutex
 	releaseHome func()
 
-	stopping  atomic.Bool
-	stopMu    sync.Mutex
-	confirmed bool
-	inFlight  *residentStopCall
+	stopping               atomic.Bool
+	urgentUnconfirmed      atomic.Bool
+	signaledWhileUnsettled atomic.Bool
+	reapOnce               sync.Once
+	stopMu                 sync.Mutex
+	confirmed              bool
+	inFlight               *residentStopCall
 }
 
 type residentStopCall struct {
@@ -448,6 +451,13 @@ func (r *residency) bindEpoch(epoch uint64) {
 // stop runs tree at most once at a time. A confirmed stop is final; a stop
 // that overlaps a running one waits for it and reports its result.
 func (r *residency) stop(tree func() bool) bool {
+	return r.stopBounded(0, tree)
+}
+
+// stopBounded runs tree at most once at a time and caps waiting behind an
+// already-in-flight stop to maxWait when maxWait > 0 so urgent abort teardown
+// never blocks unboundedly behind a slow graceful stopTree call.
+func (r *residency) stopBounded(maxWait time.Duration, tree func() bool) bool {
 	r.stopMu.Lock()
 	if r.confirmed {
 		r.stopMu.Unlock()
@@ -455,6 +465,16 @@ func (r *residency) stop(tree func() bool) bool {
 	}
 	if call := r.inFlight; call != nil {
 		r.stopMu.Unlock()
+		if maxWait > 0 {
+			timer := time.NewTimer(maxWait)
+			defer timer.Stop()
+			select {
+			case <-call.done:
+				return call.confirmed
+			case <-timer.C:
+				return false
+			}
+		}
 		<-call.done
 		return call.confirmed
 	}
@@ -476,6 +496,16 @@ func (r *residency) stop(tree func() bool) bool {
 	}
 	close(call.done)
 	return confirmed
+}
+
+// markConfirmed records delayed asynchronous exit confirmation after an
+// unconfirmed bounded teardown once the detached reaper observes tree exit.
+func (r *residency) markConfirmed() {
+	r.stopMu.Lock()
+	r.confirmed = true
+	r.stopMu.Unlock()
+	r.releaseRuntimeHomeLease()
+	r.unregisterLineageOp()
 }
 
 func (r *residency) isStopping() bool { return r.stopping.Load() }
@@ -988,10 +1018,24 @@ func (t *residentTable[P]) capVictimsLocked(parked P) []P {
 	}
 }
 
+type urgentResidentStopper interface {
+	stopUrgentIfHeld() bool
+}
+
 // retire stops p while its entry stays in the table. A confirmed stop
 // removes the entry; an unconfirmed one holds p as retiring.
 func (t *residentTable[P]) retire(p P) bool {
-	if p.stop() {
+	var confirmed bool
+	if p.residency().urgentUnconfirmed.Load() {
+		if stopper, ok := any(p).(urgentResidentStopper); ok {
+			confirmed = stopper.stopUrgentIfHeld()
+		} else {
+			confirmed = p.stop()
+		}
+	} else {
+		confirmed = p.stop()
+	}
+	if confirmed {
 		t.forget(p)
 		return true
 	}
@@ -1018,12 +1062,16 @@ func (t *residentTable[P]) forget(p P) {
 func (t *residentTable[P]) hold(p P) {
 	res := p.residency()
 	key := res.key
-	if key == "" {
+	if key == "" || res.isConfirmedStopped() {
 		return
 	}
 	res.retainRuntimeHome()
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	if res.isConfirmedStopped() {
+		t.mu.Unlock()
+		res.releaseRuntimeHomeLease()
+		return
+	}
 	switch entry := t.entries[key]; {
 	case entry == nil:
 		t.seq++
@@ -1032,6 +1080,7 @@ func (t *residentTable[P]) hold(p P) {
 		entry.stopIdleTimerLocked()
 		entry.retiring = true
 	}
+	t.mu.Unlock()
 }
 
 // markWhere marks every matching entry retiring and logs it. Nothing is
