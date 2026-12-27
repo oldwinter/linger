@@ -220,9 +220,10 @@ export function WikiRefreshDiagnosticsBar({
 
   if (!diagnostics && !failed) return null;
 
-  const wikiRoute = systemRoutes.data?.items.find(
-    (item) => item.workload_kind === "wiki",
-  );
+  const routeItems = Array.isArray(systemRoutes.data?.items)
+    ? systemRoutes.data.items
+    : [];
+  const wikiRoute = routeItems.find((item) => item?.workload_kind === "wiki");
   const wikiModelSummary = formatSystemModelTarget(
     wikiRoute?.effective,
     t(m.diagModelDefault),

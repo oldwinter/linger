@@ -1,5 +1,6 @@
 import {
   ArrowDown01Icon,
+  ArrowTurnBackwardIcon,
   ArrowUp01Icon,
   DragDropVerticalIcon,
   PinIcon,
@@ -26,6 +27,7 @@ import {
 } from "@/components/ui/dropdown-options";
 import { Icon } from "@/components/ui/icon";
 import { useAnchoredSelectPopup } from "@/components/ui/select-popup";
+import { b14aModelCalmExportMessages as b14a } from "@/i18n/b14a-model-calm-export.messages";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
@@ -43,6 +45,8 @@ import {
 import type { ModelChoice } from "./model-setting-select";
 
 interface Props {
+  defaultModelName?: string;
+  defaultModelValue?: string;
   id: string;
   scope: string[];
   options: ModelChoice[];
@@ -53,6 +57,8 @@ interface Props {
 }
 
 export default function ChatModelPopup({
+  defaultModelName,
+  defaultModelValue,
   id,
   scope,
   options,
@@ -114,6 +120,13 @@ export default function ChatModelPopup({
   const sortable = !filter && pins.length > 1;
   const enabled = visible.filter((row) => !row.disabled);
   const selected = enabled.find((row) => row.value === value);
+  const defaultRow = defaultModelValue
+    ? available.get(modelPinKey(defaultModelValue))
+    : undefined;
+  const showResetToDefault = Boolean(
+    defaultRow && defaultRow.value !== value && defaultModelValue,
+  );
+  const resolvedDefaultName = defaultModelName || defaultRow?.name || "";
   const pinSignature = JSON.stringify(pins);
 
   const clearTrailingClick = useCallback(() => {
@@ -439,6 +452,38 @@ export default function ChatModelPopup({
                   value={query}
                 />
               </label>
+              {showResetToDefault && defaultModelValue ? (
+                <div className="border-b border-border px-1.5 py-1">
+                  <button
+                    aria-label={
+                      resolvedDefaultName
+                        ? t(b14a.resetToDefaultModelAria, {
+                            name: resolvedDefaultName,
+                          })
+                        : t(b14a.resetToDefaultModel)
+                    }
+                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                    data-testid="chat-model-reset-default"
+                    data-voice-risk="confirm"
+                    onClick={() => onChoose(defaultModelValue)}
+                    type="button"
+                  >
+                    <Icon
+                      aria-hidden="true"
+                      className="shrink-0"
+                      icon={ArrowTurnBackwardIcon}
+                      size={13}
+                    />
+                    <span className="truncate">
+                      {resolvedDefaultName
+                        ? t(b14a.resetToDefaultModelWithName, {
+                            name: resolvedDefaultName,
+                          })
+                        : t(b14a.resetToDefaultModel)}
+                    </span>
+                  </button>
+                </div>
+              ) : null}
               {sortable ? (
                 <span className="sr-only" id={id + "-hint"}>
                   {t(m.moveHintKeys)}

@@ -8,6 +8,7 @@ import { UNIFIED_GATEWAY_IPC } from "../shared/unified-gateway-api.js";
 import { AirgapController } from "./airgap-controller.js";
 import {
   parseUnifiedGatewayConfigPatch,
+  parseUnifiedGatewayLibraryModelId,
   registerUnifiedGatewayIpcHandlers,
 } from "./desktop-ipc-unified-gateway.js";
 import { excludedFromDiagnostics } from "./diagnostics.js";
@@ -264,6 +265,31 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
         modelExposure: { ["\u00e9".repeat(81)]: true },
       }),
     ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { "--help": true },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { "../etc/passwd": true },
+      }),
+    ).toThrow();
+    expect(
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { "mlx-community/Qwen3-8B-4bit": true },
+      }),
+    ).toEqual({
+      modelExposure: { "mlx-community/Qwen3-8B-4bit": true },
+    });
+
+    // P1-4: library download/cancel/remove IDs enforce strict localmodels.ValidModelID.
+    expect(parseUnifiedGatewayLibraryModelId("qwen3.5-9b:4bit")).toBe(
+      "qwen3.5-9b:4bit",
+    );
+    for (const bad of ["", "--help", "-v", "../etc/passwd", "a/b", "bad id"]) {
+      expect(() => parseUnifiedGatewayLibraryModelId(bad)).toThrow();
+    }
   });
 
   it("aborts timed-out setAirgapSuspended via AbortSignal, reconciles once, and versions transitions monotonically", async () => {
@@ -374,6 +400,12 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
       updateConfig: vi.fn(),
       rotateKey: vi.fn(),
       listModels: vi.fn(),
+      loadModel: vi.fn(),
+      unloadModel: vi.fn(),
+      getCatalog: vi.fn(),
+      downloadModel: vi.fn(),
+      cancelModelDownload: vi.fn(),
+      removeModel: vi.fn(),
       getMetrics: vi.fn(),
     } as unknown as UnifiedGatewayBridge;
 
@@ -386,6 +418,145 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     for (const channel of Object.values(UNIFIED_GATEWAY_IPC)) {
       expect(channels.has(channel)).toBe(true);
     }
+  });
+
+  it("maps images_generations endpoint and proxies catalog download/cancel/remove through control.sock", async () => {
+    const seen: Array<{
+      readonly method: string;
+      readonly path: string;
+      readonly body: unknown;
+    }> = [];
+    const requestDaemon: DaemonControlRequester = async (
+      method,
+      reqPath,
+      body,
+    ) => {
+      seen.push({ method, path: reqPath, body });
+      if (reqPath === "/v1/unified-gateway/status") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              running: true,
+              enabled: true,
+              port: 23333,
+              base_url: "http://127.0.0.1:23333/v1",
+              endpoints: {
+                base: "http://127.0.0.1:23333/v1",
+                openai_chat: "http://127.0.0.1:23333/v1/chat/completions",
+                openai_responses: "http://127.0.0.1:23333/v1/responses",
+                anthropic_messages: "http://127.0.0.1:23333/v1/messages",
+                openai_embeddings: "http://127.0.0.1:23333/v1/embeddings",
+                audio_transcriptions:
+                  "http://127.0.0.1:23333/v1/audio/transcriptions",
+                audio_speech: "http://127.0.0.1:23333/v1/audio/speech",
+                images_generations:
+                  "http://127.0.0.1:23333/v1/images/generations",
+                models: "http://127.0.0.1:23333/v1/models",
+              },
+            },
+          },
+        };
+      }
+      if (reqPath.startsWith("/v1/unified-gateway/catalog")) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              airgap_blocked: false,
+              models: [
+                {
+                  id: "qwen3.5-9b:4bit",
+                  name: "Qwen 3.5 9B",
+                  fits: true,
+                  recommended: true,
+                  installed: false,
+                  state: "available",
+                  download_bytes: 5_800_000_000,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/download") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              available: true,
+              airgap_blocked: false,
+              models: [
+                {
+                  id: "qwen3.5-9b:4bit",
+                  name: "Qwen 3.5 9B",
+                  fits: true,
+                  recommended: true,
+                  installed: false,
+                  state: "downloading",
+                  download_percent: 35,
+                  speed_bps: 42_000_000,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/cancel-download") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: { available: true, airgap_blocked: false, models: [] },
+          },
+        };
+      }
+      if (reqPath === "/v1/unified-gateway/models/remove") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              catalog: { available: true, airgap_blocked: false, models: [] },
+              models: [],
+              status: { running: true, port: 23333 },
+            },
+          },
+        };
+      }
+      return { status: 404, body: { ok: false } };
+    };
+    const bridge = new UnifiedGatewayBridge({ requestDaemon });
+    const status = await bridge.getStatus();
+    expect(status.endpoints.imagesGenerations).toBe(
+      "http://127.0.0.1:23333/v1/images/generations",
+    );
+    const catalog = await bridge.getCatalog(true);
+    expect(catalog.available).toBe(true);
+    expect(catalog.models).toHaveLength(1);
+    expect(catalog.models[0]!.id).toBe("qwen3.5-9b:4bit");
+
+    const dl = await bridge.downloadModel("qwen3.5-9b:4bit");
+    expect(dl.ok).toBe(true);
+    if (dl.ok) {
+      expect(dl.data.models[0]!.state).toBe("downloading");
+      expect(dl.data.models[0]!.downloadPercent).toBe(35);
+    }
+    const cancel = await bridge.cancelModelDownload("qwen3.5-9b:4bit");
+    expect(cancel.ok).toBe(true);
+    const rm = await bridge.removeModel("qwen3.5-9b:4bit");
+    expect(rm.ok).toBe(true);
+    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([
+      "GET /v1/unified-gateway/status",
+      "GET /v1/unified-gateway/catalog?refresh=1",
+      "POST /v1/unified-gateway/models/download",
+      "POST /v1/unified-gateway/models/cancel-download",
+      "POST /v1/unified-gateway/models/remove",
+    ]);
   });
 
   it("excludes unified-gateway-secret.json and redacts sk-lx keys in diagnostics", () => {
@@ -488,5 +659,203 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     await expect(bridge.getNetworkActivity()).rejects.toThrow(
       "control.sock disconnected",
     );
+  });
+
+  it("maps exact Go control.sock CatalogSnapshot JSON across GET catalog, POST download, cancel-download, and remove (P1-1)", async () => {
+    const goCatalogIdle = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          id: "qwen3.5-9b:4bit",
+          name: "Qwen 3.5 9B",
+          kind: "llm",
+          capabilities: ["chat", "reasoning"],
+          state: "absent",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          context_tokens: 32768,
+          download_bytes: 5_800_000_000,
+          memory_bytes: 7_400_000_000,
+          fit: "unified",
+          downloadable: true,
+          recommended: true,
+          best_for_host: true,
+          exposed: true,
+        },
+        {
+          id: "giant-72b:4bit",
+          name: "Giant 72B",
+          kind: "llm",
+          capabilities: ["chat"],
+          state: "failed",
+          installed: false,
+          engine: "omlx",
+          quant: "4bit",
+          fit: "none",
+          downloadable: true,
+          recommended: false,
+          best_for_host: false,
+          exposed: true,
+          error: {
+            code: "DOWNLOAD_FAILED",
+            detail: "Connection reset while fetching weights",
+          },
+        },
+      ],
+    };
+
+    const goCatalogDownloading = {
+      available: true,
+      airgap_blocked: false,
+      models: [
+        {
+          ...goCatalogIdle.models[0],
+          state: "downloading",
+          download: {
+            step: "downloading",
+            done_bytes: 2_900_000_000,
+            total_bytes: 5_800_000_000,
+            bytes_per_second: 84_000_000,
+            percent: 50,
+          },
+        },
+        goCatalogIdle.models[1],
+      ],
+    };
+
+    const goCatalogUnavailableAirgap = {
+      available: false,
+      airgap_blocked: true,
+      unavailable_reason: "TOOL_NOT_INSTALLED",
+      models: [],
+    };
+
+    let catalogUnavailable = false;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (
+          method === "GET" &&
+          reqPath.startsWith("/v1/unified-gateway/catalog")
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: catalogUnavailable
+                ? goCatalogUnavailableAirgap
+                : goCatalogIdle,
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogDownloading,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/cancel-download"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogIdle,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        if (
+          method === "POST" &&
+          reqPath === "/v1/unified-gateway/models/remove"
+        ) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                catalog: goCatalogIdle,
+                models: [],
+                status: { running: true, port: 23333 },
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected request ${method} ${reqPath}`);
+      },
+    });
+
+    const snap = await bridge.getCatalog(false);
+    expect(snap.available).toBe(true);
+    expect(snap.airgapBlocked).toBe(false);
+    expect(snap.models).toHaveLength(2);
+    expect(snap.models[0]).toMatchObject({
+      id: "qwen3.5-9b:4bit",
+      fits: true,
+      recommended: true,
+      state: "absent",
+    });
+    expect(snap.models[1]).toMatchObject({
+      id: "giant-72b:4bit",
+      fits: false,
+      error: "Connection reset while fetching weights",
+    });
+
+    const dlRes = await bridge.downloadModel("qwen3.5-9b:4bit");
+    expect(dlRes.ok).toBe(true);
+    if (dlRes.ok) {
+      expect(dlRes.data.available).toBe(true);
+      expect(dlRes.data.models).toHaveLength(2);
+      expect(dlRes.data.models[0]).toMatchObject({
+        id: "qwen3.5-9b:4bit",
+        state: "downloading",
+        fits: true,
+        downloadPercent: 50,
+        downloadedBytes: 2_900_000_000,
+        totalBytes: 5_800_000_000,
+        speedBps: 84_000_000,
+      });
+    }
+
+    const cancelRes = await bridge.cancelModelDownload("qwen3.5-9b:4bit");
+    expect(cancelRes.ok).toBe(true);
+    if (cancelRes.ok) {
+      expect(cancelRes.data.available).toBe(true);
+      expect(cancelRes.data.models).toHaveLength(2);
+      expect(cancelRes.data.models[0]?.state).toBe("absent");
+      expect(cancelRes.data.models[0]?.fits).toBe(true);
+    }
+
+    const removeRes = await bridge.removeModel("qwen3.5-9b:4bit");
+    expect(removeRes.ok).toBe(true);
+    if (removeRes.ok) {
+      expect(removeRes.data.catalog.available).toBe(true);
+      expect(removeRes.data.catalog.models).toHaveLength(2);
+    }
+
+    catalogUnavailable = true;
+    const unavail = await bridge.getCatalog(true);
+    expect(unavail).toEqual({
+      available: false,
+      airgapBlocked: true,
+      reason: "TOOL_NOT_INSTALLED",
+      models: [],
+    });
   });
 });

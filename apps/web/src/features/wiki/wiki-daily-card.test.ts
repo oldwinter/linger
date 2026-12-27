@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { formatReportDay, parseDailyReport } from "./wiki-daily-card";
+import { formatReportDay, parseDailyReport, plain } from "./wiki-daily-card";
 
 it("reads a generated Daily Memory as the design's short card", () => {
   const parts = parseDailyReport({
@@ -105,4 +105,36 @@ it("reads a Daily Memory saved with CRLF line endings the same way", () => {
     "Notes on audio and AI hardware supplier talks and follow-ups.",
   );
   expect(crlf.next).toBe("Re-evaluate with the new ID.");
+});
+
+it("degrades safely when summary, content, or entry are null or omitted", () => {
+  expect(plain(null)).toBe("");
+  expect(plain(undefined)).toBe("");
+  expect(formatReportDay(null)).toBe("");
+  expect(formatReportDay(undefined)).toBe("");
+  expect(parseDailyReport({ summary: null, content: "" })).toEqual({
+    summary: "Open the timeline to read this report.",
+    highlights: [],
+    next: "",
+  });
+  expect(parseDailyReport({ summary: undefined, content: null })).toEqual({
+    summary: "Open the timeline to read this report.",
+    highlights: [],
+    next: "",
+  });
+  expect(parseDailyReport(null)).toEqual({
+    summary: "Open the timeline to read this report.",
+    highlights: [],
+    next: "",
+  });
+  expect(
+    parseDailyReport({
+      summary: null,
+      content: "## Daily Work\n- **Launch check**: verified metrics.",
+    }),
+  ).toEqual({
+    summary: "Launch check",
+    highlights: ["Launch check"],
+    next: "",
+  });
 });

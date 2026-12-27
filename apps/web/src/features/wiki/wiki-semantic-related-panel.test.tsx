@@ -230,3 +230,86 @@ it("localizes semantic related panel labels in Simplified Chinese", async () => 
   );
   expect(screen.getByText(zhCN.wiki.semanticRelatedBadge)).toBeVisible();
 });
+
+it("renders safely when related items have null collection, summary, title, or Go nil-slice items", async () => {
+  const runtime = createTestTeamHubRuntime();
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [
+      pageDocument("doc-alpha", "projects/alpha.md"),
+      pageDocument("doc-null", "topics/null-fields.md"),
+    ],
+    page: { has_more: false },
+  });
+  serveGraph(runtime, []);
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related",
+    () => ({
+      items: [
+        null,
+        {
+          collection: null,
+          document_id: "doc-missing-key",
+          match_mode: null,
+          page_key: null,
+          similarity: null,
+          summary: null,
+          title: null,
+        },
+        {
+          collection: null,
+          document_id: "doc-null",
+          match_mode: null,
+          page_key: "topics/null-fields.md",
+          similarity: null,
+          summary: null,
+          title: null,
+        },
+      ],
+      mode: "lexical" as const,
+      source_page_key: "projects/alpha.md",
+    }),
+  );
+
+  renderPanel(runtime, "projects/alpha", "doc-alpha");
+
+  const section = await screen.findByRole("region", {
+    name: translate(m.semanticRelatedPages),
+  });
+  const link = within(section).getByRole("link", {
+    name: /topics\/null-fields\.md/,
+  });
+  expect(link).toHaveAttribute(
+    "href",
+    "/t/tenant-northstar/documents/doc-null",
+  );
+  expect(within(section).getByText(translate(m.otherPages))).toBeVisible();
+});
+
+it("renders nothing without crashing when related items is null", async () => {
+  const runtime = createTestTeamHubRuntime();
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [pageDocument("doc-alpha", "projects/alpha.md")],
+    page: { has_more: false },
+  });
+  serveGraph(runtime, []);
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related",
+    () => ({
+      items: null,
+      mode: "semantic" as const,
+      source_page_key: "projects/alpha.md",
+    }),
+  );
+
+  renderPanel(runtime, "projects/alpha", "doc-alpha");
+
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("region", {
+        name: translate(m.semanticRelatedPages),
+      }),
+    ).toBeNull(),
+  );
+});

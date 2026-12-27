@@ -20,7 +20,10 @@ import {
 } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  defineGlobalProperty,
+} from "@/test/global-properties";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import {
   teamHubErrorResponse,
@@ -473,6 +476,9 @@ describe("Unified Document legacy convergence", () => {
       expect(actions).not.toBeNull();
       expect(within(actions as HTMLElement).getAllByRole("button")).toEqual([
         screen.getByRole("button", { name: "Table of contents" }),
+        screen.getByRole("button", { name: "Ask about this page" }),
+        screen.getByRole("button", { name: "Dispatch to Agent" }),
+        screen.getByRole("button", { name: "Version history" }),
         screen.getByRole("button", { name: "Copy link" }),
       ]);
       expect(body).toHaveAttribute("data-editable", "false");
@@ -2432,13 +2438,11 @@ describe("Unified Document page", () => {
   });
 
   it("opens and dismisses Library pages from a mobile Document header", async () => {
-    const matchMedia = window.matchMedia.bind(window);
     const viewport = vi
       .spyOn(window, "matchMedia")
-      .mockImplementation((query) => ({
-        ...matchMedia(query),
-        matches: query === "(width < 40rem)",
-      }));
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 40rem)"),
+      );
     try {
       const runtime = createDocumentTestRuntime();
       const document = seedNativeDocument(runtime, "mobile-tree");

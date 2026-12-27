@@ -82,8 +82,12 @@ export function RearviewSnapshotDialog({
     >
       <button
         aria-label={t(m.snapshotCloseAction)}
-        className="fixed inset-0 bg-black/50 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/50"
         onClick={onClose}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
         tabIndex={-1}
         type="button"
       />
@@ -353,9 +357,13 @@ export function RearviewEntriesDrawer({
     >
       <button
         aria-label={t(m.drawerCloseAria)}
-        className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/45"
         data-voice-close=""
         onClick={onClose}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
         tabIndex={-1}
         type="button"
       />

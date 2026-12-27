@@ -61,6 +61,9 @@ type Options struct {
 	ComputerPermissions ComputerPermissions
 	Owners              []ComputerOwner
 	CLICredentials      *clicredential.Store
+	// GitGateway is supplied only by the host Sponsor. The zero value grants
+	// no repository access and starts no listener.
+	GitGateway GitGatewayServiceOptions
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; live voice cards
 	// post through it as the Agent.
 	TeamHubCLIBin string
@@ -213,6 +216,9 @@ type Options struct {
 	AudioProvider *multimodal.AudioProvider
 	// InitialMode starts the Daemon in "full" (default) or "gateway_only".
 	InitialMode string
+	// StandaloneGatewayOnly locks the Daemon into zero-TeamHub gateway_only
+	// mode where no Runner Gateway ControlPlane is configured.
+	StandaloneGatewayOnly bool
 	// OnModeChange is invoked synchronously on reversible full <-> gateway_only
 	// transitions so the host process can suspend/resume non-model watchers.
 	OnModeChange func(mode string)
@@ -473,6 +479,9 @@ type Daemon struct {
 	// serviceFeatureRuntimeHealth in its welcome.
 	runtimeHealth   atomic.Bool
 	runtimeCommands atomic.Bool
+	// sandboxPassport holds whether the current Agent Service declared
+	// serviceFeatureSandboxPassport in its welcome.
+	sandboxPassport atomic.Bool
 	// dshRuntime holds whether the current Agent Service declared
 	// serviceFeatureDSHRuntime in its welcome, allowing "dsh" in runtime
 	// diagnostics, registrations, and usage payloads.
@@ -574,6 +583,7 @@ type Daemon struct {
 	explicitAtlasVideos      *atlasvideos.Gateway
 	worldRadioAllowedOrigins []string
 	externalGateway          *ExternalGatewayService
+	gitGateway               *GitGatewayService
 	modelSource              ModelSourceManager
 	systemTelemetry          SystemTelemetryProvider
 	localAiControl           *LocalAiController
@@ -704,6 +714,7 @@ type Daemon struct {
 	modeTransitionMu      sync.Mutex
 	modeMu                sync.Mutex
 	mode                  string
+	standaloneGatewayOnly bool
 	modeChanged           chan struct{}
 	runCtx                context.Context
 	connCancel            context.CancelFunc
@@ -738,7 +749,7 @@ type activeOperation struct {
 }
 
 func New(options Options) (*Daemon, error) {
-	if options.ControlPlane == nil {
+	if options.ControlPlane == nil && !options.StandaloneGatewayOnly {
 		return nil, errors.New("daemon requires a control plane")
 	}
 	if options.IdentityStore == nil {
@@ -780,6 +791,9 @@ func New(options Options) (*Daemon, error) {
 	if modeErr != nil {
 		return nil, modeErr
 	}
+	if options.StandaloneGatewayOnly {
+		initialMode = DaemonModeGatewayOnly
+	}
 	initialGatewayState := "connecting"
 	if initialMode == DaemonModeGatewayOnly {
 		initialGatewayState = GatewayStateGatewayOnly
@@ -798,6 +812,7 @@ func New(options Options) (*Daemon, error) {
 		pinnedMinimalSkills:            options.PinnedMinimalSkills,
 		identityStore:                  options.IdentityStore,
 		executor:                       executor,
+		gitGateway:                     NewGitGatewayService(options.GitGateway),
 		antigravityInspector:           antigravityInspector,
 		antigravityEnv:                 options.AntigravityEnv,
 		antigravityRefresh:             options.OnAntigravityRefreshRequested,
@@ -855,6 +870,7 @@ func New(options Options) (*Daemon, error) {
 		locallyStopped:                 make(map[string]bool),
 		welcomedEpochs:                 make(map[uint64]bool),
 		mode:                           initialMode,
+		standaloneGatewayOnly:          options.StandaloneGatewayOnly,
 		modeChanged:                    make(chan struct{}, 1),
 		automationPrefEnabled:          true,
 		onModeChange:                   options.OnModeChange,
@@ -1109,6 +1125,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.modeMu.Unlock()
 		d.stopFullModeSubsystems(context.Background())
 		d.modeTransitionMu.Unlock()
+		d.gitGateway.Close()
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
 		}

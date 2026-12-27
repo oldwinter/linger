@@ -151,7 +151,7 @@ if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
   echo "==> [P0-1] Agent Runtime OS Sandbox & Policy Matrix ($(uname -s)/$(uname -m))"
   if [ "$(uname -s)" = "Darwin" ]; then
     run_go_p0_test "./internal/process/sandbox" \
-      '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied|TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation|TestSweepInstallationIDFailsClosed|TestSweepInstallationIDSeatbelt)$'
+      '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied|TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation|TestSweepInstallationIDFailsClosed|TestSweepInstallationIDSeatbelt|TestBuildSeatbeltProfileSameSandboxSignalAndOrdering|TestDarwinSeatbeltAllowsSameSandboxChildSignalAndDeniesExternalProcess)$'
   fi
   run_go_p0_test "./internal/provider" \
     '^(TestP0|TestBuildOperationSandboxPolicy|TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG)'

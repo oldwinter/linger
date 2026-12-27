@@ -71,6 +71,14 @@ components:
           maxLength: 128
         summary_status:
           $ref: "#/components/schemas/MeetingSummaryStatus"
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        memo_fused:
+          type: boolean
     MemoryEntry:
       type: object
       additionalProperties: false

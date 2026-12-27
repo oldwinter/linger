@@ -57,8 +57,12 @@ function IntroductionPageContent({ tenantId }: { readonly tenantId: string }) {
   const t = useT();
   const profile = useQuery(personalProfileQueryOptions(client, tenantId));
   const identity = useQuery(teamHubIdentityQueryOptions(client));
-  const accountId = identity.data?.account.id;
-  const notes = useInfiniteQuery(pocketNotesQueryOptions(client, tenantId));
+  const accountId = identity.data?.account?.id;
+  const notes = useInfiniteQuery({
+    ...pocketNotesQueryOptions(client, tenantId),
+    getNextPageParam: (page) =>
+      page?.page?.has_more ? page.page.next_cursor : undefined,
+  });
   const [lead, setLead] = useState<IntroductionLead>("person");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,10 +86,16 @@ function IntroductionPageContent({ tenantId }: { readonly tenantId: string }) {
   const lines = current ? introductionLines(current) : undefined;
   const paragraphs = lines ? introductionParagraphs(lines, lead, t) : [];
   const note = paragraphs.length ? introductionNote(paragraphs, t) : "";
-  const firstPage = notes.data?.pages[0];
-  const today = firstPage?.today;
-  const todayNote = firstPage?.items.find((item) => item.date === today);
-  const todayText = todayNote?.text ?? "";
+  const firstPage = Array.isArray(notes.data?.pages)
+    ? notes.data.pages[0]
+    : undefined;
+  const today =
+    typeof firstPage?.today === "string" ? firstPage.today : undefined;
+  const firstPageItems = Array.isArray(firstPage?.items) ? firstPage.items : [];
+  const todayNote = today
+    ? firstPageItems.find((item) => item?.date === today)
+    : undefined;
+  const todayText = typeof todayNote?.text === "string" ? todayNote.text : "";
   const alreadyKept = Boolean(note) && todayText.includes(note.trim());
 
   useEffect(() => {

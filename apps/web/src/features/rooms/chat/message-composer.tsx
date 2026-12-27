@@ -2642,7 +2642,11 @@ function AttachmentPreview({
 
   return (
     <div
-      className={`flex min-h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md pl-1.5 pr-0.5 py-0.5 font-(family-name:--app-header-font) text-[11px] font-medium leading-4 backdrop-blur-[6px] [@media(pointer:coarse)]:min-h-8 ${token.surface}`}
+      className={`flex min-h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md pl-1.5 pr-0.5 py-0.5 font-(family-name:--app-header-font) text-[11px] font-medium leading-4 [@media(pointer:coarse)]:min-h-8 ${token.surface}`}
+      style={{
+        WebkitBackdropFilter: "blur(6px)",
+        backdropFilter: "blur(6px)",
+      }}
     >
       {attachment.status === "uploading" ? (
         <span

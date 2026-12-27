@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
+import { usePowerSavingMode } from "@/app/power-saving";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import type { TeamHubEventSignal } from "@/features/teamhub/event-transport";
@@ -90,7 +91,7 @@ export function useDocumentVisibility(): boolean {
   return visible;
 }
 
-/** Tracks `prefers-reduced-motion: reduce` safely across browsers and jsdom. */
+/** Tracks `prefers-reduced-motion: reduce` and Power Saving mode safely across browsers and jsdom. */
 export function usePrefersReducedMotion(): boolean {
   const [reduced, setReduced] = useState<boolean>(() => {
     if (
@@ -101,6 +102,7 @@ export function usePrefersReducedMotion(): boolean {
     }
     return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   });
+  const powerSaving = usePowerSavingMode();
 
   useEffect(() => {
     if (
@@ -118,7 +120,7 @@ export function usePrefersReducedMotion(): boolean {
     return undefined;
   }, []);
 
-  return reduced;
+  return reduced || powerSaving;
 }
 
 function isStudioRelevantSignal(signal: TeamHubEventSignal): boolean {

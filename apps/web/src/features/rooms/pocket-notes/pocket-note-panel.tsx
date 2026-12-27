@@ -50,6 +50,7 @@ import { cn } from "@/lib/cn";
 
 import {
   fetchTodayPocketNote,
+  pocketNotePageItems,
   pocketNotesQueryKey,
   pocketNotesQueryOptions,
   removePocketNote,
@@ -274,9 +275,12 @@ export default function PocketNotePanel({
   }, [anchor, onClose]);
 
   const firstPage = notes.data?.pages[0];
-  const items = notes.data?.pages.flatMap((page) => page.items) ?? [];
+  const items =
+    notes.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
   const today = firstPage?.today;
-  const todayNote = items.find((item) => item.date === today);
+  const todayNote = today
+    ? items.find((item) => item.date === today)
+    : undefined;
   const waitingForIdentity = !accountIdProp && identity.isPending;
   const offlineDate = localPocketNoteDate();
   const offlineDraft =
@@ -307,7 +311,8 @@ export default function PocketNotePanel({
         result = await notes.fetchNextPage();
       }
       if (result.isError) throw result.error;
-      const pages = result.data?.pages.flatMap((page) => page.items) ?? [];
+      const pages =
+        result.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
       triggerArtifactDownload(
         new Blob([pocketNotesMarkdown(pages)], {
           type: "text/markdown;charset=utf-8",
@@ -343,8 +348,12 @@ export default function PocketNotePanel({
     <>
       <div
         aria-hidden="true"
-        className="fixed inset-0 z-[47] bg-black/25 backdrop-blur-[1px] sm:hidden"
+        className="fixed inset-0 z-[47] bg-black/25 sm:hidden"
         onClick={() => void close()}
+        style={{
+          WebkitBackdropFilter: "blur(1px)",
+          backdropFilter: "blur(1px)",
+        }}
       />
       <div
         aria-label={t(m.panel)}
@@ -1797,7 +1806,7 @@ function HeaderButton({
   return (
     <button
       aria-label={label}
-      className="flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-[background-color,color] hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-40 sm:size-8"
+      className="flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-40 sm:size-8"
       data-voice-close={closes || undefined}
       disabled={disabled}
       onClick={onClick}
