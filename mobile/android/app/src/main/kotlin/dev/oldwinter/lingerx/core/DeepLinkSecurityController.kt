@@ -66,6 +66,7 @@ object PairUriPreviewParser {
     private val HEX_64_RE = Regex("^[0-9a-fA-F]{64}$")
     private val SUPPORTED_NON_PAIR_HOSTS = setOf(
         "room",
+        "rooms",
         "approval",
         "approvals",
         "talk",

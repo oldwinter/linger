@@ -715,6 +715,45 @@ class DeepLinkSecurityControllerTest {
     }
 
     @Test
+    fun `rooms deep links defer while locked and deliver exactly once after unlock`() {
+        for (roomsUri in listOf("lingerx://rooms", "lingerx://rooms?host_id=host_existing")) {
+            assertTrue(PairUriPreviewParser.isAcceptableDeepLink(roomsUri))
+            val h = Harness(
+                LingerUiState(
+                    nativeCoreActive = true,
+                    core = connected.copy(
+                        biometricLocked = true,
+                        prefs = AppPreferencesDto(biometricLock = true),
+                    ),
+                ),
+            )
+
+            h.controller.handleDeepLink(roomsUri)
+            assertEquals(roomsUri, h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+
+            // Flushing while still locked must keep the rooms deep link queued.
+            h.controller.flushPendingIfReady()
+            assertEquals(roomsUri, h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+
+            // Biometric unlock releases the queued rooms deep link exactly once.
+            h.settings.reportBiometricLocked(false)
+            repeat(2) { h.controller.flushPendingIfReady() }
+
+            assertNull(h.controller.pendingDeepLink)
+            assertEquals(listOf(roomsUri), h.routedLinks)
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.openUrl" })
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingDeepLink" })
+            assertNull(h.state.pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+            assertTrue(h.bannerErrors.isEmpty())
+        }
+    }
+
+    @Test
     fun `core queued pending pair uri respects biometric lock and requires confirmation`() {
         val pairUri = lanPairUri()
         val h = Harness(
