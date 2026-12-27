@@ -87,6 +87,7 @@ type inFlightLease struct {
 	gen     uint64
 	modelID string
 	bytes   int64
+	isLoad  bool
 }
 
 type unloadBarrierKey struct {
@@ -248,6 +249,7 @@ type EdgeModel struct {
 	catalogDefaults    map[ModelID]ModelProfile
 	loadPaused         map[ModelID]bool
 	unloadGen          map[ModelID]uint64
+	modelLifecycleSeq  map[string]uint64
 }
 
 // New creates an EdgeModel manager initialized with prefs and the pure-Go built-in engine.
@@ -258,14 +260,15 @@ func New(prefs config.EdgeAIPreferences) *EdgeModel {
 		defaults[prof.ID] = prof
 	}
 	m := &EdgeModel{
-		builtin:         NewBuiltinEngine(DefaultEmbeddingDim),
-		telemetry:       defaultTelemetryProvider{},
-		models:          catalog,
-		catalogDefaults: defaults,
-		inFlightLeases:  make(map[uint64]inFlightLease),
-		inFlightUnloads: make(map[unloadBarrierKey]*unloadBarrier),
-		loadPaused:      make(map[ModelID]bool),
-		unloadGen:       make(map[ModelID]uint64),
+		builtin:           NewBuiltinEngine(DefaultEmbeddingDim),
+		telemetry:         defaultTelemetryProvider{},
+		models:            catalog,
+		catalogDefaults:   defaults,
+		inFlightLeases:    make(map[uint64]inFlightLease),
+		inFlightUnloads:   make(map[unloadBarrierKey]*unloadBarrier),
+		loadPaused:        make(map[ModelID]bool),
+		unloadGen:         make(map[ModelID]uint64),
+		modelLifecycleSeq: make(map[string]uint64),
 	}
 	m.Configure(prefs)
 	return m
@@ -413,6 +416,14 @@ func (m *EdgeModel) Preferences() config.EdgeAIPreferences {
 	return m.prefs
 }
 
+func (m *EdgeModel) snapshotLifecycleSeqLocked() map[string]uint64 {
+	snap := make(map[string]uint64, len(m.modelLifecycleSeq))
+	for k, v := range m.modelLifecycleSeq {
+		snap[k] = v
+	}
+	return snap
+}
+
 // ProbeBridge checks whether the configured local loopback bridge is reachable
 // and updates model catalog readiness accordingly.
 func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
@@ -422,6 +433,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 	bridgeToken := m.bridgeToken
 	prefBackend := BackendKind(m.prefs.Backend)
 	gen := m.bridgeGen
+	lifecycleSnap := m.snapshotLifecycleSeqLocked()
 	m.mu.RUnlock()
 
 	if bridge == nil && bridgeURL != "" {
@@ -431,6 +443,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 				m.bridge = eng
 				m.bridgeBackend = eng.Name()
 				bridge = eng
+				lifecycleSnap = m.snapshotLifecycleSeqLocked()
 				m.mu.Unlock()
 			} else {
 				m.mu.Unlock()
@@ -475,7 +488,7 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 	res, err := bridge.Probe(ctx)
 	m.mu.Lock()
 	if m.bridgeGen == gen {
-		m.applyProbeResultLocked(res, err)
+		m.applyProbeResultLocked(res, err, lifecycleSnap)
 	}
 	m.mu.Unlock()
 	return m.Status()
@@ -535,7 +548,7 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		m.bridge = disc.Engine
 	}
 	m.bridgeURL = disc.Candidate.URL
-	m.applyProbeResultLocked(disc.Probe, nil)
+	m.applyProbeResultLocked(disc.Probe, nil, nil)
 	m.mu.Unlock()
 	if replaced {
 		closeBridgeIfLocal(prev)
@@ -543,7 +556,7 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 	return m.Status(), nil
 }
 
-func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
+func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error, lifecycleSnap map[string]uint64) {
 	now := time.Now().UTC()
 	m.lastProbeAt = now
 	if err != nil || !res.Reachable {
@@ -670,9 +683,28 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 		return 0
 	}
 
+	shouldDeferProbeResidency := func(id string) bool {
+		if m.bridge != nil && m.activeUnloadBarrierLocked(m.bridge, ModelID(id)) != nil {
+			return true
+		}
+		if m.hasActiveLoadLeaseLocked(m.bridgeGen, id) {
+			return true
+		}
+		if lifecycleSnap != nil && m.modelLifecycleSeq[id] != lifecycleSnap[id] {
+			return true
+		}
+		return false
+	}
+
+	prevResident := m.bridgeResident
 	resident := make(map[string]int64)
+	for id, bytes := range prevResident {
+		if shouldDeferProbeResidency(id) {
+			resident[id] = bytes
+		}
+	}
 	for id, d := range detailByID {
-		if d.Status != ModelStateLoaded {
+		if d.Status != ModelStateLoaded || shouldDeferProbeResidency(id) {
 			continue
 		}
 		dc := d
@@ -686,7 +718,7 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 	if res.Health != nil {
 		for _, rawID := range res.Health.LoadedModels {
 			id := strings.TrimSpace(rawID)
-			if id == "" {
+			if id == "" || shouldDeferProbeResidency(id) {
 				continue
 			}
 			var detailPtr *BridgeModelInfo
@@ -712,6 +744,9 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
 
 	for i := range m.models {
 		idStr := string(m.models[i].ID)
+		if shouldDeferProbeResidency(idStr) {
+			continue
+		}
 		if _, isResident := resident[idStr]; isResident {
 			m.models[i].State = ModelStateLoaded
 			if res.Backend != "" {
@@ -1106,7 +1141,7 @@ func (m *EdgeModel) ReservedMemoryBytes() int64 {
 	return m.reservedBridgeBytesLocked()
 }
 
-func (m *EdgeModel) reserveInFlightLocked(id string, bytes int64) uint64 {
+func (m *EdgeModel) reserveInFlightLocked(id string, bytes int64, isLoad bool) uint64 {
 	if m.inFlightLeases == nil {
 		m.inFlightLeases = make(map[uint64]inFlightLease)
 	}
@@ -1116,8 +1151,18 @@ func (m *EdgeModel) reserveInFlightLocked(id string, bytes int64) uint64 {
 		gen:     m.bridgeGen,
 		modelID: id,
 		bytes:   bytes,
+		isLoad:  isLoad,
 	}
 	return leaseID
+}
+
+func (m *EdgeModel) hasActiveLoadLeaseLocked(gen uint64, id string) bool {
+	for _, lease := range m.inFlightLeases {
+		if lease.isLoad && lease.gen == gen && lease.modelID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *EdgeModel) releaseInFlightLocked(leaseID uint64) {
@@ -1323,7 +1368,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 				eng := m.bridge
 				reserveBytes := m.modelMemoryBytesLocked(id)
 				gen := m.bridgeGen
-				leaseID := m.reserveInFlightLocked(string(id), reserveBytes)
+				leaseID := m.reserveInFlightLocked(string(id), reserveBytes, true)
 				uGen := m.unloadGen[id]
 				m.mu.Unlock()
 
@@ -1369,6 +1414,10 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 					m.models[idx].State = ModelStateLoaded
 					m.models[idx].ActiveBackend = targetBackend
 					delete(m.loadPaused, id)
+					if m.modelLifecycleSeq == nil {
+						m.modelLifecycleSeq = make(map[string]uint64)
+					}
+					m.modelLifecycleSeq[string(id)]++
 					releaseOnce.Do(func() {
 						m.releaseInFlightLocked(leaseID)
 					})
@@ -1390,12 +1439,18 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 				if shouldUnload {
 					unloadOK := false
 					defer func() {
-						// Release lease before closing the unload barrier under one lock
-						// so waiters waking on the barrier immediately observe freed budget.
+						// Release lease, record completed eviction (clearing any
+						// same-engine bridgeResident entry and bumping modelLifecycleSeq),
+						// and close the unload barrier under one lock so waiters
+						// waking on the barrier immediately observe freed budget
+						// and stale concurrent probes cannot resurrect residency.
 						m.mu.Lock()
 						releaseOnce.Do(func() {
 							m.releaseInFlightLocked(leaseID)
 						})
+						if unloadOK {
+							m.recordEvictionCompletedLocked(gen, eng, id)
+						}
 						unloadH.finishLocked(unloadOK)
 						m.mu.Unlock()
 					}()
@@ -1413,6 +1468,28 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 		m.mu.Unlock()
 		return nil
 	}
+}
+
+// recordEvictionCompletedLocked must be called under m.mu.Lock() by the exclusive
+// unload owner after loader.UnloadModel(id) succeeds and before closing the
+// unload barrier. It clears any stale bridgeResident/catalog state on eng and
+// advances modelLifecycleSeq[id] so concurrent probes that began before eviction
+// finished cannot resurrect bridgeResident[id].
+func (m *EdgeModel) recordEvictionCompletedLocked(gen uint64, eng Engine, id ModelID) bool {
+	if !sameBridgeEngine(m.bridge, eng) {
+		return true
+	}
+	if m.modelLifecycleSeq == nil {
+		m.modelLifecycleSeq = make(map[string]uint64)
+	}
+	m.modelLifecycleSeq[string(id)]++
+	delete(m.bridgeResident, string(id))
+	for i := range m.models {
+		if m.models[i].ID == id && m.models[i].State == ModelStateLoaded && m.isBridgeBackedModelLocked(m.models[i]) {
+			m.models[i].State = ModelStateReady
+		}
+	}
+	return m.bridgeGen != gen
 }
 
 func (m *EdgeModel) clearBridgeResidentIfUnloadedLocked(gen uint64, eng Engine, id ModelID) bool {
@@ -1493,7 +1570,7 @@ func (m *EdgeModel) evictModelForGen(
 		return false, err
 	}
 	m.mu.Lock()
-	stale := m.clearBridgeResidentIfUnloadedLocked(gen, eng, id)
+	stale := m.recordEvictionCompletedLocked(gen, eng, id)
 	unloadH.finishLocked(true)
 	m.mu.Unlock()
 	return stale, nil
@@ -1783,7 +1860,7 @@ func (m *EdgeModel) acquireBridgeForModel(ctx context.Context, modelID ModelID) 
 			return nil, BackendBuiltin, nil
 		}
 		reserveBytes := m.modelMemoryBytesLocked(modelID)
-		leaseID := m.reserveInFlightLocked(string(modelID), reserveBytes)
+		leaseID := m.reserveInFlightLocked(string(modelID), reserveBytes, false)
 		m.mu.Unlock()
 
 		if backend == "" {

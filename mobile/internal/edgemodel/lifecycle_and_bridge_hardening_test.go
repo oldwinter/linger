@@ -2986,3 +2986,553 @@ func TestLoadRollbackAndConcurrentUnloadsNeverInvokeDuplicateUnloadModel(t *test
 		}
 	})
 }
+
+func TestRollbackUnloadWithConcurrentProbeBridgeNeverSticksBridgeResident(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(1000)
+
+	t.Run("ProbeCompletesDuringRollbackUnload", func(t *testing.T) {
+		t.Parallel()
+		loadEntered := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+		var reportLoaded atomic.Bool
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			st := edgemodel.ModelStateReady
+			var loaded []string
+			if reportLoaded.Load() {
+				st = edgemodel.ModelStateLoaded
+				loaded = []string{string(edgemodel.ModelTinyText05B)}
+			}
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendAppleFM,
+				Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: st},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				},
+				Health: &edgemodel.BridgeHealth{
+					Status:       "ok",
+					Backend:      edgemodel.BackendAppleFM,
+					ThermalState: edgemodel.ThermalNominal,
+					LoadedModels: loaded,
+				},
+			}, nil
+		}
+		bridge.loadFn = func(_ context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(loadEntered)
+				<-releaseLoad
+			}
+			return nil
+		}
+		bridge.unloadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(unloadEntered)
+				select {
+				case <-releaseUnload:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// 1. Start LoadModelContext, cancel its context while blocked in LoadModel, then let it enter rollback UnloadModel.
+		loadCtx, cancelLoad := context.WithCancel(context.Background())
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(loadCtx, edgemodel.ModelTinyText05B)
+		}()
+		<-loadEntered
+		cancelLoad()
+		close(releaseLoad)
+		<-unloadEntered
+
+		// 2. While rollback UnloadModel is in flight, concurrent ProbeBridge observes ModelTinyText05B as loaded.
+		reportLoaded.Store(true)
+		_ = em.ProbeBridge(context.Background())
+
+		// Rollback lease still protects the 1000 MB cap during UnloadModel.
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB reserved during rollback UnloadModel, got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B blocked during rollback UnloadModel, got %v", err)
+		}
+
+		// 3. Rollback UnloadModel succeeds: ResidentMemoryBytes and ReservedMemoryBytes MUST both be 0.
+		close(releaseUnload)
+		if err := <-loadErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancelled LoadModelContext to return context.Canceled, got %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("stale bridgeResident remained after rollback UnloadModel succeeded: ResidentMemoryBytes() = %d, want 0", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes() == 0 after rollback, got %d", got)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateReady {
+			t.Fatalf("expected rolled-back model state ready, got %+v", p)
+		}
+
+		// 4. Subsequent 600 MB model load under 1000 MB cap must now succeed!
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed after rollback cleared residency, got %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected ResidentMemoryBytes() == 600 MB for 1.5B, got %d", got)
+		}
+	})
+
+	t.Run("StaleProbeStartedBeforeRollbackCompletesDoesNotResurrectResidency", func(t *testing.T) {
+		t.Parallel()
+		loadEntered := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+
+		var (
+			probeSeq   atomic.Int64
+			bridgeLive atomic.Bool
+		)
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			n := probeSeq.Add(1)
+			st := edgemodel.ModelStateReady
+			var loaded []string
+			if n == 2 {
+				// Stale probe starts while rollback UnloadModel is still running, reads "loaded",
+				// and returns AFTER rollback UnloadModel succeeds.
+				st = edgemodel.ModelStateLoaded
+				loaded = []string{string(edgemodel.ModelTinyText05B)}
+				close(probeEntered)
+				<-releaseProbe
+			} else if n >= 3 && bridgeLive.Load() {
+				st = edgemodel.ModelStateLoaded
+				loaded = []string{string(edgemodel.ModelTinyText05B)}
+			}
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendAppleFM,
+				Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: st},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				},
+				Health: &edgemodel.BridgeHealth{
+					Status:       "ok",
+					Backend:      edgemodel.BackendAppleFM,
+					ThermalState: edgemodel.ThermalNominal,
+					LoadedModels: loaded,
+				},
+			}, nil
+		}
+		bridge.loadFn = func(_ context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(loadEntered)
+				<-releaseLoad
+			}
+			return nil
+		}
+		bridge.unloadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(unloadEntered)
+				select {
+				case <-releaseUnload:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// 1. Cancel LoadModelContext and enter rollback UnloadModel.
+		loadCtx, cancelLoad := context.WithCancel(context.Background())
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(loadCtx, edgemodel.ModelTinyText05B)
+		}()
+		<-loadEntered
+		cancelLoad()
+		close(releaseLoad)
+		<-unloadEntered
+
+		// 2. Start concurrent ProbeBridge BEFORE rollback UnloadModel completes; pause it inside Probe.
+		probeDoneCh := make(chan edgemodel.EngineStatus, 1)
+		go func() {
+			probeDoneCh <- em.ProbeBridge(context.Background())
+		}()
+		<-probeEntered
+
+		// 3. Complete rollback UnloadModel BEFORE the stale ProbeBridge returns.
+		close(releaseUnload)
+		if err := <-loadErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancelled LoadModelContext to return context.Canceled, got %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 immediately after rollback, got %d", got)
+		}
+
+		// 4. Release the stale ProbeBridge: it MUST NOT resurrect bridgeResident[ModelTinyText05B]!
+		close(releaseProbe)
+		<-probeDoneCh
+
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("stale ProbeBridge resurrected bridgeResident: ResidentMemoryBytes() = %d, want 0", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes() == 0, got %d", got)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateReady {
+			t.Fatalf("stale ProbeBridge flipped model state back to %s", p.State)
+		}
+
+		// 5. Subsequent 600 MB model load succeeds cleanly.
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed after stale probe ignored, got %v", err)
+		}
+
+		// 6. A fresh ProbeBridge started AFTER eviction still syncs genuinely loaded bridge models.
+		if err := em.UnloadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("UnloadModel(1.5B): %v", err)
+		}
+		bridgeLive.Store(true)
+		_ = em.ProbeBridge(context.Background())
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("fresh post-eviction ProbeBridge failed to sync live loaded model: got %d, want %d", got, 600*mb)
+		}
+	})
+
+	t.Run("ProbeCompletesDuringCancelledLoadBeforeRollbackStillUnloadsCleanly", func(t *testing.T) {
+		t.Parallel()
+		loadEntered := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		var (
+			reportLoaded atomic.Bool
+			unloadCalls  atomic.Int64
+		)
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			st := edgemodel.ModelStateReady
+			var loaded []string
+			if reportLoaded.Load() {
+				st = edgemodel.ModelStateLoaded
+				loaded = []string{string(edgemodel.ModelTinyText05B)}
+			}
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendAppleFM,
+				Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: st},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				},
+				Health: &edgemodel.BridgeHealth{
+					Status:       "ok",
+					Backend:      edgemodel.BackendAppleFM,
+					ThermalState: edgemodel.ThermalNominal,
+					LoadedModels: loaded,
+				},
+			}, nil
+		}
+		bridge.loadFn = func(_ context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				close(loadEntered)
+				<-releaseLoad
+			}
+			return nil
+		}
+		bridge.unloadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			unloadCalls.Add(1)
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// Start LoadModelContext, then run ProbeBridge returning "loaded" WHILE LoadModel is still running.
+		loadCtx, cancelLoad := context.WithCancel(context.Background())
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- em.LoadModelContext(loadCtx, edgemodel.ModelTinyText05B)
+		}()
+		<-loadEntered
+
+		reportLoaded.Store(true)
+		_ = em.ProbeBridge(context.Background())
+
+		// Cancel loadCtx and unblock LoadModel: rollback MUST still run UnloadModel and leave 0 resident bytes.
+		cancelLoad()
+		close(releaseLoad)
+		if err := <-loadErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if got := unloadCalls.Load(); got != 1 {
+			t.Fatalf("expected rollback UnloadModel to run once despite mid-load ProbeBridge, got %d", got)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0, got %d", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes() == 0, got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed after rollback, got %v", err)
+		}
+	})
+
+	t.Run("ProbeDuringExplicitUnloadPreservesResidentBudgetUntilUnloadSucceeds", func(t *testing.T) {
+		t.Parallel()
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+		var (
+			failFirstUnload atomic.Bool
+			unloadCalls     atomic.Int64
+			bridgeLoaded    atomic.Bool
+		)
+		failFirstUnload.Store(true)
+		bridgeLoaded.Store(true)
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateLoaded},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			st := edgemodel.ModelStateReady
+			var loaded []string
+			if bridgeLoaded.Load() {
+				st = edgemodel.ModelStateLoaded
+				loaded = []string{string(edgemodel.ModelTinyText05B)}
+			}
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendAppleFM,
+				Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: st},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				},
+				Health: &edgemodel.BridgeHealth{
+					Status:       "ok",
+					Backend:      edgemodel.BackendAppleFM,
+					ThermalState: edgemodel.ThermalNominal,
+					LoadedModels: loaded,
+				},
+			}, nil
+		}
+		bridge.unloadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			n := unloadCalls.Add(1)
+			if n == 1 {
+				close(unloadEntered)
+				<-releaseUnload
+				if failFirstUnload.Load() {
+					return errors.New("unload failed on bridge")
+				}
+			}
+			bridgeLoaded.Store(false)
+			return nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB resident after initial probe, got %d", got)
+		}
+
+		// Start explicit UnloadModelContext and block inside bridge.UnloadModel.
+		u1ErrCh := make(chan error, 1)
+		go func() {
+			u1ErrCh <- em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-unloadEntered
+
+		// Mid-unload ProbeBridge MUST NOT wipe existing bridgeResident[0.5B] before UnloadModel succeeds!
+		_ = em.ProbeBridge(context.Background())
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("mid-unload ProbeBridge wiped resident budget while UnloadModel was in flight: got %d, want %d", got, 600*mb)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B blocked while 0.5B unload is still in flight, got %v", err)
+		}
+
+		// First unload fails: 0.5B is still resident in native memory so budget MUST stay charged.
+		close(releaseUnload)
+		if err := <-u1ErrCh; err == nil {
+			t.Fatal("expected first UnloadModelContext to fail")
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("failed UnloadModel must keep ResidentMemoryBytes() == 600 MB, got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B still blocked after failed 0.5B unload, got %v", err)
+		}
+
+		// Second unload succeeds: clears bridgeResident cleanly and unblocks 1.5B.
+		if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("second UnloadModelContext: %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("expected ResidentMemoryBytes() == 0 after second unload succeeded, got %d", got)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("expected LoadModel(1.5B) to succeed after 0.5B eviction, got %v", err)
+		}
+	})
+
+	t.Run("StaleProbeStartedBeforeLoadCommitDoesNotClobberLoadedState", func(t *testing.T) {
+		t.Parallel()
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var probeSeq atomic.Int64
+
+		bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		bridge.kind = edgemodel.BackendAppleFM
+		bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+			n := probeSeq.Add(1)
+			if n == 2 {
+				close(probeEntered)
+				<-releaseProbe
+			}
+			return edgemodel.ProbeResult{
+				Reachable: true,
+				Backend:   edgemodel.BackendAppleFM,
+				Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+				ModelDetails: []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				},
+				Health: &edgemodel.BridgeHealth{
+					Status:       "ok",
+					Backend:      edgemodel.BackendAppleFM,
+					ThermalState: edgemodel.ThermalNominal,
+				},
+			}, nil
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(bridge)
+		_ = em.ProbeBridge(context.Background())
+
+		// Start stale ProbeBridge (returns ModelTinyText05B = Ready) BEFORE LoadModelContext runs.
+		probeDoneCh := make(chan edgemodel.EngineStatus, 1)
+		go func() {
+			probeDoneCh <- em.ProbeBridge(context.Background())
+		}()
+		<-probeEntered
+
+		// Commit LoadModelContext(ModelTinyText05B) while stale probe is in flight.
+		if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModelContext(0.5B): %v", err)
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected 600 MB resident after commit, got %d", got)
+		}
+
+		// Release stale probe: it MUST NOT downgrade ModelTinyText05B back to Ready or drop ResidentMemoryBytes!
+		close(releaseProbe)
+		<-probeDoneCh
+
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("stale probe dropped ResidentMemoryBytes() after load commit: got %d, want %d", got, 600*mb)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("stale probe overwrote loaded state to %s", p.State)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+			t.Fatalf("expected 1.5B blocked because 0.5B remains loaded, got %v", err)
+		}
+	})
+}
