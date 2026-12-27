@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 )
 
 type agyProbeTraceEntry struct {
@@ -633,12 +634,12 @@ done
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	slowEnv := map[string]string{
+	slowEnv := testgorace.WithMap(map[string]string{
 		"HOME":                         home,
 		"PATH":                         filepath.Dir(executable),
 		testAgyProtocolHelperEnv:       filepath.Join(root, "meta.json"),
 		testAgyProtocolSessionDelayEnv: "200",
-	}
+	})
 
 	t.Run("default_timeout_succeeds_past_auth_cap", func(t *testing.T) {
 		outcome := probeRuntime(t.Context(), "antigravity", executable, slowEnv, authProbeCap, probeOptions{tempBase: tempBase, defaultTimeout: true})
@@ -675,12 +676,12 @@ done
 	})
 
 	t.Run("genuine_auth_required_is_never_masked", func(t *testing.T) {
-		unauthEnv := map[string]string{
+		unauthEnv := testgorace.WithMap(map[string]string{
 			"HOME":                   home,
 			"PATH":                   filepath.Dir(executable),
 			testAgyProtocolHelperEnv: filepath.Join(root, "meta-unauth.json"),
 			testAgyProtocolModeEnv:   "auth-required",
-		}
+		})
 		outcome := probeRuntime(t.Context(), "antigravity", executable, unauthEnv, 5*time.Second, probeOptions{tempBase: tempBase, defaultTimeout: true})
 		if outcome.Status != "authentication_required" || outcome.Code != "RUNTIME_AUTHENTICATION_REQUIRED" {
 			t.Fatalf("unauth outcome = %+v, want authentication_required", outcome)
@@ -709,13 +710,13 @@ func TestAntigravityMonitorSlowSessionNewStaysReadyAndSignOutTransitionsImmediat
 	if err := os.WriteFile(modeFile, []byte("ready"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{
+	env := testgorace.WithMap(map[string]string{
 		"HOME":                         home,
 		"PATH":                         filepath.Dir(executable),
 		testAgyProtocolHelperEnv:       filepath.Join(root, "meta.json"),
 		testAgyProtocolModeFileEnv:     modeFile,
 		testAgyProtocolSessionDelayEnv: "160",
-	}
+	})
 	opts := DiscoveryOptions{
 		ConfiguredPaths: map[string]string{"antigravity": executable},
 		Runtimes:        []string{"antigravity"},

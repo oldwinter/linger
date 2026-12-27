@@ -18,6 +18,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/testgorace"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -30,6 +31,7 @@ const (
 	testAgyProtocolVersionFileEnv  = "LINGER_TEST_AGY_PROTOCOL_VERSION_FILE"
 	testAgyProtocolSetConfigFile   = "LINGER_TEST_AGY_SET_CONFIG_FILE"
 	testAgyProtocolRewriteTokenEnv = "LINGER_TEST_AGY_REWRITE_TOKEN"
+	testAgyProtocolInitDelayEnv    = "LINGER_TEST_AGY_INIT_DELAY_MS"
 	testAgyProtocolSessionDelayEnv = "LINGER_TEST_AGY_SESSION_DELAY_MS"
 )
 
@@ -158,6 +160,11 @@ func runAgyProtocolHelper(metaPath string, args []string) int {
 		handled++
 		switch request.Method {
 		case "initialize":
+			if rawDelay := strings.TrimSpace(os.Getenv(testAgyProtocolInitDelayEnv)); rawDelay != "" {
+				if delayMS, err := strconv.Atoi(rawDelay); err == nil && delayMS > 0 {
+					time.Sleep(time.Duration(delayMS) * time.Millisecond)
+				}
+			}
 			protocolVersion := 1
 			if mode == "wrong-version" {
 				protocolVersion = 99
@@ -625,4 +632,160 @@ func TestProtocolProbeProcess(t *testing.T) {
 		os.Exit(5)
 	}
 	os.Exit(0)
+}
+
+func TestProtocolProbeTimeoutForAntigravityDefaultAndExplicit(t *testing.T) {
+	if got := protocolProbeTimeout("antigravity", defaultDiscoveryStageBudget("darwin"), true); got != 30*time.Second {
+		t.Fatalf("protocolProbeTimeout(antigravity, darwin default, true) = %v, want 30s", got)
+	}
+	if got := protocolProbeTimeout("antigravity", defaultDiscoveryStageBudget("linux"), true); got != 30*time.Second {
+		t.Fatalf("protocolProbeTimeout(antigravity, linux default, true) = %v, want 30s", got)
+	}
+	if got := protocolProbeTimeout("antigravity", defaultDiscoveryStageBudget("windows"), true); got != 30*time.Second {
+		t.Fatalf("protocolProbeTimeout(antigravity, windows default, true) = %v, want 30s", got)
+	}
+	if got := protocolProbeTimeout("antigravity", 0, true); got != 30*time.Second {
+		t.Fatalf("protocolProbeTimeout(antigravity, 0, true) = %v, want 30s", got)
+	}
+	for _, explicit := range []time.Duration{200 * time.Millisecond, 5 * time.Second, 15 * time.Second, 60 * time.Second} {
+		if got := protocolProbeTimeout("antigravity", explicit, false); got != explicit {
+			t.Fatalf("protocolProbeTimeout(antigravity, %v, false) = %v, want explicit %v", explicit, got, explicit)
+		}
+	}
+	for _, other := range []string{"codex", "claude", "cursor", "gemini", "opencode", "hermes", "dsh"} {
+		if got := protocolProbeTimeout(other, 15*time.Second, true); got != 15*time.Second {
+			t.Fatalf("protocolProbeTimeout(%s, 15s, true) = %v, want 15s", other, got)
+		}
+		if got := protocolProbeTimeout(other, 5*time.Second, false); got != 5*time.Second {
+			t.Fatalf("protocolProbeTimeout(%s, 5s, false) = %v, want 5s", other, got)
+		}
+	}
+}
+
+func TestAntigravityProtocolProbeDefaultTimeoutExceedsMacOSStageBudget(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevAuthCap, prevAgyCap, prevStage := authProbeCap, antigravityAuthProbeCap, discoveryStageBudget
+	authProbeCap = 300 * time.Millisecond
+	antigravityAuthProbeCap = 5 * time.Second
+	discoveryStageBudget = 300 * time.Millisecond
+	t.Cleanup(func() {
+		authProbeCap, antigravityAuthProbeCap, discoveryStageBudget = prevAuthCap, prevAgyCap, prevStage
+	})
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	tempBase := filepath.Join(root, "state", "operation-tmp")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	slowInitEnv := testgorace.WithMap(map[string]string{
+		"HOME":                      home,
+		"PATH":                      filepath.Dir(executable),
+		testAgyProtocolHelperEnv:    filepath.Join(root, "meta.json"),
+		testAgyProtocolInitDelayEnv: "700",
+	})
+
+	t.Run("probeRuntime_default_timeout_true_exceeds_stage_budget", func(t *testing.T) {
+		outcome := probeRuntime(t.Context(), "antigravity", executable, slowInitEnv, discoveryStageBudget, probeOptions{
+			tempBase:       tempBase,
+			defaultTimeout: true,
+		})
+		if outcome.Status != "ready" || !outcome.protocolVerified || outcome.catalog == nil || len(outcome.catalog.Models) != 1 {
+			t.Fatalf("probeRuntime(antigravity, defaultTimeout=true) = %+v, want ready with verified protocol", outcome)
+		}
+	})
+
+	t.Run("probeRuntime_explicit_timeout_is_strictly_honored", func(t *testing.T) {
+		outcome := probeRuntime(t.Context(), "antigravity", executable, slowInitEnv, 300*time.Millisecond, probeOptions{
+			tempBase:       tempBase,
+			defaultTimeout: false,
+		})
+		if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.protocolVerified {
+			t.Fatalf("probeRuntime(antigravity, explicit 300ms) = %+v, want protocol timeout error", outcome)
+		}
+	})
+
+	t.Run("discover_unset_timeout_uses_antigravity_cap_and_explicit_timeout_strictly_times_out", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell fixture uses POSIX shebang")
+		}
+		agyPath := filepath.Join(root, "agy")
+		onceMarker := filepath.Join(root, "init-once.marker")
+		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.6.4"
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -z "$INIT_ONCE_MARKER" ] || [ ! -f "$INIT_ONCE_MARKER" ]; then
+        if [ -n "$INIT_ONCE_MARKER" ]; then : > "$INIT_ONCE_MARKER"; fi
+        sleep 0.55
+      fi
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-pro-low","availableModels":[{"modelId":"gemini-pro-low","name":"Gemini Pro (Low)"}]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}]}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","size":1048576}}}\n'
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(agyPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		primeTestExecutable(t, agyPath, "HOME="+home)
+
+		// Unset Timeout=0 (defaultTimeout=true) gets the Antigravity cap instead
+		// of the 300ms stage budget, so the 550ms protocol initialize succeeds.
+		unsetOpts := DiscoveryOptions{
+			Runtimes:        []string{"antigravity"},
+			ConfiguredPaths: map[string]string{"antigravity": agyPath},
+			TempBase:        tempBase,
+			Environment: map[string]string{
+				"HOME":             home,
+				"PATH":             "/usr/bin:/bin",
+				"SHELL":            filepath.Join(root, "no-shell"),
+				"INIT_ONCE_MARKER": onceMarker,
+			},
+			Timeout: 0,
+		}
+		discovered, err := Discover(t.Context(), unsetOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(discovered.Diagnostics) != 1 || discovered.Diagnostics[0].Status != "ready" || len(discovered.Diagnostics[0].Models) != 1 {
+			t.Fatalf("Discover(antigravity, Timeout=0) = %+v, want ready using antigravity cap", discovered.Diagnostics)
+		}
+
+		// Explicit Timeout=300ms (defaultTimeout=false) is NOT inflated, so the
+		// 550ms protocol handshake times out with authProbeTimedOut=true and authProbeFailed=false.
+		explicitOpts := unsetOpts
+		explicitOpts.Environment = map[string]string{
+			"HOME":  home,
+			"PATH":  "/usr/bin:/bin",
+			"SHELL": filepath.Join(root, "no-shell"),
+		}
+		explicitOpts.Timeout = 300 * time.Millisecond
+		explicitDiscovered, err := Discover(t.Context(), explicitOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(explicitDiscovered.Diagnostics) != 1 ||
+			explicitDiscovered.Diagnostics[0].Status != "error" ||
+			explicitDiscovered.Diagnostics[0].Version != "1.6.4" ||
+			!explicitDiscovered.Diagnostics[0].authProbeTimedOut ||
+			explicitDiscovered.Diagnostics[0].authProbeFailed {
+			t.Fatalf("Discover(antigravity, explicit 300ms) = %+v, want protocol timeout (version=1.6.4, authProbeTimedOut=true, authProbeFailed=false)", explicitDiscovered.Diagnostics)
+		}
+	})
+
+	if entries, err := os.ReadDir(tempBase); err != nil || len(entries) != 0 {
+		t.Fatalf("tempBase leaked entries after protocol timeout tests: entries=%v err=%v", entries, err)
+	}
 }
