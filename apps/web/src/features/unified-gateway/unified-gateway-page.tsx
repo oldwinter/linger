@@ -53,8 +53,14 @@ import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { ApiDocsDrawer } from "./api-docs-drawer";
+import {
+  resolveEffectiveGatewayPort,
+  resolveGatewayEndpoints,
+  resolveGatewayPort,
+} from "./gateway-endpoints";
 import { unifiedGatewayMessages as m } from "./unified-gateway.messages";
 import {
   unifiedGatewayKeys,
@@ -114,12 +120,14 @@ export function UnifiedGatewayPage() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const secretReqSeqRef = useRef(0);
+  const portSaveInFlightRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       secretReqSeqRef.current += 1;
+      portSaveInFlightRef.current = false;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -134,11 +142,13 @@ export function UnifiedGatewayPage() {
   }, [airgap.enabled, bridge, queryClient]);
 
   const status = statusQuery.data;
-  const models = modelsQuery.data ?? EMPTY_MODELS;
+  const models = Array.isArray(modelsQuery.data)
+    ? modelsQuery.data
+    : EMPTY_MODELS;
   const metrics = metricsQuery.data;
 
   const keyVersion = status
-    ? `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey}`
+    ? `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey ?? ""}`
     : "";
   const keyVersionRef = useRef(keyVersion);
 
@@ -181,8 +191,9 @@ export function UnifiedGatewayPage() {
     };
   }, [revealedSecret, revealedSecretState]);
 
-  const effectivePort = status?.boundPort ?? status?.port ?? 23333;
-  const displayedPortDraft = portDraft ?? String(status?.port ?? 23333);
+  const configPort = resolveGatewayPort(status?.port);
+  const effectivePort = resolveEffectiveGatewayPort(status);
+  const displayedPortDraft = portDraft ?? String(configPort);
 
   function formatGatewayErrorCode(
     code: string,
@@ -192,7 +203,7 @@ export function UnifiedGatewayPage() {
     switch (code) {
       case "GATEWAY_PORT_IN_USE":
         return t(m.portInUseError, {
-          port: String(attemptedPort ?? status?.port ?? 23333),
+          port: String(attemptedPort ?? configPort),
         });
       case "GATEWAY_INVALID_CONFIG":
         return t(m.errorInvalidConfig);
@@ -202,7 +213,7 @@ export function UnifiedGatewayPage() {
         return t(m.errorPersistFailed);
       case "GATEWAY_BIND_FAILED":
         return t(m.errorBindFailed, {
-          port: String(attemptedPort ?? status?.port ?? 23333),
+          port: String(attemptedPort ?? configPort),
         });
       case "GATEWAY_CLOSED":
         return t(m.errorGatewayClosed);
@@ -299,6 +310,11 @@ export function UnifiedGatewayPage() {
     onError: () => {
       setConfirmLanEnableOpen(false);
       setActionError(t(m.errorGeneric));
+    },
+    onSettled: (_data, _error, patch) => {
+      if (patch.port !== undefined) {
+        portSaveInFlightRef.current = false;
+      }
     },
   });
 
@@ -473,6 +489,13 @@ export function UnifiedGatewayPage() {
   }
 
   function handleSavePort() {
+    if (
+      portSaveInFlightRef.current ||
+      configMutation.isPending ||
+      !status?.daemonReachable
+    ) {
+      return;
+    }
     const trimmed = displayedPortDraft.trim();
     const parsed = Number(trimmed);
     if (
@@ -485,6 +508,7 @@ export function UnifiedGatewayPage() {
       return;
     }
     setPortValidationError(null);
+    portSaveInFlightRef.current = true;
     configMutation.mutate({ port: parsed });
   }
 
@@ -538,9 +562,9 @@ export function UnifiedGatewayPage() {
     if (!normalizedSearch) return models;
     return models.filter(
       (model) =>
-        model.name.toLocaleLowerCase().includes(normalizedSearch) ||
-        model.id.toLocaleLowerCase().includes(normalizedSearch) ||
-        model.piModel.toLocaleLowerCase().includes(normalizedSearch) ||
+        (model.name ?? "").toLocaleLowerCase().includes(normalizedSearch) ||
+        (model.id ?? "").toLocaleLowerCase().includes(normalizedSearch) ||
+        (model.piModel ?? "").toLocaleLowerCase().includes(normalizedSearch) ||
         (model.engine ?? "").toLocaleLowerCase().includes(normalizedSearch),
     );
   }, [models, normalizedSearch]);
@@ -593,42 +617,46 @@ export function UnifiedGatewayPage() {
     status.lanEnabled && (status.airgapLanSuspended || airgap.enabled);
   const exposedCount = models.filter((model) => model.exposed).length;
   const portDirty =
-    portDraft !== null && portDraft.trim() !== String(status.port);
+    portDraft !== null && portDraft.trim() !== String(configPort);
+  const lanBaseUrls = Array.isArray(status.lanBaseUrls)
+    ? status.lanBaseUrls.filter(
+        (url): url is string =>
+          typeof url === "string" && url.trim().length > 0,
+      )
+    : [];
 
-  const baseV1 = status.endpoints.base;
+  const endpoints = resolveGatewayEndpoints(status);
   const localEndpoints = [
-    { id: "base", label: t(m.endpointBaseLabel), url: baseV1 },
+    { id: "base", label: t(m.endpointBaseLabel), url: endpoints.base },
     {
       id: "openai",
       label: t(m.endpointOpenAILabel),
-      url: status.endpoints.openaiChat,
+      url: endpoints.openaiChat,
     },
     {
       id: "responses",
       label: t(m.endpointResponsesLabel),
-      url: status.endpoints.openaiResponses,
+      url: endpoints.openaiResponses,
     },
     {
       id: "anthropic",
       label: t(m.endpointAnthropicLabel),
-      url: status.endpoints.anthropicMessages,
+      url: endpoints.anthropicMessages,
     },
     {
       id: "embeddings",
       label: t(m.endpointEmbeddingsLabel),
-      url: status.endpoints.openaiEmbeddings ?? `${baseV1}/embeddings`,
+      url: endpoints.openaiEmbeddings,
     },
     {
       id: "transcriptions",
       label: t(m.endpointTranscriptionsLabel),
-      url:
-        status.endpoints.audioTranscriptions ??
-        `${baseV1}/audio/transcriptions`,
+      url: endpoints.audioTranscriptions,
     },
     {
       id: "speech",
       label: t(m.endpointSpeechLabel),
-      url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
+      url: endpoints.audioSpeech,
     },
     {
       id: "images",
@@ -640,7 +668,7 @@ export function UnifiedGatewayPage() {
   const inlineError =
     actionError ??
     (status.lastErrorCode
-      ? formatGatewayErrorCode(status.lastErrorCode, status.port)
+      ? formatGatewayErrorCode(status.lastErrorCode, configPort)
       : status.lastError
         ? t(m.errorGeneric)
         : null);
@@ -668,7 +696,7 @@ export function UnifiedGatewayPage() {
               )}
             />
             <span>{t(isRunning ? m.statusRunning : m.statusStopped)}</span>
-            {isRunning && status.activeRequests > 0 ? (
+            {isRunning && (status.activeRequests ?? 0) > 0 ? (
               <span className="border-l border-border pl-1.5 text-[11px] text-muted-foreground tabular-nums">
                 {t(m.statusActiveRequests, { count: status.activeRequests })}
               </span>
@@ -1008,9 +1036,9 @@ export function UnifiedGatewayPage() {
                   <p className="text-xs font-medium text-muted-foreground">
                     {t(m.lanUrlsLabel)}
                   </p>
-                  {status.lanEffective && status.lanBaseUrls.length > 0 ? (
+                  {status.lanEffective && lanBaseUrls.length > 0 ? (
                     <div className="space-y-1">
-                      {status.lanBaseUrls.map((url) => {
+                      {lanBaseUrls.map((url) => {
                         const isCopied = copiedId === `lan-${url}`;
                         return (
                           <div
@@ -1130,6 +1158,13 @@ export function UnifiedGatewayPage() {
                         setPortValidationError(null);
                       }}
                       onKeyDown={(event) => {
+                        if (
+                          isImeComposition(event) ||
+                          event.keyCode === 229 ||
+                          event.key === "Process"
+                        ) {
+                          return;
+                        }
                         if (event.key === "Enter") handleSavePort();
                       }}
                       type="text"
@@ -1320,7 +1355,7 @@ export function UnifiedGatewayPage() {
 
         <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
           <span className="tabular-nums">
-            {metrics && metrics.totalRequests > 0
+            {metrics && (metrics.totalRequests ?? 0) > 0
               ? t(m.requestsSummary, { count: metrics.totalRequests })
               : null}
           </span>
@@ -1472,7 +1507,7 @@ function GatewayModelRow({
               size={12}
             />
           </button>
-          {(model.capabilities && model.capabilities.length > 0
+          {(Array.isArray(model.capabilities) && model.capabilities.length > 0
             ? model.capabilities
             : model.kind === "embedding"
               ? ["embedding"]
@@ -1516,7 +1551,13 @@ function GatewayModelRow({
             </span>
           ) : null}
           <span className="tabular-nums">
-            {t(m.modelSlots, { count: model.maxConcurrency })}
+            {t(m.modelSlots, {
+              count:
+                typeof model.maxConcurrency === "number" &&
+                Number.isFinite(model.maxConcurrency)
+                  ? model.maxConcurrency
+                  : 1,
+            })}
           </span>
         </div>
       </div>

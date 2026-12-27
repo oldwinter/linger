@@ -496,12 +496,25 @@ export function useSearchGroups({
       rawCommands.flatMap((command) => (command.path ? [command.path] : [])),
     );
     const basePlaces = buildSearchPlaces(tenantId, cachedMeetings, t);
-    const visibleBasePlaces = basePlaces.filter(
-      (place) => !mode?.simple || isSearchPlaceVisibleInSimpleMode(place.id),
-    );
+    // In Everyday Mode, let derived settings places supply the canonical
+    // Everyday titles (Voice & Speech, Phone & Channels, Privacy & Storage,
+    // About & Updates) without duplicating static Engineering entries.
+    const everydayDerivedOverrideIds = new Set([
+      "voice",
+      "channels",
+      "system",
+      "about",
+    ]);
+    const visibleBasePlaces = mode?.simple
+      ? basePlaces.filter(
+          (place) =>
+            isSearchPlaceVisibleInSimpleMode(place.id) &&
+            !everydayDerivedOverrideIds.has(place.id),
+        )
+      : basePlaces;
     const derivedSettingsPlaces = buildDerivedSettingsPlaces({
       existingCommandPaths,
-      existingPlaces: basePlaces,
+      existingPlaces: mode?.simple ? visibleBasePlaces : basePlaces,
       isCoreModuleEnabled: coreModules.isEnabled,
       isJumpPlaceVisible: (placeId) =>
         labs.isJumpPlaceVisible(placeId) &&

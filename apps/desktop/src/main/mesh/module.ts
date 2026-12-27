@@ -18,6 +18,7 @@ import {
   isMeshReachableHost,
   mergeManualVirtualNetHosts,
   normalizeCustomHost,
+  resolveListenerAddressFamily,
   type DiscoveredAddresses,
 } from "../companion/network.js";
 import { isDesktopAirgapEnabled } from "../airgap-guard.js";
@@ -261,12 +262,16 @@ export class TailscaleMeshModule implements Module {
     const hubListenPort = this.#gateway?.port();
     const hubRunning = Boolean(this.#gateway && hubListenPort !== undefined);
     const portForUrls = hubListenPort ?? config.port;
+    const listenerFamily =
+      this.#gateway?.listenFamily?.() ??
+      resolveListenerAddressFamily(this.#options.bindHost);
     const hubEndpoints = buildHubReachableEndpoints({
       port: portForUrls,
       tailscale: this.#tailscale,
       vpnAddresses: this.#vpnAddresses,
       lanAddresses: this.#lanAddresses,
       allowLan: config.allowLan,
+      listenerFamily,
       ...(config.customHost ? { customHost: config.customHost } : {}),
     });
     const hubUrls = hubEndpoints.map((endpoint) => endpoint.url);

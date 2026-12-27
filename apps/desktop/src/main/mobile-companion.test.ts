@@ -219,6 +219,7 @@ async function createFixture(
       readonly tailscale: readonly string[];
       readonly allIps: readonly string[];
     };
+    readonly bindHost?: string;
   } = {},
 ) {
   const userData = tempDirectory();
@@ -243,6 +244,7 @@ async function createFixture(
     ...(options.discoverAddresses
       ? { discoverAddresses: options.discoverAddresses }
       : {}),
+    ...(options.bindHost ? { bindHost: options.bindHost } : {}),
     mdnsFactory: () => mdns,
   });
 
@@ -1314,6 +1316,60 @@ describe("MobileCompanionModule", () => {
       expect(clearedCert.subjectAltName).not.toContain("10.126.126.9");
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("aligns default dual-stack :: listener with IPv6-only Tailscale endpoints and filters IPv6 URLs on IPv4-only bind (#2525)", async () => {
+    const ipv6Only = "fd7a:115c:a1e0::6330:f91d";
+    const { host, invokeRun } = await createFixture({
+      discoverAddresses: () => ({
+        lan: [],
+        tailscale: [ipv6Only],
+        allIps: ["127.0.0.1", "::1", ipv6Only],
+      }),
+    });
+
+    try {
+      await host.start();
+      const { port, state } = await enableGatewayOnFreePort(invokeRun, {
+        tls: false,
+        advertiseMdns: false,
+      });
+      expect(state.running).toBe(true);
+      expect(state.reachableUrls).toEqual([`http://[${ipv6Only}]:${port}`]);
+
+      // Verify actual dual-stack reachability on both IPv4 and IPv6 loopback.
+      const [v4Res, v6Res] = await Promise.all([
+        fetch(`http://127.0.0.1:${port}/companion/v1/info`),
+        fetch(`http://[::1]:${port}/companion/v1/info`),
+      ]);
+      expect(v4Res.status).toBe(200);
+      expect(v6Res.status).toBe(200);
+      await v4Res.body?.cancel();
+      await v6Res.body?.cancel();
+    } finally {
+      await host.stop("quit");
+    }
+
+    // When bound strictly to IPv4 (0.0.0.0), IPv6-only addresses must not be advertised.
+    const ipv4Fixture = await createFixture({
+      bindHost: "0.0.0.0",
+      discoverAddresses: () => ({
+        lan: [],
+        tailscale: [ipv6Only],
+        allIps: ["127.0.0.1", ipv6Only],
+      }),
+    });
+    try {
+      await ipv4Fixture.host.start();
+      const { state } = await enableGatewayOnFreePort(ipv4Fixture.invokeRun, {
+        tls: false,
+        advertiseMdns: false,
+      });
+      expect(state.running).toBe(true);
+      expect(state.reachableUrls).toEqual([]);
+    } finally {
+      await ipv4Fixture.host.stop("quit");
     }
   });
 });

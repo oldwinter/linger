@@ -21,6 +21,14 @@ async function renderSearchDialog(options: { simple?: boolean } = {}) {
     defaultOptions: { queries: { retry: false } },
   });
   const runtime = createTestTeamHubRuntime();
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/messages/search", () => ({
+    items: [],
+    page: { has_more: false },
+  }));
+  runtime.server.on("GET", "/v0/library/documents/search", () => ({
+    items: [],
+    page: { has_more: false },
+  }));
   const onClose = vi.fn();
   const router = createMemoryRouter(
     [
@@ -103,24 +111,100 @@ describe("Global search Labs gating and Black theme copy", () => {
     expertRender.unmount();
 
     await renderSearchDialog({ simple: true });
+    // Everyday Mode prunes the empty start view to <= 8 calm options total
+    // (4 scope cards + 2 quick-nav chips + 2 quick actions) and hides the
+    // redundant footer link to /jump.
+    const allEverydayOptions = within(screen.getByRole("listbox")).getAllByRole(
+      "option",
+    );
+    expect(allEverydayOptions.length).toBeLessThanOrEqual(8);
+
     const simpleQuickNav = screen.getByRole("region", {
       name: "Quick navigation",
     });
-    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(12);
+    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(2);
     expect(
-      within(simpleQuickNav).queryByRole("option", { name: "Connectors" }),
+      within(simpleQuickNav).getByRole("option", { name: "Library" }),
+    ).toBeVisible();
+    expect(
+      within(simpleQuickNav).getByRole("option", { name: "Settings › Models" }),
+    ).toBeVisible();
+    for (const removed of [
+      "Connectors",
+      "Moments",
+      "Ideas",
+      "Goals",
+      "Tasks",
+      "Settings › Computers",
+      "Active agents",
+    ]) {
+      expect(
+        within(simpleQuickNav).queryByRole("option", { name: removed }),
+      ).toBeNull();
+    }
+
+    const simpleQuickActions = screen.getByRole("region", {
+      name: "Quick actions",
+    });
+    expect(within(simpleQuickActions).getAllByRole("option")).toHaveLength(2);
+    expect(
+      within(simpleQuickActions).queryByRole("option", {
+        name: /New work item/,
+      }),
     ).toBeNull();
     expect(
-      within(simpleQuickNav).getByRole("option", {
-        name: "Bot FM & Briefing",
+      within(simpleQuickActions).queryByRole("option", {
+        name: /Surprise me/,
       }),
-    ).toBeVisible();
-    expect(
-      within(simpleQuickNav).getByRole("option", { name: "World Radio" }),
-    ).toBeVisible();
-    expect(
-      within(simpleQuickNav).getByRole("option", { name: "Live Studio" }),
-    ).toBeVisible();
+    ).toBeNull();
+    expect(screen.queryByRole("link", { name: "Full Jump page" })).toBeNull();
+  });
+
+  it("restricts Everyday Cmd+K settings search to the 8 canonical Everyday sections with zero leaks or duplicates (S1-02)", async () => {
+    await renderSearchDialog({ simple: true });
+    const input = screen.getByRole("combobox", { name: INPUT_NAME });
+    fireEvent.change(input, { target: { value: "settings" } });
+
+    const placesRegion = await within(screen.getByRole("listbox")).findByRole(
+      "region",
+      { name: "Places" },
+    );
+    const seeAllPlaces = within(placesRegion).queryByRole("button", {
+      name: /See all/,
+    });
+    if (seeAllPlaces) {
+      fireEvent.click(seeAllPlaces);
+    }
+
+    const titles = within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map((option) => option.textContent ?? "");
+
+    for (const expected of [
+      /Settings/,
+      /Shortcuts/,
+      /Models/,
+      /My Rules/,
+      /Voice & Speech/,
+      /Phone & Channels/,
+      /Privacy & Storage/,
+      /About & Updates/,
+    ]) {
+      expect(titles.some((text) => expected.test(text))).toBe(true);
+    }
+
+    for (const forbidden of [
+      /Background Models/,
+      /Privacy Airlock/,
+      /Experimental features/,
+      /Local Mirror & Recovery/,
+      /Computers/,
+      /Unified Gateway/,
+      /Core Modules/,
+      /^Phones/,
+    ]) {
+      expect(titles.some((text) => forbidden.test(text))).toBe(false);
+    }
   });
 
   it.each(["black", "\u7eaf\u9ed1"])(
