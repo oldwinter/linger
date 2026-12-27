@@ -326,12 +326,18 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		if prevID != "" {
 			outObj["previous_response_id"] = prevID
 		}
+		encoded, encErr := marshalJSONResponse(outObj)
+		if encErr != nil {
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode Responses API response.")
+			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusInternalServerError, s.now().Sub(started).Milliseconds(), promptTok, compTok, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
 		cw.Header().Set("Content-Type", "application/json")
 		cw.WriteHeader(http.StatusOK)
-		encErr := json.NewEncoder(cw).Encode(outObj)
+		_, writeErr := cw.Write(encoded)
 		status := http.StatusOK
 		state := "complete"
-		if encErr != nil || cw.writeErr != nil {
+		if writeErr != nil || cw.writeErr != nil {
 			if r.Context().Err() != nil {
 				status = 499
 				state = "cancelled"

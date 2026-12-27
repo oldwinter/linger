@@ -260,7 +260,7 @@ func (s *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request
 	if created <= 0 {
 		created = s.now().Unix()
 	}
-	respPayload, err := json.Marshal(map[string]any{
+	respPayload, err := marshalJSONResponse(map[string]any{
 		"created": created,
 		"data":    items,
 	})
