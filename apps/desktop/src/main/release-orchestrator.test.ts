@@ -3872,4 +3872,198 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("clears ready/waiting old-channel updates when resetPendingUpdates arrives while recoverInterruptedPending awaits readPending with no pending recovery", async () => {
+    const home = await makeTempDir("linger-orch-recovery-reset-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    const restartServices = vi.fn(async () => {});
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      deferStartupRecovery: true,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "0.5.0",
+        releaseFile: "releases/0.5.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Stage an old-channel release into `ready`.
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.1-daily", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.5.1-daily");
+      expect(orch.state()).toMatchObject({
+        kind: "ready",
+        version: "0.5.1-daily",
+      });
+
+      // Pause store.readPending() on an unresolved deferred while recoverInterruptedPending() runs.
+      let resolveReadPending!: (
+        value: Awaited<ReturnType<BundleStoreModule["readPending"]>>,
+      ) => void;
+      const readPendingEntered = new Promise<void>((resolveEntered) => {
+        vi.spyOn(store, "readPending").mockImplementationOnce(() => {
+          resolveEntered();
+          return new Promise((resolve) => {
+            resolveReadPending = resolve;
+          });
+        });
+      });
+
+      const recoveryPromise = orch.recoverInterruptedPending();
+      await readPendingEntered;
+
+      // Channel switch arrives while recoverInterruptedPending() is only awaiting readPending().
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      // Resolve readPending() with undefined (no interrupted pending upgrade).
+      resolveReadPending(undefined);
+      expect(await recoveryPromise).toBe(false);
+
+      // Old-channel release MUST stay cleared and NEVER retry or enter applying.
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("0.5.0");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("promotes a same-version release queued from a new source during an invalidated pre-apply check instead of dropping it", async () => {
+    const home = await makeTempDir("linger-orch-same-ver-deferred-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    const restartServices = vi.fn(async () => {});
+
+    let resolveVoiceIdle!: (idle: boolean) => void;
+    let voiceEntered!: () => void;
+    const voiceGate = new Promise<boolean>((resolve) => {
+      resolveVoiceIdle = resolve;
+    });
+    const waitVoiceEntered = new Promise<void>((resolve) => {
+      voiceEntered = resolve;
+    });
+    let pauseFirstVoiceCheck = true;
+    const isVoiceIdle = vi.fn(async () => {
+      if (pauseFirstVoiceCheck) {
+        pauseFirstVoiceCheck = false;
+        voiceEntered();
+        return await voiceGate;
+      }
+      return true;
+    });
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      isVoiceIdle,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("1.0.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // 1. Source A stages version 2.0.0 and starts pre-apply check.
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "2" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
+
+      const oldApply = orch.applyStaged({ userInitiated: true });
+      await waitVoiceEntered;
+
+      // 2. User switches to Source B mid-check and Source B stages the SAME version 2.0.0.
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      await store.writeReleaseDescriptor(
+        makeRelease("2.0.0", { backend: "3" }),
+      );
+      await orch.onBundleStaged("2.0.0");
+
+      // 3. Old pre-apply check finishes and aborts due to source switch.
+      resolveVoiceIdle(true);
+      expect(await oldApply).toBe(false);
+
+      // 4. Deferred Source B 2.0.0 MUST be promoted cleanly to ready (not dropped).
+      await vi.waitFor(() => {
+        expect(orch.state()).toMatchObject({ kind: "ready", version: "2.0.0" });
+      });
+      expect(restartServices).not.toHaveBeenCalled();
+
+      // Applying the promoted Source B 2.0.0 succeeds cleanly.
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(true);
+      expect(restartServices).toHaveBeenCalledTimes(1);
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

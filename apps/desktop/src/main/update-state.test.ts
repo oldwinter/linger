@@ -1108,4 +1108,147 @@ describe("update-state merging", () => {
       await host.stop("quit");
     }
   });
+
+  it("transitions unified update state out of checking when a new source queues the same version during an invalidated pre-apply check", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "linger-unified-samever-"));
+    realTempDirs.push(dir);
+    const home = path.join(dir, "home");
+    await mkdir(home, { recursive: true });
+    const bus = new EventBus();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: false,
+    });
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    let resolveVoiceIdle!: (idle: boolean) => void;
+    let voiceEntered!: () => void;
+    const voiceGate = new Promise<boolean>((resolve) => {
+      resolveVoiceIdle = resolve;
+    });
+    const waitVoiceEntered = new Promise<void>((resolve) => {
+      voiceEntered = resolve;
+    });
+    const orchestrator = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      isVoiceIdle: async () => {
+        voiceEntered();
+        return await voiceGate;
+      },
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orchestrator,
+      ],
+      {
+        config,
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeDesc = (appVersion: string, backendChar: string) => ({
+        schema: 1 as const,
+        appVersion,
+        channel: "stable" as const,
+        installedAt: new Date().toISOString(),
+        source: "incremental-update" as const,
+        compat: {
+          minShellVersion: "0.1.0",
+          minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 892,
+          rollbackSafe: true,
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/nd-${"a".repeat(16)}`,
+        },
+        modules: {
+          web: {
+            artifactId: "web-111111111111",
+            originAppVersion: appVersion,
+            sha256: "1".repeat(64),
+            path: "store/web/web-111111111111",
+          },
+          backend: {
+            artifactId: `backend-${backendChar.repeat(12)}`,
+            originAppVersion: appVersion,
+            sha256: backendChar.repeat(64),
+            path: `store/backend/backend-${backendChar.repeat(12)}`,
+          },
+        },
+      });
+
+      await store.writeReleaseDescriptor(makeDesc("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Source A stages 2.0.0 and starts pre-apply check.
+      await store.writeReleaseDescriptor(makeDesc("2.0.0", "2"));
+      await orchestrator.onBundleStaged("2.0.0");
+      const oldApply = orchestrator.applyStaged({ userInitiated: true });
+      await waitVoiceEntered;
+
+      // Switch to Source B mid-check and stage same version 2.0.0.
+      orchestrator.resetPendingUpdates();
+      await store.writeReleaseDescriptor(makeDesc("2.0.0", "3"));
+      const bundleStagedState: BundleUpdaterState = {
+        kind: "staged",
+        version: "2.0.0",
+        changedModules: ["backend"],
+      };
+      await orchestrator.onBundleStaged("2.0.0");
+
+      // While old pre-apply check is still unwinding, unified state bridges in `checking`.
+      expect(
+        mergeDesktopUpdateState({
+          shellState: shellUpdateView({ kind: "idle" }),
+          orchestratorState: orchestrator.state(),
+          bundleState: bundleStagedState,
+          hasCustomV2Feed: false,
+        }),
+      ).toEqual({ kind: "checking" });
+
+      // Old pre-apply check settles -> Source B's 2.0.0 promotes cleanly out of `checking` into `ready`.
+      resolveVoiceIdle(true);
+      expect(await oldApply).toBe(false);
+      await vi.waitFor(() => {
+        expect(
+          mergeDesktopUpdateState({
+            shellState: shellUpdateView({ kind: "idle" }),
+            orchestratorState: orchestrator.state(),
+            bundleState: bundleStagedState,
+            hasCustomV2Feed: false,
+          }),
+        ).toEqual({
+          kind: "ready",
+          version: "2.0.0",
+          scope: "backend",
+          action: "restart-services",
+        });
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

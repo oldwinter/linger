@@ -1386,7 +1386,7 @@ export class DesktopIpcModule implements Module {
         );
         sendToWindow(IPC.settingsEvent, settings());
       }
-      if (sourceChanged && parsed.channel === undefined) {
+      if (sourceChanged) {
         const localMode = Boolean(await resolveLocalMode());
         if (changeSeq === sourceChangeSeq) {
           void checkDesktopUpdates({

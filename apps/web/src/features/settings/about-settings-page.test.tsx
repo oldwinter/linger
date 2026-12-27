@@ -1486,8 +1486,8 @@ describe("AboutSettingsPage", () => {
       resolvePrefs({ ...baseInfo, channel: "daily" });
     });
     expect(dailyRadio).toHaveAttribute("aria-checked", "true");
-    // (d) Channel switch triggers a clean re-check against the new channel.
-    expect(check).toHaveBeenCalledTimes(1);
+    // (d) Main process drives the post-switch re-check authoritatively; AboutSettingsPage must NOT fire a duplicate renderer check().
+    expect(check).not.toHaveBeenCalled();
 
     await act(async () => {
       resolvePendingInfo({ ...baseInfo, channel: "stable" });
@@ -2015,15 +2015,25 @@ describe("AboutSettingsPage", () => {
     expect(screen.queryByText("Update preferences saved.")).toBeNull();
     expect(check).not.toHaveBeenCalled();
 
-    // 2. Valid channel switch whose post-switch check() rejects surfaces localized actionFailed.
+    // 2. Valid channel switch saves without firing a duplicate renderer check(), and manual Check raw IPC rejection surfaces localized actionFailed.
     prefMode = "ok";
     fireEvent.click(latestRadio);
+    await waitFor(() =>
+      expect(screen.getByText("Update preferences saved.")).toBeVisible(),
+    );
+    expect(check).not.toHaveBeenCalled();
+
+    const checkBtn = within(screen.getByTestId("about-hero-actions")).getByRole(
+      "button",
+      { name: "Check for updates" },
+    );
+    fireEvent.click(checkBtn);
     await waitFor(() => expect(check).toHaveBeenCalledOnce());
-    const postSwitchAlert = await screen.findByTestId(
+    const manualCheckAlert = await screen.findByTestId(
       "about-update-action-error",
     );
-    expect(postSwitchAlert).toHaveAttribute("role", "alert");
-    expect(postSwitchAlert).toHaveTextContent(
+    expect(manualCheckAlert).toHaveAttribute("role", "alert");
+    expect(manualCheckAlert).toHaveTextContent(
       "Could not complete this update action. Please try again.",
     );
 
@@ -2247,5 +2257,215 @@ describe("AboutSettingsPage", () => {
       "Could not save update preferences. Check the input and try again.",
     );
     expect(screen.queryByText("Update preferences saved.")).toBeNull();
+  });
+
+  it("rejects mismatched preference values and invalid or non-http(s) URLs from setPreferences instead of reporting Saved", async () => {
+    const info = sampleAboutInfo({
+      channel: "stable",
+      autoDownloadUpdates: true,
+    });
+    let mirrorResponseValue = "not-a-url";
+    const setPreferences = vi.fn(
+      async (patch: DesktopUpdatePreferencesPatch) => {
+        if (patch.channel !== undefined) {
+          // Response returns opposite channel ("stable") when "daily" was requested.
+          return { ...info, channel: "stable" as const };
+        }
+        if (patch.autoDownloadUpdates !== undefined) {
+          // Response returns opposite boolean (true) when false was requested.
+          return { ...info, autoDownloadUpdates: true };
+        }
+        if (patch.updateMirrorUrl !== undefined) {
+          return { ...info, updateMirrorUrl: mirrorResponseValue };
+        }
+        return info;
+      },
+    );
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+    const channelGroup = await screen.findByRole("radiogroup", {
+      name: "Update channel",
+    });
+    const stableRadio = within(channelGroup).getByRole("radio", {
+      name: "Stable",
+    });
+    const dailyRadio = within(channelGroup).getByRole("radio", {
+      name: "Daily",
+    });
+
+    // (a) Opposite channel returned -> MUST report failure, NOT Saved, and keep Stable selected.
+    fireEvent.click(dailyRadio);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+    expect(stableRadio).toHaveAttribute("aria-checked", "true");
+    expect(dailyRadio).toHaveAttribute("aria-checked", "false");
+
+    // (b) Opposite boolean toggle returned -> MUST report failure, NOT Saved, and keep checked.
+    const autoDownloadSwitch = screen.getByRole("switch", {
+      name: "Download updates automatically",
+    });
+    expect(autoDownloadSwitch).toBeChecked();
+    fireEvent.click(autoDownloadSwitch);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+    expect(autoDownloadSwitch).toBeChecked();
+
+    // (c) Invalid URL ("not-a-url") and unsafe protocol ("javascript:alert(1)") -> MUST report failure, NOT Saved.
+    fireEvent.click(screen.getByText("Technical & update diagnostics"));
+    const mirrorInput = screen.getByLabelText("GitHub download mirror");
+    const mirrorForm = mirrorInput.closest("form")!;
+
+    for (const badMirror of [
+      "not-a-url",
+      "javascript:alert(1)",
+      "https://different-host.example",
+    ]) {
+      mirrorResponseValue = badMirror;
+      fireEvent.change(mirrorInput, {
+        target: { value: "https://mirror.example" },
+      });
+      fireEvent.submit(mirrorForm);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not save update preferences. Check the input and try again.",
+      );
+      expect(screen.queryByText("Update preferences saved.")).toBeNull();
+    }
+  });
+
+  it("opens Update Sheet on downloading without a duplicate check() and releases AboutSettingsPage check lock when Cancel Download runs from the sheet", async () => {
+    const info = sampleAboutInfo();
+    const listeners = new Set<(next: DesktopUpdateState) => void>();
+    const pushState = (next: DesktopUpdateState) => {
+      for (const cb of [...listeners]) cb(next);
+    };
+    let checkCalls = 0;
+    let resolveCheck1!: () => void;
+    let resolveCheck2!: () => void;
+    const check = vi.fn(() => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveCheck1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCheck2 = resolve;
+      });
+    });
+    const cancelDownload = vi.fn(async () => undefined);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+          };
+        },
+        check,
+        cancelDownload,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ExperimentalFeaturesProvider accountId="test">
+            <MemoryRouter>
+              <DesktopUpdateEntry />
+              <AboutSettingsPage />
+            </MemoryRouter>
+          </ExperimentalFeaturesProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const checkBtn = within(heroActions).getByRole("button", {
+      name: "Check for updates",
+    });
+
+    // 1. Start a hung manual check in AboutSettingsPage -> state enters downloading -> sheet opens.
+    fireEvent.click(checkBtn);
+    expect(check).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      pushState({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    // Opening the sheet directly on downloading MUST NOT trigger a duplicate check().
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // 2. Click Cancel Download inside DesktopUpdateRuntime's Update Sheet -> state returns to idle.
+    const sheetCancelBtn = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    await act(async () => {
+      fireEvent.click(sheetCancelBtn);
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      pushState({ kind: "idle" });
+    });
+
+    // 3. AboutSettingsPage's hung checkIpcInFlightRef MUST be released so clicking Check fires cleanly!
+    const checkBtnAfterSheetCancel = within(
+      screen.getByTestId("about-hero-actions"),
+    ).getByRole("button", { name: "Check for updates" });
+    expect(checkBtnAfterSheetCancel).toBeEnabled();
+    fireEvent.click(checkBtnAfterSheetCancel);
+    expect(check).toHaveBeenCalledTimes(2);
+
+    // Cleanly settle both checks.
+    await act(async () => {
+      resolveCheck1();
+      resolveCheck2();
+    });
   });
 });

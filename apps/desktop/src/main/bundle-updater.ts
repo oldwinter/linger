@@ -372,9 +372,11 @@ export class BundleUpdaterModule implements Module {
         // in-flight local check/download before awaiting isLocalMode() so a
         // switching check cannot finish downloading, writing to disk, or
         // emitting `bundle.staged` while leaving local mode.
+        const prevChecking = this.#checking;
         const nextGen = ++this.#generation;
         clearTimeout(this.#timer);
         this.#timer = undefined;
+        this.#retireCheck(prevChecking);
         this.#checking = undefined;
         this.#activeCheckBackground = false;
         this.#abortController?.abort();

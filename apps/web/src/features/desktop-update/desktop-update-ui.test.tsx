@@ -2857,4 +2857,28 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       resolveDownload2();
     });
   });
+
+  it("opens the Update Sheet via mode: sheet while downloading without issuing a duplicate check()", async () => {
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "downloading",
+        version: "0.4.0",
+        scope: "shell",
+        progress: {
+          bytesDownloaded: 5 * 1024 * 1024,
+          bytesTotal: 20 * 1024 * 1024,
+        },
+      },
+      changelog: SAMPLE_FEED,
+    });
+
+    render(<DesktopUpdateEntry />);
+    await screen.findByTestId("desktop-update-orb");
+
+    act(() => {
+      expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    });
+    await screen.findByRole("dialog", { name: "LingerX 0.4.0" });
+    expect(mock.check).not.toHaveBeenCalled();
+  });
 });

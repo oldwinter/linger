@@ -5330,4 +5330,191 @@ describe("BundleUpdaterModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("retires an in-flight bundle check on server.changed so a subsequent check waits for prior cleanup before starting", async () => {
+    const home = await makeTempDir("linger-bundle-server-retire-");
+    const work = await makeTempDir("linger-bundle-server-work-");
+    const webDir = await makeTempDir("linger-bundle-server-web-");
+    const backendDir = await makeTempDir("linger-bundle-server-backend-");
+    await writeFile(path.join(webDir, "index.html"), "v0.9.0-web", "utf8");
+    await writeFile(path.join(backendDir, "index.js"), "v0.9.0-be", "utf8");
+
+    const webPack = await packDeterministicTarZst(webDir, work, "web");
+    const backendPack = await packDeterministicTarZst(
+      backendDir,
+      work,
+      "backend",
+    );
+    const webBytes = await readFile(webPack.filePath);
+    const backendBytes = await readFile(backendPack.filePath);
+    const nodeDepsHash = `sha256:${"c".repeat(64)}`;
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const signed = makeSignedPayload(
+      {
+        schema: 3,
+        channel: "stable",
+        releaseId: "r-0.9.0",
+        appVersion: "0.9.0",
+        publishedAt: "2026-12-25T00:00:00Z",
+        rollout: { percent: 100 },
+        compat: {
+          minShellVersion: "0.1.0",
+          minNativeDepsHash: nodeDepsHash,
+          runnerGatewayProtocol: 1,
+          dbSchemaEpoch: 892,
+          rollbackSafe: true,
+        },
+        bundles: {
+          web: {
+            arch: "noarch",
+            originAppVersion: "0.9.0",
+            inputHash: webPack.sha256,
+            artifact: {
+              artifactId: webPack.artifactId,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/web.tar.zst",
+              sha256: webPack.sha256,
+              size: webPack.size,
+            },
+          },
+          backend: {
+            arch: "per-target",
+            originAppVersion: "0.9.0",
+            inputHash: backendPack.sha256,
+            nativeDepsHash: nodeDepsHash,
+            targets: {
+              "darwin-arm64": {
+                artifactId: backendPack.artifactId,
+                format: "tar.zst",
+                url: "https://cdn.example.com/linger/backend.tar.zst",
+                sha256: backendPack.sha256,
+                size: backendPack.size,
+              },
+            },
+          },
+          "node-native-deps": {
+            arch: "per-target",
+            originAppVersion: "0.9.0",
+            inputHash: backendPack.sha256,
+            targets: {
+              "darwin-arm64": {
+                artifactId: `node-native-deps-${backendPack.sha256.slice(0, 12)}`,
+                format: "tar.zst",
+                url: "https://cdn.example.com/linger/deps.tar.zst",
+                sha256: backendPack.sha256,
+                size: backendPack.size,
+              },
+            },
+          },
+        },
+      },
+      privateKey,
+    );
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "server-retire-install",
+      autoCheckUpdates: false,
+    });
+    const bus = new EventBus();
+    const timeline: string[] = [];
+    let manifestFetches = 0;
+    let firstWebEntered!: () => void;
+    const gotFirstWeb = new Promise<void>((resolve) => {
+      firstWebEntered = resolve;
+    });
+    let releaseFirstCleanup!: () => void;
+    const firstCleanupGate = new Promise<void>((resolve) => {
+      releaseFirstCleanup = resolve;
+    });
+    let webFetches = 0;
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.1.0",
+      target: "darwin-arm64",
+      enabled: true,
+      publicKey: publicPem,
+      isLocalMode: () => true,
+      fetch: async (input) => {
+        const href =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (href.endsWith(".sig")) {
+          return new Response(signed.sig, { status: 200 });
+        }
+        if (href.endsWith("app-manifest.json")) {
+          manifestFetches += 1;
+          timeline.push(`manifest:${manifestFetches}`);
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        }
+        if (href.endsWith("web.tar.zst")) {
+          webFetches += 1;
+          timeline.push(`web:${webFetches}`);
+          if (webFetches === 1) {
+            firstWebEntered();
+            await firstCleanupGate;
+            timeline.push("web:1:cleanup-done");
+            throw new Error("aborted after delayed cleanup");
+          }
+          return new Response(new Uint8Array(webBytes), { status: 200 });
+        }
+        return new Response(new Uint8Array(backendBytes), { status: 200 });
+      },
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      const check1 = updater.check();
+      await gotFirstWeb;
+
+      // Trigger server.changed while check 1 is mid-download, then immediately start check 2.
+      bus.emit("server.changed", "https://server-b.example.com");
+      const check2 = updater.check();
+
+      // While check 1's cleanup is still paused, check 2 MUST NOT fetch or touch staging files.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(manifestFetches).toBe(1);
+      expect(webFetches).toBe(1);
+      expect(timeline).not.toContain("manifest:2");
+
+      // Releasing check 1 cleanup lets check 2 proceed strictly AFTER check 1 finishes.
+      releaseFirstCleanup();
+      await Promise.all([check1, check2]);
+
+      const cleanupIdx = timeline.indexOf("web:1:cleanup-done");
+      const manifest2Idx = timeline.indexOf("manifest:2");
+      const web2Idx = timeline.indexOf("web:2");
+      expect(cleanupIdx).toBeGreaterThan(-1);
+      expect(manifest2Idx).toBeGreaterThan(cleanupIdx);
+      expect(web2Idx).toBeGreaterThan(manifest2Idx);
+      expect(updater.state()).toMatchObject({
+        kind: "staged",
+        version: "0.9.0",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

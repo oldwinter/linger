@@ -376,6 +376,7 @@ export interface UpdaterOptions {
   readonly downloadRetryMaxDelayMs?: number;
   readonly downloadRetryJitter?: () => number;
   readonly progressThrottleMs?: number;
+  readonly streamCancelTimeoutMs?: number;
   // Minimum cooldown window between consecutive automatic/forced update
   // installs so rapid releases coalesce instead of repeatedly killing tasks.
   readonly updateCooldownMs?: number;
@@ -418,6 +419,7 @@ const RETRY_DELAY_MS = 5 * 60_000;
 export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_SUB_RANGE_CONTINUES = 1_024;
 const PROGRESS_THROTTLE_MS = 250;
+const DEFAULT_STREAM_CANCEL_TIMEOUT_MS = 500;
 const SPEED_MIN_SAMPLE_MS = 100;
 const SPEED_EMA_ALPHA = 0.3;
 const RESUMABLE_PART_RE =
@@ -510,6 +512,26 @@ function sha256DigestsEqual(actualHex: string, expectedHex: string): boolean {
     Buffer.from(actualHex, "hex"),
     Buffer.from(expectedHex, "hex"),
   );
+}
+
+async function settleWithinTimeout(
+  promise: Promise<unknown> | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  if (!promise) return;
+  const boundedMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 0;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function delayWithSignal(
@@ -4353,6 +4375,9 @@ export class UpdaterModule implements Module {
 
     let response: Response | undefined;
     let fileHandle: FileHandle | undefined;
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
+    let streamCancelInitiated = false;
     try {
       deadline.check();
       const requestHeaders: Record<string, string> | undefined =
@@ -4384,7 +4409,11 @@ export class UpdaterModule implements Module {
       deadline.check();
 
       if (offset > 0 && response.status === 416) {
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
           () => undefined,
         );
@@ -4401,7 +4430,11 @@ export class UpdaterModule implements Module {
 
       if (!response.ok || !response.body) {
         const status = response.status;
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned ${status}`,
           status,
@@ -4432,7 +4465,11 @@ export class UpdaterModule implements Module {
           parsedRange.end >= pkg.size ||
           parsedRange.total !== pkg.size
         ) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4450,7 +4487,11 @@ export class UpdaterModule implements Module {
           buildPartOptions(),
         );
         if (!seeded) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4469,7 +4510,11 @@ export class UpdaterModule implements Module {
         expectedEnd = parsedRange.end;
         etagState.strongEtag = strongEtag ?? etagState.strongEtag;
       } else if (offset === 0 && response.status === 206) {
-        await response.body.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned unexpected 206`,
           206,
@@ -4480,13 +4525,21 @@ export class UpdaterModule implements Module {
         declaredLength =
           rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
         if (declaredLength !== undefined && declaredLength > pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package is larger than announced",
           );
         }
         if (declaredLength !== undefined && declaredLength !== pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package does not match its checksum",
           );
@@ -4502,6 +4555,7 @@ export class UpdaterModule implements Module {
       const reader = response.body.getReader();
       let cancelPromise: Promise<void> | undefined;
       const onAttemptAbort = () => {
+        streamCancelInitiated = true;
         cancelPromise = reader
           .cancel(attemptAbort.signal.reason)
           .catch(() => undefined);
@@ -4550,9 +4604,17 @@ export class UpdaterModule implements Module {
       } finally {
         attemptAbort.signal.removeEventListener("abort", onAttemptAbort);
         if (!streamCompleted) {
-          await (cancelPromise ?? reader.cancel().catch(() => undefined));
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            cancelPromise ?? reader.cancel(),
+            streamCancelTimeoutMs,
+          );
         }
-        reader.releaseLock();
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors if a wedged stream failed to settle cancel.
+        }
       }
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -4607,9 +4669,12 @@ export class UpdaterModule implements Module {
       // never leave an orphan file created behind `rm()`.
       if (fileHandle) {
         await fileHandle.close().catch(() => undefined);
-        await response?.body?.cancel().catch(() => undefined);
-      } else {
-        await response?.body?.cancel().catch(() => undefined);
+      }
+      if (!streamCancelInitiated) {
+        await settleWithinTimeout(
+          response?.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
       }
 
       const mappedError = signal?.aborted

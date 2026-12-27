@@ -37,8 +37,10 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import type { DesktopUpdateOrbKind } from "./desktop-update-orb";
 import {
+  notifyDesktopUpdateDownloadCanceled,
   registerDesktopUpdatePanelOpener,
   registerDesktopWhatsNewOpener,
+  subscribeDesktopUpdateDownloadCanceled,
 } from "./desktop-update-panel-trigger";
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
 import {
@@ -746,18 +748,50 @@ export function DesktopUpdateRuntime() {
     if (!api) return;
     const offUpdate = registerDesktopUpdatePanelOpener((options) => {
       if (options?.mode === "sheet") {
-        if (stateRef.current?.kind === "downloading") {
-          void api.check().catch(() => undefined);
-        }
         openPanelAndClearToast();
         return;
       }
       triggerMenuAction();
     });
     const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
+    const offCancel = subscribeDesktopUpdateDownloadCanceled((event) => {
+      if (event.source === "sheet") return;
+      if (event.phase === "started") {
+        if (sheetActionInFlightRef.current) {
+          canceledSheetActionSeqRef.current = sheetActionSeqRef.current;
+        }
+        return;
+      }
+      if (event.phase === "failed") {
+        if (!downloadCanceledDuringActionRef.current) {
+          canceledSheetActionSeqRef.current = null;
+        }
+        return;
+      }
+      if (
+        sheetActionInFlightRef.current &&
+        canceledSheetActionSeqRef.current === sheetActionSeqRef.current
+      ) {
+        if (
+          stateRef.current?.kind === "idle" ||
+          stateRef.current?.kind === "failed"
+        ) {
+          sheetActionSeqRef.current += 1;
+          sheetActionInFlightRef.current = false;
+          downloadCanceledDuringActionRef.current = false;
+          canceledSheetActionSeqRef.current = null;
+          if (runtimeMountedRef.current) {
+            setSheetActionBusy(false);
+          }
+        } else {
+          downloadCanceledDuringActionRef.current = true;
+        }
+      }
+    });
     return () => {
       offUpdate();
       offWhatsNew();
+      offCancel();
     };
   }, [api, openPanelAndClearToast, openWhatsNewReplay, triggerMenuAction]);
 
@@ -1193,8 +1227,16 @@ export function DesktopUpdateRuntime() {
             cancelDownloadInFlightRef.current = true;
             setCancelDownloadBusy(true);
             setSheetActionError(null);
+            notifyDesktopUpdateDownloadCanceled({
+              phase: "started",
+              source: "sheet",
+            });
             void api.cancelDownload!()
               .then(() => {
+                notifyDesktopUpdateDownloadCanceled({
+                  phase: "succeeded",
+                  source: "sheet",
+                });
                 if (cancelDownloadSeqRef.current !== cancelSeq) return;
                 if (
                   downloadEpochRef.current === currentDownloadEpoch &&
@@ -1227,6 +1269,10 @@ export function DesktopUpdateRuntime() {
                 }
               })
               .catch(() => {
+                notifyDesktopUpdateDownloadCanceled({
+                  phase: "failed",
+                  source: "sheet",
+                });
                 if (cancelDownloadSeqRef.current !== cancelSeq) return;
                 if (
                   runtimeMountedRef.current &&

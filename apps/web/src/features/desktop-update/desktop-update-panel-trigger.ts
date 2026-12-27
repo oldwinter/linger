@@ -78,3 +78,36 @@ export function openDesktopWhatsNewPanel(): boolean {
     new CustomEvent(DESKTOP_WHATS_NEW_OPEN_EVENT, { cancelable: true }),
   );
 }
+
+export type DesktopUpdateDownloadCancelPhase =
+  | "started"
+  | "succeeded"
+  | "failed";
+
+export type DesktopUpdateDownloadCancelSource = "sheet" | "about";
+
+export interface DesktopUpdateDownloadCancelEvent {
+  readonly phase: DesktopUpdateDownloadCancelPhase;
+  readonly source: DesktopUpdateDownloadCancelSource;
+}
+
+type DownloadCancelListener = (event: DesktopUpdateDownloadCancelEvent) => void;
+
+const downloadCancelListeners = new Set<DownloadCancelListener>();
+
+export function subscribeDesktopUpdateDownloadCanceled(
+  listener: DownloadCancelListener,
+): () => void {
+  downloadCancelListeners.add(listener);
+  return () => {
+    downloadCancelListeners.delete(listener);
+  };
+}
+
+export function notifyDesktopUpdateDownloadCanceled(
+  event: DesktopUpdateDownloadCancelEvent,
+): void {
+  for (const listener of [...downloadCancelListeners]) {
+    listener(event);
+  }
+}

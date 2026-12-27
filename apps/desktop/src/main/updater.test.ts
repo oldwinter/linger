@@ -8833,6 +8833,12 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       await vi.importActual<typeof import("node:fs/promises")>(
         "node:fs/promises",
       );
+    let firstChunkWritten!: () => void;
+    const gotFirstChunkWritten = new Promise<void>((resolve) => {
+      firstChunkWritten = resolve;
+    });
+    let observedPartPath = "";
+    let partWriteOpens = 0;
     const rmSpy = vi
       .spyOn(fsPromises, "rm")
       .mockImplementation(async (target, opts) => {
@@ -8845,20 +8851,49 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     const openSpy = vi
       .spyOn(fsPromises, "open")
       .mockImplementation(async (target, flags, mode) => {
-        if (String(target).endsWith(".part")) {
-          timeline.push(
-            packageAttempt <= 1 ? "attempt1:part-open" : "attempt2:part-open",
-          );
+        const handle =
+          mode !== undefined
+            ? await realOpen(target, flags, mode)
+            : await realOpen(target, flags);
+        const targetStr = String(target);
+        const isWriteOpen =
+          typeof flags === "number"
+            ? flags !== 0
+            : typeof flags === "string" && flags !== "r";
+        if (targetStr.endsWith(".part") && isWriteOpen) {
+          partWriteOpens += 1;
+          if (partWriteOpens === 1) {
+            observedPartPath = targetStr;
+            timeline.push("attempt1:part-open");
+            const origWrite = handle.write.bind(handle);
+            const origClose = handle.close.bind(handle);
+            handle.write = (async (
+              ...args: Parameters<typeof handle.write>
+            ) => {
+              const res = await origWrite(...args);
+              timeline.push("attempt1:part-written");
+              firstChunkWritten();
+              return res;
+            }) as typeof handle.write;
+            handle.close = async () => {
+              const res = await origClose();
+              timeline.push("attempt1:part-closed");
+              return res;
+            };
+          } else if (partWriteOpens === 2) {
+            timeline.push("attempt2:part-open");
+          }
         }
-        return mode !== undefined
-          ? realOpen(target, flags, mode)
-          : realOpen(target, flags);
+        return handle;
       });
 
     try {
       const checkA = run.updater.check();
-      await gotFirstChunk;
+      await Promise.all([gotFirstChunk, gotFirstChunkWritten]);
       expect(run.updater.state().kind).toBe("downloading");
+      expect(observedPartPath.endsWith(".part")).toBe(true);
+      expect(existsSync(observedPartPath)).toBe(true);
+      expect(statSync(observedPartPath).size).toBe(10);
 
       // Channel switch + immediate UI check() targeting the exact same .part path
       // while download A's stream unwind / cleanup is still delayed.
@@ -8879,14 +8914,21 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       allowCancelStreamEnd();
       await Promise.all([checkA, checkB, gotSecondAttempt]);
 
-      // Exact chronological ordering: attempt 1 aborts and removes its .part file BEFORE attempt 2 fetches or opens the same .part path.
+      // Exact chronological ordering: attempt 1 writes, aborts, closes, and removes its .part file
+      // strictly BEFORE attempt 2 fetches or opens the same .part path.
       expect(packageAttempt).toBe(2);
+      const open1Idx = timeline.indexOf("attempt1:part-open");
+      const write1Idx = timeline.indexOf("attempt1:part-written");
       const abortIdx = timeline.indexOf("attempt1:abort-stream-error");
+      const close1Idx = timeline.indexOf("attempt1:part-closed");
       const removeIdx = timeline.indexOf("attempt1:part-removed");
       const attempt2FetchIdx = timeline.indexOf("attempt2:fetch-start");
       const attempt2OpenIdx = timeline.indexOf("attempt2:part-open");
-      expect(abortIdx).toBeGreaterThan(-1);
-      expect(removeIdx).toBeGreaterThan(abortIdx);
+      expect(open1Idx).toBeGreaterThan(-1);
+      expect(write1Idx).toBeGreaterThan(open1Idx);
+      expect(abortIdx).toBeGreaterThan(write1Idx);
+      expect(close1Idx).toBeGreaterThan(abortIdx);
+      expect(removeIdx).toBeGreaterThan(close1Idx);
       expect(attempt2FetchIdx).toBeGreaterThan(removeIdx);
       expect(attempt2OpenIdx).toBeGreaterThan(attempt2FetchIdx);
 
@@ -9001,6 +9043,104 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         false,
       );
       expect(run.updater.state()).toEqual({ kind: "idle" });
+    } finally {
+      await run.host.stop("quit");
+    }
+  });
+
+  it("bounds reader.cancel() during download abort so a wedged stream never stalls retired cleanup or subsequent checks", async () => {
+    const payload = Buffer.from("bounded-cancel-update-payload-0.18.0");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifestBytes = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.18.0",
+        packages: {
+          "darwin-arm64": {
+            file: "Linger-0.18.0-macos-arm64.app.tar.gz",
+            sha256,
+            size: payload.length,
+          },
+        },
+      }),
+    );
+    const sig = sign(null, manifestBytes, privateKey).toString("base64");
+
+    let firstChunkDelivered!: () => void;
+    const gotFirstChunk = new Promise<void>((resolve) => {
+      firstChunkDelivered = resolve;
+    });
+    let cancelCalled = false;
+    let packageAttempt = 0;
+
+    const wedgedFetch = async (url: URL): Promise<Response> => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        return new Response(new Uint8Array(manifestBytes), { status: 200 });
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(sig, { status: 200 });
+      }
+      packageAttempt += 1;
+      if (packageAttempt === 1) {
+        let sentFirst = false;
+        const wedgedStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(new Uint8Array(payload.subarray(0, 8)));
+              return;
+            }
+            firstChunkDelivered();
+          },
+          cancel() {
+            cancelCalled = true;
+            // Intentionally never settles to simulate a wedged underlying transport stream.
+            return new Promise<void>(() => {});
+          },
+        });
+        return new Response(wedgedStream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      }
+      return new Response(new Uint8Array(payload), {
+        status: 200,
+        headers: { "content-length": String(payload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: wedgedFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      { streamCancelTimeoutMs: 40 },
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const checkA = run.updater.check();
+      await gotFirstChunk;
+      expect(run.updater.state().kind).toBe("downloading");
+
+      // Switch channel while download A's reader.cancel() returns a never-settling Promise.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      const checkB = run.updater.check();
+
+      // Both retired download A and subsequent check B MUST settle promptly within the bounded cancel timeout.
+      const startedAt = Date.now();
+      await Promise.all([checkA, checkB]);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(cancelCalled).toBe(true);
+      expect(packageAttempt).toBe(2);
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
     } finally {
       await run.host.stop("quit");
     }

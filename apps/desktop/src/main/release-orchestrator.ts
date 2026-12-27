@@ -334,11 +334,14 @@ export class ReleaseOrchestratorModule implements Module {
   #state: OrchestratorState = { kind: "idle" };
   #stagedVersion: string | undefined;
   #stagingSeq = 0;
-  #deferredStagedVersion: string | undefined;
+  #deferredStagedVersion:
+    | { readonly version: string; readonly sourceEpoch: number }
+    | undefined;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
   #localmodelsPostCommitPromise: Promise<void> | undefined;
   #recoveryPromise: Promise<boolean> | undefined;
+  #recoveryCommitted = false;
   #activeRollback:
     | Promise<{ readonly manualRecoveryBlocked: boolean }>
     | undefined;
@@ -398,7 +401,7 @@ export class ReleaseOrchestratorModule implements Module {
 
   #isIrrevocableTransition(): boolean {
     return Boolean(
-      this.#recoveryPromise ||
+      this.#recoveryCommitted ||
       this.#activeRollback ||
       this.#state.kind === "applying",
     );
@@ -516,6 +519,7 @@ export class ReleaseOrchestratorModule implements Module {
       const store = ctx.get<BundleStoreModule>("BundleStore");
       const pending = await store.readPending().catch(() => undefined);
       if (!pending) return false;
+      this.#recoveryCommitted = true;
 
       const skipDenylist = pending.abortedByShutdown === true;
       ctx.log.warn("release_orchestrator.recovering_interrupted_pending", {
@@ -555,6 +559,7 @@ export class ReleaseOrchestratorModule implements Module {
       await store.ensureSeeded().catch(() => undefined);
       return true;
     })().finally(() => {
+      this.#recoveryCommitted = false;
       this.#recoveryPromise = undefined;
     });
     this.#recoveryPromise = task;
@@ -630,7 +635,7 @@ export class ReleaseOrchestratorModule implements Module {
       return;
     }
     if (this.#applyingPromise || this.#state.kind === "applying") {
-      this.#deferredStagedVersion = appVersion;
+      this.#deferredStagedVersion = { version: appVersion, sourceEpoch };
       return;
     }
     if (this.#activeRollback) return;
@@ -657,7 +662,7 @@ export class ReleaseOrchestratorModule implements Module {
         return;
       }
       if (this.#applyingPromise || this.#state.kind === "applying") {
-        this.#deferredStagedVersion = appVersion;
+        this.#deferredStagedVersion = { version: appVersion, sourceEpoch };
         return;
       }
       if (this.#activeRollback) {
@@ -984,26 +989,44 @@ export class ReleaseOrchestratorModule implements Module {
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
     let appliedVersion: string | undefined;
-    const run = this.#applyStagedInternal(force, userInitiated, (version) => {
-      appliedVersion = version;
-    }).finally(() => {
-      if (this.#applyingPromise === run) this.#applyingPromise = undefined;
-      const deferred = this.#deferredStagedVersion;
-      this.#deferredStagedVersion = undefined;
-      if (
-        deferred &&
-        !this.#shuttingDown &&
-        deferred !== appliedVersion &&
-        !this.#rollbackNotice?.manualRecoveryRequired
-      ) {
-        void this.onBundleStaged(deferred).catch((err) => {
-          this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
-            appVersion: deferred,
-            error: err instanceof Error ? err.message : String(err),
+    let appliedSourceEpoch: number | undefined;
+    let applySucceeded = false;
+    const run = this.#applyStagedInternal(
+      force,
+      userInitiated,
+      (version, sourceEpoch) => {
+        appliedVersion = version;
+        appliedSourceEpoch = sourceEpoch;
+      },
+    )
+      .then((succeeded) => {
+        applySucceeded = succeeded;
+        return succeeded;
+      })
+      .finally(() => {
+        if (this.#applyingPromise === run) this.#applyingPromise = undefined;
+        const deferred = this.#deferredStagedVersion;
+        this.#deferredStagedVersion = undefined;
+        const suppressedSameApply =
+          applySucceeded &&
+          deferred !== undefined &&
+          deferred.version === appliedVersion &&
+          deferred.sourceEpoch === appliedSourceEpoch;
+        if (
+          deferred &&
+          !this.#shuttingDown &&
+          deferred.sourceEpoch === this.#sourceEpoch &&
+          !suppressedSameApply &&
+          !this.#rollbackNotice?.manualRecoveryRequired
+        ) {
+          void this.onBundleStaged(deferred.version).catch((err) => {
+            this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
+              appVersion: deferred.version,
+              error: err instanceof Error ? err.message : String(err),
+            });
           });
-        });
-      }
-    });
+        }
+      });
     this.#applyingPromise = run;
     return run;
   }
@@ -1011,7 +1034,7 @@ export class ReleaseOrchestratorModule implements Module {
   async #applyStagedInternal(
     force: boolean,
     userInitiated: boolean,
-    onVersionResolved?: (version: string) => void,
+    onVersionResolved?: (version: string, sourceEpoch: number) => void,
   ): Promise<boolean> {
     const sourceEpoch = this.#sourceEpoch;
     if (this.#recoveryPromise) await this.#recoveryPromise;
@@ -1029,7 +1052,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
-    onVersionResolved?.(version);
+    onVersionResolved?.(version, sourceEpoch);
     return this.#applyVersion(version, force, userInitiated, sourceEpoch);
   }
 
