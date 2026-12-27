@@ -340,24 +340,41 @@ function extractCommandFromContentBlocks(content: unknown): string {
   if (!Array.isArray(content)) return "";
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
-    const candidate = block as { format?: unknown; content?: unknown };
-    if (candidate.format !== "json" || typeof candidate.content !== "string") {
-      continue;
-    }
+    const candidate = block as {
+      format?: unknown;
+      label?: unknown;
+      content?: unknown;
+    };
+    if (typeof candidate.content !== "string") continue;
     const text = candidate.content.trim();
     if (!text) continue;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        continue;
+    const label =
+      typeof candidate.label === "string"
+        ? candidate.label.trim().toLowerCase()
+        : "";
+    if (
+      candidate.format === "json" &&
+      (label === "" || label === "input" || label === "arguments")
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          continue;
+        }
+        const record = parsed as Record<string, unknown>;
+        for (const key of ["command", "cmd", "script", "code"]) {
+          const extracted = extractStringCommand(record[key]);
+          if (extracted) return extracted;
+        }
+      } catch {
+        // Ignore malformed JSON content blocks safely.
       }
-      const record = parsed as Record<string, unknown>;
-      for (const key of ["command", "cmd", "script", "code"]) {
-        const extracted = extractStringCommand(record[key]);
-        if (extracted) return extracted;
-      }
-    } catch {
-      // Ignore malformed JSON content blocks safely.
+    } else if (
+      label === "command" ||
+      (candidate.format === "code" &&
+        (label === "" || label === "input" || label === "command"))
+    ) {
+      return text;
     }
   }
   return "";
@@ -534,7 +551,11 @@ function segmentRunsPython(tokens: readonly string[], depth: number): boolean {
     }
     const base = commandBaseName(tok);
     if (base === "env") {
-      idx = skipEnvWrapper(tokens, idx + 1);
+      const envResult = skipEnvWrapper(tokens, idx + 1, depth);
+      if (envResult.decision !== undefined) {
+        return envResult.decision;
+      }
+      idx = envResult.nextIdx;
       continue;
     }
     if (TRANSPARENT_WRAPPERS.has(base)) {
@@ -570,17 +591,36 @@ function segmentRunsPython(tokens: readonly string[], depth: number): boolean {
   return false;
 }
 
-function skipEnvWrapper(tokens: readonly string[], startIdx: number): number {
+function skipEnvWrapper(
+  tokens: readonly string[],
+  startIdx: number,
+  depth: number,
+): { readonly nextIdx: number; readonly decision?: boolean } {
   let idx = startIdx;
   while (idx < tokens.length) {
     const tok = tokens[idx]!;
-    if (tok === "--") return idx + 1;
+    if (tok === "--") return { nextIdx: idx + 1 };
     if (isEnvAssignment(tok)) {
       idx += 1;
       continue;
     }
+    if (tok.startsWith("--split-string=")) {
+      const arg = tok.slice("--split-string=".length);
+      return {
+        nextIdx: idx + 1,
+        decision: classifyCommandWithDepth(arg, depth + 1) === "python",
+      };
+    }
     if (tok === "-S" || tok === "--split-string") {
-      return idx + 1;
+      const next = tokens[idx + 1];
+      if (next === undefined) return { nextIdx: idx + 1, decision: false };
+      if (classifyCommandWithDepth(next, depth + 1) === "python") {
+        return { nextIdx: idx + 2, decision: true };
+      }
+      if (/\s/.test(next)) {
+        return { nextIdx: idx + 2, decision: false };
+      }
+      return { nextIdx: idx + 1 };
     }
     if (tok.startsWith("-")) {
       if (
@@ -597,7 +637,7 @@ function skipEnvWrapper(tokens: readonly string[], startIdx: number): number {
     }
     break;
   }
-  return idx;
+  return { nextIdx: idx };
 }
 
 function skipTransparentWrapper(

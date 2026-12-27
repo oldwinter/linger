@@ -211,15 +211,21 @@ func extractCommandFromActivityContent(content []struct {
 	Content string `json:"content"`
 }) string {
 	for _, block := range content {
-		if block.Format != "json" || strings.TrimSpace(block.Content) == "" {
+		text := strings.TrimSpace(block.Content)
+		if text == "" {
 			continue
 		}
-		var fields map[string]any
-		if err := json.Unmarshal([]byte(block.Content), &fields); err != nil {
-			continue
-		}
-		if cmd := extractCommandFromInputMap(fields); cmd != "" {
-			return cmd
+		label := strings.ToLower(strings.TrimSpace(block.Label))
+		if block.Format == "json" && (label == "" || label == "input" || label == "arguments") {
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(text), &fields); err != nil {
+				continue
+			}
+			if cmd := extractCommandFromInputMap(fields); cmd != "" {
+				return cmd
+			}
+		} else if label == "command" || (block.Format == "code" && (label == "" || label == "input" || label == "command")) {
+			return text
 		}
 	}
 	return ""
@@ -491,7 +497,11 @@ func segmentRunsPython(tokens []string, depth int) bool {
 		}
 		base := commandBaseName(tok)
 		if base == "env" {
-			idx = skipEnvWrapper(tokens, idx+1)
+			nextIdx, decided, isPython := skipEnvWrapper(tokens, idx+1, depth)
+			if decided {
+				return isPython
+			}
+			idx = nextIdx
 			continue
 		}
 		if _, isWrapper := transparentWrappers[base]; isWrapper {
@@ -533,19 +543,32 @@ func segmentRunsPython(tokens []string, depth int) bool {
 	return false
 }
 
-func skipEnvWrapper(tokens []string, idx int) int {
+func skipEnvWrapper(tokens []string, idx int, depth int) (nextIdx int, decided bool, isPython bool) {
 	for idx < len(tokens) {
 		tok := tokens[idx]
 		if tok == "--" {
-			return idx + 1
+			return idx + 1, false, false
 		}
 		if isEnvAssignment(tok) {
 			idx++
 			continue
 		}
+		if strings.HasPrefix(tok, "--split-string=") {
+			arg := tok[len("--split-string="):]
+			return idx + 1, true, classifyCommandWithDepth(arg, depth+1) == httpapi.RoomRunningActivityKindPython
+		}
 		if tok == "-S" || tok == "--split-string" {
-			// `-S` passes a command string (e.g. `env -S python3 -u` or `env -S "python3 -u"`).
-			return idx + 1
+			if idx+1 >= len(tokens) {
+				return idx + 1, true, false
+			}
+			next := tokens[idx+1]
+			if classifyCommandWithDepth(next, depth+1) == httpapi.RoomRunningActivityKindPython {
+				return idx + 2, true, true
+			}
+			if strings.ContainsAny(next, " \t\n\r") {
+				return idx + 2, true, false
+			}
+			return idx + 1, false, false
 		}
 		if strings.HasPrefix(tok, "-") {
 			if tok == "-u" || tok == "-C" || tok == "--unset" || tok == "--chdir" {
@@ -557,7 +580,7 @@ func skipEnvWrapper(tokens []string, idx int) int {
 		}
 		break
 	}
-	return idx
+	return idx, false, false
 }
 
 func skipTransparentWrapper(tokens []string, wrapper string, idx int) int {

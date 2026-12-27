@@ -2108,7 +2108,9 @@ function ForegroundExecutionSection({
       ? waitingElapsedByEntryKey.get(shownEntry.key)
       : undefined;
   const shownWaitingStale = Boolean(shownWaitingElapsed?.isStale);
-  // LingerX: derive zero-lag live shell/python activity directly from streamed presentation events.
+  // LingerX: upgrade the dock leading glyph into the live >_ / Python activity ring
+  // while executing shell or Python commands, keeping Activity Sidebar glyphs intact
+  // for generic thinking, reading, searching, and runtime phase notices.
   const shownLiveActivityRingKind = useMemo(() => {
     if (
       !shownEntry ||
@@ -2120,9 +2122,10 @@ function ForegroundExecutionSection({
     ) {
       return undefined;
     }
-    return deriveLiveActivityKindFromPresentationEvents(
+    const kind = deriveLiveActivityKindFromPresentationEvents(
       runtimePresentationEventsByRunStatusId[shownLiveRun.id],
     );
+    return kind === "shell" || kind === "python" ? kind : undefined;
   }, [
     runtimePresentationEventsByRunStatusId,
     shownEntry,
@@ -2274,6 +2277,7 @@ function ForegroundExecutionSection({
           <StatusLineTextRoll
             className="h-[21px] min-w-0 flex-1"
             current={displayLineCurrent}
+            hideLeadingIcon={Boolean(shownLiveActivityRingKind)}
             live
             previous={line.previous}
           />
@@ -2718,11 +2722,13 @@ function StatusLineText({
 function StatusLineTextRoll({
   className,
   current,
+  hideLeadingIcon = false,
   live = false,
   previous,
 }: {
   className: string;
   current?: AgentStatusLineShown;
+  hideLeadingIcon?: boolean;
   live?: boolean;
   previous?: AgentStatusLineShown;
 }) {
@@ -2735,11 +2741,13 @@ function StatusLineTextRoll({
     current?.content.tone === "live"
       ? currentStaleWarning
         ? Alert02Icon
-        : current.content.iconKind
-          ? toolAppearance(current.content.iconKind).glyph
-          : current.content.indicator === "clock"
-            ? Clock01Icon
-            : Loading03Icon
+        : hideLeadingIcon
+          ? undefined
+          : current.content.iconKind
+            ? toolAppearance(current.content.iconKind).glyph
+            : current.content.indicator === "clock"
+              ? Clock01Icon
+              : Loading03Icon
       : undefined;
 
   return (
@@ -2757,6 +2765,7 @@ function StatusLineTextRoll({
               ? "text-(--app-status-warning-text)"
               : "text-app-activity-muted",
           )}
+          data-dock-live-icon={currentStaleWarning ? "stale-warning" : "live"}
         >
           <Icon icon={currentLiveIcon} size={14} />
         </span>

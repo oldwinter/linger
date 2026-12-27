@@ -85,7 +85,7 @@ export function AgentActivityLoadingRing({
       data-size={size}
       data-testid={testId}
       role={decorative ? undefined : "status"}
-      title={label}
+      title={decorative ? undefined : label}
     >
       <span aria-hidden="true" className={scalerClass}>
         <svg

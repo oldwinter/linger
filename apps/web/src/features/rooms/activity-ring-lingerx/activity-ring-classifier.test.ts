@@ -88,6 +88,10 @@ describe("activity-ring-classifier", () => {
       "/usr/bin/python3.12 script.py",
       "/usr/bin/env python3 app.py",
       "/usr/bin/env -S python3 -u worker.py",
+      '/usr/bin/env -S "python3 -u script.py"',
+      'env -S "FOO=1 uv run analyze.py"',
+      'env --split-string="python3 app.py"',
+      "env -S uv run script.py",
       "FOO=1 BAR=baz python3 run.py",
       "cd app && python3 main.py",
       "mkdir -p out; python3 build.py",
@@ -139,6 +143,7 @@ describe("activity-ring-classifier", () => {
       "pnpm test && git status",
       "cargo test --workspace",
       "uv run bash -c 'ls -la'",
+      'env -S "echo python3"',
       "conda run -n dev ls",
       "# python3 comment only",
     ])("keeps shell classification for: %s", (command) => {
@@ -352,6 +357,141 @@ describe("activity-ring-classifier", () => {
           liveEvents: [],
           snapshotKind: "python",
         }),
+      ).toBe("python");
+    });
+
+    it("extracts commands from code/Command content blocks and ignores JSON output blocks", () => {
+      const codeCommandEvent: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "1",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-code-cmd",
+          kind: "command",
+          title: "run_command",
+          content: [
+            {
+              format: "code",
+              label: "Command",
+              content: "python3 analyze.py",
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([codeCommandEvent]),
+      ).toBe("python");
+
+      const unlabeledCodeEvent: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "2",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-code-unlabeled",
+          kind: "command",
+          title: "run_command",
+          content: [
+            {
+              format: "code",
+              content: "uv run forecast.py",
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([unlabeledCodeEvent]),
+      ).toBe("python");
+
+      const inputCodeEvent: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "3",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-code-input",
+          kind: "command",
+          title: "Bash",
+          content: [
+            {
+              format: "code",
+              label: "Input",
+              content: "pytest -q",
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([inputCodeEvent]),
+      ).toBe("python");
+
+      const textCommandLabelEvent: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "4",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-text-command",
+          kind: "command",
+          title: "Bash",
+          content: [
+            {
+              format: "text",
+              label: "Command",
+              content: "python3 worker.py",
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([textCommandLabelEvent]),
+      ).toBe("python");
+
+      const jsonOutputIgnoredEvent: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "5",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-json-output",
+          kind: "command",
+          title: "Bash",
+          content: [
+            {
+              format: "json",
+              label: "Output",
+              content: JSON.stringify({ command: "python3 should_ignore.py" }),
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([jsonOutputIgnoredEvent]),
+      ).toBe("shell");
+
+      const jsonOutputBeforeCodeCommand: TeamHubRuntimePresentationEventRecord =
+        {
+          event_ordinal: "6",
+          segment_id: "seg-1",
+          event: {
+            type: "activity.started",
+            activity_id: "act-mixed-blocks",
+            kind: "command",
+            title: "Bash",
+            content: [
+              {
+                format: "json",
+                label: "Result",
+                content: JSON.stringify({ command: "echo hi" }),
+              },
+              {
+                format: "code",
+                label: "Command",
+                content: "python3 real_cmd.py",
+              },
+            ],
+          },
+        };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([
+          jsonOutputBeforeCodeCommand,
+        ]),
       ).toBe("python");
     });
   });
