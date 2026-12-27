@@ -407,6 +407,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.artifactFilesDownload, request),
     revealInFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFilesReveal, request),
+    saveExportedFile: (request) =>
+      ipcRenderer.invoke(IPC.artifactFilesSaveExport, request),
+    exportHtmlToPdf: (request) =>
+      ipcRenderer.invoke(IPC.artifactFilesExportPdf, request),
+    revealExportedFile: (savedPath) =>
+      ipcRenderer.invoke(IPC.artifactFilesRevealExport, savedPath),
   },
   agentPackages: {
     savePackage: (request) => ipcRenderer.invoke(IPC.agentPackageSave, request),
