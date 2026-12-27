@@ -12,7 +12,9 @@ import {
   type DesktopQuickNoteShortcutState,
 } from "../shared/api.js";
 import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
+import { DEFAULT_GLOBAL_DICTATION_ACCELERATOR } from "../shared/global-dictation-api.js";
 export { isValidReasoningEffortPreference };
+import { validateGlobalDictationShortcut } from "./global-dictation-lingerx/shortcut-policy.js";
 import { headlessDisplay } from "./headless.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { QuickNoteModule } from "./quick-note.js";
@@ -39,6 +41,11 @@ export const WORLD_RADIO_TOGGLE_ACCELERATOR =
 
 /** Default global accelerator for starting/toggling Point & Chat. */
 export const POINT_CHAT_ACCELERATOR = DEFAULT_POINT_CHAT_ACCELERATOR;
+
+/** Default global accelerator for system-wide offline Global Dictation
+ * (disabled by default until explicitly turned on in Settings). */
+export const GLOBAL_DICTATION_ACCELERATOR =
+  DEFAULT_GLOBAL_DICTATION_ACCELERATOR;
 
 const MODIFIER_TOKENS = new Set([
   "command",
@@ -101,13 +108,18 @@ interface PointChatShortcutTarget extends Module {
   setShortcutRegistrationStatus(registered: boolean, error?: string): void;
 }
 
+interface GlobalDictationShortcutTarget extends Module {
+  handleShortcutTriggered(): Promise<unknown> | void;
+  setShortcutRegistrationStatus(registered: boolean, conflict: boolean): void;
+}
+
 // Registers the Desktop's configurable global shortcuts: Quick Panel (unified
 // Ask / Dispatch / Note), direct Quick Note capture, and conditional World Radio
 // controls (registered strictly while Labs World Radio is enabled).
 export class GlobalShortcutModule implements Module {
   readonly name = "GlobalShortcut";
   readonly dependsOn = ["QuickNote"];
-  readonly startAfter = ["WorldRadio", "PointChat"];
+  readonly startAfter = ["WorldRadio", "PointChat", "GlobalDictation"];
   #ctx: ModuleContext | undefined;
   readonly #quickNote: ShortcutSlot = {
     enabled: true,
@@ -144,6 +156,14 @@ export class GlobalShortcutModule implements Module {
     registeredAccelerator: undefined,
     conflict: false,
   };
+  readonly #globalDictation: ShortcutSlot = {
+    enabled: false,
+    accelerator: GLOBAL_DICTATION_ACCELERATOR,
+    defaultAccelerator: GLOBAL_DICTATION_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  #globalDictationShortcutRejected = false;
   #worldRadioLabEnabled = false;
   #worldRadioCustomized = false;
   #quickAskReasoningEffort = DEFAULT_QUICK_ASK_REASONING_EFFORT;
@@ -199,6 +219,7 @@ export class GlobalShortcutModule implements Module {
         : DEFAULT_QUICK_ASK_REASONING_EFFORT;
 
     this.#syncPointChatSlotFromConfig();
+    this.#syncGlobalDictationSlotFromConfig();
 
     this.#worldRadioLabEnabled = this.#readWorldRadioLabEnabled();
     this.#unsubscribe.push(
@@ -235,6 +256,15 @@ export class GlobalShortcutModule implements Module {
 
   syncPointChatShortcut(): void {
     this.#syncPointChatSlotFromConfig();
+    this.#applyRegistrations();
+  }
+
+  globalDictationShortcutState(): DesktopGlobalShortcutBindingState {
+    return this.#slotState(this.#globalDictation);
+  }
+
+  syncGlobalDictationShortcut(): void {
+    this.#syncGlobalDictationSlotFromConfig();
     this.#applyRegistrations();
   }
 
@@ -396,6 +426,15 @@ export class GlobalShortcutModule implements Module {
     }
   }
 
+  #optionalGlobalDictation(): GlobalDictationShortcutTarget | undefined {
+    if (!this.#ctx) return undefined;
+    try {
+      return this.#ctx.get<GlobalDictationShortcutTarget>("GlobalDictation");
+    } catch {
+      return undefined;
+    }
+  }
+
   #syncPointChatSlotFromConfig(): void {
     const saved = this.#ctx?.config.get().pointChat;
     this.#pointChat.enabled = saved?.enabled ?? true;
@@ -406,7 +445,27 @@ export class GlobalShortcutModule implements Module {
         : POINT_CHAT_ACCELERATOR;
   }
 
+  #syncGlobalDictationSlotFromConfig(): void {
+    const saved = this.#ctx?.config.get().globalDictation;
+    this.#globalDictation.enabled = saved?.enabled === true;
+    this.#globalDictationShortcutRejected = false;
+    const candidate = saved?.shortcut;
+    if (candidate === undefined) {
+      this.#globalDictation.accelerator = GLOBAL_DICTATION_ACCELERATOR;
+      return;
+    }
+    const validated = validateGlobalDictationShortcut(candidate);
+    if (validated.ok) {
+      this.#globalDictation.accelerator = validated.accelerator;
+    } else {
+      // Fail-closed: never register a reserved or invalid shortcut from config.
+      this.#globalDictation.accelerator = GLOBAL_DICTATION_ACCELERATOR;
+      this.#globalDictationShortcutRejected = this.#globalDictation.enabled;
+    }
+  }
+
   #unregisterAll(): void {
+    this.#unregisterSlot(this.#globalDictation);
     this.#unregisterSlot(this.#pointChat);
     this.#unregisterSlot(this.#worldRadioToggle);
     this.#unregisterSlot(this.#worldRadioNext);
@@ -417,8 +476,10 @@ export class GlobalShortcutModule implements Module {
   #applyRegistrations(): void {
     this.#unregisterAll();
     const pointChat = this.#optionalPointChat();
+    const globalDictation = this.#optionalGlobalDictation();
     if (this.#moduleSuspended) {
       pointChat?.setShortcutRegistrationStatus(false);
+      globalDictation?.setShortcutRegistrationStatus(false, false);
       return;
     }
     this.#quickNote.conflict = false;
@@ -426,8 +487,10 @@ export class GlobalShortcutModule implements Module {
     this.#worldRadioNext.conflict = false;
     this.#worldRadioToggle.conflict = false;
     this.#pointChat.conflict = false;
+    this.#globalDictation.conflict = false;
     if (headlessDisplay() || !this.#ctx) {
       pointChat?.setShortcutRegistrationStatus(false);
+      globalDictation?.setShortcutRegistrationStatus(false, false);
       return;
     }
 
@@ -475,6 +538,24 @@ export class GlobalShortcutModule implements Module {
           : undefined,
       );
     }
+
+    if (this.#globalDictation.enabled) {
+      if (this.#globalDictationShortcutRejected) {
+        this.#globalDictation.conflict = true;
+        this.#ctx.log.warn("global_shortcut.unavailable", {
+          accelerator: this.#globalDictation.accelerator,
+          reason: "reserved_shortcut",
+        });
+      } else {
+        claimSlot(this.#globalDictation, () => {
+          void globalDictation?.handleShortcutTriggered();
+        });
+      }
+    }
+    globalDictation?.setShortcutRegistrationStatus(
+      this.#globalDictation.registeredAccelerator !== undefined,
+      this.#globalDictation.conflict,
+    );
 
     // Zero global key grabs when Labs World Radio is OFF.
     if (!this.#worldRadioLabEnabled) return;

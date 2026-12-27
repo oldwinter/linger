@@ -2788,6 +2788,30 @@ operations:
     exemption_reason: human_device_pairing
     notes: Human Local Computer enrollment, browser pairing, grant revocation, or removal.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps
+    operation_id: getLocalComputerCuaBlockedApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner Computer Use blocked-apps privacy boundary must never be exposed to Agent API or CLI."
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps
+    operation_id: setLocalComputerCuaBlockedApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner Computer Use blocked-apps privacy boundary must never be modified via Agent API or CLI."
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running
+    operation_id: listLocalComputerCuaRunningApps
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human Settings picker for local running apps used to configure assistant privacy exclusions must never be exposed to Agent API or CLI."
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
     operation_id: getLocalComputerLocalGateway
     domain: models

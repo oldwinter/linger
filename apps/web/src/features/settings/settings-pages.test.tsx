@@ -783,6 +783,7 @@ describe("Browser preferences", () => {
       "Pinned command palette actions",
       "Sidebar view mode and visible sections",
       "Remembered thinking depth per Agent and model",
+      "Last-viewed artifact versions",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),

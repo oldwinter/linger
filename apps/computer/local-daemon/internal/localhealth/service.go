@@ -755,7 +755,7 @@ func matchingFindingsForDismiss(rep Report, req DismissRequest) []Finding {
 }
 
 func extractTargetIDFromKnob(knobKey string) string {
-	for _, pref := range []string{KnobMaxConcurrencyPrefix, KnobPiCompactionPrefix, KnobOMLXA8PrefillPrefix} {
+	for _, pref := range []string{KnobMaxConcurrencyPrefix, KnobPiCompactionPrefix, KnobOMLXA8PrefillPrefix, KnobOMLXKVCacheCompressionPrefix} {
 		if after, ok := strings.CutPrefix(knobKey, pref); ok {
 			return after
 		}

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import dev.oldwinter.lingerx.core.WorldRadioUrlGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +21,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
@@ -167,6 +170,7 @@ class OnDeviceModelStorage(
     private val modelsRootDir: File,
     private val availableStorageProvider: () -> Long = { defaultAvailableStorageBytes(modelsRootDir) },
     private val enforceTwoGiBHeadroom: Boolean = true,
+    private val allowLoopbackHttpForTest: Boolean = false,
 ) {
     private val importedDir: File = File(modelsRootDir, "imported")
     private val bundlesDir: File = File(modelsRootDir, "bundles")
@@ -796,9 +800,10 @@ class OnDeviceModelStorage(
         tracker: SteadyDownloadTracker,
         onProgress: (ModelDownloadProgress) -> Unit,
     ): String {
-        require(urlStr.startsWith("https://") || urlStr.startsWith("http://127.0.0.1")) {
-            "Model download URL must use HTTPS"
-        }
+        val validatedStartUri = validateDownloadUrl(
+            rawUrl = urlStr,
+            allowLoopbackHttpForTest = allowLoopbackHttpForTest,
+        )
         if (!isValidSha256Hex(artifact.sha256)) {
             throw IOException(
                 "Missing or invalid expected SHA-256 checksum for ${artifact.fileName}; refusing unverified remote download.",
@@ -832,7 +837,7 @@ class OnDeviceModelStorage(
 
         var conn: HttpURLConnection? = null
         try {
-            conn = openFollowingRedirects(urlStr, existingBytes, ifRangeToken)
+            conn = openFollowingRedirects(validatedStartUri.toASCIIString(), existingBytes, ifRangeToken)
             val code = conn.responseCode
             val responseEtag = conn.getHeaderField("ETag")?.trim().orEmpty()
             val responseLastMod = conn.getHeaderField("Last-Modified")?.trim().orEmpty()
@@ -1354,36 +1359,62 @@ class OnDeviceModelStorage(
         rangeOffset: Long,
         ifRangeToken: String?,
     ): HttpURLConnection {
-        var current = startUrl
-        repeat(MAX_REDIRECTS) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "LingerX-Android-OnDevice/2.0")
-                setRequestProperty("Accept", "application/octet-stream, */*")
-                if (rangeOffset > 0L) {
-                    setRequestProperty("Range", "bytes=$rangeOffset-")
-                    if (!ifRangeToken.isNullOrBlank()) {
-                        setRequestProperty("If-Range", ifRangeToken)
+        var currentUri = validateDownloadUrl(startUrl, allowLoopbackHttpForTest = allowLoopbackHttpForTest)
+        var hopAllowLoopbackHttp = allowLoopbackHttpForTest &&
+            !currentUri.scheme.equals("https", ignoreCase = true)
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            if (currentUri.scheme.equals("https", ignoreCase = true)) {
+                hopAllowLoopbackHttp = false
+            }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(currentUri.toASCIIString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "LingerX-Android-OnDevice/2.0")
+                    setRequestProperty("Accept", "application/octet-stream, */*")
+                    if (rangeOffset > 0L) {
+                        setRequestProperty("Range", "bytes=$rangeOffset-")
+                        if (!ifRangeToken.isNullOrBlank()) {
+                            setRequestProperty("If-Range", ifRangeToken)
+                        }
                     }
                 }
-            }
-            val code = conn.responseCode
-            if (code in setOf(301, 302, 303, 307, 308)) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IOException("Redirect response missing Location header")
+                val code = conn.responseCode
+                if (code in setOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    conn.disconnect()
+                    conn = null
+                    if (hop >= MAX_REDIRECTS) {
+                        throw IOException("Too many redirects while downloading model")
+                    }
+                    if (location.isNullOrBlank()) {
+                        throw IOException("Redirect response missing Location header")
+                    }
+                    val resolvedUri = try {
+                        resolveRedirectUri(currentUri, location)
+                    } catch (err: IllegalArgumentException) {
+                        throw IOException("Refusing insecure redirect with invalid Location header", err)
+                    }
+                    currentUri = try {
+                        validateDownloadUrl(
+                            rawUrl = resolvedUri.toASCIIString(),
+                            allowLoopbackHttpForTest = hopAllowLoopbackHttp,
+                        )
+                    } catch (err: IOException) {
+                        throw IOException(
+                            "Refusing insecure redirect to ${resolvedUri.toASCIIString()}: ${err.message}",
+                            err,
+                        )
+                    }
+                } else {
+                    return conn
                 }
-                val resolved = URL(URL(current), location).toString()
-                if (!resolved.startsWith("https://") && !resolved.startsWith("http://127.0.0.1")) {
-                    throw IOException("Refusing insecure redirect to $resolved")
-                }
-                current = resolved
-            } else {
-                return conn
+            } catch (err: Throwable) {
+                conn?.disconnect()
+                throw err
             }
         }
         throw IOException("Too many redirects while downloading model")
@@ -1400,6 +1431,111 @@ class OnDeviceModelStorage(
         private const val RECOMMENDED_FAST_UFS_MB_PER_SEC = 1500.0
         private val SUPPORTED_IMPORT_EXTENSIONS = setOf("litertlm", "task", "gguf")
         private val SHARD_SUFFIX_REGEX = Regex("-(\\d{5})-of-(\\d{5})\\.gguf$", RegexOption.IGNORE_CASE)
+
+        /**
+         * Resolves a redirect `Location` reference against [base] per RFC 3986 §5.2.2.
+         *
+         * Java's [URI.resolve] drops the last path segment when resolving query-only references
+         * (e.g. `https://cdn.example.com/models/model.gguf` + `?download=1` becomes
+         * `https://cdn.example.com/models/?download=1`), so `?query` and `#fragment` relative
+         * references preserve [base]'s scheme, raw authority, and raw path explicitly.
+         */
+        internal fun resolveRedirectUri(base: URI, location: String): URI {
+            val trimmed = location.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Redirect Location header is empty")
+            }
+            if (trimmed.startsWith("?") || trimmed.startsWith("#")) {
+                val scheme = base.scheme
+                    ?: throw IllegalArgumentException("Base redirect URI is missing scheme")
+                val rawAuthority = base.rawAuthority
+                    ?: throw IllegalArgumentException("Base redirect URI is missing authority")
+                val rawPath = base.rawPath.orEmpty()
+                val assembled = if (trimmed.startsWith("?")) {
+                    "$scheme://$rawAuthority$rawPath$trimmed"
+                } else {
+                    val querySuffix = base.rawQuery?.let { "?$it" }.orEmpty()
+                    "$scheme://$rawAuthority$rawPath$querySuffix$trimmed"
+                }
+                return try {
+                    URI(assembled)
+                } catch (err: URISyntaxException) {
+                    throw IllegalArgumentException("Malformed relative redirect URI", err)
+                }
+            }
+            return base.resolve(trimmed)
+        }
+
+        /**
+         * Strictly validates a model download URL using both [URI] and [URL] parsing plus
+         * offline syntactic host/IP validation (zero DNS lookups):
+         * - Rejects malformed URLs, control/backslash characters, missing hosts, invalid ports,
+         *   percent-encoded authorities, and any embedded `userInfo` credentials (including `@`
+         *   authority confusion tricks).
+         * - Allows `https` ONLY for public hosts (rejecting private/loopback/CGNAT/link-local/
+         *   metadata/multicast/reserved numeric IPv4 literals, non-canonical numeric IPv4 forms,
+         *   ULA/link-local/unspecified/loopback/IPv4-mapped/IPv4-compatible/NAT64 IPv6 literals,
+         *   and local/internal/metadata hostnames).
+         * - Allows plaintext `http` ONLY when [allowLoopbackHttpForTest] is true AND `host == "127.0.0.1"`.
+         */
+        internal fun validateDownloadUrl(
+            rawUrl: String,
+            allowLoopbackHttpForTest: Boolean = false,
+        ): URI {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) {
+                throw IOException("Model download URL is empty")
+            }
+            for (ch in trimmed) {
+                if (ch.code <= 0x20 || ch.code == 0x7f || ch == '\\') {
+                    throw IOException("Model download URL contains invalid characters")
+                }
+            }
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+                ?: throw IOException("Malformed model download URL")
+            val rawAuthority = uri.rawAuthority.orEmpty()
+            if (uri.userInfo != null || uri.rawUserInfo != null || rawAuthority.contains('@')) {
+                throw IOException("Model download URL must not contain userInfo credentials")
+            }
+            if (rawAuthority.contains('%')) {
+                throw IOException("Model download URL authority must not contain percent-encoding or zone IDs")
+            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            if (host.isEmpty()) {
+                throw IOException("Model download URL is missing a valid host")
+            }
+            if (uri.port != -1 && uri.port !in 1..65535) {
+                throw IOException("Model download URL has an invalid port")
+            }
+            val parsedUrl = runCatching { URL(uri.toASCIIString()) }.getOrNull()
+                ?: throw IOException("Malformed model download URL")
+            if (parsedUrl.userInfo != null ||
+                !parsedUrl.protocol.equals(scheme, ignoreCase = true) ||
+                !parsedUrl.host.equals(host, ignoreCase = true)
+            ) {
+                throw IOException("Model download URL failed strict URI/URL consistency check")
+            }
+            when (scheme) {
+                "https" -> {
+                    val trimmedHost = host.trimEnd('.')
+                    if (trimmedHost == "invalid" ||
+                        trimmedHost.endsWith(".invalid") ||
+                        !WorldRadioUrlGuard.isPublicHostSyntax(host)
+                    ) {
+                        throw IOException("Model download URL must target a public host")
+                    }
+                    return uri
+                }
+                "http" -> {
+                    if (allowLoopbackHttpForTest && host == "127.0.0.1") {
+                        return uri
+                    }
+                    throw IOException("Model download URL must use HTTPS")
+                }
+                else -> throw IOException("Unsupported model download URL scheme: $scheme")
+            }
+        }
 
         fun isActiveNetworkMetered(context: Context): Boolean = runCatching {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

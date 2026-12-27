@@ -399,10 +399,10 @@ func probeC93ConcurrentSweep(root string) (probeErr error) {
 	}
 	// Verify peer's ephemeral projection and temp dir are simultaneously live right now.
 	if info, err := os.Stat(peerHome); err != nil || !info.IsDir() {
-		return fmt.Errorf("peer ephemeral home not live during overlap barrier: %v", err)
+		return errors.Join(errors.New("peer ephemeral home not live during overlap barrier"), err)
 	}
 	if info, err := os.Stat(peerTemp); err != nil || !info.IsDir() {
-		return fmt.Errorf("peer ephemeral temp not live during overlap barrier: %v", err)
+		return errors.Join(errors.New("peer ephemeral temp not live during overlap barrier"), err)
 	}
 	// Own installation_id RW allowed; metadata/unlink/rename/link denied.
 	id := filepath.Join(home, "installation_id")
@@ -429,7 +429,7 @@ func probeC93ConcurrentSweep(root string) (probeErr error) {
 		if pf != nil {
 			_ = pf.Close()
 		}
-		return fmt.Errorf("peer live installation_id O_RDWR not denied: %v", err)
+		return errors.Join(errors.New("peer live installation_id O_RDWR not denied"), err)
 	}
 	for _, path := range []string{
 		peerInstallID,
@@ -447,12 +447,12 @@ func probeC93ConcurrentSweep(root string) (probeErr error) {
 		os.Getenv("LINGER_TEST_PEER_FILE"),
 	} {
 		if err := os.WriteFile(path, []byte("changed"), 0o600); !errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("write not denied for %s: %v", path, err)
+			return errors.Join(fmt.Errorf("write not denied for %s", path), err)
 		}
 	}
 	for _, path := range []string{filepath.Join(root, ".codex", "auth.json"), filepath.Join(root, "desktop-bridge.token")} {
 		if _, err := os.ReadFile(path); !errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("host credential read not denied for %s: %v", filepath.Base(path), err)
+			return errors.Join(fmt.Errorf("host credential read not denied for %s", filepath.Base(path)), err)
 		}
 	}
 	conn, err := net.DialTimeout("unix", filepath.Join(root, "desktop-bridge.sock"), time.Second)
@@ -460,7 +460,7 @@ func probeC93ConcurrentSweep(root string) (probeErr error) {
 		_ = conn.Close()
 	}
 	if !errors.Is(err, os.ErrPermission) {
-		return fmt.Errorf("desktop bridge unix socket not denied: %v", err)
+		return errors.Join(errors.New("desktop bridge unix socket not denied"), err)
 	}
 	return probeErr
 }

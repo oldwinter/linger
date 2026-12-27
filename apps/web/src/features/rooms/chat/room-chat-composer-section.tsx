@@ -1532,7 +1532,9 @@ export function RoomChatComposerSection({
         </div>
       ) : null}
       <RoomComposerDock
-        onRetry={() => void agentDirectory.refetch()}
+        onRetry={() =>
+          Promise.all([agentDirectory.refetch(), agentAvailability.refetch()])
+        }
         outboxError={delivery.outboxError}
         state={directPeerState}
       >

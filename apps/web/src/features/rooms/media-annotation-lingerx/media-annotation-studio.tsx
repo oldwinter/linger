@@ -173,7 +173,9 @@ export function MediaAnnotationStudio({
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
   const resolvedTenantId = useMemo(
-    () => tenantIdProp?.trim() || resolveTenantIdFromLocation(),
+    () =>
+      (typeof tenantIdProp === "string" ? tenantIdProp.trim() : "") ||
+      resolveTenantIdFromLocation(),
     [tenantIdProp],
   );
   const localModelsHref = useMemo(
@@ -391,6 +393,11 @@ export function MediaAnnotationStudio({
         }
         setOcrBusyBoxId(null);
 
+        if (!result || typeof result !== "object") {
+          setOcrBanner({ kind: "notice", text: t(m.ocrFailed) });
+          return;
+        }
+
         if (!result.ok) {
           if (result.reason === "aborted") {
             setOcrBanner(null);
@@ -418,7 +425,8 @@ export function MediaAnnotationStudio({
           return;
         }
 
-        const recognized = result.text.trim();
+        const recognized =
+          typeof result.text === "string" ? result.text.trim() : "";
         if (!recognized) {
           setOcrBanner({ kind: "notice", text: t(m.ocrEmptyNotice) });
           return;
@@ -455,9 +463,14 @@ export function MediaAnnotationStudio({
         const draft = { id: boxId, note: clipped };
         editingDraftRef.current = draft;
         setEditingDraft(draft);
+        const safeLatencyMs =
+          typeof result.latencyMs === "number" &&
+          Number.isFinite(result.latencyMs)
+            ? Math.max(0, Math.round(result.latencyMs))
+            : 0;
         setOcrBanner({
           kind: "done",
-          text: t(m.ocrDoneSummary, { ms: result.latencyMs }),
+          text: t(m.ocrDoneSummary, { ms: safeLatencyMs }),
         });
       } catch {
         if (isStale()) return;

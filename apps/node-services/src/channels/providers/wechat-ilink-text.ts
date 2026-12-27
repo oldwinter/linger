@@ -10,7 +10,10 @@ import {
   ITEM_TYPE_FILE,
   ITEM_TYPE_TEXT,
   ITEM_TYPE_VOICE,
+  MAX_QUOTE_CACHE_ENTRIES,
+  MAX_QUOTE_CACHE_TEXT_CHARS,
   MESSAGE_TYPE_USER,
+  type WeChatPersistedQuoteEntry,
   type WeChatQuoteMemoryEntry,
   type WeChatQuoteReference,
   type WeixinMessage,
@@ -290,4 +293,83 @@ export function extractWeChatInboundText(
   }
   const combined = parts.join("\n").trim();
   return combined || undefined;
+}
+
+/** Bounded LRU cache mapping WeChat message IDs to Room IDs and text snippets. */
+export class WeChatQuoteCache {
+  readonly #entries = new Map<string, WeChatQuoteMemoryEntry>();
+
+  loadInitial(savedQuotes: unknown): void {
+    if (!Array.isArray(savedQuotes)) return;
+    for (const entry of savedQuotes) {
+      if (!entry || typeof entry !== "object") continue;
+      const id =
+        typeof (entry as { id?: unknown }).id === "string"
+          ? (entry as { id: string }).id
+          : undefined;
+      const text =
+        typeof (entry as { text?: unknown }).text === "string"
+          ? (entry as { text: string }).text
+          : undefined;
+      const messageId =
+        typeof (entry as { messageId?: unknown }).messageId === "string"
+          ? (entry as { messageId: string }).messageId
+          : undefined;
+      if (id && (messageId || text)) {
+        this.remember(id, text, messageId);
+      }
+    }
+  }
+
+  get(id: string): WeChatQuoteMemoryEntry | undefined {
+    return this.#entries.get(id);
+  }
+
+  remember(
+    id: string | undefined,
+    text: string | undefined,
+    messageId?: string,
+  ): boolean {
+    const cleanId = id?.trim();
+    if (!cleanId) return false;
+    const cleanText = text?.trim();
+    const cleanMessageId = messageId?.trim();
+    const existing = this.#entries.get(cleanId);
+    const nextText = cleanText
+      ? cleanText.length > MAX_QUOTE_CACHE_TEXT_CHARS
+        ? cleanText.slice(0, MAX_QUOTE_CACHE_TEXT_CHARS)
+        : cleanText
+      : existing?.text;
+    const nextMessageId = cleanMessageId || existing?.messageId;
+    if (!nextText && !nextMessageId) return false;
+
+    const idMappingChanged = Boolean(
+      nextMessageId && nextMessageId !== existing?.messageId,
+    );
+    this.#entries.delete(cleanId);
+    this.#entries.set(cleanId, {
+      ...(nextText ? { text: nextText } : {}),
+      ...(nextMessageId ? { messageId: nextMessageId } : {}),
+    });
+    while (this.#entries.size > MAX_QUOTE_CACHE_ENTRIES) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+    return idMappingChanged;
+  }
+
+  /**
+   * Persists only compact `{ id, messageId }` pairs into TeamHub adapter_state
+   * while keeping full text snippets in memory for partial-quote matching.
+   */
+  persistedSnapshot(): WeChatPersistedQuoteEntry[] {
+    const entries: WeChatPersistedQuoteEntry[] = [];
+    for (const [id, entry] of this.#entries) {
+      if (entry.messageId) {
+        entries.push({ id, messageId: entry.messageId });
+      }
+    }
+    return entries;
+  }
 }

@@ -208,12 +208,17 @@ func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs); err != nil {
 		return err
 	}
-	if len(sideChatIDs) > 0 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: tenantID, RoomIds: allRoomIDs,
-		}); err != nil {
-			return err
-		}
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		ParentRoomIds: allRoomIDs, TenantID: tenantID,
+	})
+	if threadErr != nil {
+		return threadErr
+	}
+	deliveryRoomIDs := append(append([]string(nil), allRoomIDs...), childThreadIDs...)
+	if lockErr := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: tenantID, RoomIds: deliveryRoomIDs,
+	}); lockErr != nil {
+		return lockErr
 	}
 	roomDocumentIDs, err := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
 	if err != nil {
@@ -351,12 +356,17 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		}
 	}
 
-	if len(sideChatIDs) > 0 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: authority.TenantID, RoomIds: allRoomIDs,
-		}); err != nil {
-			return roomMemberWrite{}, err
-		}
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		ParentRoomIds: allRoomIDs, TenantID: authority.TenantID,
+	})
+	if threadErr != nil {
+		return roomMemberWrite{}, threadErr
+	}
+	deliveryRoomIDs := append(append([]string(nil), allRoomIDs...), childThreadIDs...)
+	if lockErr := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: authority.TenantID, RoomIds: deliveryRoomIDs,
+	}); lockErr != nil {
+		return roomMemberWrite{}, lockErr
 	}
 
 	// Documents lock before the delivery Accounts that the write below takes.
@@ -364,13 +374,13 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 	if lockListErr != nil {
 		return roomMemberWrite{}, lockListErr
 	}
-	if err := document.Lock(ctx, tx, roomDocumentIDs); err != nil {
-		return roomMemberWrite{}, err
+	if docLockErr := document.Lock(ctx, tx, roomDocumentIDs); docLockErr != nil {
+		return roomMemberWrite{}, docLockErr
 	}
 
 	eventType := "room.member.added"
 	var membership store.RoomMember
-	if errors.Is(err, pgx.ErrNoRows) {
+	if isNewMembership {
 		membership, err = queries.CreateRoomMember(ctx, store.CreateRoomMemberParams{
 			RoomID: roomID, TenantID: authority.TenantID, ActorID: target.ID,
 			Role: string(role), AddedByActorID: caller.ID,

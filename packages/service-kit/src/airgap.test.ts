@@ -257,5 +257,18 @@ describe("@linger/service-kit/airgap & strict loopback parity", () => {
     );
     expect(sanitizeAirgapTarget("wss://discord.gg.evil.com/?v=10")).toBe("…");
     expect(sanitizeAirgapTarget("wss://a.b.discord.gg/?v=10")).toBe("…");
+    expect(
+      sanitizeAirgapTarget(
+        "https://ilinkai.weixin.qq.com/ilink/bot/getupdates",
+      ),
+    ).toBe("ilinkai.weixin.qq.com");
+    expect(
+      sanitizeAirgapTarget(
+        "https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=secret",
+      ),
+    ).toBe("novac2c.cdn.weixin.qq.com");
+    expect(
+      sanitizeAirgapTarget("https://evil.cdn.weixin.qq.com/c2c/download"),
+    ).toBe("\u2026");
   });
 });

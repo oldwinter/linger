@@ -30,6 +30,12 @@ func (r *pgZoneContextResolver) AuthorizeWikiRef(ctx context.Context, scope Scop
 	if r == nil || r.pool == nil {
 		return ZoneWikiRef{}, ErrUnavailable
 	}
+	tenantID := strings.TrimSpace(scope.TenantID)
+	accountID := strings.TrimSpace(scope.AccountID)
+	humanActorID := strings.TrimSpace(scope.HumanActorID)
+	if tenantID == "" || accountID == "" || humanActorID == "" {
+		return ZoneWikiRef{}, fmt.Errorf("%w: missing caller scope", ErrWikiRefNotFound)
+	}
 	switch input.Kind {
 	case ZoneWikiRefKindDocument:
 		docID := strings.TrimSpace(input.DocumentID)
@@ -44,6 +50,7 @@ FROM public.documents document
 JOIN public.actors caller
   ON caller.tenant_id = document.tenant_id
  AND caller.account_id = $1
+ AND caller.id = $4
  AND caller.kind = 'human'
 WHERE document.id = $2
   AND document.tenant_id = $3
@@ -63,7 +70,7 @@ WHERE document.id = $2
       AND binding.tenant_id = document.tenant_id
       AND binding.binding_kind = 'wiki_page'
       AND wiki.owner_actor_id <> caller.id
-  )`, scope.AccountID, docID, scope.TenantID).Scan(&resolvedID, &title)
+  )`, accountID, docID, tenantID, humanActorID).Scan(&resolvedID, &title)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRef{}, fmt.Errorf("%w: document %s", ErrWikiRefNotFound, docID)
 		}
@@ -93,6 +100,11 @@ SELECT page.page_key,
        doc.id,
        doc.title
 FROM public.personal_wikis wiki
+JOIN public.actors caller
+  ON caller.id = wiki.owner_actor_id
+ AND caller.tenant_id = wiki.tenant_id
+ AND caller.account_id = $1
+ AND caller.kind = 'human'
 JOIN public.document_wiki_pages page
   ON page.wiki_id = wiki.id
  AND page.tenant_id = wiki.tenant_id
@@ -100,11 +112,11 @@ JOIN public.documents doc
   ON doc.id = page.document_id
  AND doc.tenant_id = page.tenant_id
  AND doc.status = 'active'
-WHERE wiki.tenant_id = $1
-  AND wiki.owner_actor_id = $2
+WHERE wiki.tenant_id = $2
+  AND wiki.owner_actor_id = $3
   AND wiki.deleted_at IS NULL
-  AND page.page_key = lower(btrim($3))
-LIMIT 1`, scope.TenantID, scope.HumanActorID, pageKey).Scan(&resolvedKey, &docID, &title)
+  AND page.page_key = lower(btrim($4))
+LIMIT 1`, accountID, tenantID, humanActorID, pageKey).Scan(&resolvedKey, &docID, &title)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRef{}, fmt.Errorf("%w: wiki_page %s", ErrWikiRefNotFound, pageKey)
 		}
@@ -135,6 +147,12 @@ func (r *pgZoneContextResolver) LoadAuthorizedWikiRefContent(ctx context.Context
 	if r == nil || r.pool == nil {
 		return ZoneWikiRefContent{}, false, nil
 	}
+	tenantID := strings.TrimSpace(scope.TenantID)
+	accountID := strings.TrimSpace(scope.AccountID)
+	humanActorID := strings.TrimSpace(scope.HumanActorID)
+	if tenantID == "" || accountID == "" {
+		return ZoneWikiRefContent{}, false, nil
+	}
 	switch ref.Kind {
 	case ZoneWikiRefKindDocument:
 		var resolvedID, title, content string
@@ -146,6 +164,7 @@ FROM public.documents document
 JOIN public.actors caller
   ON caller.tenant_id = document.tenant_id
  AND caller.account_id = $1
+ AND ($4 = '' OR caller.id = $4)
  AND caller.kind = 'human'
 LEFT JOIN public.document_texts txt
   ON txt.document_id = document.id
@@ -168,7 +187,7 @@ WHERE document.id = $2
       AND binding.tenant_id = document.tenant_id
       AND binding.binding_kind = 'wiki_page'
       AND wiki.owner_actor_id <> caller.id
-  )`, scope.AccountID, ref.DocumentID, scope.TenantID).Scan(&resolvedID, &title, &content)
+  )`, accountID, ref.DocumentID, tenantID, humanActorID).Scan(&resolvedID, &title, &content)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRefContent{}, false, nil
 		}
@@ -198,6 +217,11 @@ SELECT page.page_key,
        doc.title,
        coalesce(nullif(txt.markdown, ''), coalesce(txt.search_text, ''))::text AS content
 FROM public.personal_wikis wiki
+JOIN public.actors caller
+  ON caller.id = wiki.owner_actor_id
+ AND caller.tenant_id = wiki.tenant_id
+ AND caller.account_id = $1
+ AND caller.kind = 'human'
 JOIN public.document_wiki_pages page
   ON page.wiki_id = wiki.id
  AND page.tenant_id = wiki.tenant_id
@@ -208,11 +232,11 @@ JOIN public.documents doc
 LEFT JOIN public.document_texts txt
   ON txt.document_id = doc.id
  AND txt.status = 'ready'
-WHERE wiki.tenant_id = $1
-  AND wiki.owner_actor_id = $2
+WHERE wiki.tenant_id = $2
+  AND ($3 = '' OR wiki.owner_actor_id = $3)
   AND wiki.deleted_at IS NULL
-  AND page.page_key = lower(btrim($3))
-LIMIT 1`, scope.TenantID, scope.HumanActorID, ref.WikiPageKey).Scan(&resolvedKey, &docID, &title, &content)
+  AND page.page_key = lower(btrim($4))
+LIMIT 1`, accountID, tenantID, humanActorID, ref.WikiPageKey).Scan(&resolvedKey, &docID, &title, &content)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRefContent{}, false, nil
 		}

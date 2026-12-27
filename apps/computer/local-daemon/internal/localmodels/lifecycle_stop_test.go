@@ -746,7 +746,7 @@ func TestAcquireOfflineLifecycleLockReleasesOnHardKill(t *testing.T) {
 	childCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	child := exec.CommandContext(childCtx, binary, "-test.run=^TestAcquireOfflineLifecycleLockChild$")
-	child.Env = append(os.Environ(), "LINGER_LOCALMODELS_LIFECYCLE_LOCK_CHILD="+stateDir)
+	child.Env = withFakeGoRaceSlice(append(os.Environ(), "LINGER_LOCALMODELS_LIFECYCLE_LOCK_CHILD="+stateDir))
 	stdin, err := child.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1063,7 +1063,7 @@ func TestStopAllKillsInFlightSidecarLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(binary, "-test.run=^TestStopAllInFlightLoadChild$")
-	cmd.Env = append(os.Environ(), "LINGER_LOCALMODELS_INFLIGHT_LOAD_CHILD=1")
+	cmd.Env = withFakeGoRaceSlice(append(os.Environ(), "LINGER_LOCALMODELS_INFLIGHT_LOAD_CHILD=1"))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

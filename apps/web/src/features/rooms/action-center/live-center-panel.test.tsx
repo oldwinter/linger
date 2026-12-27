@@ -19,7 +19,10 @@ import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { LiveCenterErrorBoundary } from "./live-center-boundary";
+import {
+  LIVE_CENTER_DESKTOP_HEADER_CLASS,
+  LiveCenterErrorBoundary,
+} from "./live-center-boundary";
 import { LiveCenterPanel } from "./live-center-panel";
 
 function LocationEcho() {
@@ -1347,5 +1350,124 @@ describe("LiveCenterPanel", () => {
     expect(screen.getByTestId("live-center-tab-schedule")).toBeVisible();
     // LivePanelsDock remains hidden unless tear-off-pinned-cards experimental flag is enabled.
     expect(screen.queryByTestId("live-center-live-panels-dock")).toBeNull();
+  });
+
+  it("preserves the desktop sidebar header safe-area slot when Handoff Brief is open and keeps overlay mode compact (#2437)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-26T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              onCollapse={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const panel = await screen.findByTestId("live-center-panel");
+    const headerBefore = panel.querySelector(
+      ".room-secondary-navigation-header",
+    );
+    expect(headerBefore).not.toBeNull();
+    expect(headerBefore?.className).toBe(LIVE_CENTER_DESKTOP_HEADER_CLASS);
+    expect(
+      headerBefore?.querySelector("[data-chat-list-toggle-slot]"),
+    ).toHaveAttribute("data-desktop-no-drag");
+
+    // Open Handoff Brief in desktop sidebar mode: the desktop safe-area header
+    // and its toggle slot MUST stay mounted directly before HandoffBriefPanel.
+    fireEvent.click(screen.getByTestId("live-center-handoff-button"));
+    const handoffPanel = await screen.findByTestId("handoff-brief-panel");
+    expect(handoffPanel).toBeVisible();
+
+    const headerDuringHandoff = panel.querySelector(
+      ".room-secondary-navigation-header",
+    );
+    expect(headerDuringHandoff).not.toBeNull();
+    expect(headerDuringHandoff?.className).toBe(
+      LIVE_CENTER_DESKTOP_HEADER_CLASS,
+    );
+    expect(
+      headerDuringHandoff?.querySelector("[data-chat-list-toggle-slot]"),
+    ).toHaveAttribute("data-desktop-no-drag");
+    expect(
+      headerDuringHandoff!.compareDocumentPosition(handoffPanel) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.queryByTestId("live-center-filter-button")).toBeNull();
+
+    // Closing Handoff Brief restores the Live Center toolbar in the header.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Close handoff brief" }),
+    );
+    expect(
+      await screen.findByTestId("live-center-filter-button"),
+    ).toBeVisible();
+
+    // Overlay mode (mobile / narrow sheet) stays compact without a desktop safe-area bar.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="overlay"
+              onClose={vi.fn()}
+              onCollapse={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("live-center-handoff-button"));
+    expect(await screen.findByTestId("handoff-brief-panel")).toBeVisible();
+    const overlayPanel = screen.getByTestId("live-center-panel");
+    expect(
+      overlayPanel.querySelector(".room-secondary-navigation-header"),
+    ).toBeNull();
+    expect(
+      overlayPanel.querySelector("[data-chat-list-toggle-slot]"),
+    ).toBeNull();
   });
 });
