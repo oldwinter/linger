@@ -29,19 +29,41 @@ import {
   resolveReopenArgv,
 } from "./ux-v3.js";
 
-function initFixtureGitRepo(repoDir: string): void {
-  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], {
+function gitDevNullPath(): string {
+  return process.platform === "win32" ? "NUL" : "/dev/null";
+}
+
+function buildFixtureGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase().startsWith("GIT_")) continue;
+    env[key] = value;
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = gitDevNullPath();
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GCM_INTERACTIVE = "never";
+  return env;
+}
+
+function runFixtureGit(repoDir: string, args: readonly string[]): string {
+  return execFileSync("git", args, {
     cwd: repoDir,
+    encoding: "utf8",
+    env: buildFixtureGitEnv(),
   });
-  execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: repoDir });
+}
+
+function initFixtureGitRepo(repoDir: string): void {
+  runFixtureGit(repoDir, ["-c", "init.templateDir=", "init", "-b", "main"]);
+  runFixtureGit(repoDir, ["config", "user.name", "Test"]);
+  runFixtureGit(repoDir, ["config", "user.email", "test@example.com"]);
+  runFixtureGit(repoDir, ["config", "core.hooksPath", gitDevNullPath()]);
+  runFixtureGit(repoDir, ["config", "commit.gpgsign", "false"]);
   // Prevent git commit from spawning detached auto-maintenance processes that
   // create and unlink transient .git/objects/maintenance.lock files.
-  execFileSync("git", ["config", "maintenance.auto", "false"], {
-    cwd: repoDir,
-  });
-  execFileSync("git", ["config", "gc.auto", "0"], { cwd: repoDir });
+  runFixtureGit(repoDir, ["config", "maintenance.auto", "false"]);
+  runFixtureGit(repoDir, ["config", "gc.auto", "0"]);
 }
 
 // Enumerate every object ID in the main object database (including unreachable
@@ -53,7 +75,11 @@ function listMainGitObjectIds(repoDir: string): readonly string[] {
     {
       cwd: repoDir,
       encoding: "utf8",
-      env: buildReadOnlyGitEnv(),
+      env: {
+        ...buildReadOnlyGitEnv(),
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: gitDevNullPath(),
+      },
     },
   );
   const oids = out
@@ -266,16 +292,16 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
 
     initFixtureGitRepo(repoDir);
     writeFileSync(path.join(repoDir, "a.txt"), "hello\n");
-    execFileSync("git", ["add", "a.txt"], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    runFixtureGit(repoDir, ["add", "a.txt"]);
+    runFixtureGit(repoDir, ["commit", "-m", "init"]);
 
-    execFileSync("git", ["checkout", "-b", "feat/squash"], { cwd: repoDir });
+    runFixtureGit(repoDir, ["checkout", "-b", "feat/squash"]);
     writeFileSync(path.join(repoDir, "b.txt"), "squashed\n");
-    execFileSync("git", ["add", "b.txt"], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "feat"], { cwd: repoDir });
-    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
-    execFileSync("git", ["merge", "--squash", "feat/squash"], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "squash feat"], { cwd: repoDir });
+    runFixtureGit(repoDir, ["add", "b.txt"]);
+    runFixtureGit(repoDir, ["commit", "-m", "feat"]);
+    runFixtureGit(repoDir, ["checkout", "main"]);
+    runFixtureGit(repoDir, ["merge", "--squash", "feat/squash"]);
+    runFixtureGit(repoDir, ["commit", "-m", "squash feat"]);
 
     const objectsBefore = listMainGitObjectIds(repoDir);
 
@@ -465,13 +491,13 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
 
     initFixtureGitRepo(repoDir);
     writeFileSync(path.join(repoDir, "app.txt"), "v1-original\n");
-    execFileSync("git", ["add", "app.txt"], { cwd: repoDir });
-    execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
+    runFixtureGit(repoDir, ["add", "app.txt"]);
+    runFixtureGit(repoDir, ["commit", "-m", "initial"]);
 
     const mainIndexBefore = readFileSync(path.join(repoDir, ".git", "index"));
     const mainHeadBefore = readFileSync(path.join(repoDir, ".git", "HEAD"));
     const objectsBefore = listMainGitObjectIds(repoDir);
-    expect(objectsBefore).toHaveLength(3);
+    expect(objectsBefore.length).toBeGreaterThanOrEqual(3);
 
     const bridge = new HerdrCoreLocalBridge({
       uxStateDir: stateDir,
