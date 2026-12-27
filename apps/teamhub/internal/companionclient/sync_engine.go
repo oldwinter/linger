@@ -76,6 +76,10 @@ func (s *Service) syncWithLockHeld(ctx context.Context, tenantID, accountID stri
 	if err != nil {
 		return SyncResult{}, err
 	}
+	if state.AirGapped {
+		s.recordBlocked(ctx, tenantID, accountID, "sync", "push", "")
+		return SyncResult{}, ErrAirGapped
+	}
 	if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
 		return SyncResult{}, ErrNotConfigured
 	}
@@ -166,6 +170,17 @@ func (s *Service) autoSyncWithLockHeld(ctx context.Context, tenantID, accountID 
 	state, err := s.loadOrInitState(ctx, tenantID, accountID)
 	if err != nil {
 		return SyncResult{}, false, err
+	}
+	if state.AirGapped {
+		s.recordBlocked(ctx, tenantID, accountID, "sync", "push", "")
+		return SyncResult{}, false, ErrAirGapped
+	}
+	// Re-check live SyncEnabled under the per-account sync lock because
+	// RunAutoSyncOnce lists eligible targets before acquiring syncLockFor; a
+	// concurrent UpdateConfig(SyncEnabled=false) must immediately suppress the
+	// pending auto-sync pass with zero outbound requests.
+	if !state.SyncEnabled {
+		return SyncResult{}, false, nil
 	}
 	if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
 		return SyncResult{}, false, ErrNotConfigured

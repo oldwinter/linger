@@ -1,4 +1,5 @@
 import type { CommandTarget } from "./command-definition.js";
+import { isValidConfirmationRequestId } from "./confirmation-contract.js";
 import { DRY_RUN_SUPPORTED_COMMANDS } from "./dry-run-contract.js";
 import {
   CliError,
@@ -287,8 +288,6 @@ export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 const SAFE_SUGGESTED_COMMAND_RE =
   /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u;
 
-const SAFE_CONFIRMATION_REQUEST_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/u;
-
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -304,10 +303,7 @@ function safeWaitApprovalSuggestedCommand(
       : typeof details.request_id === "string"
         ? details.request_id
         : undefined;
-  if (
-    candidate === undefined ||
-    !SAFE_CONFIRMATION_REQUEST_ID_RE.test(candidate)
-  ) {
+  if (!isValidConfirmationRequestId(candidate)) {
     return undefined;
   }
   return `teamhub wait approval ${candidate} --json`;

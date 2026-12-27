@@ -200,15 +200,15 @@ func hasSubstantiveTokenChar(s string) bool {
 }
 
 func stripAppSuffix(lower string) string {
-	s := strings.TrimSpace(strings.ToLower(lower))
+	s := trimWin32TrailingDotsAndSpace(strings.ToLower(trimCuaWrappingQuotesAndSpace(lower)))
 	for {
 		switch {
 		case strings.HasSuffix(s, ".exe"):
-			s = strings.TrimSuffix(s, ".exe")
+			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".exe"))
 		case strings.HasSuffix(s, ".app"):
-			s = strings.TrimSuffix(s, ".app")
+			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".app"))
 		case strings.HasSuffix(s, ".desktop"):
-			s = strings.TrimSuffix(s, ".desktop")
+			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".desktop"))
 		default:
 			return strings.TrimSpace(s)
 		}
@@ -251,6 +251,7 @@ func normalizeCuaBlockedPattern(matchKind, rawPattern string) (string, error) {
 			}
 		}
 	case CuaMatchKindAUMID:
+		normalized = strings.TrimSpace(trimWin32TrailingDotsAndSpace(normalized))
 		if containsWhitespace(normalized) || !hasSubstantiveTokenChar(normalized) {
 			return "", &CuaBlockedAppsError{
 				Code:    "INVALID_REQUEST",
@@ -258,6 +259,7 @@ func normalizeCuaBlockedPattern(matchKind, rawPattern string) (string, error) {
 			}
 		}
 	case CuaMatchKindProcessName:
+		normalized = strings.TrimSpace(trimWin32TrailingDotsAndSpace(normalized))
 		stem := stripAppSuffix(normalized)
 		if stem == "" || !hasSubstantiveTokenChar(stem) {
 			return "", &CuaBlockedAppsError{
@@ -734,7 +736,7 @@ func (s *CuaBlockedAppsStore) MatchDesktop(target *Desktop) (matched bool, label
 // MatchIdentity evaluates cross-OS application identity fields against system
 // baseline rules, fail-closed store state, and user-blocked rules.
 func (s *CuaBlockedAppsStore) MatchIdentity(id CuaAppIdentity) (matched bool, label string, failClosed bool, systemProtected bool) {
-	if IsProtectedMacApp(id.BundleID) {
+	if IsProtectedMacApp(trimCuaWrappingQuotesAndSpace(id.BundleID)) {
 		return true, firstNonEmpty(id.AppName, id.BundleID), false, true
 	}
 	if s == nil {
@@ -769,28 +771,42 @@ func cuaEntryMatchesIdentity(entry CuaBlockedAppEntry, id CuaAppIdentity) bool {
 	}
 	switch entry.MatchKind {
 	case CuaMatchKindBundleID:
-		return strings.EqualFold(strings.TrimSpace(id.BundleID), pattern)
+		return strings.EqualFold(trimCuaWrappingQuotesAndSpace(id.BundleID), pattern)
 	case CuaMatchKindAUMID:
-		return strings.EqualFold(strings.TrimSpace(id.AUMID), pattern) ||
-			strings.EqualFold(strings.TrimSpace(id.HostedAUMID), pattern)
+		normPat := normalizeAUMIDCandidate(pattern)
+		if normPat == "" {
+			return false
+		}
+		for _, cand := range []string{id.AUMID, id.HostedAUMID} {
+			if cNorm := normalizeAUMIDCandidate(cand); cNorm != "" && cNorm == normPat {
+				return true
+			}
+		}
+		return false
 	case CuaMatchKindWMClass:
 		return matchesLinuxClassToken(pattern, id.WMClass) ||
 			matchesLinuxClassToken(pattern, id.AppName) ||
 			matchesLinuxClassToken(pattern, id.ProcessName)
 	case CuaMatchKindProcessName:
-		patStem := stripAppSuffix(pattern)
+		patNorm := strings.TrimSpace(trimWin32TrailingDotsAndSpace(pattern))
+		patStem := stripAppSuffix(patNorm)
+		if patStem == "" {
+			return false
+		}
 		for _, cand := range []string{
 			id.ProcessName,
 			id.ExeBase,
 			id.HostedExeBase,
 			id.AppName,
 		} {
-			cTrim := strings.ToLower(strings.TrimSpace(cand))
-			if cTrim == "" {
-				continue
-			}
-			if cTrim == pattern || stripAppSuffix(cTrim) == patStem {
+			cTrim := strings.ToLower(strings.TrimSpace(trimWin32TrailingDotsAndSpace(trimCuaWrappingQuotesAndSpace(cand))))
+			if cTrim != "" && (cTrim == patNorm || stripAppSuffix(cTrim) == patStem) {
 				return true
+			}
+			if base := strings.ToLower(NormalizeWindowsAppPathBase(cand)); base != "" && base != cTrim {
+				if base == patNorm || stripAppSuffix(base) == patStem {
+					return true
+				}
 			}
 		}
 		if strings.TrimSpace(id.WMClass) != "" {

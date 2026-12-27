@@ -18,7 +18,7 @@ import (
 const (
 	defaultSSEWriteTimeout    = 10 * time.Second
 	sseShutdownFlushTimeout   = 500 * time.Millisecond
-	sseChunkTrailerFlushGrace = 100 * time.Millisecond
+	sseChunkTrailerFlushGrace = 250 * time.Millisecond
 )
 
 // sseWriter bounds every Server-Sent Events write and flush with a per-write
@@ -32,6 +32,7 @@ type sseWriter struct {
 	mu                sync.Mutex
 	failed            bool
 	wroteBody         bool
+	socketDeadlineSet bool
 	activeDeadline    time.Time
 	hasActiveDeadline bool
 	lastHardDeadline  time.Time
@@ -103,6 +104,30 @@ func (w *sseWriter) detach() {
 	if w.stopWatch != nil && !w.stopWatch() {
 		<-w.watchDone
 	}
+}
+
+// detachForError stops the shutdown deadline watcher and restores a bounded
+// write deadline when prepareWriteUntil already tightened the underlying socket
+// deadline, so pre-commit HTTP 503 responses flush cleanly over real sockets
+// even if wall clock crossed streamDeadline during pre-commit preparation.
+func (w *sseWriter) detachForError() {
+	if w == nil {
+		return
+	}
+	w.detach()
+	w.mu.Lock()
+	hadSocketDeadline := w.socketDeadlineSet
+	w.hasActiveDeadline = false
+	w.activeDeadline = time.Time{}
+	w.socketDeadlineSet = false
+	w.mu.Unlock()
+	if !hadSocketDeadline {
+		return
+	}
+	if w.c != nil && w.c.Request != nil && w.c.Request.Context().Err() != nil {
+		return
+	}
+	_ = w.controller.SetWriteDeadline(time.Now().Add(w.shutdownFlushTimeout()))
 }
 
 // Close detaches the shutdown deadline watcher and sets a bounded write
@@ -217,12 +242,21 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 			deadline = hardDeadline
 		}
 	}
-	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	err := w.controller.SetWriteDeadline(deadline)
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.failed = true
 		return false
 	}
+	if err == nil {
+		w.socketDeadlineSet = true
+	}
 	if w.c.Request.Context().Err() != nil || (w.streamsDone != nil && w.streamsDone.Err() != nil) {
 		w.failed = true
+		return false
+	}
+	if !hardDeadline.IsZero() && !hardDeadline.After(time.Now()) {
+		// Leave w.failed false when the hard deadline expired during
+		// SetWriteDeadline so Close() can still flush a clean chunked EOF.
 		return false
 	}
 	w.activeDeadline = deadline

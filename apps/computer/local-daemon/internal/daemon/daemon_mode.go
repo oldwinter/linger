@@ -117,17 +117,16 @@ func (d *Daemon) SetMode(ctx context.Context, rawMode string) (DaemonModeStatus,
 		d.modeMu.Unlock()
 		return d.ModeStatus(), nil
 	}
-	d.mode = target
-	connCancel := d.connCancel
-	runCtx := d.runCtx
-	d.modeMu.Unlock()
-
 	if target == DaemonModeGatewayOnly {
+		d.mode = DaemonModeGatewayOnly
+		connCancel := d.connCancel
+		d.modeMu.Unlock()
+
 		d.setGatewayState(GatewayStateGatewayOnly)
 		if connCancel != nil {
 			connCancel()
 		}
-		d.stopFullModeSubsystems(ctx)
+		d.suspendFullModeSubsystems(ctx)
 		if d.onModeChange != nil {
 			d.onModeChange(DaemonModeGatewayOnly)
 		}
@@ -136,10 +135,32 @@ func (d *Daemon) SetMode(ctx context.Context, rawMode string) (DaemonModeStatus,
 		return d.ModeStatus(), nil
 	}
 
-	// Returning to full mode: restore non-model subsystems idempotently, then
-	// wake Run() so the Runner Gateway WebSocket loop reconnects immediately.
+	runCtx := d.runCtx
+	explicitWR := d.explicitWorldRadio
+	explicitAV := d.explicitAtlasVideos
+	d.modeMu.Unlock()
+
+	// Returning to full mode: restore non-model subsystems before committing
+	// the mode transition so a gateway start failure rolls back cleanly and
+	// reports the real error and mode to the caller.
 	if runCtx != nil && runCtx.Err() == nil {
-		d.startFullModeSubsystems(runCtx)
+		if err := d.startFullModeSubsystemsLocked(runCtx, true); err != nil {
+			return d.ModeStatus(), err
+		}
+	} else {
+		var preErrs []error
+		if explicitWR != nil && explicitWR.Closed() {
+			preErrs = append(preErrs, errors.New("start world radio gateway: world radio gateway is closed"))
+		}
+		if explicitAV != nil && explicitAV.Closed() {
+			preErrs = append(preErrs, errors.New("start atlas videos gateway: atlas videos gateway is closed"))
+		}
+		if len(preErrs) > 0 {
+			return d.ModeStatus(), errors.Join(preErrs...)
+		}
+		d.modeMu.Lock()
+		d.mode = DaemonModeFull
+		d.modeMu.Unlock()
 	}
 	if d.onModeChange != nil {
 		d.onModeChange(DaemonModeFull)
@@ -160,24 +181,120 @@ func (d *Daemon) signalModeChanged() {
 }
 
 func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
+	_ = d.startFullModeSubsystemsLocked(runCtx, false)
+}
+
+func (d *Daemon) startFullModeSubsystemsLocked(runCtx context.Context, strict bool) error {
 	if d == nil || runCtx == nil || runCtx.Err() != nil {
-		return
+		if strict && runCtx != nil && runCtx.Err() != nil {
+			return runCtx.Err()
+		}
+		return nil
 	}
 	d.modeMu.Lock()
-	if d.mode == DaemonModeGatewayOnly {
+	if !strict && d.mode == DaemonModeGatewayOnly {
 		d.modeMu.Unlock()
-		return
-	}
-	if d.worldRadio == nil && d.explicitWorldRadio == nil && d.stateDirectory != "" {
-		d.worldRadio = resolveDefaultWorldRadio(d, nil, d.worldRadioAllowedOrigins)
+		return nil
 	}
 	wr := d.worldRadio
+	explicitWR := d.explicitWorldRadio != nil
 	wrAirGapped := d.worldRadioAirGapped
-	if d.atlasVideos == nil && d.explicitAtlasVideos == nil && d.stateDirectory != "" {
-		d.atlasVideos = resolveDefaultAtlasVideos(d, nil, d.worldRadioAllowedOrigins)
-	}
 	av := d.atlasVideos
+	explicitAV := d.explicitAtlasVideos != nil
 	avAirGapped := d.atlasVideosAirGapped
+	stateDir := d.stateDirectory
+	allowedOrigins := d.worldRadioAllowedOrigins
+	d.modeMu.Unlock()
+
+	createdWR := false
+	if wr == nil && !explicitWR && stateDir != "" {
+		wr = resolveDefaultWorldRadio(d, nil, allowedOrigins)
+		createdWR = wr != nil
+	}
+	createdAV := false
+	if av == nil && !explicitAV && stateDir != "" {
+		av = resolveDefaultAtlasVideos(d, nil, allowedOrigins)
+		createdAV = av != nil
+	}
+
+	var startErrs []error
+	wrStartedHere := false
+	if wr != nil {
+		if wrAirGapped {
+			wr.SetAirGapped(true)
+		}
+		if stateDir != "" || explicitWR {
+			wasRunning := wr.BaseURL() != ""
+			if err := wr.Start(); err != nil {
+				slog.Warn("world_radio.gateway_start_failed", "error", err)
+				startErrs = append(startErrs, fmt.Errorf("start world radio gateway: %w", err))
+			} else if !wasRunning {
+				wrStartedHere = true
+			}
+		}
+	}
+	avStartedHere := false
+	if av != nil {
+		if avAirGapped {
+			av.SetAirGapped(true)
+		}
+		if stateDir != "" || explicitAV {
+			wasRunning := av.BaseURL() != ""
+			if err := av.Start(); err != nil {
+				slog.Warn("atlas_videos.gateway_start_failed", "error", err)
+				startErrs = append(startErrs, fmt.Errorf("start atlas videos gateway: %w", err))
+			} else if !wasRunning {
+				avStartedHere = true
+			}
+		}
+	}
+
+	rollbackGateways := func() {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer rbCancel()
+		if wr != nil {
+			if createdWR {
+				_ = wr.Close(rbCtx)
+			} else if wrStartedHere {
+				_ = wr.Stop(rbCtx)
+			}
+		}
+		if av != nil {
+			if createdAV {
+				_ = av.Close(rbCtx)
+			} else if avStartedHere {
+				_ = av.Stop(rbCtx)
+			}
+		}
+	}
+
+	if strict && len(startErrs) > 0 {
+		rollbackGateways()
+		return errors.Join(startErrs...)
+	}
+
+	d.modeMu.Lock()
+	if strict && runCtx.Err() != nil {
+		d.modeMu.Unlock()
+		rollbackGateways()
+		return runCtx.Err()
+	}
+	if !strict && d.mode == DaemonModeGatewayOnly {
+		d.modeMu.Unlock()
+		rollbackGateways()
+		return nil
+	}
+	if createdWR {
+		d.worldRadio = wr
+	}
+	postWRAirGap := d.worldRadioAirGapped
+	if createdAV {
+		d.atlasVideos = av
+	}
+	postAVAirGap := d.atlasVideosAirGapped
+	if strict {
+		d.mode = DaemonModeFull
+	}
 	needMesh := d.localAiControl != nil && d.meshDone == nil
 	var meshCtx context.Context
 	var meshDone chan struct{}
@@ -191,25 +308,11 @@ func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
 	restoreAutomation := d.automationPrefEnabled
 	d.modeMu.Unlock()
 
-	if wr != nil {
-		if wrAirGapped {
-			wr.SetAirGapped(true)
-		}
-		if d.stateDirectory != "" {
-			if err := wr.Start(); err != nil {
-				slog.Warn("world_radio.gateway_start_failed", "error", err)
-			}
-		}
+	if createdWR && postWRAirGap != wrAirGapped {
+		wr.SetAirGapped(postWRAirGap)
 	}
-	if av != nil {
-		if avAirGapped {
-			av.SetAirGapped(true)
-		}
-		if d.stateDirectory != "" {
-			if err := av.Start(); err != nil {
-				slog.Warn("atlas_videos.gateway_start_failed", "error", err)
-			}
-		}
+	if createdAV && postAVAirGap != avAirGapped {
+		av.SetAirGapped(postAVAirGap)
 	}
 	if needMesh {
 		go func() {
@@ -223,9 +326,24 @@ func (d *Daemon) startFullModeSubsystems(runCtx context.Context) {
 			controller.SetComputerAutomationEnabled(true)
 		}
 	}
+	return nil
 }
 
+// stopFullModeSubsystems performs terminal full-mode teardown when Daemon.Run
+// exits, permanently closing both default and explicitly injected gateways.
 func (d *Daemon) stopFullModeSubsystems(ctx context.Context) {
+	d.teardownFullModeSubsystems(ctx, true)
+}
+
+// suspendFullModeSubsystems pauses full-mode subsystems for a reversible
+// transition into gateway_only mode: default daemon-owned gateways are closed
+// and cleared so they rebuild on return to full mode, while explicitly injected
+// gateways are reversibly stopped so they remain restartable across round-trips.
+func (d *Daemon) suspendFullModeSubsystems(ctx context.Context) {
+	d.teardownFullModeSubsystems(ctx, false)
+}
+
+func (d *Daemon) teardownFullModeSubsystems(ctx context.Context, finalClose bool) {
 	if d == nil {
 		return
 	}
@@ -236,11 +354,13 @@ func (d *Daemon) stopFullModeSubsystems(ctx context.Context) {
 	d.meshDone = nil
 
 	wr := d.worldRadio
-	if d.explicitWorldRadio == nil {
+	explicitWR := d.explicitWorldRadio != nil
+	if !explicitWR {
 		d.worldRadio = nil
 	}
 	av := d.atlasVideos
-	if d.explicitAtlasVideos == nil {
+	explicitAV := d.explicitAtlasVideos != nil
+	if !explicitAV {
 		d.atlasVideos = nil
 	}
 	d.modeMu.Unlock()
@@ -260,12 +380,20 @@ func (d *Daemon) stopFullModeSubsystems(ctx context.Context) {
 	}
 	if wr != nil {
 		closeCtx, closeCancel := context.WithTimeout(baseCtx, closeTimeout)
-		_ = wr.Close(closeCtx)
+		if finalClose || !explicitWR {
+			_ = wr.Close(closeCtx)
+		} else {
+			_ = wr.Stop(closeCtx)
+		}
 		closeCancel()
 	}
 	if av != nil {
 		closeCtx, closeCancel := context.WithTimeout(baseCtx, closeTimeout)
-		_ = av.Close(closeCtx)
+		if finalClose || !explicitAV {
+			_ = av.Close(closeCtx)
+		} else {
+			_ = av.Stop(closeCtx)
+		}
 		closeCancel()
 	}
 	// Suspend computer-use driver/Playwright without altering the user's saved

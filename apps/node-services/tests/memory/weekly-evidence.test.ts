@@ -15,6 +15,7 @@ import type { WeeklyCollection } from "../../src/memory/types.js";
 
 const readWiki = vi.fn();
 const model = vi.fn();
+const syncWeekly = vi.fn(async () => undefined);
 let hasCurrentWeekEvidence: typeof import("../../src/memory/sync-runners.js").hasCurrentWeekEvidence;
 let runWeeklyCli: typeof import("../../src/memory/sync-runners.js").runWeeklyCli;
 
@@ -23,6 +24,9 @@ beforeAll(async () => {
   vi.doMock("../../src/memory/teamhub-wiki.js", () => ({
     readPublishedWiki: readWiki,
     teamHubWikiAccess: () => ({}),
+  }));
+  vi.doMock("../../src/memory/user-memory-sync.js", () => ({
+    syncWeeklyMemory: syncWeekly,
   }));
   const actualCollector = await vi.importActual<
     typeof import("../../src/memory/collector.js")
@@ -52,6 +56,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   vi.doUnmock("../../src/memory/teamhub-wiki.js");
+  vi.doUnmock("../../src/memory/user-memory-sync.js");
   vi.doUnmock("../../src/memory/collector.js");
   vi.doUnmock("../../src/memory/llm.js");
   vi.resetModules();
@@ -60,6 +65,7 @@ let root: string;
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "weekly-evidence-"));
   model.mockClear();
+  syncWeekly.mockClear();
   readWiki.mockResolvedValue(undefined);
 });
 afterEach(async () => {
@@ -185,4 +191,124 @@ it("finds current-week evidence only in a rendered Daily with activity items", (
       ),
     ),
   ).toBe(false);
+});
+
+it("P2-5: quarantines and rebuilds Weekly collections with wrong weekEnd or out-of-window evidence during prompt and apply", async () => {
+  const validDaily = renderDailyReport(
+    {
+      title: "Tuesday",
+      description: "Shipped recovery.",
+      source_refs: ["room_a"],
+      daily_work: [],
+      resolved_items: ["Shipped recovery."],
+      unresolved_items: [],
+      tomorrow_focus: [],
+      changes_compared_to_yesterday: [],
+      pattern: [],
+    },
+    {
+      date: "2026-10-13",
+      memorySubjectKey: "agent_alice",
+      hasYesterdayBaseline: false,
+      catalog: [{ sourceRef: "room_a", resource: "teamhub://x", title: "A" }],
+      now: new Date("2026-10-13T10:00:00.000Z"),
+    },
+  );
+  await write("timeline/daily/2026-10-13.md", validDaily);
+
+  const weeklyDir = path.join(root, "updates/weekly/2026-10-12/agent_alice");
+  const collectionPath = path.join(weeklyDir, "collection.json");
+  await fs.mkdir(weeklyDir, { recursive: true });
+
+  // 1. Wrong weekEnd during `prompt` -> quarantined and rebuilt with exact weekEnd 2026-10-18.
+  await fs.writeFile(
+    collectionPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      weekStart: "2026-10-12",
+      weekEnd: "2026-10-25",
+      timeZone: "UTC",
+      generatedAt: "2026-10-18T00:00:00.000Z",
+      source: { memoryRoot: root },
+      memorySubjectKey: "agent_alice",
+      existingMemoryFiles: [
+        {
+          path: "agent_alice/timeline/daily/2026-10-13.md",
+          content: validDaily,
+        },
+      ],
+    }),
+    "utf8",
+  );
+  await runWeeklyCli([
+    "prompt",
+    "--week-start",
+    "2026-10-12",
+    "--memory-root",
+    root,
+  ]);
+  const rebuiltAfterPrompt = JSON.parse(
+    await fs.readFile(collectionPath, "utf8"),
+  ) as WeeklyCollection;
+  expect(rebuiltAfterPrompt.weekEnd).toBe("2026-10-18");
+  expect(
+    (await fs.readdir(weeklyDir)).filter((name) =>
+      name.startsWith("collection.json.corrupt."),
+    ),
+  ).toHaveLength(1);
+
+  // 2. Out-of-window Daily injected into cached collection.json during `apply` -> quarantined and rebuilt.
+  await fs.writeFile(
+    collectionPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      weekStart: "2026-10-12",
+      weekEnd: "2026-10-18",
+      timeZone: "UTC",
+      generatedAt: "2026-10-18T00:00:00.000Z",
+      source: { memoryRoot: root },
+      memorySubjectKey: "agent_alice",
+      existingMemoryFiles: [
+        {
+          path: "agent_alice/timeline/daily/2026-09-01.md",
+          content: "STALE_OUT_OF_WINDOW_DAILY",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  await fs.writeFile(
+    path.join(weeklyDir, "weekly.llm-output.json"),
+    JSON.stringify({
+      description: "Weekly recovery complete.",
+      source_refs: ["daily_2026-10-13"],
+      closed_works: ["Shipped recovery [[source:daily_2026-10-13]]."],
+      ongoing_works: [],
+      open_works: [],
+      big_change: [],
+      work_intensity: "Steady week.",
+      pattern: [],
+    }),
+    "utf8",
+  );
+  await expect(
+    runWeeklyCli([
+      "apply",
+      "--week-start",
+      "2026-10-12",
+      "--memory-root",
+      root,
+    ]),
+  ).resolves.toEqual({ processedSubjectCount: 1 });
+  expect(
+    (await fs.readdir(weeklyDir)).filter((name) =>
+      name.startsWith("collection.json.corrupt."),
+    ),
+  ).toHaveLength(2);
+  const appliedWeekly = await fs.readFile(
+    path.join(root, "agent_alice/memory/timeline/weekly/2026-10-12.md"),
+    "utf8",
+  );
+  expect(appliedWeekly).toContain("Shipped recovery");
+  expect(appliedWeekly).not.toContain("2026-09-01");
 });

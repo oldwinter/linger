@@ -14,20 +14,23 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import errno
 import hmac
 import io
 import json
 import math
 import os
 import platform
+import select
 import signal
+import socket
 import sys
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..catalog_onnx import (
     ONNX_MODEL_EMBEDDING_ID,
@@ -57,6 +60,26 @@ MAX_RERANK_DOCS = 64
 MAX_RERANK_TEXT_CHARS = 8_192
 MAX_EMBED_SEQ_TOKENS = 2_048
 MAX_RERANK_SEQ_TOKENS = 2_048
+DEFAULT_EMBED_MICRO_BATCH_SIZE = 4
+MIN_EMBED_MICRO_BATCH_SIZE = 1
+MAX_EMBED_MICRO_BATCH_SIZE = 32
+
+
+def _resolve_embed_micro_batch_size(override: Any = None) -> int:
+    """Resolve micro-batch size for ONNX embeddings, clamped to [1, 32] (default 4)."""
+    raw_val = override
+    if raw_val is None:
+        raw_val = os.environ.get("LINGER_ONNX_EMBED_MICRO_BATCH_SIZE", "")
+        if not str(raw_val).strip():
+            return DEFAULT_EMBED_MICRO_BATCH_SIZE
+    try:
+        parsed = int(str(raw_val).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_EMBED_MICRO_BATCH_SIZE
+    return max(MIN_EMBED_MICRO_BATCH_SIZE, min(MAX_EMBED_MICRO_BATCH_SIZE, parsed))
+
+
+EMBED_MICRO_BATCH_SIZE = _resolve_embed_micro_batch_size()
 
 DEFAULT_RERANK_INSTRUCTION = (
     "Given a web search query, retrieve relevant passages that answer the query"
@@ -84,6 +107,116 @@ class RequestValidationError(Exception):
         self.status = status
         self.code = code
         self.message = message
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when the HTTP peer closes the connection mid-inference."""
+
+
+def _should_abort_on_eof(headers: Any, request_version: str) -> bool:
+    """Return True only when the client participates in the full-duplex EOF-cancel contract.
+
+    Standard HTTP/1.1 clients may half-close their write side (SHUT_WR) after
+    sending a request while still waiting for the response; treating a plain
+    FIN/EOF as disconnect would drop their response. EOF-peek cancellation is
+    therefore enabled only when:
+    - the request explicitly sets ``X-Linger-Cancel-On-Close: 1`` (and disabled
+      when set to ``0``), or
+    - the caller is Go's standard ``Go-http-client/`` over HTTP/1.1 keep-alive
+      (without ``Connection: close``), which never sends SHUT_WR before reading
+      the response body.
+    """
+    opt = (headers.get("X-Linger-Cancel-On-Close") or "").strip().lower()
+    if opt in ("1", "true", "yes"):
+        return True
+    if opt in ("0", "false", "no"):
+        return False
+    user_agent = (headers.get("User-Agent") or "").strip()
+    if not user_agent.startswith("Go-http-client/"):
+        return False
+    if (request_version or "").upper() != "HTTP/1.1":
+        return False
+    conn_tokens = {
+        tok.strip().lower()
+        for tok in (headers.get("Connection") or "").split(",")
+        if tok.strip()
+    }
+    return "close" not in conn_tokens
+
+
+def _is_client_socket_disconnected(
+    sock: Any,
+    *,
+    allow_eof: bool = True,
+    lock: Optional[threading.Lock] = None,
+) -> bool:
+    """Return True if the HTTP peer closed or reset the TCP socket.
+
+    When ``allow_eof`` is False, a clean FIN/EOF (``recv == b""``) is ignored
+    so RFC 9110 half-closed (``SHUT_WR``) clients still receive their response,
+    while hard TCP resets still abort immediately. On platforms without
+    ``MSG_DONTWAIT`` (Windows), ``lock`` serializes timeout swap/restore across
+    threads sharing the socket so ``timeout=0.0`` is never leaked.
+    """
+    if sock is None:
+        return False
+    try:
+        if hasattr(sock, "fileno") and sock.fileno() < 0:
+            return True
+    except OSError:
+        return True
+    if hasattr(socket, "MSG_PEEK") and hasattr(socket, "MSG_DONTWAIT"):
+        try:
+            data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+
+    def _probe_with_timeout_swap() -> bool:
+        try:
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+        except (ValueError, OSError):
+            return True
+        if not rlist and not xlist:
+            return False
+        prev_timeout = None
+        got_prev = False
+        try:
+            prev_timeout = sock.gettimeout()
+            got_prev = True
+            sock.settimeout(0.0)
+            data = sock.recv(1, socket.MSG_PEEK)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, TimeoutError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+        finally:
+            if got_prev:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    if lock is not None:
+        with lock:
+            return _probe_with_timeout_swap()
+    return _probe_with_timeout_swap()
+
+
+def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
+    if cancel_check is not None and cancel_check():
+        raise ClientDisconnectedError("client disconnected during ONNX inference")
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -904,6 +1037,7 @@ class ONNXInferenceRuntime:
         *,
         dimensions: Optional[int] = None,
         requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         import numpy as np
 
@@ -925,10 +1059,11 @@ class ONNXInferenceRuntime:
                 )
             cleaned.append(item[:MAX_EMBED_TEXT_CHARS])
 
+        _check_cancelled(cancel_check)
         t0 = time.monotonic()
         bundle = self._ensure_embedding()
+        _check_cancelled(cancel_check)
         tokenizer = bundle["tokenizer"]
-        sess = bundle["sess"]
         config = bundle["config"]
         padding_side = bundle["padding_side"]
         pad_id = bundle["pad_id"]
@@ -945,62 +1080,72 @@ class ONNXInferenceRuntime:
                 )
             target_dim = dimensions
 
-        # Encode each text preserving tokenizer.json post-processor EOS for last-token pooling.
-        encoded_seqs: List[List[int]] = []
+        # Process in bounded micro-batches so vectorized ONNX execution stays fast
+        # while a client disconnect mid-batch still aborts remaining items promptly.
+        data: List[Dict[str, Any]] = []
         prompt_tokens = 0
-        for txt in cleaned:
-            ids = _encode_text_ids(tokenizer, txt, add_special_tokens=True)
-            if len(ids) > MAX_EMBED_SEQ_TOKENS:
-                ids = ids[: MAX_EMBED_SEQ_TOKENS - 1] + ([int(eos_id)] if eos_id is not None else [])
-            elif eos_id is not None and (not ids or ids[-1] != int(eos_id)):
-                ids.append(int(eos_id))
-            if not ids:
-                ids = [int(pad_id)]
-            encoded_seqs.append(ids)
-            prompt_tokens += len(ids)
+        chunk_size = _resolve_embed_micro_batch_size()
+        for start in range(0, len(cleaned), chunk_size):
+            _check_cancelled(cancel_check)
+            chunk_texts = cleaned[start : start + chunk_size]
+            encoded_seqs: List[List[int]] = []
+            for txt in chunk_texts:
+                _check_cancelled(cancel_check)
+                ids = _encode_text_ids(tokenizer, txt, add_special_tokens=True)
+                if len(ids) > MAX_EMBED_SEQ_TOKENS:
+                    ids = ids[: MAX_EMBED_SEQ_TOKENS - 1] + ([int(eos_id)] if eos_id is not None else [])
+                elif eos_id is not None and (not ids or ids[-1] != int(eos_id)):
+                    ids.append(int(eos_id))
+                if not ids:
+                    ids = [int(pad_id)]
+                encoded_seqs.append(ids)
+                prompt_tokens += len(ids)
 
-        max_len = max(len(seq) for seq in encoded_seqs)
-        batch_size = len(encoded_seqs)
-        input_ids = np.full((batch_size, max_len), pad_id, dtype=np.int64)
-        attention_mask = np.zeros((batch_size, max_len), dtype=np.int64)
-        for row_idx, seq in enumerate(encoded_seqs):
-            n = len(seq)
-            if padding_side == "left":
-                input_ids[row_idx, max_len - n :] = seq
-                attention_mask[row_idx, max_len - n :] = 1
+            _check_cancelled(cancel_check)
+            max_len = max(len(seq) for seq in encoded_seqs)
+            batch_size = len(encoded_seqs)
+            input_ids = np.full((batch_size, max_len), pad_id, dtype=np.int64)
+            attention_mask = np.zeros((batch_size, max_len), dtype=np.int64)
+            for row_idx, seq in enumerate(encoded_seqs):
+                n = len(seq)
+                if padding_side == "left":
+                    input_ids[row_idx, max_len - n :] = seq
+                    attention_mask[row_idx, max_len - n :] = 1
+                else:
+                    input_ids[row_idx, :n] = seq
+                    attention_mask[row_idx, :n] = 1
+
+            sess = bundle["sess"]
+            feed = _build_ort_feed(sess, input_ids, attention_mask, config)
+            output_name = sess.get_outputs()[0].name
+            outputs = self._run_with_cpu_fallback(bundle, [output_name], feed)
+            hidden = np.asarray(outputs[0], dtype=np.float32)
+
+            if hidden.ndim == 3:
+                if padding_side == "left":
+                    pooled = hidden[:, -1, :]
+                else:
+                    last_indices = np.maximum(attention_mask.sum(axis=1) - 1, 0)
+                    pooled = hidden[np.arange(batch_size), last_indices, :]
+            elif hidden.ndim == 2:
+                pooled = hidden
             else:
-                input_ids[row_idx, :n] = seq
-                attention_mask[row_idx, :n] = 1
+                raise RuntimeError(f"Unexpected embedding output rank: {hidden.shape}")
 
-        feed = _build_ort_feed(sess, input_ids, attention_mask, config)
-        output_name = sess.get_outputs()[0].name
-        outputs = self._run_with_cpu_fallback(bundle, [output_name], feed)
-        hidden = np.asarray(outputs[0], dtype=np.float32)
+            pooled = pooled[:, :target_dim]
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            norms = np.maximum(norms, 1e-12)
+            normalized = pooled / norms
 
-        if hidden.ndim == 3:
-            if padding_side == "left":
-                pooled = hidden[:, -1, :]
-            else:
-                last_indices = np.maximum(attention_mask.sum(axis=1) - 1, 0)
-                pooled = hidden[np.arange(batch_size), last_indices, :]
-        elif hidden.ndim == 2:
-            pooled = hidden
-        else:
-            raise RuntimeError(f"Unexpected embedding output rank: {hidden.shape}")
+            for row_idx in range(batch_size):
+                data.append(
+                    {
+                        "object": "embedding",
+                        "index": start + row_idx,
+                        "embedding": [float(v) for v in normalized[row_idx].tolist()],
+                    }
+                )
 
-        pooled = pooled[:, :target_dim]
-        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
-        norms = np.maximum(norms, 1e-12)
-        normalized = pooled / norms
-
-        data = [
-            {
-                "object": "embedding",
-                "index": idx,
-                "embedding": [float(v) for v in normalized[idx].tolist()],
-            }
-            for idx in range(batch_size)
-        ]
         latency_ms = int(round((time.monotonic() - t0) * 1000))
         return {
             "object": "list",
@@ -1022,6 +1167,7 @@ class ONNXInferenceRuntime:
         top_n: Optional[int] = None,
         instruction: Optional[str] = None,
         requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         import numpy as np
 
@@ -1061,20 +1207,21 @@ class ONNXInferenceRuntime:
                 )
             effective_top_n = min(top_n, len(clean_docs))
 
+        _check_cancelled(cancel_check)
         t0 = time.monotonic()
         bundle = self._ensure_reranker()
-        sess = bundle["sess"]
+        _check_cancelled(cancel_check)
         tokenizer = bundle["tokenizer"]
         config = bundle["config"]
         is_causal_lm = bundle["is_causal_lm"]
         inst = (instruction or "").strip() or DEFAULT_RERANK_INSTRUCTION
 
         scored: List[Tuple[int, float]] = []
-        output_name = sess.get_outputs()[0].name
         if is_causal_lm:
             yes_id = int(bundle["yes_id"])
             no_id = int(bundle["no_id"])
             for idx, doc in enumerate(clean_docs):
+                _check_cancelled(cancel_check)
                 prompt = (
                     f"<|im_start|>system\n{QWEN3_RERANKER_SYSTEM_PROMPT}<|im_end|>\n"
                     f"<|im_start|>user\n<Instruct>: {inst}\n\n<Query>: {clean_query}\n\n<Document>: {doc}<|im_end|>\n"
@@ -1086,6 +1233,8 @@ class ONNXInferenceRuntime:
                     ids = ids[: MAX_RERANK_SEQ_TOKENS - 32] + ids[-32:]
                 input_ids = np.asarray([ids], dtype=np.int64)
                 attention_mask = np.ones_like(input_ids, dtype=np.int64)
+                sess = bundle["sess"]
+                output_name = sess.get_outputs()[0].name
                 feed = _build_ort_feed(sess, input_ids, attention_mask, config)
                 logits = np.asarray(self._run_with_cpu_fallback(bundle, [output_name], feed)[0], dtype=np.float32)
                 last_logits = logits[0, -1, :]
@@ -1098,9 +1247,12 @@ class ONNXInferenceRuntime:
                 scored.append((idx, score))
         else:
             for idx, doc in enumerate(clean_docs):
+                _check_cancelled(cancel_check)
                 ids = _encode_text_ids(tokenizer, clean_query, pair=doc, add_special_tokens=True)[:MAX_RERANK_SEQ_TOKENS]
                 input_ids = np.asarray([ids], dtype=np.int64)
                 attention_mask = np.ones_like(input_ids, dtype=np.int64)
+                sess = bundle["sess"]
+                output_name = sess.get_outputs()[0].name
                 feed = _build_ort_feed(sess, input_ids, attention_mask, config)
                 logits = np.asarray(self._run_with_cpu_fallback(bundle, [output_name], feed)[0], dtype=np.float32)
                 if logits.ndim == 2 and logits.shape[-1] == 1:
@@ -1129,7 +1281,13 @@ class ONNXInferenceRuntime:
             "results": results,
         }
 
-    def ocr(self, image_bytes: bytes, *, requested_model: Optional[str] = None) -> Dict[str, Any]:
+    def ocr(
+        self,
+        image_bytes: bytes,
+        *,
+        requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
         if requested_model is not None and requested_model.strip():
             candidate_model = requested_model.strip()
             if candidate_model != ONNX_MODEL_OCR_ID:
@@ -1189,8 +1347,10 @@ class ONNXInferenceRuntime:
                 f"Could not decode image: {exc}",
             ) from exc
 
+        _check_cancelled(cancel_check)
         t0 = time.monotonic()
         bundle = self._ensure_ocr()
+        _check_cancelled(cancel_check)
         det_cfg = bundle["det_cfg"]
         char_list = bundle["char_list"]
 
@@ -1211,6 +1371,7 @@ class ONNXInferenceRuntime:
         arr_norm = (arr_bgr - mean) / std
         det_tensor = np.transpose(arr_norm, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
 
+        _check_cancelled(cancel_check)
         det_out = self._run_ocr_stage_with_cpu_fallback(bundle, "det", det_tensor)[0]
         prob_map = np.asarray(det_out[0, 0], dtype=np.float32)
 
@@ -1232,6 +1393,7 @@ class ONNXInferenceRuntime:
         lines: List[Dict[str, Any]] = []
         rec_height = 48
         for quad, _det_score in boxes:
+            _check_cancelled(cancel_check)
             x0, y0 = quad[0]
             x1, y1 = quad[2]
             crop = img_rgb.crop((x0, y0, x1, y1))
@@ -1326,15 +1488,41 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         # Never log Authorization headers or request bodies.
         return
 
+    def _make_cancel_check(self) -> Callable[[], bool]:
+        allow_eof = _should_abort_on_eof(self.headers, self.request_version)
+        sock_lock = threading.Lock()
+        disconnected = False
+
+        def _check() -> bool:
+            nonlocal disconnected
+            with sock_lock:
+                if disconnected:
+                    return True
+            if _is_client_socket_disconnected(
+                self.connection,
+                allow_eof=allow_eof,
+                lock=sock_lock,
+            ):
+                with sock_lock:
+                    disconnected = True
+                return True
+            return False
+
+        return _check
+
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
 
     def _send_error_json(self, status: int, code: str, message: str) -> None:
         self._send_json(status, {"error": {"code": code, "message": message}})
@@ -1437,6 +1625,9 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
             try:
                 runtime: ONNXInferenceRuntime = self.server.runtime  # type: ignore[attr-defined]
                 self._send_json(HTTPStatus.OK, runtime.health())
+            except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+                return
             except Exception as exc:
                 self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "HEALTH_FAILED", str(exc))
             return
@@ -1447,6 +1638,7 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         runtime: ONNXInferenceRuntime = self.server.runtime  # type: ignore[attr-defined]
+        cancel_check = self._make_cancel_check()
         try:
             if path == "/v1/embeddings":
                 body = self._read_json_body()
@@ -1463,7 +1655,12 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     )
                 dims = body.get("dimensions")
                 model_name = body.get("model") if isinstance(body.get("model"), str) else None
-                res = runtime.embed(texts, dimensions=dims, requested_model=model_name)
+                res = runtime.embed(
+                    texts,
+                    dimensions=dims,
+                    requested_model=model_name,
+                    cancel_check=cancel_check,
+                )
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -1486,6 +1683,7 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     top_n=top_n,
                     instruction=instruction,
                     requested_model=model_name,
+                    cancel_check=cancel_check,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -1517,11 +1715,18 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                         ) from exc
                     if isinstance(body.get("model"), str) and body["model"].strip():
                         requested_model = body["model"].strip()
-                res = runtime.ocr(img_bytes, requested_model=requested_model)
+                res = runtime.ocr(
+                    img_bytes,
+                    requested_model=requested_model,
+                    cancel_check=cancel_check,
+                )
                 self._send_json(HTTPStatus.OK, res)
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Unknown endpoint.")
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except RequestValidationError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
         except Exception as exc:
