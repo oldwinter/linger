@@ -8,6 +8,11 @@ export interface ArtifactLastViewedRecord {
   readonly updatedAt: number;
 }
 
+export interface ArtifactLastViewedScope {
+  readonly tenantId?: string;
+  readonly roomId?: string;
+}
+
 export type ArtifactLastViewedMap = Record<string, ArtifactLastViewedRecord>;
 
 interface StorageLike {
@@ -16,20 +21,46 @@ interface StorageLike {
   removeItem(key: string): void;
 }
 
+function isUsableStorage(candidate: unknown): candidate is StorageLike {
+  return (
+    typeof candidate === "object" &&
+    candidate !== null &&
+    typeof (candidate as StorageLike).getItem === "function" &&
+    typeof (candidate as StorageLike).setItem === "function" &&
+    typeof (candidate as StorageLike).removeItem === "function"
+  );
+}
+
 function getSafeLocalStorage(
   override?: StorageLike | null,
 ): StorageLike | null {
   if (override !== undefined) {
-    return override;
+    return isUsableStorage(override) ? override : null;
   }
   if (typeof window === "undefined") {
     return null;
   }
   try {
-    return window.localStorage ?? null;
+    const candidate = window.localStorage;
+    return isUsableStorage(candidate) ? candidate : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Builds a collision-free composite storage key scoped by `tenantId` and
+ * `roomId` so artifacts sharing the same `artifactId` across tenants or rooms
+ * never overwrite each other's `lastViewedVersion`.
+ */
+export function buildArtifactLastViewedKey(
+  artifactId: string,
+  scope?: ArtifactLastViewedScope,
+): string {
+  const tenantPart = encodeURIComponent(scope?.tenantId?.trim() ?? "");
+  const roomPart = encodeURIComponent(scope?.roomId?.trim() ?? "");
+  const artifactPart = encodeURIComponent(artifactId.trim());
+  return `t:${tenantPart}:r:${roomPart}:a:${artifactPart}`;
 }
 
 function isValidVersionNumber(value: unknown): value is number {
@@ -56,8 +87,8 @@ function pruneBoundedLru(
   const result: ArtifactLastViewedMap = Object.create(
     null,
   ) as ArtifactLastViewedMap;
-  for (const [artifactId, record] of kept) {
-    result[artifactId] = record;
+  for (const [key, record] of kept) {
+    result[key] = record;
   }
   return result;
 }
@@ -88,14 +119,14 @@ export function readArtifactLastViewedMap(
       return Object.create(null) as ArtifactLastViewedMap;
     }
     const entries: Array<readonly [string, ArtifactLastViewedRecord]> = [];
-    for (const [artifactId, value] of Object.entries(
+    for (const [entryKey, value] of Object.entries(
       parsed as Record<string, unknown>,
     )) {
       if (
-        !artifactId ||
-        artifactId === "__proto__" ||
-        artifactId === "constructor" ||
-        artifactId === "prototype"
+        !entryKey ||
+        entryKey === "__proto__" ||
+        entryKey === "constructor" ||
+        entryKey === "prototype"
       ) {
         continue;
       }
@@ -110,7 +141,7 @@ export function readArtifactLastViewedMap(
         continue;
       }
       entries.push([
-        artifactId,
+        entryKey,
         {
           updatedAt: record.updatedAt,
           versionNumber: record.versionNumber,
@@ -132,8 +163,8 @@ function writeArtifactLastViewedMap(
     return false;
   }
   const plain: Record<string, ArtifactLastViewedRecord> = {};
-  for (const [artifactId, record] of Object.entries(map)) {
-    plain[artifactId] = record;
+  for (const [entryKey, record] of Object.entries(map)) {
+    plain[entryKey] = record;
   }
   try {
     storage.setItem(ARTIFACT_LAST_VIEWED_STORAGE_KEY, JSON.stringify(plain));
@@ -147,11 +178,11 @@ function writeArtifactLastViewedMap(
       return false;
     }
     const shrunk: Record<string, ArtifactLastViewedRecord> = {};
-    for (const [artifactId, record] of entries.slice(
+    for (const [entryKey, record] of entries.slice(
       0,
       Math.max(1, Math.floor(entries.length / 2)),
     )) {
-      shrunk[artifactId] = record;
+      shrunk[entryKey] = record;
     }
     try {
       storage.setItem(ARTIFACT_LAST_VIEWED_STORAGE_KEY, JSON.stringify(shrunk));
@@ -162,33 +193,44 @@ function writeArtifactLastViewedMap(
   }
 }
 
-/** Looks up the last viewed version record for one artifact. */
+export interface ArtifactLastViewedLookupOptions extends ArtifactLastViewedScope {
+  readonly storage?: StorageLike | null;
+}
+
+export interface ArtifactLastViewedWriteOptions extends ArtifactLastViewedLookupOptions {
+  readonly maxEntries?: number;
+  readonly now?: number;
+}
+
+/** Looks up the last viewed version record for one scoped artifact. */
 export function getArtifactLastViewed(
   artifactId: string,
-  storageOverride?: StorageLike | null,
+  options?: ArtifactLastViewedLookupOptions | StorageLike | null,
 ): ArtifactLastViewedRecord | null {
   if (!artifactId) return null;
-  const map = readArtifactLastViewedMap(storageOverride);
-  return map[artifactId] ?? null;
+  const resolved =
+    options === null || isUsableStorage(options)
+      ? { storage: options }
+      : options;
+  const key = buildArtifactLastViewedKey(artifactId, resolved);
+  const map = readArtifactLastViewedMap(resolved?.storage);
+  return map[key] ?? null;
 }
 
 /**
- * Records the last viewed version number for an artifact, maintaining an LRU
- * bound of `maxEntries` (default 500). Never throws when storage is blocked
- * or full.
+ * Records the last viewed version number for a tenant/room-scoped artifact,
+ * maintaining an LRU bound of `maxEntries` (default 500). Never throws when
+ * storage is blocked or full.
  */
 export function setArtifactLastViewed(
   artifactId: string,
   versionNumber: number,
-  options?: {
-    readonly maxEntries?: number;
-    readonly now?: number;
-    readonly storage?: StorageLike | null;
-  },
+  options?: ArtifactLastViewedWriteOptions,
 ): ArtifactLastViewedRecord | null {
   if (!artifactId || !isValidVersionNumber(versionNumber)) {
     return null;
   }
+  const key = buildArtifactLastViewedKey(artifactId, options);
   const maxEntries = options?.maxEntries ?? MAX_ARTIFACT_LAST_VIEWED_ENTRIES;
   const now = options?.now ?? Date.now();
   const map = readArtifactLastViewedMap(options?.storage);
@@ -196,8 +238,8 @@ export function setArtifactLastViewed(
     updatedAt: now,
     versionNumber,
   };
-  const entries = Object.entries(map).filter(([id]) => id !== artifactId);
-  entries.push([artifactId, nextRecord]);
+  const entries = Object.entries(map).filter(([id]) => id !== key);
+  entries.push([key, nextRecord]);
   const pruned = pruneBoundedLru(entries, maxEntries);
   writeArtifactLastViewedMap(pruned, options?.storage);
   return nextRecord;
@@ -210,16 +252,12 @@ export function setArtifactLastViewed(
 export function advanceArtifactLastViewed(
   artifactId: string,
   versionNumber: number,
-  options?: {
-    readonly maxEntries?: number;
-    readonly now?: number;
-    readonly storage?: StorageLike | null;
-  },
+  options?: ArtifactLastViewedWriteOptions,
 ): ArtifactLastViewedRecord | null {
   if (!artifactId || !isValidVersionNumber(versionNumber)) {
     return null;
   }
-  const existing = getArtifactLastViewed(artifactId, options?.storage);
+  const existing = getArtifactLastViewed(artifactId, options);
   if (existing && existing.versionNumber >= versionNumber) {
     return existing;
   }
@@ -238,9 +276,9 @@ export function clearArtifactLastViewedStorage(
   }
 }
 
-// Tracks live mounted viewers per artifactId so React StrictMode synchronous
-// mount -> cleanup -> remount cycles never prematurely advance lastViewedVersion
-// before the user has seen the change banner.
+// Tracks live mounted viewers per composite storage key so React StrictMode
+// synchronous mount -> cleanup -> remount cycles never prematurely advance
+// lastViewedVersion before the user has seen the change banner.
 const activeArtifactViewers = new Map<string, number>();
 
 export interface ArtifactLastViewedSession {
@@ -257,7 +295,8 @@ export interface ArtifactLastViewedSession {
 }
 
 /**
- * Implements the artifact last-viewed lifecycle invariant:
+ * Implements the artifact last-viewed lifecycle invariant scoped by tenantId,
+ * roomId, and artifactId:
  * - First visit initializes `lastViewedVersion = latestVersionNumber` silently
  *   with `baselineVersionNumber = null` (no noisy diff banner).
  * - Revisit with `latestVersionNumber > lastViewedVersion` captures
@@ -269,83 +308,103 @@ export interface ArtifactLastViewedSession {
  */
 export function useArtifactLastViewedSession(input: {
   readonly artifactId: string;
+  readonly tenantId?: string;
+  readonly roomId?: string;
   readonly latestVersionNumber?: number;
   readonly disabled?: boolean;
 }): ArtifactLastViewedSession {
-  const { artifactId, disabled = false, latestVersionNumber } = input;
+  const {
+    artifactId,
+    disabled = false,
+    latestVersionNumber,
+    roomId,
+    tenantId,
+  } = input;
+  const scopedKey = artifactId
+    ? buildArtifactLastViewedKey(artifactId, { roomId, tenantId })
+    : "";
+
   const [sessionState, setSessionState] = useState<{
-    readonly artifactId: string;
+    readonly scopedKey: string;
     readonly baselineVersionNumber: number | null;
     readonly dismissedForVersion: number | null;
   }>(() => {
     if (disabled || !artifactId || !isValidVersionNumber(latestVersionNumber)) {
       return {
-        artifactId,
         baselineVersionNumber: null,
         dismissedForVersion: null,
+        scopedKey,
       };
     }
-    const existing = getArtifactLastViewed(artifactId);
+    const existing = getArtifactLastViewed(artifactId, { roomId, tenantId });
     if (!existing) {
       return {
-        artifactId,
         baselineVersionNumber: null,
         dismissedForVersion: null,
+        scopedKey,
       };
     }
     return {
-      artifactId,
       baselineVersionNumber:
         latestVersionNumber > existing.versionNumber
           ? existing.versionNumber
           : null,
       dismissedForVersion: null,
+      scopedKey,
     };
   });
 
   const latestRef = useRef(latestVersionNumber);
-  const activeArtifactRef = useRef(artifactId);
+  const activeScopeRef = useRef<{
+    readonly artifactId: string;
+    readonly tenantId?: string;
+    readonly roomId?: string;
+    readonly scopedKey: string;
+  }>({ artifactId, roomId, scopedKey, tenantId });
   const disabledRef = useRef(disabled);
 
   useEffect(() => {
     latestRef.current = latestVersionNumber;
-    activeArtifactRef.current = artifactId;
+    activeScopeRef.current = { artifactId, roomId, scopedKey, tenantId };
     disabledRef.current = disabled;
-  }, [artifactId, disabled, latestVersionNumber]);
+  }, [artifactId, disabled, latestVersionNumber, roomId, scopedKey, tenantId]);
 
-  // Synchronize session baseline when opening a different artifact or when a
-  // newer version arrives while viewing.
+  // Synchronize session baseline when opening a different scoped artifact or
+  // when a newer version arrives while viewing.
   useEffect(() => {
     if (disabled || !artifactId || !isValidVersionNumber(latestVersionNumber)) {
       return;
     }
 
-    const existing = getArtifactLastViewed(artifactId);
+    const existing = getArtifactLastViewed(artifactId, { roomId, tenantId });
     if (!existing) {
       // First-ever visit: record immediately without showing a change banner.
-      setArtifactLastViewed(artifactId, latestVersionNumber);
+      setArtifactLastViewed(artifactId, latestVersionNumber, {
+        roomId,
+        tenantId,
+      });
       setSessionState((current) =>
-        current.artifactId === artifactId &&
+        current.scopedKey === scopedKey &&
         current.baselineVersionNumber === null
           ? current
           : {
-              artifactId,
               baselineVersionNumber: null,
               dismissedForVersion: null,
+              scopedKey,
             },
       );
       return;
     }
 
     setSessionState((current) => {
-      if (current.artifactId !== artifactId) {
+      if (current.scopedKey !== scopedKey) {
         return {
-          artifactId,
           baselineVersionNumber:
             latestVersionNumber > existing.versionNumber
               ? existing.versionNumber
               : null,
           dismissedForVersion: null,
+          scopedKey,
         };
       }
       if (
@@ -362,77 +421,94 @@ export function useArtifactLastViewedSession(input: {
       }
       if (latestVersionNumber > existing.versionNumber) {
         return {
-          artifactId,
           baselineVersionNumber: existing.versionNumber,
           dismissedForVersion: null,
+          scopedKey,
         };
       }
       return {
-        artifactId,
         baselineVersionNumber: null,
         dismissedForVersion: null,
+        scopedKey,
       };
     });
-  }, [artifactId, disabled, latestVersionNumber]);
+  }, [artifactId, disabled, latestVersionNumber, roomId, scopedKey, tenantId]);
 
   // Advance `lastViewedVersion` cleanly when switching away from an artifact or
   // genuinely unmounting (deferring one microtask so React StrictMode's
   // synchronous mount -> cleanup -> remount never prematurely clears the banner).
   useEffect(() => {
-    if (disabled || !artifactId) {
+    if (disabled || !artifactId || !scopedKey) {
       return;
     }
-    const prevCount = activeArtifactViewers.get(artifactId) ?? 0;
-    activeArtifactViewers.set(artifactId, prevCount + 1);
+    const prevCount = activeArtifactViewers.get(scopedKey) ?? 0;
+    activeArtifactViewers.set(scopedKey, prevCount + 1);
 
     return () => {
-      const nextCount = (activeArtifactViewers.get(artifactId) ?? 1) - 1;
+      const nextCount = (activeArtifactViewers.get(scopedKey) ?? 1) - 1;
       if (nextCount <= 0) {
-        activeArtifactViewers.delete(artifactId);
+        activeArtifactViewers.delete(scopedKey);
       } else {
-        activeArtifactViewers.set(artifactId, nextCount);
+        activeArtifactViewers.set(scopedKey, nextCount);
       }
       const versionToCommit = latestRef.current;
       queueMicrotask(() => {
         if (
-          !activeArtifactViewers.has(artifactId) &&
+          !activeArtifactViewers.has(scopedKey) &&
           isValidVersionNumber(versionToCommit)
         ) {
-          advanceArtifactLastViewed(artifactId, versionToCommit);
+          advanceArtifactLastViewed(artifactId, versionToCommit, {
+            roomId,
+            tenantId,
+          });
         }
       });
     };
-  }, [artifactId, disabled]);
+  }, [artifactId, disabled, roomId, scopedKey, tenantId]);
 
   const markAsRead = useCallback((versionOverride?: number) => {
-    const id = activeArtifactRef.current;
+    const scope = activeScopeRef.current;
     const version = isValidVersionNumber(versionOverride)
       ? versionOverride
       : latestRef.current;
-    if (disabledRef.current || !id || !isValidVersionNumber(version)) {
+    if (
+      disabledRef.current ||
+      !scope.artifactId ||
+      !isValidVersionNumber(version)
+    ) {
       return;
     }
     latestRef.current = Math.max(latestRef.current ?? 0, version);
-    advanceArtifactLastViewed(id, version);
+    advanceArtifactLastViewed(scope.artifactId, version, {
+      roomId: scope.roomId,
+      tenantId: scope.tenantId,
+    });
     setSessionState({
-      artifactId: id,
       baselineVersionNumber: null,
       dismissedForVersion: version,
+      scopedKey: scope.scopedKey,
     });
   }, []);
 
   const commitViewed = useCallback(() => {
-    const id = activeArtifactRef.current;
+    const scope = activeScopeRef.current;
     const version = latestRef.current;
-    if (disabledRef.current || !id || !isValidVersionNumber(version)) {
+    if (
+      disabledRef.current ||
+      !scope.artifactId ||
+      !isValidVersionNumber(version)
+    ) {
       return;
     }
-    advanceArtifactLastViewed(id, version);
+    advanceArtifactLastViewed(scope.artifactId, version, {
+      roomId: scope.roomId,
+      tenantId: scope.tenantId,
+    });
   }, []);
 
   const baselineVersionNumber =
     !disabled &&
-    sessionState.artifactId === artifactId &&
+    sessionState.scopedKey === scopedKey &&
     sessionState.baselineVersionNumber !== null &&
     isValidVersionNumber(latestVersionNumber) &&
     latestVersionNumber > sessionState.baselineVersionNumber &&

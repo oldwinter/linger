@@ -47,6 +47,8 @@
     "exportSuccess": "已导出 {filename}",
     "exportPdfPrintOpened": "已为 {filename} 准备好离线 PDF 打印视图",
     "exportFailed": "导出失败，请重试。",
+    "exportTooLarge": "该产物超过本地离线导出大小上限（最大 {maxMiB} MiB）。",
+    "exportTooManyBlocks": "该产物内容块过多，无法在本地离线导出。",
     "exportShowInFinder": "在访达中显示",
     "exportShowInExplorer": "在资源管理器中显示",
     "exportShowInFileManager": "在文件管理器中显示",

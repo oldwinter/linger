@@ -3,7 +3,7 @@ import {
   InformationCircleIcon,
   RotateLeft01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -264,6 +264,12 @@ export function ArtifactDiffView({
   }>({ id: null, key: "" });
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
+  // Synchronous in-flight guard blocks back-to-back clicks before React re-renders.
+  const restoringRef = useRef(false);
+  const restoreAttemptRef = useRef<{
+    readonly key: string;
+    readonly idempotencyKey: string;
+  } | null>(null);
 
   const scopeKey = `${documentId}:${currentVersion.id}`;
   const selectedBaselineId =
@@ -292,11 +298,18 @@ export function ArtifactDiffView({
     currentVersion.id;
 
   const handleRestoreBaseline = async () => {
-    if (!activeBaselineVersion || !canRestore || restoring) {
+    if (!activeBaselineVersion || !canRestore || restoringRef.current) {
       return;
     }
+    restoringRef.current = true;
     setRestoring(true);
     setRestoreError(null);
+    const attemptKey = `${documentId}:${activeBaselineVersion.id}:${expectedCurrentVersionId}`;
+    const idempotencyKey =
+      restoreAttemptRef.current?.key === attemptKey
+        ? restoreAttemptRef.current.idempotencyKey
+        : createTeamHubIdempotencyKey();
+    restoreAttemptRef.current = { idempotencyKey, key: attemptKey };
     try {
       const downloaded = await client.downloadDocumentVersion(
         activeBaselineVersion.id,
@@ -327,9 +340,10 @@ export function ArtifactDiffView({
           file,
           representationFormat,
         },
-        createTeamHubIdempotencyKey(),
+        idempotencyKey,
       );
 
+      restoreAttemptRef.current = null;
       showToast({
         message: translate(m.restoreSuccess, {
           from: activeBaselineVersion.version_number,
@@ -343,11 +357,13 @@ export function ArtifactDiffView({
         error instanceof TeamHubError &&
         (error.status === 409 || error.code === "VERSION_CONFLICT")
       ) {
+        restoreAttemptRef.current = null;
         setRestoreError(translate(m.restoreConflict));
       } else {
         setRestoreError(translate(m.restoreFailed));
       }
     } finally {
+      restoringRef.current = false;
       setRestoring(false);
     }
   };

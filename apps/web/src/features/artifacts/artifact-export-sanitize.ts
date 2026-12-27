@@ -24,14 +24,23 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
 ]);
 
 const DANGEROUS_URI_SCHEME_RE =
-  /^\s*(?:javascript|vbscript|livescript|data\s*:\s*text\/html)\s*:/iu;
-const EXTERNAL_URL_RE = /^(?:https?:)?\/\//iu;
+  /^\s*(?:(?:javascript|vbscript|livescript|file|ftp)\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))/iu;
+const EXTERNAL_URL_RE = /^\s*(?:https?:|\/\/)/iu;
+const SAFE_OFFLINE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/iu;
 
 const LINGER_PREVIEW_COMMENT_RE =
   /<!--\s*(?:linger|lingerx)[a-z0-9_-]*[\s\S]*?-->/giu;
 
 const LINGER_PREVIEW_STYLE_RE =
   /<style\b[^>]*(?:data-linger-[a-z0-9_-]+|id=["'][^"']*linger[^"']*preview[^"']*["'])[^>]*>[\s\S]*?<\/style>/giu;
+
+const CSS_UNSAFE_URL_RE =
+  /url\s*\(\s*(?:["']?\s*(?!(?:#|data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif);base64,))[^)"']*(?:["']?))\s*\)/giu;
+const CSS_IMPORT_RE = /@import\b[^;]*(?:;|$)/giu;
+const CSS_EXPRESSION_RE = /expression\s*\([^)]*\)/giu;
+
+const MAX_SANITIZE_PASSES = 5;
 
 function isValidXml10CodePoint(code: number): boolean {
   return (
@@ -64,6 +73,54 @@ export function escapeXml(input: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&apos;");
+}
+
+/**
+ * Returns true only for strictly local, offline-safe image URLs (`blob:` or
+ * base64-encoded raster `data:image/*`). Rejects `http:`, `https:`, `//`,
+ * `file:`, `ftp:`, `javascript:`, `vbscript:`, `data:text/html`, and raw SVG
+ * data URIs.
+ */
+export function isSafeOfflineImageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (/^blob:/iu.test(trimmed)) return true;
+  return SAFE_OFFLINE_DATA_IMAGE_RE.test(trimmed);
+}
+
+/** Strips external or unsafe `url(...)`, `@import`, and `expression(...)` from CSS text. */
+export function stripUnsafeCssUrls(cssText: string): string {
+  return cssText
+    .replace(CSS_IMPORT_RE, "")
+    .replace(CSS_EXPRESSION_RE, "")
+    .replace(CSS_UNSAFE_URL_RE, "none");
+}
+
+function isBlockedUriValue(
+  rawValue: string,
+  options: {
+    readonly stripExternalUrls: boolean;
+    readonly allowHashOnly?: boolean;
+  },
+): boolean {
+  // Collapse whitespace & control chars so obfuscated `java\tscript:` cannot bypass.
+  const normalized = stripInvalidXmlChars(rawValue)
+    .replace(/[\s]+/gu, "")
+    .trim();
+  if (!normalized) return false;
+  if (normalized.startsWith("#")) return false;
+  if (DANGEROUS_URI_SCHEME_RE.test(normalized)) return true;
+  if (options.stripExternalUrls && EXTERNAL_URL_RE.test(normalized)) {
+    return true;
+  }
+  if (
+    options.allowHashOnly &&
+    !SAFE_OFFLINE_DATA_IMAGE_RE.test(rawValue.trim()) &&
+    !/^blob:/iu.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -109,17 +166,20 @@ export function sanitizeExportFilename(
 
 function sanitizeDomTree(
   root: ParentNode,
-  options: { readonly stripExternalUrls: boolean },
+  options: {
+    readonly stripExternalUrls: boolean;
+    readonly strictSvg?: boolean;
+  },
 ): void {
-  // Remove ALL <script>, <noscript>, and internal LingerX preview wrapper nodes.
+  // Remove ALL active/embedded/preview elements unconditionally.
   const forbiddenElements = root.querySelectorAll(
-    "script, noscript, iframe[data-linger-preview], iframe[data-linger-bridge], style[data-linger-preview], style[data-linger-bridge], meta[http-equiv='refresh'], [data-linger-preview-overlay], [data-linger-preview-toolbar], [data-linger-preview-bridge], [data-linger-instrumentation]",
+    "script, noscript, iframe, object, embed, applet, frame, frameset, base, meta[http-equiv='refresh'], style[data-linger-preview], style[data-linger-bridge], [data-linger-preview-overlay], [data-linger-preview-toolbar], [data-linger-preview-bridge], [data-linger-instrumentation]",
   );
   for (const element of forbiddenElements) {
     element.remove();
   }
 
-  // Strip all remaining <style> blocks that contain only LingerX office/preview chrome.
+  // Strip LingerX preview chrome stylesheets and sanitize CSS URLs in surviving <style>.
   for (const styleEl of root.querySelectorAll("style")) {
     const cssText = styleEl.textContent ?? "";
     if (
@@ -128,13 +188,18 @@ function sanitizeDomTree(
       )
     ) {
       styleEl.remove();
+      continue;
+    }
+    if (options.stripExternalUrls) {
+      styleEl.textContent = stripUnsafeCssUrls(cssText);
     }
   }
 
   // Walk every surviving element to strip event handlers, data-linger-* attributes,
-  // and unsafe or external URLs.
+  // unsafe CSS url(), and unsafe or external URLs.
   const allElements = root.querySelectorAll("*");
   for (const element of allElements) {
+    const tagLower = element.tagName.toLowerCase();
     const attrNames = element.getAttributeNames();
     for (const attrName of attrNames) {
       const lower = attrName.toLowerCase();
@@ -145,23 +210,47 @@ function sanitizeDomTree(
         continue;
       }
 
-      if (
-        (lower === "href" ||
-          lower === "src" ||
-          lower === "xlink:href" ||
-          lower === "action" ||
-          lower === "formaction" ||
-          lower === "poster") &&
-        (DANGEROUS_URI_SCHEME_RE.test(value) ||
-          (options.stripExternalUrls && EXTERNAL_URL_RE.test(value.trim())))
-      ) {
+      if (lower === "srcdoc" || lower === "srcset") {
         element.removeAttribute(attrName);
         continue;
       }
 
-      if (lower === "srcdoc") {
-        element.removeAttribute(attrName);
+      if (lower === "style") {
+        const cleanedStyle = stripUnsafeCssUrls(value).trim();
+        if (!cleanedStyle) {
+          element.removeAttribute("style");
+        } else if (cleanedStyle !== value) {
+          element.setAttribute("style", cleanedStyle);
+        }
         continue;
+      }
+
+      if (
+        lower === "href" ||
+        lower === "src" ||
+        lower === "xlink:href" ||
+        lower === "action" ||
+        lower === "formaction" ||
+        lower === "poster"
+      ) {
+        const isImageOrResourceRef =
+          lower === "src" ||
+          lower === "poster" ||
+          lower === "xlink:href" ||
+          (options.strictSvg && lower === "href") ||
+          tagLower === "img" ||
+          tagLower === "image" ||
+          tagLower === "use" ||
+          tagLower === "feimage";
+        if (
+          isBlockedUriValue(value, {
+            allowHashOnly: Boolean(options.strictSvg && isImageOrResourceRef),
+            stripExternalUrls: options.stripExternalUrls,
+          })
+        ) {
+          element.removeAttribute(attrName);
+          continue;
+        }
       }
 
       if (lower === "class") {
@@ -183,14 +272,15 @@ function sanitizeDomTree(
     }
 
     // Remove remote stylesheets/preload links to guarantee 100% offline export.
-    if (element.tagName.toLowerCase() === "link") {
+    if (tagLower === "link") {
       const rel = (element.getAttribute("rel") ?? "").toLowerCase();
       const href = (element.getAttribute("href") ?? "").trim();
       if (
         options.stripExternalUrls &&
         (EXTERNAL_URL_RE.test(href) ||
           rel.includes("preconnect") ||
-          rel.includes("dns-prefetch"))
+          rel.includes("dns-prefetch") ||
+          rel.includes("stylesheet"))
       ) {
         element.remove();
       }
@@ -202,40 +292,71 @@ function stripHtmlWithRegexFallback(
   html: string,
   options: { readonly stripExternalUrls: boolean },
 ): string {
-  let cleaned = html
-    .replace(LINGER_PREVIEW_COMMENT_RE, "")
-    .replace(LINGER_PREVIEW_STYLE_RE, "")
-    // Strip all <script>...</script> and self-closing <script ... /> tags.
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/giu, "")
-    .replace(/<script\b[^>]*\/?>/giu, "")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>/giu, "")
-    // Strip inline event handlers (`onclick="..."`, `onload='...'`, `onerror=foo`).
-    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu, "")
-    // Strip all `data-linger-*` attributes (with or without values).
-    .replace(
-      /\s+data-linger-[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/giu,
-      "",
-    )
-    // Strip javascript:/vbscript: href/src attributes.
-    .replace(
-      /\s+(?:href|src|xlink:href|action|formaction)\s*=\s*(?:"\s*(?:javascript|vbscript|livescript):[^"]*"|'\s*(?:javascript|vbscript|livescript):[^']*')/giu,
-      "",
-    );
+  let cleaned = html;
+  for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
+    const previous = cleaned;
+    cleaned = cleaned
+      .replace(LINGER_PREVIEW_COMMENT_RE, "")
+      .replace(LINGER_PREVIEW_STYLE_RE, "")
+      // Strip paired <iframe>/<object>/<embed>/<frameset> first so nested
+      // `<script>` inside `srcdoc="..."` is removed atomically with zero residue.
+      .replace(
+        /<(?:iframe|object|embed|applet|frame|frameset)\b[\s\S]*?<\/(?:iframe|object|embed|applet|frame|frameset)\s*>/giu,
+        "",
+      )
+      .replace(
+        /<(?:script|noscript)\b[\s\S]*?<\/(?:script|noscript)\s*>/giu,
+        "",
+      )
+      .replace(
+        /<\/?(?:script|noscript|iframe|object|embed|applet|frame|frameset)(?:[\s/][^>]*)?>/giu,
+        "",
+      )
+      // Strip trailing unclosed `<script ...` or `<iframe ...` truncated at EOF.
+      .replace(/<(?:script|iframe|object|embed)\b[^>]*$/giu, "")
+      // Strip inline event handlers including slash-separated `<svg/onload=...>`.
+      .replace(/(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu, "")
+      // Strip srcdoc and srcset attributes.
+      .replace(
+        /(?:[\s/]+)(?:srcdoc|srcset)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu,
+        "",
+      )
+      // Strip all `data-linger-*` attributes (with or without values).
+      .replace(
+        /(?:[\s/]+)data-linger-[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/giu,
+        "",
+      )
+      // Strip dangerous URI attributes (`javascript:`, `vbscript:`, `data:text/html`, `file:`, `ftp:`).
+      .replace(
+        /(?:[\s/]+)(?:href|src|xlink:href|action|formaction|poster)\s*=\s*(?:"\s*(?:javascript|vbscript|livescript|file|ftp|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))[^"]*"|'\s*(?:javascript|vbscript|livescript|file|ftp|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/))[^']*'|(?:\s*(?:javascript|vbscript|livescript|file|ftp|data:text\/html)[^\s>]*))/giu,
+        "",
+      );
 
-  if (options.stripExternalUrls) {
-    cleaned = cleaned.replace(
-      /<link\b[^>]*href\s*=\s*["']\s*(?:https?:)?\/\/[^"']*["'][^>]*\/?>/giu,
-      "",
-    );
+    if (options.stripExternalUrls) {
+      cleaned = cleaned
+        .replace(
+          /<link\b[^>]*href\s*=\s*["']\s*(?:https?:)?\/\/[^"']*["'][^>]*\/?>/giu,
+          "",
+        )
+        .replace(
+          /(?:[\s/]+)(?:src|xlink:href|poster)\s*=\s*(?:"\s*(?:https?:)?\/\/[^"]*"|'\s*(?:https?:)?\/\/[^']*')/giu,
+          "",
+        )
+        .replace(CSS_IMPORT_RE, "")
+        .replace(CSS_EXPRESSION_RE, "")
+        .replace(CSS_UNSAFE_URL_RE, "none");
+    }
+
+    if (cleaned === previous) break;
   }
   return cleaned;
 }
 
 /**
- * Strips ALL LingerX preview bridge `<script>` tags, injected instrumentation
- * helpers, inline event handlers, and internal `data-linger-*` attributes from
- * HTML/document exports BEFORE generating `.md`, `.docx`, `.pptx`, `.pdf`, or
- * `.png`.
+ * Strips ALL LingerX preview bridge `<script>` tags, generic `<script>`/`<iframe>`
+ * tags, injected instrumentation helpers, inline event handlers, external CSS
+ * `url(...)`, and internal `data-linger-*` attributes from HTML/document exports
+ * BEFORE generating `.md`, `.docx`, `.pptx`, `.pdf`, or `.png`.
  */
 export function stripLingerPreviewScriptsFromHtml(
   rawHtml: string,
@@ -263,7 +384,7 @@ export function stripLingerPreviewScriptsFromHtml(
       const serialized = isFullDocument
         ? `<!doctype html>\n${doc.documentElement.outerHTML}`
         : doc.body.innerHTML;
-      // Second-pass regex guard guarantees zero surviving <script>, on*, or data-linger-* tokens.
+      // Second-pass regex guard guarantees zero surviving <script>, <iframe>, on*, or data-linger-* tokens.
       return stripHtmlWithRegexFallback(serialized, {
         stripExternalUrls,
       }).trim();
@@ -276,28 +397,148 @@ export function stripLingerPreviewScriptsFromHtml(
 }
 
 /**
- * Strips any injected LingerX preview scripts, bridge wrappers, or internal
- * `data-linger-*` HTML annotations from Markdown source before exporting `.md`.
+ * Sanitizes SVG markup for 100% offline raster/PNG export: strips all scripts,
+ * event handlers, `data-linger-*` attributes, external image/use/href URLs, and
+ * external CSS `url(...)` references.
+ */
+export function sanitizeSvgForOfflineExport(rawSvg: string): string {
+  if (!rawSvg) return "";
+  const preCleaned = stripInvalidXmlChars(rawSvg);
+  if (typeof DOMParser !== "undefined") {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(preCleaned, "image/svg+xml");
+      if (!doc.querySelector("parsererror")) {
+        sanitizeDomTree(doc, { strictSvg: true, stripExternalUrls: true });
+        const serialized = new XMLSerializer().serializeToString(
+          doc.documentElement,
+        );
+        return stripHtmlWithRegexFallback(serialized, {
+          stripExternalUrls: true,
+        }).trim();
+      }
+    } catch {
+      // Fall through to HTML/regex sanitizer.
+    }
+  }
+  return stripHtmlWithRegexFallback(preCleaned, {
+    stripExternalUrls: true,
+  }).trim();
+}
+
+function stripDangerousMarkdownLinks(line: string): string {
+  // Neutralize `[label](javascript:alert(1))`, `![alt](vbscript:...)`,
+  // `[label](<data:text/html,...>)`, and reference definitions `[id]: ...`
+  // with balanced parenthesis matching so nested calls leave zero residue.
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    const isImage = line[i] === "!" && line[i + 1] === "[";
+    const bracketStart = isImage ? i + 1 : line[i] === "[" ? i : -1;
+    if (bracketStart !== -1) {
+      const bracketEnd = line.indexOf("]", bracketStart + 1);
+      if (bracketEnd !== -1 && line[bracketEnd + 1] === "(") {
+        const label = line.slice(bracketStart + 1, bracketEnd);
+        let depth = 1;
+        let j = bracketEnd + 2;
+        while (j < line.length && depth > 0) {
+          const ch = line[j];
+          if (ch === "(") depth += 1;
+          else if (ch === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth === 0) {
+          const rawTarget = line
+            .slice(bracketEnd + 2, j - 1)
+            .trim()
+            .replace(/^<|>$/gu, "")
+            .trim();
+          const target = rawTarget.split(/\s+/u)[0] ?? "";
+          if (
+            isBlockedUriValue(target, { stripExternalUrls: false }) ||
+            (isImage && isBlockedUriValue(target, { stripExternalUrls: true }))
+          ) {
+            out += label;
+          } else {
+            out += line.slice(i, j);
+          }
+          i = j;
+          continue;
+        }
+      }
+    }
+    out += line[i]!;
+    i += 1;
+  }
+
+  return out.replace(
+    /^(\s*\[[^\]]+\]:\s*)<?([^\s>]+)>?.*$/gmu,
+    (full, _prefix: string, target: string) =>
+      isBlockedUriValue(target, { stripExternalUrls: false }) ? "" : full,
+  );
+}
+
+/**
+ * Strips ALL `<script>`, `<iframe>`, `srcdoc`, inline `on*` event handlers,
+ * `javascript:`/`vbscript:`/`data:text/html` HTML and Markdown URLs, external
+ * CSS `url(...)`, and internal `data-linger-*` annotations from Markdown source
+ * outside fenced code blocks before exporting `.md` or Markdown-derived formats.
  */
 export function stripLingerPreviewScriptsFromMarkdown(
   rawMarkdown: string,
 ): string {
   if (!rawMarkdown) return "";
-  return stripInvalidXmlChars(rawMarkdown)
-    .replace(LINGER_PREVIEW_COMMENT_RE, "")
-    .replace(LINGER_PREVIEW_STYLE_RE, "")
-    .replace(
-      /<script\b[^>]*(?:data-linger-[a-z0-9_-]+|linger-preview|lingerPreview|__linger)[^>]*>[\s\S]*?<\/script\s*>/giu,
-      "",
-    )
-    .replace(
-      /<script\b[^>]*>[\s\S]*?(?:linger-preview-zoom|lingerPreviewBridge|__linger)[\s\S]*?<\/script\s*>/giu,
-      "",
-    )
-    .replace(
-      /\s+data-linger-[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/giu,
-      "",
-    )
+  const normalized = stripInvalidXmlChars(rawMarkdown)
+    .replace(/\r\n/gu, "\n")
+    .replace(/\r/gu, "\n");
+  const lines = normalized.split("\n");
+  const outputSegments: string[] = [];
+  let proseBuffer: string[] = [];
+
+  const flushProse = () => {
+    if (proseBuffer.length === 0) return;
+    const rawProse = proseBuffer.join("\n");
+    proseBuffer = [];
+    const strippedHtml = stripHtmlWithRegexFallback(rawProse, {
+      stripExternalUrls: false,
+    });
+    const cleanedProse = strippedHtml
+      .split("\n")
+      .map(stripDangerousMarkdownLinks)
+      .join("\n");
+    outputSegments.push(cleanedProse);
+  };
+
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/u.exec(trimmed);
+    if (fenceMatch) {
+      flushProse();
+      const marker = fenceMatch[1]![0]!;
+      const fenceLen = fenceMatch[1]!.length;
+      const closeRe = new RegExp(`^${marker}{${fenceLen},}\\s*$`, "u");
+      const codeBlockLines: string[] = [line];
+      index += 1;
+      while (index < lines.length) {
+        const candidate = lines[index]!;
+        codeBlockLines.push(candidate);
+        index += 1;
+        if (closeRe.test(candidate.trim())) {
+          break;
+        }
+      }
+      outputSegments.push(codeBlockLines.join("\n"));
+      continue;
+    }
+    proseBuffer.push(line);
+    index += 1;
+  }
+  flushProse();
+
+  return outputSegments
+    .join("\n")
     .replace(/\n{3,}/gu, "\n\n")
     .trim();
 }
@@ -335,7 +576,7 @@ export function sanitizedHtmlToMarkdown(rawHtml: string): string {
         if (tag === "br") return "\n";
         if (tag === "a") {
           const href = (el.getAttribute("href") ?? "").trim();
-          return href && !DANGEROUS_URI_SCHEME_RE.test(href)
+          return href && !isBlockedUriValue(href, { stripExternalUrls: false })
             ? `[${inner.trim() || href}](${href})`
             : inner;
         }

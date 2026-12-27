@@ -111,19 +111,41 @@ export function ArtifactExportMenu({
         }
       }
 
-      const { exportArtifactOffline } =
-        await import("./artifact-export-offline");
-      await exportArtifactOffline(
-        {
-          blob,
-          filename: preview.version.filename,
-          kind: preview.decision.kind,
-          objectUrl: preview.objectUrl,
-          textContent,
-          title: displayName,
-        },
-        format,
-      );
+      const {
+        MAX_OFFLINE_EXPORT_SOURCE_BYTES,
+        OfflineExportLimitError,
+        exportArtifactOffline,
+      } = await import("./artifact-export-offline");
+      try {
+        await exportArtifactOffline(
+          {
+            blob,
+            filename: preview.version.filename,
+            kind: preview.decision.kind,
+            objectUrl: preview.objectUrl,
+            textContent,
+            title: displayName,
+          },
+          format,
+        );
+      } catch (exportError) {
+        if (exportError instanceof OfflineExportLimitError) {
+          const limitMessage =
+            exportError.code === "TOO_MANY_BLOCKS"
+              ? translate(m.exportTooManyBlocks)
+              : translate(m.exportTooLarge, {
+                  maxMiB: Math.round(
+                    MAX_OFFLINE_EXPORT_SOURCE_BYTES / (1024 * 1024),
+                  ),
+                });
+          showToast({
+            message: limitMessage,
+            tone: "danger",
+          });
+          return;
+        }
+        throw exportError;
+      }
     } catch {
       showToast({
         message: translate(m.exportFailed),

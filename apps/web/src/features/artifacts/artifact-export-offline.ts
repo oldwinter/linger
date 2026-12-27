@@ -6,6 +6,9 @@ import { translate } from "@/i18n/language";
 
 import { artifactDiffExportMessages as m } from "./artifact-diff-export.messages";
 import {
+  MAX_OFFLINE_EXPORT_SOURCE_BYTES,
+  OfflineExportLimitError,
+  assertExportSourceWithinBounds,
   buildOfflineDocxBytes,
   buildOfflinePptxBytes,
   parseDocumentBlocks,
@@ -15,12 +18,16 @@ import {
 } from "./artifact-export-ooxml";
 import {
   escapeXml,
+  isSafeOfflineImageUrl,
   sanitizeExportFilename,
+  sanitizeSvgForOfflineExport,
   sanitizedHtmlToMarkdown,
   stripInvalidXmlChars,
   stripLingerPreviewScriptsFromHtml,
   stripLingerPreviewScriptsFromMarkdown,
 } from "./artifact-export-sanitize";
+
+export { MAX_OFFLINE_EXPORT_SOURCE_BYTES, OfflineExportLimitError };
 
 export type ArtifactExportFormat = "md" | "docx" | "pptx" | "pdf" | "png";
 
@@ -113,23 +120,36 @@ export function getAvailableExportFormats(
 
 async function resolveSourceText(
   source: ArtifactExportSource,
+  maxBytes: number = MAX_OFFLINE_EXPORT_SOURCE_BYTES,
 ): Promise<string> {
   if (typeof source.textContent === "string") {
+    assertExportSourceWithinBounds(source.textContent, maxBytes);
     return source.textContent;
   }
   if (source.blob) {
-    return source.blob.text();
+    if (source.blob.size > maxBytes) {
+      throw new OfflineExportLimitError(
+        "SOURCE_TOO_LARGE",
+        `Artifact blob (${source.blob.size} bytes) exceeds offline export limit of ${maxBytes} bytes.`,
+      );
+    }
+    const text = await source.blob.text();
+    assertExportSourceWithinBounds(text, maxBytes);
+    return text;
   }
   return "";
 }
 
 /**
- * Builds clean UTF-8 Markdown stripped of LingerX preview wrappers and scripts.
+ * Builds clean UTF-8 Markdown stripped of LingerX preview wrappers, scripts,
+ * event handlers, and dangerous URLs.
  */
 export function buildOfflineMarkdownString(input: {
   readonly content: string;
   readonly kind: ArtifactRendererKind;
+  readonly maxSourceBytes?: number;
 }): string {
+  assertExportSourceWithinBounds(input.content, input.maxSourceBytes);
   if (input.kind === "html") {
     return sanitizedHtmlToMarkdown(input.content);
   }
@@ -431,6 +451,11 @@ interface CanvasDrawOp {
 async function rasterizeImageUrlToPngBytes(
   imageUrl: string,
 ): Promise<Uint8Array | null> {
+  // Strictly allow only local blob: or safe raster data:image/* base64 URLs
+  // so PNG export can never trigger external network requests.
+  if (!isSafeOfflineImageUrl(imageUrl)) {
+    return null;
+  }
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     el.onload = () => resolve(el);
@@ -492,15 +517,19 @@ export async function buildOfflinePngBytes(
     try {
       let rasterized: Uint8Array | null = null;
       if (source.kind === "svg" && source.blob) {
+        if (source.blob.size > MAX_OFFLINE_EXPORT_SOURCE_BYTES) {
+          throw new OfflineExportLimitError(
+            "SOURCE_TOO_LARGE",
+            `SVG artifact exceeds offline export limit of ${MAX_OFFLINE_EXPORT_SOURCE_BYTES} bytes.`,
+          );
+        }
         const rawSvg = await source.blob.text();
-        const sanitizedSvg = stripLingerPreviewScriptsFromHtml(rawSvg, {
-          stripExternalUrls: true,
-        });
+        const sanitizedSvg = sanitizeSvgForOfflineExport(rawSvg);
         rasterized = await withScopedObjectUrl(
           new Blob([sanitizedSvg], { type: "image/svg+xml" }),
           rasterizeImageUrlToPngBytes,
         );
-      } else if (source.objectUrl) {
+      } else if (source.objectUrl && isSafeOfflineImageUrl(source.objectUrl)) {
         rasterized = await rasterizeImageUrlToPngBytes(source.objectUrl);
       } else if (source.blob) {
         rasterized = await withScopedObjectUrl(
@@ -511,7 +540,10 @@ export async function buildOfflinePngBytes(
       if (rasterized) {
         return rasterized;
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof OfflineExportLimitError) {
+        throw error;
+      }
       // Fall through to structured document/fallback canvas rendering.
     }
   }
@@ -769,10 +801,25 @@ export async function buildOfflinePngBytes(
   return new Uint8Array(await pngBlob.arrayBuffer());
 }
 
-function triggerOfflinePrintFrame(printableHtml: string): void {
-  if (typeof document === "undefined") return;
+export const OFFLINE_PRINT_IFRAME_TIMEOUT_MS = 15_000;
+
+/**
+ * Mounts a hidden sandboxed offline print iframe and guarantees once-only
+ * cleanup across `afterprint`, `error`, synchronous `print()` failures, and
+ * a bounded fallback timeout so no iframe ever leaks in `document.body`.
+ */
+export function triggerOfflinePrintFrame(
+  printableHtml: string,
+  options?: { readonly cleanupTimeoutMs?: number },
+): () => void {
+  if (typeof document === "undefined") {
+    return () => undefined;
+  }
+  const cleanupTimeoutMs =
+    options?.cleanupTimeoutMs ?? OFFLINE_PRINT_IFRAME_TIMEOUT_MS;
   const iframe = document.createElement("iframe");
   iframe.setAttribute("aria-hidden", "true");
+  iframe.setAttribute("data-linger-offline-print-frame", "1");
   iframe.style.position = "fixed";
   iframe.style.width = "0";
   iframe.style.height = "0";
@@ -781,23 +828,58 @@ function triggerOfflinePrintFrame(printableHtml: string): void {
   iframe.style.pointerEvents = "none";
   // Zero scripts inside the print iframe; only allow-modals so print() opens safely.
   iframe.setAttribute("sandbox", "allow-same-origin allow-modals");
-  iframe.srcdoc = printableHtml;
+
+  let cleanedUp = false;
+  let fallbackTimer: number | null = null;
+  let attachedWin: Window | null = null;
 
   const cleanup = () => {
-    window.setTimeout(() => {
-      iframe.remove();
-    }, 1000);
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (attachedWin) {
+      try {
+        attachedWin.removeEventListener("afterprint", cleanup);
+      } catch {
+        // Ignore detached frame access errors.
+      }
+      attachedWin = null;
+    }
+    iframe.removeEventListener("error", cleanup);
+    iframe.onload = null;
+    iframe.remove();
   };
 
+  iframe.addEventListener("error", cleanup, { once: true });
+  fallbackTimer = window.setTimeout(cleanup, cleanupTimeoutMs);
+
   iframe.onload = () => {
+    if (cleanedUp) return;
+    const frameWin = iframe.contentWindow;
+    if (!frameWin) {
+      cleanup();
+      return;
+    }
+    attachedWin = frameWin;
     try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } finally {
+      frameWin.addEventListener("afterprint", cleanup, { once: true });
+    } catch {
+      // Fallback timeout still guarantees removal.
+    }
+    try {
+      frameWin.focus();
+      frameWin.print();
+    } catch {
       cleanup();
     }
   };
+
+  iframe.srcdoc = printableHtml;
   document.body.appendChild(iframe);
+  return cleanup;
 }
 
 function notifyExportSuccess(input: {
@@ -862,7 +944,8 @@ export async function exportArtifactOffline(
     format,
   );
   const desktopBridge = getDesktopExportBridge();
-  const rawText = await resolveSourceText(source);
+  const isTextBackedSource = source.kind !== "image" && source.kind !== "svg";
+  const rawText = isTextBackedSource ? await resolveSourceText(source) : "";
   const ooxmlSourceKind =
     source.kind === "html"
       ? "html"

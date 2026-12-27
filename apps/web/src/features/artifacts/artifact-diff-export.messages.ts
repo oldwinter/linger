@@ -61,6 +61,10 @@ export const artifactDiffExportMessages = defineMessages("artifactDiffExport", {
   exportSuccess: "Exported {filename}",
   exportPdfPrintOpened: "Prepared offline PDF print view for {filename}",
   exportFailed: "Export failed. Please try again.",
+  exportTooLarge:
+    "This artifact is too large for local offline export (maximum {maxMiB} MiB).",
+  exportTooManyBlocks:
+    "This artifact has too many sections for local offline export.",
   exportShowInFinder: "Show in Finder",
   exportShowInExplorer: "Show in Explorer",
   exportShowInFileManager: "Show in File Manager",

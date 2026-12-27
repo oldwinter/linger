@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   escapeXml,
+  isSafeOfflineImageUrl,
   sanitizeExportFilename,
+  sanitizeSvgForOfflineExport,
   sanitizedHtmlToMarkdown,
   stripInvalidXmlChars,
   stripLingerPreviewScriptsFromHtml,
@@ -104,5 +106,88 @@ describe("artifact-export-sanitize", () => {
       "Draft_.pdf",
     );
     expect(sanitizeExportFilename("...", "png")).toBe("artifact.png");
+  });
+
+  it("closes adversarial Markdown sanitizer bypasses while preserving fenced code blocks", () => {
+    const adversarialMd = [
+      "# Security Brief",
+      "<script>alert(1)</script>",
+      "<ScRiPt>evil()</ScRiPt>",
+      "<scr<script>ipt>nested()</scr</script>ipt>",
+      '<iframe srcdoc="<script>alert(2)</script>"></iframe>',
+      "<img src=x onerror=alert(3)>",
+      "<svg/onload=alert(4)>",
+      '<a href="javascript:alert(5)">Bad Html Link</a>',
+      "[Click Me](javascript:alert(6))",
+      "[Run Script](<vbscript:msgbox(7)>)",
+      "[Html Data](data:text/html,<script>alert(8)</script>)",
+      "[Safe Docs](https://docs.example.com/guide)",
+      "```ts",
+      'const literalExample = "<script>safe-in-fence</script>";',
+      "```",
+      "<script src='https://evil.test/unclosed.js'",
+    ].join("\n\n");
+
+    const clean = stripLingerPreviewScriptsFromMarkdown(adversarialMd);
+
+    expect(clean).toContain("# Security Brief");
+    expect(clean).toContain("[Safe Docs](https://docs.example.com/guide)");
+    // Fenced code literal stays intact for honest code documentation.
+    expect(clean).toContain(
+      'const literalExample = "<script>safe-in-fence</script>";',
+    );
+
+    // Strip the fenced code block before asserting zero executable vectors outside fences.
+    const outsideFence = clean.replace(/```ts[\s\S]*?```/gu, "");
+    expect(outsideFence).not.toMatch(/<script/iu);
+    expect(outsideFence).not.toMatch(/<iframe/iu);
+    expect(outsideFence).not.toMatch(/srcdoc/iu);
+    expect(outsideFence).not.toMatch(/onerror/iu);
+    expect(outsideFence).not.toMatch(/onload/iu);
+    expect(outsideFence).not.toMatch(/javascript:/iu);
+    expect(outsideFence).not.toMatch(/vbscript:/iu);
+    expect(outsideFence).not.toMatch(/data:text\/html/iu);
+    expect(outsideFence).toContain("Click Me");
+    expect(outsideFence).toContain("Run Script");
+  });
+
+  it("strictly validates offline image URLs and strips external/CSS URLs from SVG", () => {
+    expect(isSafeOfflineImageUrl("blob:http://localhost/abc-123")).toBe(true);
+    expect(
+      isSafeOfflineImageUrl("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="),
+    ).toBe(true);
+    expect(isSafeOfflineImageUrl("https://example.com/tracker.png")).toBe(
+      false,
+    );
+    expect(isSafeOfflineImageUrl("http://evil.test/a.png")).toBe(false);
+    expect(isSafeOfflineImageUrl("//evil.test/x.png")).toBe(false);
+    expect(isSafeOfflineImageUrl("file:///etc/passwd")).toBe(false);
+    expect(isSafeOfflineImageUrl("javascript:alert(1)")).toBe(false);
+    expect(
+      isSafeOfflineImageUrl("data:text/html,<script>alert(1)</script>"),
+    ).toBe(false);
+    expect(
+      isSafeOfflineImageUrl("data:image/svg+xml,<svg onload=alert(1)/>"),
+    ).toBe(false);
+
+    const dirtySvg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" onload="alert(1)">
+      <style>
+        @import url("https://evil.test/font.css");
+        .bg { background-image: url(https://evil.test/bg.png); fill: url(#localGrad); }
+      </style>
+      <defs><linearGradient id="localGrad"><stop offset="0%" stop-color="#fff"/></linearGradient></defs>
+      <rect class="bg" width="100" height="100" style="background: url(//evil.test/inline.png)" />
+      <image href="https://example.com/tracker.png" width="20" height="20" />
+      <use xlink:href="//evil.test/x.svg#icon" />
+      <script>alert(2)</script>
+    </svg>`;
+
+    const cleanSvg = sanitizeSvgForOfflineExport(dirtySvg);
+    expect(cleanSvg).toContain("localGrad");
+    expect(cleanSvg).not.toContain("example.com/tracker.png");
+    expect(cleanSvg).not.toContain("evil.test");
+    expect(cleanSvg).not.toMatch(/<script/iu);
+    expect(cleanSvg).not.toMatch(/onload/iu);
+    expect(cleanSvg).not.toMatch(/@import/iu);
   });
 });

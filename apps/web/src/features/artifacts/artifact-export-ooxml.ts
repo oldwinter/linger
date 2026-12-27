@@ -5,6 +5,42 @@ import {
   stripLingerPreviewScriptsFromMarkdown,
 } from "./artifact-export-sanitize";
 
+export const MAX_OFFLINE_EXPORT_SOURCE_BYTES = 2 * 1024 * 1024;
+export const MAX_OFFLINE_EXPORT_PARSED_BLOCKS = 4_000;
+
+export type OfflineExportLimitCode = "SOURCE_TOO_LARGE" | "TOO_MANY_BLOCKS";
+
+/** Deterministic error thrown when an artifact exceeds safe offline export bounds. */
+export class OfflineExportLimitError extends Error {
+  readonly code: OfflineExportLimitCode;
+
+  constructor(code: OfflineExportLimitCode, message: string) {
+    super(message);
+    this.name = "OfflineExportLimitError";
+    this.code = code;
+  }
+}
+
+/** Rejects source text exceeding `maxBytes` (default 2 MiB UTF-8) before parsing. */
+export function assertExportSourceWithinBounds(
+  content: string,
+  maxBytes: number = MAX_OFFLINE_EXPORT_SOURCE_BYTES,
+): void {
+  if (content.length > maxBytes) {
+    throw new OfflineExportLimitError(
+      "SOURCE_TOO_LARGE",
+      `Artifact content exceeds offline export limit of ${maxBytes} bytes.`,
+    );
+  }
+  const byteLength = new TextEncoder().encode(content).byteLength;
+  if (byteLength > maxBytes) {
+    throw new OfflineExportLimitError(
+      "SOURCE_TOO_LARGE",
+      `Artifact content (${byteLength} bytes) exceeds offline export limit of ${maxBytes} bytes.`,
+    );
+  }
+}
+
 export interface InlineRun {
   readonly text: string;
   readonly bold?: boolean;
@@ -123,7 +159,16 @@ function isTableSeparatorLine(line: string): boolean {
 export function parseDocumentBlocks(
   rawContent: string,
   sourceKind: "markdown" | "html" | "text" | "csv" = "markdown",
+  options?: {
+    readonly maxSourceBytes?: number;
+    readonly maxBlocks?: number;
+  },
 ): DocumentBlock[] {
+  const maxSourceBytes =
+    options?.maxSourceBytes ?? MAX_OFFLINE_EXPORT_SOURCE_BYTES;
+  const maxBlocks = options?.maxBlocks ?? MAX_OFFLINE_EXPORT_PARSED_BLOCKS;
+  assertExportSourceWithinBounds(rawContent, maxSourceBytes);
+
   const markdown =
     sourceKind === "html"
       ? sanitizedHtmlToMarkdown(rawContent)
@@ -136,6 +181,15 @@ export function parseDocumentBlocks(
     .replace(/\r/gu, "\n")
     .split("\n");
   const blocks: DocumentBlock[] = [];
+  const pushBlock = (block: DocumentBlock) => {
+    if (blocks.length >= maxBlocks) {
+      throw new OfflineExportLimitError(
+        "TOO_MANY_BLOCKS",
+        `Artifact exceeds maximum offline export block limit of ${maxBlocks}.`,
+      );
+    }
+    blocks.push(block);
+  };
   let index = 0;
 
   while (index < lines.length) {
@@ -167,7 +221,7 @@ export function parseDocumentBlocks(
         codeLines.push(lines[index]!);
         index += 1;
       }
-      blocks.push({
+      pushBlock({
         code: codeLines.join("\n"),
         kind: "code",
         language,
@@ -177,7 +231,7 @@ export function parseDocumentBlocks(
 
     // Horizontal rule.
     if (/^(?:[-*_]\s*){3,}$/u.test(trimmed)) {
-      blocks.push({ kind: "hr" });
+      pushBlock({ kind: "hr" });
       index += 1;
       continue;
     }
@@ -192,7 +246,7 @@ export function parseDocumentBlocks(
         | 4
         | 5
         | 6;
-      blocks.push({
+      pushBlock({
         kind: "heading",
         level,
         runs: parseInlineRuns(headingMatch[2]!),
@@ -218,7 +272,7 @@ export function parseDocumentBlocks(
         rows.push(cells.slice(0, headers.length));
         index += 1;
       }
-      blocks.push({ headers, kind: "table", rows });
+      pushBlock({ headers, kind: "table", rows });
       continue;
     }
 
@@ -229,7 +283,7 @@ export function parseDocumentBlocks(
         quoteLines.push(lines[index]!.trim().replace(/^>\s?/u, ""));
         index += 1;
       }
-      blocks.push({
+      pushBlock({
         kind: "blockquote",
         runs: parseInlineRuns(quoteLines.join(" ")),
       });
@@ -245,7 +299,7 @@ export function parseDocumentBlocks(
         );
         index += 1;
       }
-      blocks.push({ items, kind: "list", ordered: false });
+      pushBlock({ items, kind: "list", ordered: false });
       continue;
     }
 
@@ -261,7 +315,7 @@ export function parseDocumentBlocks(
         );
         index += 1;
       }
-      blocks.push({ items, kind: "list", ordered: true });
+      pushBlock({ items, kind: "list", ordered: true });
       continue;
     }
 
@@ -287,7 +341,7 @@ export function parseDocumentBlocks(
       paraLines.push(next);
       index += 1;
     }
-    blocks.push({
+    pushBlock({
       kind: "paragraph",
       runs: parseInlineRuns(paraLines.join(" ")),
     });
@@ -482,11 +536,18 @@ export async function buildOfflineDocxBytes(input: {
   readonly title: string;
   readonly content: string;
   readonly sourceKind?: "markdown" | "html" | "text" | "csv";
+  readonly maxSourceBytes?: number;
+  readonly maxBlocks?: number;
 }): Promise<Uint8Array> {
+  assertExportSourceWithinBounds(input.content, input.maxSourceBytes);
   const { default: JSZip } = await import("jszip");
   const blocks = parseDocumentBlocks(
     input.content,
     input.sourceKind ?? "markdown",
+    {
+      maxBlocks: input.maxBlocks,
+      maxSourceBytes: input.maxSourceBytes,
+    },
   );
   const hasLeadingH1 =
     blocks.length > 0 &&
@@ -815,11 +876,18 @@ export async function buildOfflinePptxBytes(input: {
   readonly title: string;
   readonly content: string;
   readonly sourceKind?: "markdown" | "html" | "text" | "csv";
+  readonly maxSourceBytes?: number;
+  readonly maxBlocks?: number;
 }): Promise<Uint8Array> {
+  assertExportSourceWithinBounds(input.content, input.maxSourceBytes);
   const { default: JSZip } = await import("jszip");
   const blocks = parseDocumentBlocks(
     input.content,
     input.sourceKind ?? "markdown",
+    {
+      maxBlocks: input.maxBlocks,
+      maxSourceBytes: input.maxSourceBytes,
+    },
   );
   const slides = buildSlidesFromBlocks(input.title, blocks);
 

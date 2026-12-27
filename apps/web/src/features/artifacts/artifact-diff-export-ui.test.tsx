@@ -21,6 +21,48 @@ import {
   setArtifactLastViewed,
 } from "./artifact-last-viewed";
 
+function installWorkingLocalStorage(): () => void {
+  try {
+    const existing = window.localStorage;
+    if (
+      existing &&
+      typeof existing.getItem === "function" &&
+      typeof existing.setItem === "function" &&
+      typeof existing.removeItem === "function"
+    ) {
+      existing.setItem("__probe__", "1");
+      existing.removeItem("__probe__");
+      return () => undefined;
+    }
+  } catch {
+    // Fall through to in-memory Storage shim under plain `vitest run`.
+  }
+  const store = new Map<string, string>();
+  const original = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      clear: () => store.clear(),
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      key: (i: number) => [...store.keys()][i] ?? null,
+      get length() {
+        return store.size;
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    } satisfies Storage,
+  });
+  return () => {
+    if (original) Object.defineProperty(window, "localStorage", original);
+  };
+}
+
+let restoreStorage: (() => void) | null = null;
+
 async function createMultiVersionMarkdownFixture() {
   const runtime = createDocumentTestRuntime();
   const v1File = new File(
@@ -106,6 +148,7 @@ async function createMultiVersionMarkdownFixture() {
 
 describe("ArtifactPreviewSurface version diff, lossless restore, and offline export", () => {
   beforeEach(() => {
+    restoreStorage = installWorkingLocalStorage();
     clearArtifactLastViewedStorage();
     clearToasts();
     resetLanguageForTest();
@@ -115,6 +158,8 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
     clearArtifactLastViewedStorage();
     clearToasts();
     resetLanguageForTest();
+    restoreStorage?.();
+    restoreStorage = null;
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     vi.restoreAllMocks();
   });
@@ -122,9 +167,13 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
   it("shows restrained change banner since last viewed, toggles XSS-safe Before/After diff, restores losslessly, and exports via Desktop toast", async () => {
     const { runtime, updatedDoc, v1, v2 } =
       await createMultiVersionMarkdownFixture();
+    const docRoomId = updatedDoc.from?.find(
+      (source) => source?.binding_kind === "room",
+    )?.context_id;
+    const scope = { roomId: docRoomId, tenantId: updatedDoc.tenant_id };
 
-    // Simulate user previously viewed v1.
-    setArtifactLastViewed(updatedDoc.id, 1, { now: 1_000 });
+    // Simulate user previously viewed v1 in this tenant/room scope.
+    setArtifactLastViewed(updatedDoc.id, 1, { ...scope, now: 1_000 });
 
     const saveExportedFile = vi.fn().mockResolvedValue({
       ok: true,
@@ -165,7 +214,7 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
     await waitFor(() => {
       expect(banner.textContent).toContain("Changed in 3 places since v1");
     });
-    expect(getArtifactLastViewed(updatedDoc.id)?.versionNumber).toBe(1);
+    expect(getArtifactLastViewed(updatedDoc.id, scope)?.versionNumber).toBe(1);
 
     // 2. Toggle Before / After comparison in-place.
     fireEvent.click(screen.getByTestId("artifact-banner-compare-btn"));
@@ -224,7 +273,11 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
   it("localizes change banner and diff controls cleanly in zh-CN", async () => {
     await setLanguage("zh-CN");
     const { runtime, updatedDoc } = await createMultiVersionMarkdownFixture();
-    setArtifactLastViewed(updatedDoc.id, 1, { now: 1_000 });
+    const docRoomId = updatedDoc.from?.find(
+      (source) => source?.binding_kind === "room",
+    )?.context_id;
+    const scope = { roomId: docRoomId, tenantId: updatedDoc.tenant_id };
+    setArtifactLastViewed(updatedDoc.id, 1, { ...scope, now: 1_000 });
 
     render(
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -241,6 +294,58 @@ describe("ArtifactPreviewSurface version diff, lossless restore, and offline exp
 
     fireEvent.click(screen.getByTestId("artifact-banner-mark-read-btn"));
     expect(screen.queryByTestId("artifact-change-banner")).toBeNull();
-    expect(getArtifactLastViewed(updatedDoc.id)?.versionNumber).toBe(2);
+    expect(getArtifactLastViewed(updatedDoc.id, scope)?.versionNumber).toBe(2);
+  });
+
+  it("prevents duplicate restore mutations when Restore is clicked twice synchronously", async () => {
+    const { runtime, updatedDoc, v1 } =
+      await createMultiVersionMarkdownFixture();
+    const docRoomId = updatedDoc.from?.find(
+      (source) => source?.binding_kind === "room",
+    )?.context_id;
+    setArtifactLastViewed(updatedDoc.id, 1, {
+      now: 1_000,
+      roomId: docRoomId,
+      tenantId: updatedDoc.tenant_id,
+    });
+
+    let resolveUpload!: (version: TeamHubDocumentVersion) => void;
+    const uploadSpy = vi
+      .spyOn(runtime.client, "uploadDocumentVersion")
+      .mockImplementation(
+        () =>
+          new Promise<TeamHubDocumentVersion>((resolve) => {
+            resolveUpload = resolve;
+          }),
+      );
+
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <ArtifactPreviewSurface document={updatedDoc} node={updatedDoc} />
+      </TeamHubRuntimeProvider>,
+    );
+
+    fireEvent.click(await screen.findByTestId("artifact-banner-compare-btn"));
+    await screen.findByTestId("artifact-diff-unified");
+
+    const restoreBtn = screen.getByTestId("artifact-restore-version-btn");
+    // Fire two synchronous back-to-back clicks before React re-renders.
+    fireEvent.click(restoreBtn);
+    fireEvent.click(restoreBtn);
+
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+    });
+
+    resolveUpload({
+      ...v1,
+      id: "version-restored-v3",
+      version_number: 3,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("artifact-diff-view")).toBeNull();
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -113,6 +113,8 @@ export function ArtifactPreviewSurface({
   openDocumentHref,
   onToggleFullScreen,
   pinnedVersion,
+  roomId,
+  tenantId,
   variant = "default",
   versionId: requestedVersionId,
 }: {
@@ -126,6 +128,8 @@ export function ArtifactPreviewSurface({
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
   pinnedVersion?: boolean;
+  roomId?: string;
+  tenantId?: string;
   variant?: "default" | "sidebar";
   versionId?: string;
 }) {
@@ -681,12 +685,21 @@ export function ArtifactPreviewSurface({
       ? (effectiveDownloadState.errorMessage ?? t(m.downloadFailed))
       : null;
 
+  const resolvedTenantId = tenantId ?? fullDocument?.tenant_id;
+  const resolvedRoomId =
+    roomId ??
+    (Array.isArray(fullDocument?.from)
+      ? fullDocument.from.find((source) => source?.binding_kind === "room")
+          ?.context_id
+      : undefined);
   const latestVersionNumber =
     preview?.version.version_number ?? incomingVersionNumber;
   const lastViewedSession = useArtifactLastViewedSession({
     artifactId: documentId,
     disabled: isHistoricalVersion || Boolean(error) || !preview,
     latestVersionNumber,
+    roomId: resolvedRoomId,
+    tenantId: resolvedTenantId,
   });
   const diffable = isDiffableArtifactKind(preview?.decision.kind);
   const diffActive =
