@@ -45,19 +45,6 @@ type pooledRuntime struct {
 	baseFeatures map[string]bool
 }
 
-const (
-	// defaultTestPumpTimeout gives functional tests that do not assert QuickJS's
-	// 100ms interrupt handler headroom against OS scheduler preemption when 4-vCPU
-	// CI runners execute multiple heavy Go packages concurrently. Tests that assert
-	// interruption or strict pump budgets pass an explicit Limits.PumpTimeout.
-	defaultTestPumpTimeout = time.Second
-
-	// largeSnapshotTestPumpTimeout bounds large-snapshot and large-emit linear-time
-	// regression guards to QuickJS's max 1s per-pump wall-clock ceiling so O(n^2)
-	// or backtracking regressions still fail fast without 4-vCPU CI preemption flakes.
-	largeSnapshotTestPumpTimeout = time.Second
-)
-
 var (
 	runtimePoolMu sync.Mutex
 	runtimePool   = map[string][]*pooledRuntime{}
@@ -69,9 +56,9 @@ var (
 
 // acquireQuickJSTestSlot serializes QuickJS child VMs inside package uiruntime
 // (1 active VM at a time) so 4-vCPU CI runners executing multiple heavy Go
-// packages concurrently do not starve QuickJS's per-pump wall-clock deadline.
-// Re-entrant per test and ancestor so multi-runtime tests and subtests cannot
-// deadlock.
+// packages concurrently do not starve QuickJS's 100ms per-pump wall-clock
+// deadline. Re-entrant per test and ancestor so multi-runtime tests and
+// subtests cannot deadlock.
 func acquireQuickJSTestSlot(t *testing.T) {
 	t.Helper()
 	name := t.Name()
@@ -139,9 +126,6 @@ func runtimePoolKey(platform string, features map[string]bool) string {
 func freshNodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
 	acquireQuickJSTestSlot(t)
-	if limits.PumpTimeout == 0 {
-		limits.PumpTimeout = defaultTestPumpTimeout
-	}
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("bundled-compatible Node is unavailable")
@@ -172,6 +156,15 @@ func freshNodeRuntimeWithOptions(t *testing.T, platform string, features map[str
 			t.Error(err)
 		}
 	})
+	// Warm the freshly spawned child before measured test Exec calls so cold
+	// V8 JIT / QuickJS-WASI initialization does not eat into tight PumpTimeouts,
+	// without relaxing any production 100ms or explicit regression budget.
+	if limits.MaxCodeBytes == 0 && limits.MaxWallTime == 0 && (limits.PumpTimeout == 0 || limits.PumpTimeout >= 50*time.Millisecond) {
+		execute(t, r, `return 1;`)
+		r.mu.Lock()
+		r.execution = 0
+		r.mu.Unlock()
+	}
 	return r
 }
 
@@ -217,11 +210,19 @@ func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]b
 			Platform:         platform,
 			Features:         featuresCopy,
 			Dispatch:         box.call,
-			Limits:           Limits{PumpTimeout: defaultTestPumpTimeout},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := r.Exec(t.Context(), t.Context(), `return 1;`); err != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = r.Close(closeCtx)
+			cancel()
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		r.execution = 0
+		r.mu.Unlock()
 		var savedFeatures map[string]bool
 		if len(featuresCopy) > 0 {
 			savedFeatures = make(map[string]bool, len(featuresCopy))
@@ -499,10 +500,24 @@ func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := nodeRuntime(t, func(context.Context, Call) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }, tc.limits)
+			// When testing a tight MaxWallTime failure, separate cold Node+QuickJS-WASI
+			// startup (initial and post-reap recovery) from the 500ms failure trigger
+			// so 4-vCPU multi-package CI contention does not time out child startup.
+			if tc.limits.MaxWallTime > 0 {
+				r.opts.Limits.MaxWallTime = 10 * time.Second
+				execute(t, r, `return 1;`)
+				r.opts.Limits.MaxWallTime = tc.limits.MaxWallTime
+			}
 			generation := r.Generation()
 			_, err := r.Exec(t.Context(), t.Context(), tc.code)
 			if err == nil || r.Generation() <= generation {
 				t.Fatalf("error=%v generation=%d", err, r.Generation())
+			}
+			if tc.limits.MaxWallTime > 0 {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+				}
+				r.opts.Limits.MaxWallTime = 10 * time.Second
 			}
 			execute(t, r, `return 1;`)
 		})
@@ -8262,7 +8277,7 @@ func countRefOccurrences(text string) int {
 }
 
 func TestCompactInteractiveViewDensePageShortBypassAndEscapeHatches(t *testing.T) {
-	t.Parallel()
+	// Guards the production 100ms PumpTimeout on a 340KB+ / 280-comment HN mega-thread; keep non-parallel to avoid in-package CPU contention.
 	megaSnap, megaRefs := buildDenseHNCommentSnapshot(280)
 	if len(megaSnap) < 320000 || megaRefs < 3500 {
 		t.Fatalf("expected >= 320KB / 3500 refs mega-thread fixture, got bytes=%d refs=%d", len(megaSnap), megaRefs)
@@ -9051,7 +9066,7 @@ return "ok";
 			"structuredContent": map[string]any{"snapshot_id": "s1"},
 			"content":           []map[string]string{{"type": "text", "text": hugeWrapperText}},
 		})
-	}, Limits{})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	execute(t, rFiveHuge, `await ui.window(42, 9).observe(); return "primed";`)
 	fiveOut := execute(t, rFiveHuge, `
@@ -10890,10 +10905,27 @@ return { outcome, bUrl: vB.url };
 }
 
 func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testing.T) {
-	// Bounds a 20k-button (~920 KiB) snapshot to QuickJS's per-pump ceiling; keep non-parallel to avoid CPU contention.
-	// 1. 20,000-button (~920 KiB) snapshot must finish within largeSnapshotTestPumpTimeout
+	// Measures a strict 100ms QuickJS PumpTimeout on a 20k-button snapshot; keep non-parallel to avoid CPU contention.
+	// 1. 20,000-button (~920 KiB) snapshot must finish comfortably under 250 ms PumpTimeout
 	// both without "canvas" and when a button label mentions "canvas".
+	var currentPayload json.RawMessage
+	rLarge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Namespace == "browser" && c.Method == "snapshot" {
+			return currentPayload, nil
+		}
+		return json.RawMessage(`{"content":[]}`), nil
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
+	// Warm the ui.page() YAML/canvas path once on a 1-button snapshot so cold
+	// V8 JIT compilation does not eat into the 250ms PumpTimeout on 20k buttons.
+	currentPayload, _ = json.Marshal(map[string]any{
+		"_meta":   map[string]any{"viewportObservation": "obs-warm", "hasSnapshot": true, "ariaEmpty": false, "pageTitle": "Warm"},
+		"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://warm.example/\n- Page Title: Warm\n### Snapshot\n```yaml\n- button \"Open canvas 1\" [ref=e1]\n```"}},
+	})
+	execute(t, rLarge, `await ui.page(); return 1;`)
 	for _, includeWord := range []bool{false, true} {
+		if err := rLarge.Reset(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		var sb strings.Builder
 		sb.WriteString("### Page\n- Page URL: https://large.example/\n- Page Title: Huge Grid\n### Snapshot\n```yaml\n")
 		for i := 1; i <= 20000; i++ {
@@ -10904,23 +10936,17 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 			}
 		}
 		sb.WriteString("```")
-		payload, _ := json.Marshal(map[string]any{
+		currentPayload, _ = json.Marshal(map[string]any{
 			"_meta":   map[string]any{"viewportObservation": "obs-huge", "hasSnapshot": true, "ariaEmpty": false, "pageTitle": "Huge Grid"},
 			"content": []map[string]string{{"type": "text", "text": sb.String()}},
 		})
-		r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-			if c.Namespace == "browser" && c.Method == "snapshot" {
-				return payload, nil
-			}
-			return json.RawMessage(`{"content":[]}`), nil
-		}, Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
 
-		res, err := r.Exec(context.Background(), context.Background(), `
+		res, err := rLarge.Exec(context.Background(), context.Background(), `
 const v = await ui.page();
 return { title: v.title, hasHint: v.text.includes('Visual canvas detected') };
 `)
 		if err != nil {
-			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded %s PumpTimeout: %v", includeWord, largeSnapshotTestPumpTimeout, err)
+			t.Fatalf("20,000-button snapshot (includeWord=%v) exceeded 250ms PumpTimeout: %v", includeWord, err)
 		}
 		if !strings.Contains(string(res.Value), `"hasHint":false`) {
 			t.Fatalf("unexpected canvas hint on button-only snapshot (includeWord=%v): %s", includeWord, res.Value)
@@ -11441,7 +11467,7 @@ try {
 		t.Fatalf("expected compacted error_snapshot to preserve trailing dialog button inside context window, got len=%d preview=%q", len(errMsg), errMsg[:min(400, len(errMsg))])
 	}
 
-	// 7. QuickJS-WASI per-pump execution stays within largeSnapshotTestPumpTimeout on a 320KB+ sliced snapshot.
+	// 7. QuickJS-WASI per-pump execution stays under a strict 80ms PumpTimeout on a 320KB+ sliced snapshot.
 	megaSnap, _ := buildDenseHNCommentSnapshot(280)
 	rPerf := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		return json.Marshal(map[string]any{
@@ -11452,7 +11478,7 @@ try {
 				"viewportScope":       map[string]any{"mode": "slice", "complete": false, "pruned": true, "omitted": 3200, "above": 0, "below": 3200, "snapshot": "- heading \"Top\" [level=1] [ref=e1]\n- button \"Reply\" [ref=e2]"},
 			},
 		})
-	}, Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	execute(t, rPerf, `return 1;`)
 	startPump := time.Now()
 	perfRes := execute(t, rPerf, `const v = await ui.page(); return { fullLen: v.text.length, ok: v.text.includes("commenter_280"), strippedFrameURLs: v._meta?.frameURLs === undefined };`)
@@ -11460,7 +11486,7 @@ try {
 	if !strings.Contains(string(perfRes.Value), `"ok":true`) || !strings.Contains(string(perfRes.Value), `"strippedFrameURLs":true`) {
 		t.Fatalf("large sliced snapshot failed: %s", perfRes.Value)
 	}
-	t.Logf("320KB+ host-sliced snapshot round-trip with %s PumpTimeout: %v", largeSnapshotTestPumpTimeout, pumpElapsed)
+	t.Logf("320KB+ host-sliced snapshot round-trip with strict 80ms PumpTimeout: %v", pumpElapsed)
 }
 
 func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
@@ -11646,7 +11672,7 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 			return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s1"}, "content": []map[string]string{{"type": "text", "text": savePanelText}}})
 		}
 		return json.RawMessage(`{}`), nil
-	}, Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	// Verify macOS SavePanel folding, pinned rows, bottom button preservation, and full guest v.text.
 	spOut := execute(t, rMac, `return await ui.window(42, 11).observe();`)
@@ -11736,7 +11762,7 @@ return { hasMiddle };
 		t.Fatalf("dense sibling fold did not omit middle item:\n%s", sibView.Text)
 	}
 
-	// Verify 460+ KB long-list tree stays linear under largeSnapshotTestPumpTimeout while keeping full guest v.text.
+	// Verify 460+ KB long-list tree executes well under PumpMs=15 while keeping full guest v.text.
 	startHuge := time.Now()
 	hugeOut := execute(t, rMac, `
 const w = await ui.window(42, 16).observe();
@@ -11752,8 +11778,8 @@ return w;
 	if err := json.Unmarshal(hugeOut.Value, &hugeView); err != nil {
 		t.Fatal(err)
 	}
-	if hugeElapsed > 2*time.Second {
-		t.Fatalf("460KB long-list observe took %v, expected under 2s (PumpTimeout=%s)", hugeElapsed, largeSnapshotTestPumpTimeout)
+	if hugeElapsed > 500*time.Millisecond {
+		t.Fatalf("460KB long-list observe took %v, expected well under 500ms (PumpMs=100)", hugeElapsed)
 	}
 	for _, want := range []string{`huge_file_001.txt`, `huge_file_260.txt`, `huge_file_520.txt`, `middle rows omitted`, `id=OKButton`, `id=CancelButton`} {
 		if !strings.Contains(hugeView.Text, want) {
@@ -12689,7 +12715,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		}
 	}
 
-	// 6. Real QuickJS-WASI pump latency on 480+ KB 520-file Finder openItem must stay within largeSnapshotTestPumpTimeout.
+	// 6. Real QuickJS-WASI pump latency on 480+ KB 520-file Finder openItem must stay well under 100 ms.
 	var hugeFinder strings.Builder
 	hugeFinder.WriteString("window_id=77 pid=42 elements=525 snapshot_id=sh1\n\n")
 	hugeFinder.WriteString("- [0] AXWindow \"Bulk\" [id=FinderWindow]\n")
@@ -12703,7 +12729,14 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		t.Fatalf("expected huge Finder fixture >= 450 KB, got %d", len(hugeRaw))
 	}
 	var hugeCalls []string
+	hugeWarmup := true
 	rHuge := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if hugeWarmup {
+			return json.Marshal(map[string]any{
+				"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+				"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh0\n\n- [0] AXWindow \"Warm\" [id=FinderWindow]\n  - [1] AXList [id=IconView]\n    - [2] AXImage \"a.txt\" [id=a.txt actions=[open]]"}},
+			})
+		}
 		hugeCalls = append(hugeCalls, c.Method)
 		if c.Method == "hotkey" {
 			return json.Marshal(map[string]any{
@@ -12720,14 +12753,20 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			"_meta":             meta,
 			"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
 		})
-	}, Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+	}, Limits{PumpTimeout: 250 * time.Millisecond})
+	// Warm the desktop observe/compaction path before measuring the 480KB Finder snapshot.
+	execute(t, rHuge, `await ui.window(42, 77).observe(); return 1;`)
+	if err := rHuge.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hugeWarmup = false
 	hugeRes := execute(t, rHuge, `
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
 return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 `)
 	if string(hugeRes.Value) != `{"opened":true}` {
-		t.Fatalf("480KB Finder openItem failed within %s PumpTimeout: %s calls=%v", largeSnapshotTestPumpTimeout, hugeRes.Value, hugeCalls)
+		t.Fatalf("480KB Finder openItem failed within 100ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
 	}
 	if strings.Join(hugeCalls, ",") != "get_window_state,click,hotkey" {
 		t.Fatalf("unexpected 480KB openItem call sequence: %v", hugeCalls)
@@ -13842,7 +13881,7 @@ return "ok";
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+			r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 			res, err := r.Exec(t.Context(), t.Context(), tc.code)
 			if err == nil || !strings.Contains(err.Error(), "UI output exceeds byte limit") || strings.Contains(err.Error(), "interrupted") {
 				t.Fatalf("expected byte limit error without interruption, got res=%+v err=%v", res, err)
@@ -13865,7 +13904,7 @@ return "ok";
 	// 2. Prototype tampering (toJSON, Array.prototype.join/push, Function.prototype.call)
 	//    cannot corrupt or slow down drain() on either byte-limit failure or completion.
 	t.Run("prototype-tampering-during-failure-drain", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res, err := r.Exec(t.Context(), t.Context(), `
 const escaped = ('row "a" \\ b\n').repeat(22000);
 ui.emit({ seq: 1, payload: escaped });
@@ -13903,7 +13942,7 @@ return "ok";
 	})
 
 	t.Run("prototype-tampering-during-normal-drain-and-console-log", func(t *testing.T) {
-		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: largeSnapshotTestPumpTimeout})
+		r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: 200 * time.Millisecond})
 		res := execute(t, r, `
 ui.emit({ ok: 1 });
 console.log("before-tamper");

@@ -1160,12 +1160,47 @@ describe("soak probe error budget", () => {
       | "redirect"
       | "rotate" = "big-header";
     let rotateIdx = 0;
+    const unexpectedServerErrors: unknown[] = [];
+    const emittedCounts: Record<
+      "big-header" | "big-trailer" | "zstd" | "br" | "redirect",
+      number
+    > = {
+      "big-header": 0,
+      "big-trailer": 0,
+      zstd: 0,
+      br: 0,
+      redirect: 0,
+    };
+    const rotateEmittedCounts: Record<"big-header" | "zstd" | "br", number> = {
+      "big-header": 0,
+      zstd: 0,
+      br: 0,
+    };
+    const getErrorCode = (err: unknown): string | undefined => {
+      if (typeof err !== "object" || err === null || !("code" in err)) {
+        return undefined;
+      }
+      return typeof err.code === "string" ? err.code : undefined;
+    };
     const srv = createServer(async (req, res) => {
       try {
         for await (const _chunk of req) {
           // Drain request body before replying.
         }
-      } catch {
+      } catch (err) {
+        const code = getErrorCode(err);
+        const isExpectedClientDisconnect =
+          code === "ECONNRESET" ||
+          code === "ERR_STREAM_PREMATURE_CLOSE" ||
+          code === "ABORT_ERR" ||
+          (req.aborted && err instanceof Error && err.message === "aborted");
+        if (!isExpectedClientDisconnect) {
+          unexpectedServerErrors.push(err);
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(500);
+            res.end();
+          }
+        }
         return;
       }
       if (req.url === "/v1/models" && req.method === "GET") {
@@ -1207,10 +1242,13 @@ describe("soak probe error budget", () => {
           });
           if (res.destroyed || res.writableEnded) return;
         }
-        active = (["big-header", "zstd", "br"] as const)[idx % 3];
+        const rotated = (["big-header", "zstd", "br"] as const)[idx % 3];
+        rotateEmittedCounts[rotated] += 1;
+        active = rotated;
       } else {
         active = mode;
       }
+      emittedCounts[active] += 1;
       if (active === "big-header") {
         res.socket?.write(
           `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`,
@@ -1310,6 +1348,8 @@ describe("soak probe error budget", () => {
         expect(rawErr).toBeInstanceOf(TypeError);
         assertCause(rawErr instanceof Error ? rawErr.cause : undefined);
         expect(await probe()).toMatchObject({ ok: false, wer: null });
+        expect(unexpectedServerErrors).toEqual([]);
+        expect(emittedCounts[wireMode]).toBeGreaterThanOrEqual(2);
       }
 
       // Live soak counts real wire/decompression faults against the 2% budget
@@ -1329,11 +1369,15 @@ describe("soak probe error budget", () => {
       const { report } = await runMultimodalSoak(opts, {
         sampleVmStat: () => null,
       });
+      expect(unexpectedServerErrors).toEqual([]);
       expect(report.metrics.asr.total).toBeGreaterThanOrEqual(3);
       expect(report.metrics.asr.ok).toBe(0);
       expect(report.gates.asr).toBe("fail");
       expect(report.verdict).toBe("FAIL");
       expect(JSON.parse(await readFile(jsonOut, "utf8")).verdict).toBe("FAIL");
+      expect(rotateEmittedCounts["big-header"]).toBeGreaterThanOrEqual(1);
+      expect(rotateEmittedCounts.zstd).toBeGreaterThanOrEqual(1);
+      expect(rotateEmittedCounts.br).toBeGreaterThanOrEqual(1);
 
       // HTTP redirect refusal remains an intentional fail-closed security abort.
       mode = "redirect";
@@ -1366,6 +1410,8 @@ describe("soak probe error budget", () => {
       await expect(readFile(redirectOut)).rejects.toMatchObject({
         code: "ENOENT",
       });
+      expect(emittedCounts.redirect).toBeGreaterThanOrEqual(2);
+      expect(unexpectedServerErrors).toEqual([]);
     } finally {
       srv.closeAllConnections();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
