@@ -57,54 +57,68 @@ const LINTABLE_EXTENSION_LIST = [...LINTABLE_EXTENSIONS];
 // nested subdirectories inside apps/web.
 export const RECURSIVE_IGNORED_DIRS = new Set(["node_modules", "dist"]);
 
-// Used solely to distinguish flag values from positional file targets when
-// delegating directly to single-process ESLint.
-const ESLINT_VALUE_TAKING_FLAGS = new Set([
-  "-c",
-  "--config",
-  "--ext",
-  "--global",
-  "--parser",
-  "--parser-options",
-  "--plugin",
-  "--rule",
-  "--fix-type",
-  "--ignore-pattern",
-  "--stdin-filename",
-  "--max-warnings",
-  "-o",
-  "--output-file",
-  "-f",
-  "--format",
-  "--report-unused-disable-directives-severity",
-  "--report-unused-inline-configs",
-  "--cache-file",
-  "--cache-location",
-  "--cache-strategy",
-  "--suppress-rule",
-  "--suppressions-location",
-  "--print-config",
-  "--flag",
-  "--concurrency",
-  "--env",
-  "--resolve-plugins-relative-to",
-  "--rulesdir",
+// Complete ESLint 10.5.0 option table (aligned with eslint/lib/options.js) so
+// both single-process cache validation and positional-target detection match
+// optionator's exact lexer rules (including `-`, `-.eslintcache`, short flag
+// groups, `--flag=value`, negative numbers, and `--`).
+const ESLINT_SHORT_ALIASES = {
+  c: "config",
+  o: "output-file",
+  f: "format",
+  h: "help",
+  v: "version",
+};
+
+const ESLINT_VALUE_TAKING_OPTIONS = new Set([
+  "config",
+  "ext",
+  "global",
+  "parser",
+  "parser-options",
+  "plugin",
+  "rule",
+  "fix-type",
+  "ignore-pattern",
+  "ignore-path",
+  "stdin-filename",
+  "max-warnings",
+  "output-file",
+  "format",
+  "report-unused-disable-directives-severity",
+  "report-unused-inline-configs",
+  "cache-file",
+  "cache-location",
+  "cache-strategy",
+  "suppress-rule",
+  "suppressions-location",
+  "print-config",
+  "flag",
+  "concurrency",
+  "env",
+  "resolve-plugins-relative-to",
+  "rulesdir",
 ]);
 
 // Flags for which prepending default targets would alter or break ESLint CLI
 // behavior even when no positional file targets are present.
-const NO_DEFAULT_TARGETS_FLAGS = new Set([
-  "--stdin",
-  "--print-config",
-  "--inspect-config",
-  "--init",
-  "--env-info",
-  "--mcp",
-  "-h",
-  "--help",
-  "-v",
-  "--version",
+const NO_DEFAULT_TARGETS_OPTIONS = new Set([
+  "stdin",
+  "print-config",
+  "inspect-config",
+  "init",
+  "env-info",
+  "mcp",
+  "help",
+  "version",
 ]);
+
+// Matches optionator's exact flag and negative-number token patterns
+// (optionator/lib/index.js lines 354 & 421). Notably `-`, `-.eslintcache`,
+// `-_file`, and `---weird` do NOT match either regex and are therefore parsed
+// as option values when a value-taking option is pending, or as positional
+// targets otherwise.
+const OPTIONATOR_FLAG_RE = /^(--?)([a-zA-Z][-a-zA-Z0-9]*)(=)?(.*)$/;
+const OPTIONATOR_NEG_NUM_RE = /^-([0-9]+(?:\.[0-9]+)?)$/;
 
 const SAFE_SHARD_BOOLEAN_FLAGS = new Set([
   "--quiet",
@@ -148,44 +162,129 @@ function splitFlagToken(token) {
   };
 }
 
-function scanForDirectDelegation(argv) {
+/**
+ * Tokenizes ESLint CLI argv using optionator's exact lexical rules for ESLint
+ * 10.5.0 so both cache-path validation and positional-target detection agree
+ * 100% with ESLint's own parser on `-`, `-.eslintcache`, short flag groups,
+ * `--flag=value`, negative numbers, and `--`.
+ */
+export function tokenizeEslintArgs(argv) {
   const positionalTargets = [];
-  let hasNoTargetsMetaFlag = false;
-  let afterDoubleDash = false;
+  const cacheArgs = [];
+  const activeNoTargetFlags = new Set();
+  let restPositional = false;
+  let pendingValueOption = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    if (afterDoubleDash) {
+    if (restPositional) {
       positionalTargets.push(token);
       continue;
     }
     if (token === "--") {
-      afterDoubleDash = true;
-      continue;
-    }
-    if (!token.startsWith("-") || token === "-") {
-      positionalTargets.push(token);
+      pendingValueOption = null;
+      restPositional = true;
       continue;
     }
 
-    const { name, inlineValue } = splitFlagToken(token);
-    if (NO_DEFAULT_TARGETS_FLAGS.has(name)) {
-      hasNoTargetsMetaFlag = true;
+    const flagMatch = OPTIONATOR_FLAG_RE.exec(token);
+    if (flagMatch) {
+      // Starting a new flag while an option awaits a value is a syntax error
+      // in optionator (ESLint exits 2 before touching any files).
+      pendingValueOption = null;
+
+      const isShort = flagMatch[1].length === 1;
+      const rawName = flagMatch[2];
+      const hasAssign = flagMatch[3] !== undefined;
+      const inlineValue = hasAssign ? flagMatch[4] : undefined;
+
+      if (isShort) {
+        for (let j = 0; j < rawName.length; j += 1) {
+          const alias = rawName[j];
+          const canonical = ESLINT_SHORT_ALIASES[alias];
+          if (!canonical) break;
+          const isLast = j === rawName.length - 1;
+          if (NO_DEFAULT_TARGETS_OPTIONS.has(canonical)) {
+            if (isLast && hasAssign && inlineValue === "false") {
+              activeNoTargetFlags.delete(canonical);
+            } else {
+              activeNoTargetFlags.add(canonical);
+            }
+          }
+          if (ESLINT_VALUE_TAKING_OPTIONS.has(canonical)) {
+            if (!isLast) break;
+            if (!hasAssign) {
+              pendingValueOption = canonical;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (rawName.startsWith("no-")) {
+        const baseName = rawName.slice(3);
+        if (
+          NO_DEFAULT_TARGETS_OPTIONS.has(baseName) &&
+          !ESLINT_VALUE_TAKING_OPTIONS.has(baseName)
+        ) {
+          if (hasAssign && inlineValue === "false") {
+            activeNoTargetFlags.add(baseName);
+          } else {
+            activeNoTargetFlags.delete(baseName);
+          }
+        }
+        continue;
+      }
+
+      if (NO_DEFAULT_TARGETS_OPTIONS.has(rawName)) {
+        if (
+          !ESLINT_VALUE_TAKING_OPTIONS.has(rawName) &&
+          hasAssign &&
+          inlineValue === "false"
+        ) {
+          activeNoTargetFlags.delete(rawName);
+        } else {
+          activeNoTargetFlags.add(rawName);
+        }
+      }
+
+      if (ESLINT_VALUE_TAKING_OPTIONS.has(rawName)) {
+        if (hasAssign) {
+          if (rawName === "cache-location" || rawName === "cache-file") {
+            cacheArgs.push({ flag: `--${rawName}`, value: inlineValue });
+          }
+        } else {
+          pendingValueOption = rawName;
+        }
+      }
+      continue;
     }
-    if (
-      ESLINT_VALUE_TAKING_FLAGS.has(name) &&
-      inlineValue === undefined &&
-      i + 1 < argv.length &&
-      !argv[i + 1].startsWith("-")
-    ) {
-      i += 1;
+
+    if (OPTIONATOR_NEG_NUM_RE.test(token)) {
+      // optionator rejects bare negative numbers (`No -NUM option defined.`).
+      pendingValueOption = null;
+      continue;
     }
+
+    if (pendingValueOption !== null) {
+      if (
+        pendingValueOption === "cache-location" ||
+        pendingValueOption === "cache-file"
+      ) {
+        cacheArgs.push({ flag: `--${pendingValueOption}`, value: token });
+      }
+      pendingValueOption = null;
+      continue;
+    }
+
+    positionalTargets.push(token);
   }
 
   return {
     positionalTargets,
+    cacheArgs,
     prependDefaultTargets:
-      positionalTargets.length === 0 && !hasNoTargetsMetaFlag,
+      positionalTargets.length === 0 && activeNoTargetFlags.size === 0,
   };
 }
 
@@ -197,7 +296,7 @@ function scanForDirectDelegation(argv) {
  * any non-allowlisted flag forces single-process delegation.
  */
 export function parseLintArgs(argv) {
-  const directInfo = scanForDirectDelegation(argv);
+  const directInfo = tokenizeEslintArgs(argv);
   const forwardedFlags = [];
   let cacheEnabled = false;
   let cacheLocation;
@@ -307,6 +406,7 @@ export function parseLintArgs(argv) {
     delegateDirect,
     prependDefaultTargets: delegateDirect && directInfo.prependDefaultTargets,
     positionalTargets: directInfo.positionalTargets,
+    cacheArgs: directInfo.cacheArgs,
     forwardedFlags: delegateDirect ? [] : forwardedFlags,
     cacheEnabled: delegateDirect ? false : cacheEnabled,
     cacheLocation: delegateDirect ? undefined : cacheLocation,
@@ -314,74 +414,49 @@ export function parseLintArgs(argv) {
 }
 
 /**
- * Validates every explicit `--cache-location` / `--cache-file` argument before
+ * Validates every explicit `--cache-location` / `--cache-file` argument
+ * extracted by `tokenizeEslintArgs` (including dash-prefixed values such as
+ * `-`, `-.eslintcache`, and inline `--cache-location=--no-cache`) before
  * single-process delegation so native ESLint can never overwrite or delete an
- * existing file, symlink, or non-empty directory (managed or unmanaged), and
- * whitespace-only paths fail closed with exit code 2 without creating dirs.
+ * existing file, symlink, or non-empty directory, and empty/whitespace paths
+ * fail closed with exit code 2 without creating directories.
  */
 export function validateDirectCacheArgs(cwd, argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--") break;
-    if (!token.startsWith("-") || token === "-") continue;
+  const { cacheArgs } = tokenizeEslintArgs(argv);
 
-    const { name, inlineValue } = splitFlagToken(token);
-    if (name === "--cache-location" || name === "--cache-file") {
-      let rawPath;
-      if (inlineValue !== undefined) {
-        rawPath = inlineValue;
-      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) {
-        rawPath = argv[i + 1];
-        i += 1;
-      } else {
-        // Missing value or dash-prefixed separate token: leave for native
-        // ESLint CLI parsing to reject with exit code 2 without touching disk.
-        continue;
-      }
-
-      if (rawPath.trim().length === 0) {
-        throw new WebLintError(
-          `Invalid empty or whitespace-only ${name} value.`,
-          2,
-        );
-      }
-
-      const resolved = path.resolve(cwd, rawPath);
-      let stat;
-      try {
-        stat = fs.lstatSync(resolved);
-      } catch (error) {
-        if (error && error.code === "ENOENT") continue;
-        throw new WebLintError(
-          `Cannot inspect ${name} "${resolved}": ${error instanceof Error ? error.message : String(error)}`,
-          2,
-        );
-      }
-
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new WebLintError(
-          `Refusing to pass existing non-directory path "${resolved}" via ${name} to ESLint.`,
-          2,
-        );
-      }
-
-      const entries = fs.readdirSync(resolved);
-      if (entries.length > 0) {
-        throw new WebLintError(
-          `Refusing to pass non-empty directory "${resolved}" via ${name} to single-process ESLint; pass a new path or empty directory.`,
-          2,
-        );
-      }
-      continue;
+  for (const { flag, value } of cacheArgs) {
+    if (value.trim().length === 0) {
+      throw new WebLintError(
+        `Invalid empty or whitespace-only ${flag} value.`,
+        2,
+      );
     }
 
-    if (
-      ESLINT_VALUE_TAKING_FLAGS.has(name) &&
-      inlineValue === undefined &&
-      i + 1 < argv.length &&
-      !argv[i + 1].startsWith("-")
-    ) {
-      i += 1;
+    const resolved = path.resolve(cwd, value);
+    let stat;
+    try {
+      stat = fs.lstatSync(resolved);
+    } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      throw new WebLintError(
+        `Cannot inspect ${flag} "${resolved}": ${error instanceof Error ? error.message : String(error)}`,
+        2,
+      );
+    }
+
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new WebLintError(
+        `Refusing to pass existing non-directory path "${resolved}" via ${flag} to ESLint.`,
+        2,
+      );
+    }
+
+    const entries = fs.readdirSync(resolved);
+    if (entries.length > 0) {
+      throw new WebLintError(
+        `Refusing to pass non-empty directory "${resolved}" via ${flag} to single-process ESLint; pass a new path or empty directory.`,
+        2,
+      );
     }
   }
 }

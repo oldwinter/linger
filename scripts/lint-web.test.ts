@@ -27,6 +27,7 @@ import {
   resolveEslintBin,
   runWebLint,
   shardCacheFileName,
+  tokenizeEslintArgs,
 } from "./lint-web.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -146,6 +147,11 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       ["--max-warnings=0", "-f", "compact"],
       ["--max-warnings=0", "--ext", ".ts"],
       ["--max-warnings=0", "--ignore-pattern", "e2e/**"],
+      ["--max-warnings=0", "--ignore-pattern", "-"],
+      ["--max-warnings=0", "--fix", "-o", "-"],
+      ["--max-warnings=0", "--help", "--no-help"],
+      ["--max-warnings=0", "--help=false"],
+      ["--max-warnings=0", "-h=false"],
       ["--max-warnings=0", "--rule", "no-console: off"],
       ["--max-warnings=0", "-c", "eslint.config.mjs"],
       ["--max-warnings=0", "-o", "report.json"],
@@ -157,9 +163,10 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
     }
   });
 
-  it("delegates verbatim without prepending default targets for explicit targets, --, and meta flags", () => {
+  it("delegates verbatim without prepending default targets for explicit targets, bare -, --, and meta flags", () => {
     for (const argv of [
       ["--max-warnings=0", "src/main.tsx"],
+      ["--max-warnings=0", "-"],
       ["--max-warnings=0", "--format", "json", "src/main.tsx"],
       ["--max-warnings=0", "--cache-location", "--no-cache", "src/main.tsx"],
       ["--max-warnings=0", "--", "--weird-file.ts"],
@@ -172,6 +179,37 @@ describe("parseLintArgs (strict safe-flag allowlist)", () => {
       expect(parsed.delegateDirect, argv.join(" ")).toBe(true);
       expect(parsed.prependDefaultTargets, argv.join(" ")).toBe(false);
     }
+
+    // Verify optionator-aligned tokenizer captures dash-prefixed cache values
+    // and never mistakes `-` after `-o` / `--ignore-pattern` for a positional target.
+    expect(
+      tokenizeEslintArgs(["--no-cache", "--cache-location", "-", "src/a.js"]),
+    ).toEqual({
+      positionalTargets: ["src/a.js"],
+      cacheArgs: [{ flag: "--cache-location", value: "-" }],
+      prependDefaultTargets: false,
+    });
+    expect(
+      tokenizeEslintArgs(["--cache-location", "-.eslintcache", "src/a.js"]),
+    ).toEqual({
+      positionalTargets: ["src/a.js"],
+      cacheArgs: [{ flag: "--cache-location", value: "-.eslintcache" }],
+      prependDefaultTargets: false,
+    });
+    expect(
+      tokenizeEslintArgs(["--max-warnings=0", "--fix", "-o", "-"]),
+    ).toEqual({
+      positionalTargets: [],
+      cacheArgs: [],
+      prependDefaultTargets: true,
+    });
+    expect(
+      tokenizeEslintArgs(["--max-warnings=0", "--ignore-pattern", "-"]),
+    ).toEqual({
+      positionalTargets: [],
+      cacheArgs: [],
+      prependDefaultTargets: true,
+    });
   });
 });
 
@@ -724,6 +762,115 @@ process.exitCode = 0;
       "--cache-location",
       freshCache,
     ]);
+  });
+
+  it("blocks real ESLint 10.5 from deleting or writing through dash-prefixed cache targets (-, symlink -, -.eslintcache)", async () => {
+    const root = makeTempDir("lint-web-dash-cache-");
+    writeFiles(root, ["src/a.js"]);
+    fs.writeFileSync(
+      path.join(root, "eslint.config.mjs"),
+      "export default [];\n",
+      "utf8",
+    );
+
+    // Case 1: existing regular file `-` and `-.eslintcache`
+    const dashFile = path.join(root, "-");
+    const dashContent = "regular dash file content\n";
+    fs.writeFileSync(dashFile, dashContent, "utf8");
+
+    const dotCacheFile = path.join(root, "-.eslintcache");
+    const dotCacheContent = "existing dash dot cache\n";
+    fs.writeFileSync(dotCacheFile, dotCacheContent, "utf8");
+
+    for (const argv of [
+      ["--no-cache", "--cache-location", "-", "src/a.js"],
+      ["--cache", "--cache-location", "-", "src/a.js"],
+      ["--cache-file", "-", "src/a.js"],
+      ["--cache-location", "-.eslintcache", "src/a.js"],
+      ["--no-cache", "--cache-location", "-.eslintcache", "src/a.js"],
+    ]) {
+      const errCap = collectBufferWriter();
+      const code = await runWebLint({
+        argv,
+        cwd: root,
+        targets: ["src"],
+        stderr: errCap.writer,
+      });
+      expect(code, argv.join(" ")).toBe(2);
+      expect(errCap.toBuffer().toString("utf8"), argv.join(" ")).toContain(
+        "Refusing",
+      );
+    }
+
+    expect(fs.lstatSync(dashFile).isFile()).toBe(true);
+    expect(fs.readFileSync(dashFile, "utf8")).toBe(dashContent);
+    expect(fs.lstatSync(dotCacheFile).isFile()).toBe(true);
+    expect(fs.readFileSync(dotCacheFile, "utf8")).toBe(dotCacheContent);
+
+    // Case 2: symlink `-` pointing to `keep.txt` (real ESLint write-through test)
+    fs.rmSync(dashFile);
+    const keepTarget = path.join(root, "keep.txt");
+    const keepPayload = "28-byte-keep-target-content\n";
+    fs.writeFileSync(keepTarget, keepPayload, "utf8");
+    fs.symlinkSync(keepTarget, dashFile);
+
+    for (const argv of [
+      ["--no-cache", "--cache-location", "-", "src/a.js"],
+      ["--cache", "--cache-location", "-", "src/a.js"],
+      ["--cache", "--cache-location", "-"],
+      ["--cache-file", "-", "src/a.js"],
+    ]) {
+      const errCap = collectBufferWriter();
+      const code = await runWebLint({
+        argv,
+        cwd: root,
+        targets: ["src"],
+        stderr: errCap.writer,
+      });
+      expect(code, argv.join(" ")).toBe(2);
+    }
+
+    expect(fs.lstatSync(dashFile).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(keepTarget, "utf8")).toBe(keepPayload);
+  });
+
+  it("preserves DEFAULT_TARGETS on --fix -o - and --ignore-pattern - so real ESLint never scans or edits outside.js", async () => {
+    const root = makeTempDir("lint-web-dash-opt-value-");
+    fs.writeFileSync(
+      path.join(root, "eslint.config.mjs"),
+      `export default [{ rules: { semi: ["error", "always"] } }];\n`,
+      "utf8",
+    );
+    fs.mkdirSync(path.join(root, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "src/clean.js"),
+      "export const ok = 1;\n",
+      "utf8",
+    );
+
+    // File outside DEFAULT_TARGETS with a fixable lint violation (`semi`).
+    const outsidePath = path.join(root, "outside.js");
+    const outsideOriginal = "export const fixableOutside = 1\n";
+    fs.writeFileSync(outsidePath, outsideOriginal, "utf8");
+
+    // 1. `--fix -o -` must keep DEFAULT_TARGETS (["src"]) and leave outside.js untouched.
+    const fixCode = await runWebLint({
+      argv: ["--max-warnings=0", "--fix", "-o", "-"],
+      cwd: root,
+      targets: ["src"],
+    });
+    expect(fixCode).toBe(0);
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe(outsideOriginal);
+
+    // 2. `--ignore-pattern -` must keep DEFAULT_TARGETS (["src"]) and exit 0
+    //    (scanning outside.js would fail on missing semicolon).
+    const ignoreCode = await runWebLint({
+      argv: ["--max-warnings=0", "--ignore-pattern", "-"],
+      cwd: root,
+      targets: ["src"],
+    });
+    expect(ignoreCode).toBe(0);
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe(outsideOriginal);
   });
 
   it("isolates per-shard cache paths, propagates non-zero exit, and preserves 1MB+ multibyte UTF-8 output verbatim", async () => {
