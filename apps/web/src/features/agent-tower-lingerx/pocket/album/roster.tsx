@@ -87,7 +87,10 @@ export function Roster({
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-[#ecd19699] px-1 pb-2">
+      <div
+        className="flex min-h-11 shrink-0 items-center gap-2 border-b px-1 pb-2"
+        style={{ borderColor: "#ecd19699" }}
+      >
         <Icon icon={Search01Icon} size={20} />
         <input
           ref={input}
@@ -95,7 +98,7 @@ export function Roster({
           role="combobox"
           autoComplete="off"
           spellCheck={false}
-          className="h-10 min-w-0 flex-1 rounded-sm px-1 text-base placeholder:text-[#e2d7bd]"
+          className="h-10 min-w-0 flex-1 rounded-sm px-1 text-base placeholder:text-current/85"
           aria-autocomplete="list"
           aria-controls={listId}
           aria-expanded="true"
@@ -165,7 +168,12 @@ export function Roster({
             aria-selected={active === item}
             ref={active === item ? current : null}
             onClick={() => onSelect(item.index)}
-            className="flex min-h-16 cursor-pointer items-center gap-3 border-b border-[#eed39533] px-2 py-1.5 text-left hover:bg-white/10 aria-selected:bg-[#ffe1a5] aria-selected:text-[#133332]"
+            className="flex min-h-16 cursor-pointer items-center gap-3 border-b px-2 py-1.5 text-left hover:bg-white/10"
+            style={{
+              borderColor: "#eed39533",
+              backgroundColor: active === item ? "#ffe1a5" : undefined,
+              color: active === item ? "#133332" : undefined,
+            }}
           >
             <span className="text-xs tabular-nums">{item.number}</span>
             <PocketMini figure={item.id} color={item.color} />

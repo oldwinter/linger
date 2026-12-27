@@ -7,7 +7,7 @@ import cover from "./cover.webp";
 import { height, width, type Seat } from "./seating";
 import type { Turntable } from "./turntable";
 
-export function Portrait({ seat }: { seat: Seat }) {
+export function Portrait({ seat, dark }: { seat: Seat; dark: boolean }) {
   const t = useT();
   const clip = useId();
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -76,12 +76,20 @@ export function Portrait({ seat }: { seat: Seat }) {
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-col items-center">
       <div className="relative min-h-0 w-full flex-1">
-        <div className="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(ellipse,#fffcee99,transparent_69%)] dark:bg-[radial-gradient(ellipse,#f7d7a444,transparent_70%)]" />
+        <div
+          className="pointer-events-none absolute inset-0 rounded-full"
+          style={{
+            backgroundImage: dark
+              ? "radial-gradient(ellipse, #f7d7a444, transparent 70%)"
+              : "radial-gradient(ellipse, #fffcee99, transparent 69%)",
+          }}
+        />
         {!active && (
           <svg
             aria-hidden="true"
             viewBox={seat.box}
-            className="pointer-events-none absolute inset-[10%] size-4/5 drop-shadow-md"
+            className="pointer-events-none absolute size-4/5"
+            style={{ inset: "10%", filter: "drop-shadow(0 3px 3px #0000001f)" }}
           >
             <defs>
               <clipPath id={clip}>

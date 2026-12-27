@@ -8,6 +8,7 @@ import {
   PlayIcon,
 } from "@hugeicons/core-free-icons";
 import { useRef, useState, useLayoutEffect, type KeyboardEvent } from "react";
+import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
@@ -30,6 +31,76 @@ function number(index: number) {
   return String(index + 1).padStart(2, "0");
 }
 
+function portraitPaper(dark: boolean) {
+  return {
+    "--album-focus": dark ? undefined : "#9e4c11",
+    backgroundImage: dark
+      ? "linear-gradient(to bottom right in oklab, #364b49, #233d3c, #172a29)"
+      : "linear-gradient(to bottom right in oklab, #fffbed, #f7ecd2, #e8d3aa)",
+    color: dark ? "#fdefcf" : "#183836",
+    boxShadow: dark
+      ? "var(--town-shadow-lg)"
+      : "0 7px 18px #031d1d66, inset 0 0 0 5px #fffaec44",
+    outline: dark ? "1px solid #edce8f88" : "1px solid #a37e3f80",
+    outlineOffset: -6,
+  };
+}
+
+function RecordLabel() {
+  return (
+    <div
+      aria-hidden="true"
+      className="hidden size-12 shrink-0 place-items-center rounded-full @[490px]:grid"
+      style={{
+        backgroundImage:
+          "repeating-radial-gradient(#243437 0 1px, #10191f 1px 3px)",
+        boxShadow: "0 0 0 1px #d7b579, 0 3px 5px #03121288",
+      }}
+    >
+      <span
+        className="size-5 rounded-full border"
+        style={{
+          borderColor: "#ffc382",
+          backgroundImage:
+            "radial-gradient(circle, #102c2d 0 2px, #dd824a 2px 6px, #efac5e 6px)",
+        }}
+      />
+    </div>
+  );
+}
+
+function GoldRule() {
+  return (
+    <div
+      aria-hidden="true"
+      className="mx-5 hidden flex-1 items-center justify-center gap-2 @[700px]:flex"
+      style={{ color: "#e3bb7d" }}
+    >
+      <span
+        className="h-px flex-1"
+        style={{
+          backgroundImage:
+            "linear-gradient(to right in oklab, transparent, currentColor)",
+        }}
+      />
+      {[4, 8, 4].map((size, i) => (
+        <span
+          key={i}
+          className="rotate-45 bg-current"
+          style={{ width: size, height: size }}
+        />
+      ))}
+      <span
+        className="h-px flex-1"
+        style={{
+          backgroundImage:
+            "linear-gradient(to left in oklab, transparent, currentColor)",
+        }}
+      />
+    </div>
+  );
+}
+
 export default function PocketAlbum({
   figure,
   guest,
@@ -37,6 +108,7 @@ export default function PocketAlbum({
   onClose,
 }: AlbumProps) {
   const t = useT();
+  const dark = useTheme().resolved === "dark";
   const sleeve = useRef<HTMLElement>(null);
   const [short, setShort] = useState(false);
   useLayoutEffect(() => {
@@ -80,59 +152,59 @@ export default function PocketAlbum({
     photo.current?.locate(cast[next]!, zoom);
   }
 
+  const sleeveStyle = {
+    "--album-focus": "#ffbd51",
+    backgroundColor: dark ? "#082727" : "#103b39",
+    color: "#fff0cd",
+  };
   return (
     <section
       ref={sleeve}
       aria-label={t(m.title)}
-      className="@container relative size-full min-h-0 overflow-auto overscroll-contain bg-[#103b39] text-[#fff0cd] dark:bg-[#082727] [&_:focus-visible]:outline-3 [&_:focus-visible]:outline-offset-2 [&_:focus-visible]:outline-[#ffbd51]"
+      className="@container relative size-full min-h-0 overflow-auto overscroll-contain [&_:focus-visible]:outline-3 [&_:focus-visible]:outline-offset-2 [&_:focus-visible]:outline-(color:--album-focus)"
+      style={sleeveStyle}
     >
       <div
         data-roster={roster}
         className={
-          "relative flex h-full data-[roster=true]:min-h-60 flex-col bg-[radial-gradient(ellipse_at_35%_0%,#42867d7a,transparent_75%),repeating-linear-gradient(117deg,#e0dac306_0_1px,transparent_1px_4px)] ring-1 ring-[#e7c98eaa] ring-inset " +
+          "relative flex h-full data-[roster=true]:min-h-60 flex-col " +
           (short
             ? "min-h-[335px] gap-2 px-5 py-3"
             : "min-h-[616px] gap-3 px-5 py-4 @[700px]:min-h-[448px] @[700px]:gap-5 @[700px]:px-7 @[950px]:px-10 @[950px]:py-6")
         }
+        style={{
+          backgroundImage:
+            "radial-gradient(ellipse at 35% 0%, #42867d7a, transparent 75%), repeating-linear-gradient(117deg, #e0dac306 0 1px, transparent 1px 4px)",
+          boxShadow: "inset 0 0 0 1px #e7c98eaa",
+        }}
       >
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-1.5 border border-[#dfbd7f80]"
+          className="pointer-events-none absolute inset-1.5 border"
+          style={{ borderColor: "#dfbd7f80" }}
         />
         <header className="flex shrink-0 items-center gap-2 @[700px]:gap-4">
-          <div
-            aria-hidden="true"
-            className="hidden size-12 shrink-0 place-items-center rounded-full bg-[repeating-radial-gradient(#243437_0_1px,#10191f_1px_3px)] shadow-[0_3px_5px_#03121288] ring-1 ring-[#d7b579] @[490px]:grid"
-          >
-            <span className="size-5 rounded-full border border-[#ffc382] bg-[radial-gradient(circle,#102c2d_0_2px,#dd824a_2px_6px,#efac5e_6px)]" />
-          </div>
+          <RecordLabel />
           <div className="mr-auto">
             <h2 className="font-serif text-xl leading-tight font-medium tracking-tight @[700px]:text-3xl @[1050px]:text-4xl">
               {t(m.title)}
             </h2>
-            <p className="mt-0.5 text-[11px] tracking-wide text-[#f2d6a5] @[700px]:text-xs">
+            <p
+              className="mt-0.5 text-[11px] tracking-wide @[700px]:text-xs"
+              style={{ color: "#f2d6a5" }}
+            >
               {t(m.edition)}
             </p>
           </div>
-          <div
-            aria-hidden="true"
-            className="mx-5 hidden flex-1 items-center justify-center gap-2 text-[#e3bb7d] before:h-px before:flex-1 before:bg-linear-to-r before:from-transparent before:to-current after:h-px after:flex-1 after:bg-linear-to-l after:from-transparent after:to-current @[700px]:flex"
-          >
-            {[4, 8, 4].map((size, i) => (
-              <span
-                key={i}
-                className="rotate-45 bg-current"
-                style={{ width: size, height: size }}
-              />
-            ))}
-          </div>
+          <GoldRule />
           <button
             ref={trigger}
             onKeyDown={rosterKey}
             type="button"
             aria-expanded={roster}
             onClick={() => (roster ? closeRoster() : setRoster(true))}
-            className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#f7d79770] px-2 text-xs hover:bg-white/10 @[700px]:px-4"
+            className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-full border px-2 text-xs hover:bg-white/10 @[700px]:px-4"
+            style={{ borderColor: "#f7d79770" }}
           >
             <Icon icon={roster ? ArrowLeft01Icon : ListViewIcon} />
             {t(roster ? m.return : m.roster)}
@@ -179,8 +251,9 @@ export default function PocketAlbum({
                 : short
                   ? "grid-cols-[43%_1fr]"
                   : "grid-cols-[43%_1fr] @[700px]:grid-cols-1 @[700px]:grid-rows-[auto_minmax(0,1fr)_auto]") +
-              " relative grid w-full min-h-0 items-center gap-1 rounded-xs bg-linear-to-br from-[#fffbed] via-[#f7ecd2] to-[#e8d3aa] p-3 text-[#183836] shadow-[0_7px_18px_#031d1d66,inset_0_0_0_5px_#fffaec44] outline-1 -outline-offset-6 outline-[#a37e3f80] dark:from-[#364b49] dark:via-[#233d3c] dark:to-[#172a29] dark:text-[#fdefcf] dark:shadow-lg dark:outline-[#edce8f88] @[700px]:gap-2 @[700px]:p-5 [&_:focus-visible]:outline-[#9e4c11] dark:[&_:focus-visible]:outline-[#ffbd51]"
+              " relative grid w-full min-h-0 items-center gap-1 rounded-xs p-3 @[700px]:gap-2 @[700px]:p-5"
             }
+            style={portraitPaper(dark)}
           >
             <div className="absolute top-1.5 left-1.5 z-10 @[700px]:right-2 @[700px]:left-auto">
               <AlbumButton
@@ -196,15 +269,19 @@ export default function PocketAlbum({
                   : expanded
                     ? "hidden absolute top-5 left-5 @[700px]:flex "
                     : "hidden pr-8 @[700px]:flex ") +
-                "items-center gap-3 text-xs font-medium tabular-nums after:h-px after:flex-1 after:bg-[#b99353aa]"
+                "items-center gap-3 text-xs font-medium tabular-nums"
               }
             >
               <span>
                 {number(index)} / {cast.length}
               </span>
               {owner === index && <span>{t(m.mine)}</span>}
+              <span
+                className="h-px flex-1"
+                style={{ backgroundColor: "#b99353aa" }}
+              />
             </div>
-            <Portrait seat={seat} />
+            <Portrait seat={seat} dark={dark} />
             <div className="min-w-0 text-center">
               <div aria-live="polite" aria-atomic="true">
                 <div
@@ -244,11 +321,12 @@ export default function PocketAlbum({
         <footer
           hidden={roster}
           className={
-            "grid shrink-0 gap-2 border-t border-[#e8c3836e] pt-2 " +
+            "grid shrink-0 gap-2 border-t pt-2 " +
             (short
               ? "grid-cols-[auto_1fr_auto] items-center"
               : "grid-cols-1 @[700px]:grid-cols-[auto_1fr_auto] @[700px]:items-center @[700px]:gap-3 @[700px]:pt-4")
           }
+          style={{ borderColor: "#e8c3836e" }}
         >
           <div
             className={
@@ -260,7 +338,10 @@ export default function PocketAlbum({
             <h3 className="font-serif text-base @[950px]:text-xl">
               {t(m.invite)}
             </h3>
-            <p className="text-[11px] tracking-wide text-[#f4d9ab] @[950px]:text-xs">
+            <p
+              className="text-[11px] tracking-wide @[950px]:text-xs"
+              style={{ color: "#f4d9ab" }}
+            >
               {t(m.once)}
             </p>
           </div>
@@ -275,10 +356,18 @@ export default function PocketAlbum({
                 type="button"
                 aria-pressed={lead === id}
                 className={
-                  "flex min-h-11 items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-xs leading-tight text-balance hover:bg-white/8 aria-pressed:border-[#f4d295] aria-pressed:bg-[#ffe8bd]/12 " +
+                  "flex min-h-11 items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-xs leading-tight text-balance hover:bg-white/8 " +
                   (short
                     ? "flex-row"
                     : "flex-col @[1050px]:flex-row @[1050px]:gap-2 @[1050px]:rounded-full @[1050px]:py-2")
+                }
+                style={
+                  lead === id
+                    ? {
+                        borderColor: "#f4d295",
+                        backgroundColor: "rgb(255 232 189 / 12%)",
+                      }
+                    : undefined
                 }
                 onClick={() => {
                   setLead(id);
@@ -295,7 +384,14 @@ export default function PocketAlbum({
           </div>
           <button
             type="button"
-            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-[#ffe5ad] bg-linear-to-b from-[#ffe6ab] to-[#dfaf66] px-4 text-sm font-semibold text-[#183533] shadow-[0_3px_0_#a9793d,0_5px_8px_#061d1e66] hover:brightness-110 active:translate-y-px @[950px]:px-6"
+            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border px-4 text-sm font-semibold hover:brightness-110 active:translate-y-px @[950px]:px-6"
+            style={{
+              borderColor: "#ffe5ad",
+              backgroundImage:
+                "linear-gradient(to bottom in oklab, #ffe6ab, #dfaf66)",
+              color: "#183533",
+              boxShadow: "0 3px 0 #a9793d, 0 5px 8px #061d1e66",
+            }}
             onClick={() => onPlay(lead)}
           >
             <Icon icon={PlayIcon} />
