@@ -49,16 +49,6 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.agentAuth != nil {
-		auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
-		if a.writeAgentAuthError(c, "resolve connector account", err) {
-			return
-		}
-		if auth.IsReadOnlySweep() {
-			a.writeReadOnlySweepForbidden(c)
-			return
-		}
-	}
 	var input struct {
 		AppKey  string  `json:"app_key"`
 		Account *string `json:"account,omitempty"`
@@ -82,12 +72,46 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	// is configured and active (effective_auth_mode == "direct_oauth") for the
 	// Sponsor account.
 	providerConfigured := a.externalSources.ProviderConfigured()
+	appSupported := false
 	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
-		if !slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey }) {
+		appSupported = slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey })
+	}
+	var (
+		auth    agentauth.Authorization
+		hasAuth bool
+	)
+	if a.agentAuth != nil {
+		stage := "authorize"
+		if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey && appSupported {
+			if isDirectGoogleAppKey(input.AppKey) && a.googleDirectBridgeConfigured() {
+				stage = "direct_google_preauth"
+			} else {
+				stage = "connector_card_authorize"
+			}
+		}
+		var err error
+		auth, err = a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+		if a.writeConnectorAuthError(c, "resolve connector account", "resolve connector account", stage, err, time.Since(startedAt)) {
+			return
+		}
+		if auth.IsReadOnlySweep() {
+			a.writeReadOnlySweepForbidden(c)
+			return
+		}
+		hasAuth = true
+	}
+	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
+		if !appSupported {
 			a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Unsupported application")
 			return
 		}
-		directActive, err := a.directGoogleActiveForToken(c.Request.Context(), token, input.AppKey)
+		var (
+			directActive bool
+			err          error
+		)
+		if hasAuth {
+			directActive, err = a.directGoogleActiveForAuth(c.Request.Context(), auth, input.AppKey)
+		}
 		if a.writeConnectedAppsPreAuthError(c, "resolve connector account", err, time.Since(startedAt)) {
 			return
 		}
@@ -245,7 +269,12 @@ func (a *App) postConnectorCardWithDiagnostics(
 	return roomID, result, true
 }
 
-func (a *App) writeConnectorCardAuthError(c *gin.Context, operation string, err error, duration time.Duration) bool {
+func (a *App) writeConnectorAuthError(
+	c *gin.Context,
+	operation, authAction, stage string,
+	err error,
+	duration time.Duration,
+) bool {
 	if err == nil {
 		return false
 	}
@@ -253,22 +282,26 @@ func (a *App) writeConnectorCardAuthError(c *gin.Context, operation string, err 
 	case errors.Is(err, agentauth.ErrInvalid),
 		errors.Is(err, agentauth.ErrCredentialInvalid),
 		errors.Is(err, agentauth.ErrForbidden):
-		return a.writeAgentAuthError(c, "request connector authorization", err)
+		return a.writeAgentAuthError(c, authAction, err)
 	case databaseFailureCode(err) != "":
 		a.logConnectedAppsUnavailableWarn(
 			c, operation, http.StatusServiceUnavailable,
 			api.AgentApiErrorCodeDependencyUnavailable,
-			"connector_card_authorize", err, 0, 0, duration,
+			stage, err, 0, 0, duration,
 		)
-		return a.writeAgentAuthError(c, "request connector authorization", err)
+		return a.writeAgentAuthError(c, authAction, err)
 	default:
 		a.logConnectedAppsUnavailableWarn(
 			c, operation, http.StatusInternalServerError,
 			api.AgentApiErrorCodeInternalError,
-			"connector_card_authorize", err, 0, 0, duration,
+			stage, err, 0, 0, duration,
 		)
-		return a.writeAgentAuthError(c, "request connector authorization", err)
+		return a.writeAgentAuthError(c, authAction, err)
 	}
+}
+
+func (a *App) writeConnectorCardAuthError(c *gin.Context, operation string, err error, duration time.Duration) bool {
+	return a.writeConnectorAuthError(c, operation, "request connector authorization", "connector_card_authorize", err, duration)
 }
 
 func selectConnectorAccount(connections []agentconnectedapps.ConnectedApp, app, selector string) (*agentconnectedapps.ConnectedApp, []agentconnectedapps.ConnectedApp) {
@@ -426,6 +459,13 @@ func (a *App) directGoogleActiveForToken(ctx context.Context, token, appKey stri
 	auth, err := a.agentAuth.Authorize(ctx, token, "list_connected_apps")
 	if err != nil {
 		return false, err
+	}
+	return a.directGoogleActiveForAuth(ctx, auth, appKey)
+}
+
+func (a *App) directGoogleActiveForAuth(ctx context.Context, auth agentauth.Authorization, appKey string) (bool, error) {
+	if !isDirectGoogleAppKey(appKey) || !a.googleDirectBridgeConfigured() {
+		return false, nil
 	}
 	if auth.Principal == nil || !strings.EqualFold(strings.TrimSpace(auth.Principal.AgentType), "anotherme") {
 		return false, nil
