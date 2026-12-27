@@ -38,6 +38,43 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
+
+it.each(["live", "film"] as const)(
+  "keeps a focused notification or theatre control when %s becomes ready",
+  (mode) => {
+    const ready = vi.mocked(openVenue).mockImplementationOnce(() => vi.fn());
+    render(
+      <div role="dialog">
+        <button type="button">Back to desk</button>
+        <PocketTheatre
+          guest="beat_12"
+          season="spring"
+          reduce
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    const back = screen.getByRole("button", { name: "Back to desk" });
+    const controller = { act: vi.fn(), dispose: vi.fn(), configure: vi.fn() };
+    const publish = ready.mock.calls[0]![4];
+    back.focus();
+    act(() => publish(mode, controller));
+    expect(back).toHaveFocus();
+    const exit = screen.getByRole("button", { name: "Leave the theatre" });
+    exit.focus();
+    act(() => publish(mode === "live" ? "film" : "live", controller));
+    expect(exit).toHaveFocus();
+  },
+);
+
+it("passes focus from a discarded live surface to the film control", () => {
+  const { controller } = mount();
+  const publish = vi.mocked(openVenue).mock.calls[0]![4];
+  act(() => publish("film", controller));
+  expect(
+    screen.getByRole("button", { name: /3D is unavailable/ }),
+  ).toHaveFocus();
+});
 it("offers just the theatre exit to voice control without moving stage focus", () => {
   const { container, close } = mount();
   const exit = screen.getByRole("button", { name: "Leave the theatre" });

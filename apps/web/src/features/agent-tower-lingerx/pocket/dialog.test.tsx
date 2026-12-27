@@ -46,6 +46,81 @@ function holdImport() {
 const button = (name: string) => screen.getByRole("button", { name });
 const photo = () => screen.getByRole("slider", { name: "Group portrait" });
 
+it("hands focus to the exit when a scene replaces the active control and on retry", async () => {
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} />);
+  await screen.findByRole("slider", { name: "Group portrait" });
+  button("Play with Acoustic Guitar").focus();
+  let reject!: (error: Error) => void;
+  const failed = new Promise<never>((_, fail) => {
+    reject = fail;
+  });
+  vi.spyOn(preload, "withLocalPreloadRetry").mockReturnValueOnce(failed);
+  rerender(<PocketDialog {...initial} view="theatre" />);
+  expect(button("Close")).toHaveFocus();
+  await act(async () => reject(new Error("Offline")));
+  expect(button("Close")).toHaveFocus();
+  const retry = button("Try again");
+  retry.focus();
+  fireEvent.click(retry);
+  expect(button("Close")).toHaveFocus();
+  fireEvent.keyDown(button("Close"), { key: "Escape" });
+  expect(initial.onClose).toHaveBeenCalledOnce();
+});
+
+it("respects the notification through a reveal and restores the photo when it leaves", async () => {
+  const pending = holdImport();
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} notify />);
+  const back = button("Back to desk");
+  back.focus();
+  await pending.reveal();
+  expect(back).toHaveFocus();
+  rerender(<PocketDialog {...initial} />);
+  expect(photo()).toHaveFocus();
+  fireEvent.click(button("Roster"));
+  rerender(<PocketDialog {...initial} notify />);
+  button("Back to desk").focus();
+  rerender(<PocketDialog {...initial} />);
+  expect(screen.getByRole("combobox")).toHaveFocus();
+});
+
+it("falls back to the album exit when an enlarged still has no usable slider", async () => {
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} notify />);
+  await screen.findByRole("slider", { name: "Group portrait" });
+  fireEvent.click(button("Enlarge figure"));
+  expect(await screen.findByText("Still portrait")).toBeVisible();
+  expect(button("Show group portrait")).toBeVisible();
+  button("Back to desk").focus();
+  rerender(<PocketDialog {...initial} />);
+  expect(button("Close album")).toHaveFocus();
+  fireEvent.keyDown(button("Close album"), { key: "Escape" });
+  expect(initial.onClose).toHaveBeenCalledOnce();
+});
+
+it("keeps an active notification through rejection, retry and a late reveal", async () => {
+  const initial = props();
+  vi.spyOn(preload, "withLocalPreloadRetry").mockRejectedValueOnce(
+    new Error("Offline"),
+  );
+  const { rerender } = render(<PocketDialog {...initial} notify />);
+  const back = button("Back to desk");
+  back.focus();
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(back).toHaveFocus();
+  vi.restoreAllMocks();
+  const pending = holdImport();
+  fireEvent.click(retry);
+  expect(back).toHaveFocus();
+  rerender(<PocketDialog {...initial} />);
+  expect(button("Close")).toHaveFocus();
+  rerender(<PocketDialog {...initial} notify />);
+  button("Back to desk").focus();
+  await pending.reveal();
+  expect(button("Back to desk")).toHaveFocus();
+});
+
 function expectOnlyClose(name: string) {
   const dialog = screen.getByRole("dialog");
   const target = button(name);

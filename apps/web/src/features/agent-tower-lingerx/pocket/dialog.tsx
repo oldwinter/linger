@@ -36,23 +36,33 @@ class SceneBoundary extends Component<{
   }
 }
 
-function FocusScene({ children }: { children: ReactNode }) {
+// The same modal stays open when a scene or the desk notification disappears.
+// Repair a detached focus target before paint, never replace a user's choice.
+function useSceneFocus() {
   const container = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const root = container.current;
-    if (!root || root.contains(document.activeElement)) return;
-    const photo = root.querySelector<HTMLElement>('[role="slider"]');
-    (photo ?? root).focus({ preventScroll: true });
-  }, []);
-  return (
-    <div
-      className="relative size-full min-h-0 outline-none"
-      tabIndex={-1}
-      ref={container}
-    >
-      {children}
-    </div>
-  );
+    if (
+      document.activeElement !== document.body ||
+      !root?.closest("dialog[open]")
+    )
+      return;
+    const target = root.querySelector<HTMLElement>(
+      '[data-autofocus], [role="combobox"], [role="slider"]',
+    );
+    // Enlarging a portrait hides the photo but leaves its slider mounted.
+    // The album exit remains usable even if the turntable cannot load.
+    if (
+      target &&
+      !target.closest('[hidden], .hidden, [inert], [aria-hidden="true"]')
+    )
+      target.focus({ preventScroll: true });
+    if (document.activeElement === document.body)
+      (
+        root.querySelector<HTMLElement>("button[data-voice-close]") ?? root
+      ).focus({ preventScroll: true });
+  });
+  return container;
 }
 
 async function loadScene(view: Props["view"]) {
@@ -82,6 +92,7 @@ function Scene({
   // The keyed boundary scopes one request to a view and retry, including
   // Strict Mode's effect replay. Each subscription expires on cleanup.
   const request = useRef<ReturnType<typeof loadScene> | null>(null);
+  const container = useSceneFocus();
   const [scene, setScene] = useState<
     Awaited<ReturnType<typeof loadScene>> | "failed"
   >();
@@ -104,7 +115,11 @@ function Scene({
   if (scene === "failed") return fallback;
   if (!scene) return <Notice view={view} onClose={onClose} />;
   return (
-    <FocusScene>
+    <div
+      className="relative size-full min-h-0 outline-none"
+      tabIndex={-1}
+      ref={container}
+    >
       {scene.Album ? (
         <scene.Album
           figure={figure}
@@ -120,7 +135,7 @@ function Scene({
           onClose={onClose}
         />
       )}
-    </FocusScene>
+    </div>
   );
 }
 
@@ -130,8 +145,10 @@ function Notice({
   retry,
 }: Pick<Props, "view" | "onClose"> & { retry?: () => void }) {
   const t = useT();
+  const container = useSceneFocus();
   return (
     <div
+      ref={container}
       className="flex size-full flex-col items-center gap-4 overflow-auto p-4 text-center text-sm"
       style={{
         backgroundColor: "#0b302f",
@@ -187,6 +204,7 @@ function Notice({
             outlineOffset: 3,
           }}
           type="button"
+          data-autofocus=""
           data-voice-close=""
           onClick={onClose}
         >

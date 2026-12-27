@@ -104,9 +104,19 @@ export default function PocketTheatre({
     player.current?.configure({ muted, reduced, season: program });
   }, [muted, reduced, program]);
   useLayoutEffect(() => {
-    if (mode === "live") canvas.current?.focus({ preventScroll: true });
-    if (mode === "film")
-      film.current?.parentElement?.focus({ preventScroll: true });
+    if (mode === "loading") return;
+    const active = document.activeElement;
+    // Only hand off the provisional stage or a surface that just went away.
+    if (
+      active === document.body ||
+      active === root.current ||
+      active === canvas.current ||
+      active === film.current?.parentElement
+    ) {
+      const target =
+        mode === "live" ? canvas.current : film.current?.parentElement;
+      target?.focus({ preventScroll: true });
+    }
   }, [mode]);
 
   function mute() {
@@ -173,6 +183,8 @@ export default function PocketTheatre({
     <section
       aria-label={t(m.title)}
       ref={root}
+      tabIndex={-1}
+      data-autofocus={loading ? "" : undefined}
       className="@container relative isolate h-full min-h-0 w-full overflow-hidden select-none"
       style={{ backgroundColor: "#19373a", color: "#fff3da" }}
     >
@@ -182,6 +194,7 @@ export default function PocketTheatre({
       <canvas
         key={guest}
         ref={canvas}
+        data-autofocus={live ? "" : undefined}
         hidden={!live && !loading}
         tabIndex={live ? 0 : -1}
         role="button"
@@ -196,6 +209,7 @@ export default function PocketTheatre({
       <button
         type="button"
         hidden={mode !== "film"}
+        data-autofocus={mode === "film" ? "" : undefined}
         aria-label={t(m.filmGuide)}
         onClick={() => act("toggle")}
         className="absolute inset-0 w-full py-20 focus-visible:outline-2 focus-visible:-outline-offset-4"
