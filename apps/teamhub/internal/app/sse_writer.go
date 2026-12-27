@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	defaultSSEWriteTimeout  = 10 * time.Second
-	sseShutdownFlushTimeout = 500 * time.Millisecond
+	defaultSSEWriteTimeout    = 10 * time.Second
+	sseShutdownFlushTimeout   = 500 * time.Millisecond
+	sseChunkTrailerFlushGrace = 100 * time.Millisecond
 )
 
 // sseWriter bounds every Server-Sent Events write and flush with a per-write
@@ -30,6 +31,7 @@ type sseWriter struct {
 	writeTimeout      time.Duration
 	mu                sync.Mutex
 	failed            bool
+	wroteBody         bool
 	activeDeadline    time.Time
 	hasActiveDeadline bool
 	lastHardDeadline  time.Time
@@ -105,7 +107,11 @@ func (w *sseWriter) detach() {
 
 // Close detaches the shutdown deadline watcher and sets a bounded write
 // deadline for net/http's final chunked trailer flush without unblocking a
-// timed-out socket or extending past a caller's hard deadline.
+// timed-out or canceled socket. When chunked body bytes were already committed
+// on a healthy socket and scheduler/GC jitter delayed teardown past
+// lastHardDeadline, Close keeps a short bounded grace floor so net/http can
+// flush the 5-byte "0\r\n\r\n" terminator cleanly instead of truncating the
+// response with io.ErrUnexpectedEOF.
 func (w *sseWriter) Close() {
 	if w == nil {
 		return
@@ -116,7 +122,8 @@ func (w *sseWriter) Close() {
 	w.hasActiveDeadline = false
 	w.activeDeadline = time.Time{}
 	now := time.Now()
-	if w.failed {
+	clientCanceled := w.c != nil && w.c.Request != nil && w.c.Request.Context().Err() != nil
+	if w.failed || clientCanceled {
 		deadline := now
 		if !w.lastHardDeadline.IsZero() && w.lastHardDeadline.Before(deadline) {
 			deadline = w.lastHardDeadline
@@ -128,7 +135,22 @@ func (w *sseWriter) Close() {
 	if !w.lastHardDeadline.IsZero() && w.lastHardDeadline.Before(trailerDeadline) {
 		trailerDeadline = w.lastHardDeadline
 	}
+	if w.wroteBody {
+		minTrailerDeadline := now.Add(min(w.shutdownFlushTimeout(), sseChunkTrailerFlushGrace))
+		if trailerDeadline.Before(minTrailerDeadline) {
+			trailerDeadline = minTrailerDeadline
+		}
+	}
 	_ = w.controller.SetWriteDeadline(trailerDeadline)
+}
+
+func (w *sseWriter) markWrote() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.wroteBody = true
+	w.mu.Unlock()
 }
 
 func (w *sseWriter) isFailed() bool {
@@ -214,6 +236,7 @@ func (w *sseWriter) writePreparedLine(line []byte) bool {
 		w.markFailed()
 		return false
 	}
+	w.markWrote()
 	return w.flushAfterWrite()
 }
 
@@ -233,6 +256,7 @@ func (w *sseWriter) writeBytesBuffered(p []byte) bool {
 		w.markFailed()
 		return false
 	}
+	w.markWrote()
 	return true
 }
 
@@ -245,6 +269,7 @@ func (w *sseWriter) writeRaw(text string) bool {
 		w.markFailed()
 		return false
 	}
+	w.markWrote()
 	return w.flushAfterWrite()
 }
 
@@ -267,6 +292,7 @@ func (w *sseWriter) writeEvent(event, id string, payload any) bool {
 		w.markFailed()
 		return false
 	}
+	w.markWrote()
 	return w.flushAfterWrite()
 }
 
@@ -279,6 +305,7 @@ func (w *sseWriter) writeEventBuffered(event string, encoded []byte) bool {
 		w.markFailed()
 		return false
 	}
+	w.markWrote()
 	return true
 }
 
