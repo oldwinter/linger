@@ -193,10 +193,11 @@ WHERE ctx.tenant_id = $1
 
 // loadRecentRunsQuery splits active (running/queued) runs, directly indexed
 // per-kind contexts (partitioned per agent_execution_contexts_identity_check),
-// and status_room_id overrides across partial and composite indexes. OFFSET 0
-// fences the per-agent LATERAL context lookups so PostgreSQL keeps probing the
-// per-kind partial indexes rather than pulling them up into a sequential scan
-// on agent_execution_contexts.
+// empty-identifier authorized-agent fallbacks, and status_room_id overrides
+// across partial and composite indexes. OFFSET 0 fences the per-agent LATERAL
+// context lookups so PostgreSQL keeps probing the per-kind partial indexes
+// rather than pulling them up into a sequential scan on
+// agent_execution_contexts.
 func loadRecentRunsQuery() string {
 	taskVis := taskVisibilitySQL("wi", "$4", "$6")
 	return `
@@ -228,6 +229,27 @@ visible_meta_contexts AS MATERIALIZED (
 direct_finished_contexts AS MATERIALIZED (
     SELECT context_key, agent_actor_id, room_id, task_id, 'meta'::text AS branch_kind
     FROM visible_meta_contexts
+    UNION ALL
+    SELECT context.context_key,
+           context.agent_actor_id,
+           context.room_id,
+           context.task_id,
+           'empty_meta'::text AS branch_kind
+    FROM target_agents agt
+    CROSS JOIN LATERAL (
+        SELECT ctx.context_key,
+               ctx.agent_actor_id,
+               ctx.room_id,
+               ctx.task_id
+        FROM agent_execution_contexts ctx
+        WHERE ctx.context_kind = 'meta'
+          AND ctx.agent_actor_id = agt.actor_id
+          AND ctx.room_id IS NOT NULL
+          AND ctx.room_id = ''
+          AND ctx.tenant_id = $1
+        OFFSET 0
+    ) context
+    WHERE agt.actor_id = ANY($6::text[])
     UNION ALL
     SELECT context.context_key,
            context.agent_actor_id,
@@ -367,13 +389,17 @@ FROM (
            dfr.event_at
     FROM direct_finished_runs dfr
     WHERE dfr.branch_kind <> 'alter_ego'
-       OR EXISTS (
-            SELECT 1
-            FROM work_items wi
-            WHERE wi.id = dfr.task_id
-              AND wi.tenant_id = $1
-              AND wi.archived_at IS NULL
-              AND ` + taskVis + `
+       OR (dfr.task_id = '' AND dfr.agent_actor_id = ANY($6::text[]))
+       OR (
+           dfr.task_id <> ''
+           AND EXISTS (
+               SELECT 1
+               FROM work_items wi
+               WHERE wi.id = dfr.task_id
+                 AND wi.tenant_id = $1
+                 AND wi.archived_at IS NULL
+                 AND ` + taskVis + `
+           )
        )
     UNION ALL
     SELECT run.run_id,

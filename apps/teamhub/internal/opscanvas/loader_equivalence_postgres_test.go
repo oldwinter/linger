@@ -11,7 +11,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
+
+var loaderPostgresSuite testdb.Suite
+
+func TestMain(m *testing.M) { os.Exit(loaderPostgresSuite.Run(m)) }
 
 func runBaselineLatestSettledAgentRun(ctx context.Context, pool *pgxpool.Pool, tenantID, agentActorID string) (SettledAgentRun, error) {
 	var (
@@ -246,22 +251,15 @@ WHERE ctx.tenant_id = $1
 }
 
 // TestLoaderQueriesSemanticEquivalencePostgres verifies exact semantic parity
-// between the indexed loader queries and baseline SQL across edge cases:
-// NULL finished_at, timestamp ties, multiple queued runs with distinct
-// updated_at/created_at, status_room_id overrides vs context.room_id fallback,
-// document/task/meta contexts, direct vs linked inputs, multi-tenant isolation,
-// empty contexts, and the 400-row limit boundary.
+// between the indexed loader queries and baseline SQL inside an isolated
+// database.Suite clone across edge cases: NULL finished_at, timestamp ties,
+// multiple queued runs with distinct updated_at/created_at, status_room_id
+// overrides vs context.room_id fallback, empty meta room_id and alter_ego
+// task_id fallbacks, document/task/meta contexts, direct vs linked inputs,
+// multi-tenant isolation, empty contexts, and the 400-row limit boundary.
 func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := loaderPostgresSuite.Pool(t)
+	ctx := t.Context()
 
 	suffix := fmt.Sprintf("%016x", time.Now().UnixNano())
 	tenA := "ten_leqa_" + suffix
@@ -269,9 +267,9 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 	humA1 := "hum_a1_" + suffix
 	humA2 := "hum_a2_" + suffix
 	humB1 := "hum_b1_" + suffix
-	agtA1 := "agt_a1_" + suffix // settled + tied finished_at + linked inputs
+	agtA1 := "agt_a1_" + suffix // settled + tied finished_at + linked inputs + empty-id fallbacks
 	agtA2 := "agt_a2_" + suffix // running + queued with updated_at != created_at + overrides
-	agtA3 := "agt_a3_" + suffix // unauthorized agent with doc/task/override runs
+	agtA3 := "agt_a3_" + suffix // unauthorized agent with doc/task/override + empty-id contexts
 	agtA4 := "agt_a4_" + suffix // empty context (zero runs)
 	agtA5 := "agt_a5_" + suffix // no contexts at all
 	agtB1 := "agt_b1_" + suffix // other tenant isolation
@@ -293,21 +291,25 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 	docA3 := "doc_a3_" + suffix
 
 	ctxKeys := []string{
-		"ctx_a1_v1_" + suffix,
-		"ctx_a1_v2_" + suffix,
-		"ctx_a1_doc_" + suffix,
-		"ctx_a1_tov_" + suffix,
-		"ctx_a1_thd_" + suffix,
-		"ctx_a1_tar_" + suffix,
-		"ctx_a1_tdo_" + suffix,
-		"ctx_a2_v1_" + suffix,
-		"ctx_a2_hd_" + suffix,
-		"ctx_a2_twv_" + suffix,
-		"ctx_a2_tua_" + suffix,
-		"ctx_a3_hd_" + suffix,
-		"ctx_a3_doc_" + suffix,
-		"ctx_a4_empty_" + suffix,
-		"ctx_b1_tb_" + suffix,
+		"ctx_a1_v1_" + suffix,         // 0: meta rmVis1
+		"ctx_a1_v2_" + suffix,         // 1: meta rmVis2
+		"ctx_a1_doc_" + suffix,        // 2: document docA1
+		"ctx_a1_tov_" + suffix,        // 3: alter_ego wiOriginVis
+		"ctx_a1_thd_" + suffix,        // 4: alter_ego wiHidden
+		"ctx_a1_tar_" + suffix,        // 5: alter_ego wiArchived
+		"ctx_a1_tdo_" + suffix,        // 6: alter_ego wiDirectOther
+		"ctx_a2_v1_" + suffix,         // 7: meta rmVis1
+		"ctx_a2_hd_" + suffix,         // 8: meta rmHid
+		"ctx_a2_twv_" + suffix,        // 9: alter_ego wiWorkVis
+		"ctx_a2_tua_" + suffix,        // 10: alter_ego wiUnlinkedAuth
+		"ctx_a3_hd_" + suffix,         // 11: meta rmHid
+		"ctx_a3_doc_" + suffix,        // 12: document docA3
+		"ctx_a4_empty_" + suffix,      // 13: meta rmVis1 (zero runs)
+		"ctx_b1_tb_" + suffix,         // 14: tenant B meta
+		"ctx_a1_meta_empty_" + suffix, // 15: meta with empty room_id (authorized agent)
+		"ctx_a3_meta_empty_" + suffix, // 16: meta with empty room_id (unauthorized agent)
+		"ctx_a1_task_empty_" + suffix, // 17: alter_ego with empty task_id (authorized agent)
+		"ctx_a3_task_empty_" + suffix, // 18: alter_ego with empty task_id (unauthorized agent)
 	}
 
 	exec := func(sql string, args ...any) {
@@ -316,30 +318,6 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 			t.Fatalf("exec %q: %v", sql, err)
 		}
 	}
-	defer func() {
-		for _, ck := range ctxKeys {
-			_, _ = pool.Exec(ctx, "DELETE FROM agent_local_run_inputs WHERE context_key=$1", ck)
-			_, _ = pool.Exec(ctx, "DELETE FROM agent_runtime_inputs WHERE context_key=$1", ck)
-			_, _ = pool.Exec(ctx, "DELETE FROM agent_local_runs WHERE context_key=$1", ck)
-			_, _ = pool.Exec(ctx, "DELETE FROM agent_execution_contexts WHERE context_key=$1", ck)
-		}
-		for _, ten := range []string{tenA, tenB} {
-			for _, tbl := range []string{
-				"work_item_room_links",
-				"work_item_assignments",
-				"work_items",
-				"documents",
-				"room_member_states",
-				"room_members",
-				"rooms",
-				"agent_registrations",
-				"actors",
-			} {
-				_, _ = pool.Exec(ctx, "DELETE FROM "+tbl+" WHERE tenant_id=$1", ten)
-			}
-		}
-		_, _ = pool.Exec(ctx, "DELETE FROM accounts WHERE id IN ($1,$2,$3)", humA1, humA2, humB1)
-	}()
 
 	exec(`INSERT INTO accounts(id,email,password_hash) VALUES
 		($1,$1||'@example.com','x'),
@@ -365,12 +343,14 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		($6,$8,$6,'active','Test','model',$11,'comp_1','codex','g1')`,
 		agtA1, agtA2, agtA3, agtA4, agtA5, agtB1, tenA, tenB, humA1, humA2, humB1)
 
+	// Include a schema-permitted empty room id ('') to verify meta empty-room fallback parity.
 	exec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id,direct_human_actor_id,direct_agent_actor_id) VALUES
 		($1,$6,'Vis 1',$8,NULL,NULL),
 		($2,$6,'Vis 2',$8,NULL,NULL),
 		($3,$6,'Hidden',$9,NULL,NULL),
 		($4,$6,'Direct Other',$9,$9,$11),
-		($5,$7,'Ten B Room',$10,NULL,NULL)`,
+		($5,$7,'Ten B Room',$10,NULL,NULL),
+		('',$6,'Empty Room ID',$8,NULL,NULL)`,
 		rmVis1, rmVis2, rmHid, rmDirectOther, rmTenB, tenA, tenB, humA1, humA2, humB1, agtA3)
 	exec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
 		($1,$6,$8,'owner',$8),
@@ -381,13 +361,15 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		rmVis1, rmVis2, rmHid, rmDirectOther, rmTenB, tenA, tenB, humA1, humA2, humB1)
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	// Include a schema-permitted empty work_item id ('') to verify alter_ego empty-task fallback parity.
 	exec(`INSERT INTO work_items(id,tenant_id,number,kind,title,description,priority,state,version,created_by_actor_id,updated_by_actor_id,archived_at) VALUES
 		($1,$7,1,'task','Origin Vis','','medium','in_progress',1,$8,$8,NULL),
 		($2,$7,2,'task','Work Vis','','medium','in_progress',1,$8,$8,NULL),
 		($3,$7,3,'task','Unlinked Auth','','medium','in_progress',1,$9,$9,NULL),
 		($4,$7,4,'task','Hidden Task','','medium','in_progress',1,$10,$10,NULL),
 		($5,$7,5,'task','Archived Task','','medium','in_progress',1,$8,$8,$11),
-		($6,$7,6,'task','Direct Other Task','','medium','in_progress',1,$10,$10,NULL)`,
+		($6,$7,6,'task','Direct Other Task','','medium','in_progress',1,$10,$10,NULL),
+		('',$7,7,'task','Empty Task ID','','medium','in_progress',1,$10,$10,NULL)`,
 		wiOriginVis, wiWorkVis, wiUnlinkedAuth, wiHidden, wiArchived, wiDirectOther,
 		tenA, humA1, agtA1, humA2, now.Add(-time.Hour))
 	exec(`INSERT INTO work_item_room_links(work_item_id,tenant_id,room_id,link_type,linked_by_actor_id) VALUES
@@ -404,15 +386,18 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		($2,$3,'Doc A3','markdown',$5,'human',$5,'human','active')`,
 		docA1, docA3, tenA, humA1, humA2)
 
-	// Execution contexts covering meta, alter_ego, document, empty, and other tenant.
+	// Execution contexts covering meta (including empty room_id), alter_ego
+	// (including empty task_id), document, empty, and other tenant.
 	exec(`INSERT INTO agent_execution_contexts(context_key,tenant_id,agent_actor_id,agent_management_id,context_kind,target_residency,room_id,room_kind,membership_epoch_id) VALUES
-		($1,$7,$8,$8,'meta','active',$11,'collaboration','ep1_'||$15),
-		($2,$7,$8,$8,'meta','active',$12,'collaboration','ep2_'||$15),
-		($3,$7,$9,$9,'meta','active',$11,'collaboration','ep3_'||$15),
-		($4,$7,$9,$9,'meta','active',$13,'collaboration','ep4_'||$15),
-		($5,$7,$10,$10,'meta','active',$13,'collaboration','ep5_'||$15),
-		($6,$7,$14,$14,'meta','active',$11,'collaboration','ep6_'||$15)`,
-		ctxKeys[0], ctxKeys[1], ctxKeys[7], ctxKeys[8], ctxKeys[11], ctxKeys[13],
+		($1,$9,$10,$10,'meta','active',$13,'collaboration','ep1_'||$17),
+		($2,$9,$10,$10,'meta','active',$14,'collaboration','ep2_'||$17),
+		($3,$9,$11,$11,'meta','active',$13,'collaboration','ep3_'||$17),
+		($4,$9,$11,$11,'meta','active',$15,'collaboration','ep4_'||$17),
+		($5,$9,$12,$12,'meta','active',$15,'collaboration','ep5_'||$17),
+		($6,$9,$16,$16,'meta','active',$13,'collaboration','ep6_'||$17),
+		($7,$9,$10,$10,'meta','active','','collaboration','ep7_'||$17),
+		($8,$9,$12,$12,'meta','active','','collaboration','ep8_'||$17)`,
+		ctxKeys[0], ctxKeys[1], ctxKeys[7], ctxKeys[8], ctxKeys[11], ctxKeys[13], ctxKeys[15], ctxKeys[16],
 		tenA, agtA1, agtA2, agtA3, rmVis1, rmVis2, rmHid, agtA4, suffix)
 	exec(`INSERT INTO agent_execution_contexts(context_key,tenant_id,agent_actor_id,agent_management_id,context_kind,target_residency,room_id,room_kind,membership_epoch_id) VALUES
 		($1,$2,$3,$3,'meta','active',$4,'collaboration','epb_'||$5)`,
@@ -422,14 +407,16 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		($2,$3,$5,$5,'document','active',$7)`,
 		ctxKeys[2], ctxKeys[12], tenA, agtA1, agtA3, docA1, docA3)
 	exec(`INSERT INTO agent_execution_contexts(context_key,tenant_id,agent_actor_id,agent_management_id,context_kind,target_residency,task_id) VALUES
-		($1,$7,$8,$8,'alter_ego','active',$10),
-		($2,$7,$8,$8,'alter_ego','active',$11),
-		($3,$7,$8,$8,'alter_ego','active',$12),
-		($4,$7,$8,$8,'alter_ego','active',$13),
-		($5,$7,$9,$9,'alter_ego','active',$14),
-		($6,$7,$9,$9,'alter_ego','active',$15)`,
-		ctxKeys[3], ctxKeys[4], ctxKeys[5], ctxKeys[6], ctxKeys[9], ctxKeys[10],
-		tenA, agtA1, agtA2, wiOriginVis, wiHidden, wiArchived, wiDirectOther, wiWorkVis, wiUnlinkedAuth)
+		($1,$9,$10,$10,'alter_ego','active',$13),
+		($2,$9,$10,$10,'alter_ego','active',$14),
+		($3,$9,$10,$10,'alter_ego','active',$15),
+		($4,$9,$10,$10,'alter_ego','active',$16),
+		($5,$9,$11,$11,'alter_ego','active',$17),
+		($6,$9,$11,$11,'alter_ego','active',$18),
+		($7,$9,$10,$10,'alter_ego','active',''),
+		($8,$9,$12,$12,'alter_ego','active','')`,
+		ctxKeys[3], ctxKeys[4], ctxKeys[5], ctxKeys[6], ctxKeys[9], ctxKeys[10], ctxKeys[17], ctxKeys[18],
+		tenA, agtA1, agtA2, agtA3, wiOriginVis, wiHidden, wiArchived, wiDirectOther, wiWorkVis, wiUnlinkedAuth)
 
 	// 1. Agent A1: tied finished_at across contexts, failed/canceled/succeeded,
 	// old (>24h) finished run, status_room_id overrides to visible & hidden rooms,
@@ -459,6 +446,33 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		now.Add(-9*time.Minute),
 		now.Add(-10*time.Minute),
 		now.Add(-11*time.Minute))
+
+	// Empty meta room_id and empty alter_ego task_id finished runs across both
+	// authorized (agtA1) and unauthorized (agtA3) agents, with NULL, visible,
+	// and hidden status_room_id overrides.
+	runA1EmptyMetaFallback := "run_a1_emeta_fb_" + suffix
+	runA1EmptyMetaOverride := "run_a1_emeta_ov_" + suffix
+	runA3EmptyMetaExcluded := "run_a3_emeta_no_" + suffix
+	runA3EmptyMetaOverride := "run_a3_emeta_ov_" + suffix
+	runA1EmptyTaskFallback := "run_a1_etask_fb_" + suffix
+	runA1EmptyTaskOverride := "run_a1_etask_ov_" + suffix
+	runA3EmptyTaskExcluded := "run_a3_etask_no_" + suffix
+	runA3EmptyTaskOverride := "run_a3_etask_ov_" + suffix
+	exec(`INSERT INTO agent_local_runs(run_id,context_key,status,terminal,created_at,updated_at,started_at,finished_at,status_room_id,visibility_title) VALUES
+		($1,$9,'succeeded','{}'::jsonb,$13,$13,$13,$13,NULL,'A1 empty meta authorized fallback'),
+		($2,$9,'succeeded','{}'::jsonb,$14,$14,$14,$14,$21,'A1 empty meta override v1'),
+		($3,$10,'succeeded','{}'::jsonb,$15,$15,$15,$15,NULL,'A3 empty meta unauthorized excluded'),
+		($4,$10,'succeeded','{}'::jsonb,$16,$16,$16,$16,$21,'A3 empty meta override v1'),
+		($5,$11,'succeeded','{}'::jsonb,$17,$17,$17,$17,NULL,'A1 empty task authorized fallback'),
+		($6,$11,'succeeded','{}'::jsonb,$18,$18,$18,$18,$22,'A1 empty task override hid'),
+		($7,$12,'succeeded','{}'::jsonb,$19,$19,$19,$19,NULL,'A3 empty task unauthorized excluded'),
+		($8,$12,'succeeded','{}'::jsonb,$20,$20,$20,$20,$21,'A3 empty task override v1')`,
+		runA1EmptyMetaFallback, runA1EmptyMetaOverride, runA3EmptyMetaExcluded, runA3EmptyMetaOverride,
+		runA1EmptyTaskFallback, runA1EmptyTaskOverride, runA3EmptyTaskExcluded, runA3EmptyTaskOverride,
+		ctxKeys[15], ctxKeys[16], ctxKeys[17], ctxKeys[18],
+		now.Add(-21*time.Minute), now.Add(-22*time.Minute), now.Add(-23*time.Minute), now.Add(-24*time.Minute),
+		now.Add(-25*time.Minute), now.Add(-26*time.Minute), now.Add(-27*time.Minute), now.Add(-28*time.Minute),
+		rmVis1, rmHid)
 
 	// Link inputs to runA1TieHigh via direct local_run_id, agent_local_run_inputs,
 	// duplicate overlap, NULL/empty source_message_id, and an unrelated run.
@@ -632,7 +646,8 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		}
 	}
 
-	// Verify loadRecentRuns exact row-by-row parity across multiple scope shapes.
+	// Verify loadRecentRuns exact row-by-row parity across multiple scope shapes,
+	// including empty room_id/task_id fallback and empty string in visibleRoomIDs.
 	allAgentsA := []string{agtA1, agtA2, agtA3, agtA4, agtA5}
 	authAgentsA := []string{agtA1, agtA2}
 	for _, tc := range []struct {
@@ -647,6 +662,13 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 			scope:      Scope{TenantID: tenA, AccountID: humA1, HumanActorID: humA1},
 			agents:     allAgentsA,
 			rooms:      []string{rmVis1, rmVis2},
+			authAgents: authAgentsA,
+		},
+		{
+			name:       "empty_string_in_visible_rooms",
+			scope:      Scope{TenantID: tenA, AccountID: humA1, HumanActorID: humA1},
+			agents:     allAgentsA,
+			rooms:      []string{"", rmVis1},
 			authAgents: authAgentsA,
 		},
 		{
@@ -700,6 +722,39 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		})
 	}
 
+	// Explicitly assert that empty meta room_id and empty alter_ego task_id
+	// authorized fallbacks and visible overrides appear once, while unauthorized
+	// non-overridden empty-id runs and hidden overrides are excluded.
+	scopeA1 := Scope{TenantID: tenA, AccountID: humA1, HumanActorID: humA1}
+	gotEmptyCheck, err := reader.loadRecentRuns(ctx, scopeA1, allAgentsA, []string{"", rmVis1, rmVis2}, authAgentsA, now)
+	if err != nil {
+		t.Fatalf("loadRecentRuns empty-id spot check: %v", err)
+	}
+	seenCounts := make(map[string]int, len(gotEmptyCheck))
+	for _, r := range gotEmptyCheck {
+		seenCounts[r.RunID]++
+	}
+	for _, wantPresent := range []string{
+		runA1EmptyMetaFallback,
+		runA1EmptyMetaOverride,
+		runA3EmptyMetaOverride,
+		runA1EmptyTaskFallback,
+		runA3EmptyTaskOverride,
+	} {
+		if seenCounts[wantPresent] != 1 {
+			t.Fatalf("expected run %s exactly once, got %d", wantPresent, seenCounts[wantPresent])
+		}
+	}
+	for _, wantAbsent := range []string{
+		runA3EmptyMetaExcluded,
+		runA1EmptyTaskOverride,
+		runA3EmptyTaskExcluded,
+	} {
+		if seenCounts[wantAbsent] != 0 {
+			t.Fatalf("expected run %s absent, got %d", wantAbsent, seenCounts[wantAbsent])
+		}
+	}
+
 	// Verify exact LIMIT 400 truncation + ordering parity when > 400 recent runs match.
 	exec(`INSERT INTO agent_local_runs(run_id,context_key,status,terminal,created_at,updated_at,started_at,finished_at,status_room_id,visibility_title)
 		SELECT format('run_lim_%04s_%s', g, $2::text),
@@ -714,7 +769,6 @@ func TestLoaderQueriesSemanticEquivalencePostgres(t *testing.T) {
 		       format('Limit %s', g)
 		FROM generate_series(1, 420) g`, ctxKeys[0], suffix, now.Add(-20*time.Minute))
 
-	scopeA1 := Scope{TenantID: tenA, AccountID: humA1, HumanActorID: humA1}
 	wantLim, err := runBaselineLoadRecentRuns(ctx, pool, scopeA1, allAgentsA, []string{rmVis1, rmVis2}, authAgentsA, now)
 	if err != nil {
 		t.Fatalf("baseline loadRecentRuns limit 400: %v", err)
