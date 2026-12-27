@@ -93,7 +93,10 @@ var windowsAgentBrowserLaunch = func(executable string, args []string, env []str
 
 // windowsAgentBrowserWait bounds how long a new Windows browser window may
 // take to appear in list_windows.
-var windowsAgentBrowserWait = 20 * time.Second
+var (
+	windowsAgentBrowserWait = 20 * time.Second
+	windowsAgentBrowserPoll = 200 * time.Millisecond
+)
 
 func windowsFirefoxCandidates(env []string) []string {
 	var paths []string
@@ -448,7 +451,7 @@ func (c *cuaSession) waitWindowsAgentBrowserWindow(ctx context.Context, b window
 			}
 			return listedWindowWithPID{}, fmt.Errorf("launch_app: %s did not show a new window for %s within %s", b.Name, site, windowsAgentBrowserWait)
 		}
-		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+		if err := sleepContext(ctx, windowsAgentBrowserPoll); err != nil {
 			return listedWindowWithPID{}, err
 		}
 	}

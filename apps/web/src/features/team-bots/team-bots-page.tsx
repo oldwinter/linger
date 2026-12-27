@@ -41,6 +41,7 @@ import {
   useTeamBotMutations,
   type CheckTeamBotPublicChannelResponse,
 } from "./team-bots-queries";
+import { teamBotsLabelsMessages as lm } from "./team-bots-labels.messages";
 import { teamBotsMessages as m } from "./team-bots.messages";
 
 type BotWorkspaceTab = "private" | "knowledge" | "anti-leak";
@@ -1421,11 +1422,18 @@ function TeamBotsPanelBody({
                       >
                         <div className="min-w-0 flex-1">
                           <p className="break-words [overflow-wrap:anywhere] font-mono font-medium text-foreground">
-                            {ev.room_id || "public_room"} ·{" "}
-                            {(Array.isArray(ev.detector_kinds)
-                              ? ev.detector_kinds
-                              : []
-                            ).join(", ")}
+                            {(() => {
+                              const roomLabel =
+                                ev.room_id || t(lm.publicRoomFallback);
+                              const detectors = (
+                                Array.isArray(ev.detector_kinds)
+                                  ? ev.detector_kinds
+                                  : []
+                              ).filter(Boolean);
+                              return detectors.length > 0
+                                ? `${roomLabel} · ${detectors.join(", ")}`
+                                : roomLabel;
+                            })()}
                           </p>
                           <p className="text-[11px] text-muted-foreground">
                             {t(m.protectedMembersMeta, {

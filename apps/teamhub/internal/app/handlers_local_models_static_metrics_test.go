@@ -44,6 +44,7 @@ func (f *staticMetricsComputerFake) LocalComputerModelRequestMetrics(_ context.C
 }
 
 func TestStaticMetricsHandlerEnforcesOwnerComputerScopeAndAttribution(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	onlineComputer := agentruntimestate.LocalComputer{
 		ComputerID: "computer_1",
@@ -202,6 +203,7 @@ func TestStaticMetricsHandlerEnforcesOwnerComputerScopeAndAttribution(t *testing
 }
 
 func TestRequestMetricsHandlerEnforcesRoomAuthFailClosedAndSingleAgentNarrowing(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	onlineComputer := agentruntimestate.LocalComputer{
 		ComputerID: "computer_1",

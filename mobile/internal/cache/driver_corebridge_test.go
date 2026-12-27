@@ -11,6 +11,7 @@ import (
 )
 
 func TestCorebridgeFTSSnippetUnicodeCaseLengthChange(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := builtinDefaultOpener(ctx, ":memory:", 0)
 	if err != nil {
@@ -67,6 +68,7 @@ func TestCorebridgeFTSSnippetUnicodeCaseLengthChange(t *testing.T) {
 }
 
 func TestCorebridgeMemoryPocketDraftReplacementUsesScopedDelete(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store, err := OpenWorkspace(ctx, ":memory:", "ten_1", nil, func(context.Context) bool { return true })
 	if err != nil {
@@ -94,6 +96,7 @@ func TestCorebridgeMemoryPocketDraftReplacementUsesScopedDelete(t *testing.T) {
 }
 
 func TestCorebridgeClearOutboxAndTransactionRollback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := builtinDefaultOpener(ctx, ":memory:", 0)
 	if err != nil {

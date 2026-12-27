@@ -203,6 +203,7 @@ func routeCoverageProblems(contracts map[string]map[string]specOperation, groups
 }
 
 func TestRoutesMountEveryContractOperationExactlyOnce(t *testing.T) {
+	t.Parallel()
 	contracts := contractOperations(t)
 	if problems := routeCoverageProblems(contracts, (&App{}).routeGroups()); len(problems) > 0 {
 		t.Fatalf("route table and contracts disagree:\n%s", strings.Join(problems, "\n"))
@@ -210,6 +211,7 @@ func TestRoutesMountEveryContractOperationExactlyOnce(t *testing.T) {
 }
 
 func TestRouteCoverageReportsMissingAndExtraRoutes(t *testing.T) {
+	t.Parallel()
 	contracts := map[string]map[string]specOperation{
 		"api": {"GET /v0/rooms/:roomId": {}, "POST /v0/rooms": {params: []specParam{{in: "header", name: "Idempotency-Key", required: true}}}},
 	}

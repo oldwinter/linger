@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -209,14 +208,15 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
 		return false
 	}
-	parentInfo, err := os.Lstat(filepath.Dir(path))
+	parentPath := filepath.Dir(path)
+	parentInfo, err := os.Lstat(parentPath)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "parent_stat", "error", err)
 		}
 		return false
 	}
-	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || (runtime.GOOS != "windows" && parentInfo.Mode().Perm()&0o022 != 0) {
+	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || !hasTrustedWritePermissions(parentPath, parentInfo) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_parent")
 		return false
 	}
@@ -228,7 +228,7 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "stat", "error", err)
 		return false
 	}
-	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) {
+	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) || !hasTrustedLockFilePermissions(parentPath, parentInfo, path, info) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
 		return false
 	}

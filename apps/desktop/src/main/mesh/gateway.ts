@@ -1,5 +1,4 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import { posix } from "node:path";
 import type { Duplex } from "node:stream";
@@ -16,8 +15,10 @@ import {
   isRfc1918Ipv4,
   isTailscaleIpv4,
   isTailscaleIpv6,
+  listenWithDualStackFallback,
   validateManualVirtualNetHost,
   type DiscoveredAddresses,
+  type ListenerAddressFamily,
 } from "../companion/network.js";
 import type { Logger } from "../log.js";
 import type { MeshInviteManager } from "./invite.js";
@@ -420,6 +421,7 @@ export class TailscaleMeshGateway {
   readonly #redeemAttempts = new Map<string, number[]>();
   #server: http.Server | undefined;
   #listenPort: number | undefined;
+  #listenFamily: ListenerAddressFamily | undefined;
   #cachedDiscovered:
     | {
         readonly at: number;
@@ -444,6 +446,10 @@ export class TailscaleMeshGateway {
     return this.#listenPort;
   }
 
+  listenFamily(): ListenerAddressFamily | undefined {
+    return this.#listenFamily;
+  }
+
   activeConnections(): number {
     return this.#activeSockets.size;
   }
@@ -466,24 +472,22 @@ export class TailscaleMeshGateway {
       this.#trackSocket(socket);
     });
 
-    const bindHost = this.#options.bindHost ?? "0.0.0.0";
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        server.off("listening", onListening);
-        reject(error);
-      };
-      const onListening = (): void => {
-        server.off("error", onError);
-        resolve();
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(this.#options.port, bindHost);
+    const bound = await listenWithDualStackFallback(server, {
+      port: this.#options.port,
+      ...(this.#options.bindHost !== undefined
+        ? { bindHost: this.#options.bindHost }
+        : {}),
+      onIpv6Fallback: (error) => {
+        this.#options.log?.warn("tailscale_mesh.ipv6_listen_fallback", {
+          port: this.#options.port,
+          error: error.message,
+        });
+      },
     });
 
-    const address = server.address() as AddressInfo | null;
     this.#server = server;
-    this.#listenPort = address?.port ?? this.#options.port;
+    this.#listenPort = bound.port;
+    this.#listenFamily = bound.family;
     return this.#listenPort;
   }
 
@@ -491,6 +495,7 @@ export class TailscaleMeshGateway {
     const server = this.#server;
     this.#server = undefined;
     this.#listenPort = undefined;
+    this.#listenFamily = undefined;
     if (!server) return;
 
     for (const socket of [...this.#activeSockets]) {

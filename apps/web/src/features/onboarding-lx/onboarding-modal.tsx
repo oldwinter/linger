@@ -1,6 +1,7 @@
 import "@/app/room-chat-surface.css";
 import {
   AlertCircleIcon,
+  ArrowDown01Icon,
   ArrowLeft02Icon,
   ArrowRight01Icon,
   Cancel01Icon,
@@ -24,6 +25,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { shellDeclutterMessages as sm } from "@/i18n/shell-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -63,6 +65,8 @@ export function OnboardingLxModal({
   const totalSteps = isDesktop ? 2 : 1;
   const [step, setStep] = useState<1 | 2>(isDesktop ? initialStep : 2);
   const [recording, setRecording] = useState(false);
+  const [step1CustomizeOpen, setStep1CustomizeOpen] = useState(false);
+  const [techDetailsOpen, setTechDetailsOpen] = useState(false);
   const [rehearsed, setRehearsed] = useState(() =>
     Boolean(onboarding.state.milestones.quick_panel),
   );
@@ -465,69 +469,13 @@ export function OnboardingLxModal({
 
               {/* Raycast shortcut rehearsal stage */}
               <div className="olx-section-panel p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                    <Icon icon={KeyboardIcon} size={14} />
-                    <span>{t(m.shortcutStageTitle)}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      aria-pressed={
-                        currentAccel.toLowerCase() ===
-                        defaultAccel.toLowerCase()
-                      }
-                      className={cn(
-                        "olx-preset-btn",
-                        currentAccel.toLowerCase() ===
-                          defaultAccel.toLowerCase() &&
-                          "olx-preset-btn--active",
-                      )}
-                      data-testid="onboarding-lx-preset-default"
-                      onClick={() =>
-                        void onboarding.setQuickPanelShortcut(defaultAccel)
-                      }
-                      type="button"
-                    >
-                      {formatAcceleratorInline(defaultAccel, platform)} ·{" "}
-                      {t(m.shortcutPresetDefault)}
-                    </button>
-                    <button
-                      aria-pressed={
-                        currentAccel.toLowerCase() === altAccel.toLowerCase()
-                      }
-                      className={cn(
-                        "olx-preset-btn",
-                        currentAccel.toLowerCase() === altAccel.toLowerCase() &&
-                          "olx-preset-btn--active",
-                      )}
-                      data-testid="onboarding-lx-preset-alt"
-                      onClick={() =>
-                        void onboarding.setQuickPanelShortcut(altAccel)
-                      }
-                      type="button"
-                    >
-                      {formatAcceleratorInline(altAccel, platform)} ·{" "}
-                      {t(m.shortcutPresetAlt)}
-                    </button>
-                    <button
-                      aria-pressed={recording}
-                      className={cn(
-                        "olx-preset-btn",
-                        recording && "olx-preset-btn--active",
-                      )}
-                      data-testid="onboarding-lx-record-shortcut"
-                      onClick={() => setRecording((prev) => !prev)}
-                      type="button"
-                    >
-                      {recording
-                        ? t(m.shortcutRecordingPrompt)
-                        : t(m.shortcutRecordBtn)}
-                    </button>
-                  </div>
+                <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                  <Icon icon={KeyboardIcon} size={14} />
+                  <span>{t(m.shortcutStageTitle)}</span>
                 </div>
 
-                {/* Tactile keycaps + Try button */}
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                {/* Tactile keycaps + secondary Try button so Next stays the single primary CTA */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <div
                       className="flex items-center gap-1.5"
@@ -563,7 +511,7 @@ export function OnboardingLxModal({
                     data-testid="onboarding-lx-try-shortcut"
                     onClick={handleTryQuickPanel}
                     size="compact"
-                    tone={rehearsed ? "secondary" : "primary"}
+                    tone="secondary"
                   >
                     {t(m.shortcutTryBtn)}
                   </Button>
@@ -610,89 +558,6 @@ export function OnboardingLxModal({
                 ) : null}
               </div>
 
-              {/* Two Desktop surface toggles */}
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div className="olx-card-box flex flex-col justify-between gap-3 p-3.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-[13px] font-medium text-foreground">
-                        {t(m.toggleTrayTitle)}
-                      </div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        {t(m.toggleTrayDesc)}
-                      </p>
-                    </div>
-                    <SwitchToggle
-                      checked={desktopState?.openAtLogin ?? true}
-                      label={t(m.toggleTrayTitle)}
-                      onChange={(next) => void onboarding.setOpenAtLogin(next)}
-                      testId="onboarding-lx-toggle-tray"
-                      voiceRisk="never"
-                    />
-                  </div>
-                  <div className="inline-flex w-fit items-center gap-2 rounded-md border border-border bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-                    <span className="font-semibold text-foreground">
-                      LingerX
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="olx-dot-amber" />
-                      {t(m.trayPreviewNeedsYou)}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="olx-dot-emerald" />
-                      {t(m.trayPreviewRunning)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="olx-card-box flex flex-col justify-between gap-3 p-3.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-[13px] font-medium text-foreground">
-                        {t(m.toggleIslandTitle)}
-                      </div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        {t(m.toggleIslandDesc)}
-                      </p>
-                    </div>
-                    <SwitchToggle
-                      checked={desktopState?.hudIslandEnabled ?? false}
-                      label={t(m.toggleIslandTitle)}
-                      onChange={(next) => {
-                        setPreviewIslandOverride(next);
-                        void onboarding.setHudIsland(next);
-                      }}
-                      testId="onboarding-lx-toggle-island"
-                      voiceRisk="never"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      aria-expanded={showingIslandPreview}
-                      className="olx-accent-text text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      data-testid="onboarding-lx-preview-island-btn"
-                      onClick={() =>
-                        setPreviewIslandOverride(!showingIslandPreview)
-                      }
-                      type="button"
-                    >
-                      {showingIslandPreview
-                        ? t(m.toggleIslandHidePreviewBtn)
-                        : t(m.toggleIslandPreviewBtn)}
-                    </button>
-                    {showingIslandPreview ? (
-                      <div
-                        className="olx-island-pill text-[11px]"
-                        data-testid="onboarding-lx-island-preview"
-                      >
-                        <span className="olx-dot-emerald" />
-                        <span>{t(m.islandPreviewStatus)}</span>
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-
               {/* Zero-popup permission promise bar */}
               <div className="olx-section-panel flex items-start gap-2.5 px-3.5 py-2.5 text-xs text-muted-foreground">
                 <Icon
@@ -709,6 +574,178 @@ export function OnboardingLxModal({
                   </p>
                 </div>
               </div>
+
+              {/* Optional shortcut presets & Desktop surface toggles tucked behind disclosure */}
+              <div className="olx-card-box overflow-hidden">
+                <button
+                  aria-expanded={step1CustomizeOpen}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-testid="onboarding-lx-step1-customize"
+                  onClick={() => {
+                    const nextOpen = !step1CustomizeOpen;
+                    setStep1CustomizeOpen(nextOpen);
+                    if (!nextOpen) {
+                      setRecording(false);
+                    }
+                  }}
+                  type="button"
+                >
+                  <span>{t(sm.step1CustomizeDisclosure)}</span>
+                  <Icon
+                    className="shrink-0"
+                    icon={
+                      step1CustomizeOpen ? ArrowDown01Icon : ArrowRight01Icon
+                    }
+                    size={14}
+                  />
+                </button>
+
+                {step1CustomizeOpen ? (
+                  <div
+                    className="space-y-3 border-t border-border px-3.5 py-3"
+                    data-testid="onboarding-lx-step1-customize-panel"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        aria-pressed={
+                          currentAccel.toLowerCase() ===
+                          defaultAccel.toLowerCase()
+                        }
+                        className={cn(
+                          "olx-preset-btn",
+                          currentAccel.toLowerCase() ===
+                            defaultAccel.toLowerCase() &&
+                            "olx-preset-btn--active",
+                        )}
+                        data-testid="onboarding-lx-preset-default"
+                        onClick={() =>
+                          void onboarding.setQuickPanelShortcut(defaultAccel)
+                        }
+                        type="button"
+                      >
+                        {formatAcceleratorInline(defaultAccel, platform)} ·{" "}
+                        {t(m.shortcutPresetDefault)}
+                      </button>
+                      <button
+                        aria-pressed={
+                          currentAccel.toLowerCase() === altAccel.toLowerCase()
+                        }
+                        className={cn(
+                          "olx-preset-btn",
+                          currentAccel.toLowerCase() ===
+                            altAccel.toLowerCase() && "olx-preset-btn--active",
+                        )}
+                        data-testid="onboarding-lx-preset-alt"
+                        onClick={() =>
+                          void onboarding.setQuickPanelShortcut(altAccel)
+                        }
+                        type="button"
+                      >
+                        {formatAcceleratorInline(altAccel, platform)} ·{" "}
+                        {t(m.shortcutPresetAlt)}
+                      </button>
+                      <button
+                        aria-pressed={recording}
+                        className={cn(
+                          "olx-preset-btn",
+                          recording && "olx-preset-btn--active",
+                        )}
+                        data-testid="onboarding-lx-record-shortcut"
+                        onClick={() => setRecording((prev) => !prev)}
+                        type="button"
+                      >
+                        {recording
+                          ? t(m.shortcutRecordingPrompt)
+                          : t(m.shortcutRecordBtn)}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="olx-section-panel flex flex-col justify-between gap-3 p-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-[13px] font-medium text-foreground">
+                              {t(m.toggleTrayTitle)}
+                            </div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {t(m.toggleTrayDesc)}
+                            </p>
+                          </div>
+                          <SwitchToggle
+                            checked={desktopState?.openAtLogin ?? true}
+                            label={t(m.toggleTrayTitle)}
+                            onChange={(next) =>
+                              void onboarding.setOpenAtLogin(next)
+                            }
+                            testId="onboarding-lx-toggle-tray"
+                            voiceRisk="never"
+                          />
+                        </div>
+                        <div className="inline-flex w-fit items-center gap-2 rounded-md border border-border bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                          <span className="font-semibold text-foreground">
+                            LingerX
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="olx-dot-amber" />
+                            {t(m.trayPreviewNeedsYou)}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="olx-dot-emerald" />
+                            {t(m.trayPreviewRunning)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="olx-section-panel flex flex-col justify-between gap-3 p-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-[13px] font-medium text-foreground">
+                              {t(m.toggleIslandTitle)}
+                            </div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {t(m.toggleIslandDesc)}
+                            </p>
+                          </div>
+                          <SwitchToggle
+                            checked={desktopState?.hudIslandEnabled ?? false}
+                            label={t(m.toggleIslandTitle)}
+                            onChange={(next) => {
+                              setPreviewIslandOverride(next);
+                              void onboarding.setHudIsland(next);
+                            }}
+                            testId="onboarding-lx-toggle-island"
+                            voiceRisk="never"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            aria-expanded={showingIslandPreview}
+                            className="olx-accent-text text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            data-testid="onboarding-lx-preview-island-btn"
+                            onClick={() =>
+                              setPreviewIslandOverride(!showingIslandPreview)
+                            }
+                            type="button"
+                          >
+                            {showingIslandPreview
+                              ? t(m.toggleIslandHidePreviewBtn)
+                              : t(m.toggleIslandPreviewBtn)}
+                          </button>
+                          {showingIslandPreview ? (
+                            <div
+                              className="olx-island-pill text-[11px]"
+                              data-testid="onboarding-lx-island-preview"
+                            >
+                              <span className="olx-dot-emerald" />
+                              <span>{t(m.islandPreviewStatus)}</span>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
             </div>
           ) : (
             <div className="space-y-4" data-testid="onboarding-lx-card-2">
@@ -720,63 +757,49 @@ export function OnboardingLxModal({
                   {t(m.card2Title)}
                 </h2>
                 <p className="text-sm text-muted-foreground">
-                  {t(m.card2Subtitle)}
+                  {t(sm.card2Subtitle)}
                 </p>
               </div>
 
-              {/* Orca Local Trust Radar Strip */}
+              {/* Calm plain-language local assurance with expandable technical details */}
               <div
                 className="olx-section-panel p-3.5"
                 data-testid="onboarding-lx-radar-strip"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                      <Icon
-                        className="text-muted-foreground"
-                        icon={LaptopIcon}
-                        size={14}
-                      />
-                      {isDesktop
-                        ? (hardwareLine ?? t(m.radarScanning))
-                        : t(m.radarWebSummary)}
+                  <span
+                    className="inline-flex items-center gap-2 text-xs font-medium text-foreground"
+                    data-testid="onboarding-lx-calm-assurance"
+                  >
+                    <Icon
+                      className="olx-accent-text shrink-0"
+                      icon={Shield01Icon}
+                      size={14}
+                    />
+                    <span>
+                      {t(
+                        isDesktop
+                          ? sm.radarCalmSummaryDesktop
+                          : sm.radarCalmSummaryWeb,
+                      )}
                     </span>
-                    <span
-                      className="olx-emerald-pill inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                      data-testid="onboarding-lx-zero-outbound-pill"
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      aria-expanded={techDetailsOpen}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      data-testid="onboarding-lx-tech-details-toggle"
+                      onClick={() => setTechDetailsOpen((prev) => !prev)}
+                      type="button"
                     >
-                      <span className="olx-dot-emerald" />
-                      {t(m.radarOutboundZero)}
-                    </span>
-                    {radar?.installAudit?.verified ? (
-                      <span
-                        className="olx-emerald-pill inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                        data-testid="onboarding-lx-ed25519-pill"
-                      >
-                        <Icon icon={Tick02Icon} size={11} />
-                        {t(m.radarAuditVerified)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {isDesktop ? (
-                      <button
-                        aria-label={t(m.radarRefresh)}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                        disabled={radar?.scanning}
-                        onClick={() => void onboarding.refreshRadar()}
-                        type="button"
-                      >
-                        <Icon
-                          className={cn(
-                            radar?.scanning && "motion-safe:animate-spin",
-                          )}
-                          icon={RefreshIcon}
-                          size={13}
-                        />
-                        <span>{t(m.radarRefresh)}</span>
-                      </button>
-                    ) : null}
+                      <span>{t(sm.radarTechDetailsLabel)}</span>
+                      <Icon
+                        icon={
+                          techDetailsOpen ? ArrowDown01Icon : ArrowRight01Icon
+                        }
+                        size={13}
+                      />
+                    </button>
                     <button
                       className="olx-accent-text inline-flex items-center gap-0.5 text-xs font-medium hover:underline"
                       data-testid="onboarding-lx-manage-models"
@@ -789,35 +812,91 @@ export function OnboardingLxModal({
                   </div>
                 </div>
 
-                {isDesktop &&
-                (readyEngines.length > 0 || readyTools.length > 0) ? (
+                {techDetailsOpen ? (
                   <div
-                    className="mt-2.5 flex flex-wrap items-center gap-1.5"
-                    data-testid="onboarding-lx-engine-pills"
+                    className="mt-3 space-y-2.5 border-t border-border pt-3"
+                    data-testid="onboarding-lx-tech-details-panel"
                   >
-                    {readyEngines.map((engine) => (
-                      <span
-                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground"
-                        key={engine.id}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <Icon
+                            className="text-muted-foreground"
+                            icon={LaptopIcon}
+                            size={14}
+                          />
+                          {isDesktop
+                            ? (hardwareLine ?? t(m.radarScanning))
+                            : t(m.radarWebSummary)}
+                        </span>
+                        <span
+                          className="olx-emerald-pill inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                          data-testid="onboarding-lx-zero-outbound-pill"
+                        >
+                          <span className="olx-dot-emerald" />
+                          {t(m.radarOutboundZero)}
+                        </span>
+                        {radar?.installAudit?.verified ? (
+                          <span
+                            className="olx-emerald-pill inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            data-testid="onboarding-lx-ed25519-pill"
+                          >
+                            <Icon icon={Tick02Icon} size={11} />
+                            {t(m.radarAuditVerified)}
+                          </span>
+                        ) : null}
+                      </div>
+                      {isDesktop ? (
+                        <button
+                          aria-label={t(m.radarRefresh)}
+                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          disabled={radar?.scanning}
+                          onClick={() => void onboarding.refreshRadar()}
+                          type="button"
+                        >
+                          <Icon
+                            className={cn(
+                              radar?.scanning && "motion-safe:animate-spin",
+                            )}
+                            icon={RefreshIcon}
+                            size={13}
+                          />
+                          <span>{t(m.radarRefresh)}</span>
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {isDesktop &&
+                    (readyEngines.length > 0 || readyTools.length > 0) ? (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5"
+                        data-testid="onboarding-lx-engine-pills"
                       >
-                        <span className="olx-dot-emerald" />
-                        {engine.modelCount > 0
-                          ? t(m.radarReadyModelsCount, {
-                              name: engine.label,
-                              count: engine.modelCount,
-                            })
-                          : t(m.radarReadySimple, { name: engine.label })}
-                      </span>
-                    ))}
-                    {readyTools.map((tool) => (
-                      <span
-                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground"
-                        key={tool.id}
-                      >
-                        <span className="olx-dot-emerald" />
-                        {t(m.radarReadySimple, { name: tool.label })}
-                      </span>
-                    ))}
+                        {readyEngines.map((engine) => (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground"
+                            key={engine.id}
+                          >
+                            <span className="olx-dot-emerald" />
+                            {engine.modelCount > 0
+                              ? t(m.radarReadyModelsCount, {
+                                  name: engine.label,
+                                  count: engine.modelCount,
+                                })
+                              : t(m.radarReadySimple, { name: engine.label })}
+                          </span>
+                        ))}
+                        {readyTools.map((tool) => (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-[11px] font-medium text-foreground"
+                            key={tool.id}
+                          >
+                            <span className="olx-dot-emerald" />
+                            {t(m.radarReadySimple, { name: tool.label })}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -900,7 +979,10 @@ export function OnboardingLxModal({
             {step === 1 && isDesktop ? (
               <Button
                 data-testid="onboarding-lx-next"
-                onClick={() => setStep(2)}
+                onClick={() => {
+                  setRecording(false);
+                  setStep(2);
+                }}
                 size="compact"
                 tone="primary"
               >

@@ -28,11 +28,7 @@ import { cn } from "@/lib/cn";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
 import { SameWifiSection } from "./direct-connection-section";
-import {
-  pairedPhoneLabel,
-  PairedPhoneName,
-  pairedPhoneRows,
-} from "./paired-phone-label";
+import { pairedPhoneLabel, pairedPhoneRows } from "./paired-phone-label";
 import { pairedPhoneMessages as labels } from "./paired-phone-label.messages";
 import { PhonePairingDialog } from "./phone-pairing-dialog";
 import {
@@ -207,6 +203,10 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
 
   const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
   const rows = pairedPhoneRows(phoneItems);
+  const nameCounts = new Map<string, number>();
+  for (const row of rows) {
+    nameCounts.set(row.phone.name, (nameCounts.get(row.phone.name) ?? 0) + 1);
+  }
   const pairButton = (
     <Button
       disabled={!phones.data}
@@ -246,6 +246,7 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
               key={phone.id}
               onRemove={() => setRemoving({ phone, code })}
               phone={phone}
+              showPairingTag={(nameCounts.get(phone.name) ?? 0) > 1}
             />
           ))}
         </ul>
@@ -332,10 +333,12 @@ function PhoneRow({
   code,
   onRemove,
   phone,
+  showPairingTag,
 }: {
   code: string;
   onRemove: () => void;
   phone: PairedPhone;
+  showPairingTag: boolean;
 }) {
   const translation = useTranslation();
   const { t } = translation;
@@ -350,25 +353,48 @@ function PhoneRow({
         <Icon icon={SmartPhone01Icon} size={16} />
       </span>
       <div className="min-w-0 flex-[1_1_9rem]">
-        <PairedPhoneName name={phone.name} pairing={pairing} />
+        <p
+          className="truncate text-sm font-medium text-foreground"
+          title={pairing}
+        >
+          {phone.name}
+        </p>
         {phone.status === "pending" ? (
           <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <StatusDot tone="neutral" />
-            {t(m.waitingApproval)}
+            <span>{t(m.waitingApproval)}</span>
             <span className="font-mono tabular-nums">
               {phone.confirmation_code}
             </span>
+            {showPairingTag ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[11px] text-muted-foreground/80 tabular-nums">
+                  {pairing}
+                </span>
+              </>
+            ) : null}
           </p>
         ) : (
-          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <StatusDot tone={phone.connected ? "success" : "neutral"} />
-            {phone.connected
-              ? t(m.connectedNow)
-              : Number.isFinite(Date.parse(phone.last_seen_at))
-                ? t(m.lastSeen, {
-                    time: relativeTime(phone.last_seen_at, translation),
-                  })
-                : t(labels.unknownLastSeen)}
+            <span>
+              {phone.connected
+                ? t(m.connectedNow)
+                : Number.isFinite(Date.parse(phone.last_seen_at))
+                  ? t(m.lastSeen, {
+                      time: relativeTime(phone.last_seen_at, translation),
+                    })
+                  : t(labels.unknownLastSeen)}
+            </span>
+            {showPairingTag ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[11px] text-muted-foreground/80 tabular-nums">
+                  {pairing}
+                </span>
+              </>
+            ) : null}
           </p>
         )}
       </div>

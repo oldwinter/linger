@@ -167,7 +167,7 @@ const sampleSnapshot: SystemTelemetrySnapshot = {
 };
 
 describe("Runner Gateway system telemetry", () => {
-  it.each(["dev", "0.67.0"])(
+  it.each(["0.87.0", "0.67.0"])(
     "sends the command to Computer %s and resolves the snapshot",
     async (version) => {
       const { gateway, connection, sent } = await connect(version);
@@ -215,7 +215,7 @@ describe("Runner Gateway system telemetry", () => {
   });
 
   it("advertises system_telemetry_pinned_source in runner.welcome and validates both legacy and provenance-bearing snapshots", async () => {
-    const { gateway, connection, sent } = await connect("dev");
+    const { gateway, connection, sent } = await connect("0.87.0");
     const welcome = sent.find((frame) => frame.type === "runner.welcome");
     expect(welcome?.type).toBe("runner.welcome");
     if (welcome?.type !== "runner.welcome") return;

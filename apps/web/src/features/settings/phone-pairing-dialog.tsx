@@ -26,6 +26,7 @@ import {
   removePairedPhone,
 } from "./phone-queries";
 import { phonesMessages as m } from "./phones-settings.messages";
+import { phonesCompanionUxMessages as ux } from "./phones-companion-ux.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 
 // The phone gives no sign to this page when it pairs; only the list shows it.
@@ -91,13 +92,18 @@ export function PhonePairingDialog({
   }, [newPhone]);
 
   const now = useNow(code.data?.expires_at);
-  const remainingSeconds = code.data
-    ? Math.max(
-        0,
-        Math.ceil((new Date(code.data.expires_at).getTime() - now) / 1_000),
-      )
-    : 0;
-  const expired = Boolean(code.data) && remainingSeconds === 0;
+  const expiresAtMs =
+    typeof code.data?.expires_at === "string" &&
+    code.data.expires_at.trim().length > 0
+      ? Date.parse(code.data.expires_at)
+      : Number.NaN;
+  const hasValidExpiry = Number.isFinite(expiresAtMs);
+  const remainingSeconds =
+    code.data && hasValidExpiry
+      ? Math.max(0, Math.ceil((expiresAtMs - now) / 1_000))
+      : 0;
+  const expired =
+    Boolean(code.data) && (!hasValidExpiry || remainingSeconds === 0);
   const [copiedUri, setCopiedUri] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -144,7 +150,11 @@ export function PhonePairingDialog({
         size="sm"
         title={t(m.confirmTitle)}
       >
-        <PhoneApproval onRejected={newCode} phone={newPhone} />
+        <PhoneApproval
+          key={newPhone.id}
+          onRejected={newCode}
+          phone={newPhone}
+        />
       </ModalDialog>
     );
   }
@@ -197,9 +207,23 @@ export function PhonePairingDialog({
                   <QrCodeGraphic
                     className="size-full"
                     errorCorrection="L"
+                    fallback={
+                      <div
+                        className="flex size-full flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/40 p-4 text-center text-muted-foreground"
+                        data-testid="pairing-qr-fallback"
+                        role="status"
+                      >
+                        <p className="font-medium text-foreground">
+                          {t(ux.qrUnavailableTitle)}
+                        </p>
+                        <p className="text-xs leading-relaxed">
+                          {t(ux.qrUnavailableHint)}
+                        </p>
+                      </div>
+                    }
                     label={t(m.qrLabel)}
                     sizePx={qrSizePx}
-                    value={code.data.pairing_uri}
+                    value={pairingUri}
                   />
                 </div>
                 {code.data.pairing_uri ? (
@@ -266,18 +290,39 @@ function PhoneApproval({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const actionInFlightRef = useRef(false);
+  const approvedRef = useRef(false);
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
   const approve = useMutation({
     mutationFn: () => approvePairedPhone(client, phone.id),
-    onSettled: refresh,
+    onSuccess: () => {
+      approvedRef.current = true;
+    },
+    onSettled: () => {
+      actionInFlightRef.current = false;
+      return refresh();
+    },
   });
   const reject = useMutation({
     mutationFn: () => removePairedPhone(client, phone.id),
     onSuccess: onRejected,
-    onSettled: refresh,
+    onSettled: () => {
+      actionInFlightRef.current = false;
+      return refresh();
+    },
   });
   const busy = approve.isPending || reject.isPending || approve.isSuccess;
+  const handleApprove = () => {
+    if (actionInFlightRef.current || approvedRef.current || busy) return;
+    actionInFlightRef.current = true;
+    approve.mutate();
+  };
+  const handleReject = () => {
+    if (actionInFlightRef.current || approvedRef.current || busy) return;
+    actionInFlightRef.current = true;
+    reject.mutate();
+  };
   const error = approve.error ?? reject.error;
   return (
     <div className="flex flex-col items-center gap-4 px-5 py-5 text-sm">
@@ -299,17 +344,13 @@ function PhoneApproval({
         </div>
       ) : null}
       <div className="flex w-full justify-end gap-2">
-        <Button
-          data-voice-risk="never"
-          disabled={busy}
-          onClick={() => reject.mutate()}
-        >
+        <Button data-voice-risk="never" disabled={busy} onClick={handleReject}>
           {t(m.reject)}
         </Button>
         <Button
           data-voice-risk="confirm"
           disabled={busy}
-          onClick={() => approve.mutate()}
+          onClick={handleApprove}
           tone="primary"
         >
           {approve.isPending ? t(m.waitingApproval) : t(m.approve)}
@@ -323,7 +364,9 @@ function PhoneApproval({
 function useNow(expiresAt: string | undefined) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!expiresAt) return undefined;
+    if (!expiresAt || !Number.isFinite(Date.parse(expiresAt))) {
+      return undefined;
+    }
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [expiresAt]);

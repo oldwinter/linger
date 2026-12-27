@@ -24,7 +24,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const connect = async (daemonVersion = "dev") => {
+const connect = async (daemonVersion = "0.87.0") => {
   const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 60_000 });
   const sent: AgentToDaemonEnvelope[] = [];
   const connection = await gateway.acceptConnection(
@@ -154,7 +154,7 @@ describe("Runner Gateway runtime setup", () => {
   });
 
   it("maps failed outcomes to LocalRuntimeSetupError and forwards submit_code", async () => {
-    const { gateway, connection, command } = await connect("dev");
+    const { gateway, connection, command } = await connect("0.87.0");
 
     const pending = gateway.runtimeSetup({
       tenantId: "tenant-1",
@@ -216,7 +216,7 @@ describe("Runner Gateway runtime setup", () => {
   });
 
   it("rejects mismatched owner and fails pending waiters on disconnect", async () => {
-    const { gateway, connection, command } = await connect("dev");
+    const { gateway, connection, command } = await connect("0.87.0");
 
     await expect(
       gateway.runtimeSetup({

@@ -686,6 +686,60 @@ func (e AgentCliPendingConfirmationResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentConfirmationExecutionStatus.
+const (
+	AgentConfirmationExecutionStatusExecuting AgentConfirmationExecutionStatus = "executing"
+	AgentConfirmationExecutionStatusFailed    AgentConfirmationExecutionStatus = "failed"
+	AgentConfirmationExecutionStatusPending   AgentConfirmationExecutionStatus = "pending"
+	AgentConfirmationExecutionStatusSucceeded AgentConfirmationExecutionStatus = "succeeded"
+	AgentConfirmationExecutionStatusUnknown   AgentConfirmationExecutionStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationExecutionStatus enum.
+func (e AgentConfirmationExecutionStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationExecutionStatusExecuting:
+		return true
+	case AgentConfirmationExecutionStatusFailed:
+		return true
+	case AgentConfirmationExecutionStatusPending:
+		return true
+	case AgentConfirmationExecutionStatusSucceeded:
+		return true
+	case AgentConfirmationExecutionStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentConfirmationStatus.
+const (
+	AgentConfirmationStatusApproved  AgentConfirmationStatus = "approved"
+	AgentConfirmationStatusCancelled AgentConfirmationStatus = "cancelled"
+	AgentConfirmationStatusExpired   AgentConfirmationStatus = "expired"
+	AgentConfirmationStatusPending   AgentConfirmationStatus = "pending"
+	AgentConfirmationStatusRejected  AgentConfirmationStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the AgentConfirmationStatus enum.
+func (e AgentConfirmationStatus) Valid() bool {
+	switch e {
+	case AgentConfirmationStatusApproved:
+		return true
+	case AgentConfirmationStatusCancelled:
+		return true
+	case AgentConfirmationStatusExpired:
+		return true
+	case AgentConfirmationStatusPending:
+		return true
+	case AgentConfirmationStatusRejected:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentContextMemberAgentType.
 const (
 	Anotherme AgentContextMemberAgentType = "anotherme"
@@ -839,6 +893,60 @@ func (e AgentDocumentSemanticMutationResponseStatus) Valid() bool {
 	case AgentDocumentSemanticMutationResponseStatusApplied:
 		return true
 	case AgentDocumentSemanticMutationResponseStatusConflicted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentDryRunRiskFlag.
+const (
+	AgentDryRunRiskFlagArchiveStateChange   AgentDryRunRiskFlag = "archive_state_change"
+	AgentDryRunRiskFlagConfirmationRequired AgentDryRunRiskFlag = "confirmation_required"
+	AgentDryRunRiskFlagDestructive          AgentDryRunRiskFlag = "destructive"
+	AgentDryRunRiskFlagExternalSideEffect   AgentDryRunRiskFlag = "external_side_effect"
+	AgentDryRunRiskFlagIrreversible         AgentDryRunRiskFlag = "irreversible"
+	AgentDryRunRiskFlagMetadataChange       AgentDryRunRiskFlag = "metadata_change"
+	AgentDryRunRiskFlagMultiItem            AgentDryRunRiskFlag = "multi_item"
+	AgentDryRunRiskFlagSecurityDowngrade    AgentDryRunRiskFlag = "security_downgrade"
+)
+
+// Valid indicates whether the value is a known member of the AgentDryRunRiskFlag enum.
+func (e AgentDryRunRiskFlag) Valid() bool {
+	switch e {
+	case AgentDryRunRiskFlagArchiveStateChange:
+		return true
+	case AgentDryRunRiskFlagConfirmationRequired:
+		return true
+	case AgentDryRunRiskFlagDestructive:
+		return true
+	case AgentDryRunRiskFlagExternalSideEffect:
+		return true
+	case AgentDryRunRiskFlagIrreversible:
+		return true
+	case AgentDryRunRiskFlagMetadataChange:
+		return true
+	case AgentDryRunRiskFlagMultiItem:
+		return true
+	case AgentDryRunRiskFlagSecurityDowngrade:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentDryRunTier.
+const (
+	AgentDryRunTierB AgentDryRunTier = "B"
+	AgentDryRunTierC AgentDryRunTier = "C"
+)
+
+// Valid indicates whether the value is a known member of the AgentDryRunTier enum.
+func (e AgentDryRunTier) Valid() bool {
+	switch e {
+	case AgentDryRunTierB:
+		return true
+	case AgentDryRunTierC:
 		return true
 	default:
 		return false
@@ -1921,19 +2029,19 @@ func (e AgentPersonalProfileWriteRequestLanguage) Valid() bool {
 
 // Defines values for AgentPresentationSequencePause.
 const (
-	Brief   AgentPresentationSequencePause = "brief"
-	Natural AgentPresentationSequencePause = "natural"
-	None    AgentPresentationSequencePause = "none"
+	AgentPresentationSequencePauseBrief   AgentPresentationSequencePause = "brief"
+	AgentPresentationSequencePauseNatural AgentPresentationSequencePause = "natural"
+	AgentPresentationSequencePauseNone    AgentPresentationSequencePause = "none"
 )
 
 // Valid indicates whether the value is a known member of the AgentPresentationSequencePause enum.
 func (e AgentPresentationSequencePause) Valid() bool {
 	switch e {
-	case Brief:
+	case AgentPresentationSequencePauseBrief:
 		return true
-	case Natural:
+	case AgentPresentationSequencePauseNatural:
 		return true
-	case None:
+	case AgentPresentationSequencePauseNone:
 		return true
 	default:
 		return false
@@ -3104,6 +3212,120 @@ func (e AgentWebhookCheckResponseMode) Valid() bool {
 	case Deliveries:
 		return true
 	case Sample:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiActionTier.
+const (
+	AgentWhoamiActionTierA      AgentWhoamiActionTier = "tier_a"
+	AgentWhoamiActionTierB      AgentWhoamiActionTier = "tier_b"
+	AgentWhoamiActionTierC      AgentWhoamiActionTier = "tier_c"
+	AgentWhoamiActionTierLegacy AgentWhoamiActionTier = "legacy"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiActionTier enum.
+func (e AgentWhoamiActionTier) Valid() bool {
+	switch e {
+	case AgentWhoamiActionTierA:
+		return true
+	case AgentWhoamiActionTierB:
+		return true
+	case AgentWhoamiActionTierC:
+		return true
+	case AgentWhoamiActionTierLegacy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiActorKind.
+const (
+	AgentWhoamiActorKindAnotherme AgentWhoamiActorKind = "anotherme"
+	AgentWhoamiActorKindGeneral   AgentWhoamiActorKind = "general"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiActorKind enum.
+func (e AgentWhoamiActorKind) Valid() bool {
+	switch e {
+	case AgentWhoamiActorKindAnotherme:
+		return true
+	case AgentWhoamiActorKindGeneral:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiOutputControlFlag.
+const (
+	AgentWhoamiOutputControlFlagCompact   AgentWhoamiOutputControlFlag = "compact"
+	AgentWhoamiOutputControlFlagFields    AgentWhoamiOutputControlFlag = "fields"
+	AgentWhoamiOutputControlFlagMaxTokens AgentWhoamiOutputControlFlag = "max_tokens"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiOutputControlFlag enum.
+func (e AgentWhoamiOutputControlFlag) Valid() bool {
+	switch e {
+	case AgentWhoamiOutputControlFlagCompact:
+		return true
+	case AgentWhoamiOutputControlFlagFields:
+		return true
+	case AgentWhoamiOutputControlFlagMaxTokens:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiPolicyMode.
+const (
+	AgentWhoamiPolicyModeDefault       AgentWhoamiPolicyMode = "default"
+	AgentWhoamiPolicyModeReadOnlySweep AgentWhoamiPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiPolicyMode enum.
+func (e AgentWhoamiPolicyMode) Valid() bool {
+	switch e {
+	case AgentWhoamiPolicyModeDefault:
+		return true
+	case AgentWhoamiPolicyModeReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWhoamiRestrictedReason.
+const (
+	AgentWhoamiRestrictedReasonDocumentContext   AgentWhoamiRestrictedReason = "document_context"
+	AgentWhoamiRestrictedReasonExternalTaint     AgentWhoamiRestrictedReason = "external_taint"
+	AgentWhoamiRestrictedReasonGeneralAgent      AgentWhoamiRestrictedReason = "general_agent"
+	AgentWhoamiRestrictedReasonReadOnlySweep     AgentWhoamiRestrictedReason = "read_only_sweep"
+	AgentWhoamiRestrictedReasonTaskContext       AgentWhoamiRestrictedReason = "task_context"
+	AgentWhoamiRestrictedReasonUnboundHumanOwner AgentWhoamiRestrictedReason = "unbound_human_owner"
+	AgentWhoamiRestrictedReasonUnboundSponsor    AgentWhoamiRestrictedReason = "unbound_sponsor"
+)
+
+// Valid indicates whether the value is a known member of the AgentWhoamiRestrictedReason enum.
+func (e AgentWhoamiRestrictedReason) Valid() bool {
+	switch e {
+	case AgentWhoamiRestrictedReasonDocumentContext:
+		return true
+	case AgentWhoamiRestrictedReasonExternalTaint:
+		return true
+	case AgentWhoamiRestrictedReasonGeneralAgent:
+		return true
+	case AgentWhoamiRestrictedReasonReadOnlySweep:
+		return true
+	case AgentWhoamiRestrictedReasonTaskContext:
+		return true
+	case AgentWhoamiRestrictedReasonUnboundHumanOwner:
+		return true
+	case AgentWhoamiRestrictedReasonUnboundSponsor:
 		return true
 	default:
 		return false
@@ -4685,6 +4907,84 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeOpencode:
 		return true
 	case LocalRuntimeTypePi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportBackend.
+const (
+	LocalSandboxPassportBackendBubblewrap     LocalSandboxPassportBackend = "bubblewrap"
+	LocalSandboxPassportBackendLandlock       LocalSandboxPassportBackend = "landlock"
+	LocalSandboxPassportBackendNone           LocalSandboxPassportBackend = "none"
+	LocalSandboxPassportBackendSeatbelt       LocalSandboxPassportBackend = "seatbelt"
+	LocalSandboxPassportBackendWindowsDaclJob LocalSandboxPassportBackend = "windows-dacl-job"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportBackend enum.
+func (e LocalSandboxPassportBackend) Valid() bool {
+	switch e {
+	case LocalSandboxPassportBackendBubblewrap:
+		return true
+	case LocalSandboxPassportBackendLandlock:
+		return true
+	case LocalSandboxPassportBackendNone:
+		return true
+	case LocalSandboxPassportBackendSeatbelt:
+		return true
+	case LocalSandboxPassportBackendWindowsDaclJob:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportDegradedReason.
+const (
+	EnforcementUnverified LocalSandboxPassportDegradedReason = "enforcement_unverified"
+	HelperMissing         LocalSandboxPassportDegradedReason = "helper_missing"
+	NestedSandbox         LocalSandboxPassportDegradedReason = "nested_sandbox"
+	SandboxUnavailable    LocalSandboxPassportDegradedReason = "sandbox_unavailable"
+	UnsupportedKernel     LocalSandboxPassportDegradedReason = "unsupported_kernel"
+	UnsupportedOs         LocalSandboxPassportDegradedReason = "unsupported_os"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportDegradedReason enum.
+func (e LocalSandboxPassportDegradedReason) Valid() bool {
+	switch e {
+	case EnforcementUnverified:
+		return true
+	case HelperMissing:
+		return true
+	case NestedSandbox:
+		return true
+	case SandboxUnavailable:
+		return true
+	case UnsupportedKernel:
+		return true
+	case UnsupportedOs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSandboxPassportNetworkMode.
+const (
+	AirgapBlocked   LocalSandboxPassportNetworkMode = "airgap_blocked"
+	LoopbackOnly    LocalSandboxPassportNetworkMode = "loopback_only"
+	OutboundAllowed LocalSandboxPassportNetworkMode = "outbound_allowed"
+)
+
+// Valid indicates whether the value is a known member of the LocalSandboxPassportNetworkMode enum.
+func (e LocalSandboxPassportNetworkMode) Valid() bool {
+	switch e {
+	case AirgapBlocked:
+		return true
+	case LoopbackOnly:
+		return true
+	case OutboundAllowed:
 		return true
 	default:
 		return false
@@ -7538,6 +7838,39 @@ type AgentCliWorkItemUpdateRequest struct {
 	WorkItemId Id `json:"work_item_id"`
 }
 
+// AgentConfirmationExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+type AgentConfirmationExecutionStatus string
+
+// AgentConfirmationStatus Normalized lifecycle state of a Sponsor confirmation request.
+type AgentConfirmationStatus string
+
+// AgentConfirmationStatusResponse Sanitized confirmation status projection for a decision card owned by the authenticated Agent and Sponsor scope. Never includes raw secret arguments or host filesystem paths.
+type AgentConfirmationStatusResponse struct {
+	// Action Canonical action code or decision kind requested by the Agent.
+	Action string `json:"action"`
+
+	// CreatedAt RFC 3339 UTC timestamp when the confirmation card was created.
+	CreatedAt time.Time `json:"created_at"`
+
+	// DecidedAt RFC 3339 UTC timestamp when the Sponsor decided the confirmation card.
+	DecidedAt *time.Time `json:"decided_at,omitempty"`
+
+	// ExecutionStatus Execution state of an approved confirmation card when an executor applies it.
+	ExecutionStatus *AgentConfirmationExecutionStatus `json:"execution_status,omitempty"`
+
+	// ExpiresAt RFC 3339 UTC timestamp when the confirmation card expires.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+
+	// RequestId Confirmation decision identifier.
+	RequestId string `json:"request_id"`
+
+	// Status Normalized lifecycle state of a Sponsor confirmation request.
+	Status AgentConfirmationStatus `json:"status"`
+
+	// Summary Sanitized summary or outcome excerpt with secrets and host paths redacted.
+	Summary *string `json:"summary,omitempty"`
+}
+
 // AgentConnectedApp defines model for AgentConnectedApp.
 type AgentConnectedApp struct {
 	AppKey        string `json:"app_key"`
@@ -8042,6 +8375,53 @@ type AgentDocumentSemanticOperations = []AgentDocumentSemanticOperations_Item
 type AgentDocumentSemanticOperations_Item struct {
 	union json.RawMessage
 }
+
+// AgentDryRunDiffChange One sanitized field-level state transition in a dry-run plan.
+type AgentDryRunDiffChange struct {
+	After  *string `json:"after,omitempty"`
+	Before *string `json:"before,omitempty"`
+	Field  string  `json:"field"`
+}
+
+// AgentDryRunFrozenDiff Sanitized snake_case summary of the target resource and state transition computed without mutating backend state.
+type AgentDryRunFrozenDiff struct {
+	Changes      []AgentDryRunDiffChange `json:"changes"`
+	ResourceType string                  `json:"resource_type"`
+	StateAfter   *string                 `json:"state_after,omitempty"`
+	StateBefore  *string                 `json:"state_before,omitempty"`
+	Summary      string                  `json:"summary"`
+	TargetId     string                  `json:"target_id"`
+	TargetName   *string                 `json:"target_name,omitempty"`
+}
+
+// AgentDryRunPlan Canonical Plan -> Verify -> Apply dry-run plan returned when dry_run is true on a supported Tier B or Tier C Agent API write endpoint.
+type AgentDryRunPlan struct {
+	// Action Authoritative server_action key from TeamHub actionPolicyTable.
+	Action string `json:"action"`
+
+	// AffectedCount Number of target records that would be mutated by real execution.
+	AffectedCount int  `json:"affected_count"`
+	DryRun        bool `json:"dry_run"`
+
+	// ExpectedStateVersion Deterministic state version token enforced on apply via expected_state_version.
+	ExpectedStateVersion string `json:"expected_state_version"`
+
+	// FrozenDiff Sanitized snake_case summary of the target resource and state transition computed without mutating backend state.
+	FrozenDiff AgentDryRunFrozenDiff `json:"frozen_diff"`
+
+	// RequiresConfirmation True when real execution requires a Sponsor cli_action_confirmation card.
+	RequiresConfirmation bool                  `json:"requires_confirmation"`
+	RiskFlags            []AgentDryRunRiskFlag `json:"risk_flags"`
+
+	// Tier Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
+	Tier AgentDryRunTier `json:"tier"`
+}
+
+// AgentDryRunRiskFlag Sanitized machine-readable risk flag attached to a dry-run execution plan.
+type AgentDryRunRiskFlag string
+
+// AgentDryRunTier Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
+type AgentDryRunTier string
 
 // AgentExecuteAppToolRequest defines model for AgentExecuteAppToolRequest.
 type AgentExecuteAppToolRequest struct {
@@ -10132,9 +10512,20 @@ type AgentRoomActorSummary struct {
 
 // AgentRoomArchiveRequest defines model for AgentRoomArchiveRequest.
 type AgentRoomArchiveRequest struct {
-	Archived    bool    `json:"archived"`
-	OperationId *string `json:"operation_id,omitempty"`
-	RoomId      *string `json:"room_id,omitempty"`
+	Archived bool `json:"archived"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without changing archive state.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	RoomId               *string `json:"room_id,omitempty"`
+}
+
+// AgentRoomArchiveResponse defines model for AgentRoomArchiveResponse.
+type AgentRoomArchiveResponse struct {
+	union json.RawMessage
 }
 
 // AgentRoomCreationApprovalRequest Room caller input, separately frozen effective payload, Manifest attestation, and infrastructure-owned active Run provenance.
@@ -10202,9 +10593,19 @@ type AgentRoomCreationSkippedArtifact struct {
 
 // AgentRoomDeleteRequest defines model for AgentRoomDeleteRequest.
 type AgentRoomDeleteRequest struct {
-	OperationId *string `json:"operation_id,omitempty"`
-	Rationale   *string `json:"rationale,omitempty"`
-	RoomId      string  `json:"room_id"`
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the Room.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
+	RoomId               string  `json:"room_id"`
+}
+
+// AgentRoomDeleteResponse defines model for AgentRoomDeleteResponse.
+type AgentRoomDeleteResponse struct {
+	union json.RawMessage
 }
 
 // AgentRoomDetail Sanitized Room detail projection scoped strictly to the Sponsor's active Tenant.
@@ -10298,9 +10699,20 @@ type AgentRoomMembersResponse struct {
 // AgentRoomUpdateRequest defines model for AgentRoomUpdateRequest.
 type AgentRoomUpdateRequest struct {
 	Description *string `json:"description,omitempty"`
-	Name        *string `json:"name,omitempty"`
-	OperationId *string `json:"operation_id,omitempty"`
-	RoomId      *string `json:"room_id,omitempty"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without mutating the Room.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	Name                 *string `json:"name,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	RoomId               *string `json:"room_id,omitempty"`
+}
+
+// AgentRoomUpdateResponse defines model for AgentRoomUpdateResponse.
+type AgentRoomUpdateResponse struct {
+	union json.RawMessage
 }
 
 // AgentRoutine A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app.
@@ -11805,6 +12217,68 @@ type AgentWebhookUpdateRequest struct {
 	WebhookId WebhookId `json:"webhook_id"`
 }
 
+// AgentWhoamiActionTier defines model for AgentWhoamiActionTier.
+type AgentWhoamiActionTier string
+
+// AgentWhoamiActor defines model for AgentWhoamiActor.
+type AgentWhoamiActor struct {
+	AgentId      string               `json:"agent_id"`
+	Kind         AgentWhoamiActorKind `json:"kind"`
+	RoomId       *string              `json:"room_id,omitempty"`
+	SponsorBound bool                 `json:"sponsor_bound"`
+	TaskContext  bool                 `json:"task_context"`
+	TenantId     string               `json:"tenant_id"`
+}
+
+// AgentWhoamiActorKind defines model for AgentWhoamiActorKind.
+type AgentWhoamiActorKind string
+
+// AgentWhoamiCapabilitiesResponse Sanitized self-introspection snapshot for the authenticated Agent identity, dynamically derived from current server authorization policy and local SandboxPassport state.
+type AgentWhoamiCapabilitiesResponse struct {
+	Actor          AgentWhoamiActor          `json:"actor"`
+	OutputControls AgentWhoamiOutputControls `json:"output_controls"`
+	Policy         AgentWhoamiPolicy         `json:"policy"`
+
+	// SandboxPassport Sanitized LocalSandboxPassport when the authenticated Agent has an active local placement on an online/ready Local Computer; fails closed to null otherwise.
+	SandboxPassport *AgentWhoamiSandboxPassport `json:"sandbox_passport"`
+}
+
+// AgentWhoamiSandboxPassport Sanitized LocalSandboxPassport when the authenticated Agent has an active local placement on an online/ready Local Computer; fails closed to null otherwise.
+type AgentWhoamiSandboxPassport struct {
+	Backend             LocalSandboxPassportBackend         `json:"backend"`
+	DegradedReason      *LocalSandboxPassportDegradedReason `json:"degraded_reason,omitempty"`
+	DeniedCategories    []LocalSandboxPassportSymbol        `json:"denied_categories"`
+	Enforced            bool                                `json:"enforced"`
+	GitGatewayRepos     []string                            `json:"git_gateway_repos"`
+	NetworkMode         LocalSandboxPassportNetworkMode     `json:"network_mode"`
+	ReadOnlySweep       bool                                `json:"read_only_sweep"`
+	WritableScopeLabels []LocalSandboxPassportSymbol        `json:"writable_scope_labels"`
+}
+
+// AgentWhoamiOutputControlFlag defines model for AgentWhoamiOutputControlFlag.
+type AgentWhoamiOutputControlFlag string
+
+// AgentWhoamiOutputControls defines model for AgentWhoamiOutputControls.
+type AgentWhoamiOutputControls struct {
+	SupportedFlags []AgentWhoamiOutputControlFlag `json:"supported_flags"`
+}
+
+// AgentWhoamiPolicy defines model for AgentWhoamiPolicy.
+type AgentWhoamiPolicy struct {
+	AllowedActionCount int                           `json:"allowed_action_count"`
+	AllowedTiers       []AgentWhoamiActionTier       `json:"allowed_tiers"`
+	ExternalTaint      bool                          `json:"external_taint"`
+	Mode               AgentWhoamiPolicyMode         `json:"mode"`
+	ReadOnlySweep      bool                          `json:"read_only_sweep"`
+	RestrictedReasons  []AgentWhoamiRestrictedReason `json:"restricted_reasons"`
+}
+
+// AgentWhoamiPolicyMode defines model for AgentWhoamiPolicyMode.
+type AgentWhoamiPolicyMode string
+
+// AgentWhoamiRestrictedReason defines model for AgentWhoamiRestrictedReason.
+type AgentWhoamiRestrictedReason string
+
 // AgentWidgetBriefingConfig defines model for AgentWidgetBriefingConfig.
 type AgentWidgetBriefingConfig struct {
 	Days    int      `json:"days"`
@@ -11827,9 +12301,19 @@ type AgentWidgetCreateRequest struct {
 
 // AgentWidgetDeleteRequest defines model for AgentWidgetDeleteRequest.
 type AgentWidgetDeleteRequest struct {
-	OperationId *string `json:"operation_id,omitempty"`
-	Rationale   *string `json:"rationale,omitempty"`
-	WidgetId    string  `json:"widget_id"`
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the widget.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
+	WidgetId             string  `json:"widget_id"`
+}
+
+// AgentWidgetDeleteResponse defines model for AgentWidgetDeleteResponse.
+type AgentWidgetDeleteResponse struct {
+	union json.RawMessage
 }
 
 // AgentWidgetListResponse defines model for AgentWidgetListResponse.
@@ -11905,9 +12389,20 @@ type AgentWikiAnnotationCreateRequest struct {
 
 // AgentWikiAnnotationDeleteRequest defines model for AgentWikiAnnotationDeleteRequest.
 type AgentWikiAnnotationDeleteRequest struct {
-	AnnotationId string  `json:"annotation_id"`
-	OperationId  *string `json:"operation_id,omitempty"`
-	Rationale    *string `json:"rationale,omitempty"`
+	AnnotationId string `json:"annotation_id"`
+
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the annotation.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
+}
+
+// AgentWikiAnnotationDeleteResponse defines model for AgentWikiAnnotationDeleteResponse.
+type AgentWikiAnnotationDeleteResponse struct {
+	union json.RawMessage
 }
 
 // AgentWikiAnnotationKind Human-authored curation constraint attached to a Personal Wiki page.
@@ -11923,10 +12418,21 @@ type AgentWikiAnnotationUpdateRequest struct {
 	AnnotationId string  `json:"annotation_id"`
 	Content      *string `json:"content,omitempty"`
 
+	// DryRun When true, authorizes and returns a canonical dry-run plan without updating the annotation.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+
 	// Kind Human-authored curation constraint attached to a Personal Wiki page.
 	Kind          *AgentWikiAnnotationKind `json:"kind,omitempty"`
 	OperationId   *string                  `json:"operation_id,omitempty"`
 	TargetSection *string                  `json:"target_section,omitempty"`
+}
+
+// AgentWikiAnnotationUpdateResponse defines model for AgentWikiAnnotationUpdateResponse.
+type AgentWikiAnnotationUpdateResponse struct {
+	union json.RawMessage
 }
 
 // AgentWikiCollectionCounts defines model for AgentWikiCollectionCounts.
@@ -13420,6 +13926,18 @@ type JuryVoteStance string
 
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
+
+// LocalSandboxPassportBackend defines model for LocalSandboxPassportBackend.
+type LocalSandboxPassportBackend string
+
+// LocalSandboxPassportDegradedReason defines model for LocalSandboxPassportDegradedReason.
+type LocalSandboxPassportDegradedReason string
+
+// LocalSandboxPassportNetworkMode defines model for LocalSandboxPassportNetworkMode.
+type LocalSandboxPassportNetworkMode string
+
+// LocalSandboxPassportSymbol defines model for LocalSandboxPassportSymbol.
+type LocalSandboxPassportSymbol = string
 
 // LookAroundCadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
 type LookAroundCadencePreset string
@@ -14965,6 +15483,24 @@ type RequestAgentSecureFormJSONBody struct {
 // RequestAgentSecureForm200JSONResponseBodyStatus defines parameters for RequestAgentSecureForm.
 type RequestAgentSecureForm200JSONResponseBodyStatus string
 
+// StreamAgentEventsParams defines parameters for StreamAgentEvents.
+type StreamAgentEventsParams struct {
+	// RoomId Optional Room ID filter; caller membership is verified fail-closed before streaming.
+	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
+
+	// Types Optional comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+	Types *string `form:"types,omitempty" json:"types,omitempty"`
+
+	// TimeoutSeconds Maximum server stream duration in seconds (default 60, range 1..300).
+	TimeoutSeconds *int `form:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+
+	// MaxEvents Maximum non-heartbeat events to emit before closing cleanly (default 100, range 1..500).
+	MaxEvents *int `form:"max_events,omitempty" json:"max_events,omitempty"`
+
+	// HeartbeatSeconds Heartbeat emission interval in seconds (default 15, range 1..60).
+	HeartbeatSeconds *int `form:"heartbeat_seconds,omitempty" json:"heartbeat_seconds,omitempty"`
+}
+
 // PublicListAgentCLIFilesParams defines parameters for PublicListAgentCLIFiles.
 type PublicListAgentCLIFilesParams struct {
 	AfterId *string `form:"after_id,omitempty" json:"after_id,omitempty"`
@@ -16495,6 +17031,378 @@ func (t AgentPrivacyPolicySetResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentPrivacyPolicySetResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentRoomDetail returns the union data inside the AgentRoomArchiveResponse as a AgentRoomDetail
+func (t AgentRoomArchiveResponse) AsAgentRoomDetail() (AgentRoomDetail, error) {
+	var body AgentRoomDetail
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentRoomDetail overwrites any union data inside the AgentRoomArchiveResponse as the provided AgentRoomDetail
+func (t *AgentRoomArchiveResponse) FromAgentRoomDetail(v AgentRoomDetail) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentRoomDetail performs a merge with any union data inside the AgentRoomArchiveResponse, using the provided AgentRoomDetail
+func (t *AgentRoomArchiveResponse) MergeAgentRoomDetail(v AgentRoomDetail) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentRoomArchiveResponse as a AgentDryRunPlan
+func (t AgentRoomArchiveResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentRoomArchiveResponse as the provided AgentDryRunPlan
+func (t *AgentRoomArchiveResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentRoomArchiveResponse, using the provided AgentDryRunPlan
+func (t *AgentRoomArchiveResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentRoomArchiveResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentRoomArchiveResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentRoomDeleteResponse as a AgentCliPendingConfirmationResponse
+func (t AgentRoomDeleteResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentRoomDeleteResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentRoomDeleteResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentRoomDeleteResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentRoomDeleteResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentRoomDeleteResponse as a AgentDryRunPlan
+func (t AgentRoomDeleteResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentRoomDeleteResponse as the provided AgentDryRunPlan
+func (t *AgentRoomDeleteResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentRoomDeleteResponse, using the provided AgentDryRunPlan
+func (t *AgentRoomDeleteResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentRoomDeleteResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentRoomDeleteResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentRoomDetail returns the union data inside the AgentRoomUpdateResponse as a AgentRoomDetail
+func (t AgentRoomUpdateResponse) AsAgentRoomDetail() (AgentRoomDetail, error) {
+	var body AgentRoomDetail
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentRoomDetail overwrites any union data inside the AgentRoomUpdateResponse as the provided AgentRoomDetail
+func (t *AgentRoomUpdateResponse) FromAgentRoomDetail(v AgentRoomDetail) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentRoomDetail performs a merge with any union data inside the AgentRoomUpdateResponse, using the provided AgentRoomDetail
+func (t *AgentRoomUpdateResponse) MergeAgentRoomDetail(v AgentRoomDetail) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentRoomUpdateResponse as a AgentDryRunPlan
+func (t AgentRoomUpdateResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentRoomUpdateResponse as the provided AgentDryRunPlan
+func (t *AgentRoomUpdateResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentRoomUpdateResponse, using the provided AgentDryRunPlan
+func (t *AgentRoomUpdateResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentRoomUpdateResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentRoomUpdateResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentWidgetDeleteResponse as a AgentCliPendingConfirmationResponse
+func (t AgentWidgetDeleteResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentWidgetDeleteResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentWidgetDeleteResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentWidgetDeleteResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentWidgetDeleteResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentWidgetDeleteResponse as a AgentDryRunPlan
+func (t AgentWidgetDeleteResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentWidgetDeleteResponse as the provided AgentDryRunPlan
+func (t *AgentWidgetDeleteResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentWidgetDeleteResponse, using the provided AgentDryRunPlan
+func (t *AgentWidgetDeleteResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentWidgetDeleteResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentWidgetDeleteResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentWikiAnnotationDeleteResponse as a AgentCliPendingConfirmationResponse
+func (t AgentWikiAnnotationDeleteResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentWikiAnnotationDeleteResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentWikiAnnotationDeleteResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentWikiAnnotationDeleteResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentWikiAnnotationDeleteResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentWikiAnnotationDeleteResponse as a AgentDryRunPlan
+func (t AgentWikiAnnotationDeleteResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentWikiAnnotationDeleteResponse as the provided AgentDryRunPlan
+func (t *AgentWikiAnnotationDeleteResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentWikiAnnotationDeleteResponse, using the provided AgentDryRunPlan
+func (t *AgentWikiAnnotationDeleteResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentWikiAnnotationDeleteResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentWikiAnnotationDeleteResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentWikiAnnotation returns the union data inside the AgentWikiAnnotationUpdateResponse as a AgentWikiAnnotation
+func (t AgentWikiAnnotationUpdateResponse) AsAgentWikiAnnotation() (AgentWikiAnnotation, error) {
+	var body AgentWikiAnnotation
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentWikiAnnotation overwrites any union data inside the AgentWikiAnnotationUpdateResponse as the provided AgentWikiAnnotation
+func (t *AgentWikiAnnotationUpdateResponse) FromAgentWikiAnnotation(v AgentWikiAnnotation) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentWikiAnnotation performs a merge with any union data inside the AgentWikiAnnotationUpdateResponse, using the provided AgentWikiAnnotation
+func (t *AgentWikiAnnotationUpdateResponse) MergeAgentWikiAnnotation(v AgentWikiAnnotation) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentWikiAnnotationUpdateResponse as a AgentDryRunPlan
+func (t AgentWikiAnnotationUpdateResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentWikiAnnotationUpdateResponse as the provided AgentDryRunPlan
+func (t *AgentWikiAnnotationUpdateResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentWikiAnnotationUpdateResponse, using the provided AgentDryRunPlan
+func (t *AgentWikiAnnotationUpdateResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentWikiAnnotationUpdateResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentWikiAnnotationUpdateResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

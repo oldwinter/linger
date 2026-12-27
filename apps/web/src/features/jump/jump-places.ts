@@ -52,6 +52,23 @@ function roomTitle(
   t: Translate = translate,
 ): { keywords?: readonly string[]; title: string } {
   if (room.id === anotherMeRoomId) return { title: "Another Me" };
+  const name = safeTrim(room.name);
+  const provider = normalizeChannelProvider(room.channel);
+  if (provider) {
+    const sourceName = channelDisplayName(provider, sourceTranslation.t);
+    const localizedChannel = channelDisplayName(provider, t);
+    if (
+      !name ||
+      name === sourceName ||
+      (provider === "feishu" && name === "Feishu / Lark")
+    ) {
+      return {
+        keywords: name && localizedChannel !== name ? [name] : undefined,
+        title: localizedChannel,
+      };
+    }
+    return { title: name };
+  }
   const directPeerName = safeTrim(room.direct_peer?.display_name);
   if (directPeerName) {
     const title = actorDisplayName(room.direct_peer, t);
@@ -59,22 +76,6 @@ function roomTitle(
       keywords: title !== directPeerName ? [directPeerName] : undefined,
       title,
     };
-  }
-  const name = safeTrim(room.name);
-  const provider = normalizeChannelProvider(room.channel);
-  if (provider) {
-    const sourceName = channelDisplayName(provider, sourceTranslation.t);
-    if (
-      !name ||
-      name === sourceName ||
-      (provider === "feishu" && name === "Feishu / Lark")
-    ) {
-      const title = channelDisplayName(provider, t);
-      return {
-        keywords: name && title !== name ? [name] : undefined,
-        title,
-      };
-    }
   }
   return { title: name };
 }
@@ -496,7 +497,7 @@ export function buildJumpPlaces({
     .sort((left, right) => {
       if (left.title === "Another Me") return -1;
       if (right.title === "Another Me") return 1;
-      return (left.title ?? "").localeCompare(right.title ?? "");
+      return (left.title ?? "").localeCompare(right.title ?? "", locale);
     });
   return [
     ...roomPlaces,

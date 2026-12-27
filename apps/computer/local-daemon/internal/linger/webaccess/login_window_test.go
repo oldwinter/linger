@@ -256,6 +256,9 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 	if err := os.WriteFile(fakeBrowser, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	origDiscover := discoverBrowserExecutable
+	discoverBrowserExecutable = func([]string) string { return fakeBrowser }
+	t.Cleanup(func() { discoverBrowserExecutable = origDiscover })
 
 	origLookup := lookupNetIP
 	lookupNetIP = func(_ context.Context, host string) ([]netip.Addr, error) {

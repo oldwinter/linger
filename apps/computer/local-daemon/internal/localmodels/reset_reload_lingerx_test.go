@@ -11,6 +11,7 @@ import (
 )
 
 func TestReloadAndWaitLoadedRejectsStaleLoadedWhenReloadFailsAsynchronously(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Model starts in "loaded" state BEFORE reload is triggered.
 	fake.write("status.json", status(model(testModel, "loaded")))
@@ -71,6 +72,7 @@ func TestReloadAndWaitLoadedRejectsStaleLoadedWhenReloadFailsAsynchronously(t *t
 }
 
 func TestReloadAndWaitLoadedWaitsForFreshPostReloadLoaded(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 
@@ -106,6 +108,7 @@ func TestReloadAndWaitLoadedWaitsForFreshPostReloadLoaded(t *testing.T) {
 }
 
 func TestReloadAndWaitLoadedFailsClosedWhenReloadExitsErrorAndStatusStaysLoaded(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Model starts "loaded" and status.json STAYS "loaded" even when the reload
 	// job emits ENGINE_START_FAILED and exits non-zero (exit 1).
@@ -160,6 +163,7 @@ func TestReloadAndWaitLoadedFailsClosedWhenReloadExitsErrorAndStatusStaysLoaded(
 }
 
 func TestReloadAndWaitLoadedFailsClosedOnNonZeroExitWithoutErrorEventAndStatusStaysLoaded(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded")))
 
@@ -188,6 +192,7 @@ func TestReloadAndWaitLoadedFailsClosedOnNonZeroExitWithoutErrorEventAndStatusSt
 }
 
 func TestReloadAndWaitLoadedFailsClosedOnResultOkFalseWithUnchangedLoaded(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Model starts "loaded" and status.json STAYS "loaded" even though the
 	// reload job ends with a terminal result event reporting ok:false (exit 0).
@@ -219,6 +224,7 @@ func TestReloadAndWaitLoadedFailsClosedOnResultOkFalseWithUnchangedLoaded(t *tes
 }
 
 func TestReloadAndWaitLoadedFailsClosedOnResultForWrongModelWithUnchangedLoaded(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Model starts "loaded" and status.json STAYS "loaded" even though the
 	// reload job ends with ok:true for a DIFFERENT model (exit 0).

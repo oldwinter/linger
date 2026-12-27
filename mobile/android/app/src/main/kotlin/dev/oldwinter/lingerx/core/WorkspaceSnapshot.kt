@@ -296,9 +296,13 @@ internal class WorkspaceSnapshot(
         if (granted != null && next.roomsScope.rooms.any { it.id == granted.room.id }) {
             next = next.copy(roomAccess = null)
         }
-        val detail = openRoom?.let { details(next)[it] }
+        val hydratedDetails = details(next)
+        if (hydratedDetails.isNotEmpty()) {
+            next = next.copy(hydratedRoomIds = next.hydratedRoomIds + hydratedDetails.keys)
+        }
+        val detail = openRoom?.let { hydratedDetails[it] }
         if (next.roomAccess?.room?.id == openRoom && openRoom != null && "room:$openRoom" in resp.data && detail == null && !readOnly) {
-            return next.copy(roomAccess = null, activeRoomDetail = null)
+            return next.copy(roomAccess = null, activeRoomDetail = null, hydratedRoomIds = next.hydratedRoomIds - openRoom)
         }
         val current = next.activeRoomDetail?.takeIf { it.roomId == openRoom }
         val room = next.roomsScope.rooms.singleOrNull { it.id == openRoom }
@@ -307,7 +311,10 @@ internal class WorkspaceSnapshot(
             current != null && room != null -> next.copy(activeRoomDetail = current.copy(room = room))
             current != null && "rooms" in resp.data && next.roomAccess == null && !readOnly &&
                 prev.revalidationTarget(next) == null ->
-                next.copy(activeRoomDetail = null)
+                next.copy(
+                    activeRoomDetail = null,
+                    hydratedRoomIds = if (openRoom != null) next.hydratedRoomIds - openRoom else next.hydratedRoomIds,
+                )
             else -> next
         }
     }

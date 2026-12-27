@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import type { ContextType, ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { starterAgentMessages } from "@/features/teamhub/starter-agent.messages";
@@ -19,6 +19,7 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { InterfaceContext } from "../interface-mode/workspace-context";
 import { AgentInfoContent } from "./agent-info-content";
 import { translate } from "@/i18n/language";
 import { agentInfoMessages } from "./agent-info.messages";
@@ -597,6 +598,59 @@ describe("Agent Info", () => {
     });
     const footer = screen.getByRole("group", { name: "Agent actions" });
     expect(detailsPanel.lastElementChild).toBe(footer);
+  });
+
+  it("consolidates to 4 calm tabs in Everyday Mode and keeps BackgroundCard accessible in Details", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const registration = (await readTenantAgents(runtime)).items.find(
+      (item) => item.actor.display_name === "Codex",
+    )!;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as ContextType<
+                  typeof InterfaceContext
+                >
+              }
+            >
+              <AgentInfoContent
+                actor={registration.actor}
+                details={<p>Everyday details</p>}
+                tenantId="tenant-northstar"
+              />
+            </InterfaceContext.Provider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const tablist = await screen.findByRole("tablist", {
+      name: "Agent settings",
+    });
+    const allTabs = within(tablist).getAllByRole("tab");
+    expect(allTabs.map((tab) => tab.textContent)).toEqual([
+      "Details",
+      "Tasks",
+      "Skills",
+      "Memory",
+    ]);
+
+    // ArrowRight wraps cleanly within the 4 Everyday tabs.
+    fireEvent.keyDown(allTabs[0]!, { key: "End" });
+    expect(allTabs[3]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(allTabs[3]!, { key: "ArrowRight" });
+    expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
+
+    // Background card stays accessible inside Everyday Agent Info Details.
+    expect(
+      await screen.findByRole("button", { name: /Background card/ }),
+    ).toBeVisible();
   });
 });
 

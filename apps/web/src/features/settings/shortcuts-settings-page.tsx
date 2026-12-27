@@ -1,5 +1,10 @@
-import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowRight01Icon,
+  Cancel01Icon,
+  Search01Icon,
+} from "@hugeicons/core-free-icons";
 import { useEffect, useState, type ReactNode } from "react";
+import { Link, useInRouterContext, useParams } from "react-router";
 
 import {
   desktopPlatform,
@@ -15,7 +20,10 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { towerShortcut } from "@/features/agent-tower-lingerx/shortcut.messages";
 import { useSendShortcutMode } from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { Message } from "@/i18n/messages";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 
@@ -25,13 +33,26 @@ import {
   modEnterShortcutGroups,
   type KeyboardShortcutGroup,
 } from "./keyboard-shortcuts";
-import { PointChatSettingsCard } from "./point-chat-settings-card";
 import { SettingsPageHeading } from "./settings-page-heading";
 import { playedShortcuts, type PlayedShortcut } from "./shortcut-rehearsal";
 import { shortcutsSettingsMessages as m } from "./shortcuts-settings.messages";
 
 const QUICK_PANEL_ACTION = "Open Quick Ask Another Me panel from any app";
 const QUICK_NOTE_ACTION = "Open Quick Note from any app";
+const ENGINEERING_ONLY_SHORTCUT_ACTIONS = new Set(["Toggle Agent Tower"]);
+
+export function detectShortcutPlatform(): "mac" | "other" {
+  const desktop = desktopPlatform();
+  if (desktop === "darwin") return "mac";
+  if (desktop === "win32" || desktop === "linux") return "other";
+  if (typeof navigator !== "undefined") {
+    const platformHint = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+    if (/(?:mac|iphone|ipad|ipod|darwin)/iu.test(platformHint)) {
+      return "mac";
+    }
+  }
+  return "other";
+}
 
 const QUICK_ASK_EFFORT_OPTIONS: readonly {
   readonly value: string;
@@ -275,6 +296,12 @@ function acceleratorKeyFromEvent(
 
 export function ShortcutsSettingsPage() {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
+  const isEveryday = layoutPolicy.layoutKind === "everyday";
+  const inRouter = useInRouterContext();
+  const { tenantId } = useParams();
+  const currentPlatform = detectShortcutPlatform();
   const catalog =
     useSendShortcutMode() === "mod-enter"
       ? modEnterShortcutGroups
@@ -313,26 +340,37 @@ export function ShortcutsSettingsPage() {
   const liveQuickNoteKeys = desktopShortcutState
     ? formatAcceleratorKeys(desktopShortcutState.accelerator)
     : undefined;
-  const localizedGroups: readonly KeyboardShortcutGroup[] = catalog.map(
-    (group) => ({
+  const localizedGroups: readonly KeyboardShortcutGroup[] = catalog
+    .map((group) => ({
       description: translateShortcutText(group.description),
-      shortcuts: group.shortcuts.map((shortcut) => ({
-        ...shortcut,
-        action: translateShortcutText(shortcut.action),
-        keys:
-          shortcut.action === QUICK_PANEL_ACTION && liveQuickPanelKeys
-            ? liveQuickPanelKeys
-            : shortcut.action === QUICK_NOTE_ACTION && liveQuickNoteKeys
-              ? liveQuickNoteKeys
-              : shortcut.keys,
-        note: shortcut.note ? translateShortcutText(shortcut.note) : undefined,
-      })),
+      shortcuts: group.shortcuts
+        .filter(
+          (shortcut) =>
+            layoutPolicy.showEngineeringNavItems ||
+            !ENGINEERING_ONLY_SHORTCUT_ACTIONS.has(shortcut.action),
+        )
+        .map((shortcut) => ({
+          ...shortcut,
+          action: translateShortcutText(shortcut.action),
+          keys:
+            shortcut.action === QUICK_PANEL_ACTION && liveQuickPanelKeys
+              ? liveQuickPanelKeys
+              : shortcut.action === QUICK_NOTE_ACTION && liveQuickNoteKeys
+                ? liveQuickNoteKeys
+                : shortcut.keys,
+          note: shortcut.note
+            ? translateShortcutText(shortcut.note)
+            : undefined,
+        })),
       title: translateShortcutText(group.title),
-    }),
-  );
+    }))
+    .filter((group) => group.shortcuts.length > 0);
   const [query, setQuery] = useState("");
   const [played, setPlayed] = useState<PlayedShortcut[]>([]);
   const groups = filterKeyboardShortcutGroups(query, localizedGroups);
+  const pointChatHref = tenantId
+    ? `/t/${encodeURIComponent(tenantId)}/settings/point-chat`
+    : "../point-chat";
 
   useEffect(() => {
     if (recordingTarget !== null) return;
@@ -413,7 +451,28 @@ export function ShortcutsSettingsPage() {
         />
       ) : null}
 
-      {isDesktopShell() ? <PointChatSettingsCard /> : null}
+      {isDesktopShell() && inRouter && !isEveryday ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
+          data-testid="shortcuts-point-chat-link-row"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-foreground">
+              {t(dm.shortcutsPointChatLinkTitle)}
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {t(dm.shortcutsPointChatLinkDescription)}
+            </p>
+          </div>
+          <Link
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={pointChatHref}
+          >
+            <span>{t(dm.shortcutsPointChatOpen)}</span>
+            <Icon icon={ArrowRight01Icon} size={13} />
+          </Link>
+        </div>
+      ) : null}
 
       <ShortcutStage played={played} />
 
@@ -473,17 +532,11 @@ export function ShortcutsSettingsPage() {
                           </span>
                         ))
                       ) : (
-                        <>
-                          <KeyCap>{shortcut.keys.mac}</KeyCap>
-                          {shortcut.keys.other === undefined ? null : (
-                            <>
-                              <span className="text-xs text-muted-foreground">
-                                {t(m.or)}
-                              </span>
-                              <KeyCap>{shortcut.keys.other}</KeyCap>
-                            </>
-                          )}
-                        </>
+                        <KeyCap>
+                          {currentPlatform === "mac"
+                            ? shortcut.keys.mac
+                            : (shortcut.keys.other ?? shortcut.keys.mac)}
+                        </KeyCap>
                       )}
                     </dd>
                   </div>

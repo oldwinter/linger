@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { myRulesQueryKey } from "@/features/settings/my-rules-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -12,6 +13,7 @@ import type {
   TeamHubRoom,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -594,5 +596,171 @@ describe("ActiveGuardrailsPill and GuardrailsHygienePopover", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByTestId("guardrails-hygiene-popover")).toBeNull();
     expect(document.activeElement).toBe(pill);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 800,
+    });
+  });
+
+  it("contains guardrails popover strictly inside 1280x350 short windows, flips upward when bottom is cramped, and preserves downward placement on 1440x900 under StrictMode (#2620)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/proactive-rules",
+      () => ({
+        clues: [],
+        divergences: [],
+        mandates: [],
+        rules: [],
+      }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(localComputersQueryKey(TENANT_ID), {
+      items: [
+        {
+          active_operations: 0,
+          computer_id: "comp-mac-1",
+          display_name: "Workstation",
+          platform: "darwin",
+          runtimes: [
+            {
+              health: {
+                sandbox_passport: {
+                  backend: "seatbelt",
+                  denied_categories: ["ssh_keys"],
+                  enforced: true,
+                  git_gateway_repos: ["demo-org/repo"],
+                  network_mode: "loopback_only",
+                  read_only_sweep: true,
+                  writable_scope_labels: ["workspace"],
+                },
+              },
+              models: [],
+              status: "ready",
+              type: "antigravity",
+            },
+          ],
+          status: "online",
+          upgrade_required: false,
+          workspace_grants: [],
+        },
+      ],
+    });
+    const agent = makeAgent({
+      runtime: {
+        model: "claude-sonnet-4",
+        placement: {
+          computer_id: "comp-mac-1",
+          runtime_type: "antigravity",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+    });
+    const { Wrapper } = createWrapper({
+      mode: "expert",
+      queryClient,
+      runtime,
+    });
+
+    const measurePopoverInViewport = async (scenario: {
+      readonly anchorRect: DOMRect;
+      readonly viewportHeight: number;
+      readonly viewportWidth: number;
+    }) => {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: scenario.viewportWidth,
+      });
+      defineGlobalProperty(window, "innerHeight", {
+        configurable: true,
+        value: scenario.viewportHeight,
+      });
+      const view = render(
+        <StrictMode>
+          <Wrapper>
+            <ActiveGuardrailsPill
+              agent={agent}
+              canEdit
+              embeddedInWorkspaceBar
+              knowledgeSources={[]}
+              tenantId={TENANT_ID}
+            />
+          </Wrapper>
+        </StrictMode>,
+      );
+      const pill = screen.getByTestId("active-guardrails-pill");
+      vi.spyOn(pill, "getBoundingClientRect").mockReturnValue(
+        scenario.anchorRect,
+      );
+      fireEvent.click(pill);
+      const popover = await screen.findByTestId("guardrails-hygiene-popover");
+      const passport = await screen.findByTestId("guardrails-sandbox-passport");
+      expect(popover).toContainElement(passport);
+      const result = {
+        left: Number.parseFloat(popover.style.left),
+        maxHeight: Number.parseFloat(popover.style.maxHeight),
+        placement: popover.getAttribute("data-placement"),
+        top: Number.parseFloat(popover.style.top),
+      };
+      view.unmount();
+      return result;
+    };
+
+    // 1. Short 1280x350 viewport with trigger near middle (rect.top=144, rect.bottom=172):
+    // must keep 0px bottom overflow so SandboxPassport remains reachable via scroll.
+    const shortCoords = await measurePopoverInViewport({
+      anchorRect: new DOMRect(70, 144, 136, 28),
+      viewportHeight: 350,
+      viewportWidth: 1280,
+    });
+    expect(shortCoords.top).toBeGreaterThanOrEqual(12);
+    expect(shortCoords.top + shortCoords.maxHeight).toBeLessThanOrEqual(
+      350 - 12,
+    );
+    expect(shortCoords.maxHeight).toBeLessThanOrEqual(350 - 24);
+    expect(shortCoords.left).toBeGreaterThanOrEqual(12);
+    expect(shortCoords.left + 352).toBeLessThanOrEqual(1280 - 12);
+
+    // 2. Trigger near bottom of 1280x500 viewport -> flips upward above trigger.
+    const flippedCoords = await measurePopoverInViewport({
+      anchorRect: new DOMRect(400, 380, 136, 28),
+      viewportHeight: 500,
+      viewportWidth: 1280,
+    });
+    expect(flippedCoords.placement).toBe("top");
+    expect(flippedCoords.top).toBeGreaterThanOrEqual(12);
+    expect(flippedCoords.top + flippedCoords.maxHeight).toBeLessThanOrEqual(
+      380 - 6,
+    );
+
+    // 3. Normal 1440x900 viewport with ample space below -> preserves downward placement.
+    const normalCoords = await measurePopoverInViewport({
+      anchorRect: new DOMRect(70, 144, 136, 28),
+      viewportHeight: 900,
+      viewportWidth: 1440,
+    });
+    expect(normalCoords.placement).toBe("bottom");
+    expect(normalCoords.top).toBe(178);
+    expect(normalCoords.maxHeight).toBe(520);
+
+    // 4. Mobile 390x844 viewport -> 0px horizontal overflow.
+    const mobileCoords = await measurePopoverInViewport({
+      anchorRect: new DOMRect(16, 144, 136, 28),
+      viewportHeight: 844,
+      viewportWidth: 390,
+    });
+    expect(mobileCoords.left).toBeGreaterThanOrEqual(12);
+    expect(mobileCoords.left + 352).toBeLessThanOrEqual(390 - 12);
   });
 });

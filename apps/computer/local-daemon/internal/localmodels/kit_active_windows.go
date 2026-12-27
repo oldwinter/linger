@@ -54,3 +54,7 @@ func checkKitEntryPermissions(info os.FileInfo, expectDir bool) error {
 	}
 	return nil
 }
+
+func checkKitEntryPermissionsAtPath(_ string, info os.FileInfo, expectDir bool) error {
+	return checkKitEntryPermissions(info, expectDir)
+}

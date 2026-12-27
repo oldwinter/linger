@@ -6,19 +6,24 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
-import { uploadRoomDocumentAsset } from "../room-document-assets";
+import {
+  setUploadRoomDocumentAssetForTest,
+  type uploadRoomDocumentAsset as UploadRoomDocumentAssetFn,
+} from "../room-document-assets";
 import type {
   RoomDocumentEditor,
   RoomDocumentPartialBlock,
 } from "../room-document-comment-schema";
 import { CanvasMailAttachments } from "./canvas-mail-attachments";
 
-vi.mock("../room-document-assets", () => ({
-  uploadRoomDocumentAsset: vi.fn(),
-}));
+const uploadRoomDocumentAsset = vi.fn<typeof UploadRoomDocumentAssetFn>();
+beforeEach(() => {
+  uploadRoomDocumentAsset.mockReset();
+  setUploadRoomDocumentAssetForTest(uploadRoomDocumentAsset);
+});
 afterEach(() => vi.resetAllMocks());
 
 function setup(initialFiles: RoomDocumentPartialBlock[] = [], size = 1024) {

@@ -24,6 +24,7 @@ func cuaRead(t *testing.T, text string, structured map[string]string) json.RawMe
 }
 
 func TestWindowReadsNameTheRowATokenPointsAt(t *testing.T) {
+	t.Parallel()
 	var reads windowReads
 	reads.observe(cuaRead(t, "window_id=9 pid=42 size=800x600 elements=4 snapshot_id=s1\nelement_token for row [N] = s1:N\n- [0] AXWindow \"Inbox\"\n  - [1] AXTabGroup\n    - [2] AXRadioButton \"Drafts\" [id=drafts]\n    - [3] AXButton \"Send\" = \"\" (Sends the mail) [actions=[press]]\n    - [4] AXButton (Close tab)",
 		map[string]string{"snapshot_id": "s1"}))
@@ -61,6 +62,7 @@ func TestWindowReadsNameTheRowATokenPointsAt(t *testing.T) {
 }
 
 func TestBrowserPagesNameTheElementAReferencePointsAt(t *testing.T) {
+	t.Parallel()
 	var pages browserPages
 	result, _ := json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": "### Page\n- Page URL: https://git.example.com/merge_requests/7\n- Page Title: Fix login · GitLab\n### Snapshot\n```yaml\n- main [ref=e2]:\n  - button \"Merge\" [ref=e19] [cursor=pointer]\n  - textbox \"Comment \\\"draft\\\"\" [disabled] [ref=e20]\n```"}}})
 	pages.observe(result)
@@ -75,6 +77,7 @@ func TestBrowserPagesNameTheElementAReferencePointsAt(t *testing.T) {
 }
 
 func TestBrowserNavigationFollowsTheLinksAndSiteOfTheCurrentPage(t *testing.T) {
+	t.Parallel()
 	var pages browserPages
 	snapshot := func(page, links string) {
 		result, _ := json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": "### Page\n- Page URL: " + page + "\n### Snapshot\n```yaml\n" + links + "```"}}})
@@ -130,6 +133,7 @@ func TestBrowserNavigationFollowsTheLinksAndSiteOfTheCurrentPage(t *testing.T) {
 }
 
 func TestScreenshotEvidenceIsAJPEGWithItsSize(t *testing.T) {
+	t.Parallel()
 	picture := image.NewRGBA(image.Rect(0, 0, 40, 30))
 	picture.Set(3, 4, color.RGBA{R: 255, A: 255})
 	var encoded bytes.Buffer
@@ -148,6 +152,7 @@ func TestScreenshotEvidenceIsAJPEGWithItsSize(t *testing.T) {
 }
 
 func TestScreenshotEvidenceShrinksARetinaCapture(t *testing.T) {
+	t.Parallel()
 	var encoded bytes.Buffer
 	if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 2560, 1600))); err != nil {
 		t.Fatal(err)
@@ -160,6 +165,7 @@ func TestScreenshotEvidenceShrinksARetinaCapture(t *testing.T) {
 // A base64 string longer than one Runner Gateway JSON string fails the whole
 // permission request, so a busy full-screen capture is shrunk until it fits.
 func TestScreenshotEvidenceFitsOneRunnerGatewayString(t *testing.T) {
+	t.Parallel()
 	noise := rand.New(rand.NewPCG(1, 2))
 	picture := image.NewRGBA(image.Rect(0, 0, 1600, 1000))
 	for index := range picture.Pix {
@@ -201,6 +207,7 @@ func TestCuaEvidenceCapturesTheWindowWithoutReplacingItsSnapshot(t *testing.T) {
 }
 
 func TestLinuxEvidenceNamesTheNumberedElement(t *testing.T) {
+	t.Parallel()
 	var index elementIndex
 	index.describe(&windowState{Window: "Untitled 1 - LibreOffice Calc", App: "soffice", Elements: []windowElement{
 		{Ref: json.RawMessage(`"a"`), Role: "push button", Name: "Save"},

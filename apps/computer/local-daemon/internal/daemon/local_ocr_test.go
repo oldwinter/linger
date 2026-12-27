@@ -170,6 +170,7 @@ finally:
 }
 
 func TestLocalMediaGatewayAndControlLocalOCR(t *testing.T) {
+	t.Parallel()
 	stateDir, baseDir, toolsDir, modDir, py := setupDaemonONNXStub(t)
 
 	adapter, err := multimodal.NewONNXAdapter(multimodal.ONNXConfig{

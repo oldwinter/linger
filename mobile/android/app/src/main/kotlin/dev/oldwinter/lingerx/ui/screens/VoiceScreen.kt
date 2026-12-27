@@ -49,6 +49,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -56,6 +57,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -131,7 +135,26 @@ fun VoiceScreen(
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val liveState by mediaController.state.collectAsState()
+
+    // Pause the 10 Hz audio-level meter when VoiceScreen leaves foreground or is minimized.
+    DisposableEffect(lifecycleOwner, mediaController) {
+        val initiallyResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        mediaController.setMeterActive(initiallyResumed)
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mediaController.setMeterActive(true)
+                Lifecycle.Event.ON_PAUSE -> mediaController.setMeterActive(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mediaController.setMeterActive(false)
+        }
+    }
 
     // The launcher belongs to one preparation. An old permission result must
     // never start (or deny) another call, even when a session ID is reused.
@@ -251,17 +274,6 @@ fun VoiceScreen(
         }
     }
 
-    val ringPulse = rememberInfiniteTransition(label = "voice_pulse")
-    val phase by ringPulse.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "ring_phase",
-    )
-
     val effectiveEnergyTarget = when {
         liveState.muted -> 0f
         liveState.phase != VoiceSessionPhase.CONNECTED -> 0f
@@ -276,6 +288,22 @@ fun VoiceScreen(
     val waveformActive = (liveState.connected || isDemo) &&
         !liveState.muted &&
         (liveState.agentSpeaking || liveState.localSpeaking || animatedEnergy > 0.04f)
+
+    val reduceMotion = TownTheme.powerState.reduceMotion
+    val phase = if (!reduceMotion && waveformActive) {
+        val ringPulse = rememberInfiniteTransition(label = "voice_pulse")
+        ringPulse.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "ring_phase",
+        ).value
+    } else {
+        0f
+    }
 
     val topChrome: @Composable () -> Unit = {
         // Minimal top chrome: minimize chevron, room + tabular timer pill, switch-to-chat button

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.theme
 
+import android.view.View
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.LocalRippleConfiguration
@@ -19,7 +20,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -31,6 +34,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.AndroidHapticDriver
+import dev.oldwinter.lingerx.core.DevicePowerState
+import dev.oldwinter.lingerx.core.TownHapticEvent
+import dev.oldwinter.lingerx.core.UxPreferencesState
+import dev.oldwinter.lingerx.core.UxPreferencesStore
 
 /**
  * Fixed Town colors keep Light paper and Dark graphite consistent across devices.
@@ -469,23 +477,65 @@ data class TownTypography(
 fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
 
 /**
- * Tactile feedback wrapper governed by the user's haptics preference.
- * Quietly no-ops when disabled so callers can trigger feedback unconditionally.
+ * Tactile feedback wrapper governed by the user's haptics preference, rich haptics
+ * toggle, and OS power-save state. Quietly no-ops when suppressed so callers can
+ * trigger semantic choreography unconditionally.
  */
 @Stable
 class TownHaptics(
     private val enabled: Boolean,
     private val platform: HapticFeedback,
+    private val richEnabled: Boolean = true,
+    private val isPowerSaveMode: Boolean = false,
+    private val driver: AndroidHapticDriver? = null,
+    private val view: View? = null,
 ) {
-    fun tick() {
-        if (!enabled) return
-        platform.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    fun perform(
+        event: TownHapticEvent,
+        richEnabledOverride: Boolean? = null,
+        appEnabledOverride: Boolean? = null,
+    ) {
+        val effectiveEnabled = appEnabledOverride ?: enabled
+        if (!effectiveEnabled) return
+        val effectiveRich = richEnabledOverride ?: richEnabled
+        val hw = driver
+        if (hw != null) {
+            hw.perform(
+                event = event,
+                appEnabled = effectiveEnabled,
+                richEnabled = effectiveRich,
+                isPowerSaveMode = isPowerSaveMode,
+                view = view,
+                composeHaptics = platform,
+            )
+            return
+        }
+        if (isPowerSaveMode && event != TownHapticEvent.DESTRUCTIVE_WARNING) return
+        val fallbackType = when (event) {
+            TownHapticEvent.TICK,
+            TownHapticEvent.STREAM_START,
+            TownHapticEvent.STREAM_COMPLETE,
+            TownHapticEvent.PTT_RELEASE,
+            -> HapticFeedbackType.TextHandleMove
+            else -> HapticFeedbackType.LongPress
+        }
+        platform.performHapticFeedback(fallbackType)
     }
 
-    fun confirm() {
-        if (!enabled) return
-        platform.performHapticFeedback(HapticFeedbackType.LongPress)
-    }
+    fun tick() = perform(TownHapticEvent.TICK)
+    fun confirm() = perform(TownHapticEvent.CONFIRM)
+    fun approve() = perform(TownHapticEvent.APPROVE)
+    fun reject() = perform(TownHapticEvent.REJECT)
+    fun destructiveWarning() = perform(TownHapticEvent.DESTRUCTIVE_WARNING)
+    fun streamStart() = perform(TownHapticEvent.STREAM_START)
+    fun streamComplete() = perform(TownHapticEvent.STREAM_COMPLETE)
+    fun pullSnap() = perform(TownHapticEvent.PULL_SNAP)
+    fun swipeLatch() = perform(TownHapticEvent.SWIPE_LATCH)
+    fun pttPress() = perform(TownHapticEvent.PTT_PRESS)
+    fun pttLock() = perform(TownHapticEvent.PTT_LOCK)
+    fun pttRelease() = perform(TownHapticEvent.PTT_RELEASE)
+    fun qrSuccess() = perform(TownHapticEvent.QR_SUCCESS)
+    fun errorBump() = perform(TownHapticEvent.ERROR_BUMP)
 }
 
 val LocalTownColors = staticCompositionLocalOf { TownLightColors }
@@ -495,6 +545,9 @@ val LocalTownTypography = staticCompositionLocalOf { TownTypography() }
 val LocalTownSpacing = staticCompositionLocalOf { TownSpacing() }
 val LocalTownHaptics = staticCompositionLocalOf<TownHaptics?> { null }
 val LocalTownAdaptive = staticCompositionLocalOf { TownAdaptiveLayout.CompactDefault }
+val LocalTownPowerState = staticCompositionLocalOf { DevicePowerState() }
+val LocalTownUxPrefs = staticCompositionLocalOf { UxPreferencesState() }
+val LocalTownUxPrefsStore = staticCompositionLocalOf<UxPreferencesStore?> { null }
 
 object TownTheme {
     val colors: TownColors
@@ -531,6 +584,16 @@ object TownTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalTownAdaptive.current
+
+    val powerState: DevicePowerState
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownPowerState.current
+
+    val uxPrefs: UxPreferencesState
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownUxPrefs.current
 }
 
 @Composable
@@ -538,6 +601,9 @@ fun TownTheme(
     darkTheme: Boolean,
     hapticsEnabled: Boolean = true,
     adaptive: TownAdaptiveLayout = TownAdaptiveLayout.CompactDefault,
+    powerState: DevicePowerState = DevicePowerState(),
+    uxPrefs: UxPreferencesState = UxPreferencesState(),
+    uxPrefsStore: UxPreferencesStore? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = if (darkTheme) TownDarkColors else TownLightColors
@@ -545,9 +611,30 @@ fun TownTheme(
     val shapes = TownShapes()
     val typography = TownTypography()
     val spacing = TownSpacing()
+    val context = LocalContext.current
+    val view = LocalView.current
     val platformHaptics = LocalHapticFeedback.current
-    val haptics = remember(hapticsEnabled, platformHaptics) {
-        TownHaptics(enabled = hapticsEnabled, platform = platformHaptics)
+    val hapticDriver = remember(context) { AndroidHapticDriver(context) }
+    val effectivePowerState = remember(powerState, uxPrefs.powerSaveMotionGuard) {
+        powerState.copy(motionGuardEnabled = uxPrefs.powerSaveMotionGuard)
+    }
+    val suppressNonCriticalHaptics = !effectivePowerState.allowRichHaptics
+    val haptics = remember(
+        hapticsEnabled,
+        uxPrefs.richHapticsEnabled,
+        suppressNonCriticalHaptics,
+        platformHaptics,
+        hapticDriver,
+        view,
+    ) {
+        TownHaptics(
+            enabled = hapticsEnabled,
+            platform = platformHaptics,
+            richEnabled = uxPrefs.richHapticsEnabled,
+            isPowerSaveMode = suppressNonCriticalHaptics,
+            driver = hapticDriver,
+            view = view,
+        )
     }
 
     // Override Material 3 defaults strictly to neutral Town ink-on-paper;
@@ -641,6 +728,9 @@ fun TownTheme(
         LocalTownSpacing provides spacing,
         LocalTownHaptics provides haptics,
         LocalTownAdaptive provides adaptive,
+        LocalTownPowerState provides effectivePowerState,
+        LocalTownUxPrefs provides uxPrefs,
+        LocalTownUxPrefsStore provides uxPrefsStore,
         LocalRippleConfiguration provides quietRipple,
     ) {
         MaterialTheme(

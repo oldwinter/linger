@@ -556,4 +556,16 @@
     <string name="companion_status_counters_value">%1$d 次升级 &#183; %2$d 次降级</string>
     <string name="companion_status_unavailable_notice">该主机未开启 Companion 云端状态接口，下方仍展示当前实时路由诊断。</string>
     <string name="companion_status_disconnected_notice">连接到桌面主机后即可加载实时 Companion 同步与权益状态。</string>
+
+    <!-- Phase 1: Tactile choreography, power-save motion guard, and swipe-to-reply -->
+    <string name="ux_pref_rich_haptics_label">精细触感反馈</string>
+    <string name="ux_pref_rich_haptics_subtitle">为审批、流式回复和手势提供分层触感提示；关闭后仅保留轻触反馈。</string>
+    <string name="ux_pref_power_save_motion_label">省电模式动效保护</string>
+    <string name="ux_pref_power_save_motion_subtitle">开启系统省电模式时自动暂停循环动效与非关键触感。</string>
+    <string name="ux_pref_swipe_to_reply_label">右滑回复消息</string>
+    <string name="ux_pref_swipe_to_reply_subtitle">在聊天消息上向右滑动以快速发起或进入回复。</string>
+    <string name="companion_quicktalk_hold_to_talk_hint">按住说话松开发送，或轻点开启免提录音。</string>
+    <string name="companion_quicktalk_slide_up_lock">上滑锁定 &#183; 松开发送</string>
+    <string name="companion_quicktalk_locked_recording">已锁定免提录音</string>
+    <string name="chat_swipe_reply_a11y">回复</string>
 </resources>
