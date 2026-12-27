@@ -24,26 +24,36 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+type stubRoomMembership struct {
+	epochID  string
+	joinedAt time.Time
+}
+
 type stubAgentEventStreamReader struct {
 	mu                 sync.Mutex
-	authorized         map[string]bool // key: tenantID|actorID|roomID
+	memberships        map[string]stubRoomMembership // key: tenantID|actorID|roomID
+	nextEpoch          int64
 	parentRooms        map[string]string
 	watermarks         map[string]int64
 	roomEvents         map[string][]collaboration.AgentStreamRoomEvent
 	decisionOwnerScope map[string]collaboration.AgentRoomEventScope // key: eventID
 	lastScope          collaboration.AgentRoomEventScope
 	readCalls          int64
-	onRead             func(roomID string, afterSeq, throughSeq int64, callNum int64) error
-	onBatchWatermarks  func(callNum int64)
+	baselineCalls      int64
 	batchWMCalls       int64
+	onRead             func(roomID string, afterSeq, throughSeq int64, callNum int64) error
+	onReadDone         func(roomID string, afterSeq, throughSeq int64, callNum int64)
+	onBaselines        func(roomIDs []string, callNum int64) error
+	onBatchWatermarks  func(callNum int64)
 }
 
 func newStubAgentEventStreamReader() *stubAgentEventStreamReader {
 	return &stubAgentEventStreamReader{
-		authorized:         make(map[string]bool),
+		memberships:        make(map[string]stubRoomMembership),
 		parentRooms:        make(map[string]string),
 		watermarks:         make(map[string]int64),
 		roomEvents:         make(map[string][]collaboration.AgentStreamRoomEvent),
@@ -54,13 +64,36 @@ func newStubAgentEventStreamReader() *stubAgentEventStreamReader {
 func (s *stubAgentEventStreamReader) allow(tenantID, actorID, roomID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.authorized[tenantID+"|"+actorID+"|"+roomID] = true
+	s.nextEpoch++
+	var joinedAt time.Time
+	if events := s.roomEvents[roomID]; len(events) > 0 {
+		joinedAt = time.Now().UTC()
+		for _, ev := range events {
+			if !ev.OccurredAt.Before(joinedAt) {
+				joinedAt = ev.OccurredAt.Add(time.Nanosecond)
+			}
+		}
+	}
+	s.memberships[tenantID+"|"+actorID+"|"+roomID] = stubRoomMembership{
+		epochID:  fmt.Sprintf("epoch_%d", s.nextEpoch),
+		joinedAt: joinedAt,
+	}
+}
+
+func (s *stubAgentEventStreamReader) allowAt(tenantID, actorID, roomID string, joinedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextEpoch++
+	s.memberships[tenantID+"|"+actorID+"|"+roomID] = stubRoomMembership{
+		epochID:  fmt.Sprintf("epoch_%d", s.nextEpoch),
+		joinedAt: joinedAt.UTC(),
+	}
 }
 
 func (s *stubAgentEventStreamReader) revoke(tenantID, actorID, roomID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.authorized, tenantID+"|"+actorID+"|"+roomID)
+	delete(s.memberships, tenantID+"|"+actorID+"|"+roomID)
 }
 
 func (s *stubAgentEventStreamReader) setParent(roomID, parentRoomID string) {
@@ -73,6 +106,51 @@ func (s *stubAgentEventStreamReader) totalReadCalls() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readCalls
+}
+
+func (s *stubAgentEventStreamReader) totalBaselineCalls() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.baselineCalls
+}
+
+func (s *stubAgentEventStreamReader) totalBatchWMCalls() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.batchWMCalls
+}
+
+func (s *stubAgentEventStreamReader) resolveMembershipLocked(tenantID, actorID, roomID string) (stubRoomMembership, bool, bool) {
+	if parentID := s.parentRooms[roomID]; parentID != "" {
+		m, ok := s.memberships[tenantID+"|"+actorID+"|"+parentID]
+		return m, ok, false
+	}
+	m, ok := s.memberships[tenantID+"|"+actorID+"|"+roomID]
+	return m, ok, true
+}
+
+func (s *stubAgentEventStreamReader) membershipFloorLocked(tenantID, actorID, roomID string, m stubRoomMembership, isDirect bool) int64 {
+	if isDirect {
+		var joinSeq int64
+		for _, ev := range s.roomEvents[roomID] {
+			if ev.TenantID == tenantID && ev.EventType == "room.member.added" && ev.ResourceID == actorID && ev.RoomSeq > joinSeq {
+				joinSeq = ev.RoomSeq
+			}
+		}
+		if joinSeq > 0 {
+			return joinSeq - 1
+		}
+	}
+	if m.joinedAt.IsZero() {
+		return 0
+	}
+	var floor int64
+	for _, ev := range s.roomEvents[roomID] {
+		if ev.TenantID == tenantID && !ev.OccurredAt.IsZero() && ev.OccurredAt.Before(m.joinedAt) && ev.RoomSeq > floor {
+			floor = ev.RoomSeq
+		}
+	}
+	return floor
 }
 
 func (s *stubAgentEventStreamReader) appendEvent(ev collaboration.AgentStreamRoomEvent) {
@@ -100,16 +178,36 @@ func (s *stubAgentEventStreamReader) appendScopedDecisionEvent(
 func (s *stubAgentEventStreamReader) IsAgentAuthorizedEventRoom(_ context.Context, tenantID, agentActorID, roomID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.authorized[tenantID+"|"+agentActorID+"|"+roomID], nil
+	_, ok, _ := s.resolveMembershipLocked(tenantID, agentActorID, roomID)
+	return ok, nil
 }
 
-func (s *stubAgentEventStreamReader) AgentRoomEventWatermark(_ context.Context, tenantID, agentActorID, roomID string) (int64, error) {
+func (s *stubAgentEventStreamReader) AgentRoomEventBaselines(_ context.Context, tenantID, agentActorID string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error) {
+	s.mu.Lock()
+	s.baselineCalls++
+	callNum := s.baselineCalls
+	hook := s.onBaselines
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(append([]string(nil), roomIDs...), callNum); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.authorized[tenantID+"|"+agentActorID+"|"+roomID] {
-		return 0, nil
+	out := make(map[string]collaboration.AgentRoomEventBaseline, len(roomIDs))
+	for _, roomID := range roomIDs {
+		m, ok, isDirect := s.resolveMembershipLocked(tenantID, agentActorID, roomID)
+		if !ok {
+			continue
+		}
+		out[roomID] = collaboration.AgentRoomEventBaseline{
+			Watermark:          s.watermarks[roomID],
+			MembershipFloorSeq: s.membershipFloorLocked(tenantID, agentActorID, roomID, m, isDirect),
+			MembershipEpochID:  m.epochID,
+		}
 	}
-	return s.watermarks[roomID], nil
+	return out, nil
 }
 
 func (s *stubAgentEventStreamReader) AgentAuthorizedRoomEventWatermarks(_ context.Context, tenantID, agentActorID string) (map[string]collaboration.AgentRoomEventBaseline, error) {
@@ -119,21 +217,26 @@ func (s *stubAgentEventStreamReader) AgentAuthorizedRoomEventWatermarks(_ contex
 	hook := s.onBatchWatermarks
 	prefix := tenantID + "|" + agentActorID + "|"
 	out := make(map[string]collaboration.AgentRoomEventBaseline)
-	for key, ok := range s.authorized {
-		if !ok || !strings.HasPrefix(key, prefix) {
+	for key, m := range s.memberships {
+		if !strings.HasPrefix(key, prefix) {
 			continue
 		}
 		roomID := strings.TrimPrefix(key, prefix)
-		var joinSeq int64
-		for _, ev := range s.roomEvents[roomID] {
-			if ev.TenantID == tenantID && ev.EventType == "room.member.added" && ev.ResourceID == agentActorID && ev.RoomSeq > joinSeq {
-				joinSeq = ev.RoomSeq
-			}
-		}
 		out[roomID] = collaboration.AgentRoomEventBaseline{
-			Watermark:     s.watermarks[roomID],
-			MemberJoinSeq: joinSeq,
-			ParentRoomID:  s.parentRooms[roomID],
+			Watermark:          s.watermarks[roomID],
+			MembershipFloorSeq: s.membershipFloorLocked(tenantID, agentActorID, roomID, m, true),
+			MembershipEpochID:  m.epochID,
+		}
+	}
+	for childID, parentID := range s.parentRooms {
+		m, ok := s.memberships[prefix+parentID]
+		if !ok {
+			continue
+		}
+		out[childID] = collaboration.AgentRoomEventBaseline{
+			Watermark:          s.watermarks[childID],
+			MembershipFloorSeq: s.membershipFloorLocked(tenantID, agentActorID, childID, m, false),
+			MembershipEpochID:  m.epochID,
 		}
 	}
 	s.mu.Unlock()
@@ -154,7 +257,11 @@ func (s *stubAgentEventStreamReader) ReadAgentRoomEventsThrough(
 	s.readCalls++
 	callNum := s.readCalls
 	hook := s.onRead
+	doneHook := s.onReadDone
 	s.mu.Unlock()
+	if doneHook != nil {
+		defer doneHook(roomID, afterSeq, throughSeq, callNum)
+	}
 	if hook != nil {
 		if err := hook(roomID, afterSeq, throughSeq, callNum); err != nil {
 			return nil, err
@@ -163,12 +270,14 @@ func (s *stubAgentEventStreamReader) ReadAgentRoomEventsThrough(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastScope = scope
-	if !s.authorized[scope.TenantID+"|"+scope.AgentActorID+"|"+roomID] {
+	m, ok, isDirect := s.resolveMembershipLocked(scope.TenantID, scope.AgentActorID, roomID)
+	if !ok {
 		return nil, nil
 	}
+	floor := s.membershipFloorLocked(scope.TenantID, scope.AgentActorID, roomID, m, isDirect)
 	var out []collaboration.AgentStreamRoomEvent
 	for _, ev := range s.roomEvents[roomID] {
-		if ev.TenantID != scope.TenantID || ev.RoomSeq <= afterSeq || ev.RoomSeq > throughSeq {
+		if ev.TenantID != scope.TenantID || ev.RoomSeq <= afterSeq || ev.RoomSeq > throughSeq || ev.RoomSeq <= floor {
 			continue
 		}
 		if owner, scoped := s.decisionOwnerScope[ev.EventID]; scoped {
@@ -1197,7 +1306,7 @@ func (s *slowBatchAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx context
 	return roomID == "room_1", nil
 }
 
-func (s *slowBatchAgentEventStreamReader) AgentRoomEventWatermark(ctx context.Context, _, _, _ string) (int64, error) {
+func (s *slowBatchAgentEventStreamReader) AgentRoomEventBaselines(ctx context.Context, _, _ string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error) {
 	call := s.watermarkCalls.Add(1)
 	if call > 1 && s.watermarkDelay > 0 {
 		if _, ok := ctx.Deadline(); ok {
@@ -1211,20 +1320,20 @@ func (s *slowBatchAgentEventStreamReader) AgentRoomEventWatermark(ctx context.Co
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				s.sawDeadlineExpired.Store(true)
 			}
-			return 0, ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
-	return 0, nil
+	out := make(map[string]collaboration.AgentRoomEventBaseline, len(roomIDs))
+	for _, roomID := range roomIDs {
+		if roomID == "room_1" {
+			out[roomID] = collaboration.AgentRoomEventBaseline{Watermark: 0}
+		}
+	}
+	return out, nil
 }
 
 func (s *slowBatchAgentEventStreamReader) AgentAuthorizedRoomEventWatermarks(ctx context.Context, _, _ string) (map[string]collaboration.AgentRoomEventBaseline, error) {
-	wm, err := s.AgentRoomEventWatermark(ctx, "", "", "room_1")
-	if err != nil {
-		return nil, err
-	}
-	return map[string]collaboration.AgentRoomEventBaseline{
-		"room_1": {Watermark: wm},
-	}, nil
+	return s.AgentRoomEventBaselines(ctx, "", "", []string{"room_1"})
 }
 
 func (s *slowBatchAgentEventStreamReader) ReadAgentRoomEventsThrough(
@@ -1457,8 +1566,11 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		for scanner.Scan() {
 		}
-		if err := scanner.Err(); err != nil {
-			t.Fatalf("expected clean NDJSON EOF on deadline expiry, got err=%v", err)
+		// Because the context-ignoring store held the goroutine 30ms past the
+		// 50ms hard deadline, Close() refuses to extend the expired socket
+		// deadline; either clean EOF or io.ErrUnexpectedEOF is valid here.
+		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("unexpected scanner error after overrun store: %v", err)
 		}
 		elapsed := time.Since(startedAt)
 		calls := reader.readCalls.Load()
@@ -1541,9 +1653,11 @@ func TestStreamAgentEventsUnscopedOutOfOrderWakeupsNoDropNoReplay(t *testing.T) 
 	srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
 	defer srv.Close()
 
-	// Unscoped stream (no room_id); max_events=2 expects both seq=12 and seq=11.
+	// Unscoped stream (no room_id); max_events=3 expects seq=11, seq=12, then
+	// live seq=13 AFTER late wake 11, duplicate wake 12, and stale room_pin(10)
+	// are processed on the still-open stream.
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
-		srv.URL+"/api/agent/v1/events/stream?max_events=2&timeout_seconds=5&heartbeat_seconds=30", nil)
+		srv.URL+"/api/agent/v1/events/stream?max_events=3&timeout_seconds=5&heartbeat_seconds=30", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1579,15 +1693,23 @@ func TestStreamAgentEventsUnscopedOutOfOrderWakeupsNoDropNoReplay(t *testing.T) 
 		t.Fatalf("got [%+v, %+v], want msg_11 seq=1 then msg_12 seq=2 (no replay of <=10)", first, second)
 	}
 
-	// Late wake 11, duplicate wake 12, and stale room_pin invalidate.room(10)
-	// must never emit duplicates after max_events=2 closed the stream.
+	// While the stream is STILL open (emitted=2 < max_events=3), send late wake
+	// 11, duplicate wake 12, and stale room_pin invalidate.room(10), followed by
+	// live seq=13; the third emitted item must be msg_13 (zero duplicates).
+	reader.appendEvent(makeMessageRoomEvent("room_1", 13))
 	broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_11", Sequence: 11, TenantID: "tenant_1"})
 	broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_12", Sequence: 12, TenantID: "tenant_1"})
 	broker.Publish(realtime.Event{Topic: realtime.TenantTopic("tenant_1"), Kind: realtime.InvalidationKindPrefix + realtime.InvalidateRoom, ResourceID: "room_1", Sequence: 10})
+	broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_13", Sequence: 13, TenantID: "tenant_1"})
 
-	// max_events=2 must close the stream cleanly with no extra lines.
+	third := readNextNDJSONItem(t, scanner, 2*time.Second)
+	if third.ResourceID != "msg_13" || third.Seq != 3 {
+		t.Fatalf("third=%+v, want msg_13 seq=3 (late/duplicate/stale wakes must emit zero duplicates)", third)
+	}
+
+	// max_events=3 must close the stream cleanly with no extra lines.
 	if scanner.Scan() {
-		t.Fatalf("unexpected extra NDJSON line after max_events=2: %q", scanner.Text())
+		t.Fatalf("unexpected extra NDJSON line after max_events=3: %q", scanner.Text())
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("scanner error: %v", err)
@@ -1893,7 +2015,7 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 
 	t.Run("in-order deliveries allocate zero deliveredAbove entries", func(t *testing.T) {
 		t.Parallel()
-		st := newAgentRoomCursor(10)
+		st := newAgentRoomCursor(10, "")
 		for seq := int64(11); seq <= 500; seq++ {
 			if st.hasDelivered(seq) {
 				t.Fatalf("seq %d unexpectedly marked delivered", seq)
@@ -1910,7 +2032,7 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 
 	t.Run("out-of-order 14 then 12 keeps 11 open and 100 rolled-back odd gaps never collapse in-window seq", func(t *testing.T) {
 		t.Parallel()
-		st := newAgentRoomCursor(10)
+		st := newAgentRoomCursor(10, "")
 		st.markDelivered(14, t0)
 		st.markDelivered(12, t0)
 		if st.hasDelivered(11) || st.hasDelivered(13) {
@@ -1936,7 +2058,7 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 
 	t.Run("deliveredAbove size is strictly bounded by maxGapSpan", func(t *testing.T) {
 		t.Parallel()
-		st := newAgentRoomCursor(0)
+		st := newAgentRoomCursor(0, "")
 		for i := int64(1); i <= 5000; i++ {
 			seq := i * 2 // every odd sequence rolled back
 			st.markDelivered(seq, t0)
@@ -1949,7 +2071,7 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 
 	t.Run("stale gap retires after maxGapSpan", func(t *testing.T) {
 		t.Parallel()
-		st := newAgentRoomCursor(10)
+		st := newAgentRoomCursor(10, "")
 		endSeq := int64(10 + agentEventStreamMaxGapSpan + 2)
 		for seq := int64(12); seq <= endSeq; seq++ {
 			st.markDelivered(seq, t0)
@@ -1960,42 +2082,75 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 		}
 	})
 
-	t.Run("idle gap and all-missing gap retire after TTL while preserving fresh newer gaps", func(t *testing.T) {
+	t.Run("per-gap TTL expires old all-missing gap without expiring fresh newer gap", func(t *testing.T) {
 		t.Parallel()
 
-		st := newAgentRoomCursor(10)
+		// Gap 11 observed at t0 (delivered 12), gap 13 observed at t0+20s (delivered 14).
+		st := newAgentRoomCursor(10, "")
 		st.markDelivered(12, t0)
 		st.markDelivered(14, t0.Add(20*time.Second))
 		st.compact(t0.Add(agentEventStreamGapTTL - time.Second))
 		if st.hasDelivered(11) {
 			t.Fatalf("gap 11 retired before TTL: %+v", st)
 		}
-		// At t0+31s, gap 11 expires (retiring through 12), while gap 13 (observed at t0+20s) stays open!
 		st.compact(t0.Add(agentEventStreamGapTTL + time.Second))
 		if st.contiguous != 12 || st.hasDelivered(13) || !st.hasDelivered(14) {
 			t.Fatalf("expected gap 11 retired and fresh gap 13 preserved, got %+v", st)
 		}
-		// At t0+51s, gap 13 also retires.
 		st.compact(t0.Add(20*time.Second + agentEventStreamGapTTL + time.Second))
-		if st.contiguous != 14 || len(st.deliveredAbove) != 0 {
+		if st.contiguous != 14 || len(st.deliveredAbove) != 0 || len(st.gapWindows) != 0 {
 			t.Fatalf("gap 13 did not retire after its TTL: %+v", st)
 		}
 
+		// Old all-missing gap [11..12] at t0 + fresh gap [13] at t0+28s (with 14 delivered):
+		// At t0+30s, ONLY [11..12] may expire; fresh gap 13 (2s old) MUST remain open!
+		stMixed := newAgentRoomCursor(10, "")
+		stMixed.recordTargetSeen(12, t0)
+		stMixed.markDelivered(14, t0.Add(28*time.Second))
+		stMixed.compact(t0.Add(agentEventStreamGapTTL))
+		if stMixed.contiguous != 12 || stMixed.hasDelivered(13) || !stMixed.hasDelivered(14) {
+			t.Fatalf("old all-missing gap [11..12] must not prematurely expire fresh gap 13: %+v", stMixed)
+		}
+		stMixed.markDelivered(13, t0.Add(31*time.Second))
+		if stMixed.contiguous != 14 || len(stMixed.deliveredAbove) != 0 || len(stMixed.gapWindows) != 0 {
+			t.Fatalf("filling preserved gap 13 should drain contiguous to 14: %+v", stMixed)
+		}
+
 		// All-missing rolled-back range (11 and 12 never existed).
-		stEmpty := newAgentRoomCursor(10)
+		stEmpty := newAgentRoomCursor(10, "")
 		stEmpty.recordTargetSeen(12, t0)
 		if stEmpty.contiguous != 10 || stEmpty.highestSeen != 12 {
 			t.Fatalf("unexpected empty gap state: %+v", stEmpty)
 		}
 		stEmpty.compact(t0.Add(agentEventStreamGapTTL + time.Second))
-		if stEmpty.contiguous != 12 || stEmpty.highestSeen != 12 {
+		if stEmpty.contiguous != 12 || stEmpty.highestSeen != 12 || len(stEmpty.gapWindows) != 0 {
 			t.Fatalf("all-missing gap did not retire after TTL: %+v", stEmpty)
+		}
+	})
+
+	t.Run("revoked roomStates cap bounds memory strictly", func(t *testing.T) {
+		t.Parallel()
+		states := make(map[string]*agentRoomCursor)
+		for i := 0; i < agentEventStreamMaxRevokedRooms+50; i++ {
+			id := fmt.Sprintf("room_rev_%04d", i)
+			states[id] = newAgentRoomCursor(int64(i+1), "epoch_1")
+			markRoomRevoked(states, id, t0.Add(time.Duration(i)*time.Second))
+		}
+		if len(states) > agentEventStreamMaxRevokedRooms {
+			t.Fatalf("revoked roomStates grew to %d, want <= %d", len(states), agentEventStreamMaxRevokedRooms)
+		}
+		if _, exists := states["room_rev_0000"]; exists {
+			t.Fatalf("oldest revoked entry room_rev_0000 was not evicted")
+		}
+		lastID := fmt.Sprintf("room_rev_%04d", agentEventStreamMaxRevokedRooms+49)
+		if _, exists := states[lastID]; !exists {
+			t.Fatalf("newest revoked entry %s should be retained", lastID)
 		}
 	})
 
 	t.Run("math.MaxInt64 cursor boundary does not overflow", func(t *testing.T) {
 		t.Parallel()
-		st := newAgentRoomCursor(math.MaxInt64 - 2)
+		st := newAgentRoomCursor(math.MaxInt64-2, "")
 		st.markDelivered(math.MaxInt64, t0)
 		if st.contiguous != math.MaxInt64-2 || !st.hasDelivered(math.MaxInt64) || st.hasDelivered(math.MaxInt64-1) {
 			t.Fatalf("unexpected MaxInt64 gap state: %+v", st)
@@ -2005,11 +2160,12 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 			t.Fatalf("unexpected backfill ranges at MaxInt64: %+v", ranges)
 		}
 		st.markDelivered(math.MaxInt64-1, t0)
-		if st.contiguous != math.MaxInt64 || len(st.deliveredAbove) != 0 {
+		if st.contiguous != math.MaxInt64 || len(st.deliveredAbove) != 0 || len(st.gapWindows) != 0 {
 			t.Fatalf("expected contiguous=MaxInt64 with empty deliveredAbove, got %+v", st)
 		}
 		// Further calls at MaxInt64 must be no-ops without wrapping negative.
 		st.markDelivered(math.MaxInt64, t0)
+		st.recordTargetSeen(math.MaxInt64, t0)
 		st.compact(t0.Add(time.Minute))
 		if st.contiguous != math.MaxInt64 {
 			t.Fatalf("contiguous wrapped or moved from MaxInt64: %d", st.contiguous)
@@ -2054,16 +2210,22 @@ func (s *slowInitialAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx conte
 	return roomID == "room_1", nil
 }
 
-func (s *slowInitialAgentEventStreamReader) AgentRoomEventWatermark(ctx context.Context, _, _, _ string) (int64, error) {
+func (s *slowInitialAgentEventStreamReader) AgentRoomEventBaselines(ctx context.Context, _, _ string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error) {
 	s.watermarkCalls.Add(1)
 	if _, ok := ctx.Deadline(); ok {
 		s.sawWatermarkDeadline.Store(true)
 	}
-	if s.watermarkDelay > 0 {
-		if s.watermarkIgnoreCtx {
-			time.Sleep(s.watermarkDelay)
+	delay := s.watermarkDelay
+	ignoreCtx := s.watermarkIgnoreCtx
+	if delay == 0 && s.authDelay > 0 {
+		delay = s.authDelay
+		ignoreCtx = s.authIgnoreCtx
+	}
+	if delay > 0 {
+		if ignoreCtx {
+			time.Sleep(delay)
 		} else {
-			timer := time.NewTimer(s.watermarkDelay)
+			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -2071,21 +2233,21 @@ func (s *slowInitialAgentEventStreamReader) AgentRoomEventWatermark(ctx context.
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					s.sawWatermarkDeadlineExpired.Store(true)
 				}
-				return 0, ctx.Err()
+				return nil, ctx.Err()
 			}
 		}
 	}
-	return 0, nil
+	out := make(map[string]collaboration.AgentRoomEventBaseline, len(roomIDs))
+	for _, roomID := range roomIDs {
+		if roomID == "room_1" {
+			out[roomID] = collaboration.AgentRoomEventBaseline{Watermark: 0}
+		}
+	}
+	return out, nil
 }
 
 func (s *slowInitialAgentEventStreamReader) AgentAuthorizedRoomEventWatermarks(ctx context.Context, _, _ string) (map[string]collaboration.AgentRoomEventBaseline, error) {
-	wm, err := s.AgentRoomEventWatermark(ctx, "", "", "room_1")
-	if err != nil {
-		return nil, err
-	}
-	return map[string]collaboration.AgentRoomEventBaseline{
-		"room_1": {Watermark: wm},
-	}, nil
+	return s.AgentRoomEventBaselines(ctx, "", "", []string{"room_1"})
 }
 
 func (s *slowInitialAgentEventStreamReader) ReadAgentRoomEventsThrough(
@@ -2163,53 +2325,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 		}
 	})
 
-	t.Run("slow initial authorization aborts at stream deadline fail-closed", func(t *testing.T) {
-		t.Parallel()
-
-		reader := &slowInitialAgentEventStreamReader{
-			authDelay: 250 * time.Millisecond,
-		}
-		a := &App{
-			broker:                          realtime.NewBroker(16),
-			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
-			agentAuth:                       testAgentEventAuthorizer(),
-		}
-		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
-		defer srv.Close()
-
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
-			srv.URL+"/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
-
-		startedAt := time.Now()
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		elapsed := time.Since(startedAt)
-
-		if resp.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("status=%d, want 503", resp.StatusCode)
-		}
-		if !reader.sawAuthDeadline.Load() || !reader.sawAuthDeadlineExpired.Load() {
-			t.Fatalf("initial auth did not observe streamCtx deadline (sawDeadline=%v sawExpired=%v)",
-				reader.sawAuthDeadline.Load(), reader.sawAuthDeadlineExpired.Load())
-		}
-		if reader.watermarkCalls.Load() != 0 {
-			t.Fatalf("watermark called %d times after timed-out auth, want 0", reader.watermarkCalls.Load())
-		}
-		if elapsed > 200*time.Millisecond {
-			t.Fatalf("initial auth overran 50ms stream deadline: elapsed=%s", elapsed)
-		}
-	})
-
-	t.Run("slow initial watermark aborts at stream deadline fail-closed", func(t *testing.T) {
+	t.Run("slow initial scoped baseline aborts at stream deadline fail-closed", func(t *testing.T) {
 		t.Parallel()
 
 		reader := &slowInitialAgentEventStreamReader{
@@ -2244,19 +2360,22 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 			t.Fatalf("status=%d, want 503", resp.StatusCode)
 		}
 		if !reader.sawWatermarkDeadline.Load() || !reader.sawWatermarkDeadlineExpired.Load() {
-			t.Fatalf("initial watermark did not observe streamCtx deadline (sawDeadline=%v sawExpired=%v)",
+			t.Fatalf("initial scoped baseline did not observe streamCtx deadline (sawDeadline=%v sawExpired=%v)",
 				reader.sawWatermarkDeadline.Load(), reader.sawWatermarkDeadlineExpired.Load())
 		}
+		if reader.watermarkCalls.Load() != 1 {
+			t.Fatalf("scoped open must use 1 single baseline query, got %d", reader.watermarkCalls.Load())
+		}
 		if elapsed > 200*time.Millisecond {
-			t.Fatalf("initial watermark overran 50ms stream deadline: elapsed=%s", elapsed)
+			t.Fatalf("initial scoped baseline overran 50ms stream deadline: elapsed=%s", elapsed)
 		}
 	})
 
 	t.Run("watermark finishing inside pre-header cutoff returns 503 never empty 200", func(t *testing.T) {
 		t.Parallel()
 
-		// timeout=50ms => writeCutoff=10ms. Watermark finishes at 45ms (leaving 5ms <= 10ms)
-		// without returning an error; handler MUST return 503 instead of empty HTTP 200.
+		// timeout=50ms => writeCutoff=10ms, streamWorkDeadline=40ms. Watermark
+		// finishes at 45ms without error; handler MUST return 503, never empty 200.
 		reader := &slowInitialAgentEventStreamReader{
 			watermarkDelay:     45 * time.Millisecond,
 			watermarkIgnoreCtx: true,
@@ -2289,19 +2408,54 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 		}
 	})
 
-	t.Run("context-ignoring slow initial auth skips watermark once deadline expired", func(t *testing.T) {
+	t.Run("prepareWriteUntil rejection before headers returns 503 never empty 200", func(t *testing.T) {
+		t.Parallel()
+
+		reader := newStubAgentEventStreamReader()
+		reader.allow("tenant_1", "actor_agent_1", "room_1")
+		a := &App{
+			broker:                          realtime.NewBroker(16),
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 2 * time.Second,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		rw := newPropSSEResponseWriter()
+		rw.deadlineErr = errors.New("socket deadline failed before headers")
+		c, _ := gin.CreateTestContext(rw)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+		c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+		roomID := "room_1"
+		timeoutSec := 1
+		hbSec := 30
+		c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+			RoomId:           &roomID,
+			TimeoutSeconds:   &timeoutSec,
+			HeartbeatSeconds: &hbSec,
+		})
+
+		a.streamAgentEvents(c)
+		if rw.status != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, want 503 when prepareWriteUntil rejects before headers", rw.status)
+		}
+		if gotCT := rw.header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+			t.Fatalf("NDJSON streaming header must not be staged when returning 503: Content-Type=%q", gotCT)
+		}
+	})
+
+	t.Run("context-ignoring slow entry auth skips room baselines once deadline expired", func(t *testing.T) {
 		t.Parallel()
 
 		reader := &slowInitialAgentEventStreamReader{
-			authDelay:      70 * time.Millisecond,
-			authIgnoreCtx:  true,
 			watermarkDelay: 250 * time.Millisecond,
 		}
 		a := &App{
 			broker:                          realtime.NewBroker(16),
 			agentEventStreamReader:          reader,
 			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
-			agentAuth:                       testAgentEventAuthorizer(),
+			agentAuth: funcAgentAuthorizer(func(ctx context.Context, token, action string) (agentauth.Authorization, error) {
+				time.Sleep(60 * time.Millisecond)
+				return testAgentEventAuthorizer().Authorize(ctx, token, action)
+			}),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
 		defer srv.Close()
@@ -2326,7 +2480,7 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 			t.Fatalf("status=%d, want 503", resp.StatusCode)
 		}
 		if reader.watermarkCalls.Load() != 0 {
-			t.Fatalf("watermark called %d times after expired auth deadline, want 0", reader.watermarkCalls.Load())
+			t.Fatalf("baseline called %d times after expired auth deadline, want 0", reader.watermarkCalls.Load())
 		}
 		if elapsed > 200*time.Millisecond {
 			t.Fatalf("handler did not stop before slow watermark: elapsed=%s", elapsed)
@@ -2367,9 +2521,9 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 		for seq := int64(1); seq <= 10; seq++ {
 			reader.appendEvent(makeMessageRoomEventAt("room_1", seq, histTime))
 		}
-		reconcileDone := make(chan int64, 4)
-		reader.onBatchWatermarks = func(callNum int64) {
-			reconcileDone <- callNum
+		readDone := make(chan int64, 8)
+		reader.onReadDone = func(_ string, _, _ int64, callNum int64) {
+			readDone <- callNum
 		}
 
 		a := &App{
@@ -2396,12 +2550,6 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 
 		scanner := bufio.NewScanner(resp.Body)
 		_ = readNextNDJSONItem(t, scanner, 2*time.Second)
-		// Initial open watermark call completed.
-		select {
-		case <-reconcileDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for initial watermark call")
-		}
 
 		// seq=12 commits and wakes while seq=11 (started 5 minutes BEFORE open!) is uncommitted.
 		reader.appendEvent(makeMessageRoomEvent("room_1", 12))
@@ -2410,13 +2558,20 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 		if ev1.ResourceID != "msg_12" || ev1.Seq != 1 {
 			t.Fatalf("ev1=%+v, want msg_12 seq=1", ev1)
 		}
+		// Drain wake-12 read completion.
+		select {
+		case <-readDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for wake-12 read completion")
+		}
 
-		// Reconcile #1 fires while seq=11 is still uncommitted (synchronized via channel).
+		// Reconcile #1 fires while seq=11 is still uncommitted; wait until its
+		// ReadAgentRoomEventsThrough actually completes before appending seq=11.
 		broker.PublishAll()
 		select {
-		case <-reconcileDone:
+		case <-readDone:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for first reconcile")
+			t.Fatal("timed out waiting for reconcile #1 read completion")
 		}
 
 		// seq=11 (with pre-open transaction_timestamp OccurredAt!) commits, wake is lost, Reconcile #2 fires.
@@ -2653,7 +2808,7 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 		}
 	})
 
-	t.Run("transient page-2 DB error preserves batch-1 deliveries and recovers batch-2 on reconcile", func(t *testing.T) {
+	t.Run("transient page-2 DB error preserves batch-1 deliveries and recovers automatically without PublishAll", func(t *testing.T) {
 		t.Parallel()
 
 		broker := realtime.NewBroker(32)
@@ -2720,11 +2875,11 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 			t.Fatal("timed out waiting for transient batch-2 error")
 		}
 
-		// Reconcile recovers batch 2 (msg_105) without duplicating msg_1.
-		broker.PublishAll()
+		// Room stays completely quiet (NO PublishAll, NO extra wakes); internal
+		// retry timer recovers batch 2 (msg_105) automatically without duplicating msg_1.
 		ev2 := readNextNDJSONItem(t, scanner, 2*time.Second)
 		if ev2.ResourceID != "msg_105" || ev2.Seq != 2 {
-			t.Fatalf("ev2=%+v, want msg_105 seq=2 (must not duplicate msg_1 or discard batch 2)", ev2)
+			t.Fatalf("ev2=%+v, want msg_105 seq=2 (must auto-recover batch 2 without PublishAll)", ev2)
 		}
 		if scanner.Scan() {
 			t.Fatalf("unexpected extra NDJSON line: %q", scanner.Text())
@@ -2888,8 +3043,9 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 
 		broker := realtime.NewBroker(32)
 		reader := newStubAgentEventStreamReader()
-		reader.allow("tenant_1", "actor_agent_1", "room_parent")
-		reader.appendEvent(makeMessageRoomEvent("room_parent", 10))
+		baseTime := time.Now().UTC().Add(-time.Minute)
+		reader.allowAt("tenant_1", "actor_agent_1", "room_parent", baseTime)
+		reader.appendEvent(makeMessageRoomEventAt("room_parent", 10, baseTime.Add(time.Second)))
 
 		a := &App{
 			broker:                          broker,
@@ -2918,10 +3074,9 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 
 		// Create a brand-new child thread under room_parent after stream open;
 		// wake seq=2 arrives before seq=1, and both must be delivered once.
-		reader.allow("tenant_1", "actor_agent_1", "thread_child_1")
 		reader.setParent("thread_child_1", "room_parent")
-		reader.appendEvent(makeMessageRoomEvent("thread_child_1", 1))
-		reader.appendEvent(makeMessageRoomEvent("thread_child_1", 2))
+		reader.appendEvent(makeMessageRoomEventAt("thread_child_1", 1, time.Now().UTC()))
+		reader.appendEvent(makeMessageRoomEventAt("thread_child_1", 2, time.Now().UTC()))
 		broker.Publish(realtime.Event{Topic: "room:thread_child_1", Kind: "room.event", ResourceID: "ev_2", Sequence: 2, TenantID: "tenant_1"})
 
 		ev1 := readNextNDJSONItem(t, scanner, 2*time.Second)
@@ -2934,6 +3089,307 @@ func TestStreamAgentEventsWatermarksReconcilePinAndStreamingInvariants(t *testin
 		}
 		if err := scanner.Err(); err != nil {
 			t.Fatalf("scanner error: %v", err)
+		}
+	})
+
+	t.Run("missed-absence leave and rejoin never leaks absent message on unscoped or scoped stream via reconcile or wake", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name      string
+			scoped    bool
+			reconcile bool
+		}{
+			{name: "unscoped_reconcile", scoped: false, reconcile: true},
+			{name: "unscoped_normal_wake", scoped: false, reconcile: false},
+			{name: "scoped_reconcile", scoped: true, reconcile: true},
+			{name: "scoped_normal_wake", scoped: true, reconcile: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				broker := realtime.NewBroker(32)
+				reader := newStubAgentEventStreamReader()
+				reader.allow("tenant_1", "actor_agent_1", "room_1")
+				for seq := int64(1); seq <= 10; seq++ {
+					reader.appendEvent(makeMessageRoomEvent("room_1", seq))
+				}
+
+				a := &App{
+					broker:                          broker,
+					agentEventStreamReader:          reader,
+					agentEventStreamTimeoutOverride: 3 * time.Second,
+					agentAuth:                       testAgentEventAuthorizer(),
+				}
+				srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
+				defer srv.Close()
+
+				streamURL := srv.URL + "/api/agent/v1/events/stream?max_events=3&timeout_seconds=5&heartbeat_seconds=30"
+				if tc.scoped {
+					streamURL += "&room_id=room_1"
+				}
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, streamURL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+
+				scanner := bufio.NewScanner(resp.Body)
+				_ = readNextNDJSONItem(t, scanner, 2*time.Second)
+
+				// 1. Emit seq=11 while authorized.
+				reader.appendEvent(makeMessageRoomEvent("room_1", 11))
+				broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_11", Sequence: 11, TenantID: "tenant_1"})
+				ev1 := readNextNDJSONItem(t, scanner, 2*time.Second)
+				if ev1.ResourceID != "msg_11" || ev1.Seq != 1 {
+					t.Fatalf("ev1=%+v, want msg_11 seq=1", ev1)
+				}
+
+				// 2. Missed absence (NO wake published while absent, so local
+				// state never saw revoked=true): leave (12), absent private msg (13),
+				// rejoin (14), post-rejoin live msg (15).
+				reader.revoke("tenant_1", "actor_agent_1", "room_1")
+				reader.appendEvent(collaboration.AgentStreamRoomEvent{
+					EventID: "ev_removed_12", TenantID: "tenant_1", RoomID: "room_1", RoomSeq: 12,
+					EventType: "room.member.removed", ActorID: "actor_human_1", ResourceID: "actor_agent_1",
+					OccurredAt: time.Now().UTC(),
+				})
+				reader.appendEvent(makeMessageRoomEvent("room_1", 13))
+				reader.allow("tenant_1", "actor_agent_1", "room_1")
+				reader.appendEvent(makeMemberAddedRoomEvent("room_1", "actor_agent_1", 14))
+				reader.appendEvent(makeMessageRoomEvent("room_1", 15))
+
+				if tc.reconcile {
+					broker.PublishAll()
+				} else {
+					broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_15", Sequence: 15, TenantID: "tenant_1"})
+				}
+
+				ev2 := readNextNDJSONItem(t, scanner, 2*time.Second)
+				ev3 := readNextNDJSONItem(t, scanner, 2*time.Second)
+				if ev2.Type != agentEventTypeRoomUpdated || ev2.Status != "room.member.added" || ev2.Seq != 2 {
+					t.Fatalf("ev2=%+v, want room.member.added seq=2 (absent msg_13 must NEVER leak)", ev2)
+				}
+				if ev3.ResourceID != "msg_15" || ev3.Seq != 3 {
+					t.Fatalf("ev3=%+v, want msg_15 seq=3", ev3)
+				}
+				if scanner.Scan() {
+					t.Fatalf("unexpected extra NDJSON line: %q", scanner.Text())
+				}
+				if err := scanner.Err(); err != nil {
+					t.Fatalf("scanner error: %v", err)
+				}
+				if tc.scoped && reader.totalBatchWMCalls() != 0 {
+					t.Fatalf("scoped stream must never call AgentAuthorizedRoomEventWatermarks, got %d", reader.totalBatchWMCalls())
+				}
+			})
+		}
+	})
+
+	t.Run("child thread Case A post-open parent join delivers seq 2 on PublishAll reconcile without dropping", func(t *testing.T) {
+		t.Parallel()
+
+		broker := realtime.NewBroker(32)
+		reader := newStubAgentEventStreamReader()
+		t0 := time.Now().UTC().Add(-time.Minute)
+		// Pre-existing parent room (agent NOT yet a member at stream open) with old history.
+		reader.appendEvent(makeMessageRoomEventAt("room_parent_new", 1, t0))
+
+		a := &App{
+			broker:                          broker,
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 3 * time.Second,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+			srv.URL+"/api/agent/v1/events/stream?types=message.created&max_events=1&timeout_seconds=5&heartbeat_seconds=30", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		_ = readNextNDJSONItem(t, scanner, 2*time.Second)
+
+		// After stream open: agent joins room_parent_new at tJoin, then a brand-new
+		// child thread is created at tThread > tJoin with seq=1 room.created and seq=2 msg;
+		// wake 2 is dropped and only PublishAll reconcile arrives.
+		tJoin := time.Now().UTC()
+		reader.allowAt("tenant_1", "actor_agent_1", "room_parent_new", tJoin)
+		reader.appendEvent(makeMemberAddedRoomEvent("room_parent_new", "actor_agent_1", 2))
+		reader.setParent("thread_after_join", "room_parent_new")
+		tThread := tJoin.Add(10 * time.Millisecond)
+		reader.appendEvent(collaboration.AgentStreamRoomEvent{
+			EventID: "ev_tc_1", TenantID: "tenant_1", RoomID: "thread_after_join", RoomSeq: 1,
+			EventType: "room.created", ActorID: "actor_human_1", ResourceID: "thread_after_join",
+			OccurredAt: tThread,
+		})
+		reader.appendEvent(makeMessageRoomEventAt("thread_after_join", 2, tThread.Add(time.Millisecond)))
+		broker.PublishAll()
+
+		ev := readNextNDJSONItem(t, scanner, 2*time.Second)
+		if ev.RoomID != "thread_after_join" || ev.ResourceID != "msg_2" || ev.Seq != 1 {
+			t.Fatalf("got %+v, want thread_after_join msg_2 seq=1", ev)
+		}
+		if scanner.Scan() {
+			t.Fatalf("unexpected extra NDJSON line: %q", scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("scanner error: %v", err)
+		}
+	})
+
+	t.Run("child thread Case B absent-period thread never leaks private messages after parent rejoin", func(t *testing.T) {
+		t.Parallel()
+
+		broker := realtime.NewBroker(32)
+		reader := newStubAgentEventStreamReader()
+		t0 := time.Now().UTC().Add(-time.Minute)
+		// Agent IS an initial member of room_parent_rejoin at stream open.
+		reader.allowAt("tenant_1", "actor_agent_1", "room_parent_rejoin", t0)
+		reader.appendEvent(makeMessageRoomEventAt("room_parent_rejoin", 1, t0.Add(time.Second)))
+
+		a := &App{
+			broker:                          broker,
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 3 * time.Second,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+			srv.URL+"/api/agent/v1/events/stream?types=message.created&max_events=1&timeout_seconds=5&heartbeat_seconds=30", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		_ = readNextNDJSONItem(t, scanner, 2*time.Second)
+
+		// Agent leaves room_parent_rejoin; while absent, thread_absent is created
+		// with private absent msg seq=2; agent rejoins at tRejoin > tAbsent;
+		// post-rejoin live msg seq=3 is posted at tLive > tRejoin.
+		reader.revoke("tenant_1", "actor_agent_1", "room_parent_rejoin")
+		tAbsent := time.Now().UTC()
+		reader.setParent("thread_absent", "room_parent_rejoin")
+		reader.appendEvent(collaboration.AgentStreamRoomEvent{
+			EventID: "ev_ta_1", TenantID: "tenant_1", RoomID: "thread_absent", RoomSeq: 1,
+			EventType: "room.created", ActorID: "actor_human_1", ResourceID: "thread_absent",
+			OccurredAt: tAbsent,
+		})
+		reader.appendEvent(makeMessageRoomEventAt("thread_absent", 2, tAbsent.Add(time.Millisecond)))
+
+		tRejoin := tAbsent.Add(50 * time.Millisecond)
+		reader.allowAt("tenant_1", "actor_agent_1", "room_parent_rejoin", tRejoin)
+		reader.appendEvent(makeMemberAddedRoomEvent("room_parent_rejoin", "actor_agent_1", 2))
+		reader.appendEvent(makeMessageRoomEventAt("thread_absent", 3, tRejoin.Add(time.Millisecond)))
+		broker.PublishAll()
+
+		ev := readNextNDJSONItem(t, scanner, 2*time.Second)
+		if ev.RoomID != "thread_absent" || ev.ResourceID != "msg_3" || ev.Seq != 1 {
+			t.Fatalf("got %+v, want thread_absent msg_3 seq=1 (absent-period msg_2 must NEVER leak)", ev)
+		}
+		if scanner.Scan() {
+			t.Fatalf("unexpected extra NDJSON line: %q", scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("scanner error: %v", err)
+		}
+	})
+
+	t.Run("burst of K newly joined rooms uses single O(K) baseline call without full-tenant watermark rescan", func(t *testing.T) {
+		t.Parallel()
+
+		broker := realtime.NewBroker(64)
+		reader := newStubAgentEventStreamReader()
+		// Seed 200 existing rooms at stream open.
+		for i := 0; i < 200; i++ {
+			id := fmt.Sprintf("room_existing_%03d", i)
+			reader.allow("tenant_1", "actor_agent_1", id)
+			reader.appendEvent(makeMessageRoomEvent(id, 1))
+		}
+
+		a := &App{
+			broker:                          broker,
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 3 * time.Second,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+			srv.URL+"/api/agent/v1/events/stream?types=message.created&max_events=5&timeout_seconds=5&heartbeat_seconds=30", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		_ = readNextNDJSONItem(t, scanner, 2*time.Second)
+
+		if got := reader.totalBatchWMCalls(); got != 1 {
+			t.Fatalf("expected 1 initial AgentAuthorizedRoomEventWatermarks call, got %d", got)
+		}
+		// Pause on the first baseline call? Instead, join 5 new rooms and publish
+		// all 5 wakes cleanly; verify ZERO additional full-tenant watermark scans.
+		for i := 0; i < 5; i++ {
+			id := fmt.Sprintf("room_burst_%d", i)
+			reader.allow("tenant_1", "actor_agent_1", id)
+			reader.appendEvent(makeMemberAddedRoomEvent(id, "actor_agent_1", 1))
+			reader.appendEvent(makeMessageRoomEvent(id, 2))
+		}
+		for i := 0; i < 5; i++ {
+			id := fmt.Sprintf("room_burst_%d", i)
+			broker.Publish(realtime.Event{Topic: "room:" + id, Kind: "room.event", ResourceID: "ev_2", Sequence: 2, TenantID: "tenant_1"})
+		}
+
+		for i := 0; i < 5; i++ {
+			ev := readNextNDJSONItem(t, scanner, 2*time.Second)
+			if ev.Type != agentEventTypeMessageCreated || ev.ResourceID != "msg_2" {
+				t.Fatalf("ev[%d]=%+v, want message.created msg_2", i, ev)
+			}
+		}
+		if scanner.Scan() {
+			t.Fatalf("unexpected extra NDJSON line: %q", scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("scanner error: %v", err)
+		}
+		if got := reader.totalBatchWMCalls(); got != 1 {
+			t.Fatalf("burst of K new rooms must NOT rescan all tenant rooms: batchWMCalls=%d, want 1", got)
+		}
+		if got := reader.totalBaselineCalls(); got == 0 || got > 5 {
+			t.Fatalf("unexpected AgentRoomEventBaselines call count: %d", got)
 		}
 	})
 }
@@ -3065,7 +3521,7 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 		w.Close()
 	})
 
-	t.Run("expired hard deadline fails closed without writing or latching failed and bounds trailer flush", func(t *testing.T) {
+	t.Run("expired hard deadline fails closed without writing and Close never extends past hardDeadline", func(t *testing.T) {
 		t.Parallel()
 
 		rw := newPropSSEResponseWriter()
@@ -3078,7 +3534,8 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 			t.Fatal("newSSEWriter failed")
 		}
 
-		if w.writeLineUntil([]byte(`{"seq":1}`+"\n"), time.Now().Add(-time.Millisecond)) {
+		expiredHardDeadline := time.Now().Add(-time.Millisecond)
+		if w.writeLineUntil([]byte(`{"seq":1}`+"\n"), expiredHardDeadline) {
 			t.Fatal("writeLineUntil succeeded past expired hard deadline")
 		}
 		rw.mu.Lock()
@@ -3087,11 +3544,10 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 		if writes != 0 {
 			t.Fatalf("expected 0 writes past expired deadline, got %d", writes)
 		}
-		if w.failed {
-			t.Fatal("declining a write past hardDeadline must not latch w.failed so Close can flush clean EOF")
+		if w.isFailed() {
+			t.Fatal("declining a write past hardDeadline must not latch w.failed")
 		}
 
-		beforeClose := time.Now()
 		w.Close()
 		rw.mu.Lock()
 		if len(rw.deadlines) == 0 {
@@ -3100,9 +3556,45 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 		}
 		closeDeadline := rw.deadlines[len(rw.deadlines)-1]
 		rw.mu.Unlock()
-		if !closeDeadline.After(beforeClose) || closeDeadline.After(beforeClose.Add(sseTrailerFlushTimeout+50*time.Millisecond)) {
-			t.Fatalf("Close trailer flush window out of expected bounded range (0..%s): closeDeadline=%s beforeClose=%s",
-				sseTrailerFlushTimeout, closeDeadline.Format(time.RFC3339Nano), beforeClose.Format(time.RFC3339Nano))
+		if closeDeadline.After(expiredHardDeadline) {
+			t.Fatalf("Close extended past expired hardDeadline: closeDeadline=%s hardDeadline=%s delta=%s",
+				closeDeadline.Format(time.RFC3339Nano), expiredHardDeadline.Format(time.RFC3339Nano), closeDeadline.Sub(expiredHardDeadline))
+		}
+	})
+
+	t.Run("human SSE writeBytesBuffered concurrent with StopStreams is race-free", func(t *testing.T) {
+		t.Parallel()
+
+		streamsDone, stopStreams := context.WithCancel(context.Background())
+		defer stopStreams()
+
+		rw := newPropSSEResponseWriter()
+		rw.writeErr = errors.New("broken pipe")
+		c, _ := gin.CreateTestContext(rw)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v0/events", nil)
+
+		a := &App{
+			streamsDone:             streamsDone,
+			sseWriteTimeoutOverride: 5 * time.Second,
+		}
+		w, ok := a.newSSEWriter(c)
+		if !ok {
+			t.Fatal("newSSEWriter failed")
+		}
+		defer w.Close()
+
+		stream := &humanEventStream{sse: w}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stopStreams()
+		}()
+		if stream.writeBytes([]byte("event: room.event\ndata: {}\n\n")) {
+			t.Fatal("expected writeBytes to fail on writeErr")
+		}
+		<-done
+		if !w.isFailed() {
+			t.Fatal("expected failed latch to be set after writeErr")
 		}
 	})
 }

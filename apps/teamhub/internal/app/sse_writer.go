@@ -18,7 +18,6 @@ import (
 const (
 	defaultSSEWriteTimeout  = 10 * time.Second
 	sseShutdownFlushTimeout = 500 * time.Millisecond
-	sseTrailerFlushTimeout  = 50 * time.Millisecond
 )
 
 // sseWriter bounds every Server-Sent Events write and flush with a per-write
@@ -92,42 +91,53 @@ func (w *sseWriter) shutdownFlushTimeout() time.Duration {
 	return min(w.writeTimeout, sseShutdownFlushTimeout)
 }
 
-// Close detaches the shutdown deadline watcher and sets a bounded write
-// deadline for net/http's final chunked trailer flush without unblocking a
-// timed-out socket or extending an active future hard deadline.
-func (w *sseWriter) Close() {
+// detach stops the shutdown deadline watcher without modifying the underlying
+// socket deadline, allowing callers that abort before committing HTTP 200
+// streaming headers to return a normal HTTP error response cleanly.
+func (w *sseWriter) detach() {
 	if w == nil {
 		return
 	}
 	if w.stopWatch != nil && !w.stopWatch() {
 		<-w.watchDone
 	}
+}
+
+// Close detaches the shutdown deadline watcher and sets a bounded write
+// deadline for net/http's final chunked trailer flush without unblocking a
+// timed-out socket or extending past a caller's hard deadline.
+func (w *sseWriter) Close() {
+	if w == nil {
+		return
+	}
+	w.detach()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.hasActiveDeadline = false
 	w.activeDeadline = time.Time{}
+	now := time.Now()
 	if w.failed {
-		_ = w.controller.SetWriteDeadline(time.Now())
+		deadline := now
+		if !w.lastHardDeadline.IsZero() && w.lastHardDeadline.Before(deadline) {
+			deadline = w.lastHardDeadline
+		}
+		_ = w.controller.SetWriteDeadline(deadline)
 		return
 	}
-	now := time.Now()
 	trailerDeadline := now.Add(w.shutdownFlushTimeout())
-	if !w.lastHardDeadline.IsZero() {
-		if w.lastHardDeadline.After(now) {
-			if w.lastHardDeadline.Before(trailerDeadline) {
-				trailerDeadline = w.lastHardDeadline
-			}
-		} else {
-			// Every prior write succeeded on this healthy socket before the
-			// stream deadline elapsed; net/http still needs a short live window
-			// to emit the 5-byte chunked EOF trailer cleanly.
-			bounded := now.Add(min(w.shutdownFlushTimeout(), sseTrailerFlushTimeout))
-			if bounded.Before(trailerDeadline) {
-				trailerDeadline = bounded
-			}
-		}
+	if !w.lastHardDeadline.IsZero() && w.lastHardDeadline.Before(trailerDeadline) {
+		trailerDeadline = w.lastHardDeadline
 	}
 	_ = w.controller.SetWriteDeadline(trailerDeadline)
+}
+
+func (w *sseWriter) isFailed() bool {
+	if w == nil {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failed
 }
 
 func (w *sseWriter) finishWrite() {
@@ -178,7 +188,7 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 		w.lastHardDeadline = hardDeadline
 		if !hardDeadline.After(now) {
 			// Leave w.failed false when declining to start a write past the
-			// stream's normal deadline so Close can flush a clean HTTP EOF.
+			// stream's normal deadline.
 			return false
 		}
 		if hardDeadline.Before(deadline) {
@@ -194,16 +204,32 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 	return true
 }
 
-func (w *sseWriter) writeLineUntil(line []byte, hardDeadline time.Time) bool {
-	if !w.prepareWriteUntil(hardDeadline) {
-		return false
-	}
+func (w *sseWriter) writePreparedLine(line []byte) bool {
 	defer w.finishWrite()
 	if _, err := w.c.Writer.Write(line); err != nil {
 		w.markFailed()
 		return false
 	}
 	return w.flushAfterWrite()
+}
+
+func (w *sseWriter) writeLineUntil(line []byte, hardDeadline time.Time) bool {
+	if !w.prepareWriteUntil(hardDeadline) {
+		return false
+	}
+	return w.writePreparedLine(line)
+}
+
+func (w *sseWriter) writeBytesBuffered(p []byte) bool {
+	if !w.prepareWrite() {
+		return false
+	}
+	defer w.finishWrite()
+	if _, err := w.c.Writer.Write(p); err != nil {
+		w.markFailed()
+		return false
+	}
+	return true
 }
 
 func (w *sseWriter) writeRaw(text string) bool {
