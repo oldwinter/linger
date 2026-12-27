@@ -220,38 +220,33 @@ export class AgentRunnerLifecycle {
     agentId: string,
     computerId: string | undefined,
   ): Promise<void> {
-    this.#recordAgentPlacementMutationForInFlightConnects(agentId, computerId);
+    // Synchronously revoke this agent only on pre-existing in-flight connect
+    // tokens for other computers before awaiting any outbound removal write,
+    // so an older blocked removal can never retroactively poison a newer
+    // connect token created later with an authoritative placement.
+    this.#revokeAgentOnOtherInFlightConnects(agentId, computerId);
     this.#deleteRawPlacement(agentId, computerId);
-    try {
-      for (const record of this.#agentRunners.recordsForAgent(agentId)) {
-        if (record.computerId === computerId) continue;
-        const otherConnection = this.owners
-          .connections()
-          .getConnection(record.computerId);
-        if (!otherConnection?.connected) {
-          this.#agentRunners.forget(record);
-          continue;
-        }
-        if (
-          !this.#isActiveTargetConnection(record.computerId, otherConnection)
-        ) {
-          // Other computer is still in its pre-start welcome/snapshot window:
-          // clear the stale desired record without emitting a premature command;
-          // its in-flight connect token filters out this agent before start()
-          // reconciles hello.agent_runners into an authoritative remove.
-          this.#agentRunners.forget(record);
-          this.owners.operations().wakeCapacityWaiters();
-          continue;
-        }
-        const removal = this.#agentRunners.remove(record);
-        this.owners.operations().wakeCapacityWaiters();
-        if (removal) await this.#apply(removal, otherConnection);
+    for (const record of this.#agentRunners.recordsForAgent(agentId)) {
+      if (record.computerId === computerId) continue;
+      const otherConnection = this.owners
+        .connections()
+        .getConnection(record.computerId);
+      if (!otherConnection?.connected) {
+        this.#agentRunners.forget(record);
+        continue;
       }
-    } finally {
-      this.#recordAgentPlacementMutationForInFlightConnects(
-        agentId,
-        computerId,
-      );
+      if (!this.#isActiveTargetConnection(record.computerId, otherConnection)) {
+        // Other computer is still in its pre-start welcome/snapshot window:
+        // clear the stale desired record without emitting a premature command;
+        // its in-flight connect token filters out this agent before start()
+        // reconciles hello.agent_runners into an authoritative remove.
+        this.#agentRunners.forget(record);
+        this.owners.operations().wakeCapacityWaiters();
+        continue;
+      }
+      const removal = this.#agentRunners.remove(record);
+      this.owners.operations().wakeCapacityWaiters();
+      if (removal) await this.#apply(removal, otherConnection);
     }
   }
 
@@ -280,14 +275,15 @@ export class AgentRunnerLifecycle {
     this.#inFlightConnects.delete(token);
   }
 
-  #recordAgentPlacementMutationForInFlightConnects(
+  #revokeAgentOnOtherInFlightConnects(
     agentId: string,
     keepComputerId: string | undefined,
   ): void {
     for (const pending of this.#inFlightConnects) {
-      if (pending.computerId === keepComputerId) {
-        pending.revokedAgents.delete(agentId);
-      } else {
+      if (pending.computerId !== keepComputerId) {
+        // Irrevocably mark the stale connect snapshot for this agent: even if
+        // a later ABA move assigns a newer revision back to pending.computerId,
+        // this older snapshot must never be un-revoked and resurrected.
         pending.revokedAgents.add(agentId);
       }
     }
@@ -521,10 +517,6 @@ export class AgentRunnerLifecycle {
   }
 
   #setRawPlacement(computerId: string, placement: RunnerPlacement): void {
-    this.#recordAgentPlacementMutationForInFlightConnects(
-      placement.agentId,
-      computerId,
-    );
     let placements = this.#rawPlacements.get(computerId);
     if (!placements) {
       placements = new Map();

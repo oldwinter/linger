@@ -2125,6 +2125,579 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     },
   );
 
+  it.each([
+    ["noteAgentPlacement", "welcome", "dev", "before-remove-ack"],
+    ["noteAgentPlacement", "welcome", "dev", "after-remove-ack"],
+    ["noteAgentPlacement", "welcome", "0.87.0", "before-remove-ack"],
+    ["noteAgentPlacement", "welcome", "0.87.0", "after-remove-ack"],
+    ["noteAgentPlacement", "registration.snapshot", "dev", "before-remove-ack"],
+    ["noteAgentPlacement", "registration.snapshot", "dev", "after-remove-ack"],
+    [
+      "noteAgentPlacement",
+      "registration.snapshot",
+      "0.87.0",
+      "before-remove-ack",
+    ],
+    [
+      "noteAgentPlacement",
+      "registration.snapshot",
+      "0.87.0",
+      "after-remove-ack",
+    ],
+    ["migrate", "welcome", "dev", "before-remove-ack"],
+    ["migrate", "welcome", "dev", "after-remove-ack"],
+    ["migrate", "welcome", "0.87.0", "before-remove-ack"],
+    ["migrate", "welcome", "0.87.0", "after-remove-ack"],
+    ["migrate", "registration.snapshot", "dev", "before-remove-ack"],
+    ["migrate", "registration.snapshot", "dev", "after-remove-ack"],
+    ["migrate", "registration.snapshot", "0.87.0", "before-remove-ack"],
+    ["migrate", "registration.snapshot", "0.87.0", "after-remove-ack"],
+  ] as const)(
+    "never resurrects stale assignment_revision=1 during ABA B1->A2->B3 (%s, paused at %s, daemon %s, ensure %s)",
+    async (leaveAction, pauseStage, daemonVersion, ensureTiming) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      });
+      const sourcePrincipal = {
+        runnerId: "computer-source",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const targetPrincipal = {
+        runnerId: "computer-target",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const registry = testRegistryOf(gateway);
+      registry.enroll({
+        computerId: "computer-source",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      registry.enroll({
+        computerId: "computer-target",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      placeAgent(gateway, {
+        ...placement({
+          agentId: "agent-b",
+          runtime: { type: "codex" },
+          assignmentRevision: 1,
+        }),
+        computerId: "computer-source",
+      });
+
+      const peerSource1 = new RecordingPeer();
+      const connSource1 = await gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        },
+        peerSource1,
+      );
+      const sourceEnsure1 = requireCommand(peerSource1, "agent_runner.ensure");
+      expect(sourceEnsure1).toMatchObject({
+        agent_id: "agent-b",
+        assignment_revision: 1,
+        runner_revision: 1,
+      });
+      await acknowledgeReady(connSource1, sourceEnsure1);
+
+      let connTarget: RunnerGatewayConnection | undefined;
+      let peerTarget: RecordingPeer | undefined;
+      if (leaveAction === "migrate") {
+        peerTarget = new RecordingPeer();
+        connTarget = await gateway.acceptConnection(
+          targetPrincipal,
+          {
+            ...hello(),
+            runner_id: "computer-target",
+            daemon_version: daemonVersion,
+            runtimes: ["codex"],
+            runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          },
+          peerTarget,
+        );
+      }
+
+      // Source reconnects as epoch 2 with B1 (assignment_revision=1) captured
+      // from registry before ABA mutations, paused at welcome or registration.snapshot.
+      let markPaused!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        markPaused = resolve;
+      });
+      let releasePause!: () => void;
+      const pauseGate = new Promise<void>((resolve) => {
+        releasePause = resolve;
+      });
+      const targetFrameType =
+        pauseStage === "welcome"
+          ? "runner.welcome"
+          : "runtime.registration.snapshot";
+      const peerSource2 = new RecordingPeer();
+      const origSource2Send = peerSource2.send.bind(peerSource2);
+      vi.spyOn(peerSource2, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === targetFrameType) {
+          markPaused();
+          await pauseGate;
+        }
+        return origSource2Send(envelope);
+      });
+
+      const acceptingSource2 = gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          agent_runners: [
+            {
+              runner_id: "computer-source",
+              tenant_id: "tenant-acme",
+              agent_id: "agent-b",
+              registration_id: sourceEnsure1.registration_id,
+              assignment_revision: 1,
+              runner_revision: 1,
+              workspace_grant_id: sourceEnsure1.workspace_grant_id,
+              runtime: sourceEnsure1.runtime,
+              state: "ready",
+              runner_pid: 4301,
+            },
+          ],
+        },
+        peerSource2,
+      );
+      await paused;
+
+      // Step A2: move agent-b away from source to target (revokes B1's connect token).
+      if (leaveAction === "noteAgentPlacement") {
+        placeAgent(gateway, {
+          ...placement({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+            assignmentRevision: 2,
+          }),
+          computerId: "computer-target",
+        });
+        await gateway.noteAgentPlacement("agent-b", "computer-target");
+      } else {
+        placeAgent(gateway, {
+          ...placement({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+            assignmentRevision: 2,
+          }),
+          computerId: "computer-target",
+        });
+        const migratePromise = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-b", {
+            computerId: "computer-target",
+            runtimeType: "codex",
+            assignmentRevision: 2,
+          }),
+        );
+        const targetEnsure = await vi.waitFor(() =>
+          requireCommand(peerTarget!, "agent_runner.ensure"),
+        );
+        expect(targetEnsure).toMatchObject({
+          agent_id: "agent-b",
+          assignment_revision: 2,
+        });
+        await acknowledgeReady(connTarget!, targetEnsure);
+        await expect(migratePromise).resolves.toBe(1);
+      }
+
+      // Step B3: move agent-b back to source with assignment_revision=3 while
+      // epoch 2 is STILL paused with stale B1 (assignment_revision=1).
+      placeAgent(gateway, {
+        ...placement({
+          agentId: "agent-b",
+          runtime: { type: "codex" },
+          assignmentRevision: 3,
+        }),
+        computerId: "computer-source",
+      });
+      await gateway.noteAgentPlacement("agent-b", "computer-source");
+      if (leaveAction === "migrate") {
+        const targetRemove = requireCommand(peerTarget!, "agent_runner.remove");
+        await connTarget!.receive(
+          runnerOutcome(targetRemove, {
+            type: "agent_runner.state",
+            state: "removed",
+          }),
+        );
+      }
+
+      // Resume epoch 2: revocation of stale B1 MUST stay irrevocable so rev=1
+      // is never resurrected; stale hello rev=1 must be removed first (rev 2).
+      releasePause();
+      const connSource2 = await acceptingSource2;
+      expect(
+        peerSource2.allSent.slice(0, 3).map((frame) => frame.type),
+      ).toEqual([
+        "runner.welcome",
+        "runtime.registration.snapshot",
+        "agent_runner.remove",
+      ]);
+      expect(commands(peerSource2, "agent_runner.ensure")).toHaveLength(0);
+      const sourceRemove = requireCommand(peerSource2, "agent_runner.remove");
+      expect(sourceRemove).toMatchObject({
+        agent_id: "agent-b",
+        runner_revision: 2,
+      });
+
+      // Zero operation.start may be dispatched to B with stale assignment_revision=1.
+      await expect(
+        gateway.startOperation({
+          ...operationTarget({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+          }),
+          runnerId: "computer-source",
+        }),
+      ).rejects.toThrow(/not yet reconciled|not ready/i);
+      expect(
+        peerSource2.sent.filter((frame) => frame.type === "operation.start"),
+      ).toHaveLength(0);
+
+      // Converge cleanly to authoritative B3 (assignment_revision=3) either
+      // queued behind the in-flight remove (#reconcileAgain) or after remove ACK.
+      let ensureB3Promise: Promise<number>;
+      if (ensureTiming === "before-remove-ack") {
+        ensureB3Promise = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-b", {
+            computerId: "computer-source",
+            runtimeType: "codex",
+            assignmentRevision: 3,
+          }),
+        );
+        await connSource2.receive(
+          runnerOutcome(sourceRemove, {
+            type: "agent_runner.state",
+            state: "removed",
+          }),
+        );
+      } else {
+        await connSource2.receive(
+          runnerOutcome(sourceRemove, {
+            type: "agent_runner.state",
+            state: "removed",
+          }),
+        );
+        await connSource2.receive({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: "computer-source",
+          sent_at: "2026-07-30T00:00:01.000Z",
+          revision: 1,
+          runtime_diagnostics: runtimeDiagnostics({
+            ready: ["codex", "antigravity"],
+          }),
+          ...(daemonVersion === "dev"
+            ? { runtime_diagnostics_pending: false }
+            : {}),
+        });
+        await expect(
+          gateway.startOperation({
+            ...operationTarget({
+              agentId: "agent-b",
+              runtime: { type: "codex" },
+            }),
+            runnerId: "computer-source",
+          }),
+        ).rejects.toThrow("Agent Runner desired state is not ready");
+        ensureB3Promise = gateway.ensureReadyLocalAgentRunner(
+          localRequirement("agent-b", {
+            computerId: "computer-source",
+            runtimeType: "codex",
+            assignmentRevision: 3,
+          }),
+        );
+      }
+
+      const sourceEnsureB3 = await vi.waitFor(() =>
+        requireCommand(peerSource2, "agent_runner.ensure"),
+      );
+      expect(sourceEnsureB3).toMatchObject({
+        agent_id: "agent-b",
+        assignment_revision: 3,
+        runner_revision: 3,
+      });
+      await acknowledgeReady(connSource2, sourceEnsureB3);
+      await expect(ensureB3Promise).resolves.toBe(3);
+
+      // Authoritative B3 serves operations; stale assignment_revision=1 never ran.
+      await expect(
+        gateway.startOperation({
+          ...operationTarget({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+          }),
+          runnerId: "computer-source",
+        }),
+      ).resolves.toMatchObject({ operationId: expect.any(String) });
+      const opStarts = peerSource2.sent.filter(
+        (
+          frame,
+        ): frame is Extract<
+          AgentToDaemonEnvelope,
+          { type: "operation.start" }
+        > => frame.type === "operation.start",
+      );
+      expect(opStarts).toHaveLength(1);
+      expect(opStarts[0]).toMatchObject({
+        agent_id: "agent-b",
+        assignment_revision: 3,
+        runner_revision: 3,
+      });
+      expect(
+        commands(peerSource2, "agent_runner.ensure").some(
+          (cmd) => cmd.assignment_revision === 1,
+        ),
+      ).toBe(false);
+
+      connSource2.disconnect();
+      connTarget?.disconnect();
+    },
+  );
+
+  it.each([
+    ["noteAgentPlacement", "welcome", "dev"],
+    ["noteAgentPlacement", "welcome", "0.87.0"],
+    ["noteAgentPlacement", "registration.snapshot", "dev"],
+    ["noteAgentPlacement", "registration.snapshot", "0.87.0"],
+    ["migrate", "welcome", "dev"],
+    ["migrate", "welcome", "0.87.0"],
+    ["migrate", "registration.snapshot", "dev"],
+    ["migrate", "registration.snapshot", "0.87.0"],
+  ] as const)(
+    "prevents an older blocked %s removal on epoch 1 from retroactively poisoning a newer B3 connect token paused at %s (daemon %s)",
+    async (oldAction, pauseStage, daemonVersion) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      });
+      const sourcePrincipal = {
+        runnerId: "computer-source",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const targetPrincipal = {
+        runnerId: "computer-target",
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        ],
+      };
+      const registry = testRegistryOf(gateway);
+      registry.enroll({
+        computerId: "computer-source",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      registry.enroll({
+        computerId: "computer-target",
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+      });
+      placeAgent(gateway, {
+        ...placement({
+          agentId: "agent-b",
+          runtime: { type: "codex" },
+          assignmentRevision: 1,
+        }),
+        computerId: "computer-source",
+      });
+
+      let markRemoveBlocked!: () => void;
+      const removeBlocked = new Promise<void>((resolve) => {
+        markRemoveBlocked = resolve;
+      });
+      let releaseRemove!: () => void;
+      const removeGate = new Promise<void>((resolve) => {
+        releaseRemove = resolve;
+      });
+      const peerSource1 = new RecordingPeer();
+      const origSource1Send = peerSource1.send.bind(peerSource1);
+      vi.spyOn(peerSource1, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === "agent_runner.remove") {
+          markRemoveBlocked();
+          await removeGate;
+        }
+        return origSource1Send(envelope);
+      });
+
+      const connSource1 = await gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        },
+        peerSource1,
+      );
+      const sourceEnsure1 = requireCommand(peerSource1, "agent_runner.ensure");
+      await acknowledgeReady(connSource1, sourceEnsure1);
+
+      let connTarget: RunnerGatewayConnection | undefined;
+      let peerTarget: RecordingPeer | undefined;
+      if (oldAction === "migrate") {
+        peerTarget = new RecordingPeer();
+        connTarget = await gateway.acceptConnection(
+          targetPrincipal,
+          {
+            ...hello(),
+            runner_id: "computer-target",
+            daemon_version: daemonVersion,
+            runtimes: ["codex"],
+            runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          },
+          peerTarget,
+        );
+      }
+
+      // Start older A2 mutation and block it inside epoch 1's agent_runner.remove (rev 2).
+      const oldMutationPromise =
+        oldAction === "noteAgentPlacement"
+          ? gateway.noteAgentPlacement("agent-b", "computer-target")
+          : gateway.ensureReadyLocalAgentRunner(
+              localRequirement("agent-b", {
+                computerId: "computer-target",
+                runtimeType: "codex",
+                assignmentRevision: 2,
+              }),
+            );
+      await removeBlocked;
+
+      // While old A2 is blocked in B1's remove write, TeamHub assigns authoritative
+      // B3 (assignment_revision=3) to source and epoch 2 starts a brand-new connect
+      // handshake fetching B3, paused at welcome or registration.snapshot.
+      placeAgent(gateway, {
+        ...placement({
+          agentId: "agent-b",
+          runtime: { type: "codex" },
+          assignmentRevision: 3,
+        }),
+        computerId: "computer-source",
+      });
+      let markPaused!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        markPaused = resolve;
+      });
+      let releasePause!: () => void;
+      const pauseGate = new Promise<void>((resolve) => {
+        releasePause = resolve;
+      });
+      const targetFrameType =
+        pauseStage === "welcome"
+          ? "runner.welcome"
+          : "runtime.registration.snapshot";
+      const peerSource2 = new RecordingPeer();
+      const origSource2Send = peerSource2.send.bind(peerSource2);
+      vi.spyOn(peerSource2, "send").mockImplementation(async (envelope) => {
+        if (envelope.type === targetFrameType) {
+          markPaused();
+          await pauseGate;
+        }
+        return origSource2Send(envelope);
+      });
+
+      const acceptingSource2 = gateway.acceptConnection(
+        sourcePrincipal,
+        {
+          ...hello(),
+          runner_id: "computer-source",
+          daemon_version: daemonVersion,
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+          agent_runners: [
+            {
+              runner_id: "computer-source",
+              tenant_id: "tenant-acme",
+              agent_id: "agent-b",
+              registration_id: sourceEnsure1.registration_id,
+              assignment_revision: 1,
+              runner_revision: 1,
+              workspace_grant_id: sourceEnsure1.workspace_grant_id,
+              runtime: sourceEnsure1.runtime,
+              state: "ready",
+              runner_pid: 4401,
+            },
+          ],
+        },
+        peerSource2,
+      );
+      await paused;
+
+      // Release the older epoch 1 remove write FIRST so the old A2 mutation completes
+      // while epoch 2's newer connect token is still alive in #inFlightConnects.
+      releaseRemove();
+      if (oldAction === "migrate") {
+        const targetEnsure = await vi.waitFor(() =>
+          requireCommand(peerTarget!, "agent_runner.ensure"),
+        );
+        await acknowledgeReady(connTarget!, targetEnsure);
+      }
+      await oldMutationPromise;
+
+      // Now release epoch 2's handshake: it MUST keep authoritative B3 (never emit
+      // a bogus remove3 and never drop ensure for assignment_revision=3).
+      releasePause();
+      const connSource2 = await acceptingSource2;
+      expect(commands(peerSource2, "agent_runner.remove")).toHaveLength(0);
+      const sourceEnsureB3 = requireCommand(peerSource2, "agent_runner.ensure");
+      expect(sourceEnsureB3).toMatchObject({
+        agent_id: "agent-b",
+        assignment_revision: 3,
+        runner_revision: 3,
+      });
+      await acknowledgeReady(connSource2, sourceEnsureB3);
+
+      await expect(
+        gateway.startOperation({
+          ...operationTarget({
+            agentId: "agent-b",
+            runtime: { type: "codex" },
+          }),
+          runnerId: "computer-source",
+        }),
+      ).resolves.toMatchObject({ operationId: expect.any(String) });
+      const opStarts = peerSource2.sent.filter(
+        (
+          frame,
+        ): frame is Extract<
+          AgentToDaemonEnvelope,
+          { type: "operation.start" }
+        > => frame.type === "operation.start",
+      );
+      expect(opStarts).toHaveLength(1);
+      expect(opStarts[0]).toMatchObject({
+        agent_id: "agent-b",
+        assignment_revision: 3,
+        runner_revision: 3,
+      });
+
+      connSource2.disconnect();
+      connTarget?.disconnect();
+    },
+  );
+
   it("does not arm the initial diagnostics barrier for the previous release", async () => {
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
     placeAgent(gateway, placement({ agentId: "agent-legacy" }));
