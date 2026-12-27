@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useState } from "react";
+import { StrictMode, useState, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -37,6 +37,7 @@ import {
   computeElapsedGoalSeconds,
   formatGoalElapsedDuration,
   parseGoalStartedAtMs,
+  toActiveGoalRecord,
   useActiveGoalState,
   type UseActiveGoalStateInput,
 } from "./use-active-goal-state";
@@ -724,6 +725,88 @@ describe("useActiveGoalState lifecycle, two-tier cancellation & cross-scope safe
     expect(result.current.errorNotice).toBeNull();
     expect(result.current.softCancelPending).toBe(false);
     expect(result.current.forceStopPending).toBe(false);
+  });
+
+  it("guards non-string goal_state.objective and null agent in toActiveGoalRecord and useActiveGoalState under StrictMode", () => {
+    const nowMs = Date.parse("2026-12-27T01:05:00.000Z");
+    const nestedObjectiveRun = makeGoalRunStatus({
+      goal_state: {
+        objective: { nested: "bad" } as unknown as string,
+        started_at: "2026-12-27T01:00:00.000Z",
+        status: "active",
+      },
+    });
+    const nullObjectiveAndAgentRun = makeGoalRunStatus({
+      agent: null as unknown as TeamHubRunStatus["agent"],
+      goal_state: {
+        objective: null as unknown as string,
+        status: "active",
+      },
+      id: "run-null-agent-goal",
+      run_id: "run-null-agent-goal",
+    });
+
+    expect(toActiveGoalRecord(nestedObjectiveRun, nowMs)).toMatchObject({
+      agentActorId: "agent-agy-1",
+      agentName: "Antigravity",
+      objective: "",
+      runId: "run-goal-1",
+      status: "active",
+    });
+    expect(toActiveGoalRecord(nullObjectiveAndAgentRun, nowMs)).toMatchObject({
+      agentActorId: "",
+      agentName: "",
+      objective: "",
+      runId: "run-null-agent-goal",
+      status: "active",
+    });
+
+    const { client } = makeMockClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <StrictMode>{children}</StrictMode>
+    );
+    const { rerender, result } = renderHook(
+      (props: { readonly runStatuses: readonly TeamHubRunStatus[] }) =>
+        useActiveGoalState({
+          client,
+          roomId: "room-1",
+          roomKind: "direct",
+          runStatuses: props.runStatuses,
+          tenantId: "tenant-1",
+        }),
+      {
+        initialProps: {
+          runStatuses: [
+            null as unknown as TeamHubRunStatus,
+            nestedObjectiveRun,
+          ],
+        },
+        wrapper,
+      },
+    );
+
+    expect(result.current.activeGoal).toMatchObject({
+      objective: "",
+      runId: "run-goal-1",
+      status: "active",
+    });
+
+    rerender({
+      runStatuses: [
+        makeGoalRunStatus({
+          goal_state: {
+            objective: ["not-a-string"] as unknown as string,
+            status: "completed",
+          },
+          status: "completed",
+        }),
+      ],
+    });
+    expect(result.current.activeGoal).toMatchObject({
+      objective: "",
+      runId: "run-goal-1",
+      status: "completed",
+    });
   });
 });
 

@@ -418,6 +418,56 @@ describe("Run status transport", () => {
     );
     expect(harness.list).toHaveBeenCalledTimes(2);
   });
+
+  it("sanitizes REST snapshot items with null entries, null agent, and non-string goal_state.objective", async () => {
+    const validSibling = {
+      ...run("run-valid-goal", 2),
+      goal_state: {
+        objective: { nested: "bad" } as unknown as string,
+        started_at: "2026-11-03T10:00:00Z",
+        status: "active" as const,
+      },
+    };
+    const nullObjectiveRun = {
+      ...run("run-null-objective", 3),
+      goal_state: {
+        objective: null as unknown as string,
+        status: "active" as const,
+      },
+    };
+    const nullAgentRun = {
+      ...run("run-null-agent", 1),
+      agent: null as unknown as TeamHubRunStatus["agent"],
+    };
+    const harness = createHarness([
+      null as unknown as TeamHubRunStatus,
+      nullAgentRun,
+      validSibling,
+      nullObjectiveRun,
+    ]);
+    const onError = vi.fn();
+    const collections = harness.subscribe({ onError });
+    await vi.waitFor(() => expect(collections).toHaveLength(1));
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(collections[0]).toEqual([
+      expect.objectContaining({
+        goal_state: {
+          objective: "",
+          started_at: "2026-11-03T10:00:00Z",
+          status: "active",
+        },
+        id: "run-valid-goal",
+      }),
+      expect.objectContaining({
+        goal_state: {
+          objective: "",
+          status: "active",
+        },
+        id: "run-null-objective",
+      }),
+    ]);
+  });
 });
 
 function run(id: string, revision: number): TeamHubRunStatus {
