@@ -317,26 +317,37 @@ func execute(t *testing.T, r *Runtime, code string) Result {
 	return result
 }
 
-// isTransientQuickJSPreemption matches only QuickJS wall-clock PumpTimeout
-// interrupts caused by host OS scheduling preemption under heavy CPU load.
-// Non-preemption errors (assertions, guest exceptions, byte limits, OOM) return
-// false so callers fail immediately on attempt 1 with zero retries.
+var transientPreemptionBackoffs = [...]time.Duration{
+	150 * time.Millisecond,
+	350 * time.Millisecond,
+	700 * time.Millisecond,
+}
+
+// isTransientQuickJSPreemption matches only the exact QuickJS interruptHandler
+// wall-clock PumpTimeout errors caused by host OS scheduling preemption.
+// Uses exact equality (never a broad suffix match) so arbitrary errors such as
+// "...: non-preemption fixture decoder: interrupted" fail immediately on
+// attempt 1 with zero retries.
 func isTransientQuickJSPreemption(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	return strings.HasPrefix(msg, "UI child failed: UI protocol or execution failed: ") &&
-		(strings.HasSuffix(msg, "Job execution error: InternalError: interrupted") ||
-			strings.HasSuffix(msg, ": interrupted"))
+	switch err.Error() {
+	case "UI child failed: UI protocol or execution failed: Job execution error: InternalError: interrupted",
+		"UI child failed: UI protocol or execution failed: InternalError: interrupted",
+		"UI child failed: UI protocol or execution failed: interrupted":
+		return true
+	default:
+		return false
+	}
 }
 
 // warmQuickJSChild primes a freshly spawned Node/QuickJS-WASI child so cold
-// V8/WASI initialization does not consume tight PumpTimeouts. Allows up to 3
-// attempts only on transient QuickJS wall-clock preemption.
+// V8/WASI initialization does not consume tight PumpTimeouts. Allows bounded
+// retries only on exact transient QuickJS wall-clock preemption.
 func warmQuickJSChild(t *testing.T, r *Runtime) error {
 	t.Helper()
-	const maxAttempts = 3
+	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		_, err = r.Exec(t.Context(), t.Context(), `return 1;`)
@@ -346,19 +357,20 @@ func warmQuickJSChild(t *testing.T, r *Runtime) error {
 		if !isTransientQuickJSPreemption(err) || attempt+1 == maxAttempts {
 			return err
 		}
-		time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+		time.Sleep(transientPreemptionBackoffs[attempt])
 	}
 	return err
 }
 
-// runWithTransientPreemptionRetry runs a self-contained QuickJS test section up
-// to 3 times if and only if an Exec fails with transient QuickJS wall-clock
-// preemption ("InternalError: interrupted"). Any real performance regression
-// deterministically interrupts on all 3 attempts and fails; any non-preemption
-// error fails immediately on attempt 1.
+// runWithTransientPreemptionRetry runs a self-contained QuickJS test section
+// with bounded retries if and only if an Exec fails with exact transient
+// QuickJS wall-clock preemption ("InternalError: interrupted"). Any real
+// performance regression deterministically interrupts on every attempt and
+// fails; any non-preemption error or assertion failure fails immediately on
+// attempt 1 with zero retries.
 func runWithTransientPreemptionRetry(t *testing.T, fn func(attempt int) error) {
 	t.Helper()
-	const maxAttempts = 3
+	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err = fn(attempt)
@@ -368,14 +380,14 @@ func runWithTransientPreemptionRetry(t *testing.T, fn func(attempt int) error) {
 		if !isTransientQuickJSPreemption(err) || attempt+1 == maxAttempts {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+		time.Sleep(transientPreemptionBackoffs[attempt])
 	}
 }
 
 // execWithTransientPreemptionRetry executes a self-contained script against r,
-// retrying up to 3 times only on transient QuickJS wall-clock preemption. On
-// retry (after Exec reaped the interrupted child), it re-warms the replacement
-// child and invokes beforeRetry (when non-nil) to reset mock/fixture state.
+// retrying only on exact transient QuickJS wall-clock preemption. On retry
+// (after Exec reaped the interrupted child), it re-warms the replacement child
+// and invokes beforeRetry (when non-nil) to reset mock/fixture state.
 func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeRetry func() error) Result {
 	t.Helper()
 	var res Result
@@ -399,10 +411,12 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 
 // execAllowErrorWithTransientPreemptionRetry executes a stateless script that
 // may intentionally return a domain error (such as an expectation mismatch),
-// retrying up to 3 times only on transient QuickJS wall-clock preemption.
-func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string) (Result, error) {
+// retrying only on exact transient QuickJS wall-clock preemption. Invokes
+// beforeAttempt (when non-nil) before every attempt so mock counters reset
+// cleanly on both initial execution and retries.
+func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error) (Result, error) {
 	t.Helper()
-	const maxAttempts = 3
+	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var res Result
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -411,11 +425,16 @@ func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code s
 				return Result{}, warmErr
 			}
 		}
+		if beforeAttempt != nil {
+			if resetErr := beforeAttempt(); resetErr != nil {
+				return Result{}, resetErr
+			}
+		}
 		res, err = r.Exec(t.Context(), t.Context(), code)
 		if !isTransientQuickJSPreemption(err) || attempt+1 == maxAttempts {
 			return res, err
 		}
-		time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
+		time.Sleep(transientPreemptionBackoffs[attempt])
 	}
 	return res, err
 }
@@ -8856,7 +8875,6 @@ try {
 		})
 	}, Limits{})
 
-	var firstEmit, secondObs Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			if err := warmQuickJSChild(t, rWin); err != nil {
@@ -8864,37 +8882,39 @@ try {
 			}
 		}
 		sawSinceLatest = false
-		var err error
-		firstEmit, err = rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
+		firstEmit, err := rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
 		if err != nil {
 			return err
 		}
-		secondObs, err = rWin.Exec(t.Context(), t.Context(), `const w2 = await ui.window(42, 9).observe(); return w2.text.includes("B236");`)
-		return err
+		if len(firstEmit.Output) != 1 {
+			t.Fatalf("expected 1 emitted window, got %d", len(firstEmit.Output))
+		}
+		var emittedWin struct {
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if unmarshalErr := json.Unmarshal(firstEmit.Output[0], &emittedWin); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		if !strings.Contains(emittedWin.Text, "[disabled]") || !strings.Contains(emittedWin.Text, "...") {
+			t.Fatalf("truncated textbox dropped [disabled] state flag:\n%s", emittedWin.Text)
+		}
+		if len(emittedWin.Content) != 2 || emittedWin.Content[1].Text != "Independent advisory note" || strings.Contains(emittedWin.Content[1].Text, "window_id=") {
+			t.Fatalf("separate note part duplicated or overwritten: %+v", emittedWin.Content)
+		}
+		secondObs, err := rWin.Exec(t.Context(), t.Context(), `const w2 = await ui.window(42, 9).observe(); return w2.text.includes("B236");`)
+		if err != nil {
+			return err
+		}
+		// Next observe() must NOT send since:"latest" because B236..B300 were omitted from the compacted emit.
+		if sawSinceLatest || string(secondObs.Value) != "true" {
+			t.Fatalf("compacted ui.emit falsely marked window deliveredToModel: sawSince=%v hasB236=%s", sawSinceLatest, secondObs.Value)
+		}
+		return nil
 	})
-	if len(firstEmit.Output) != 1 {
-		t.Fatalf("expected 1 emitted window, got %d", len(firstEmit.Output))
-	}
-	var emittedWin struct {
-		Text    string `json:"text"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(firstEmit.Output[0], &emittedWin); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(emittedWin.Text, "[disabled]") || !strings.Contains(emittedWin.Text, "...") {
-		t.Fatalf("truncated textbox dropped [disabled] state flag:\n%s", emittedWin.Text)
-	}
-	if len(emittedWin.Content) != 2 || emittedWin.Content[1].Text != "Independent advisory note" || strings.Contains(emittedWin.Content[1].Text, "window_id=") {
-		t.Fatalf("separate note part duplicated or overwritten: %+v", emittedWin.Content)
-	}
-	// Next observe() must NOT send since:"latest" because B236..B300 were omitted from the compacted emit.
-	if sawSinceLatest || string(secondObs.Value) != "true" {
-		t.Fatalf("compacted ui.emit falsely marked window deliveredToModel: sawSince=%v hasB236=%s", sawSinceLatest, secondObs.Value)
-	}
 
 	// 5. Windows window and Linux humanPage preserve compact:false across click, and Linux label "since_status=diff" still compacts.
 	var winDesktop300 strings.Builder
@@ -9072,20 +9092,26 @@ return next;
 			}
 		}
 		sawSinceAfterOmittedEmit = false
-		if _, err := rDisplayCap.Exec(t.Context(), t.Context(), `
+		firstRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe();
 ui.emit("x".repeat(12288));
 ui.emit(w);
 return "done";
-`); err != nil {
+`)
+		if err != nil {
 			return err
 		}
-		_, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`)
-		return err
+		if string(firstRes.Value) != `"done"` || sawSinceAfterOmittedEmit {
+			t.Fatalf("unexpected first display-cap step: val=%s sawSince=%v", firstRes.Value, sawSinceAfterOmittedEmit)
+		}
+		if _, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`); err != nil {
+			return err
+		}
+		if sawSinceAfterOmittedEmit {
+			t.Fatal("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true")
+		}
+		return nil
 	})
-	if sawSinceAfterOmittedEmit {
-		t.Fatal("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true")
-	}
 
 	// 4. Stale-since baselineMismatch fallback preserves compaction on the fallback full window read.
 	var denseWin300 strings.Builder
@@ -9115,7 +9141,6 @@ return "done";
 		})
 	}, Limits{})
 
-	var fbOut Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			if err := warmQuickJSChild(t, rFallback); err != nil {
@@ -9123,22 +9148,28 @@ return "done";
 			}
 		}
 		obsStep = 0
-		if _, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`); err != nil {
+		obs1, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
+		if err != nil {
 			return err
 		}
-		var err error
-		fbOut, err = rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
-		return err
+		if obsStep != 1 || !strings.Contains(string(obs1.Value), "OK") {
+			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d val=%s", obsStep, obs1.Value)
+		}
+		fbOut, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
+		if err != nil {
+			return err
+		}
+		var fbView struct {
+			Text string `json:"text"`
+		}
+		if unmarshalErr := json.Unmarshal(fbOut.Value, &fbView); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		if !strings.Contains(fbView.Text, "- Compact view: showing ") || strings.Contains(fbView.Text, "FallbackBtn_250") {
+			t.Fatalf("baselineMismatch fallback window lost compaction:\n%s", fbView.Text)
+		}
+		return nil
 	})
-	var fbView struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(fbOut.Value, &fbView); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(fbView.Text, "- Compact view: showing ") || strings.Contains(fbView.Text, "FallbackBtn_250") {
-		t.Fatalf("baselineMismatch fallback window lost compaction:\n%s", fbView.Text)
-	}
 
 	// 5a. Cached-expanded desktop window (both no_change and diff) compacts eagerly before output-byte charging (fits within 1024-byte MaxOutputBytes).
 	var wrapperHeavy strings.Builder
@@ -9175,7 +9206,6 @@ return "done";
 		})
 	}, Limits{MaxOutputBytes: 1024})
 
-	var tightRes, tightDiffRes Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			if err := warmQuickJSChild(t, rTightBudget); err != nil {
@@ -9187,8 +9217,10 @@ return "done";
 		if _, err := rTightBudget.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "ok";`); err != nil {
 			return err
 		}
-		var err error
-		tightRes, err = rTightBudget.Exec(t.Context(), t.Context(), `
+		if tightNoChangeHits != 0 || tightDiffHits != 0 {
+			t.Fatalf("initial tight-budget prime unexpectedly sent since: noChange=%d diff=%d", tightNoChangeHits, tightDiffHits)
+		}
+		tightRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s1" });
 if (w.text.length < 7000) throw new Error("expected full expanded guest text on no_change, got " + w.text.length);
 ui.emit(w);
@@ -9197,20 +9229,23 @@ return "ok";
 		if err != nil {
 			return err
 		}
-		tightDiffRes, err = rTightBudget.Exec(t.Context(), t.Context(), `
+		if tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: hits=%d count=%d out=%s", tightNoChangeHits, len(tightRes.Output), tightRes.Output)
+		}
+		tightDiffRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s2" });
 if (w.text.length < 7000) throw new Error("expected full expanded guest text on diff, got " + w.text.length);
 ui.emit(w);
 return "ok";
 `)
-		return err
+		if err != nil {
+			return err
+		}
+		if tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: hits=%d count=%d out=%s", tightDiffHits, len(tightDiffRes.Output), tightDiffRes.Output)
+		}
+		return nil
 	})
-	if tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
-		t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: hits=%d len=%d out=%s", tightNoChangeHits, len(tightRes.Output[0]), tightRes.Output)
-	}
-	if tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
-		t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: hits=%d len=%d out=%s", tightDiffHits, len(tightDiffRes.Output[0]), tightDiffRes.Output)
-	}
 
 	// 5b. Emitting 5 cached-expanded ~475 KB desktop windows compacts before protocol framing and stays well below the 2 MiB frame limit.
 	var hugeWrapperWin strings.Builder
@@ -9263,7 +9298,6 @@ return "ok";
 	// Warm the desktop window compaction path before feeding the 475 KiB
 	// fixture so cold JS/WASI JIT does not consume the production 100ms
 	// PumpTimeout budget, retrying cleanly only on transient OS preemption.
-	var fiveOut Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			if err := warmQuickJSChild(t, rFiveHuge); err != nil {
@@ -9279,11 +9313,14 @@ return "ok";
 			return err
 		}
 		hugeWarmDone = true
-		if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`); err != nil {
+		primeRes, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`)
+		if err != nil {
 			return err
 		}
-		var err error
-		fiveOut, err = rFiveHuge.Exec(t.Context(), t.Context(), `
+		if string(primeRes.Value) != `"primed"` || hugeNoChangeHits != 0 {
+			t.Fatalf("unexpected 475KB prime step: val=%s hits=%d", primeRes.Value, hugeNoChangeHits)
+		}
+		fiveOut, err := rFiveHuge.Exec(t.Context(), t.Context(), `
 const lens = [];
 for (let i = 1; i <= 5; i++) {
   const w = await ui.window(42, 9).observe({ since: "s" + i });
@@ -9293,16 +9330,19 @@ for (let i = 1; i <= 5; i++) {
 }
 return lens;
 `)
-		return err
-	})
-	if hugeNoChangeHits != 5 || len(fiveOut.Output) != 5 {
-		t.Fatalf("expected 5 cached-expanded no_change hits and outputs, got hits=%d out=%d", hugeNoChangeHits, len(fiveOut.Output))
-	}
-	for idx, rawItem := range fiveOut.Output {
-		if len(rawItem) > 2048 || !strings.Contains(string(rawItem), "Apply") {
-			t.Fatalf("emitted window[%d] was not eagerly compacted: len=%d", idx, len(rawItem))
+		if err != nil {
+			return err
 		}
-	}
+		if hugeNoChangeHits != 5 || len(fiveOut.Output) != 5 {
+			t.Fatalf("expected 5 cached-expanded no_change hits and outputs, got hits=%d out=%d", hugeNoChangeHits, len(fiveOut.Output))
+		}
+		for idx, rawItem := range fiveOut.Output {
+			if len(rawItem) > 2048 || !strings.Contains(string(rawItem), "Apply") {
+				t.Fatalf("emitted window[%d] was not eagerly compacted: len=%d", idx, len(rawItem))
+			}
+		}
+		return nil
+	})
 
 	// 6. Windows ui.window({ compact: false }) preserves uncompacted 300-row view across waitFor polling.
 	winPoll := 0
@@ -10258,16 +10298,22 @@ return await Promise.all([
 	filtRes, filtErr := execAllowErrorWithTransientPreemptionRetry(t, rPart, `
 const filtered = await ui.window(80, 10).observe({ query: "Save" });
 return await filtered.expect({ role: "dialog", gone: true }, { timeout: 0 });
-`)
-	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) {
-		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: err=%v exp=%s", filtErr, filtRes.Expectation)
+`, func() error {
+		partialReads = 0
+		return nil
+	})
+	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) || partialReads != 2 {
+		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: reads=%d err=%v exp=%s", partialReads, filtErr, filtRes.Expectation)
 	}
 	reidxRes, reidxErr := execAllowErrorWithTransientPreemptionRetry(t, rPart, `
 const reindexed = await ui.window(80, 10).observe({ since: "s01" });
 return await reindexed.expect("Saving", { timeout: 0 });
-`)
-	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) {
-		t.Fatalf("reindexed diff view must not match removed Saving line: err=%v exp=%s", reidxErr, reidxRes.Expectation)
+`, func() error {
+		partialReads = 0
+		return nil
+	})
+	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) || partialReads != 2 {
+		t.Fatalf("reindexed diff view must re-read full window and not match removed Saving line: reads=%d err=%v exp=%s", partialReads, reidxErr, reidxRes.Expectation)
 	}
 	rHdr := nodeRuntime(t, func(_ context.Context, _ Call) (json.RawMessage, error) {
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": "### Page\n- Page URL: https://app.example/hdr\n- Page Title: Header Only"}}})
@@ -10276,7 +10322,7 @@ return await reindexed.expect("Saving", { timeout: 0 });
 	hdrRes, hdrErr := execAllowErrorWithTransientPreemptionRetry(t, rHdr, `
 const v = await ui.page("https://app.example/hdr");
 return await v.expect({ role: "dialog", gone: true, notText: "Error" }, { timeout: 0 });
-`)
+`, nil)
 	if hdrErr == nil || !strings.Contains(string(hdrRes.Expectation), `"unreadable":"missing page snapshot"`) {
 		t.Fatalf("header-only page must fail as missing page snapshot: err=%v exp=%s", hdrErr, hdrRes.Expectation)
 	}
@@ -12725,7 +12771,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		})
 	}, Limits{})
 
-	sensView := execute(t, rSens, `return await ui.window(42, 88).observe();`)
+	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, nil)
 	sensDisp := compactText(sensView)
 	for _, leak := range []string{
 		"sk-secret-42",
@@ -12750,9 +12796,9 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		`const v = await ui.window(42, 88).observe(); return await v.openItem(999);`,
 		`const v = await ui.window(42, 88).observe(); return await v.openItem("AXButton", "DoesNotExist");`,
 	} {
-		_, err := rSens.Exec(t.Context(), t.Context(), lookupScript)
-		if err == nil {
-			t.Fatalf("expected missing target error for %s", lookupScript)
+		_, err := execAllowErrorWithTransientPreemptionRetry(t, rSens, lookupScript, nil)
+		if err == nil || isTransientQuickJSPreemption(err) {
+			t.Fatalf("expected missing target error for %s, got err=%v", lookupScript, err)
 		}
 		for _, leak := range []string{
 			"sk-unlabeled-999",
@@ -12795,7 +12841,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			"content":           []map[string]string{{"type": "text", "text": winWideRaw}},
 		})
 	}, Limits{})
-	winWideView := execute(t, rWinWide, `return await ui.window(42, 10).observe();`)
+	winWideView := execWithTransientPreemptionRetry(t, rWinWide, `return await ui.window(42, 10).observe();`, nil)
 	var curDataItem string
 	for _, ln := range strings.Split(compactText(winWideView), "\n") {
 		if strings.Contains(ln, "] DataItem \"Row_") {
@@ -12825,7 +12871,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			"content":           []map[string]string{{"type": "text", "text": tailOnlyRaw}},
 		})
 	}, Limits{})
-	tailOnlyView := execute(t, rTailOnly, `return await ui.window(42, 10).observe();`)
+	tailOnlyView := execWithTransientPreemptionRetry(t, rTailOnly, `return await ui.window(42, 10).observe();`, nil)
 	nonFooterLines := []string{}
 	for _, ln := range strings.Split(strings.TrimSpace(compactText(tailOnlyView)), "\n") {
 		if !strings.HasPrefix(ln, "- Compact view:") {
@@ -12860,7 +12906,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	rLinTable := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, _ Call) (json.RawMessage, error) {
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linTableRaw}}})
 	}, Limits{})
-	linTableView := execute(t, rLinTable, `return await ui.window(42, 1).observe();`)
+	linTableView := execWithTransientPreemptionRetry(t, rLinTable, `return await ui.window(42, 1).observe();`, nil)
 	for _, want := range []string{
 		`[41] table cell "file_11.txt" (selected)`,
 		`[42] table cell "110 KB"`,
@@ -12911,16 +12957,22 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			"content":           []map[string]string{{"type": "text", "text": diffText}},
 		})
 	}, Limits{})
-	macAttrRes := execute(t, rMacAttr, `
+	macAttrRes := execWithTransientPreemptionRetry(t, rMacAttr, `
 const v1 = await ui.window(42, 77).observe();
 const v2 = await v1.observe();
 return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.text.includes('RowName_14.txt') };
-`)
+`, func() error {
+		macDiffCall = 0
+		return nil
+	})
 	if string(macAttrRes.Value) != `{"hasRow1InDiff":true,"hasRow14InDiff":true}` {
 		t.Fatalf("unnumbered AXStaticText filenames lost on incremental diff rebuild: %s", macAttrRes.Value)
 	}
 	macDiffCall = 0
-	macAttrView := execute(t, rMacAttr, `return await ui.window(42, 77).observe();`)
+	macAttrView := execWithTransientPreemptionRetry(t, rMacAttr, `return await ui.window(42, 77).observe();`, func() error {
+		macDiffCall = 0
+		return nil
+	})
 	for _, want := range []string{
 		`RowName_01.txt`,
 		`[id=File14 focused actions=[open]]`,
@@ -12959,7 +13011,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			"content":           []map[string]string{{"type": "text", "text": dlgRaw}},
 		})
 	}, Limits{})
-	dlgView := execute(t, rDlg, `return await ui.window(42, 50).observe();`)
+	dlgView := execWithTransientPreemptionRetry(t, rDlg, `return await ui.window(42, 50).observe();`, nil)
 	for _, want := range []string{
 		`[253] AXRow "PinnedSelection" [selected]`,
 		`[254] AXButton "Apply"`,
@@ -12997,8 +13049,19 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 	hugeWarmup := true
 	rHuge := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		if hugeWarmup {
+			if c.Method == "hotkey" {
+				return json.Marshal(map[string]any{
+					"structuredContent": map[string]any{"snapshot_id": "sh0b", "pid": 42, "window_id": 77},
+					"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh0b\n\n- [0] AXWindow \"w_20.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
+				})
+			}
+			meta := map[string]any{}
+			if c.Method == "click" {
+				meta["selection_confirmed"] = true
+			}
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+				"_meta":             meta,
 				"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
 			})
 		}
@@ -13019,9 +13082,8 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
 		})
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
-	// Warm the desktop observe/compaction path before measuring the 480KB Finder snapshot,
+	// Warm the desktop observe/openItem/compaction path before measuring the 480KB Finder snapshot,
 	// retrying cleanly only on transient OS scheduling preemption.
-	var hugeRes Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			if err := warmQuickJSChild(t, rHuge); err != nil {
@@ -13030,27 +13092,33 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		}
 		hugeWarmup = true
 		hugeCalls = nil
-		if _, err := rHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 77).observe(); return 1;`); err != nil {
+		if _, err := rHuge.Exec(t.Context(), t.Context(), `
+let v = await ui.window(42, 77).observe();
+await v.openItem("w_20.txt");
+return 1;
+`); err != nil {
 			return err
 		}
 		if err := rHuge.Reset(t.Context()); err != nil {
 			return err
 		}
 		hugeWarmup = false
-		var err error
-		hugeRes, err = rHuge.Exec(t.Context(), t.Context(), `
+		hugeRes, err := rHuge.Exec(t.Context(), t.Context(), `
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
 return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 `)
-		return err
+		if err != nil {
+			return err
+		}
+		if string(hugeRes.Value) != `{"opened":true}` {
+			t.Fatalf("480KB Finder openItem failed within 100ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
+		}
+		if strings.Join(hugeCalls, ",") != "get_window_state,click,hotkey" {
+			t.Fatalf("unexpected 480KB openItem call sequence: %v", hugeCalls)
+		}
+		return nil
 	})
-	if string(hugeRes.Value) != `{"opened":true}` {
-		t.Fatalf("480KB Finder openItem failed within 100ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
-	}
-	if strings.Join(hugeCalls, ",") != "get_window_state,click,hotkey" {
-		t.Fatalf("unexpected 480KB openItem call sequence: %v", hugeCalls)
-	}
 }
 
 func TestFinderSafetyAndEdgeCaseRegressions(t *testing.T) {
