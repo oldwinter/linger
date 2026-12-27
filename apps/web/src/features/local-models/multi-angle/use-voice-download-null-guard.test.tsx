@@ -3120,4 +3120,745 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
     expect(hasActiveMultimodalJob(inertStatus)).toBe(false);
     expect(resolvePollingMs(inertStatus)).toBe(10_000);
   });
+
+  it("ignores non-OCR models even when ocr.model points to an installed ASR model in both orders (R4 P2-1)", async () => {
+    const installedOnnxEngine = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      supported: true,
+    };
+    const installedPPOCRv6 = {
+      id: "pp-ocrv6-medium",
+      name: "PP-OCRv6 Medium",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+    const installedAsr = {
+      id: asrId,
+      name: "Qwen3-ASR 0.6B",
+      engine: "mlx-audio",
+      modality: "audio",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+    const installedEmbedding = {
+      id: "qwen3-embedding-0.6b-onnx",
+      name: "Qwen3 Embedding 0.6B ONNX",
+      engine: "onnx-runtime",
+      modality: "retrieval",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    const seenOcrModels: Array<string | undefined> = [];
+    runtime.server.on("POST", `${root}local-models/ocr`, ({ body }) => {
+      const payload = body as { model?: string };
+      seenOcrModels.push(payload.model);
+      return {
+        latency_ms: 11,
+        lines: [{ bbox: [[0, 0]], confidence: 0.99, text: "OCR OK" }],
+        model: payload.model ?? "",
+        provider: "CoreMLExecutionProvider",
+        text: "OCR OK",
+      };
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const dualOrderCases = [
+      {
+        designatedModel: installedAsr.id,
+        models: [installedAsr, installedPPOCRv6],
+      },
+      {
+        designatedModel: installedAsr.id,
+        models: [installedPPOCRv6, installedAsr],
+      },
+      {
+        designatedModel: installedEmbedding.id,
+        models: [installedEmbedding, installedPPOCRv6],
+      },
+      {
+        designatedModel: installedEmbedding.id,
+        models: [installedPPOCRv6, installedEmbedding],
+      },
+    ];
+
+    for (const [index, testCase] of dualOrderCases.entries()) {
+      const status = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        ocr: { model: testCase.designatedModel },
+        engines: [installedOnnxEngine],
+        models: testCase.models,
+      });
+
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <OcrTesterCard
+                computerId={computerId}
+                liveStatus={status}
+                offline={false}
+                onManageAction={() => undefined}
+                onOpenVisionModels={() => undefined}
+                readOnly={false}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(document.querySelector("[data-ocr-tester]")).not.toBeNull();
+      const fileInput = document.querySelector<HTMLInputElement>(
+        "[data-ocr-file-input]",
+      );
+      expect(fileInput).not.toBeNull();
+      const sampleFile = new File(["fake-png"], `sample-${index}.png`, {
+        type: "image/png",
+      });
+      fireEvent.change(fileInput!, { target: { files: [sampleFile] } });
+
+      const runButton = await screen.findByRole("button", {
+        name: /Recognize text/i,
+      });
+      fireEvent.click(runButton);
+
+      await waitFor(() => {
+        expect(seenOcrModels).toHaveLength(index + 1);
+      });
+      expect(seenOcrModels[index]).toBe("pp-ocrv6-medium");
+      unmount();
+    }
+
+    // Without any OCR-modality model, a misconfigured ASR ocr.model must not mark OCR installed or hijack Download.
+    const manageActions: unknown[] = [];
+    const asrOnlyStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      ocr: { model: installedAsr.id },
+      engines: [installedOnnxEngine],
+      models: [installedAsr],
+    });
+    const { unmount: unmountAsrOnly } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={asrOnlyStatus}
+              offline={false}
+              onManageAction={(req) => {
+                manageActions.push(req);
+              }}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(document.querySelector("[data-ocr-tester-setup]")).not.toBeNull();
+    expect(document.querySelector("[data-ocr-tester]")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Download PP-OCRv6/i }));
+    expect(manageActions).toEqual([
+      {
+        action: "download",
+        target_id: "pp-ocrv6-medium",
+        target_type: "model",
+      },
+    ]);
+    unmountAsrOnly();
+
+    // A valid designated OCR-modality model still wins over PP-OCRv6.
+    const designatedOcrModel = {
+      id: "custom-ocr-v2",
+      name: "Custom OCR v2",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+    const validDesignatedStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      ocr: { model: designatedOcrModel.id },
+      engines: [installedOnnxEngine],
+      models: [installedPPOCRv6, designatedOcrModel],
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={validDesignatedStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              onOpenVisionModels={() => undefined}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const fileInput = document.querySelector<HTMLInputElement>(
+      "[data-ocr-file-input]",
+    );
+    fireEvent.change(fileInput!, {
+      target: {
+        files: [
+          new File(["fake-png"], "designated.png", { type: "image/png" }),
+        ],
+      },
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Recognize text/i }),
+    );
+    await waitFor(() => {
+      expect(seenOcrModels).toHaveLength(dualOrderCases.length + 1);
+    });
+    expect(seenOcrModels.at(-1)).toBe("custom-ocr-v2");
+  });
+
+  it("blocks engine-less remove across all rows sharing a model or engine ID when any sibling row is busy or unknown/missing state in both orders (R4 P2-2)", () => {
+    const wrongEngineInstalled = {
+      id: "pp-ocrv6-medium",
+      name: "PP-OCRv6 Medium",
+      engine: "wrong-engine",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+    const unrelatedInstalled = {
+      id: "other-ocr-model",
+      name: "Other OCR Model",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+
+    const conflictingOnnxVariants: Array<{
+      readonly label: string;
+      readonly row: Record<string, unknown>;
+    }> = [
+      {
+        label: "removing",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "removing",
+          installed: true,
+          can_download: false,
+          can_remove: false,
+          supported: true,
+        },
+      },
+      {
+        label: "downloading",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "downloading",
+          installed: false,
+          can_download: false,
+          can_remove: false,
+          supported: true,
+        },
+      },
+      {
+        label: "loading",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "loading",
+          installed: true,
+          can_remove: false,
+        },
+      },
+      {
+        label: "starting",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "starting",
+          installed: true,
+          can_remove: false,
+        },
+      },
+      {
+        label: "running job",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "installed",
+          installed: true,
+          can_remove: true,
+          job: { id: "j-rm", action: "remove", status: "running", phase: "rm" },
+        },
+      },
+      {
+        label: "missing state",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          installed: true,
+        },
+      },
+      {
+        label: "unknown state",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "migrating",
+          installed: true,
+        },
+      },
+      {
+        label: "cross-modality removing",
+        row: {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "audio",
+          state: "removing",
+          installed: true,
+          can_remove: false,
+        },
+      },
+    ];
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    for (const variant of conflictingOnnxVariants) {
+      const orders = [
+        [wrongEngineInstalled, variant.row, unrelatedInstalled],
+        [variant.row, wrongEngineInstalled, unrelatedInstalled],
+      ];
+
+      for (const models of orders) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines: [],
+          models,
+        };
+
+        const normalized = normalizeMultimodalStatus(rawPayload);
+        const targetRows = (normalized.models ?? []).filter(
+          (mdl) => mdl.id === "pp-ocrv6-medium",
+        );
+        expect(targetRows.length, variant.label).toBeGreaterThanOrEqual(2);
+        for (const row of targetRows) {
+          expect(row.can_remove, variant.label).toBe(false);
+        }
+        expect(
+          normalized.models?.find((mdl) => mdl.id === "other-ocr-model")
+            ?.can_remove,
+          variant.label,
+        ).toBe(true);
+
+        // Verify both normalized and raw unnormalized status block Remove in MultiAngleMultimodalPanel.
+        for (const status of [
+          normalized,
+          parseMalformedStatus(JSON.stringify(rawPayload)),
+        ]) {
+          const manageActions: unknown[] = [];
+          const { unmount } = render(
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <MemoryRouter>
+                  <MultiAngleMultimodalPanel
+                    focus="ocr"
+                    liveStatus={status}
+                    offline={false}
+                    onManageAction={(req) => {
+                      manageActions.push(req);
+                    }}
+                    readOnly={false}
+                  />
+                </MemoryRouter>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>,
+          );
+
+          expect(
+            screen.queryByRole("button", { name: /Remove PP-OCRv6 Medium/i }),
+            variant.label,
+          ).toBeNull();
+          const unrelatedRemoveButton = screen.getByRole("button", {
+            name: /Remove Other OCR Model/i,
+          });
+          fireEvent.click(unrelatedRemoveButton);
+          expect(manageActions, variant.label).toEqual([
+            {
+              action: "remove",
+              target_id: "other-ocr-model",
+              target_type: "model",
+            },
+          ]);
+          unmount();
+        }
+      }
+    }
+
+    // Also verify conflicting duplicate engine rows block uninstall in both orders (normalized & unnormalized).
+    const installedOnnx = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      can_uninstall: true,
+      supported: true,
+    };
+    const conflictingEngines = [
+      {
+        id: "onnx-runtime",
+        name: "ONNX Runtime",
+        modality: "ocr",
+        state: "uninstalling",
+      },
+      {
+        id: "onnx-runtime",
+        name: "ONNX Runtime",
+        modality: "ocr",
+        state: "starting",
+      },
+      {
+        id: "onnx-runtime",
+        name: "ONNX Runtime",
+        modality: "ocr",
+        installed: true,
+      },
+    ];
+    for (const conflict of conflictingEngines) {
+      for (const engines of [
+        [installedOnnx, conflict],
+        [conflict, installedOnnx],
+      ]) {
+        const rawEnginePayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines,
+          models: [],
+        };
+        const normalizedEngineStatus =
+          normalizeMultimodalStatus(rawEnginePayload);
+        expect(normalizedEngineStatus.engines?.[0]?.can_uninstall).toBe(false);
+
+        const unnormalizedEngineStatus = parseMalformedStatus(
+          JSON.stringify(rawEnginePayload),
+        );
+        const { unmount } = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <MultiAngleMultimodalPanel
+                  focus="ocr"
+                  liveStatus={unnormalizedEngineStatus}
+                  offline={false}
+                  onManageAction={() => undefined}
+                  readOnly={false}
+                />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+        expect(
+          screen.queryByRole("button", { name: /Uninstall ONNX Runtime/i }),
+        ).toBeNull();
+        unmount();
+      }
+    }
+  });
+
+  it("ranks active busy states strictly above completeness score in both orders so complete absent rows never drop 1.5s polling (R4 P3)", () => {
+    const runtime = createTestTeamHubRuntime();
+    const options = localMultimodalStatusQueryOptions(
+      runtime.client,
+      tenantId,
+      computerId,
+    );
+    const resolvePollingMs = (
+      data: LocalMultimodalStatusView | undefined,
+    ): number | false | undefined =>
+      typeof options.refetchInterval === "function"
+        ? options.refetchInterval({
+            state: { data },
+          } as Parameters<typeof options.refetchInterval>[0])
+        : options.refetchInterval;
+
+    const completeAbsentModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "absent",
+      installed: false,
+      can_download: true,
+      can_remove: false,
+      supported: true,
+    };
+    const partialDownloadingModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "downloading",
+    };
+    const partialRemovingModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "removing",
+    };
+    const partialRunningJobModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      job: {
+        id: "job-partial",
+        action: "download",
+        status: "running",
+        phase: "downloading",
+      },
+    };
+    const completeInstalledModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+
+    // Dual-order: [completeAbsent, partialDownloading] and [partialDownloading, completeAbsent].
+    for (const models of [
+      [completeAbsentModel, partialDownloadingModel],
+      [partialDownloadingModel, completeAbsentModel],
+    ]) {
+      const normalized = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        engines: [],
+        models,
+      });
+      expect(normalized.models).toHaveLength(1);
+      expect(normalized.models?.[0]?.state).toBe("downloading");
+      expect(hasActiveMultimodalJob(normalized)).toBe(true);
+      expect(resolvePollingMs(normalized)).toBe(1_500);
+    }
+
+    // Dual-order: partial removing beats both complete absent and complete installed.
+    for (const baseline of [completeAbsentModel, completeInstalledModel]) {
+      for (const models of [
+        [baseline, partialRemovingModel],
+        [partialRemovingModel, baseline],
+      ]) {
+        const normalized = normalizeMultimodalStatus({
+          computer_id: computerId,
+          online: true,
+          available: true,
+          engines: [],
+          models,
+        });
+        expect(normalized.models).toHaveLength(1);
+        expect(normalized.models?.[0]?.state).toBe("removing");
+        expect(normalized.models?.[0]?.can_remove).toBe(false);
+        expect(hasActiveMultimodalJob(normalized)).toBe(true);
+        expect(resolvePollingMs(normalized)).toBe(1_500);
+      }
+    }
+
+    // Dual-order: partial running job beats complete absent.
+    for (const models of [
+      [completeAbsentModel, partialRunningJobModel],
+      [partialRunningJobModel, completeAbsentModel],
+    ]) {
+      const normalized = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        engines: [],
+        models,
+      });
+      expect(normalized.models).toHaveLength(1);
+      expect(normalized.models?.[0]?.job?.status).toBe("running");
+      expect(hasActiveMultimodalJob(normalized)).toBe(true);
+      expect(resolvePollingMs(normalized)).toBe(1_500);
+    }
+
+    // Dual-order: engine partial installing / uninstalling beats complete absent engine.
+    const completeAbsentEngine = {
+      id: "onnx-runtime",
+      state: "absent",
+      installed: false,
+      can_install: true,
+      can_uninstall: false,
+      supported: true,
+    };
+    for (const activeState of ["installing", "uninstalling"] as const) {
+      const partialActiveEngine = {
+        id: "onnx-runtime",
+        state: activeState,
+      };
+      for (const engines of [
+        [completeAbsentEngine, partialActiveEngine],
+        [partialActiveEngine, completeAbsentEngine],
+      ]) {
+        const normalized = normalizeMultimodalStatus({
+          computer_id: computerId,
+          online: true,
+          available: true,
+          engines,
+          models: [],
+        });
+        expect(normalized.engines).toHaveLength(1);
+        expect(normalized.engines?.[0]?.state).toBe(activeState);
+        expect(hasActiveMultimodalJob(normalized)).toBe(true);
+        expect(resolvePollingMs(normalized)).toBe(1_500);
+      }
+    }
+
+    // Dual-order: recognized transition states (loading/starting) beat complete absent/installed,
+    // while schema-valid downloading still beats non-schema loading with more fields.
+    for (const transitionState of ["loading", "starting"] as const) {
+      const partialTransition = {
+        id: "m1",
+        engine: "mlx-audio",
+        state: transitionState,
+      };
+      for (const models of [
+        [completeAbsentModel, partialTransition],
+        [partialTransition, completeAbsentModel],
+      ]) {
+        const normalized = normalizeMultimodalStatus({
+          computer_id: computerId,
+          online: true,
+          available: true,
+          engines: [],
+          models,
+        });
+        expect(normalized.models).toHaveLength(1);
+        expect(normalized.models?.[0]?.can_download).toBe(false);
+        expect(normalized.models?.[0]?.can_remove).toBe(false);
+      }
+    }
+
+    const richerLoadingModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "loading",
+      installed: false,
+      can_download: false,
+      supported: true,
+    };
+    for (const models of [
+      [richerLoadingModel, partialDownloadingModel],
+      [partialDownloadingModel, richerLoadingModel],
+    ]) {
+      const normalized = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        engines: [],
+        models,
+      });
+      expect(normalized.models).toHaveLength(1);
+      expect(normalized.models?.[0]?.state).toBe("downloading");
+      expect(hasActiveMultimodalJob(normalized)).toBe(true);
+      expect(resolvePollingMs(normalized)).toBe(1_500);
+    }
+
+    // Among two active rows of equal active priority, the more complete row wins in both orders.
+    const completeDownloadingModel = {
+      id: "m1",
+      engine: "mlx-audio",
+      state: "downloading",
+      installed: false,
+      can_download: false,
+      supported: true,
+      job: {
+        id: "job-rich",
+        action: "download",
+        status: "running",
+        phase: "downloading",
+        done_bytes: 50,
+        total_bytes: 100,
+      },
+    };
+    for (const models of [
+      [partialDownloadingModel, completeDownloadingModel],
+      [completeDownloadingModel, partialDownloadingModel],
+    ]) {
+      const normalized = normalizeMultimodalStatus({
+        computer_id: computerId,
+        online: true,
+        available: true,
+        engines: [],
+        models,
+      });
+      expect(normalized.models).toHaveLength(1);
+      expect(normalized.models?.[0]?.state).toBe("downloading");
+      expect(normalized.models?.[0]?.job?.id).toBe("job-rich");
+      expect(hasActiveMultimodalJob(normalized)).toBe(true);
+      expect(resolvePollingMs(normalized)).toBe(1_500);
+    }
+  });
 });

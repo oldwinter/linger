@@ -533,36 +533,64 @@ function normalizeMultimodalArbiterStatus(
 }
 
 interface RankedMultimodalEntry<T> {
+  readonly activePriority: number;
+  readonly blocksDestructive: boolean;
   readonly key: string;
   readonly rank: number;
   readonly statePriority: number;
+  readonly targetId: string;
   readonly value: T;
 }
 
 const COMPLETE_MULTIMODAL_ROW_RANK = 100;
 
-const ACTIVE_MULTIMODAL_STATES = new Set([
+const BUSY_MULTIMODAL_STATES = new Set([
   "downloading",
   "installing",
   "removing",
   "uninstalling",
   "loading",
   "starting",
-  "running",
 ]);
 
 const INERT_MULTIMODAL_STATES = new Set(["absent", "idle"]);
+
+function normalizeStateToken(rawState: unknown): string {
+  return typeof rawState === "string" ? rawState.trim().toLowerCase() : "";
+}
+
+function isBusyMultimodalStateToken(rawState: unknown): boolean {
+  const token = normalizeStateToken(rawState);
+  return token.length > 0 && BUSY_MULTIMODAL_STATES.has(token);
+}
+
+function multimodalActivePriority(
+  rawState: unknown,
+  hasValidState: boolean,
+  normalizedState: string,
+  job: LocalMultimodalJobStatus | undefined,
+): number {
+  if (
+    (hasValidState && BUSY_MULTIMODAL_STATES.has(normalizedState)) ||
+    job?.status === "running"
+  ) {
+    return 2;
+  }
+  if (isBusyMultimodalStateToken(rawState)) {
+    return 1;
+  }
+  return 0;
+}
 
 function multimodalStatePriority(
   rawState: unknown,
   normalizedState: string,
   job: LocalMultimodalJobStatus | undefined,
 ): number {
-  const rawToken =
-    typeof rawState === "string" ? rawState.trim().toLowerCase() : "";
+  const rawToken = normalizeStateToken(rawState);
   if (
-    ACTIVE_MULTIMODAL_STATES.has(normalizedState) ||
-    ACTIVE_MULTIMODAL_STATES.has(rawToken) ||
+    BUSY_MULTIMODAL_STATES.has(normalizedState) ||
+    BUSY_MULTIMODAL_STATES.has(rawToken) ||
     job?.status === "running"
   ) {
     return 2;
@@ -579,35 +607,50 @@ function multimodalStatePriority(
 function normalizeRankedEntries<T>(
   rawList: unknown,
   normalize: (item: unknown) => RankedMultimodalEntry<T> | undefined,
-): T[] {
-  if (!Array.isArray(rawList)) return [];
+): { readonly blockedTargetIds: ReadonlySet<string>; readonly entries: T[] } {
+  if (!Array.isArray(rawList)) {
+    return { blockedTargetIds: new Set<string>(), entries: [] };
+  }
   const entries: T[] = [];
+  const blockedTargetIds = new Set<string>();
   const bestByKey = new Map<
     string,
-    { index: number; rank: number; statePriority: number }
+    {
+      activePriority: number;
+      index: number;
+      rank: number;
+      statePriority: number;
+    }
   >();
   for (const rawItem of rawList) {
     const candidate = normalize(rawItem);
     if (!candidate) continue;
+    if (candidate.blocksDestructive) {
+      blockedTargetIds.add(candidate.targetId);
+    }
     const existing = bestByKey.get(candidate.key);
     if (!existing) {
       bestByKey.set(candidate.key, {
+        activePriority: candidate.activePriority,
         index: entries.length,
         rank: candidate.rank,
         statePriority: candidate.statePriority,
       });
       entries.push(candidate.value);
     } else if (
-      candidate.rank > existing.rank ||
-      (candidate.rank === existing.rank &&
-        candidate.statePriority > existing.statePriority)
+      candidate.activePriority > existing.activePriority ||
+      (candidate.activePriority === existing.activePriority &&
+        (candidate.rank > existing.rank ||
+          (candidate.rank === existing.rank &&
+            candidate.statePriority > existing.statePriority)))
     ) {
       entries[existing.index] = candidate.value;
+      existing.activePriority = candidate.activePriority;
       existing.rank = candidate.rank;
       existing.statePriority = candidate.statePriority;
     }
   }
-  return entries;
+  return { blockedTargetIds, entries };
 }
 
 function normalizeMultimodalEngineEntry(
@@ -649,10 +692,13 @@ function normalizeMultimodalEngineEntry(
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
   const normalizedState = state ?? "absent";
-  const engineBusy =
-    state === "installing" ||
-    state === "uninstalling" ||
-    job?.status === "running";
+  const activePriority = multimodalActivePriority(
+    raw.state,
+    hasValidState,
+    normalizedState,
+    job,
+  );
+  const engineBusy = activePriority > 0;
   const canUninstall =
     hasValidState &&
     !engineBusy &&
@@ -661,9 +707,12 @@ function normalizeMultimodalEngineEntry(
     raw.can_uninstall === true;
 
   return {
+    activePriority,
+    blocksDestructive: !hasValidState || engineBusy,
     key: id,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
+    targetId: id,
     value: {
       id: id as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
@@ -735,10 +784,13 @@ function normalizeMultimodalModelEntry(
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
   const normalizedState = state ?? "absent";
-  const modelBusy =
-    state === "downloading" ||
-    state === "removing" ||
-    job?.status === "running";
+  const activePriority = multimodalActivePriority(
+    raw.state,
+    hasValidState,
+    normalizedState,
+    job,
+  );
+  const modelBusy = activePriority > 0;
   const canRemove =
     hasValidState &&
     !modelBusy &&
@@ -747,9 +799,12 @@ function normalizeMultimodalModelEntry(
     raw.can_remove === true;
 
   return {
+    activePriority,
+    blocksDestructive: !hasValidState || modelBusy,
     key: `${engine ?? ""}\0${id}`,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
+    targetId: id,
     value: {
       id,
       name: asString(raw.name) ?? "",
@@ -807,9 +862,7 @@ function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
   const error = normalizeMultimodalError(raw.error);
   const state = isCustomState(raw.state) ? raw.state : undefined;
   const customBusy =
-    state === "downloading" ||
-    state === "removing" ||
-    job?.status === "running";
+    isBusyMultimodalStateToken(raw.state) || job?.status === "running";
   const canRemove =
     state !== undefined &&
     !customBusy &&
@@ -867,14 +920,26 @@ export function normalizeMultimodalStatus(
   const video = normalizeMultimodalVideoStatus(raw.video);
   const ocr = normalizeMultimodalOcrStatus(raw.ocr);
   const arbiter = normalizeMultimodalArbiterStatus(raw.arbiter);
-  const engines = normalizeRankedEntries(
-    raw.engines,
-    normalizeMultimodalEngineEntry,
-  );
-  const models = normalizeRankedEntries(
-    raw.models,
-    normalizeMultimodalModelEntry,
-  );
+  const { blockedTargetIds: blockedEngineIds, entries: normalizedEngines } =
+    normalizeRankedEntries(raw.engines, normalizeMultimodalEngineEntry);
+  const { blockedTargetIds: blockedModelIds, entries: normalizedModels } =
+    normalizeRankedEntries(raw.models, normalizeMultimodalModelEntry);
+  const engines =
+    blockedEngineIds.size > 0
+      ? normalizedEngines.map((engine) =>
+          blockedEngineIds.has(engine.id) && engine.can_uninstall
+            ? { ...engine, can_uninstall: false }
+            : engine,
+        )
+      : normalizedEngines;
+  const models =
+    blockedModelIds.size > 0
+      ? normalizedModels.map((model) =>
+          blockedModelIds.has(model.id) && model.can_remove
+            ? { ...model, can_remove: false }
+            : model,
+        )
+      : normalizedModels;
   const customModels = Array.isArray(raw.custom_models)
     ? raw.custom_models
         .map(normalizeCustomModel)
@@ -942,8 +1007,7 @@ export function hasActiveMultimodalJob(
   const engineBusy = engines.some(
     (eng) =>
       isPlainObject(eng) &&
-      (eng.state === "installing" ||
-        eng.state === "uninstalling" ||
+      (isBusyMultimodalStateToken(eng.state) ||
         (isPlainObject(eng.job) && eng.job.status === "running")),
   );
   if (engineBusy) return true;
@@ -951,8 +1015,7 @@ export function hasActiveMultimodalJob(
   const modelBusy = models.some(
     (mdl) =>
       isPlainObject(mdl) &&
-      (mdl.state === "downloading" ||
-        mdl.state === "removing" ||
+      (isBusyMultimodalStateToken(mdl.state) ||
         (isPlainObject(mdl.job) && mdl.job.status === "running")),
   );
   if (modelBusy) return true;

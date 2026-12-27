@@ -56,15 +56,14 @@ function selectOcrModel(
   let bestScore = -1;
 
   for (const model of models) {
+    if (model.modality !== "ocr") {
+      continue;
+    }
+
     const isDesignated =
       normalizedDesignatedId !== undefined &&
       model.id === normalizedDesignatedId;
     const isCanonical = model.id === PP_OCRV6_MODEL_ID;
-    const isOcrModality = model.modality === "ocr";
-    if (!isDesignated && !isCanonical && !isOcrModality) {
-      continue;
-    }
-
     const isOnnxEngine = model.engine === ONNX_ENGINE_ID;
     const hasEngine =
       typeof model.engine === "string" && model.engine.trim().length > 0;
@@ -93,9 +92,6 @@ function selectOcrModel(
       score += 50;
     }
 
-    if (isOcrModality) {
-      score += 25;
-    }
     if (model.supported === true) {
       score += 20;
     }

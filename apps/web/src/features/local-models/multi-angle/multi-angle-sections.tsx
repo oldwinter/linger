@@ -54,12 +54,54 @@ const BUSY_MULTIMODAL_STATES = new Set<string>([
   "removing",
   "uninstalling",
   "loading",
+  "starting",
+]);
+const VALID_ENGINE_STATES = new Set<string>([
+  "absent",
+  "installing",
+  "installed",
+  "uninstalling",
+  "failed",
+]);
+const VALID_MODEL_STATES = new Set<string>([
+  "absent",
+  "downloading",
+  "installed",
+  "removing",
+  "failed",
 ]);
 const VALID_DESTRUCTIVE_ENGINE_STATES = new Set<string>([
   "installed",
   "failed",
 ]);
 const VALID_DESTRUCTIVE_MODEL_STATES = new Set<string>(["installed", "failed"]);
+
+function isBusyMultimodalRow(row: {
+  readonly job?: unknown;
+  readonly state?: unknown;
+}): boolean {
+  const job = row.job;
+  if (
+    typeof job === "object" &&
+    job !== null &&
+    !Array.isArray(job) &&
+    "status" in job &&
+    job.status === "running"
+  ) {
+    return true;
+  }
+  if (typeof row.state !== "string") return false;
+  return BUSY_MULTIMODAL_STATES.has(row.state.trim().toLowerCase());
+}
+
+function isDestructiveTargetBlocked(
+  row: { readonly job?: unknown; readonly state?: unknown },
+  validStates: ReadonlySet<string>,
+): boolean {
+  if (isBusyMultimodalRow(row)) return true;
+  if (typeof row.state !== "string") return true;
+  return !validStates.has(row.state);
+}
 
 function isNonNullObject<T extends object>(
   value: T | null | undefined,
@@ -518,12 +560,16 @@ function CrossPlatformEngineRow({
   onnxAccelBadgeText,
   onManageAction,
   pendingTargetKey,
+  targetBusy,
+  targetUninstallBlocked,
 }: {
   readonly canMutate: boolean;
   readonly engine: LocalMultimodalEngineView;
   readonly onnxAccelBadgeText?: string | null;
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
   readonly pendingTargetKey?: string | null;
+  readonly targetBusy: boolean;
+  readonly targetUninstallBlocked: boolean;
 }) {
   const t = useT();
   const lm = localModelsMessages;
@@ -548,13 +594,10 @@ function CrossPlatformEngineRow({
   const pending = pendingTargetKey === key;
   const engineState: string | undefined =
     typeof engine.state === "string" ? engine.state : undefined;
-  const engineJobRunning =
-    isNonNullObject(engine.job) && engine.job.status === "running";
-  const engineStateBusy =
-    engineJobRunning ||
-    (engineState !== undefined && BUSY_MULTIMODAL_STATES.has(engineState));
+  const engineStateBusy = targetBusy || isBusyMultimodalRow(engine);
   const busy = pending || engineStateBusy;
   const canSafelyUninstall =
+    !targetUninstallBlocked &&
     installed &&
     canUninstall &&
     !engineStateBusy &&
@@ -726,11 +769,15 @@ function CrossPlatformModelRow({
   model,
   onManageAction,
   pendingTargetKey,
+  targetBusy,
+  targetRemoveBlocked,
 }: {
   readonly canMutate: boolean;
   readonly model: LocalMultimodalModelView;
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
   readonly pendingTargetKey?: string | null;
+  readonly targetBusy: boolean;
+  readonly targetRemoveBlocked: boolean;
 }) {
   const t = useT();
   const lm = localModelsMessages;
@@ -749,13 +796,10 @@ function CrossPlatformModelRow({
   const pending = pendingTargetKey === key;
   const modelState: string | undefined =
     typeof model.state === "string" ? model.state : undefined;
-  const modelJobRunning =
-    isNonNullObject(model.job) && model.job.status === "running";
-  const modelStateBusy =
-    modelJobRunning ||
-    (modelState !== undefined && BUSY_MULTIMODAL_STATES.has(modelState));
+  const modelStateBusy = targetBusy || isBusyMultimodalRow(model);
   const busy = pending || modelStateBusy;
   const canSafelyRemove =
+    !targetRemoveBlocked &&
     installed &&
     canRemove &&
     !modelStateBusy &&
@@ -995,12 +1039,43 @@ export function MultiAngleMultimodalPanel({
   readonly readOnly: boolean;
 }) {
   const t = useT();
-  const engines = (
+  const allEngines = (
     Array.isArray(liveStatus?.engines) ? liveStatus.engines : []
-  ).filter((eng) => {
-    if (!isNonNullObject(eng) || typeof eng.id !== "string" || !eng.id.trim()) {
-      return false;
+  ).filter(
+    (eng) =>
+      isNonNullObject(eng) &&
+      typeof eng.id === "string" &&
+      eng.id.trim().length > 0,
+  );
+  const allModels = (
+    Array.isArray(liveStatus?.models) ? liveStatus.models : []
+  ).filter(
+    (mdl) =>
+      isNonNullObject(mdl) &&
+      typeof mdl.id === "string" &&
+      mdl.id.trim().length > 0,
+  );
+  const busyEngineIds = new Set<string>();
+  const blockedEngineUninstallIds = new Set<string>();
+  for (const eng of allEngines) {
+    if (isBusyMultimodalRow(eng)) {
+      busyEngineIds.add(eng.id);
     }
+    if (isDestructiveTargetBlocked(eng, VALID_ENGINE_STATES)) {
+      blockedEngineUninstallIds.add(eng.id);
+    }
+  }
+  const busyModelIds = new Set<string>();
+  const blockedModelRemoveIds = new Set<string>();
+  for (const mdl of allModels) {
+    if (isBusyMultimodalRow(mdl)) {
+      busyModelIds.add(mdl.id);
+    }
+    if (isDestructiveTargetBlocked(mdl, VALID_MODEL_STATES)) {
+      blockedModelRemoveIds.add(mdl.id);
+    }
+  }
+  const engines = allEngines.filter((eng) => {
     if (focus === "all") return true;
     if (focus === "retrieval") {
       return eng.modality === "retrieval" || eng.id === "onnx-runtime";
@@ -1010,12 +1085,7 @@ export function MultiAngleMultimodalPanel({
     }
     return eng.modality === "image" || eng.modality === "video";
   });
-  const models = (
-    Array.isArray(liveStatus?.models) ? liveStatus.models : []
-  ).filter((mdl) => {
-    if (!isNonNullObject(mdl) || typeof mdl.id !== "string" || !mdl.id.trim()) {
-      return false;
-    }
+  const models = allModels.filter((mdl) => {
     if (focus === "all") return true;
     if (focus === "retrieval") return mdl.modality === "retrieval";
     if (focus === "ocr") return mdl.modality === "ocr";
@@ -1101,6 +1171,10 @@ export function MultiAngleMultimodalPanel({
                   onnxAccelBadgeText={onnxAccelBadgeText}
                   onManageAction={onManageAction}
                   pendingTargetKey={pendingTargetKey}
+                  targetBusy={busyEngineIds.has(engine.id)}
+                  targetUninstallBlocked={blockedEngineUninstallIds.has(
+                    engine.id,
+                  )}
                 />
               ))}
             </div>
@@ -1114,6 +1188,8 @@ export function MultiAngleMultimodalPanel({
                   model={model}
                   onManageAction={onManageAction}
                   pendingTargetKey={pendingTargetKey}
+                  targetBusy={busyModelIds.has(model.id)}
+                  targetRemoveBlocked={blockedModelRemoveIds.has(model.id)}
                 />
               ))}
             </ul>
