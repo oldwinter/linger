@@ -288,11 +288,26 @@ func (t *Transport) Diagnostics() RouteDiagnostics {
 }
 
 // DiagnosticsWithSeq returns Diagnostics together with the transport's monotonic
-// routeSeq under a single t.mu.RLock().
+// routeSeq under a single t.mu.RLock(). If the cached session has already closed
+// before its close callback ran, it upgrades to a write lock to clear t.session
+// and advance routeSeq atomically.
 func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
 	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.diagnosticsLocked(), t.routeSeq
+	if t.session == nil || t.session.Err() == nil {
+		diag, seq := t.diagnosticsLocked(), t.routeSeq
+		t.mu.RUnlock()
+		return diag, seq
+	}
+	t.mu.RUnlock()
+
+	t.mu.Lock()
+	if t.session != nil && t.session.Err() != nil {
+		t.session = nil
+		t.routeSeq = t.routeSeqClock.Add(1)
+	}
+	diag, seq := t.diagnosticsLocked(), t.routeSeq
+	t.mu.Unlock()
+	return diag, seq
 }
 
 func (t *Transport) diagnosticsLocked() RouteDiagnostics {
@@ -399,6 +414,7 @@ func (t *Transport) Suspended() bool {
 func (t *Transport) SetPreferredRoute(route string) {
 	t.mu.Lock()
 	t.preferredRoute = NormalizePreferredRoute(route)
+	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
 }
 
@@ -424,6 +440,7 @@ func (t *Transport) SetRelaySPKIPins(endpointURL string, pins []string) error {
 	} else {
 		t.relaySPKIPins[key] = append([]string(nil), pins...)
 	}
+	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
 	return nil
 }
@@ -474,6 +491,7 @@ func (t *Transport) SetRelayStaticPublicKey(endpointURL, staticPublicKey string)
 	} else {
 		t.relayStaticPublicKeys[key] = canonical
 	}
+	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
 	return nil
 }
@@ -791,6 +809,9 @@ func (t *Transport) dialOne(
 			sessMu.Unlock()
 			t.handleSessionRevoked(s, err)
 		},
+		OnClosed: func(closedSess *Session) {
+			t.onSessionClosed(closedSess)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -801,6 +822,18 @@ func (t *Transport) dialOne(
 	return sess, nil
 }
 
+func (t *Transport) onSessionClosed(sess *Session) {
+	if sess == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.session == sess {
+		t.session = nil
+		t.routeSeq = t.routeSeqClock.Add(1)
+	}
+	t.mu.Unlock()
+}
+
 func (t *Transport) handleSessionRTT(sess *Session, rtt time.Duration) {
 	t.mu.Lock()
 	if t.closed || (sess != nil && t.session != sess) {
@@ -809,6 +842,7 @@ func (t *Transport) handleSessionRTT(sess *Session, rtt time.Duration) {
 	}
 	t.lastRTT = rtt
 	t.updatedAt = time.Now().UTC()
+	t.routeSeq = t.routeSeqClock.Add(1)
 	cb := t.onRTTUpdated
 	t.mu.Unlock()
 	if cb != nil {
@@ -1049,7 +1083,11 @@ func (t *Transport) installSessionForCtx(
 	old := t.session
 	prevTier := t.activeTier
 	prevEndpoint := t.activeEndpoint
-	t.session = sess
+	if sess.Err() == nil {
+		t.session = sess
+	} else {
+		t.session = nil
+	}
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
 	t.routeSeq = t.routeSeqClock.Add(1)

@@ -763,22 +763,42 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		if update.PreferredRoute != nil {
 			client.SetPreferredRoute(h.EffectivePreferredRoute())
 		}
-		if update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs()) {
+		withdrew := update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs())
+		if withdrew {
 			// Closing a cached Noise session only clears route state when Relay was the
 			// active route; if a direct route (LAN/Tailscale/VPN) is still active, preserve
 			// and monotonically sync that direct route instead of blanking committed fields.
 			s.mu.Lock()
-			if s.connGen == gen && s.client == client && client.RelayTransport().Session() == nil {
+			if s.connGen == gen && s.client == client {
 				snap := client.RouteStateSnapshot()
-				if !snap.RelayEncrypted && snap.Tier != "" && snap.Tier != relaytransport.RouteRelay {
-					s.applyClientRouteSnapshotLocked(snap)
-				} else {
-					s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
-					s.relayEncrypted = false
-					s.routeDiag = relaytransport.RouteDiagnostics{}
-					if snap.Seq > s.lastCommittedRouteSeq {
+				if client.RelayTransport().Session() == nil {
+					if !snap.RelayEncrypted && snap.Tier != "" && snap.Tier != relaytransport.RouteRelay {
+						s.applyClientRouteSnapshotLocked(snap)
+					} else {
+						s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
+						s.relayEncrypted = false
+						s.routeDiag = relaytransport.RouteDiagnostics{}
+						if snap.Seq > s.lastCommittedRouteSeq {
+							s.lastCommittedRouteSeq = snap.Seq
+						}
+					}
+				} else if update.PreferredRoute != nil {
+					if snap.Diag.ActiveTier != "" {
+						s.applyClientRouteSnapshotLocked(snap)
+					} else if snap.Seq > s.lastCommittedRouteSeq {
 						s.lastCommittedRouteSeq = snap.Seq
 					}
+				}
+			}
+			s.mu.Unlock()
+		} else if update.PreferredRoute != nil {
+			s.mu.Lock()
+			if s.connGen == gen && s.client == client {
+				snap := client.RouteStateSnapshot()
+				if snap.Diag.ActiveTier != "" {
+					s.applyClientRouteSnapshotLocked(snap)
+				} else if snap.Seq > s.lastCommittedRouteSeq {
+					s.lastCommittedRouteSeq = snap.Seq
 				}
 			}
 			s.mu.Unlock()
@@ -812,7 +832,24 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 				s.handleRelayRevoked(hostID, session.connGen, err)
 				return err
 			}
-			s.clearTransientErrorForSession(session)
+			s.mu.Lock()
+			matchedConn := s.connGen == session.connGen && s.client == client
+			if matchedConn {
+				snap := client.RouteStateSnapshot()
+				if snap.Diag.ActiveTier != "" {
+					s.applyClientRouteSnapshotLocked(snap)
+				} else if snap.Seq > s.lastCommittedRouteSeq {
+					s.lastCommittedRouteSeq = snap.Seq
+				}
+			}
+			matchedSession := s.sameWorkspaceSessionLocked(session)
+			if matchedSession {
+				s.transientError = ""
+			}
+			s.mu.Unlock()
+			if matchedConn || matchedSession {
+				s.notify()
+			}
 			return nil
 		}
 		s.mu.Lock()
@@ -820,11 +857,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 			s.mu.Unlock()
 			return context.Canceled
 		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.routeDiag = client.RouteDiagnostics()
+		s.applyClientRouteSnapshotLocked(client.RouteStateSnapshot())
 		if !s.rttPinned {
 			s.rttMs = int(res.RTT.Milliseconds())
 		}

@@ -79,6 +79,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				c.mu.Lock()
 				c.lastRTT = rtt
 				c.routeUpdatedAt = time.Now().UTC()
+				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRTTUpdated
 				c.mu.Unlock()
 				if cb != nil {
@@ -571,6 +572,7 @@ func (c *Client) SetPreferredRoute(route string) {
 	norm := relaytransport.NormalizePreferredRoute(route)
 	c.mu.Lock()
 	c.preferredRoute = norm
+	c.routeSeq = c.routeSeqClock.Add(1)
 	tr := c.relayTransport
 	c.mu.Unlock()
 	if tr != nil {

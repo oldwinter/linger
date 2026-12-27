@@ -1408,14 +1408,40 @@ func TestR7SnapshotSameTierEndpointCoherence(t *testing.T) {
 }
 
 func startTestNoiseRelayHTTPServer(t *testing.T, hostKey relaytransport.KeyPair, httpHandler http.Handler) *httptest.Server {
+	srv, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKey, httpHandler, nil)
+	return srv
+}
+
+func startTestNoiseRelayHTTPServerWithControls(
+	t *testing.T,
+	hostKey relaytransport.KeyPair,
+	httpHandler http.Handler,
+	rejectNew *atomic.Bool,
+) (*httptest.Server, func()) {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var (
+		connsMu sync.Mutex
+		conns   = map[*websocket.Conn]struct{}{}
+	)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		if rejectNew != nil && rejectNew.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
+		connsMu.Lock()
+		conns[conn] = struct{}{}
+		connsMu.Unlock()
+		defer func() {
+			connsMu.Lock()
+			delete(conns, conn)
+			connsMu.Unlock()
+		}()
 		wire := relaytransport.NewWSWire(conn)
 		defer wire.Close(relaytransport.CloseNormal, "")
 
@@ -1534,8 +1560,23 @@ func startTestNoiseRelayHTTPServer(t *testing.T, hostKey relaytransport.KeyPair,
 		}
 	})
 	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
+	dropAllSockets := func() {
+		connsMu.Lock()
+		active := make([]*websocket.Conn, 0, len(conns))
+		for c := range conns {
+			active = append(active, c)
+		}
+		connsMu.Unlock()
+		for _, c := range active {
+			_ = c.Close()
+		}
+		srv.CloseClientConnections()
+	}
+	t.Cleanup(func() {
+		dropAllSockets()
+		srv.Close()
+	})
+	return srv, dropAllSockets
 }
 
 func TestR8UpdateSavedHostRelayWhileOnLANPreservesDirectRouteAndMonotonicSeq(t *testing.T) {
@@ -1735,5 +1776,330 @@ func TestR8SnapshotEqualSeqNeverMixesLiveDiagOntoCommittedFields(t *testing.T) {
 		rfNew.routeDiag.ActiveTier != relaytransport.RouteLAN ||
 		rfNew.routeDiag.ActiveEndpoint != "http://192.168.1.50:8787" {
 		t.Fatalf("newer-seq snapshot must project all five fields together from liveRoute: rf=%+v", rfNew)
+	}
+}
+
+func newTestRelayAPIMux(hostID string) *http.ServeMux {
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("/companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"` + hostID + `","host_name":"Studio","protocol_version":1}`))
+	})
+	apiMux.HandleFunc("/v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"account":{"id":"acct_1","email":"a@example.com","display_name":"Alice"},"actors":[{"id":"actor_1","tenant_id":"ten_1","kind":"human","display_name":"Alice"}]}`))
+	})
+	apiMux.HandleFunc("/v0/tenants", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"ten_1","name":"Studio"}]}`))
+	})
+	apiMux.HandleFunc("/v0/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		<-r.Context().Done()
+	})
+	apiMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+	return apiMux
+}
+
+func TestR9PreferredRouteChangePropagatesToPublicDiagnostics(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "host_r9_pref_route"
+	relaySrv, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r9_pref"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatalf("SaveNoisePrivateKey: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+
+	beforeLive := client.RouteStateSnapshot()
+	if beforeLive.Diag.PreferredRoute != relaytransport.RouteAuto {
+		t.Fatalf("expected initial live PreferredRoute=auto, got %q", beforeLive.Diag.PreferredRoute)
+	}
+	beforeSeq := beforeLive.Seq
+
+	// (a) SetHostPreferredRoute("lan") on a Relay-only host has no LAN candidate,
+	// so ProbeAndSelectEndpoint returns an error and SetHostPreferredRoute returns nil.
+	// PreferredRoute MUST still advance routeSeq and propagate to public Snapshot().
+	if err := store.SetHostPreferredRoute(context.Background(), host.ID, config.RoutePreferenceLAN); err != nil {
+		t.Fatalf("SetHostPreferredRoute(lan): %v", err)
+	}
+	liveAfterLAN := client.RouteStateSnapshot()
+	if liveAfterLAN.Seq <= beforeSeq {
+		t.Fatalf("expected live.Seq (%d) > beforeSeq (%d) after SetHostPreferredRoute", liveAfterLAN.Seq, beforeSeq)
+	}
+	snapAfterLAN := store.Snapshot()
+	if snapAfterLAN.RouteDiagnostics.PreferredRoute != relaytransport.RouteLAN {
+		t.Fatalf("expected public RouteDiagnostics.PreferredRoute=lan, got %q", snapAfterLAN.RouteDiagnostics.PreferredRoute)
+	}
+	if snapAfterLAN.ActiveHost == nil || snapAfterLAN.ActiveHost.EffectivePreferredRoute() != config.RoutePreferenceLAN {
+		t.Fatalf("expected ActiveHost.EffectivePreferredRoute()=lan, got %+v", snapAfterLAN.ActiveHost)
+	}
+
+	// (b) UpdateSavedHostRelay changing PreferredRoute to "relay" without withdrawing
+	// the active session MUST also advance routeSeq and propagate to public Snapshot().
+	beforeSeq2 := liveAfterLAN.Seq
+	relayPref := config.RoutePreferenceRelay
+	if err := store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{
+		PreferredRoute: &relayPref,
+	}); err != nil {
+		t.Fatalf("UpdateSavedHostRelay(relay): %v", err)
+	}
+	if client.RelayTransport().Session() == nil {
+		t.Fatal("expected active Relay session to remain open when only PreferredRoute changed")
+	}
+	liveAfterRelay := client.RouteStateSnapshot()
+	if liveAfterRelay.Seq <= beforeSeq2 {
+		t.Fatalf("expected live.Seq (%d) > beforeSeq2 (%d) after UpdateSavedHostRelay", liveAfterRelay.Seq, beforeSeq2)
+	}
+	snapAfterRelay := store.Snapshot()
+	if snapAfterRelay.RouteDiagnostics.PreferredRoute != relaytransport.RouteRelay {
+		t.Fatalf("expected public RouteDiagnostics.PreferredRoute=relay, got %q", snapAfterRelay.RouteDiagnostics.PreferredRoute)
+	}
+	if snapAfterRelay.ActiveHost == nil || snapAfterRelay.ActiveHost.EffectivePreferredRoute() != config.RoutePreferenceRelay {
+		t.Fatalf("expected ActiveHost.EffectivePreferredRoute()=relay, got %+v", snapAfterRelay.ActiveHost)
+	}
+}
+
+func TestR9RelayDropClearsPublicEndToEndEncryptedAndAdvancesSeq(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "host_r9_relay_drop"
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r9_drop"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatalf("SaveNoisePrivateKey: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+
+	sess := client.RelayTransport().Session()
+	if sess == nil {
+		t.Fatal("expected live Noise_XK session after ConnectHost")
+	}
+	beforeLive := client.RouteStateSnapshot()
+	if !beforeLive.Diag.EndToEndEncrypted {
+		t.Fatalf("expected live EndToEndEncrypted=true before drop, got %+v", beforeLive.Diag)
+	}
+	if !store.Snapshot().RouteDiagnostics.EndToEndEncrypted {
+		t.Fatal("expected public RouteDiagnostics.EndToEndEncrypted=true before drop")
+	}
+	beforeSeq := beforeLive.Seq
+
+	// Shut down the Relay gateway and drop all upgraded WebSocket sockets.
+	dropAllSockets()
+	relaySrv.Close()
+
+	select {
+	case <-sess.Closed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dropped Relay session to close")
+	}
+
+	// Immediately upon <-sess.Closed() (with zero sleep), Session() must be nil,
+	// routeSeq must have advanced, and both live & public EndToEndEncrypted must be false.
+	if activeSess := client.RelayTransport().Session(); activeSess != nil {
+		t.Fatalf("expected RelayTransport().Session() == nil after drop, got %p", activeSess)
+	}
+	afterLive := client.RouteStateSnapshot()
+	if afterLive.Seq <= beforeSeq {
+		t.Fatalf("expected live.Seq (%d) > beforeSeq (%d) after Relay session drop", afterLive.Seq, beforeSeq)
+	}
+	if afterLive.Diag.EndToEndEncrypted {
+		t.Fatalf("expected live.Diag.EndToEndEncrypted=false after Relay session drop, got %+v", afterLive.Diag)
+	}
+	afterPub := store.Snapshot()
+	if afterPub.RouteDiagnostics.EndToEndEncrypted {
+		t.Fatalf("expected public Snapshot().RouteDiagnostics.EndToEndEncrypted=false after Relay session drop, got %+v", afterPub.RouteDiagnostics)
+	}
+}
+
+func TestR9LateOldSessionCloseDoesNotClearNewSession(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "host_r9_late_close"
+	apiMux := newTestRelayAPIMux(hostID)
+	var rejectNewA atomic.Bool
+	relaySrvA, dropA := startTestNoiseRelayHTTPServerWithControls(t, hostKey, apiMux, &rejectNewA)
+	relaySrvB, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKey, apiMux, nil)
+	relayWSA := "ws" + strings.TrimPrefix(relaySrvA.URL, "http") + "/v1/connect/test"
+	relayWSB := "ws" + strings.TrimPrefix(relaySrvB.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWSA,
+		ManualRelayURL: relayWSA,
+		RelayURLs:      []string{relayWSA, relayWSB},
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r9_late"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatalf("SaveNoisePrivateKey: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+
+	oldSess := client.RelayTransport().Session()
+	if oldSess == nil {
+		t.Fatal("expected initial live session on Relay A")
+	}
+
+	// Reject new dials to Relay A while keeping oldSess alive, then force a fresh
+	// probe so Transport installs a replacement newSess on Relay B while oldSess
+	// closes asynchronously afterward.
+	rejectNewA.Store(true)
+	tier, ep, err := client.RelayTransport().ProbeAndSelect(context.Background())
+	if err != nil {
+		t.Fatalf("ProbeAndSelect -> Relay B: %v", err)
+	}
+	if tier != relaytransport.RouteRelay || ep != relayWSB {
+		t.Fatalf("expected failover to Relay B (%q), got tier=%q ep=%q", relayWSB, tier, ep)
+	}
+
+	newSess := client.RelayTransport().Session()
+	if newSess == nil || newSess == oldSess {
+		t.Fatalf("expected distinct newSess installed on Transport, got old=%p new=%p", oldSess, newSess)
+	}
+
+	// Force oldSess termination and wait until its shutdown/OnClosed hook finishes.
+	dropA()
+	_ = oldSess.Close()
+	select {
+	case <-oldSess.Closed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for superseded oldSess to close")
+	}
+
+	// Late close of oldSess MUST NOT nil Transport.Session() or clear EndToEndEncrypted.
+	if cur := client.RelayTransport().Session(); cur != newSess {
+		t.Fatalf("late close of oldSess cleared/changed active session: want %p, got %p", newSess, cur)
+	}
+	live := client.RouteStateSnapshot()
+	if !live.Diag.EndToEndEncrypted || live.Endpoint != relayWSB {
+		t.Fatalf("expected live EndToEndEncrypted=true on Relay B (%q), got %+v", relayWSB, live)
+	}
+	pub := store.Snapshot()
+	if !pub.RouteDiagnostics.EndToEndEncrypted || pub.ActiveEndpoint != relayWSB {
+		t.Fatalf("expected public EndToEndEncrypted=true on Relay B (%q), got ep=%q diag=%+v", relayWSB, pub.ActiveEndpoint, pub.RouteDiagnostics)
 	}
 }

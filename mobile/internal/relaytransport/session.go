@@ -205,6 +205,10 @@ type DialConfig struct {
 	// OnRevoked is invoked when the session terminates because the host revoked
 	// or no longer recognizes this phone (PHONE_REMOVED or PHONE_UNKNOWN).
 	OnRevoked func(error)
+	// OnClosed is invoked synchronously during session shutdown (strictly outside
+	// s.mu and before Closed() unblocks) so Transport can clear its active session
+	// pointer and advance routeSeq immediately.
+	OnClosed func(*Session)
 }
 
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
@@ -219,6 +223,8 @@ type Session struct {
 	onApproved   func()
 	onRTTUpdated func(time.Duration)
 	onRevoked    func(error)
+	onClosed     func(*Session)
+	onClosedDone chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -362,6 +368,8 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		onApproved:       cfg.OnApproved,
 		onRTTUpdated:     cfg.OnRTTUpdated,
 		onRevoked:        cfg.OnRevoked,
+		onClosed:         cfg.OnClosed,
+		onClosedDone:     make(chan struct{}),
 		ctx:              sessionCtx,
 		cancel:           sessionCancel,
 		closed:           make(chan struct{}),
@@ -459,8 +467,10 @@ func (s *Session) Err() error {
 	}
 	select {
 	case <-s.closed:
-		if cause := context.Cause(s.ctx); cause != nil {
-			return cause
+		if s.ctx != nil {
+			if cause := context.Cause(s.ctx); cause != nil {
+				return cause
+			}
 		}
 		return ErrSessionClosed
 	default:
@@ -674,6 +684,9 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 	}
 	err := s.readLoop()
 	s.shutdown(err)
+	if s.onClosedDone != nil {
+		<-s.onClosedDone
+	}
 	<-writeDone
 	if keepaliveDone != nil {
 		<-keepaliveDone
@@ -768,8 +781,17 @@ func (s *Session) shutdown(cause error) {
 	}
 	s.streams = make(map[uint32]*clientStream)
 	onRevoked := s.onRevoked
+	onClosed := s.onClosed
 	s.mu.Unlock()
 
+	func() {
+		if s.onClosedDone != nil {
+			defer close(s.onClosedDone)
+		}
+		if onClosed != nil {
+			onClosed(s)
+		}
+	}()
 	if onRevoked != nil && IsPhoneRevokedError(cause) {
 		onRevoked(cause)
 	}

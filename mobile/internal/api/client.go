@@ -722,6 +722,14 @@ func (c *Client) LastRTT() time.Duration {
 	return c.lastRTT
 }
 
+func (c *Client) recordRTTLocked(rtt time.Duration) {
+	prevMs := c.lastRTT.Milliseconds()
+	c.lastRTT = rtt
+	if rtt.Milliseconds() != prevMs {
+		c.routeSeq = c.routeSeqClock.Add(1)
+	}
+}
+
 // TLSFingerprint returns the pinned SPKI fingerprint if configured.
 func (c *Client) TLSFingerprint() string {
 	c.mu.RLock()
@@ -917,7 +925,7 @@ func (c *Client) doJSONWithStatus(ctx context.Context, client *http.Client, meth
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	mode := c.mode
 	c.mu.Unlock()
 
@@ -973,7 +981,7 @@ func (c *Client) DoBytes(ctx context.Context, method, path string, body io.Reade
 	defer resp.Body.Close()
 
 	c.mu.Lock()
-	c.lastRTT = rtt
+	c.recordRTTLocked(rtt)
 	c.mu.Unlock()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytesResponseBytes+1))

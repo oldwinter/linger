@@ -985,3 +985,107 @@ func TestR7CallbacksRunOutsideDialMuAndMu(t *testing.T) {
 		t.Fatalf("callbacks observed locked mutexes: dialMuHeld=%v muHeld=%v", dialMuHeld.Load(), muHeld.Load())
 	}
 }
+
+func TestR9OnSessionClosedAndDiagnosticsMutatorsAdvanceRouteSeq(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const relayURL = "wss://relay.example.invalid/ws"
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayURL},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	oldSess := &Session{}
+	newSess := &Session{}
+	tr.mu.Lock()
+	tr.session = newSess
+	tr.activeTier = RouteRelay
+	tr.activeEndpoint = relayURL
+	tr.routeSeq = tr.routeSeqClock.Add(1)
+	tr.mu.Unlock()
+
+	diag0, seq0 := tr.DiagnosticsWithSeq()
+	if !diag0.EndToEndEncrypted {
+		t.Fatalf("expected EndToEndEncrypted=true with active newSess, got %+v", diag0)
+	}
+
+	// 1. Late onSessionClosed(oldSess) MUST NOT clear newSess, clear EndToEndEncrypted,
+	// or advance routeSeq.
+	tr.onSessionClosed(oldSess)
+	if got := tr.Session(); got != newSess {
+		t.Fatalf("onSessionClosed(oldSess) cleared active session: want %p, got %p", newSess, got)
+	}
+	diag1, seq1 := tr.DiagnosticsWithSeq()
+	if seq1 != seq0 || !diag1.EndToEndEncrypted {
+		t.Fatalf("onSessionClosed(oldSess) mutated seq/e2ee: seq %d->%d diag=%+v", seq0, seq1, diag1)
+	}
+
+	// 2. Every remaining RouteDiagnostics mutator MUST strictly advance routeSeq.
+	tr.SetPreferredRoute(RouteLAN)
+	diag2, seq2 := tr.DiagnosticsWithSeq()
+	if seq2 <= seq1 || diag2.PreferredRoute != RouteLAN {
+		t.Fatalf("SetPreferredRoute did not advance seq/diag: seq %d->%d pref=%q", seq1, seq2, diag2.PreferredRoute)
+	}
+
+	pin := EncodeKey(hostKey.Public) // valid 32-byte base64url digest
+	if err := tr.SetRelaySPKIPins(relayURL, []string{pin}); err != nil {
+		t.Fatalf("SetRelaySPKIPins: %v", err)
+	}
+	diag3, seq3 := tr.DiagnosticsWithSeq()
+	if seq3 <= seq2 || !diag3.SPKIPinned || diag3.SPKIPinCount != 1 {
+		t.Fatalf("SetRelaySPKIPins did not advance seq/diag: seq %d->%d diag=%+v", seq2, seq3, diag3)
+	}
+
+	if err := tr.SetRelayStaticPublicKey(relayURL, EncodeKey(relayKey.Public)); err != nil {
+		t.Fatalf("SetRelayStaticPublicKey: %v", err)
+	}
+	diag4, seq4 := tr.DiagnosticsWithSeq()
+	if seq4 <= seq3 || !diag4.StaticPublicKeyPinned {
+		t.Fatalf("SetRelayStaticPublicKey did not advance seq/diag: seq %d->%d diag=%+v", seq3, seq4, diag4)
+	}
+
+	tr.handleSessionRTT(newSess, 42*time.Millisecond)
+	diag5, seq5 := tr.DiagnosticsWithSeq()
+	if seq5 <= seq4 || diag5.RTTMs != 42 {
+		t.Fatalf("handleSessionRTT did not advance seq/diag: seq %d->%d rtt=%d", seq4, seq5, diag5.RTTMs)
+	}
+
+	// 3. onSessionClosed(newSess) clears t.session, clears EndToEndEncrypted, and advances routeSeq.
+	tr.onSessionClosed(newSess)
+	if got := tr.Session(); got != nil {
+		t.Fatalf("expected nil Session after onSessionClosed(newSess), got %p", got)
+	}
+	diag6, seq6 := tr.DiagnosticsWithSeq()
+	if seq6 <= seq5 || diag6.EndToEndEncrypted {
+		t.Fatalf("onSessionClosed(newSess) did not advance seq / clear E2EE: seq %d->%d diag=%+v", seq5, seq6, diag6)
+	}
+
+	// 4. Lazy cleanup in DiagnosticsWithSeq clears a closed session even if injected
+	// without an OnClosed callback and advances routeSeq once.
+	closedSess := &Session{closing: true, closeErr: ErrSessionClosed}
+	tr.mu.Lock()
+	tr.session = closedSess
+	tr.mu.Unlock()
+	diag7, seq7 := tr.DiagnosticsWithSeq()
+	if seq7 <= seq6 || diag7.EndToEndEncrypted || tr.Session() != nil {
+		t.Fatalf("DiagnosticsWithSeq lazy cleanup failed: seq %d->%d diag=%+v", seq6, seq7, diag7)
+	}
+}
