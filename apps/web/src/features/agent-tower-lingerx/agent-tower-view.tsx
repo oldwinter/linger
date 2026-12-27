@@ -64,7 +64,7 @@ const pillBase =
   "inline-flex shrink-0 items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring";
 const pill = pillBase + " hover:bg-app-hover";
 const compact =
-  "inline-flex min-h-9 items-center justify-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring";
+  "inline-flex min-h-9 items-center justify-center gap-1 rounded-full px-1.5 text-xs font-medium hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring";
 const choice = (active: boolean) =>
   active ? pillBase + " bg-app-ink text-app-surface" : pill;
 type Panel =
@@ -973,7 +973,7 @@ function Headquarters({
                     className={compact}
                     onClick={() => stage.current?.treat(k, actor.key)}
                   >
-                    <img src={perks[k]} alt="" className="size-5" />
+                    <img src={perks[k]} alt="" className="size-4" />
                     {t(k === "coffee" ? m.buy : m.nudge)}
                   </button>
                 ))}

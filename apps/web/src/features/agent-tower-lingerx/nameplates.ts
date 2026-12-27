@@ -56,6 +56,8 @@ export function placeNameplates(
     const { x, head, feet, radius, key } = seat;
     const center = x - seat.width / 2;
     const side = head - seat.height / 2;
+    // At overview scale the next floor's Room sign is just below the feet.
+    const lift = Math.max(0, Math.min(10, 40 - (feet - head)));
     function place(left: number, top: number) {
       const box = {
         left: Math.round(left),
@@ -76,8 +78,8 @@ export function placeNameplates(
       return true;
     }
     if (
-      place(center, Math.max(feet, head + radius + 5)) ||
-      place(center, head - radius - 5 - seat.height) ||
+      place(center, Math.max(feet - lift, head + radius + 5)) ||
+      place(center, head - radius * 1.5 - 8 - seat.height) ||
       place(x + radius + 5, side) ||
       place(x - radius - 5 - seat.width, side)
     )
