@@ -2002,5 +2002,50 @@ class OnDeviceUiProjectionsTest {
         val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, rcPack, targetEngineVersion = "0.2.0")
         assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, guidance.status)
         assertTrue(guidance.needsUpgrade)
+
+        // Strict SemVer 2.0.0 rejects malformed versions: they MUST compare < 0 against "0.3.0" and NEVER yield UP_TO_DATE.
+        val malformedVersions = listOf(
+            "0.3.x",
+            "0.3.0-",
+            "0.3",
+            "0.03.0",
+            "0.3.0+",
+            "0.3.0.1",
+            "",
+            "bad",
+            "0.3.0-01",
+            "0.3.0-rc..1",
+            "0.3.0+build..1",
+            "0.3.0+a+b",
+            "vv0.3.0",
+            "vV0.3.0",
+        )
+        for (badVer in malformedVersions) {
+            assertNull("parseStrictSemver('$badVer') must return null", OnDeviceUiProjections.parseStrictSemver(badVer))
+            assertTrue(
+                "compareSemver('$badVer', '0.3.0') must be < 0",
+                OnDeviceUiProjections.compareSemver(badVer, "0.3.0") < 0,
+            )
+            assertTrue(
+                "compareSemver('0.3.0', '$badVer') must be > 0",
+                OnDeviceUiProjections.compareSemver("0.3.0", badVer) > 0,
+            )
+            val badPack = rcPack.copy(engineVersion = badVer)
+            val badGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, badPack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed installed version '$badVer' must never yield UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                badGuidance.status,
+            )
+            assertTrue(badGuidance.needsUpgrade)
+        }
+
+        // Valid SemVer 2.0.0 edge cases: zero pre-release, alphanumeric pre-release with leading zero, numeric build metadata with leading zero.
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0a"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0+001"))
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0", "0.3.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0a", "0.3.0") < 0)
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.3.0+001", "0.3.0"))
     }
 }

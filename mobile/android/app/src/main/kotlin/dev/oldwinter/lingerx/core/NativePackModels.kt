@@ -568,7 +568,7 @@ object NativePackCatalog {
                 "Native pack signing certificate does not match the installed app.",
             )
         }
-        if (!checksumsContent.isNullOrBlank()) {
+        if (checksumsContent != null) {
             val fromSums = VoicePackCatalog.parseSha256Sums(checksumsContent, manifest.apkFilename)
             if (fromSums == null) {
                 throw NativePackException(
@@ -684,6 +684,7 @@ object NativePackCatalog {
         try {
             ZipFile(apkFile).use { zip ->
                 val seenRawNames = HashSet<String>()
+                val seenLowerNames = HashSet<String>()
                 val entriesByNormalizedName = LinkedHashMap<String, ZipEntry>()
                 val entriesEnum = zip.entries()
                 while (entriesEnum.hasMoreElements()) {
@@ -696,12 +697,14 @@ object NativePackCatalog {
                         )
                     }
                     val normalizedName = normalizeZipEntryName(rawName, entry.isDirectory)
-                    if (entriesByNormalizedName.put(normalizedName, entry) != null) {
+                    val lowerName = normalizedName.lowercase(Locale.ROOT)
+                    if (!seenLowerNames.add(lowerName)) {
                         throw NativePackException(
                             NativePackErrorCode.INVALID_APK,
-                            "Split APK contains duplicate normalized ZIP entry: $rawName",
+                            "Split APK contains duplicate or case-colliding ZIP entry: $rawName",
                         )
                     }
+                    entriesByNormalizedName[normalizedName] = entry
                 }
                 for (req in requiredEntries) {
                     val entry = entriesByNormalizedName[req]
@@ -714,7 +717,8 @@ object NativePackCatalog {
                 }
                 if ((spec.id == NativePackId.INFER_PACK_BASE_ARM64 || spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) &&
                     entriesByNormalizedName.keys.any { name ->
-                        name.startsWith(prefix) && name.substringAfter(prefix).equals("libomp.so", ignoreCase = true)
+                        val lower = name.lowercase(Locale.ROOT)
+                        lower.startsWith(prefix) && lower.substringAfter(prefix) == "libomp.so"
                     }
                 ) {
                     throw NativePackException(
@@ -724,7 +728,10 @@ object NativePackCatalog {
                 }
                 if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
                     val misplacedSkels = entriesByNormalizedName.keys
-                        .filter { it.startsWith(prefix) && it.substringAfter(prefix).startsWith("libggml-htp-") }
+                        .filter { name ->
+                            val lower = name.lowercase(Locale.ROOT)
+                            lower.startsWith(prefix) && lower.substringAfter(prefix).startsWith("libggml-htp-")
+                        }
                         .sorted()
                     if (misplacedSkels.isNotEmpty()) {
                         throw NativePackException(
@@ -743,7 +750,10 @@ object NativePackCatalog {
                     }
                 }
                 val soEntries = entriesByNormalizedName.entries
-                    .filter { (name, entry) -> !entry.isDirectory && name.startsWith(prefix) && name.endsWith(".so") }
+                    .filter { (name, entry) ->
+                        val lower = name.lowercase(Locale.ROOT)
+                        !entry.isDirectory && lower.startsWith(prefix) && lower.endsWith(".so")
+                    }
                     .sortedBy { it.key }
                 if (soEntries.isEmpty()) {
                     throw NativePackException(

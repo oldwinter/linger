@@ -371,8 +371,23 @@ object OnDeviceUiProjections {
     private fun sanitizeNonNegativeFinite(value: Double): Double =
         if (value.isFinite() && value >= 0.0) value else 0.0
 
+    data class ParsedSemver(
+        val major: String,
+        val minor: String,
+        val patch: String,
+        val preRelease: List<String>? = null,
+    )
+
     private fun isAsciiDigits(value: String): Boolean =
         value.isNotEmpty() && value.all { it in '0'..'9' }
+
+    private fun isStrictNumericIdentifier(value: String): Boolean =
+        isAsciiDigits(value) && (value.length == 1 || value[0] != '0')
+
+    private fun isValidSemverIdentifierChars(value: String): Boolean =
+        value.isNotEmpty() && value.all { ch ->
+            ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '-'
+        }
 
     private fun compareUnsignedDecimalStrings(a: String, b: String): Int {
         val normA = a.trimStart('0').ifEmpty { "0" }
@@ -844,8 +859,70 @@ object OnDeviceUiProjections {
     }
 
     /**
+     * Strictly parses a SemVer 2.0.0 version string with an optional single leading `v`/`V`:
+     * - Core MUST have exactly 3 dot-separated numeric parts (`major.minor.patch`) without leading zeros.
+     * - Optional `-prerelease` MUST contain >= 1 non-empty `[0-9A-Za-z-]+` dot-separated identifiers,
+     *   with no leading zeros on purely numeric identifiers.
+     * - Optional `+build` MUST contain >= 1 non-empty `[0-9A-Za-z-]+` dot-separated identifiers and is
+     *   ignored for precedence.
+     * Returns `null` for any malformed string.
+     */
+    fun parseStrictSemver(raw: String): ParsedSemver? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val body = if (trimmed[0] == 'v' || trimmed[0] == 'V') {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+        if (body.isEmpty()) return null
+
+        val plusIdx = body.indexOf('+')
+        val beforeBuild = if (plusIdx >= 0) {
+            val buildPart = body.substring(plusIdx + 1)
+            if (buildPart.isEmpty()) return null
+            val buildIds = buildPart.split('.')
+            if (buildIds.any { !isValidSemverIdentifierChars(it) }) return null
+            body.substring(0, plusIdx)
+        } else {
+            body
+        }
+
+        val dashIdx = beforeBuild.indexOf('-')
+        val corePart: String
+        val preIds: List<String>?
+        if (dashIdx >= 0) {
+            corePart = beforeBuild.substring(0, dashIdx)
+            val prePart = beforeBuild.substring(dashIdx + 1)
+            if (prePart.isEmpty()) return null
+            val ids = prePart.split('.')
+            for (id in ids) {
+                if (!isValidSemverIdentifierChars(id)) return null
+                if (isAsciiDigits(id) && !isStrictNumericIdentifier(id)) return null
+            }
+            preIds = ids
+        } else {
+            corePart = beforeBuild
+            preIds = null
+        }
+
+        val coreParts = corePart.split('.')
+        if (coreParts.size != 3) return null
+        for (part in coreParts) {
+            if (!isStrictNumericIdentifier(part)) return null
+        }
+        return ParsedSemver(
+            major = coreParts[0],
+            minor = coreParts[1],
+            patch = coreParts[2],
+            preRelease = preIds,
+        )
+    }
+
+    /**
      * Compares SemVer 2.0.0 versions (e.g. `"0.1.0"`, `"0.2.0-rc.1"`, `"v0.2.0+build.1"`):
-     * - Strips optional leading `v`/`V` and ignores `+build` metadata.
+     * - Parses strictly via [parseStrictSemver]; malformed versions sort strictly below any valid
+     *   version so malformed installed strings can never masquerade as `UP_TO_DATE`.
      * - Compares `major.minor.patch` numerically.
      * - When core versions match, a release without pre-release tag is strictly greater than a
      *   pre-release (`0.2.0-rc.1 < 0.2.0`); two pre-release tags are compared dot-identifier by
@@ -853,55 +930,41 @@ object OnDeviceUiProjections {
      *   fields < more fields).
      */
     fun compareSemver(a: String, b: String): Int {
-        fun splitCoreAndPreRelease(raw: String): Pair<List<String>, List<String>?> {
-            val cleaned = raw.trim()
-                .removePrefix("v")
-                .removePrefix("V")
-                .substringBefore('+')
-            val dashIdx = cleaned.indexOf('-')
-            val corePart = if (dashIdx >= 0) cleaned.substring(0, dashIdx) else cleaned
-            val prePart = if (dashIdx >= 0) cleaned.substring(dashIdx + 1).takeIf { it.isNotEmpty() } else null
-            val core = corePart.split('.').map { seg ->
-                val trimmed = seg.trim()
-                if (isAsciiDigits(trimmed)) trimmed else "0"
-            }
-            val pre = prePart?.split('.')
-            return core to pre
-        }
+        val pa = parseStrictSemver(a)
+        val pb = parseStrictSemver(b)
+        if (pa == null && pb == null) return 0
+        if (pa == null) return -1
+        if (pb == null) return 1
 
-        val (coreA, preA) = splitCoreAndPreRelease(a)
-        val (coreB, preB) = splitCoreAndPreRelease(b)
-        val coreLen = maxOf(coreA.size, coreB.size)
-        for (i in 0 until coreLen) {
-            val cmp = compareUnsignedDecimalStrings(
-                coreA.getOrElse(i) { "0" },
-                coreB.getOrElse(i) { "0" },
-            )
+        val majorCmp = compareUnsignedDecimalStrings(pa.major, pb.major)
+        if (majorCmp != 0) return majorCmp
+        val minorCmp = compareUnsignedDecimalStrings(pa.minor, pb.minor)
+        if (minorCmp != 0) return minorCmp
+        val patchCmp = compareUnsignedDecimalStrings(pa.patch, pb.patch)
+        if (patchCmp != 0) return patchCmp
+
+        val preA = pa.preRelease
+        val preB = pb.preRelease
+        if (preA == null && preB == null) return 0
+        if (preA != null && preB == null) return -1
+        if (preA == null) return 1
+        if (preB == null) return -1
+        val commonLen = minOf(preA.size, preB.size)
+        for (i in 0 until commonLen) {
+            val idA = preA[i]
+            val idB = preB[i]
+            if (idA == idB) continue
+            val numA = isAsciiDigits(idA)
+            val numB = isAsciiDigits(idB)
+            val cmp = when {
+                numA && numB -> compareUnsignedDecimalStrings(idA, idB)
+                numA && !numB -> -1
+                !numA && numB -> 1
+                else -> idA.compareTo(idB)
+            }
             if (cmp != 0) return cmp
         }
-        return when {
-            preA == null && preB == null -> 0
-            preA != null && preB == null -> -1
-            preA == null && preB != null -> 1
-            else -> {
-                val commonLen = minOf(preA!!.size, preB!!.size)
-                for (i in 0 until commonLen) {
-                    val idA = preA[i]
-                    val idB = preB[i]
-                    if (idA == idB) continue
-                    val numA = isAsciiDigits(idA)
-                    val numB = isAsciiDigits(idB)
-                    val cmp = when {
-                        numA && numB -> compareUnsignedDecimalStrings(idA, idB)
-                        numA && !numB -> -1
-                        !numA && numB -> 1
-                        else -> idA.compareTo(idB)
-                    }
-                    if (cmp != 0) return cmp
-                }
-                preA.size.compareTo(preB.size)
-            }
-        }
+        return preA.size.compareTo(preB.size)
     }
 
     fun projectInferPackGuidance(
@@ -911,8 +974,18 @@ object OnDeviceUiProjections {
     ): InferPackGuidanceProjection {
         val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
-        val installedVer = inferPack.engineVersion.trim().removePrefix("v").removePrefix("V")
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val rawInstalled = inferPack.engineVersion.trim()
+        val rawTarget = targetEngineVersion.trim()
+        val installedVer = if (rawInstalled.isNotEmpty() && (rawInstalled[0] == 'v' || rawInstalled[0] == 'V')) {
+            rawInstalled.substring(1)
+        } else {
+            rawInstalled
+        }
+        val targetVer = if (rawTarget.isNotEmpty() && (rawTarget[0] == 'v' || rawTarget[0] == 'V')) {
+            rawTarget.substring(1)
+        } else {
+            rawTarget
+        }
 
         val status = when {
             apiBelowMin || inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
@@ -925,8 +998,9 @@ object OnDeviceUiProjections {
             inferPack.phase == NativePackPhase.ERROR ->
                 InferPackUpgradeStatus.ERROR
             inferPack.isReady -> {
-                val effectiveInstalled = installedVer.ifBlank { "0.1.0" }
-                if (compareSemver(effectiveInstalled, targetVer) < 0) {
+                val parsedInstalled = parseStrictSemver(rawInstalled)
+                val parsedTarget = parseStrictSemver(rawTarget)
+                if (parsedInstalled == null || parsedTarget == null || compareSemver(rawInstalled, rawTarget) < 0) {
                     InferPackUpgradeStatus.UPGRADE_AVAILABLE
                 } else {
                     InferPackUpgradeStatus.UP_TO_DATE

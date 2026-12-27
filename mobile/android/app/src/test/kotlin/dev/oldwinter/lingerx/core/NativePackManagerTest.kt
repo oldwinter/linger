@@ -783,6 +783,40 @@ class NativePackManagerTest {
             }.exceptionOrNull() as? NativePackException
             assertEquals(NativePackErrorCode.INVALID_APK, nonCanonErr?.code)
 
+            // 3b. Case-variant duplicate ZIP entries MUST fail closed across ALL entries (native libs & assets)!
+            val caseCollideSoApk = File(dir, "case-collide-so.apk")
+            writeSplitApkZip(
+                caseCollideSoApk,
+                linkedMapOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf16k,
+                    "lib/arm64-v8a/LibLinger_Infer.so" to elf16k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf16k,
+                ),
+            )
+            val caseSoErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(caseCollideSoApk, baseSpec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, caseSoErr?.code)
+
+            val caseCollideAssetApk = File(dir, "case-collide-asset.apk")
+            writeSplitApkZip(
+                caseCollideAssetApk,
+                linkedMapOf(
+                    "lib/arm64-v8a/libggml-hexagon.so" to elf16k,
+                    "assets/htp/libggml-htp-v73.so" to skelPayload,
+                    "assets/htp/libggml-htp-v75.so" to skelPayload,
+                    "assets/htp/libggml-htp-v79.so" to skelPayload,
+                    "assets/htp/libggml-htp-v81.so" to skelPayload,
+                    "assets/htp/libggml-htp-v85.so" to skelPayload,
+                    "assets/htp/manifest.json" to """{"abi_version":3}""".toByteArray(StandardCharsets.UTF_8),
+                    "assets/htp/Manifest.JSON" to """{"abi_version":3,"shadow":true}""".toByteArray(StandardCharsets.UTF_8),
+                ),
+            )
+            val caseAssetErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(caseCollideAssetApk, hexSpec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, caseAssetErr?.code)
+
             // 4. Bounded stream reader verifies a huge virtual 64 MiB .so while reading only the 120-byte header + PHT!
             val bytesRead = AtomicLong(0L)
             val virtual64MiB = 64L * 1024L * 1024L
@@ -900,6 +934,27 @@ class NativePackManagerTest {
             )
         }.exceptionOrNull() as? NativePackException
         assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, conflictErr?.code)
+
+        // 2b. Non-null empty or whitespace-only SHA256SUMS.txt MUST fail closed with CHECKSUM_MISMATCH.
+        for (blankSums in listOf("", "   \n", "\t \r\n", "# comment only\n")) {
+            val blankErr = runCatching {
+                NativePackCatalog.validateManifest(
+                    spec = spec,
+                    manifest = manifest,
+                    expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                    expectedVersionCode = 1000100L,
+                    expectedAbi = "arm64-v8a",
+                    deviceSdkInt = 35,
+                    installedCertSha256 = validCert,
+                    checksumsContent = blankSums,
+                )
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(
+                "Non-null blank SHA256SUMS.txt ('$blankSums') must fail closed",
+                NativePackErrorCode.CHECKSUM_MISMATCH,
+                blankErr?.code,
+            )
+        }
 
         // 3. Omitting checksumsContent (null) still passes cleanly when optional checksums file is absent.
         val withoutSums = NativePackCatalog.validateManifest(

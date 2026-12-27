@@ -11,6 +11,7 @@ import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -1155,6 +1156,160 @@ class OnDevicePhase2B4IntegrationTest {
             assertTrue(maxBudgetPark.ok)
             assertEquals(0, maxBudgetPark.freedMb)
             assertEquals("Long.MAX_VALUE budget must not trigger native eviction", parkCountBefore, raceBridge.parkTargetFreeMbs.size)
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `mid-load TRIM_MEMORY_RUNNING_CRITICAL does not unload newly loaded elastic model or overlap native handle`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-midload-trim").toFile()
+        try {
+            val qwenPrimary = File(dir, "qwen4-a.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val sparkPrimary = File(dir, "spark.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
+
+            val inFlightLifecycle = AtomicInteger(0)
+            val concurrentOverlap = AtomicBoolean(false)
+            val loadEnteredLatch = AtomicReference<CountDownLatch?>(null)
+            val releaseLoadLatch = AtomicReference<CountDownLatch?>(null)
+
+            val bridge = object : FakeV2NativeBridge() {
+                private inline fun <T> guardOverlap(block: () -> T): T {
+                    if (inFlightLifecycle.incrementAndGet() > 1) {
+                        concurrentOverlap.set(true)
+                    }
+                    try {
+                        return block()
+                    } finally {
+                        inFlightLifecycle.decrementAndGet()
+                    }
+                }
+
+                override fun loadModelV2(
+                    handle: Long,
+                    model: String,
+                    mmproj: String?,
+                    engramPle: String?,
+                    draftModel: String?,
+                    expertsDir: String?,
+                    context: Int,
+                    threads: Int,
+                    accelerator: Int,
+                    kvQuant: Int,
+                    flashMoeRamBudgetMb: Int,
+                    useMmap: Boolean,
+                    speculativeMode: Int,
+                    htpRuntimeDir: String?,
+                    visionResolution: Int,
+                ): Int = guardOverlap {
+                    loadEnteredLatch.getAndSet(null)?.countDown()
+                    releaseLoadLatch.getAndSet(null)?.await(3, TimeUnit.SECONDS)
+                    super.loadModelV2(
+                        handle, model, mmproj, engramPle, draftModel, expertsDir,
+                        context, threads, accelerator, kvQuant, flashMoeRamBudgetMb,
+                        useMmap, speculativeMode, htpRuntimeDir, visionResolution,
+                    )
+                }
+
+                override fun trimMemory(handle: Long, level: Int): Int = guardOverlap {
+                    super.trimMemory(handle, level)
+                }
+
+                override fun unload(handle: Long) = guardOverlap {
+                    super.unload(handle)
+                }
+            }
+
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal") },
+                bridge = bridge,
+                sdkIntProvider = { 35 },
+            )
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+            val spark = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.SPARK_X2_6_4B_ID)!!
+
+            // 1. Fresh elastic load paused inside loadModelV2: mid-load TRIM_MEMORY_RUNNING_CRITICAL must NOT unload qwen4!
+            val entered1 = CountDownLatch(1)
+            val release1 = CountDownLatch(1)
+            loadEnteredLatch.set(entered1)
+            releaseLoadLatch.set(release1)
+            val loadJob1 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = qwen4, primaryFile = qwenPrimary, expertsDir = expertsDir),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected loadModelV2 to enter native bridge", entered1.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release1.countDown()
+            loadJob1.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Mid-load critical trim must keep newly loaded elastic model", qwen4.id, mgr.loadedModelId)
+            assertTrue("Elastic flag must remain active after mid-load trim", mgr.isElasticMoeLoaded())
+            assertEquals("Mid-load critical trim must not unload newly loaded elastic model", 0, bridge.unloadCalls.get())
+            assertFalse("No concurrent native handle overlap allowed", concurrentOverlap.get())
+
+            // 2. Dense -> elastic transition paused inside loadModelV2: mid-load TRIM_MEMORY_RUNNING_CRITICAL must NOT unload new elastic model!
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = spark, primaryFile = sparkPrimary),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val unloadsBeforeSwitch = bridge.unloadCalls.get()
+            val entered2 = CountDownLatch(1)
+            val release2 = CountDownLatch(1)
+            loadEnteredLatch.set(entered2)
+            releaseLoadLatch.set(release2)
+            val loadJob2 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = qwen4, primaryFile = qwenPrimary, expertsDir = expertsDir),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected switch loadModelV2 to enter native bridge", entered2.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release2.countDown()
+            loadJob2.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Switch to elastic model must survive mid-load critical trim", qwen4.id, mgr.loadedModelId)
+            assertEquals(
+                "Only the prior dense model unload before loadModelV2 is expected",
+                unloadsBeforeSwitch + 1,
+                bridge.unloadCalls.get(),
+            )
+            assertFalse("No concurrent native handle overlap allowed on switch", concurrentOverlap.get())
+
+            // 3. Fresh dense load paused inside loadModelV2: stale pre-load trim must NOT unload the newly loaded dense model!
+            mgr.unload()
+            val unloadsBeforeDense = bridge.unloadCalls.get()
+            val entered3 = CountDownLatch(1)
+            val release3 = CountDownLatch(1)
+            loadEnteredLatch.set(entered3)
+            releaseLoadLatch.set(release3)
+            val loadJob3 = async(Dispatchers.Default) {
+                mgr.loadBundle(
+                    bundle = EngineModelBundle(spec = spark, primaryFile = sparkPrimary),
+                    options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+                )
+            }
+            assertTrue("Expected dense loadModelV2 to enter native bridge", entered3.await(2, TimeUnit.SECONDS))
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            release3.countDown()
+            loadJob3.await()
+            mgr.awaitPendingTasksForTesting()
+
+            assertEquals("Stale pre-load trim must not unload newly loaded dense model", spark.id, mgr.loadedModelId)
+            assertEquals("No extra unload expected for newly loaded dense model", unloadsBeforeDense, bridge.unloadCalls.get())
+            assertFalse("No concurrent native handle overlap allowed on dense load", concurrentOverlap.get())
 
             mgr.close()
         } finally {

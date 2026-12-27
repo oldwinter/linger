@@ -146,9 +146,16 @@ class LingerFastEngineManager(
     private val handleLifecycleLock = Any()
     private val closed = AtomicBoolean(false)
     private val generating = AtomicBoolean(false)
+    private val loadGeneration = AtomicLong(0L)
     private val requestSeqGen = AtomicLong(0L)
     private val activeRequestSeq = AtomicLong(0L)
     private val cancelledRequestSeq = AtomicLong(0L)
+
+    private enum class NonElasticTrimAction {
+        SKIP,
+        ELASTIC_TRIM,
+        EMIT_HUD,
+    }
 
     override val engineFamily: OnDeviceEngineFamily
         get() = OnDeviceEngineFamily.LINGER_FAST_GGML
@@ -268,6 +275,7 @@ class LingerFastEngineManager(
 
         val handle = ensureHandleLocked(htpDirPath)
         synchronized(handleLifecycleLock) {
+            loadGeneration.incrementAndGet()
             if (loadedSpec != null) {
                 runCatching { bridge.unload(handle) }
                 clearLoadedStateLocked()
@@ -316,14 +324,13 @@ class LingerFastEngineManager(
                 clearLoadedStateLocked()
                 throw IllegalStateException("Linger Fast GGML engine was closed during model load")
             }
-            loadedSpec = spec
+            hasActiveExpertsPack = expertsPackActive
+            hasActiveEngramOffload = engramOffloadActive
             loadedPrimaryPath = modelFile.absolutePath
             loadedMmprojPath = mmprojPath
             loadedEngramPlePath = verifiedEngramPlePath
             loadedDraftPath = draftPath
             loadedExpertsDirPath = expertsDirPath
-            hasActiveExpertsPack = expertsPackActive
-            hasActiveEngramOffload = engramOffloadActive
             loadedFlashMoeRamBudgetMb = effectiveRamBudgetMb
             loadedUseMmap = options.useMmap
             loadedSpeculativeMode = effectiveSpecMode
@@ -337,6 +344,8 @@ class LingerFastEngineManager(
             lastParkedExpertsMb = 0
             lastParkElapsedMs = 0L
             currentMemoryTrimState = MEMORY_TRIM_STATE_NORMAL
+            loadedSpec = spec
+            loadGeneration.incrementAndGet()
         }
 
         EngineLoadResult(
@@ -584,6 +593,8 @@ class LingerFastEngineManager(
         val safeLevel = level.coerceAtLeast(0)
         if (safeLevel == 0) return
 
+        val scheduledGen = loadGeneration.get()
+        val wasLoadedWhenScheduled = loadedSpec != null
         val elasticMoe = isElasticMoeLoaded()
         val trimStateLabel = overrideTrimStateLabel ?: classifyTrimStateLabel(safeLevel)
 
@@ -607,29 +618,43 @@ class LingerFastEngineManager(
 
         // Dense / single-GGUF / non-elastic model safety net: preserve safe cancel + unload on
         // critical trim / onLowMemory to prevent OOM (and never emit a false "parked" HUD state).
-        val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
-        if (safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+        // Re-check live elastic policy & loadGeneration inside handleLifecycleLock so a trim
+        // arriving mid-load never unloads a newly loaded elastic or next-generation model.
+        if (wasLoadedWhenScheduled && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
             cancelActiveGeneration()
         }
         runCatching {
             executor.execute {
-                val shouldEmitHud = synchronized(handleLifecycleLock) {
-                    if (closed.get()) return@synchronized false
+                val action = synchronized(handleLifecycleLock) {
+                    if (closed.get()) return@synchronized NonElasticTrimAction.SKIP
                     val h = nativeHandle
-                    if (h == 0L || loadedSpec == null) return@synchronized false
+                    if (h == 0L || loadedSpec == null) return@synchronized NonElasticTrimAction.SKIP
+                    val currentGen = loadGeneration.get()
+                    val stalePreLoad = !wasLoadedWhenScheduled || scheduledGen != currentGen
+                    if (isElasticMoeLoaded()) {
+                        return@synchronized NonElasticTrimAction.ELASTIC_TRIM
+                    }
+                    if (stalePreLoad) {
+                        return@synchronized NonElasticTrimAction.SKIP
+                    }
+                    val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                        (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
                     runCatching { bridge.trimMemory(h, safeLevel) }
                     if (shouldUnload) {
                         runCatching { bridge.unload(h) }
                         clearLoadedStateLocked()
-                        false
+                        NonElasticTrimAction.SKIP
                     } else {
                         currentMemoryTrimState = trimStateLabel
-                        true
+                        NonElasticTrimAction.EMIT_HUD
                     }
                 }
-                if (shouldEmitHud) {
-                    emitMemoryProtectionHudUpdate(trimStateLabel)
+                when (action) {
+                    NonElasticTrimAction.ELASTIC_TRIM ->
+                        executeElasticTrimSinglePassSafe(safeLevel, trimStateLabel)
+                    NonElasticTrimAction.EMIT_HUD ->
+                        emitMemoryProtectionHudUpdate(trimStateLabel)
+                    NonElasticTrimAction.SKIP -> Unit
                 }
             }
         }
