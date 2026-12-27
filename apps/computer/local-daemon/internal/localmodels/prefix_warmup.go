@@ -841,18 +841,29 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 	l.mu.Unlock()
 	launched := make([]bool, len(toLaunch))
 	defer func() {
+		var aborted []warmupLaunch
 		for i, item := range toLaunch {
-			if launched[i] {
-				continue
+			if !launched[i] {
+				aborted = append(aborted, item)
 			}
-			if item.active != nil && item.active.cancel != nil {
-				item.active.cancel()
-			}
-			l.mu.Lock()
+		}
+		if len(aborted) == 0 {
+			return
+		}
+		l.mu.Lock()
+		for _, item := range aborted {
 			if cur, ok := l.prefixWarmups[item.target.ModelID]; ok && cur == item.active {
 				delete(l.prefixWarmups, item.target.ModelID)
 			}
-			l.mu.Unlock()
+			if item.active != nil {
+				l.unlinkPrefixWarmupInFlightLocked(item.target.ModelID, item.active.done)
+			}
+		}
+		l.mu.Unlock()
+		for _, item := range aborted {
+			if item.active != nil && item.active.cancel != nil {
+				invokeHookSafely("local_models.prefix_warmup_abort_cancel_panic", item.target.ModelID, item.active.cancel)
+			}
 			if item.active != nil && item.active.done != nil {
 				close(item.active.done)
 			}
@@ -867,6 +878,24 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 	for i, item := range toLaunch {
 		launched[i] = true
 		go l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.auth, item.fp, item.runner, expectedStopGen, verifyLive)
+	}
+}
+
+func (l *Library) unlinkPrefixWarmupInFlightLocked(modelID string, done <-chan struct{}) {
+	if done == nil || l.prefixWarmupInFlight == nil {
+		return
+	}
+	list := l.prefixWarmupInFlight[modelID]
+	for i, ch := range list {
+		if ch == done {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(l.prefixWarmupInFlight, modelID)
+	} else {
+		l.prefixWarmupInFlight[modelID] = list
 	}
 }
 
@@ -919,18 +948,7 @@ func (l *Library) runPrefixWarmup(
 		if l.prefixWarmups[target.ModelID] == active {
 			delete(l.prefixWarmups, target.ModelID)
 		}
-		list := l.prefixWarmupInFlight[target.ModelID]
-		for i, ch := range list {
-			if ch == active.done {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		if len(list) == 0 {
-			delete(l.prefixWarmupInFlight, target.ModelID)
-		} else {
-			l.prefixWarmupInFlight[target.ModelID] = list
-		}
+		l.unlinkPrefixWarmupInFlightLocked(target.ModelID, active.done)
 		l.mu.Unlock()
 	}()
 

@@ -222,9 +222,11 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 			continue
 		}
 		if pending && model.State != "loaded" {
-			// Deferred upgrades only apply while the model stays loaded; prune
-			// before stamping waiting_for_idle so idle/failed rows never wedge.
-			delete(l.pendingEngineUpgrades, model.ID)
+			if !l.loadReservationHeldLocked(model.ID) {
+				// Deferred upgrades only apply while the model stays loaded; prune
+				// before stamping waiting_for_idle so idle/failed rows never wedge.
+				delete(l.pendingEngineUpgrades, model.ID)
+			}
 			pending = false
 		}
 		if notice != nil && active == nil && !pending {
@@ -283,7 +285,12 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 		}
 	}
 	for id := range l.pendingEngineUpgrades {
-		if row, exists := present[id]; !exists || row.State != "loaded" {
+		row, exists := present[id]
+		if !exists || row.State == "absent" {
+			delete(l.pendingEngineUpgrades, id)
+			continue
+		}
+		if row.State != "loaded" && !l.loadReservationHeldLocked(id) {
 			delete(l.pendingEngineUpgrades, id)
 		}
 	}
@@ -433,7 +440,7 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 				l.mu.Unlock()
 				func() {
 					defer l.publishMu.Unlock()
-					l.publish(published)
+					l.publishSafely(published)
 				}()
 				slog.Info("local_models.engine_upgrade_deferred", "model", action.Model, "active_leases", activeLeases)
 				return nil, true
@@ -480,8 +487,12 @@ func (l *Library) startEngineUpgrade(ctx context.Context, action Action, deadlin
 				Detail: refusalDetail,
 			}, true
 		}
-		l.cancelProbeLocked(action.Model)
-		swapInvalidated, swapCancels = l.cancelPrefixWarmupLocked(action.Model)
+		if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+			swapCancels = append(swapCancels, probeCancel)
+		}
+		var warmupCancels []context.CancelFunc
+		swapInvalidated, warmupCancels = l.cancelPrefixWarmupLocked(action.Model)
+		swapCancels = append(swapCancels, warmupCancels...)
 	}
 	l.claimUpgradeModelLocked(action.Model)
 	l.mu.Unlock()
@@ -546,7 +557,7 @@ func (l *Library) cancelDeferredEngineUpgrade(modelID string) bool {
 	}
 	l.mu.Unlock()
 	if published != nil {
-		l.publish(*published)
+		l.publishSafely(*published)
 	}
 	slog.Info("local_models.engine_upgrade_deferred_cancelled", "model", modelID)
 	return true
@@ -560,7 +571,7 @@ func (l *Library) shouldDeferUpgradeForLoadReservationLocked(id string) bool {
 	if l.closed || l.stoppingCount > 0 || !l.loadReservationHeldLocked(id) {
 		return false
 	}
-	if l.engineUpgrades[id] != nil || l.activeUpgradeModels[id] > 0 || l.isUnloadingLocked(id) {
+	if l.engineUpgrades[id] != nil || l.activeUpgradeModels[id] > 0 {
 		return false
 	}
 	if l.current != nil {
@@ -568,7 +579,7 @@ func (l *Library) shouldDeferUpgradeForLoadReservationLocked(id string) bool {
 			return false
 		}
 		row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
-		if row == nil || (row.State != "loaded" && row.State != "idle") {
+		if row == nil || row.State == "absent" {
 			return false
 		}
 	}
@@ -677,8 +688,12 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 		}
 		jobPtr = &job{action: action}
 		l.jobs[id] = jobPtr
-		l.cancelProbeLocked(id)
-		invalidated, cancels := l.cancelPrefixWarmupLocked(id)
+		var cancels []context.CancelFunc
+		if probeCancel := l.detachProbeCancelLocked(id); probeCancel != nil {
+			cancels = append(cancels, probeCancel)
+		}
+		invalidated, warmupCancels := l.cancelPrefixWarmupLocked(id)
+		cancels = append(cancels, warmupCancels...)
 		delete(l.engineUpgradeNotices, id)
 		delete(l.causes, id)
 		launch := &deferredEngineUpgradeLaunch{
@@ -708,8 +723,12 @@ func (l *Library) prepareDeferredEngineUpgradeLocked(id string, pending pendingE
 			return nil
 		}
 		reservedSwapUnload = true
-		l.cancelProbeLocked(id)
-		invalidated, cancels = l.cancelPrefixWarmupLocked(id)
+		if probeCancel := l.detachProbeCancelLocked(id); probeCancel != nil {
+			cancels = append(cancels, probeCancel)
+		}
+		var warmupCancels []context.CancelFunc
+		invalidated, warmupCancels = l.cancelPrefixWarmupLocked(id)
+		cancels = append(cancels, warmupCancels...)
 		notifyTeardown = true
 	}
 	l.claimUpgradeModelLocked(id)
@@ -1179,9 +1198,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 		}
 		l.mu.Unlock()
 		if l.ctx.Err() == nil {
-			invokeHookSafely("local_models.engine_upgrade_panic_refresh_panic", action.Model, func() {
-				l.refreshAfterModelTransition(l.ctx, action.Model)
-			})
+			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_panic_refresh_panic")
 		}
 		panicRefusal = &wire.LocalModelActionRefusal{
 			Code:   CodeToolFailed,
@@ -1308,8 +1325,12 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 				ownedJob = &job{action: action}
 				l.jobs[action.Model] = ownedJob
 			}
-			l.cancelProbeLocked(action.Model)
-			invalidated, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
+			var warmupCancels []context.CancelFunc
+			if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+				warmupCancels = append(warmupCancels, probeCancel)
+			}
+			invalidated, prefixCancels := l.cancelPrefixWarmupLocked(action.Model)
+			warmupCancels = append(warmupCancels, prefixCancels...)
 			l.mu.Unlock()
 			if invokeHookSafely("local_models.engine_upgrade_cancel_panic", action.Model, func() {
 				invokeCancelFuncs(warmupCancels)
@@ -1382,9 +1403,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 				l.recordEngineUpgradeFailure(action.Model, code, detail)
 			})
 		} else if answer.missed() {
-			invokeHookSafely("local_models.engine_upgrade_refresh_panic", action.Model, func() {
-				l.refreshAfterModelTransition(l.ctx, action.Model)
-			})
+			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic")
 		}
 		clearSwapUnload()
 		return
@@ -1519,10 +1538,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	// the swap lease barrier, then notify runtimeChanged because loadedKey
 	// tracks model ID + context tokens and does not detect an in-place engine
 	// binary swap on the same loaded model.
-	var snap wire.LocalModelsSnapshot
-	invokeHookSafely("local_models.engine_upgrade_refresh_panic", action.Model, func() {
-		snap = l.refreshAfterModelTransition(l.ctx, action.Model)
-	})
+	snap, _ := l.commitAfterModelTransition(l.ctx, action.Model, "local_models.engine_upgrade_refresh_panic")
 	clearSwapUnload()
 	if snap.Available {
 		invokeHookSafely("local_models.engine_upgrade_warmup_panic", action.Model, func() {
@@ -1550,7 +1566,7 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		return
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model })
-	if row != nil && row.State == "loaded" && !action.ForceTerminate && l.loadReservationHeldLocked(action.Model) && l.activeUpgradeModels[action.Model] == 0 && !l.isUnloadingLocked(action.Model) {
+	if row != nil && row.State != "absent" && !action.ForceTerminate && l.loadReservationHeldLocked(action.Model) && l.activeUpgradeModels[action.Model] == 0 && !l.isUnloadingLocked(action.Model) {
 		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		l.pendingEngineUpgrades[action.Model] = pendingEngineUpgrade{
 			action: swapAction,
@@ -1670,8 +1686,12 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 	cur.progress = nil
 	swapJob := &job{action: swapAction}
 	l.jobs[action.Model] = swapJob
-	l.cancelProbeLocked(action.Model)
-	invalidated, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
+	var warmupCancels []context.CancelFunc
+	if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+		warmupCancels = append(warmupCancels, probeCancel)
+	}
+	invalidated, prefixCancels := l.cancelPrefixWarmupLocked(action.Model)
+	warmupCancels = append(warmupCancels, prefixCancels...)
 	var published *wire.LocalModelsSnapshot
 	if l.current != nil && l.current.Available {
 		l.advanceObservedAtLocked()
@@ -1698,7 +1718,7 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 	func() {
 		defer l.publishMu.Unlock()
 		if published != nil {
-			l.publish(*published)
+			l.publishSafely(*published)
 		}
 	}()
 	invokeCancelFuncs(warmupCancels)
@@ -1730,10 +1750,14 @@ func (l *Library) invalidateEngineUpgradeCaches(modelID string) {
 		return
 	}
 	l.mu.Lock()
-	l.cancelProbeLocked(modelID)
+	var warmupCancels []context.CancelFunc
+	if probeCancel := l.detachProbeCancelLocked(modelID); probeCancel != nil {
+		warmupCancels = append(warmupCancels, probeCancel)
+	}
 	delete(l.probeUnknown, modelID)
 	delete(l.piInstances, modelID)
-	invalidated, warmupCancels := l.cancelPrefixWarmupLocked(modelID)
+	invalidated, prefixCancels := l.cancelPrefixWarmupLocked(modelID)
+	warmupCancels = append(warmupCancels, prefixCancels...)
 	delete(l.prefixWarmed, modelID)
 	l.evictThinkingControlsForModelLocked(modelID)
 	prober := l.prober

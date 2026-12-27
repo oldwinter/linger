@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -4602,4 +4604,788 @@ func TestManualInvalidationPanicClearsOnlyOwnedJobAndUnblocksReload(t *testing.T
 			t.Fatalf("lib.jobs[%q] = %p, want newerJob %p (supervisor must never clobber a different newer job)", modelID, gotJob, newerJob)
 		}
 	})
+}
+
+func TestThrottledFlushProgressPanicDoesNotCrashOrAbortReload(t *testing.T) {
+	const (
+		modelID = "m1-flush-progress-panic"
+		piModel = "local/m1-flush-progress-panic"
+	)
+	fake := newFakeTool(t)
+
+	loadedRow := model(modelID, "loaded")
+	loadedRow["pi_model"] = piModel
+	loadedRow["engine"] = "polystrata"
+	loadedStatus, _ := json.Marshal(status(loadedRow))
+	fake.write("status.json", status(loadedRow))
+
+	holdFile := filepath.Join(fake.state, "flush-progress-panic-hold")
+	if err := os.WriteFile(holdFile, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	releaseHold := func() { _ = os.Remove(holdFile) }
+	t.Cleanup(releaseHold)
+
+	// Emit two "load" progress events back-to-back while the child stays live:
+	// event #1 publishes immediately via phaseStarted (updating lastProgress);
+	// event #2 falls inside ProgressInterval and schedules time.AfterFunc ->
+	// flushProgress in a timer goroutine.
+	fake.script("load", fakeScript{
+		Lines: []fakeLine{
+			{Line: progressLine(modelID, "load", 0, 2)},
+			{Line: progressLine(modelID, "load", 1, 2)},
+			{Line: resultLine(modelID), WaitFile: "flush-progress-panic-hold"},
+		},
+		StatusAfter: loadedStatus,
+	})
+
+	var (
+		armed              atomic.Bool
+		reloadPublishCount atomic.Int32
+		panickedInFlush    atomic.Bool
+		flushPanickedCh    = make(chan struct{}, 2)
+	)
+	lib := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval: 60 * time.Millisecond,
+		Publish: func(wire.LocalModelsSnapshot) {
+			if !armed.Load() {
+				return
+			}
+			n := reloadPublishCount.Add(1)
+			if n == 2 {
+				var buf [8192]byte
+				stack := string(buf[:runtime.Stack(buf[:], false)])
+				if strings.Contains(stack, "flushProgress") {
+					panickedInFlush.Store(true)
+				}
+				select {
+				case flushPanickedCh <- struct{}{}:
+				default:
+				}
+				panic("injected throttled flushProgress Publish panic")
+			}
+		},
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(t.Context())
+	if err := lib.awaitSettled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+
+	reloadErrCh := make(chan error, 1)
+	go func() {
+		reloadErrCh <- lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+	}()
+
+	select {
+	case <-flushPanickedCh:
+	case <-time.After(5 * time.Second):
+		releaseHold()
+		t.Fatal("timed out waiting for second throttled flushProgress Publish panic")
+	}
+	if !panickedInFlush.Load() {
+		releaseHold()
+		t.Fatal("expected second reload Publish panic to execute inside flushProgress timer goroutine")
+	}
+	// While the reload child is still live behind flush-progress-panic-hold,
+	// ReloadAndWaitLoaded must still be pending and holding its transition barrier.
+	select {
+	case err := <-reloadErrCh:
+		releaseHold()
+		t.Fatalf("ReloadAndWaitLoaded returned early while child was still live: %v", err)
+	default:
+	}
+	if !lib.HasPendingUnload() {
+		releaseHold()
+		t.Fatal("HasPendingUnload() = false while reload child is still live after flushProgress panic")
+	}
+
+	releaseHold()
+	select {
+	case err := <-reloadErrCh:
+		if err != nil {
+			t.Fatalf("ReloadAndWaitLoaded failed after flushProgress Publish panic = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ReloadAndWaitLoaded to complete after releasing child")
+	}
+
+	if lib.HasPendingUnload() {
+		t.Fatal("HasPendingUnload() remained true after reload completion")
+	}
+	snap := lib.Snapshot()
+	if row := modelState(*snap, modelID); row == nil || row.State != "loaded" {
+		t.Fatalf("post-reload cached row = %+v, want loaded", row)
+	}
+	_, rel, granted := lib.AcquireUseChecked(piModel)
+	if !granted {
+		t.Fatal("AcquireUseChecked failed after clean reload completion")
+	}
+	rel()
+	lib.mu.Lock()
+	jobsLen := len(lib.jobs)
+	resLen := len(lib.loadReservations)
+	lib.mu.Unlock()
+	if jobsLen != 0 || resLen != 0 {
+		t.Fatalf("post-reload occupancy not clean: jobs=%d loadReservations=%d, want 0/0", jobsLen, resLen)
+	}
+}
+
+func TestWithPiSettingsSyncPanicStillCommitsPostReapStateBeforeLeaseRelease(t *testing.T) {
+	t.Run("engine_swap_commits_idle_despite_pi_settings_sync_panic", func(t *testing.T) {
+		const (
+			modelID = "m1-swap-pi-sync-panic"
+			piModel = "local/m1-swap-pi-sync-panic"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["engine"] = "polystrata"
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		idleRow := model(modelID, "idle")
+		idleRow["pi_model"] = piModel
+		idleRow["engine"] = "polystrata"
+		idleAfterStatus, _ := json.Marshal(status(idleRow))
+
+		swapHold := filepath.Join(fake.state, "swap-pi-sync-panic-hold")
+		if err := os.WriteFile(swapHold, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseSwapHold := func() { _ = os.Remove(swapHold) }
+		t.Cleanup(releaseSwapHold)
+
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":false,"was_loaded":true,"rolled_back":false,"code":"ENGINE_START_FAILED","detail":"swap failed"}`), WaitFile: "swap-pi-sync-panic-hold"},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":false,"upgraded":[],"failed":["` + modelID + `"],"rolled_back":[]}`)},
+			},
+			Exit:        1,
+			StatusAfter: idleAfterStatus,
+		})
+
+		var (
+			armPanic   atomic.Bool
+			panicCount atomic.Int32
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Hour,
+			WithPiSettingsSync: func(fn func()) {
+				if armPanic.Load() {
+					panicCount.Add(1)
+					panic("injected WithPiSettingsSync panic during swap")
+				}
+				fn()
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		armPanic.Store(true)
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			ForceTerminate: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseSwapHold()
+			t.Fatalf("Act(forced upgrade) = (%+v, %v), want accepted", refusal, answered)
+		}
+		waitFor(t, "swap holds transition barrier before release", func() bool {
+			return lib.HasPendingUnload()
+		})
+
+		releaseSwapHold()
+		waitFor(t, "post-swap Refresh commits idle state despite WithPiSettingsSync panic", func() bool {
+			lib.mu.Lock()
+			clean := len(lib.engineUpgrades) == 0 && len(lib.jobs) == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return clean && !lib.HasPendingUnload()
+		})
+
+		if got := panicCount.Load(); got < 1 {
+			t.Fatalf("expected WithPiSettingsSync panic to trigger at least once, got %d", got)
+		}
+		snap := lib.Snapshot()
+		if row := modelState(*snap, modelID); row == nil || row.State != "idle" {
+			t.Fatalf("post-swap cached row = %+v, want idle matching tool state", row)
+		}
+		if _, rel, granted := lib.AcquireUseChecked(piModel); granted {
+			rel()
+			t.Fatal("AcquireUseChecked(piModel) granted lease on idle model after swap WithPiSettingsSync panic")
+		}
+		if _, rel, granted := lib.AcquireUseChecked(""); granted {
+			rel()
+			t.Fatal("AcquireUseChecked(\"\") granted default lease on idle model after swap WithPiSettingsSync panic")
+		}
+	})
+
+	t.Run("supervised_reload_commits_idle_despite_pi_settings_sync_panic", func(t *testing.T) {
+		const (
+			modelID = "m1-reload-pi-sync-panic"
+			piModel = "local/m1-reload-pi-sync-panic"
+		)
+		fake := newFakeTool(t)
+
+		loadedRow := model(modelID, "loaded")
+		loadedRow["pi_model"] = piModel
+		loadedRow["engine"] = "polystrata"
+		fake.write("status.json", status(loadedRow))
+
+		idleRow := model(modelID, "idle")
+		idleRow["pi_model"] = piModel
+		idleRow["engine"] = "polystrata"
+		idleAfterStatus, _ := json.Marshal(status(idleRow))
+
+		fake.script("load", fakeScript{
+			Lines: []fakeLine{
+				{Line: progressLine(modelID, "prepare", 0, 0)},
+				{Line: errorLine(modelID, "ENGINE_START_FAILED", "")},
+			},
+			Exit:        1,
+			StatusAfter: idleAfterStatus,
+		})
+
+		var (
+			armPanic   atomic.Bool
+			panicCount atomic.Int32
+		)
+		lib := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Hour,
+			WithPiSettingsSync: func(fn func()) {
+				if armPanic.Load() {
+					panicCount.Add(1)
+					panic("injected WithPiSettingsSync panic during reload")
+				}
+				fn()
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		lib.Refresh(t.Context())
+		if err := lib.awaitSettled(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		armPanic.Store(true)
+
+		err := lib.ReloadAndWaitLoaded(t.Context(), modelID, 5*time.Second)
+		if err == nil {
+			t.Fatal("ReloadAndWaitLoaded = nil after failed reload, want error")
+		}
+		if got := panicCount.Load(); got < 1 {
+			t.Fatalf("expected WithPiSettingsSync panic to trigger at least once, got %d", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload() remained true after reload settled")
+		}
+		snap := lib.Snapshot()
+		if row := modelState(*snap, modelID); row == nil || row.State != "idle" {
+			t.Fatalf("post-reload cached row = %+v, want idle matching tool state", row)
+		}
+		if _, rel, granted := lib.AcquireUseChecked(piModel); granted {
+			rel()
+			t.Fatal("AcquireUseChecked(piModel) granted lease on idle model after reload WithPiSettingsSync panic")
+		}
+		if _, rel, granted := lib.AcquireUseChecked(""); granted {
+			rel()
+			t.Fatal("AcquireUseChecked(\"\") granted default lease on idle model after reload WithPiSettingsSync panic")
+		}
+		lib.mu.Lock()
+		jobsLen := len(lib.jobs)
+		resLen := len(lib.loadReservations)
+		lib.mu.Unlock()
+		if jobsLen != 0 || resLen != 0 {
+			t.Fatalf("post-reload occupancy not clean: jobs=%d loadReservations=%d, want 0/0", jobsLen, resLen)
+		}
+	})
+}
+
+func TestLoadProgressWhileLoadReservationHeldPreservesDeferredUpgrade(t *testing.T) {
+	for _, releaseBeforeProgress := range []bool{true, false} {
+		name := "lease_released_after_load_progress"
+		if releaseBeforeProgress {
+			name = "lease_released_before_load_progress"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				modelID = "m1-load-progress-deferred-upgrade"
+				piModel = "local/m1-load-progress-deferred-upgrade"
+			)
+			fake := newFakeTool(t)
+			writeEngineUpgradeCapableKit(t, fake)
+
+			beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+			beforeRow["pi_model"] = piModel
+			beforeRow["engine"] = "polystrata"
+			beforeRow["concurrency"] = 1
+			beforeStatus, _ := json.Marshal(status(beforeRow))
+			fake.write("status.json", status(beforeRow))
+
+			afterRow := model(modelID, "loaded")
+			afterRow["pi_model"] = piModel
+			afterRow["engine"] = "polystrata"
+			afterRow["concurrency"] = 1
+			afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+			afterStatus, _ := json.Marshal(status(afterRow))
+
+			progressGate := filepath.Join(fake.state, "load-progress-gate")
+			finishGate := filepath.Join(fake.state, "load-finish-gate")
+			if releaseBeforeProgress {
+				if err := os.WriteFile(progressGate, []byte("1"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(finishGate, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			releaseGates := func() {
+				_ = os.Remove(progressGate)
+				_ = os.Remove(finishGate)
+			}
+			t.Cleanup(releaseGates)
+
+			loadLines := []fakeLine{
+				{Line: progressLine(modelID, "load", 0, 2)},
+				{Line: resultLine(modelID), WaitFile: "load-finish-gate"},
+			}
+			if releaseBeforeProgress {
+				loadLines[0].WaitFile = "load-progress-gate"
+			}
+			fake.script("load", fakeScript{
+				Lines:       loadLines,
+				StatusAfter: beforeStatus,
+			})
+			fake.script("upgrade-stage", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.21","total_bytes":100}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.21","ok":true}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+				},
+			})
+			fake.script("upgrade", fakeScript{
+				Lines: []fakeLine{
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+					{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+				},
+				StatusAfter: afterStatus,
+			})
+
+			record := &recorder{}
+			lib := New(Options{
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				Publish:          record.publish,
+				RuntimeChanged:   record.runtimeChanged,
+				ProgressInterval: 10 * time.Millisecond,
+			})
+			t.Cleanup(lib.Close)
+
+			lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+			if !ok {
+				t.Fatal("AcquireUseChecked failed")
+			}
+			refusal, answered := lib.Act(t.Context(), Action{
+				Name:           ActionUpgradeEngine,
+				Model:          modelID,
+				DeferUntilIdle: true,
+			}, soon())
+			if !answered || refusal != nil {
+				releaseLease()
+				t.Fatalf("Act(deferred upgrade) = (%+v, %v), want accepted", refusal, answered)
+			}
+
+			type actRes struct {
+				refusal  *wire.LocalModelActionRefusal
+				answered bool
+			}
+			loadDone := make(chan actRes, 1)
+			go func() {
+				ref, ans := lib.Act(t.Context(), Action{Name: ActionLoad, Model: modelID, Force: true}, time.Now().Add(5*time.Second))
+				loadDone <- actRes{refusal: ref, answered: ans}
+			}()
+			waitFor(t, "load acquires load reservation", func() bool {
+				lib.mu.Lock()
+				defer lib.mu.Unlock()
+				return lib.loadReservationHeldLocked(modelID)
+			})
+
+			if releaseBeforeProgress {
+				releaseLease()
+				_ = os.Remove(progressGate)
+			}
+			waitFor(t, "load progress moves cached row to loading", func() bool {
+				snap := lib.Snapshot()
+				row := modelState(*snap, modelID)
+				return row != nil && row.State == "loading"
+			})
+			if !releaseBeforeProgress {
+				releaseLease()
+			}
+
+			lib.mu.Lock()
+			_, stillPending := lib.pendingEngineUpgrades[modelID]
+			held := lib.loadReservationHeldLocked(modelID)
+			waiters := len(lib.deferredUpgradeWaiters)
+			lib.mu.Unlock()
+			if !stillPending || !held || waiters != 1 {
+				releaseGates()
+				t.Fatalf("during load progress: pending=%v held=%v waiters=%d, want true/true/1", stillPending, held, waiters)
+			}
+			if stages := countStageOnlyCalls(fake, modelID); stages != 0 {
+				releaseGates()
+				t.Fatalf("stage calls while load reservation held = %d, want 0", stages)
+			}
+			if upgrades := len(callsWithPrefix(fake, "upgrade ")); upgrades != 0 {
+				releaseGates()
+				t.Fatalf("upgrade calls while load reservation held = %d, want 0", upgrades)
+			}
+
+			_ = os.Remove(finishGate)
+			loadRes := <-loadDone
+			if !loadRes.answered || loadRes.refusal != nil {
+				t.Fatalf("Act(load) = (%+v, %v), want accepted", loadRes.refusal, loadRes.answered)
+			}
+
+			waitFor(t, "deferred upgrade stages and swaps cleanly once load reservation releases", func() bool {
+				row := modelState(record.last(), modelID)
+				lib.mu.Lock()
+				clean := len(lib.pendingEngineUpgrades) == 0 &&
+					len(lib.deferredUpgradeWaiters) == 0 &&
+					len(lib.engineUpgrades) == 0 &&
+					len(lib.jobs) == 0 &&
+					lib.activePreLaunch == 0
+				lib.mu.Unlock()
+				return clean && !lib.HasPendingUnload() && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+			})
+			if stages := countStageOnlyCalls(fake, modelID); stages < 1 {
+				t.Fatalf("--stage-only calls = %d, want >= 1; calls=%v", stages, fake.calls())
+			}
+			if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelID); swaps < 1 {
+				t.Fatalf("swap calls = %d, want >= 1; calls=%v", swaps, fake.calls())
+			}
+		})
+	}
+}
+
+func TestLoadWithUnloadFirstRejectsPeerWithActiveLoadReservation(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		name := "Force_false"
+		if force {
+			name = "Force_true"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				modelA = "mA-peer-load-res"
+				piA    = "local/mA-peer-load-res"
+				modelB = "mB-unload-first-peer"
+				piB    = "local/mB-unload-first-peer"
+			)
+			fake := newFakeTool(t)
+
+			rowAIdle := model(modelA, "idle")
+			rowAIdle["pi_model"] = piA
+			rowAIdle["engine"] = "polystrata"
+			rowBIdle := model(modelB, "idle")
+			rowBIdle["pi_model"] = piB
+			rowBIdle["engine"] = "polystrata"
+			fake.write("status.json", status(rowAIdle, rowBIdle))
+
+			rowALoaded := model(modelA, "loaded")
+			rowALoaded["pi_model"] = piA
+			rowALoaded["engine"] = "polystrata"
+			afterAStatus, _ := json.Marshal(status(rowALoaded, rowBIdle))
+
+			holdA := filepath.Join(fake.state, "peer-a-load-hold")
+			if err := os.WriteFile(holdA, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			releaseA := func() { _ = os.Remove(holdA) }
+			t.Cleanup(releaseA)
+
+			fake.script("load", fakeScript{
+				Lines: []fakeLine{
+					{Line: progressLine(modelA, "load", 0, 2)},
+					{Line: resultLine(modelA), WaitFile: "peer-a-load-hold"},
+				},
+				StatusAfter: afterAStatus,
+			})
+			fake.script("unload", fakeScript{
+				Lines: []fakeLine{{Line: resultLine(modelA)}},
+			})
+
+			lib := New(Options{
+				Tool:             &fake.tool,
+				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval: time.Hour,
+			})
+			t.Cleanup(lib.Close)
+
+			lib.Refresh(t.Context())
+			if err := lib.awaitSettled(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			refA, ansA := lib.Act(t.Context(), Action{Name: ActionLoad, Model: modelA}, soon())
+			if !ansA || refA != nil {
+				releaseA()
+				t.Fatalf("Act(load A) = (%+v, %v), want accepted", refA, ansA)
+			}
+			waitFor(t, "model A holds load reservation", func() bool {
+				lib.mu.Lock()
+				defer lib.mu.Unlock()
+				return lib.loadReservationHeldLocked(modelA)
+			})
+
+			refB, ansB := lib.Act(t.Context(), Action{
+				Name:        ActionLoad,
+				Model:       modelB,
+				UnloadFirst: []string{modelA},
+				Force:       force,
+			}, soon())
+			if !ansB || refB == nil || refB.Code != CodeModelBusy {
+				releaseA()
+				t.Fatalf("Act(load B, UnloadFirst=[A], Force=%v) = (%+v, %v), want CodeModelBusy refusal", force, refB, ansB)
+			}
+
+			lib.mu.Lock()
+			aReserved := lib.loadReservationHeldLocked(modelA)
+			aUnloading := lib.isUnloadingLocked(modelA)
+			lib.mu.Unlock()
+			if !aReserved || aUnloading {
+				releaseA()
+				t.Fatalf("after rejected UnloadFirst: A loadReserved=%v unloading=%v, want true/false", aReserved, aUnloading)
+			}
+			if got := len(callsWithPrefix(fake, "unload ")); got != 0 {
+				releaseA()
+				t.Fatalf("unloadCalls = %d, want 0; calls=%v", got, fake.calls())
+			}
+			for _, call := range callsWithPrefix(fake, "load ") {
+				if strings.Contains(call, modelB) {
+					releaseA()
+					t.Fatalf("unexpected load call spawned for B while peer A held loadReservation: %q", call)
+				}
+			}
+
+			releaseA()
+			waitFor(t, "model A load settles cleanly as loaded", func() bool {
+				snap := lib.Snapshot()
+				row := modelState(*snap, modelA)
+				lib.mu.Lock()
+				done := !lib.loadReservationHeldLocked(modelA) && len(lib.jobs) == 0 && len(lib.loadReservations) == 0
+				lib.mu.Unlock()
+				return done && row != nil && row.State == "loaded"
+			})
+			if got := len(callsWithPrefix(fake, "unload ")); got != 0 {
+				t.Fatalf("final unloadCalls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestReloadActiveProbeCancelPanicRollsBackCleanly(t *testing.T) {
+	const (
+		modelID = "m1-reload-probe-cancel-panic"
+		piModel = "local/m1-reload-probe-cancel-panic"
+	)
+	fake := newFakeTool(t)
+	loadedRow := model(modelID, "loaded")
+	loadedRow["pi_model"] = piModel
+	loadedRow["engine"] = "polystrata"
+	fake.write("status.json", status(loadedRow))
+
+	lib := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(t.Context())
+	if err := lib.awaitSettled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	var reenteredSnapshot atomic.Bool
+	lib.mu.Lock()
+	lib.probes[modelID] = &activeProbe{
+		cancel: func() {
+			if lib.Snapshot() != nil {
+				reenteredSnapshot.Store(true)
+			}
+			panic("injected activeProbe cancel panic")
+		},
+	}
+	lib.mu.Unlock()
+
+	start := time.Now()
+	err := lib.ReloadAndWaitLoaded(t.Context(), modelID, 4*time.Second)
+	elapsed := time.Since(start)
+
+	var loadErr *LocalModelLoadError
+	if !errors.As(err, &loadErr) || loadErr.Code != CodeLoadFailed {
+		t.Fatalf("ReloadAndWaitLoaded on activeProbe cancel panic = %v, want LocalModelLoadError(%s)", err, CodeLoadFailed)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("ReloadAndWaitLoaded took %v on activeProbe cancel panic, want < 1s", elapsed)
+	}
+	if !reenteredSnapshot.Load() {
+		t.Fatal("activeProbe cancel callback did not observe unlocked Library via Snapshot()")
+	}
+
+	waitFor(t, "activeProbe cancel panic rolls back pending barrier and activeJobs", func() bool {
+		lib.mu.Lock()
+		defer lib.mu.Unlock()
+		return !lib.hasPendingLifecycleTransitionLocked() &&
+			len(lib.probes) == 0 &&
+			len(lib.loadReservations) == 0 &&
+			lib.activePreLaunch == 0 &&
+			len(lib.jobs) == 0
+	})
+	if lib.HasPendingUnload() {
+		t.Fatal("HasPendingUnload() = true after activeProbe cancel panic, want false")
+	}
+	if got := lib.ActiveJobCount(); got != 0 {
+		t.Fatalf("ActiveJobCount() = %d after activeProbe cancel panic, want 0", got)
+	}
+	if calls := callsWithPrefix(fake, "load "); len(calls) != 0 {
+		t.Fatalf("loadCalls = %d (%v), want 0", len(calls), calls)
+	}
+	_, rel, ok := lib.AcquireUseChecked(piModel)
+	if !ok {
+		t.Fatal("AcquireUseChecked failed after activeProbe cancel panic rollback")
+	}
+	rel()
+}
+
+func TestPrefixWarmupInvalidationPanicUnlinksAbortedInFlightDoneChannels(t *testing.T) {
+	const (
+		model1    = "m1-pw-inval-panic"
+		model2    = "m2-pw-inval-panic"
+		model3    = "m3-pw-inval-panic"
+		staleID   = "m-stale-pw-inval-panic"
+		stalePiID = "local/m-stale-pw-inval-panic"
+	)
+
+	var (
+		launches      atomic.Int32
+		invalPanics   atomic.Int32
+		countClosedCh = func(lib *Library) (totalEntries, closedEntries int) {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			for _, list := range lib.prefixWarmupInFlight {
+				for _, ch := range list {
+					totalEntries++
+					select {
+					case <-ch:
+						closedEntries++
+					default:
+					}
+				}
+			}
+			return totalEntries, closedEntries
+		}
+	)
+
+	lib := New(Options{
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval: time.Hour,
+		WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+			launches.Add(1)
+			return true, nil
+		},
+		OnPrefixWarmupInvalidated: func(string) {
+			invalPanics.Add(1)
+			panic("injected prefix warmup invalidation panic")
+		},
+	})
+	t.Cleanup(lib.Close)
+
+	makeLoaded := func(id string) wire.LocalModel {
+		return wire.LocalModel{
+			ID:            id,
+			PiModel:       "local/" + id,
+			State:         "loaded",
+			Engine:        "polystrata",
+			ContextTokens: 16384,
+			Endpoint:      &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18080/v1"},
+		}
+	}
+	snap := &wire.LocalModelsSnapshot{
+		Available:   true,
+		ToolVersion: "0.2.20",
+		Models: []wire.LocalModel{
+			makeLoaded(model1),
+			makeLoaded(model2),
+			makeLoaded(model3),
+			{
+				ID:      staleID,
+				PiModel: stalePiID,
+				State:   "idle",
+				Engine:  "polystrata",
+			},
+		},
+	}
+
+	lib.mu.Lock()
+	lib.current = snap
+	stopGen := lib.stopGen
+	lib.mu.Unlock()
+
+	for attempt := range 3 {
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			lib.reconcilePrefixWarmups(snap, stopGen)
+		}()
+		if !panicked {
+			t.Fatalf("attempt %d: expected OnPrefixWarmupInvalidated panic to abort reconcilePrefixWarmups", attempt)
+		}
+		totalInFlight, closedInFlight := countClosedCh(lib)
+		lib.mu.Lock()
+		activeLen := len(lib.prefixWarmups)
+		mapLen := len(lib.prefixWarmupInFlight)
+		lib.mu.Unlock()
+		if got := launches.Load(); got != 0 {
+			t.Fatalf("attempt %d: launches = %d, want 0", attempt, got)
+		}
+		if closedInFlight != 0 || totalInFlight != 0 || mapLen != 0 || activeLen != 0 {
+			t.Fatalf("attempt %d: prefixWarmups=%d prefixWarmupInFlightKeys=%d totalInFlight=%d closedInFlight=%d, want all 0",
+				attempt, activeLen, mapLen, totalInFlight, closedInFlight)
+		}
+	}
+	if got := invalPanics.Load(); got != 3 {
+		t.Fatalf("invalidation panics = %d, want 3", got)
+	}
 }

@@ -1337,7 +1337,7 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 		// snapshot on the live stream while we probed; do not overwrite it.
 		return true
 	}
-	l.publish(cached)
+	l.publishSafely(cached)
 	return true
 }
 
@@ -1606,11 +1606,7 @@ func (l *Library) ensureDiskPiProfileSynced(records []diskModelRecord, targetSpe
 			slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 		}
 	}
-	if l.withPiSettingsSync != nil {
-		l.withPiSettingsSync(syncProfile)
-	} else {
-		syncProfile()
-	}
+	l.runWithPiSettingsSync("local_models.pi_profile_sync_panic", syncProfile)
 }
 
 // FastLoadedSpecsForApply returns loaded DirectPiModelSpecs and (when
@@ -1761,6 +1757,103 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 // post-reload snapshots publish the live serving slot count before leases open.
 func (l *Library) refreshAfterModelTransition(ctx context.Context, allowProbeModel string) wire.LocalModelsSnapshot {
 	return l.refreshWithAllowedProbe(ctx, strings.TrimSpace(allowProbeModel))
+}
+
+// publishSafely invokes l.publish while isolating any panic from the
+// subscriber callback so a throwing listener cannot crash timer goroutines or
+// abort snapshot commits and lifecycle transitions.
+func (l *Library) publishSafely(snapshot wire.LocalModelsSnapshot) {
+	if l == nil || l.publish == nil {
+		return
+	}
+	invokeHookSafely("local_models.publish_panic", "", func() {
+		l.publish(snapshot)
+	})
+}
+
+// runWithPiSettingsSync runs fn through l.withPiSettingsSync when configured
+// (or directly when unset) while isolating any panic so a throwing settings
+// sync coordinator never aborts a snapshot commit or transition cleanup.
+func (l *Library) runWithPiSettingsSync(event string, fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	if l != nil && l.withPiSettingsSync != nil {
+		return invokeHookSafely(event, "", func() {
+			l.withPiSettingsSync(fn)
+		})
+	}
+	return invokeHookSafely(event, "", fn)
+}
+
+// detachProbeCancelLocked removes any active concurrency probe and cached slot
+// state for modelID under l.mu and returns its cancel callback to be invoked
+// AFTER unlocking l.mu so a panicking or re-entrant probe cancel can never
+// deadlock l.mu or bypass caller rollback defers.
+func (l *Library) detachProbeCancelLocked(modelID string) context.CancelFunc {
+	if modelID == "" {
+		return nil
+	}
+	delete(l.probeUnknown, modelID)
+	delete(l.probeDriftAttempts, modelID)
+	delete(l.polySlots, modelID)
+	if generation, ok := l.polySlotGenerations[modelID]; ok {
+		l.polySlotGenerations[modelID] = generation + 1
+	}
+	active, ok := l.probes[modelID]
+	if !ok {
+		return nil
+	}
+	delete(l.probes, modelID)
+	return active.cancel
+}
+
+// cancelProbeOutsideLock detaches any active concurrency probe for modelID
+// under l.mu and invokes its cancel callback after releasing l.mu.
+func (l *Library) cancelProbeOutsideLock(modelID string) bool {
+	if modelID == "" {
+		return false
+	}
+	l.mu.Lock()
+	cancel := l.detachProbeCancelLocked(modelID)
+	l.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+// commitAfterModelTransition runs refreshAfterModelTransition while keeping
+// the caller's transition lease barrier held. If Refresh panics before
+// committing a fresh snapshot, it fails closed by clearing stale loaded state
+// for modelID and publishing the updated snapshot before leases can reopen.
+func (l *Library) commitAfterModelTransition(ctx context.Context, modelID, panicEvent string) (snap wire.LocalModelsSnapshot, panicked bool) {
+	panicked = invokeHookSafely(panicEvent, modelID, func() {
+		snap = l.refreshAfterModelTransition(ctx, modelID)
+	})
+	if !panicked {
+		return snap, false
+	}
+	if strings.TrimSpace(modelID) != "" {
+		l.markModelsUnloadedWithLoadEpoch(map[string]struct{}{modelID: {}}, nil)
+		l.publishMu.Lock()
+		var toPublish *wire.LocalModelsSnapshot
+		l.mu.Lock()
+		if !l.closed && l.current != nil {
+			l.advanceObservedAtLocked()
+			l.applyEngineUpgradeOverlaysLocked(l.current)
+			l.signalLocked()
+			copied := l.prepareProgressPublishLocked()
+			toPublish = &copied
+		}
+		l.mu.Unlock()
+		if toPublish != nil {
+			l.publishSafely(*toPublish)
+		}
+		l.publishMu.Unlock()
+	}
+	return snap, true
 }
 
 func (l *Library) refreshWithAllowedProbe(ctx context.Context, allowProbeModel string) wire.LocalModelsSnapshot {
@@ -2154,11 +2247,7 @@ func (l *Library) finishRefreshLocked(
 					slog.Warn("local_models.pi_profile_sync_failed", "error", err)
 				}
 			}
-			if l.withPiSettingsSync != nil {
-				l.withPiSettingsSync(syncProfile)
-			} else {
-				syncProfile()
-			}
+			l.runWithPiSettingsSync("local_models.refresh_pi_profile_sync_panic", syncProfile)
 		}
 		invokeHookSafely("local_models.refresh_warmup_reconcile_panic", "", func() {
 			l.reconcilePrefixWarmupsForRefresh(&snapshot, startStopGen, unloadFence)
@@ -2244,10 +2333,10 @@ func (l *Library) finishRefreshLocked(
 	// Loading or unloading changes the models pi-home/.pi/agent/models.json
 	// exposes to Pi; Runtime diagnostics must be read again to list them.
 	if changed {
-		l.runtimeChanged()
+		invokeHookSafely("local_models.refresh_runtime_changed_panic", "", l.runtimeChanged)
 	}
 	if catalogChanged {
-		l.catalogChanged()
+		invokeHookSafely("local_models.refresh_catalog_changed_panic", "", l.catalogChanged)
 	}
 	l.reconcile(committed)
 	l.observeCrashAutoRestartSnapshotGen(committed, readCrashGen, hasReadCrashGen)
@@ -2332,11 +2421,7 @@ func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
 			slog.Warn("local_models.pi_compaction_settings_sync_failed", "error", err)
 		}
 	}
-	if l.withPiSettingsSync != nil {
-		l.withPiSettingsSync(syncOverrides)
-		return
-	}
-	syncOverrides()
+	l.runWithPiSettingsSync("local_models.pi_compaction_sync_panic", syncOverrides)
 }
 
 // UnloadAllLoaded unloads every currently loaded local model and refreshes the
@@ -2450,7 +2535,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			l.mu.Unlock()
 			defer releaseUnload()
 			invokeCancelFuncs(warmupCancels)
-			l.cancelProbe(modelID)
+			l.cancelProbeOutsideLock(modelID)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 
@@ -2657,7 +2742,9 @@ func (l *Library) syncLocalPiProfileStrict(stateDir string, specs []DirectPiMode
 		_, _, syncErr = syncLocalPiProfileWithActivePresets(stateDir, resolveUserHomeFromEnv(l.environment), specs, "", activePresets)
 	}
 	if l.withPiSettingsSync != nil {
-		l.withPiSettingsSync(syncProfile)
+		if l.runWithPiSettingsSync("local_models.pi_profile_sync_strict_panic", syncProfile) {
+			return errors.New("pi profile settings sync panicked")
+		}
 		if !executed {
 			return ErrPiProfileSyncBusy
 		}
@@ -3212,7 +3299,7 @@ func (l *Library) commitWithUnloadFenceAndPrior(snapshot wire.LocalModelsSnapsho
 			}
 		}
 	}
-	l.publish(published)
+	l.publishSafely(published)
 	if retryWGAdded {
 		retryStarted = true
 		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
@@ -3591,7 +3678,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			invokeCancelFuncs(warmupCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
-			cancelledProbe = l.cancelProbe(action.Model)
+			cancelledProbe = l.cancelProbeOutsideLock(action.Model)
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		defer cancel()
@@ -3795,8 +3882,11 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			l.unloadEpoch = make(map[string]uint64)
 		}
 		l.unloadEpoch[modelID]++
-		l.cancelProbeLocked(modelID)
+		probeCancel := l.detachProbeCancelLocked(modelID)
 		moreInvalidated, moreCancels := l.cancelPrefixWarmupLocked(modelID)
+		if probeCancel != nil {
+			moreCancels = append([]context.CancelFunc{probeCancel}, moreCancels...)
+		}
 		l.mu.Unlock()
 		invokeCancelFuncs(moreCancels)
 		if notifiedTeardown {
@@ -4340,7 +4430,7 @@ func (l *Library) runBackendUnloadAction(
 		invokeCancelFuncs(warmupCancels)
 		l.notifyBeforeModelTeardown()
 		l.notifyPrefixWarmupInvalidatedModels(invalidated)
-		cancelledProbe := l.cancelProbe(modelID)
+		cancelledProbe := l.cancelProbeOutsideLock(modelID)
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
@@ -4453,6 +4543,13 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 		}
 	}
 	for _, unloadID := range action.UnloadFirst {
+		if unloadID != action.Model && (l.loadReservationHeldLocked(unloadID) ||
+			l.hasActiveLeasesLocked(unloadID) ||
+			l.unloading[unloadID] > 0 ||
+			l.jobs[unloadID] != nil ||
+			l.hasPendingOrActiveEngineUpgradeLocked(unloadID)) {
+			continue
+		}
 		startLogs = append(startLogs, l.crashAutoRestartDisarmModelLocked(unloadID, "lru_eviction")...)
 	}
 	l.mu.Unlock()
@@ -4610,9 +4707,41 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 		// inference use leases when unloading UnloadFirst targets or resetting
 		// a HEALTH_CHECK_FAILED model before reload.
 		const forceBypassLeases = false
+		ownedReservationLocked := func() *loadReservation {
+			if reservation != nil {
+				return reservation
+			}
+			if opts.autoRestart && (opts.fenceLocked == nil || opts.fenceLocked()) {
+				if res := l.loadReservations[action.Model]; res != nil && res.owner == "auto_restart" {
+					return res
+				}
+			}
+			return nil
+		}
 		if len(action.UnloadFirst) > 0 {
 			l.mu.Lock()
-			release, reserveErr := l.tryReserveUnloadLocked(action.UnloadFirst, forceBypassLeases)
+			peerBusy := false
+			for _, rawID := range action.UnloadFirst {
+				unloadID := strings.TrimSpace(rawID)
+				if unloadID == "" || unloadID == action.Model {
+					continue
+				}
+				if l.loadReservationHeldLocked(unloadID) ||
+					l.jobs[unloadID] != nil ||
+					l.hasPendingOrActiveEngineUpgradeLocked(unloadID) {
+					peerBusy = true
+					break
+				}
+			}
+			var (
+				release    func()
+				reserveErr error
+			)
+			if peerBusy {
+				reserveErr = ErrModelInUse
+			} else {
+				release, reserveErr = l.tryReserveUnloadWithOwnedReservationLocked(action.UnloadFirst, forceBypassLeases, ownedReservationLocked())
+			}
 			if reserveErr != nil {
 				l.mu.Unlock()
 				answer.give(&wire.LocalModelActionRefusal{
@@ -4624,6 +4753,9 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			var invalidated []string
 			var warmupCancels []context.CancelFunc
 			for _, unloadID := range action.UnloadFirst {
+				if probeCancel := l.detachProbeCancelLocked(unloadID); probeCancel != nil {
+					warmupCancels = append(warmupCancels, probeCancel)
+				}
 				inv, cancels := l.cancelPrefixWarmupLocked(unloadID)
 				invalidated = append(invalidated, inv...)
 				warmupCancels = append(warmupCancels, cancels...)
@@ -4634,7 +4766,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			for _, unloadID := range action.UnloadFirst {
-				l.cancelProbe(unloadID)
+				l.cancelProbeOutsideLock(unloadID)
 			}
 		}
 		refreshOnRefusal := false
@@ -4652,7 +4784,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 		if needsReset {
 			if !slices.Contains(action.UnloadFirst, action.Model) {
 				var reserveErr error
-				releaseReset, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
+				releaseReset, reserveErr = l.tryReserveUnloadWithOwnedReservationLocked([]string{action.Model}, forceBypassLeases, ownedReservationLocked())
 				if reserveErr != nil {
 					l.mu.Unlock()
 					answer.give(&wire.LocalModelActionRefusal{
@@ -4662,7 +4794,12 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 					return
 				}
 			}
-			resetInvalidated, resetCancels = l.cancelPrefixWarmupLocked(action.Model)
+			if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+				resetCancels = append(resetCancels, probeCancel)
+			}
+			var warmupCancels []context.CancelFunc
+			resetInvalidated, warmupCancels = l.cancelPrefixWarmupLocked(action.Model)
+			resetCancels = append(resetCancels, warmupCancels...)
 		}
 		l.mu.Unlock()
 		if needsReset {
@@ -4672,7 +4809,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			invokeCancelFuncs(resetCancels)
 			l.notifyBeforeModelTeardown()
 			l.notifyPrefixWarmupInvalidatedModels(resetInvalidated)
-			l.cancelProbe(action.Model)
+			l.cancelProbeOutsideLock(action.Model)
 			unloadCtx, cancel := context.WithTimeout(opCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
@@ -5139,12 +5276,16 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 				l.mu.Lock()
 				if action.Name == ActionLoad {
 					presetGen = l.nextPresetGenerationLocked(action.Model)
-					l.cancelProbeLocked(action.Model)
+					if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+						warmupCancels = append(warmupCancels, probeCancel)
+					}
 					inv, cancels := l.cancelPrefixWarmupLocked(action.Model)
 					invalidated = append(invalidated, inv...)
 					warmupCancels = append(warmupCancels, cancels...)
 					for _, unloadModel := range action.UnloadFirst {
-						l.cancelProbeLocked(unloadModel)
+						if probeCancel := l.detachProbeCancelLocked(unloadModel); probeCancel != nil {
+							warmupCancels = append(warmupCancels, probeCancel)
+						}
 						inv, cancels := l.cancelPrefixWarmupLocked(unloadModel)
 						invalidated = append(invalidated, inv...)
 						warmupCancels = append(warmupCancels, cancels...)
@@ -5473,7 +5614,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 	func() {
 		defer l.publishMu.Unlock()
 		if toPublish != nil {
-			l.publish(*toPublish)
+			l.publishSafely(*toPublish)
 		}
 	}()
 	if retryWGAdded {
@@ -5514,7 +5655,7 @@ func (l *Library) applyProgressEvent(event libraryEvent, immediate bool) {
 	}
 	l.mu.Unlock()
 	if toPublish != nil {
-		l.publish(*toPublish)
+		l.publishSafely(*toPublish)
 	}
 }
 
@@ -5528,7 +5669,7 @@ func (l *Library) publishThrottledLocked() {
 	}
 	l.mu.Unlock()
 	defer l.mu.Lock()
-	l.publish(*toPublish)
+	l.publishSafely(*toPublish)
 }
 
 // prepareThrottledPublishLocked returns a cloned snapshot to publish now if
@@ -5550,16 +5691,30 @@ func (l *Library) prepareThrottledPublishLocked() *wire.LocalModelsSnapshot {
 }
 
 func (l *Library) flushProgress(id uint64) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("local_models.flush_progress_panic", "panic", redact.Text(fmt.Sprint(r)))
+		}
+	}()
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
-	l.mu.Lock()
-	if l.closed || l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
-		l.mu.Unlock()
+	var (
+		published wire.LocalModelsSnapshot
+		ok        bool
+	)
+	func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.closed || l.ctx.Err() != nil || l.current == nil || l.progressTimer == nil || l.progressTimerID != id {
+			return
+		}
+		published = l.prepareProgressPublishLocked()
+		ok = true
+	}()
+	if !ok {
 		return
 	}
-	published := l.prepareProgressPublishLocked()
-	l.mu.Unlock()
-	l.publish(published)
+	l.publishSafely(published)
 }
 
 // prepareProgressPublishLocked clears the pending progress timer, updates
@@ -5811,7 +5966,7 @@ func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
 	}
 	l.mu.Unlock()
 	if toPublish != nil {
-		l.publish(*toPublish)
+		l.publishSafely(*toPublish)
 	}
 }
 

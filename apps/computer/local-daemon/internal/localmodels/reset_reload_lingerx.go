@@ -340,28 +340,6 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			reloadCancels     []context.CancelFunc
 			busyErr           error
 		)
-		func() {
-			l.mu.Lock()
-			defer l.mu.Unlock()
-			if l.hasPendingOrActiveEngineUpgradeLocked(action.Model) || l.jobs[action.Model] != nil {
-				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
-				return
-			}
-			needsReset = l.needsUnloadBeforeLoadLocked(action.Model)
-			var reserveErr error
-			releaseReload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
-			if reserveErr != nil {
-				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
-				return
-			}
-			l.cancelProbeLocked(action.Model)
-			reloadInvalidated, reloadCancels = l.cancelPrefixWarmupLocked(action.Model)
-		}()
-		if busyErr != nil {
-			finish(busyErr)
-			return
-		}
-
 		reloadTransitionTransferred := false
 		clearReloadTransition := func() {
 			if releaseReload != nil {
@@ -375,13 +353,38 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 				clearReloadTransition()
 			}
 		}()
+		func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.hasPendingOrActiveEngineUpgradeLocked(action.Model) || l.jobs[action.Model] != nil {
+				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
+				return
+			}
+			needsReset = l.needsUnloadBeforeLoadLocked(action.Model)
+			var reserveErr error
+			releaseReload, reserveErr = l.tryReserveUnloadWithOwnedReservationLocked([]string{action.Model}, forceBypassLeases, reservation)
+			if reserveErr != nil {
+				busyErr = &LocalModelLoadError{Code: CodeModelBusy, ModelID: id}
+				return
+			}
+			if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+				reloadCancels = append(reloadCancels, probeCancel)
+			}
+			var warmupCancels []context.CancelFunc
+			reloadInvalidated, warmupCancels = l.cancelPrefixWarmupLocked(action.Model)
+			reloadCancels = append(reloadCancels, warmupCancels...)
+		}()
+		if busyErr != nil {
+			finish(busyErr)
+			return
+		}
 
 		invokeCancelFuncs(reloadCancels)
 		l.notifyBeforeModelTeardown()
 		l.notifyPrefixWarmupInvalidatedModels(reloadInvalidated)
 
 		if needsReset {
-			l.cancelProbe(action.Model)
+			l.cancelProbeOutsideLock(action.Model)
 			unloadCtx, cancel := context.WithTimeout(attemptCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
@@ -675,12 +678,11 @@ func (l *Library) superviseReloadJob(
 		l.downloadTracker.clear(action.Model)
 		l.jobEnded[action.Model] = l.commits
 		l.evictThinkingControlsForModelLocked(action.Model)
-		l.cancelProbeLocked(action.Model)
+		probeCancel := l.detachProbeCancelLocked(action.Model)
 		l.mu.Unlock()
+		invokeHookSafely("local_models.reload_panic_probe_cancel_panic", action.Model, probeCancel)
 		if l.ctx.Err() == nil {
-			invokeHookSafely("local_models.reload_panic_refresh_panic", action.Model, func() {
-				l.refreshAfterModelTransition(l.ctx, action.Model)
-			})
+			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.reload_panic_refresh_panic")
 		}
 		finalErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}
 	}()
@@ -697,8 +699,12 @@ func (l *Library) superviseReloadJob(
 		if accepted {
 			candidate := &job{action: action}
 			l.mu.Lock()
-			l.cancelProbeLocked(action.Model)
-			_, warmupCancels := l.cancelPrefixWarmupLocked(action.Model)
+			var warmupCancels []context.CancelFunc
+			if probeCancel := l.detachProbeCancelLocked(action.Model); probeCancel != nil {
+				warmupCancels = append(warmupCancels, probeCancel)
+			}
+			_, prefixCancels := l.cancelPrefixWarmupLocked(action.Model)
+			warmupCancels = append(warmupCancels, prefixCancels...)
 			if l.jobs[action.Model] == nil {
 				l.jobs[action.Model] = candidate
 				jobPtr = candidate
@@ -823,9 +829,7 @@ func (l *Library) superviseReloadJob(
 
 	if !accepted {
 		if refreshOnRefusal {
-			invokeHookSafely("local_models.reload_refresh_panic", action.Model, func() {
-				l.refreshAfterModelTransition(l.ctx, action.Model)
-			})
+			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.reload_refresh_panic")
 		}
 		clearReloadTransition()
 		releaseReservation()
@@ -841,7 +845,7 @@ func (l *Library) superviseReloadJob(
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	l.evictThinkingControlsForModelLocked(action.Model)
-	l.cancelProbeLocked(action.Model)
+	probeCancel := l.detachProbeCancelLocked(action.Model)
 	prober := l.prober
 	if succeeded {
 		delete(l.piInstances, action.Model)
@@ -854,6 +858,12 @@ func (l *Library) superviseReloadJob(
 		}
 	}
 	l.mu.Unlock()
+	if invokeHookSafely("local_models.reload_probe_cancel_panic", action.Model, probeCancel) {
+		callbackPanicked = true
+		if jobErr == nil {
+			jobErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}
+		}
+	}
 	if prober != nil && prober.cache != nil {
 		prober.cache.delete(action.Model)
 	}
@@ -868,10 +878,8 @@ func (l *Library) superviseReloadJob(
 			}
 		}
 	}
-	var snap wire.LocalModelsSnapshot
-	if invokeHookSafely("local_models.reload_refresh_panic", action.Model, func() {
-		snap = l.refreshAfterModelTransition(l.ctx, action.Model)
-	}) {
+	snap, refreshPanicked := l.commitAfterModelTransition(l.ctx, action.Model, "local_models.reload_refresh_panic")
+	if refreshPanicked {
 		callbackPanicked = true
 		if jobErr == nil {
 			jobErr = &LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model}

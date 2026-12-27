@@ -85,8 +85,12 @@ func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string, []
 	}
 	l.markUnloadingLocked(id)
 	l.cancelBackgroundPrefetchLocked()
-	l.cancelProbeLocked(id)
-	invalidated, cancels := l.cancelPrefixWarmupLocked(id)
+	var cancels []context.CancelFunc
+	if probeCancel := l.detachProbeCancelLocked(id); probeCancel != nil {
+		cancels = append(cancels, probeCancel)
+	}
+	invalidated, warmupCancels := l.cancelPrefixWarmupLocked(id)
+	cancels = append(cancels, warmupCancels...)
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -129,12 +133,21 @@ func (l *Library) clearUnloadingLocked(id string) {
 	l.notifyLifecycleWaitersLocked()
 }
 
-// tryReserveUnloadLocked atomically verifies active use leases and single-flight
-// unload exclusivity under l.mu for all modelIDs together. When force is false,
-// any active lease rejects the reservation with ErrModelInUse. Any already
-// in-flight unload reservation for the same model is also rejected so two
-// concurrent unloads never collide or prematurely clear each other's barrier.
+// tryReserveUnloadLocked atomically verifies active use leases, load
+// reservations, and single-flight unload exclusivity under l.mu for all
+// modelIDs together. When force is false, any active lease rejects the
+// reservation with ErrModelInUse. Any already in-flight unload or load
+// reservation for the same model is also rejected so concurrent lifecycles
+// never collide or prematurely clear each other's barrier.
 func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(), error) {
+	return l.tryReserveUnloadWithOwnedReservationLocked(modelIDs, force, nil)
+}
+
+// tryReserveUnloadWithOwnedReservationLocked enforces the same exclusivity as
+// tryReserveUnloadLocked while permitting the caller's own ownedReservation
+// (such as a load or reload resetting its own model) and still rejecting any
+// peer model's active load reservation.
+func (l *Library) tryReserveUnloadWithOwnedReservationLocked(modelIDs []string, force bool, ownedReservation *loadReservation) (func(), error) {
 	unique := make([]string, 0, len(modelIDs))
 	seen := make(map[string]struct{}, len(modelIDs))
 	for _, raw := range modelIDs {
@@ -156,6 +169,9 @@ func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(),
 			return nil, ErrModelInUse
 		}
 		if l.unloading[id] > 0 {
+			return nil, ErrModelInUse
+		}
+		if res := l.loadReservations[id]; res != nil && res != ownedReservation {
 			return nil, ErrModelInUse
 		}
 	}
@@ -636,22 +652,28 @@ func (l *Library) waitDeferredEngineUpgradeForLoadReservation(wait deferredUpgra
 	}()
 
 	done := wait.done
+	refreshedOnce := false
 	for {
-		var launchDone <-chan struct{}
-		if wait.launchCtx != nil {
-			launchDone = wait.launchCtx.Done()
-		}
-		select {
-		case <-done:
-		case <-launchDone:
-			return
-		case <-l.ctx.Done():
-			return
+		if done != nil {
+			var launchDone <-chan struct{}
+			if wait.launchCtx != nil {
+				launchDone = wait.launchCtx.Done()
+			}
+			select {
+			case <-done:
+			case <-launchDone:
+				return
+			case <-l.ctx.Done():
+				return
+			}
+			done = nil
+			refreshedOnce = false
 		}
 
 		var (
-			handoff  leaseIdleHandoff
-			nextDone <-chan struct{}
+			handoff     leaseIdleHandoff
+			nextDone    <-chan struct{}
+			needRefresh bool
 		)
 		l.mu.Lock()
 		if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != wait.stopGen {
@@ -683,6 +705,23 @@ func (l *Library) waitDeferredEngineUpgradeForLoadReservation(wait deferredUpgra
 			nextDone = l.loadReservations[wait.modelID].done
 			l.mu.Unlock()
 			done = nextDone
+			continue
+		}
+		if !refreshedOnce && l.jobs[wait.modelID] == nil && !l.isUnloadingLocked(wait.modelID) && l.current != nil && l.current.Available {
+			if row := l.rowByIDLocked(wait.modelID); row != nil && (row.State == "loading" || row.State == "downloading") {
+				needRefresh = true
+			}
+		}
+		if needRefresh {
+			l.mu.Unlock()
+			refreshedOnce = true
+			refreshCtx := wait.launchCtx
+			if refreshCtx == nil {
+				refreshCtx = l.ctx
+			}
+			invokeHookSafely("local_models.engine_upgrade_deferred_wait_refresh_panic", wait.modelID, func() {
+				l.Refresh(refreshCtx)
+			})
 			continue
 		}
 		delete(l.pendingEngineUpgrades, wait.modelID)
