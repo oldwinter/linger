@@ -3579,6 +3579,69 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/meetings/preferences
+    operation_id: getMeetingWorkspacePreferences
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace preferences UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/meetings/preferences
+    operation_id: updateMeetingWorkspacePreferences
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace preferences UI endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/meetings/templates
+    operation_id: listMeetingSummaryTemplates
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace summary templates UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/meetings/templates
+    operation_id: createMeetingSummaryTemplate
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace custom summary template creation UI endpoint.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
+    operation_id: updateMeetingSummaryTemplate
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace custom summary template update UI endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
+    operation_id: deleteMeetingSummaryTemplate
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace custom summary template deletion UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite
+    operation_id: setMeetingSummaryTemplateFavorite
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace template pin/favorite UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
+    operation_id: putMeetingSeriesTemplateDefault
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
+    operation_id: deleteMeetingSeriesTemplateDefault
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
     operation_id: hideMeeting
@@ -3586,6 +3649,55 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Personal Wiki UI workflow endpoint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
+    operation_id: getMeetingMemo
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner-private meeting memo editor UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
+    operation_id: putMeetingMemo
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner-private meeting memo autosave UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share
+    operation_id: shareMeetingSummary
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human meeting summary export and Room share UI endpoint with default private-memo isolation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript
+    operation_id: getMeetingTranscript
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human meeting transcript workspace viewer UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits
+    operation_id: applyMeetingTranscriptEdit
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human meeting transcript text correction, split, merge, and speaker assignment UI endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
+    operation_id: upsertMeetingSpeaker
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human meeting speaker rename, Wiki contact link, and self-speaker binding UI endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
+    operation_id: deleteMeetingSpeaker
+    domain: personal-wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human meeting speaker binding reset UI endpoint.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate
     operation_id: regenerateMeetingSummary
@@ -6191,3 +6303,87 @@ operations:
     exemption_reason: human_decider_only
     hard_deny: true
     notes: Human-owner-only rejection gate for suspended Ops Canvas live handoff wire dispatches.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/zones
+    operation_id: listOpsCanvasZones
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas Project Context Zone list view.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones
+    operation_id: createOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone creation with validated shared Wiki refs.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}
+    operation_id: updateOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone metadata, refs, and membership update.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}
+    operation_id: deleteOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone deletion with immediate context revocation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members
+    operation_id: addOpsCanvasZoneMember
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas drag-in member addition dynamically mounting read-only zone Wiki context.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}
+    operation_id: removeOpsCanvasZoneMember
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas drag-out member removal immediately revoking mounted zone Wiki context.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause
+    operation_id: pauseOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven zone-level pause halting pending handoff wires and scheduled routines inside the zone.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume
+    operation_id: resumeOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven zone-level resume re-enabling paused handoff wires and scheduled routines inside the zone.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive
+    operation_id: archiveOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven non-destructive zone archival revoking shared context while preserving room and message history.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/context
+    operation_id: getOpsCanvasMountedContext
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Read-only inspection of live Project Context Zone slots mounted on a visible Room or Agent.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/mobile-outline
+    operation_id: getOpsCanvasMobileOutline
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight read-only priority-ordered Ops Canvas grouped outline for mobile client cards.
+  - method: POST
+    path: /v0/rooms/{roomId}/activity-group-summaries/batch
+    operation_id: batchActivityGroupSummaries
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.

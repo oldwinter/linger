@@ -20,6 +20,8 @@ import { cn } from "@/lib/cn";
 
 import {
   computeCompanionReachableUrls,
+  normalizeCompanionDevices,
+  normalizeCompanionState,
   type DesktopMobileCompanionBridge,
   type DesktopMobileCompanionCommand,
   type DesktopMobileCompanionDeviceState,
@@ -173,6 +175,7 @@ export function DesktopMobileCompanionSection({
     };
   }, [draftPort, draftCustomHost, draftTls, draftMdns]);
   const mountedRef = useRef(true);
+  const busyRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -192,8 +195,9 @@ export function DesktopMobileCompanionSection({
     setLoading(true);
     setLocalError(null);
 
-    const applyNext = (next: DesktopMobileCompanionState) => {
+    const applyNext = (rawNext: DesktopMobileCompanionState) => {
       if (!active) return;
+      const next = normalizeCompanionState(rawNext);
       setState(next);
       setNowMs(Date.now());
       const nextCfg = {
@@ -244,8 +248,13 @@ export function DesktopMobileCompanionSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
+  const pairingExpiresAt = state?.pairing?.expiresAt;
   const livePairing = Boolean(
-    state?.running && state.pairing && state.pairing.expiresAt > nowMs,
+    state?.running &&
+    state.pairing &&
+    typeof pairingExpiresAt === "number" &&
+    Number.isFinite(pairingExpiresAt) &&
+    pairingExpiresAt > nowMs,
   );
   const activePairingId = state?.pairing?.pairId ?? null;
   useEffect(() => {
@@ -261,7 +270,7 @@ export function DesktopMobileCompanionSection({
     [state],
   );
   const hasReachableAddress = reachableUrls.length > 0;
-  const pairedDevices = Array.isArray(state?.devices) ? state.devices : [];
+  const pairedDevices = normalizeCompanionDevices(state?.devices);
   const parsedQr = useMemo(
     () =>
       livePairing && state?.pairing?.qrSvg
@@ -279,11 +288,12 @@ export function DesktopMobileCompanionSection({
   );
 
   async function runCommand(command: DesktopMobileCompanionCommand) {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setLocalError(null);
     try {
-      const next = await bridge.run(command);
+      const next = normalizeCompanionState(await bridge.run(command));
       if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
@@ -303,16 +313,20 @@ export function DesktopMobileCompanionSection({
       if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleRefresh() {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setLocalError(null);
     try {
-      const next = await bridge.getState();
+      const next = normalizeCompanionState(await bridge.getState());
       if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
@@ -320,7 +334,10 @@ export function DesktopMobileCompanionSection({
       if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -350,16 +367,25 @@ export function DesktopMobileCompanionSection({
   }
 
   async function handleCopyPairingUri() {
-    if (busy || !livePairing) return;
+    if (busyRef.current || !livePairing) return;
+    busyRef.current = true;
+    setBusy(true);
     setLocalError(null);
     try {
-      const next = await bridge.run({ op: "pairing.copyUri" });
+      const next = normalizeCompanionState(
+        await bridge.run({ op: "pairing.copyUri" }),
+      );
       if (!mountedRef.current) return;
       setState(next);
       markCopied("uri");
     } catch (error) {
       if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -395,7 +421,9 @@ export function DesktopMobileCompanionSection({
   const localCountdownExpired = Boolean(
     state?.running &&
     state.pairing &&
-    state.pairing.expiresAt <= nowMs &&
+    (typeof pairingExpiresAt !== "number" ||
+      !Number.isFinite(pairingExpiresAt) ||
+      pairingExpiresAt <= nowMs) &&
     !state.pairingInProgress,
   );
   const outcome = state?.lastPairingOutcome;
@@ -769,7 +797,20 @@ export function DesktopMobileCompanionSection({
                       ))}
                     </svg>
                   </div>
-                ) : null}
+                ) : (
+                  <div
+                    className="flex size-52 flex-col items-center justify-center gap-1.5 rounded-xl border border-border bg-background/80 p-4 text-center text-muted-foreground"
+                    data-testid="companion-qr-fallback"
+                    role="status"
+                  >
+                    <p className="text-sm font-medium text-foreground">
+                      {t(ux.qrUnavailableTitle)}
+                    </p>
+                    <p className="text-xs leading-relaxed">
+                      {t(ux.qrUnavailableHint)}
+                    </p>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   <span className="font-mono text-2xl font-bold tracking-[0.16em] tabular-nums text-foreground">

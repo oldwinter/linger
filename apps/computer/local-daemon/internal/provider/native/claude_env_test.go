@@ -11,6 +11,7 @@ import (
 )
 
 func TestClaudeEnvironmentDefaultsAndPreservesCallerOverride(t *testing.T) {
+	t.Parallel()
 	if got := ClaudeEnvironment(nil); got[claudeDisableNonessentialTrafficKey] != "1" {
 		t.Fatalf("ClaudeEnvironment(nil) = %+v, want %s=1", got, claudeDisableNonessentialTrafficKey)
 	}
@@ -37,6 +38,7 @@ func TestClaudeEnvironmentDefaultsAndPreservesCallerOverride(t *testing.T) {
 }
 
 func TestClaudeInvocationDefaultsAndPreservesCallerOverride(t *testing.T) {
+	t.Parallel()
 	base := []string{"HOME=/tmp/home"}
 	inv := Invocation{Program: "claude", Env: base}
 	derived := claudeInvocation(inv)
@@ -55,6 +57,7 @@ func TestClaudeInvocationDefaultsAndPreservesCallerOverride(t *testing.T) {
 }
 
 func TestClaudeCatalogDisablesNonessentialTrafficAndPreservesOverride(t *testing.T) {
+	t.Parallel()
 	if _, err := DiscoverModels(context.Background(), "claude", fixtureInvocation(t, "claude-catalog", map[string]string{
 		"FIXTURE_WANT_NONESSENTIAL_DISABLED": "1",
 	})); err != nil {

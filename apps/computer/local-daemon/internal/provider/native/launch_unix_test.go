@@ -21,6 +21,7 @@ func shellInvocation(script string, args ...string) Invocation {
 }
 
 func TestHelperOutputAndCombinedModes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stdout, err := runOutput(ctx, ownedCommand(ctx, shellInvocation("printf stdout; printf stderr >&2; exit 7")))
 	var exitErr *exec.ExitError
@@ -40,6 +41,7 @@ func TestHelperOutputAndCombinedModes(t *testing.T) {
 // correctly protected by the ownership guard. Use a real, inspectable child
 // with the same inherited pipes and publish readiness only after exec.
 func TestOwnedPipeHolder(t *testing.T) {
+	t.Parallel()
 	receipt := os.Getenv("OWNED_PIPE_RECEIPT")
 	if receipt == "" {
 		return
@@ -67,6 +69,7 @@ func pipeHolderExecutable(t *testing.T) string {
 const startPipeHolder = `OWNED_PIPE_PARENT=$$ OWNED_PIPE_RECEIPT="$RECEIPT" "$PIPE_HOLDER" -test.run='^TestOwnedPipeHolder$' &`
 
 func TestHelperCancellationKillsWholeTree(t *testing.T) {
+	t.Parallel()
 	receiptDir := filepath.Join(t.TempDir(), "dir with spaces")
 	if err := os.MkdirAll(receiptDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -132,6 +135,7 @@ func waitGone(t *testing.T, pids []int, budget time.Duration) {
 }
 
 func TestProcessExitDiagnostics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for script, want := range map[string]RuntimeFailureDiagnostics{
 		"exit 3":        {ExitCode: intPointer(3)},

@@ -86,20 +86,26 @@ export function MagpieCockpit({
   const { bandwidth } = hardware;
 
   function bottleneckLabel(kind: SystemTelemetryBottleneck["kind"]): string {
-    switch (kind) {
+    switch (kind as string) {
       case "idle":
         return t(m.bottleneckIdle);
       case "healthy":
         return t(m.bottleneckHealthy);
       case "memory_bw_bound":
+      case "memory_bandwidth":
+      case "memory_bandwidth_bound":
         return t(m.bottleneckMemoryBwBound);
       case "kv_cache_bound":
+      case "kv_cache":
         return t(m.bottleneckKvCacheBound);
       case "vram_pressure":
         return t(m.bottleneckVramPressure);
       case "thermal_throttled":
+      case "thermal":
         return t(m.bottleneckThermalThrottled);
       case "prefill_compute_bound":
+      case "prefill_compute":
+      case "compute_bound":
         return t(m.bottleneckPrefillComputeBound);
       default:
         return String(kind ?? "");

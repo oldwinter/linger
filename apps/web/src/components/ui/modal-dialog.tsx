@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
 import {
   type ReactNode,

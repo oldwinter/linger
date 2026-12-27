@@ -1,14 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
-import android.os.Handler
-import android.os.Looper
-import android.provider.Settings
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -74,6 +67,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.MemoryFilterKind
 import dev.oldwinter.lingerx.core.MemoryHelpers
 import dev.oldwinter.lingerx.core.PersonalMemoryEntryDto
+import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
 import dev.oldwinter.lingerx.core.VoiceCaptureDto
 import dev.oldwinter.lingerx.core.VoiceCaptureQuestionDto
 import dev.oldwinter.lingerx.core.VoiceCaptureSheetState
@@ -339,16 +333,7 @@ private fun ActiveVoiceCaptureBanner(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val context = LocalContext.current
-    val animationsEnabled = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            ) != 0f
-        }.getOrDefault(true)
-    }
+    val animationsEnabled = !TownTheme.powerState.reduceMotion
     val pulse = if (animationsEnabled) {
         val pulseTransition = rememberInfiniteTransition(label = "voice_capture_pulse")
         val animated by pulseTransition.animateFloat(
@@ -872,15 +857,7 @@ private fun VoiceCaptureAudioBar(
     val playbackErrTemplate = stringResource(R.string.memory_err_playback)
     val unknownErrLabel = stringResource(R.string.memory_err_unknown)
 
-    val audioAttributes = remember {
-        AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-    }
-    val audioManager = remember(context) {
-        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    }
+    val focusGuard = remember(context) { SpeechAudioFocusGuard(context) }
 
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var prepared by remember(audioPath) { mutableStateOf(false) }
@@ -892,54 +869,30 @@ private fun VoiceCaptureAudioBar(
     var playbackSpeed by remember(audioPath) { mutableFloatStateOf(1f) }
     var playbackError by remember(audioPath) { mutableStateOf<String?>(null) }
 
-    val focusRequest = remember(audioManager, audioAttributes, audioPath) {
-        val mainHandler = Handler(Looper.getMainLooper())
-        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(audioAttributes)
-            .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener(
-                { focusChange ->
-                    when (focusChange) {
-                        AudioManager.AUDIOFOCUS_LOSS,
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
-                        -> {
-                            val active = player
-                            if (active != null) {
-                                runCatching { if (active.isPlaying) active.pause() }
-                            }
-                            isPlaying = false
-                        }
-                    }
-                },
-                mainHandler,
-            )
-            .build()
+    fun pauseForFocusOrNoisy() {
+        val active = player
+        if (active != null) {
+            runCatching { if (active.isPlaying) active.pause() }
+        }
+        isPlaying = false
     }
 
-    fun requestAudioFocus(): Boolean {
-        val am = audioManager ?: return true
-        return runCatching {
-            am.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }.getOrDefault(true)
-    }
+    fun requestAudioFocus(): Boolean = focusGuard.request { pauseForFocusOrNoisy() }
 
-    fun abandonAudioFocus(req: AudioFocusRequest = focusRequest) {
-        val am = audioManager ?: return
-        runCatching { am.abandonAudioFocusRequest(req) }
+    fun abandonAudioFocus() {
+        focusGuard.abandon()
     }
 
     // Prepare MediaPlayer whenever a cached local audio file arrives without auto-playing,
     // and release native resources + audio focus on path change or sheet dispose.
-    DisposableEffect(audioPath, focusRequest) {
-        val currentFocusRequest = focusRequest
+    DisposableEffect(audioPath, focusGuard) {
         if (audioPath.isNullOrBlank()) {
-            onDispose { abandonAudioFocus(currentFocusRequest) }
+            onDispose { abandonAudioFocus() }
         } else {
             val mp = MediaPlayer()
             player = mp
             val initResult = runCatching {
-                mp.setAudioAttributes(audioAttributes)
+                mp.setAudioAttributes(focusGuard.audioAttributes)
                 mp.setDataSource(audioPath)
                 mp.setOnPreparedListener { readyPlayer ->
                     prepared = true
@@ -950,12 +903,12 @@ private fun VoiceCaptureAudioBar(
                 mp.setOnCompletionListener {
                     isPlaying = false
                     positionMs = durationMs
-                    abandonAudioFocus(currentFocusRequest)
+                    abandonAudioFocus()
                 }
                 mp.setOnErrorListener { _, what, extra ->
                     isPlaying = false
                     prepared = false
-                    abandonAudioFocus(currentFocusRequest)
+                    abandonAudioFocus()
                     playbackError = if (audioMime.isNotBlank()) {
                         unsupportedFormatTemplate.format(audioMime)
                     } else {
@@ -979,7 +932,7 @@ private fun VoiceCaptureAudioBar(
             onDispose {
                 isPlaying = false
                 prepared = false
-                abandonAudioFocus(currentFocusRequest)
+                abandonAudioFocus()
                 runCatching {
                     if (mp.isPlaying) mp.stop()
                 }

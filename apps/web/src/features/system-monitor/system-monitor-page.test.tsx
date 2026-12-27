@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type {
   HerdrCoreStatusResponse,
@@ -517,6 +517,10 @@ afterEach(() => {
 });
 
 describe("SystemMonitorPage (Magpie Cockpit)", () => {
+  beforeAll(async () => {
+    await import("@/features/herdr-core/herdr-core-computer-drawer");
+  });
+
   it("renders UMA telemetry with Metal working set marker, est. bandwidth, and honest unavailable sensors", async () => {
     const sse = createFakeEventSourceHarness();
     const runtime = setupRuntime({

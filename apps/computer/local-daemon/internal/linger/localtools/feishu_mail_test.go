@@ -13,31 +13,56 @@ import (
 	"time"
 )
 
-// fakeLarkCLI writes a lark-cli stand-in that records each call and answers
-// from files named after its first two arguments (its third too, for a
-// device-code wait): <key>.stdout, <key>.stderr, <key>.exit, <key>.sleep.
-func fakeLarkCLI(t *testing.T) (*FeishuMail, string) {
-	t.Helper()
+// sharedFakeLarkCLIScript is written once in TestMain before any parallel tests
+// start so concurrent fork/exec across parallel tests on Linux never hit ETXTBSY.
+var sharedFakeLarkCLIScript string
+
+func initSharedFakeLarkCLIScript() func() {
 	if runtime.GOOS == "windows" {
-		t.Skip("the lark-cli stand-in is a shell script")
+		return func() {}
 	}
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "linger-fake-lark-*")
+	if err != nil {
+		panic(err)
+	}
 	script := filepath.Join(dir, "lark-cli")
 	body := `#!/bin/sh
-d="` + dir + `"
+d="$FAKE_LARK_DIR"
 key="$1-$2"
 if [ "$3" = "--device-code" ]; then key="$key-device"; fi
 printf '%s\n' "$@" > "$d/$key.argv"
-if [ -f "$d/$key.sleep" ]; then sleep "$(cat "$d/$key.sleep")"; fi
+if [ -f "$d/$key.sleep" ]; then exec sleep "$(cat "$d/$key.sleep")"; fi
 cat > "$d/$key.stdin"
 if [ -f "$d/$key.stdout" ]; then cat "$d/$key.stdout"; fi
 if [ -f "$d/$key.stderr" ]; then cat "$d/$key.stderr" >&2; fi
 exit "$(cat "$d/$key.exit" 2>/dev/null || echo 0)"
 `
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
+		_ = os.RemoveAll(dir)
+		panic(err)
 	}
-	tool := &FeishuMail{resolve: func() (string, error) { return script, nil }, env: []string{"PATH=" + os.Getenv("PATH")}, now: time.Now, logins: map[string]feishuLogin{}}
+	sharedFakeLarkCLIScript = script
+	return func() { _ = os.RemoveAll(dir) }
+}
+
+// fakeLarkCLI configures a FeishuMail instance backed by the shared lark-cli
+// stand-in script with an isolated per-test fixture directory.
+func fakeLarkCLI(t *testing.T) (*FeishuMail, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the lark-cli stand-in is a shell script")
+	}
+	dir := t.TempDir()
+	script := sharedFakeLarkCLIScript
+	if script == "" {
+		t.Fatal("shared fake lark-cli script was not initialized in TestMain")
+	}
+	tool := &FeishuMail{
+		resolve: func() (string, error) { return script, nil },
+		env:     []string{"PATH=" + os.Getenv("PATH"), "FAKE_LARK_DIR=" + dir},
+		now:     time.Now,
+		logins:  map[string]feishuLogin{},
+	}
 	return tool, dir
 }
 
@@ -223,13 +248,14 @@ func TestFeishuMailLoginKeepsTheDeviceCodeOnTheComputer(t *testing.T) {
 func TestFeishuMailLoginWaitAnswersPendingBeforeTheDeadline(t *testing.T) {
 	t.Parallel()
 	tool, dir := fakeLarkCLI(t)
+	tool.waitMargin = 300 * time.Millisecond
 	answer(t, dir, "auth-login", `{"device_code":"c","verification_url":"https://accounts.feishu.cn/v","expires_in":600}`, "", 0)
 	wait := json.RawMessage(`{"login_id":"l1"}`)
 	tool.Call(context.Background(), "login_start", wait)
-	if err := os.WriteFile(filepath.Join(dir, "auth-login-device.sleep"), []byte("5"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "auth-login-device.sleep"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), loginWaitMargin+time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), tool.waitMargin+100*time.Millisecond)
 	defer cancel()
 	if result := tool.Call(ctx, "login_wait", wait); result["status"] != "pending" {
 		t.Fatalf("wait = %#v", result)

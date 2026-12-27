@@ -243,4 +243,44 @@ describe("UnifiedDocumentPageHeader Mark this moment gating", () => {
       "/t/tenant-northstar/library?tab=shared&folder=shared-folder-1",
     );
   });
+
+  it("slims non-Wiki mobile document headers to one compact row by tucking Comments and Table of contents into More actions", () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: () => undefined,
+        addListener: () => undefined,
+        dispatchEvent: () => false,
+        matches: query.includes("639.98px"),
+        media: query,
+        onchange: null,
+        removeEventListener: () => undefined,
+        removeListener: () => undefined,
+      })),
+      writable: true,
+    });
+    try {
+      renderHeader(baseDocument({ title: "mobile-spec.md" }));
+      const header = document.querySelector("header.room-document-header");
+      expect(header).toHaveAttribute("data-compact-mobile", "true");
+      // Standalone Comments, Table of contents, and Mark this moment links stay tucked on mobile.
+      expect(screen.queryByRole("button", { name: "Comments" })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Table of contents" }),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("link", { name: "Mark this moment" }),
+      ).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "More Document actions" }),
+      ).toBeVisible();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+        writable: true,
+      });
+    }
+  });
 });

@@ -8,6 +8,7 @@ import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
+import { normalizeDailyBuckets } from "./usage-telemetry-normalize";
 
 export interface DailyTokenBarChartProps {
   readonly buckets: readonly TeamHubTenantUsageDailyBucket[];
@@ -24,6 +25,7 @@ const INNER_WIDTH = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
 const INNER_HEIGHT = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
 
 function formatShortDate(isoDay: string): string {
+  if (typeof isoDay !== "string") return "";
   // isoDay is YYYY-MM-DD (UTC).
   const parts = isoDay.split("-");
   if (parts.length !== 3) return isoDay;
@@ -81,13 +83,7 @@ export function DailyTokenBarChart({
     [t],
   );
 
-  const safeBuckets = useMemo(
-    () =>
-      Array.isArray(buckets)
-        ? buckets.filter((b): b is TeamHubTenantUsageDailyBucket => Boolean(b))
-        : [],
-    [buckets],
-  );
+  const safeBuckets = useMemo(() => normalizeDailyBuckets(buckets), [buckets]);
 
   const totals = useMemo(
     () =>
@@ -328,7 +324,7 @@ export function DailyTokenBarChart({
                 })}
                 className="cursor-pointer focus:outline-none"
                 data-day={bucket.date}
-                key={bucket.date}
+                key={`${bucket.date}-${index}`}
                 onBlur={() => {
                   setFocusedIndex(null);
                   setActiveIndex(null);

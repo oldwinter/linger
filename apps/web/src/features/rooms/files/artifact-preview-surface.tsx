@@ -1353,7 +1353,7 @@ function ArtifactPreviewHeader({
           <span className="artifact-hdr-tip-wrap">
             <button
               aria-label={desktopActions.revealLabel}
-              className="ui-button-icon relative inline-flex shrink-0 items-center justify-center font-medium text-muted-foreground transition-[color,background-color,transform] duration-150 hover:bg-accent hover:text-foreground active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none motion-reduce:active:scale-100"
+              className="ui-button-icon relative inline-flex shrink-0 items-center justify-center font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-accent hover:text-foreground active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none motion-reduce:active:scale-100"
               data-preview-reveal-folder
               disabled={desktopActions.revealing}
               onClick={desktopActions.revealInFolder}

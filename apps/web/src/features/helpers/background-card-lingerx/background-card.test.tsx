@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ContextType } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoom,
@@ -95,5 +97,42 @@ it("does not offer edits to a direct peer", async () => {
 it("does not mount for a group room", () => {
   const { read } = mount(false, true, "room");
   expect(screen.queryByText("Background card")).toBeNull();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("does not mount above direct chats in Everyday Mode", () => {
+  const runtime = createTestTeamHubRuntime();
+  const read = vi.fn(() => ({
+    content: "Weekly brief",
+    source_id: "note",
+    can_edit: false,
+  }));
+  runtime.server.on("GET", route, read);
+  const agent = {
+    actor: { id: "assistant" },
+    created_by: { id: "owner" },
+    status: "active",
+    agent_type: "general",
+  } as TeamHubTenantAgent;
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <InterfaceContext.Provider
+          value={
+            { simple: true } as unknown as ContextType<typeof InterfaceContext>
+          }
+        >
+          <BackgroundCardSlot
+            accountId="account"
+            tenantId="tenant"
+            currentActorId="peer"
+            directAgent={agent}
+            room={{ kind: "direct" } as TeamHubRoom}
+          />
+        </InterfaceContext.Provider>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByRole("button", { name: /Background card/ })).toBeNull();
   expect(read).not.toHaveBeenCalled();
 });

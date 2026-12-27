@@ -15,10 +15,13 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  aggregateFormalReports,
   collectScorecard,
   computeReworkRateFromGitLog,
+  extractFormalMetrics,
   measureWebManifest,
   measureGitDriftAndRework,
+  parseCollectArgs,
 } from "./collect-scorecard.mjs";
 import {
   EXIT_CODE_BLOCKED,
@@ -27,6 +30,7 @@ import {
   isApprovalGranted,
   matchesProtectedPattern,
 } from "./evaluator-guard.mjs";
+import { adaptFormalVerificationBatch } from "./intake/ingest-findings.mjs";
 import {
   EXIT_CODE_HOLD_FOR_HUMAN,
   EXIT_CODE_KEEP,
@@ -916,6 +920,1135 @@ describe("evolution/collect-scorecard.mjs", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("extracts formal-gate (TLC, TLA-ts, PR #2631 fields) and Tear reports fail-closed", () => {
+    const passingFormalGate = {
+      schemaVersion: 1,
+      startedAt: "2026-12-27T00:00:00.000Z",
+      models: [
+        {
+          id: "document-durability",
+          skill: ".agents/skills/document-durability",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          verdict: "PASS",
+          leftOnQueue: 0,
+          states: { distinct: 438, generated: 1021, left: 0 },
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          states: { generated: 37, distinct: 26, left: 0 },
+        },
+      ],
+      mutationChecks: [
+        {
+          id: "document-durability",
+          expectedMutations: 3,
+          killedMutations: 3,
+          verdict: "PASS",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(passingFormalGate), {
+      tla_violations: 0,
+    });
+
+    // exitCode !== 0
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], exitCode: 1 }],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // coverage !== "complete"
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        tlaTsModels: [
+          { ...passingFormalGate.tlaTsModels[0], coverage: "incomplete" },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // errors.length > 0
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [
+          {
+            ...passingFormalGate.models[0],
+            errors: ["missing PASS results: CommittedEditsPreserved"],
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // PR #2631 incremental fields: verdict !== "PASS", leftOnQueue > 0, states.left > 0, mutationChecks (array & object)
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], verdict: "COUNTEREXAMPLE" }],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [{ ...passingFormalGate.models[0], leftOnQueue: 5 }],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        tlaTsModels: [
+          {
+            ...passingFormalGate.tlaTsModels[0],
+            states: { generated: 37, distinct: 26, left: 2 },
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: [
+          {
+            id: "document-durability",
+            expectedMutations: 3,
+            killedMutations: 2,
+            verdict: "FAIL",
+            errors: ["only 2/3 mutations were killed"],
+            exitCode: 1,
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: { ok: false },
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: { ok: true, failed: 2 },
+      }),
+      { tla_violations: 2 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        models: [
+          {
+            ...passingFormalGate.models[0],
+            mutationChecks: { ok: false, failed: 1 },
+          },
+        ],
+      }),
+      { tla_violations: 1 },
+    );
+
+    // Empty arrays and invalid field types fail closed (return {}, never forge 0)
+    assert.deepEqual(extractFormalMetrics({ models: [], tlaTsModels: [] }), {});
+    assert.deepEqual(
+      extractFormalMetrics({ models: "invalid", tlaTsModels: [] }),
+      {},
+    );
+    assert.deepEqual(
+      extractFormalMetrics({ models: [], tlaTsModels: 123 }),
+      {},
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...passingFormalGate,
+        mutationChecks: "invalid",
+      }),
+      {},
+    );
+
+    // Top-level ok: false fallback produces at least 1 violation even when models are empty or all green
+    assert.deepEqual(
+      extractFormalMetrics({ ok: false, models: [], tlaTsModels: [] }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({ ...passingFormalGate, ok: false }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(extractFormalMetrics({ ok: false }), {
+      tla_violations: 1,
+    });
+
+    // Tear --formal-out passing and failing (including stale top-level tla_violations: 0)
+    const tearPass = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 2,
+      executed_models: 2,
+      passed_models: 2,
+      failed_models: 0,
+      masked_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+        {
+          id: "download",
+          target: "packages/local-installation/src/download.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(tearPass), { tla_violations: 0 });
+
+    const tearStaleTopZeroWithFailedEntry = {
+      ...tearPass,
+      tla_violations: 0,
+      results: [
+        tearPass.results[0],
+        {
+          ...tearPass.results[1],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+          failure_name: "checksum-matches",
+          failure_message: "mismatch",
+        },
+      ],
+    };
+    assert.deepEqual(extractFormalMetrics(tearStaleTopZeroWithFailedEntry), {
+      tla_violations: 1,
+    });
+
+    // Incomplete Tear execution fails closed
+    assert.deepEqual(
+      extractFormalMetrics({
+        ...tearPass,
+        discovered_models: 3,
+        executed_models: 2,
+      }),
+      { tla_violations: 1 },
+    );
+
+    // Single Tear result object
+    assert.deepEqual(
+      extractFormalMetrics({
+        id: "model-queue",
+        status: "violated",
+        passed: false,
+        failed_runs: 1,
+      }),
+      { tla_violations: 1 },
+    );
+    assert.deepEqual(
+      extractFormalMetrics({
+        id: "model-queue",
+        status: "pass",
+        passed: true,
+        failed_runs: 0,
+      }),
+      { tla_violations: 0 },
+    );
+  });
+
+  it("supports repeatable --formal flags, order-independent aggregation, and backward-compatible API calls", () => {
+    assert.deepEqual(parseCollectArgs(["--formal", "a.json"]).formal, [
+      "a.json",
+    ]);
+    assert.deepEqual(
+      parseCollectArgs(["--formal", "a.json", "--formal", "b.json"]).formal,
+      ["a.json", "b.json"],
+    );
+    assert.throws(
+      () => parseCollectArgs(["--formal"]),
+      /--formal requires a value/,
+    );
+    assert.throws(
+      () => parseCollectArgs(["--formal", "--offline"]),
+      /--formal requires a value/,
+    );
+
+    const greenGate = {
+      schemaVersion: 1,
+      models: [
+        {
+          id: "document-durability",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          states: { generated: 37, distinct: 26, left: 0 },
+        },
+      ],
+    };
+    const redGate = {
+      ...greenGate,
+      models: [
+        {
+          id: "document-durability",
+          coverage: "incomplete",
+          errors: ["CommittedEditsPreserved violated"],
+          exitCode: 1,
+        },
+      ],
+    };
+    const greenTear = {
+      schema_version: 1,
+      runner: "evolution/guards/run-tear-suite.mjs",
+      discovered_models: 1,
+      executed_models: 1,
+      passed_models: 1,
+      failed_models: 0,
+      tla_violations: 0,
+      results: [
+        {
+          id: "model-queue",
+          target:
+            "apps/node-services/src/agent/runner-gateway/model-queue.tear.ts",
+          status: "pass",
+          passed: true,
+          runs: 20,
+          failed_runs: 0,
+        },
+      ],
+    };
+    const redTear = {
+      ...greenTear,
+      passed_models: 0,
+      failed_models: 1,
+      tla_violations: 1,
+      results: [
+        {
+          ...greenTear.results[0],
+          status: "violated",
+          passed: false,
+          failed_runs: 1,
+        },
+      ],
+    };
+
+    // Pure aggregation order invariance
+    assert.deepEqual(aggregateFormalReports([greenGate, greenTear]), {
+      tla_violations: 0,
+    });
+    assert.deepEqual(aggregateFormalReports([greenGate, redTear]), {
+      tla_violations: 1,
+    });
+    assert.deepEqual(aggregateFormalReports([redTear, greenGate]), {
+      tla_violations: 1,
+    });
+    assert.deepEqual(aggregateFormalReports([redGate, redTear]), {
+      tla_violations: 2,
+    });
+    // Green must not mask empty/unknown report; red must not be masked by empty/unknown report
+    assert.deepEqual(
+      aggregateFormalReports([greenGate, { models: [], tlaTsModels: [] }]),
+      {},
+    );
+    assert.deepEqual(
+      aggregateFormalReports([redGate, { models: [], tlaTsModels: [] }]),
+      { tla_violations: 1 },
+    );
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-formal-multi-"));
+    try {
+      const greenGatePath = path.join(tmpDir, "green-gate.json");
+      const redGatePath = path.join(tmpDir, "red-gate.json");
+      const greenTearPath = path.join(tmpDir, "green-tear.json");
+      const redTearPath = path.join(tmpDir, "red-tear.json");
+      const corruptPath = path.join(tmpDir, "corrupt.json");
+      writeFileSync(greenGatePath, JSON.stringify(greenGate), "utf8");
+      writeFileSync(redGatePath, JSON.stringify(redGate), "utf8");
+      writeFileSync(greenTearPath, JSON.stringify(greenTear), "utf8");
+      writeFileSync(redTearPath, JSON.stringify(redTear), "utf8");
+      writeFileSync(corruptPath, "{ not-json", "utf8");
+
+      // Backward-compatible string API call
+      const singleApiCard = collectScorecard({
+        repoRoot: REPO_ROOT,
+        offline: true,
+        formal: greenGatePath,
+      });
+      assert.equal(
+        singleApiCard.pillars.capabilities.metrics.tla_violations,
+        0,
+      );
+      assert.equal(
+        singleApiCard.hard_invariants.checks.tla_violations.status,
+        "pass",
+      );
+
+      // Array API call: green + red => fail hard invariants
+      const mixedApiCard = collectScorecard({
+        repoRoot: REPO_ROOT,
+        offline: true,
+        formal: [greenGatePath, redTearPath],
+      });
+      assert.equal(mixedApiCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(
+        mixedApiCard.hard_invariants.checks.tla_violations.status,
+        "fail",
+      );
+      assert.equal(mixedApiCard.hard_invariants.passed, false);
+
+      // CLI repeatable --formal in both orders (green+red and red+green) and green+green
+      const ggCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        greenGatePath,
+        "--formal",
+        greenTearPath,
+      ]);
+      assert.equal(ggCli.status, 0, ggCli.stderr);
+      const ggCard = JSON.parse(ggCli.stdout);
+      assert.equal(ggCard.pillars.capabilities.metrics.tla_violations, 0);
+      assert.equal(ggCard.hard_invariants.passed, true);
+
+      const grCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        greenGatePath,
+        "--formal",
+        redTearPath,
+      ]);
+      assert.equal(grCli.status, 0, grCli.stderr);
+      const grCard = JSON.parse(grCli.stdout);
+      assert.equal(grCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(grCard.hard_invariants.passed, false);
+
+      const rgCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        redGatePath,
+        "--formal",
+        greenTearPath,
+      ]);
+      assert.equal(rgCli.status, 0, rgCli.stderr);
+      const rgCard = JSON.parse(rgCli.stdout);
+      assert.equal(rgCard.pillars.capabilities.metrics.tla_violations, 1);
+      assert.equal(rgCard.hard_invariants.passed, false);
+
+      // Fail-closed on missing or corrupt --formal path
+      const missingCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        path.join(tmpDir, "does-not-exist.json"),
+      ]);
+      assert.equal(missingCli.status, 1);
+      const corruptCli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--formal",
+        corruptPath,
+      ]);
+      assert.equal(corruptCli.status, 1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces fail-closed Scorecard <-> Intake parity across P1-1, P2-1..P2-3, and P3-1..P3-2 matrix", () => {
+    const now = "2026-12-27T07:00:00.000Z";
+    const greenGate = {
+      schemaVersion: 1,
+      startedAt: now,
+      models: [
+        {
+          id: "document-durability",
+          skill: ".agents/skills/document-durability",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          verdict: "PASS",
+          leftOnQueue: 0,
+          states: { distinct: 438, generated: 1021, left: 0 },
+        },
+      ],
+      tlaTsModels: [
+        {
+          id: "pressure-cooldown",
+          script: "scripts/formal/tla-ts/models/pressureCooldown.tla.ts",
+          coverage: "complete",
+          errors: [],
+          exitCode: 0,
+          states: { generated: 37, distinct: 26, left: 0 },
+        },
+      ],
+    };
+    const passingTearEntry = {
+      id: "m",
+      target: "apps/web/src/x.tear.ts",
+      status: "pass",
+      passed: true,
+      failed_runs: 0,
+    };
+
+    const matrix = [
+      // Baseline passing payloads
+      { name: "green formal-gate", payload: greenGate, expected: "pass" },
+      {
+        name: "green formal-gate with empty mutationChecks[]",
+        payload: { ...greenGate, mutationChecks: [] },
+        expected: "pass",
+      },
+      {
+        name: "green formal-gate with passing object mutationChecks",
+        payload: {
+          ...greenGate,
+          mutationChecks: {
+            ok: true,
+            verdict: "PASS",
+            exitCode: 0,
+            expectedMutations: 3,
+            killedMutations: 3,
+            failed: 0,
+            errors: [],
+          },
+        },
+        expected: "pass",
+      },
+      // P1-1: object & entry-level mutationChecks exitCode / killedMutations < expectedMutations
+      {
+        name: "P1-1: object mutationChecks exitCode=1",
+        payload: { ...greenGate, mutationChecks: { exitCode: 1 } },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P1-1: object mutationChecks killedMutations < expectedMutations",
+        payload: {
+          ...greenGate,
+          mutationChecks: { expectedMutations: 3, killedMutations: 2 },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P1-1: entry-level mutationChecks exitCode=1",
+        payload: {
+          ...greenGate,
+          models: [{ ...greenGate.models[0], mutationChecks: { exitCode: 1 } }],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P1-1: entry-level mutationChecks killedMutations < expectedMutations",
+        payload: {
+          ...greenGate,
+          models: [
+            {
+              ...greenGate.models[0],
+              mutationChecks: { expectedMutations: 4, killedMutations: 3 },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      // P2-1: Tear suite top-level status fail/violated/verdict/passed=false with passing entries
+      {
+        name: "P2-1: Tear results top-level status=fail",
+        payload: { status: "fail", results: [passingTearEntry] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-1: Tear tests top-level status=violated",
+        payload: {
+          status: "violated",
+          tests: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", failedRuns: 0 },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-1: Tear results top-level verdict=FAIL",
+        payload: { verdict: "FAIL", results: [passingTearEntry] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-1: Tear results top-level passed=false",
+        payload: { passed: false, results: [passingTearEntry] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      // P2-2: Direct scalar summaries and violations alias
+      {
+        name: "P2-2: direct { tla_violations: 1 }",
+        payload: { tla_violations: 1 },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-2: direct { violations: 2 }",
+        payload: { violations: 2 },
+        expected: "fail",
+        expectedCount: 2,
+      },
+      {
+        name: "P2-2: Tear results with top-level violations=1",
+        payload: { results: [passingTearEntry], violations: 1 },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-2: direct { tla_violations: 0 }",
+        payload: { tla_violations: 0 },
+        expected: "pass",
+      },
+      {
+        name: "P2-2: direct { violations: 0 }",
+        payload: { violations: 0 },
+        expected: "pass",
+      },
+      {
+        name: "P2-2: invalid negative { tla_violations: -1 }",
+        payload: { tla_violations: -1 },
+        expected: "invalid",
+      },
+      {
+        name: "P2-2: invalid non-numeric { violations: 'bad' }",
+        payload: { violations: "bad" },
+        expected: "invalid",
+      },
+      // P2-3: Non-string/empty errors arrays and Tear failure/failures/verdict signals
+      {
+        name: "P2-3: formal-gate model errors=[123]",
+        payload: {
+          models: [
+            { id: "m", coverage: "complete", exitCode: 0, errors: [123] },
+          ],
+          tlaTsModels: [],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-3: formal-gate model errors=['']",
+        payload: {
+          models: [
+            { id: "m", coverage: "complete", exitCode: 0, errors: [""] },
+          ],
+          tlaTsModels: [],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-3: mutationChecks object errors=[123]",
+        payload: { ...greenGate, mutationChecks: { errors: [123] } },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-3: Tear entry with failure={ foo: 1 } despite pass flags",
+        payload: {
+          results: [{ ...passingTearEntry, failure: { foo: 1 } }],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-3: Tear entry with failures=['boom'] despite pass flags",
+        payload: {
+          results: [{ ...passingTearEntry, failures: ["boom"] }],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "P2-3: Tear entry with verdict='FAIL' despite pass flags",
+        payload: {
+          results: [{ ...passingTearEntry, verdict: "FAIL" }],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      // P3-1: model_drift compatibility and explicit passed=false override
+      {
+        name: "P3-1: { id: 'm', status: 'model_drift' }",
+        payload: { id: "m", status: "model_drift" },
+        expected: "pass",
+      },
+      {
+        name: "P3-1: { target: 'x.tear.ts', status: 'model_drift' }",
+        payload: { target: "apps/web/src/x.tear.ts", status: "model_drift" },
+        expected: "pass",
+      },
+      {
+        name: "P3-1: { id: 'm', status: 'model_drift', passed: false }",
+        payload: { id: "m", status: "model_drift", passed: false },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      // P3-2: Malformed/truncated mutationChecks fail closed identically on both sides
+      {
+        name: "P3-2: mutationChecks=[{}]",
+        payload: { ...greenGate, mutationChecks: [{}] },
+        expected: "invalid",
+      },
+      {
+        name: "P3-2: mutationChecks={}",
+        payload: { ...greenGate, mutationChecks: {} },
+        expected: "invalid",
+      },
+      {
+        name: "P3-2: mutationChecks=[{ failed: 'abc' }]",
+        payload: { ...greenGate, mutationChecks: [{ failed: "abc" }] },
+        expected: "invalid",
+      },
+      {
+        name: "P3-2: mutationChecks={ exitCode: '0' }",
+        payload: { ...greenGate, mutationChecks: { exitCode: "0" } },
+        expected: "invalid",
+      },
+      {
+        name: "P3-2: top-level mutationChecks='invalid'",
+        payload: { ...greenGate, mutationChecks: "invalid" },
+        expected: "invalid",
+      },
+      {
+        name: "P3-2: entry-level mutationChecks='invalid'",
+        payload: {
+          ...greenGate,
+          models: [{ ...greenGate.models[0], mutationChecks: "invalid" }],
+        },
+        expected: "invalid",
+      },
+      // N-P2-1: Top-level verdict / errors on scalar summary and formal-gate reports
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, verdict: 'FAIL' }",
+        payload: { tla_violations: 0, verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { violations: 0, verdict: 'FAIL' }",
+        payload: { violations: 0, verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, errors: ['boom'] }",
+        payload: { tla_violations: 0, errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: scalar { tla_violations: 0, errors: 'not-array' }",
+        payload: { tla_violations: 0, errors: "not-array" },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-1: formal-gate with top-level errors=['boom']",
+        payload: { ...greenGate, errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-1: formal-gate with invalid top-level errors='bad'",
+        payload: { ...greenGate, errors: "bad" },
+        expected: "invalid",
+      },
+      // N-P2-2: Tear wrapper/inner bidirectional fail-closed conflict matrix
+      {
+        name: "N-P2-2: wrapper passed=true must not mask inner passed=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              passed: true,
+              report: { testId: "m", status: "pass", passed: false },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper ok=true must not mask inner ok=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              ok: true,
+              report: { testId: "m", status: "pass", ok: false },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper verdict=PASS must not mask inner verdict=FAIL",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              verdict: "PASS",
+              report: { testId: "m", status: "pass", verdict: "FAIL" },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner empty failures=[] must not swallow wrapper failures=['boom']",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", failures: [] },
+              failures: ["boom"],
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner empty errors=[] must not swallow wrapper errors=['boom']",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", errors: [] },
+              errors: ["boom"],
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: inner passed=true must not mask wrapper passed=false",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              passed: false,
+              report: { testId: "m", status: "pass", passed: true },
+            },
+          ],
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-2: wrapper/inner non-array errors fails closed",
+        payload: {
+          results: [
+            {
+              test: "m",
+              status: "pass",
+              report: { testId: "m", status: "pass", errors: "bad" },
+              errors: [],
+            },
+          ],
+        },
+        expected: "invalid",
+      },
+      // N-P3-4: Bare top-level failure status / verdict / errors objects
+      {
+        name: "N-P3-4: bare { status: 'fail' }",
+        payload: { status: "fail" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'failed' }",
+        payload: { status: "failed" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'error' }",
+        payload: { status: "error" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { status: 'violated' }",
+        payload: { status: "violated" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { verdict: 'FAIL' }",
+        payload: { verdict: "FAIL" },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P3-4: bare { errors: ['boom'] }",
+        payload: { errors: ["boom"] },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      // N-P2-3: Top-level single Tear wrappers carrying `report` must route through normalizeTearEntry
+      {
+        name: "N-P2-3 #1: top-level test+pass wrapper must not mask inner passed=false",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "pass", passed: false },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #2: top-level test+pass wrapper must not mask inner status=fail",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "fail" },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #3: top-level name+pass wrapper must not mask inner passed=false",
+        payload: {
+          name: "m",
+          status: "pass",
+          report: { passed: false },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #4: top-level status=pass wrapper must not mask inner full failure report",
+        payload: {
+          status: "pass",
+          report: {
+            testId: "m",
+            status: "fail",
+            passed: false,
+            failures: ["boom"],
+            verdict: "FAIL",
+            failedRuns: 2,
+            errors: ["boom"],
+          },
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3 #5: top-level ok=true wrapper must not mask inner report failure",
+        payload: {
+          report: { testId: "m", status: "fail", passed: false },
+          ok: true,
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "N-P2-3: genuinely passing top-level Tear wrapper passes cleanly",
+        payload: {
+          test: "m",
+          status: "pass",
+          report: { testId: "m", status: "pass", passed: true, failedRuns: 0 },
+        },
+        expected: "pass",
+      },
+      {
+        name: "N-P2-3: malformed non-object report string fails closed",
+        payload: { test: "m", status: "pass", report: "bad" },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: malformed non-object report array fails closed",
+        payload: { test: "m", status: "pass", report: [] },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: malformed report=null fails closed",
+        payload: { test: "m", status: "pass", report: null },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: bare report=null with ok=true fails closed",
+        payload: { report: null, ok: true },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: bare report='bad' with ok=true fails closed",
+        payload: { report: "bad", ok: true },
+        expected: "invalid",
+      },
+      {
+        name: "N-P2-3: empty report={} without pass/fail evidence fails closed",
+        payload: { report: {} },
+        expected: "invalid",
+      },
+      // R4 P3-2: Legacy updated_bug with non-object report string or null remains compatible
+      {
+        name: "R4 P3-2: legacy updated_bug with string report path stays compatible",
+        payload: {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: "artifacts/report.json",
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "R4 P3-2: legacy updated_bug with null report stays compatible",
+        payload: {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: null,
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+    ];
+
+    for (const tc of matrix) {
+      const scorecard = extractFormalMetrics(tc.payload);
+      const intake = adaptFormalVerificationBatch(tc.payload, { now });
+
+      if (tc.expected === "pass") {
+        assert.deepEqual(
+          scorecard,
+          { tla_violations: 0 },
+          `[${tc.name}] expected scorecard tla_violations=0`,
+        );
+        assert.deepEqual(
+          intake.errors,
+          [],
+          `[${tc.name}] expected no intake errors`,
+        );
+        assert.equal(
+          intake.findings.length,
+          0,
+          `[${tc.name}] expected 0 intake findings`,
+        );
+        assert.ok(
+          intake.skippedNonBugCount > 0,
+          `[${tc.name}] expected skippedNonBugCount > 0`,
+        );
+      } else if (tc.expected === "fail") {
+        assert.equal(
+          scorecard.tla_violations,
+          tc.expectedCount,
+          `[${tc.name}] expected scorecard tla_violations=${tc.expectedCount}, got ${JSON.stringify(scorecard)}`,
+        );
+        assert.ok(
+          intake.findings.length >= 1,
+          `[${tc.name}] expected >= 1 intake finding, got ${JSON.stringify(intake)}`,
+        );
+        for (const finding of intake.findings) {
+          assert.equal(finding.schema_version, 1);
+          assert.equal(finding.severity, "p0");
+          assert.equal(finding.source, "formal-verify");
+        }
+      } else {
+        assert.deepEqual(
+          scorecard,
+          {},
+          `[${tc.name}] expected fail-closed unknown {} on scorecard, got ${JSON.stringify(scorecard)}`,
+        );
+        assert.equal(
+          intake.findings.length,
+          0,
+          `[${tc.name}] expected 0 intake findings on malformed input`,
+        );
+        assert.ok(
+          intake.errors.length > 0,
+          `[${tc.name}] expected fail-closed intake errors on malformed input`,
+        );
+      }
+    }
+
+    // N-P3-3: Circular arrays and excessively nested arrays fail closed without stack overflow.
+    const selfCycle = [];
+    selfCycle.push(selfCycle);
+    assert.deepEqual(extractFormalMetrics(selfCycle), {});
+    const cycleIntake = adaptFormalVerificationBatch(selfCycle, { now });
+    assert.equal(cycleIntake.findings.length, 0);
+    assert.ok(
+      cycleIntake.errors.some((err) => /circular/i.test(err)),
+      `expected circular error, got ${JSON.stringify(cycleIntake.errors)}`,
+    );
+
+    const mutualA = [];
+    const mutualB = [mutualA];
+    mutualA.push(mutualB);
+    assert.deepEqual(extractFormalMetrics(mutualA), {});
+    const mutualIntake = adaptFormalVerificationBatch(mutualA, { now });
+    assert.ok(mutualIntake.errors.some((err) => /circular/i.test(err)));
+
+    let deepNested = greenGate;
+    for (let depth = 0; depth < 10; depth += 1) {
+      deepNested = [deepNested];
+    }
+    assert.deepEqual(extractFormalMetrics(deepNested), {});
+    const deepIntake = adaptFormalVerificationBatch(deepNested, { now });
+    assert.ok(deepIntake.errors.some((err) => /maximum depth/i.test(err)));
+
+    // Non-circular shared sub-array in a DAG batch still parses cleanly without false cycle errors.
+    const sharedSub = [greenGate];
+    assert.deepEqual(extractFormalMetrics([sharedSub, sharedSub]), {
+      tla_violations: 0,
+    });
+    const dagIntake = adaptFormalVerificationBatch([sharedSub, sharedSub], {
+      now,
+    });
+    assert.deepEqual(dagIntake.errors, []);
+    assert.equal(dagIntake.skippedNonBugCount, 4);
   });
 });
 

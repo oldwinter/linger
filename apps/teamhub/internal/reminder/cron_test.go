@@ -7,6 +7,7 @@ import (
 )
 
 func TestParseCronAndNext(t *testing.T) {
+	t.Parallel()
 	t.Run("weekday business hours every 15 minutes", func(t *testing.T) {
 		expr, err := ParseCron("*/15 9-17 * * MON-FRI")
 		if err != nil {
@@ -89,6 +90,7 @@ func TestParseCronAndNext(t *testing.T) {
 }
 
 func TestValidateCadenceCronAndOnceWaitAndOptions(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 
 	t.Run("cron cadence validation and next run", func(t *testing.T) {

@@ -11,6 +11,8 @@ import { Link, useParams } from "react-router";
 
 import { QuietRemindersControl } from "@/features/rooms/another-me-quiet-control";
 import { CrewMyRulesSection } from "@/features/crew/crew-my-rules-section";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 
 import { Button } from "@/components/ui/button";
@@ -67,6 +69,8 @@ const leaningLabel = {
 /** Another Me's rules for one Human: what it learned and what they decided. */
 export function MyRulesPage() {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const layoutPolicy = resolveLayoutPolicyFromContext(interfaceMode);
   const { client } = useTeamHubRuntime();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const queryClient = useQueryClient();
@@ -118,7 +122,7 @@ export function MyRulesPage() {
           />
         </section>
       ) : null}
-      {identity.data ? (
+      {identity.data && layoutPolicy.showSecondarySidebarCrewControls ? (
         <CrewMyRulesSection
           accountId={identity.data.account.id}
           tenantId={tenantId}
@@ -253,24 +257,22 @@ function RuleBook({
           </ul>
         )}
       </section>
-      <section
-        aria-labelledby="my-rules-clues"
-        className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
-      >
-        <div>
-          <h2
-            className="text-sm font-medium text-foreground"
-            id="my-rules-clues"
-          >
-            {t(m.cluesHeading)}
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t(m.cluesDescription)}
-          </p>
-        </div>
-        {clues.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{t(m.noClues)}</p>
-        ) : (
+      {clues.length > 0 ? (
+        <section
+          aria-labelledby="my-rules-clues"
+          className="flex flex-col gap-3 rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
+        >
+          <div>
+            <h2
+              className="text-sm font-medium text-foreground"
+              id="my-rules-clues"
+            >
+              {t(m.cluesHeading)}
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(m.cluesDescription)}
+            </p>
+          </div>
           <ul className="flex flex-col divide-y divide-border">
             {clues.map((clue) => (
               <li
@@ -296,8 +298,8 @@ function RuleBook({
               </li>
             ))}
           </ul>
-        )}
-      </section>
+        </section>
+      ) : null}
     </>
   );
 }

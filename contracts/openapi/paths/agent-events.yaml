@@ -1,0 +1,74 @@
+eventsStream:
+  get:
+    tags: [Agent Business API]
+    operationId: streamAgentEvents
+    summary: Stream sanitized, tenant- and membership-scoped Agent events as NDJSON lines.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 300000
+    parameters:
+      - name: room_id
+        in: query
+        required: false
+        description: Optional Room ID filter; caller membership is verified fail-closed before streaming.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+      - name: types
+        in: query
+        required: false
+        description: >-
+          Optional comma-separated allowlisted event types
+          (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: "^[a-z0-9_.,-]+$"
+      - name: timeout_seconds
+        in: query
+        required: false
+        description: Maximum server stream duration in seconds (default 60, range 1..300).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 300
+      - name: max_events
+        in: query
+        required: false
+        description: Maximum non-heartbeat events to emit before closing cleanly (default 100, range 1..500).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+      - name: heartbeat_seconds
+        in: query
+        required: false
+        description: Heartbeat emission interval in seconds (default 15, range 1..60).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 60
+    responses:
+      "200":
+        description: >-
+          UTF-8 newline-delimited JSON stream where each line encodes an
+          AgentEventStreamItem object flushed immediately on arrival.
+        content:
+          application/x-ndjson:
+            schema:
+              type: string
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

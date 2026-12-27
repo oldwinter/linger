@@ -69,7 +69,7 @@ export function StreamingScrollToggle() {
       })}
       aria-pressed={isStayAtPrompt}
       className={cn(
-        "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] border px-2 text-[12px] font-medium leading-none transition-[background-color,border-color,color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
+        "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] border px-2 text-[12px] font-medium leading-none transition duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
         isStayAtPrompt
           ? "border-border bg-[var(--composer-action-surface)] text-app-ink hover:bg-[var(--composer-action-hover)]"
           : "border-transparent bg-transparent text-app-muted hover:bg-[var(--composer-action-surface)] hover:text-app-ink",

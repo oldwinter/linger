@@ -60,12 +60,16 @@ import {
   EventUpgradeRollbackStrip,
 } from "./event-upgrade-advisor-card";
 import { quotaWaitMessages as qm } from "./quota-wait.messages";
+import { routinesGuardrailsMessages as gm } from "./routines-guardrails.messages";
 import {
   canRunRoutineNow,
   formatRelativeTimeDelta,
   formatTabularDateTime,
   isListenerRoutine,
+  isPendingApprovalOverlapReceipt,
+  isQuotaGuardReceipt,
   isRoutineDone,
+  parseQuotaGuardDetail,
   quotaWaitTask,
   routineDisplayName,
   type RoutineRoomContext,
@@ -437,18 +441,77 @@ export function RoutineListRow({
       routine.watch_pr,
     ],
   );
+  const isQuotaGuardDeferred =
+    routine.last_fire_status === "skipped_precheck" &&
+    isQuotaGuardReceipt(routine.last_fire_detail);
+  const parsedQuotaGuard = isQuotaGuardDeferred
+    ? parseQuotaGuardDetail(routine.last_fire_detail)
+    : null;
+  const quotaGuardBadgeLabel = parsedQuotaGuard?.unrescheduled
+    ? t(gm.quotaGuardSkippedBadge)
+    : t(gm.quotaGuardBadge);
+  const isPendingApprovalOverlap =
+    routine.last_fire_status === "skipped_overlap" &&
+    isPendingApprovalOverlapReceipt(routine.last_fire_detail);
   const sanitizedExpandedLastFireDetail = useMemo(() => {
     if (!expanded) return "";
     if (missingSourceDiagnostic) {
       return missingSourceDiagnostic.sanitizedDetail ?? "";
     }
+    if (isQuotaGuardDeferred) {
+      if (parsedQuotaGuard?.usedPercent !== undefined) {
+        const threshold = parsedQuotaGuard.thresholdPercent ?? 90;
+        if (parsedQuotaGuard.unrescheduled) {
+          return t(gm.quotaGuardDetailUnrescheduled, {
+            used: parsedQuotaGuard.usedPercent,
+            threshold,
+          });
+        }
+        if (parsedQuotaGuard.resetsAt) {
+          return t(
+            parsedQuotaGuard.isRetry
+              ? gm.quotaGuardDetailRetry
+              : gm.quotaGuardDetailWithReset,
+            {
+              used: parsedQuotaGuard.usedPercent,
+              threshold,
+              reset: formatTabularDateTime(parsedQuotaGuard.resetsAt, locale),
+            },
+          );
+        }
+        return t(gm.quotaGuardDetailNoReset, {
+          used: parsedQuotaGuard.usedPercent,
+          threshold,
+        });
+      }
+      return t(
+        parsedQuotaGuard?.unrescheduled
+          ? gm.quotaGuardDetailUnrescheduledFallback
+          : gm.quotaGuardDetailFallback,
+      );
+    }
+    if (isPendingApprovalOverlap) {
+      return t(gm.skippedPendingApprovalSummary);
+    }
     return sanitizeSourceDiagnosticDetail(routine.last_fire_detail);
-  }, [expanded, missingSourceDiagnostic, routine.last_fire_detail]);
+  }, [
+    expanded,
+    isPendingApprovalOverlap,
+    isQuotaGuardDeferred,
+    locale,
+    missingSourceDiagnostic,
+    parsedQuotaGuard,
+    routine.last_fire_detail,
+    t,
+  ]);
   const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
-  const lastFireLabel =
-    typeof routine.last_fire_status === "string" && routine.last_fire_status
-      ? routineFireStatusLabel(routine.last_fire_status, t)
-      : null;
+  const lastFireLabel = isQuotaGuardDeferred
+    ? quotaGuardBadgeLabel
+    : isPendingApprovalOverlap
+      ? t(gm.skippedPendingApprovalBadge)
+      : typeof routine.last_fire_status === "string" && routine.last_fire_status
+        ? routineFireStatusLabel(routine.last_fire_status, t)
+        : null;
 
   const roomChatHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(routine.room_id ?? "")}/chat`;
 
@@ -573,6 +636,10 @@ export function RoutineListRow({
                 <StatusPill tone="warning">
                   {t(m.groupArchivedReadOnly)}
                 </StatusPill>
+              ) : null}
+
+              {isQuotaGuardDeferred ? (
+                <StatusPill tone="warning">{quotaGuardBadgeLabel}</StatusPill>
               ) : null}
 
               {!isSimple &&

@@ -15,6 +15,7 @@ import (
 )
 
 func TestBridgeStopHookAllowBlockCapAndFailOpen(t *testing.T) {
+	t.Parallel()
 	bridge, requests := claudeReviewBridge()
 	type observation struct{ id, outcome string }
 	seen := make(chan observation, 2)
@@ -93,6 +94,7 @@ func TestBridgeStopHookAllowBlockCapAndFailOpen(t *testing.T) {
 }
 
 func TestClaudeStopHookFlowAndCancel(t *testing.T) {
+	t.Parallel()
 	// Initialize frame always declares Stop hook so resident shape is stable.
 	initRaw := claudeInitializeFrame(RunSpec{ClaudePolicy: &ClaudeToolPolicy{}})
 	if !strings.Contains(string(initRaw), `"Stop"`) || !strings.Contains(string(initRaw), claudeStopHookID) {
@@ -169,6 +171,7 @@ func TestClaudeStopHookFlowAndCancel(t *testing.T) {
 }
 
 func TestPiStopHookContinuesInSameProcess(t *testing.T) {
+	t.Parallel()
 	commandsLog := filepath.Join(t.TempDir(), "commands.log")
 	promptFile := filepath.Join(t.TempDir(), "last-prompt.txt")
 	h := piNewHarness(t, "finish", map[string]string{
@@ -236,6 +239,7 @@ func TestPiStopHookContinuesInSameProcess(t *testing.T) {
 }
 
 func TestCodexBindingFingerprintSeparatesStopAndPermissionHooks(t *testing.T) {
+	t.Parallel()
 	base := RunSpec{Dir: "/work", Model: "gpt-5"}
 	none := codexBindingFingerprint("/home", "digest", "openai", nil, base)
 	stopOnly := codexBindingFingerprint("/home", "digest", "openai", nil, RunSpec{

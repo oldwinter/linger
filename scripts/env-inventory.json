@@ -171,6 +171,7 @@
         "SSH_TTY",
         "TEAMHUB_AGENT_ID",
         "TEAMHUB_CONFIG",
+        "TEAMHUB_MCP_AUTH_TOKEN",
         "TEAMHUB_PROFILE",
         "TEAMHUB_SKIP_STARTUP_SKILL_RECONCILIATION",
         "TEAMHUB_STATE_ROOT",
@@ -179,6 +180,7 @@
         "TEAMHUB_TOKEN",
         "TEAMHUB_TOKEN_FILE",
         "TEAMHUB_URL",
+        "TMPPREFIX",
         "WAYLAND_DISPLAY",
         "WSLENV",
         "WSL_DISTRO_NAME",
@@ -346,11 +348,12 @@
     },
     "routine-precheck": {
       "owner": "docs",
-      "description": "Routine precheck command executor settings read by TeamHub. Read-only Local Computer Daemon sandboxed prechecks are enabled by default (TEAMHUB_ROUTINE_PRECHECK_ENABLED=true); server-side shell fallback stays off unless explicitly opted in (TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=false); TEAMHUB_ROUTINE_PRECHECK_TIMEOUT defaults to 15s (max 60s, Daemon clamps to 30s).",
+      "description": "Routine precheck command executor and high-quota protection guard settings read by TeamHub. Read-only Local Computer Daemon sandboxed prechecks are enabled by default (TEAMHUB_ROUTINE_PRECHECK_ENABLED=true); server-side shell fallback stays off unless explicitly opted in (TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=false); TEAMHUB_ROUTINE_PRECHECK_TIMEOUT defaults to 15s (max 60s, Daemon clamps to 30s); TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT defaults to 90 (range 1..100).",
       "names": [
         "TEAMHUB_ROUTINE_PRECHECK_ENABLED",
         "TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK",
-        "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT"
+        "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT",
+        "TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT"
       ]
     },
     "background-approval-ttl": {
@@ -430,6 +433,17 @@
       "owner": "code-default",
       "description": "Optional Local Computer Daemon adaptive Go GC pacer escape hatches (internal/gctune): LINGER_DAEMON_GCTUNE=off disables adaptive GC pacing, MaxProcs=4 capping, and idle OS memory return; LINGER_DAEMON_MEMLIMIT overrides the default 256 MiB adaptive base soft memory limit (or off to leave memory limits unmanaged); GOGC is inspected alongside GOMAXPROCS and GOMEMLIMIT so explicit caller Go runtime settings are never overwritten. Not part of .env.",
       "names": ["GOGC", "LINGER_DAEMON_GCTUNE", "LINGER_DAEMON_MEMLIMIT"]
+    },
+    "scoped-git-gateway-child-overrides": {
+      "owner": "code-default",
+      "description": "Ephemeral per-Operation child environment overrides injected by the Local Computer Daemon scoped loopback Git & GitHub gateway (GITHUB_API_URL points at 127.0.0.1, host tokens are removed, and only harmless caller Git config entries are preserved). Not part of .env.",
+      "names": [
+        "GITHUB_API_URL",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"
+      ]
     }
   }
 }

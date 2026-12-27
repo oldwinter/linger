@@ -125,6 +125,7 @@ func runMockWanHelperProcess(args []string) {
 }
 
 func TestWanVideoConfigRejectsNonLoopbackAndTraversal(t *testing.T) {
+	t.Parallel()
 	badConfigs := []struct {
 		name string
 		cfg  WanVideoConfig
@@ -153,6 +154,7 @@ func TestWanVideoConfigRejectsNonLoopbackAndTraversal(t *testing.T) {
 }
 
 func TestWanVideoRejects14BModelsAndMissingBinaryWithoutUnloadingLLM(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},
@@ -352,6 +354,7 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 }
 
 func TestWanVideoConcurrentCallsSerializeUnderExclusiveLease(t *testing.T) {
+	t.Parallel()
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
 
@@ -417,6 +420,7 @@ func TestWanVideoConcurrentCallsSerializeUnderExclusiveLease(t *testing.T) {
 }
 
 func TestWanVideoRejectsInvalidPayloadBytesAndNon4NPlus1Frames(t *testing.T) {
+	t.Parallel()
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
 		_, _ = w.Write([]byte("not-a-valid-mp4-container"))
@@ -613,6 +617,7 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 }
 
 func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	t.Parallel()
 	preset := BuiltinVideoPresets()[0]
 	cases := []struct {
 		name           string

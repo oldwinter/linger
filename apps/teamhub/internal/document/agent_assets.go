@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 )
 
 // Agents place images and files in an existing native Document in two steps:
@@ -82,6 +83,9 @@ const agentDocumentAccess = `
 	  ON access.tenant_id=document.tenant_id`
 
 func (s *Service) CreateAgentAsset(ctx context.Context, input CreateAgentAssetInput) (AgentAssetResult, error) {
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok && !principal.AllowsDocumentTarget(input.DocumentID) {
+		return AgentAssetResult{}, ErrNotFound
+	}
 	if input.AgentID == "" || input.TenantID == "" || input.Contents == nil || s.objects == nil {
 		return AgentAssetResult{}, ErrInvalidInput
 	}
@@ -201,6 +205,9 @@ func (s *Service) planAgentAsset(ctx context.Context, agentID string, input Plan
 
 // OpenAgentAssetContent returns an Asset of a Document the Agent can read.
 func (s *Service) OpenAgentAssetContent(ctx context.Context, tenantID, agentID, documentID, assetID string) (AssetContent, error) {
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok && !principal.AllowsDocumentTarget(documentID) {
+		return AssetContent{}, ErrNotFound
+	}
 	if s.objects == nil {
 		return AssetContent{}, ErrAssetUnavailable
 	}

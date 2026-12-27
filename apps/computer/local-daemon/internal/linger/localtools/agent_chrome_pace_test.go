@@ -89,6 +89,9 @@ func TestAgentChromePaceKeepsEveryTaskOffARateLimitedSite(t *testing.T) {
 }
 
 func TestTakeoverPacesOnlyTheRequestedOrObservedSite(t *testing.T) {
+	pause := agentChromePause
+	agentChromePause = func() time.Duration { return 0 }
+	t.Cleanup(func() { agentChromePause = pause })
 	dir := t.TempDir()
 	executable, err := os.Executable()
 	if err != nil {

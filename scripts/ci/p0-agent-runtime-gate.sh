@@ -151,7 +151,7 @@ if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
   echo "==> [P0-1] Agent Runtime OS Sandbox & Policy Matrix ($(uname -s)/$(uname -m))"
   if [ "$(uname -s)" = "Darwin" ]; then
     run_go_p0_test "./internal/process/sandbox" \
-      '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied|TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation|TestSweepInstallationIDFailsClosed|TestSweepInstallationIDSeatbelt)$'
+      '^(TestBuildSeatbeltProfileBlocksDesktopBridgeTokenAndUnixSocket|TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites|TestBuildSeatbeltProfileLoopbackTCPRulesAndOrdering|TestDarwinSeatbeltAllowsLoopbackTCPAndDeniesUDPUnixAndCredentials|TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied|TestSweepInstallationIDRejectsMissingDeniedAliasBeforeCreation|TestSweepInstallationIDFailsClosed|TestSweepInstallationIDSeatbelt|TestBuildSeatbeltProfileSameSandboxSignalAndOrdering|TestDarwinSeatbeltAllowsSameSandboxChildSignalAndDeniesExternalProcess)$'
   fi
   run_go_p0_test "./internal/provider" \
     '^(TestP0|TestBuildOperationSandboxPolicy|TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG)'
@@ -164,7 +164,7 @@ if [ "$UPGRADE_RESUME_ONLY" != "true" ]; then
   echo "==> [P0-2] Cross-Backend Daemon -> RunnerGateway -> RunLoop Room Reply E2E"
   LINGER_GO_LOCAL_DAEMON_TEST=1 \
     pnpm --filter @linger/node-services exec vitest run \
-    --project agent \
+    --project agent --project agent-isolated \
     tests/agent/runner-gateway/p0-agent-runtime-e2e.test.ts \
     --maxWorkers=1 \
     --retry 0
@@ -173,7 +173,7 @@ fi
 echo "==> [P0-3] Cross-Version Upgrade & Antigravity/Codex Session Resume Real-Process E2E (Real TeamHub + PostgreSQL)"
 LINGER_GO_LOCAL_DAEMON_TEST=1 \
   pnpm --filter @linger/node-services exec vitest run \
-  --project agent \
+  --project agent --project agent-isolated \
   tests/agent/runner-gateway/upgrade-resume-e2e.test.ts \
   --maxWorkers=1 \
   --retry 0

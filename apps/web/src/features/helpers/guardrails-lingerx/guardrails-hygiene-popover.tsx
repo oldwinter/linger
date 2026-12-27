@@ -66,6 +66,8 @@ import {
 } from "./sandbox-passport-model";
 
 const POPOVER_FALLBACK_WIDTH = 352;
+const POPOVER_MAX_HEIGHT = 520;
+const POPOVER_COMFORTABLE_MIN_HEIGHT = 260;
 const VIEWPORT_MARGIN = 12;
 const ANCHOR_GAP = 6;
 
@@ -73,20 +75,34 @@ interface PopoverCoords {
   readonly left: number;
   readonly top: number;
   readonly maxHeight: number;
+  readonly placement: "top" | "bottom";
 }
 
 function computePopoverCoords(
   anchor: HTMLElement | null,
   measuredWidth?: number,
+  measuredContentHeight?: number,
 ): PopoverCoords {
   if (typeof window === "undefined") {
-    return { left: VIEWPORT_MARGIN, top: 56, maxHeight: 416 };
+    return {
+      left: VIEWPORT_MARGIN,
+      maxHeight: 416,
+      placement: "bottom",
+      top: 56,
+    };
   }
-  const viewportWidth = Math.max(window.innerWidth || 0, 320);
-  const viewportHeight = Math.max(window.innerHeight || 0, 320);
+  const viewportWidth =
+    typeof window.innerWidth === "number" && window.innerWidth > 0
+      ? window.innerWidth
+      : 1280;
+  const viewportHeight =
+    typeof window.innerHeight === "number" && window.innerHeight > 0
+      ? window.innerHeight
+      : 800;
+  const maxViewportWidth = Math.max(0, viewportWidth - VIEWPORT_MARGIN * 2);
   const width = Math.min(
     measuredWidth && measuredWidth > 0 ? measuredWidth : POPOVER_FALLBACK_WIDTH,
-    viewportWidth - VIEWPORT_MARGIN * 2,
+    maxViewportWidth,
   );
   const rect = anchor?.getBoundingClientRect();
   const hasAnchorBox = Boolean(rect && (rect.width > 0 || rect.height > 0));
@@ -95,20 +111,95 @@ function computePopoverCoords(
     : viewportWidth - width - VIEWPORT_MARGIN;
   const left = Math.max(
     VIEWPORT_MARGIN,
-    Math.min(rawLeft, viewportWidth - width - VIEWPORT_MARGIN),
+    Math.min(
+      Math.round(rawLeft),
+      Math.floor(viewportWidth - width - VIEWPORT_MARGIN),
+    ),
   );
-  const top = Math.max(
-    VIEWPORT_MARGIN,
-    hasAnchorBox ? rect!.bottom + ANCHOR_GAP : 56,
-  );
-  const maxHeight = Math.max(
-    220,
-    Math.min(520, viewportHeight - top - VIEWPORT_MARGIN),
+
+  const maxViewportHeight = Math.max(0, viewportHeight - VIEWPORT_MARGIN * 2);
+  const cappedMaxHeight = Math.min(POPOVER_MAX_HEIGHT, maxViewportHeight);
+  const desiredHeight =
+    measuredContentHeight && measuredContentHeight > 0
+      ? Math.min(measuredContentHeight, cappedMaxHeight)
+      : cappedMaxHeight;
+
+  let top: number;
+  let maxHeight: number;
+  let placement: "top" | "bottom";
+
+  if (!hasAnchorBox) {
+    placement = "bottom";
+    top = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(56, viewportHeight - VIEWPORT_MARGIN - desiredHeight),
+    );
+    maxHeight = Math.max(
+      0,
+      Math.min(cappedMaxHeight, viewportHeight - top - VIEWPORT_MARGIN),
+    );
+  } else {
+    const belowTop = rect!.bottom + ANCHOR_GAP;
+    const spaceBelow = Math.max(0, viewportHeight - belowTop - VIEWPORT_MARGIN);
+    const aboveBottom = rect!.top - ANCHOR_GAP;
+    const spaceAbove = Math.max(0, aboveBottom - VIEWPORT_MARGIN);
+    const comfortableThreshold = Math.min(
+      desiredHeight,
+      POPOVER_COMFORTABLE_MIN_HEIGHT,
+    );
+
+    if (spaceBelow >= comfortableThreshold) {
+      placement = "bottom";
+      top = Math.max(VIEWPORT_MARGIN, belowTop);
+      maxHeight = Math.max(
+        0,
+        Math.min(cappedMaxHeight, viewportHeight - top - VIEWPORT_MARGIN),
+      );
+    } else if (spaceAbove > spaceBelow && spaceAbove >= comfortableThreshold) {
+      placement = "top";
+      const availableAbove = Math.min(cappedMaxHeight, spaceAbove);
+      const renderedHeight = Math.min(desiredHeight, availableAbove);
+      top = Math.max(VIEWPORT_MARGIN, aboveBottom - renderedHeight);
+      maxHeight = Math.max(
+        0,
+        Math.min(
+          cappedMaxHeight,
+          aboveBottom - top,
+          viewportHeight - top - VIEWPORT_MARGIN,
+        ),
+      );
+    } else {
+      placement = spaceAbove > spaceBelow ? "top" : "bottom";
+      const renderedHeight = Math.min(desiredHeight, cappedMaxHeight);
+      const preferredTop =
+        placement === "top" ? aboveBottom - renderedHeight : belowTop;
+      top = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(
+          preferredTop,
+          viewportHeight - VIEWPORT_MARGIN - renderedHeight,
+        ),
+      );
+      maxHeight = Math.max(
+        0,
+        Math.min(cappedMaxHeight, viewportHeight - top - VIEWPORT_MARGIN),
+      );
+    }
+  }
+
+  const roundedTop = Math.max(VIEWPORT_MARGIN, Math.round(top));
+  const roundedMaxHeight = Math.max(
+    0,
+    Math.min(
+      Math.floor(maxHeight),
+      Math.floor(viewportHeight - roundedTop - VIEWPORT_MARGIN),
+    ),
   );
   return {
-    left: Math.round(left),
-    maxHeight: Math.round(maxHeight),
-    top: Math.round(top),
+    left,
+    maxHeight: roundedMaxHeight,
+    placement,
+    top: roundedTop,
   };
 }
 
@@ -146,6 +237,7 @@ export default function GuardrailsHygienePopover({
   const inRouter = useInRouterContext();
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const addInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
@@ -224,14 +316,23 @@ export default function GuardrailsHygienePopover({
 
   useLayoutEffect(() => {
     const updatePosition = () => {
+      const popoverEl = popoverRef.current;
+      const scrollBodyEl = scrollBodyRef.current;
+      const measuredContentHeight =
+        popoverEl && scrollBodyEl
+          ? Math.max(0, popoverEl.offsetHeight - scrollBodyEl.clientHeight) +
+            scrollBodyEl.scrollHeight
+          : popoverEl?.offsetHeight;
       const next = computePopoverCoords(
         triggerRef.current,
-        popoverRef.current?.offsetWidth,
+        popoverEl?.offsetWidth,
+        measuredContentHeight,
       );
       setCoords((prev) =>
         prev.left === next.left &&
         prev.top === next.top &&
-        prev.maxHeight === next.maxHeight
+        prev.maxHeight === next.maxHeight &&
+        prev.placement === next.placement
           ? prev
           : next,
       );
@@ -249,7 +350,14 @@ export default function GuardrailsHygienePopover({
       window.removeEventListener("scroll", updatePosition, true);
       observer?.disconnect();
     };
-  }, [triggerRef]);
+  }, [
+    addFormOpen,
+    confirmRemoveKey,
+    inlineNotice,
+    sandboxPassport,
+    summary.totalCount,
+    triggerRef,
+  ]);
 
   // Move focus into the popover on mount so keyboard users start inside it.
   useEffect(() => {
@@ -497,6 +605,7 @@ export default function GuardrailsHygienePopover({
       aria-modal="false"
       className="fixed z-[100] flex w-[min(22rem,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-border bg-popover text-foreground shadow-lg"
       data-desktop-no-drag=""
+      data-placement={coords.placement}
       data-testid="guardrails-hygiene-popover"
       id={popoverId}
       ref={popoverRef}
@@ -508,7 +617,7 @@ export default function GuardrailsHygienePopover({
       }}
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-2 border-b border-border/75 px-3.5 py-2.5">
+      <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/75 px-3.5 py-2.5">
         <div className="flex min-w-0 items-start gap-2">
           <span
             aria-hidden="true"
@@ -549,7 +658,10 @@ export default function GuardrailsHygienePopover({
       </div>
 
       {/* Scrollable Body */}
-      <div className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3 text-xs">
+      <div
+        className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3 text-xs"
+        ref={scrollBodyRef}
+      >
         {inlineNotice ? (
           <div
             className={cn(
@@ -963,7 +1075,7 @@ export default function GuardrailsHygienePopover({
       </div>
 
       {/* Footer Navigation Links */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/75 bg-muted/20 px-2.5 py-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-border/75 bg-muted/20 px-2.5 py-2">
         {inRouter ? (
           <Link
             className={footerLinkClass}

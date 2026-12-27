@@ -28,6 +28,7 @@ func (r *recordingControlPlane) Connect(_ context.Context, hello transport.Hello
 }
 
 func TestDaemonFiltersDynamicReasoningEffortsForLegacyServicesAndPublishesAfterWelcome(t *testing.T) {
+	t.Parallel()
 	dynamicDiagnostics := json.RawMessage(`[{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-11-25T00:00:00Z","models":[{"id":"gpt-5.4","label":"GPT-5.4","allowed_reasoning_effort":["minimal","low","high"],"default_reasoning_effort":"minimal"}]}]`)
 
 	t.Run("welcome with dynamic_reasoning_efforts publishes unfiltered diagnostics", func(t *testing.T) {
@@ -428,6 +429,7 @@ func (s *blockingDiagnosticsStream) snapshotDiagnostics() []protocol.Event {
 }
 
 func TestDaemonSerializesDiagnosticsRevisionsAcrossWelcomeAndInventoryUpdate(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -516,6 +518,7 @@ func TestDaemonSerializesDiagnosticsRevisionsAcrossWelcomeAndInventoryUpdate(t *
 }
 
 func TestDaemonConnectionHelloFiltersNonLegacyAgentRunnerEfforts(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -617,6 +620,7 @@ func TestDaemonConnectionHelloFiltersNonLegacyAgentRunnerEfforts(t *testing.T) {
 }
 
 func TestDaemonGatesRuntimeAvailableVersionByWelcomeFeature(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

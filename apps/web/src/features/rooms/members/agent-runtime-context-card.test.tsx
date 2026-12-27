@@ -447,4 +447,124 @@ describe("AgentRuntimeContextCard & RoomInfoPanel multi-agent context summary", 
     expect(caps).toHaveTextContent("MCP Servers (0)");
     expect(caps).toHaveTextContent("Connected Apps (0)");
   });
+
+  it("normalizes null and non-finite recent_runs entries without throwing or emitting NaN SVG attributes (#2570)", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server
+        .on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+          room_id: "room-malformed-runs",
+          items: [],
+        }))
+        .on("GET", "/v0/tenants/{tenantId}/usage-summary", () => ({
+          tenant_id: "tenant-1",
+          range: "30d",
+          generated_at: "2026-12-12T10:00:00Z",
+          kpi: null,
+          daily: [],
+          by_agent: [],
+          by_model: [],
+          by_failure_code: [],
+          recent_runs: [
+            null,
+            "bad-entry",
+            {
+              run_id: null,
+              agent_actor_id: null,
+              status: null,
+              prompt_tokens: Number.NaN,
+              output_tokens: null,
+              duration_ms: -5,
+              created_at: null,
+            },
+            {
+              run_id: "run-dup",
+              agent_actor_id: "actor-builder",
+              status: "failed",
+              prompt_tokens: 10_000,
+              output_tokens: 2_000,
+              duration_ms: 1_200,
+              created_at: "2026-12-12T09:50:00Z",
+            },
+            {
+              run_id: "run-dup",
+              agent_actor_id: "actor-builder",
+              status: "succeeded",
+              prompt_tokens: Number.POSITIVE_INFINITY,
+              output_tokens: 4_000,
+              duration_ms: Number.NaN,
+              created_at: "2026-12-12T09:40:00Z",
+            },
+          ],
+        }))
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+          () => ({ items: [] }),
+        )
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+          () => ({
+            inherit_shared_mcps: false,
+            servers: [],
+            shared_servers: [],
+          }),
+        )
+        .on("GET", "/v0/external-connections", () => ({ connections: [] }));
+
+      render(
+        <QueryClientProvider client={createQueryClient()}>
+          <AgentRuntimeContextCard
+            actorId="actor-builder"
+            client={runtime.client}
+            roomId="room-malformed-runs"
+            tenantId="tenant-1"
+          />
+        </QueryClientProvider>,
+      );
+
+      const sparkline = await screen.findByTestId(
+        "agent-recent-runs-sparkline",
+      );
+      const bars = sparkline.querySelectorAll(
+        '[data-testid="agent-recent-run-bar"]',
+      );
+      expect(bars).toHaveLength(3);
+      expect(
+        sparkline.querySelectorAll(
+          '[data-testid="agent-recent-run-failed-dot"]',
+        ),
+      ).toHaveLength(1);
+
+      for (const el of sparkline.querySelectorAll("rect, circle, line")) {
+        for (const attr of [
+          "x",
+          "y",
+          "width",
+          "height",
+          "cx",
+          "cy",
+          "x1",
+          "x2",
+          "y1",
+          "y2",
+        ]) {
+          const val = el.getAttribute(attr);
+          if (val !== null) {
+            expect(val).not.toMatch(/NaN|Infinity/u);
+            expect(Number.isFinite(Number(val))).toBe(true);
+          }
+        }
+      }
+
+      expect(sparkline.textContent).not.toMatch(/\b(?:NaN|null|undefined)\b/);
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

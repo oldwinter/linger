@@ -9,6 +9,11 @@ import {
 } from "mailparser";
 
 import { DocumentNormalizationError } from "./document-normalizer.js";
+export { extractSvgTextBlocks } from "./document-svg-extract.js";
+export {
+  decodeXmlEntitiesSafe,
+  sanitizeNormalizedText,
+} from "./document-text-sanitize.js";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -27,6 +32,8 @@ const utf8LossyDecoder = new TextDecoder("utf-8", { fatal: false });
 const gb18030StrictDecoder = new TextDecoder("gb18030", { fatal: true });
 
 export const MAX_WORKBOOK_TOTAL_CELLS = 100_000;
+const ZIP_HOST_OS_UNIX = 3;
+const ZIP_HOST_OS_OSX = 19;
 const SPARSE_PDF_NATIVE_TEXT_MAX_CHARS = 24;
 const MIN_SPARSE_PDF_OCR_IMAGE_DIMENSION = 64;
 const MAX_PDF_IMAGE_OBJECT_RESOLVE_MS = 5_000;
@@ -113,16 +120,20 @@ export function decodeZipEntryFilename(
 }
 
 /**
- * Detects Unix symbolic link entries (S_IFLNK = 0o120000) recorded in a ZIP
- * central directory header.
+ * Detects POSIX symbolic link entries (S_IFLNK = 0o120000) recorded in a ZIP
+ * central directory header for UNIX (hostOs === 3) and OS X / Darwin
+ * (hostOs === 19) per PKWARE APPNOTE 4.4.2.2.
  */
 export function isUnixSymlinkZipEntry(
   versionMadeBy: number,
   externalFileAttributes: number,
 ): boolean {
-  const hostOs = versionMadeBy >> 8;
+  const hostOs = (versionMadeBy >>> 8) & 0xff;
+  if (hostOs !== ZIP_HOST_OS_UNIX && hostOs !== ZIP_HOST_OS_OSX) {
+    return false;
+  }
   const unixMode = (externalFileAttributes >>> 16) & 0o170000;
-  return hostOs === 3 && unixMode === 0o120000;
+  return unixMode === 0o120000;
 }
 
 /**
@@ -342,124 +353,6 @@ export function sanitizeMailHeaderLine(value: string): string {
   return value.replace(/[\r\n]+/gu, " ").trim();
 }
 
-/**
- * Single-pass XML entity decoder that rejects out-of-range, NUL, and lone
- * UTF-16 surrogate code points and never double-decodes numeric entities.
- */
-export function decodeXmlEntitiesSafe(value: string): string {
-  return value.replace(
-    /&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(nbsp|quot|apos|lt|gt|amp));/giu,
-    (_match, hex?: string, decimal?: string, named?: string): string => {
-      if (hex !== undefined || decimal !== undefined) {
-        const code =
-          hex !== undefined
-            ? Number.parseInt(hex, 16)
-            : Number.parseInt(decimal!, 10);
-        if (
-          !Number.isSafeInteger(code) ||
-          code < 1 ||
-          code > 0x10ffff ||
-          (code >= 0xd800 && code <= 0xdfff)
-        ) {
-          return "";
-        }
-        return String.fromCodePoint(code);
-      }
-      switch (named?.toLowerCase()) {
-        case "nbsp":
-          return " ";
-        case "quot":
-          return '"';
-        case "apos":
-          return "'";
-        case "lt":
-          return "<";
-        case "gt":
-          return ">";
-        case "amp":
-          return "&";
-        default:
-          return "";
-      }
-    },
-  );
-}
-
-function isLineBreakingTspanTag(attrs: string): boolean {
-  if (/\by\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/iu.test(attrs)) {
-    return true;
-  }
-  const dyMatch = /\bdy\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/iu.exec(attrs);
-  if (!dyMatch) return false;
-  const rawDy = (dyMatch[1] ?? dyMatch[2] ?? dyMatch[3] ?? "").trim();
-  if (!rawDy) return false;
-  const numeric = Number.parseFloat(rawDy);
-  return Number.isFinite(numeric) && numeric !== 0;
-}
-
-/**
- * Extracts visible text blocks (`title`, `desc`, `text`) from an SVG document
- * while stripping `<script>`, `<style>`, `<metadata>`, and XML comments,
- * skipping self-closing tags, preserving literal CDATA, and honoring multiline
- * `<tspan>` vertical offsets.
- */
-export function extractSvgTextBlocks(xml: string): string[] {
-  const cdataParts: string[] = [];
-  let tokenBase = "__LINGERX_SVG_CDATA_";
-  while (xml.includes(tokenBase)) {
-    tokenBase += "_";
-  }
-
-  const shielded = xml.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gu, (_m, body) => {
-    const index = cdataParts.length;
-    cdataParts.push(typeof body === "string" ? body : "");
-    return `${tokenBase}${index}__`;
-  });
-
-  const cleaned = shielded
-    .replace(/<!--[\s\S]*?-->/gu, "")
-    .replace(/<script(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<script(?:\s+[^>]*)?>[\s\S]*?<\/script\s*>/giu, "")
-    .replace(/<style(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<style(?:\s+[^>]*)?>[\s\S]*?<\/style\s*>/giu, "")
-    .replace(/<metadata(?:\s+[^>]*)?\/>/giu, "")
-    .replace(/<metadata(?:\s+[^>]*)?>[\s\S]*?<\/metadata\s*>/giu, "");
-
-  if (!/<svg(?:\s|>|\/)/iu.test(cleaned)) {
-    throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
-  }
-
-  const restorePattern = new RegExp(`${tokenBase}(\\d+)__`, "gu");
-  const pieces: string[] = [];
-  for (const tag of ["title", "desc", "text"] as const) {
-    const pattern = new RegExp(
-      `<${tag}(?:\\s+(?:[^>"'/]|/(?!>)|"[^"]*"|'[^']*')*)?>([\\s\\S]*?)</${tag}\\s*>`,
-      "giu",
-    );
-    for (const match of cleaned.matchAll(pattern)) {
-      const inner = match[1] ?? "";
-      const withTspanBreaks = inner.replace(
-        /<tspan\b([^>]*)>/giu,
-        (_m, attrs: string) => (isLineBreakingTspanTag(attrs) ? "\n" : ""),
-      );
-      const stripped = withTspanBreaks.replace(/<[^>]+>/gu, "");
-      const decoded = decodeXmlEntitiesSafe(stripped).replace(
-        restorePattern,
-        (_m, idx: string) => cdataParts[Number(idx)] ?? "",
-      );
-      const text = sanitizeNormalizedText(decoded)
-        .replace(/[ \t]{2,}/gu, " ")
-        .replace(/[ \t]*\n[ \t]*/gu, "\n")
-        .replace(/\n{3,}/gu, "\n\n")
-        .trim();
-      if (text) {
-        pieces.push(text);
-      }
-    }
-  }
-  return pieces;
-}
-
 export interface SheetRangePoint {
   readonly r: number;
   readonly c: number;
@@ -475,11 +368,15 @@ export interface EffectiveSheetRange {
   readonly cellCount: number;
 }
 
+function isNonNegativeSafeInt(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * Resolves the effective populated range of an XLSX worksheet within a
  * remaining cumulative workbook cell budget. Rescues sheets whose declared
- * `<dimension ref>` is inflated by column/row formatting while still rejecting
- * truly oversized or sparse-corner tables.
+ * `<dimension ref>` is inflated by column/row formatting while normalizing
+ * reversed ranges and rejecting oversized or sparse-corner tables.
  */
 export function resolveEffectiveSheetRange(
   sheet: Record<string, unknown>,
@@ -492,11 +389,40 @@ export function resolveEffectiveSheetRange(
   if (typeof declaredRef !== "string" || !declaredRef) {
     return null;
   }
+  const budget =
+    Number.isFinite(remainingCells) && remainingCells > 0
+      ? Math.floor(remainingCells)
+      : 0;
   const declared = decodeRange(declaredRef);
-  const declaredCells =
-    (declared.e.r - declared.s.r + 1) * (declared.e.c - declared.s.c + 1);
-  if (declaredCells <= remainingCells) {
-    return { range: declaredRef, cellCount: declaredCells };
+  if (
+    isNonNegativeSafeInt(declared.s.r) &&
+    isNonNegativeSafeInt(declared.s.c) &&
+    isNonNegativeSafeInt(declared.e.r) &&
+    isNonNegativeSafeInt(declared.e.c)
+  ) {
+    const minDeclaredR = Math.min(declared.s.r, declared.e.r);
+    const maxDeclaredR = Math.max(declared.s.r, declared.e.r);
+    const minDeclaredC = Math.min(declared.s.c, declared.e.c);
+    const maxDeclaredC = Math.max(declared.s.c, declared.e.c);
+    const declaredCells =
+      (maxDeclaredR - minDeclaredR + 1) * (maxDeclaredC - minDeclaredC + 1);
+    if (
+      Number.isSafeInteger(declaredCells) &&
+      declaredCells >= 1 &&
+      declaredCells <= budget
+    ) {
+      const isReversed =
+        declared.e.r < declared.s.r || declared.e.c < declared.s.c;
+      return {
+        range: isReversed
+          ? encodeRange({
+              s: { r: minDeclaredR, c: minDeclaredC },
+              e: { r: maxDeclaredR, c: maxDeclaredC },
+            })
+          : declaredRef,
+        cellCount: declaredCells,
+      };
+    }
   }
 
   let populatedCount = 0;
@@ -506,7 +432,7 @@ export function resolveEffectiveSheetRange(
   let maxC = -1;
 
   for (const key of Object.keys(sheet)) {
-    if (key.startsWith("!") || !/^[A-Z]+\d+$/u.test(key)) continue;
+    if (key.startsWith("!") || !/^[A-Z]+[1-9]\d*$/u.test(key)) continue;
     const cell = sheet[key] as
       | { v?: unknown; w?: unknown; f?: unknown }
       | undefined;
@@ -516,11 +442,14 @@ export function resolveEffectiveSheetRange(
     ) {
       continue;
     }
+    const point = decodeCell(key);
+    if (!isNonNegativeSafeInt(point.r) || !isNonNegativeSafeInt(point.c)) {
+      continue;
+    }
     populatedCount += 1;
-    if (populatedCount > remainingCells) {
+    if (populatedCount > budget) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
-    const point = decodeCell(key);
     if (point.r < minR) minR = point.r;
     if (point.r > maxR) maxR = point.r;
     if (point.c < minC) minC = point.c;
@@ -531,7 +460,11 @@ export function resolveEffectiveSheetRange(
     return null;
   }
   const actualCells = (maxR - minR + 1) * (maxC - minC + 1);
-  if (actualCells > remainingCells) {
+  if (
+    !Number.isSafeInteger(actualCells) ||
+    actualCells < 1 ||
+    actualCells > budget
+  ) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
   }
   return {
@@ -644,62 +577,4 @@ export function combineAbortSignals(
 ): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-}
-
-/**
- * Strips embedded NUL bytes and lone UTF-16 surrogates while preserving valid
- * surrogate pairs (such as emoji and CJK Extension B characters).
- */
-export function sanitizeNormalizedText(value: string): string {
-  let needsSanitization = false;
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code === 0) {
-      needsSanitization = true;
-      break;
-    }
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i += 1;
-        continue;
-      }
-      needsSanitization = true;
-      break;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      needsSanitization = true;
-      break;
-    }
-  }
-  if (!needsSanitization) return value;
-
-  let out = "";
-  let sliceStart = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code === 0) {
-      if (i > sliceStart) out += value.slice(sliceStart, i);
-      sliceStart = i + 1;
-      continue;
-    }
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i += 1;
-        continue;
-      }
-      if (i > sliceStart) out += value.slice(sliceStart, i);
-      sliceStart = i + 1;
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      if (i > sliceStart) out += value.slice(sliceStart, i);
-      sliceStart = i + 1;
-    }
-  }
-  if (sliceStart < value.length) {
-    out += value.slice(sliceStart);
-  }
-  return out;
 }

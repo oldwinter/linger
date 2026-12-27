@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -475,7 +476,7 @@ func TestWriteFileFailClosedRejectsWorldWritableSpecialBitNonUPGAndSymlinkParent
 	// /etc/passwd, a 0775 directory with no enclosing 0700 owner-only ancestor
 	// (e.g. directly under /tmp) must fail closed without modification.
 	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
-	if _, named := isPrimaryGroupNamedForUser(uid, gid); named && !isUserPrivateGroup(uid, gid) {
+	if _, named := isPrimaryGroupNamedForUser(uid, gid); named && !IsUserPrivateGroup(uid, gid) {
 		exposedDir, mkErr := os.MkdirTemp("/tmp", "pfs-shared-upg-*")
 		if mkErr != nil {
 			t.Fatal(mkErr)
@@ -489,6 +490,174 @@ func TestWriteFileFailClosedRejectsWorldWritableSpecialBitNonUPGAndSymlinkParent
 		}
 		if info, err := os.Stat(exposedDir); err != nil || info.Mode().Perm() != 0o775 {
 			t.Fatalf("exposed multi-member dir mode mutated: got %04o want 0775 (err=%v)", info.Mode().Perm(), err)
+		}
+	}
+}
+
+func TestIsTrustedUnixWriteModePolicyMatrix(t *testing.T) {
+	t.Parallel()
+
+	yes := func(uint32, uint32) bool { return true }
+	no := func(uint32, uint32) bool { return false }
+	ancYes := func(string, uint32) bool { return true }
+	ancNo := func(string, uint32) bool { return false }
+
+	cases := []struct {
+		name               string
+		goos               string
+		path               string
+		mode               fs.FileMode
+		entryUID           uint32
+		entryGID           uint32
+		nlink              uint64
+		currentUID         uint32
+		currentGID         uint32
+		isUPG              func(uint32, uint32) bool
+		isNamedPrimary     func(uint32, uint32) bool
+		hasPrivateAncestor func(string, uint32) bool
+		want               bool
+	}{
+		{"linux_owner_only_dir_0700", "linux", "", fs.ModeDir | 0o700, 1001, 1001, 2, 1001, 1001, no, no, ancNo, true},
+		{"linux_umask0022_dir_0755", "linux", "", fs.ModeDir | 0o755, 1001, 1001, 2, 1001, 1001, no, no, ancNo, true},
+		{"linux_umask0022_file_0644", "linux", "", 0o644, 1001, 1001, 1, 1001, 1001, no, no, ancNo, true},
+		{"darwin_umask0022_dir_0755", "darwin", "", fs.ModeDir | 0o755, 501, 20, 2, 501, 20, no, no, ancNo, true},
+		{"linux_upg_dir_0775", "linux", "", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, yes, yes, ancNo, true},
+		{"linux_upg_dir_0770", "linux", "", fs.ModeDir | 0o770, 1001, 1001, 2, 1001, 1001, yes, yes, ancNo, true},
+		{"linux_upg_file_0664", "linux", "", 0o664, 1001, 1001, 1, 1001, 1001, yes, yes, ancNo, true},
+		{"linux_upg_exec_0775", "linux", "", 0o775, 1001, 1001, 1, 1001, 1001, yes, yes, ancNo, true},
+		{"linux_ldap_upg_0775", "linux", "", fs.ModeDir | 0o775, 1001, 1002, 2, 1001, 1002, yes, yes, ancNo, true},
+		{"linux_multimember_primary_dir_enclosed_0700", "linux", "/tmp/priv/sub", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, no, yes, ancYes, true},
+		{"linux_multimember_primary_file_enclosed_0700", "linux", "/tmp/priv/file", 0o664, 1001, 1001, 1, 1001, 1001, no, yes, ancYes, true},
+		{"linux_multimember_primary_hardlink_enclosed_rejected", "linux", "/tmp/priv/file", 0o664, 1001, 1001, 2, 1001, 1001, no, yes, ancYes, false},
+		{"linux_multimember_primary_fifo_enclosed_rejected", "linux", "/tmp/priv/fifo", os.ModeNamedPipe | 0o660, 1001, 1001, 1, 1001, 1001, no, yes, ancYes, false},
+		{"linux_multimember_primary_exposed_rejected", "linux", "/tmp/exposed", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, no, yes, ancNo, false},
+		{"linux_multimember_primary_no_path_rejected", "linux", "", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, no, yes, ancYes, false},
+		{"linux_multimember_primary_relative_path_rejected", "linux", "rel/sub", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, no, yes, ancYes, false},
+		{"linux_shared_users_group_rejected_even_enclosed", "linux", "/tmp/priv/sub", fs.ModeDir | 0o775, 1001, 100, 2, 1001, 100, no, no, ancYes, false},
+		{"linux_supplementary_gid_rejected_even_enclosed", "linux", "/tmp/priv/sub", fs.ModeDir | 0o775, 1001, 137, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_foreign_uid_0775_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | 0o775, 1002, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_foreign_uid_0700_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | 0o700, 1002, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_world_writable_0777_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | 0o777, 1001, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_world_writable_0666_rejected", "linux", "/tmp/priv/file", 0o666, 1001, 1001, 1, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_world_writable_0757_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | 0o757, 1001, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_world_writable_0602_rejected", "linux", "/tmp/priv/file", 0o602, 1001, 1001, 1, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_setgid_2775_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | os.ModeSetgid | 0o775, 1001, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_sticky_1775_rejected", "linux", "/tmp/priv/sub", fs.ModeDir | os.ModeSticky | 0o775, 1001, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_setuid_4775_rejected", "linux", "/tmp/priv/file", os.ModeSetuid | 0o775, 1001, 1001, 1, 1001, 1001, yes, yes, ancYes, false},
+		{"linux_symlink_rejected", "linux", "/tmp/priv/link", os.ModeSymlink | 0o700, 1001, 1001, 1, 1001, 1001, yes, yes, ancYes, false},
+		{"darwin_0775_rejected_even_if_upg_true", "darwin", "/tmp/priv/sub", fs.ModeDir | 0o775, 501, 501, 2, 501, 501, yes, yes, ancYes, false},
+		{"darwin_0664_rejected_even_if_upg_true", "darwin", "/tmp/priv/file", 0o664, 501, 501, 1, 501, 501, yes, yes, ancYes, false},
+		{"freebsd_0775_rejected_even_if_upg_true", "freebsd", "/tmp/priv/sub", fs.ModeDir | 0o775, 1001, 1001, 2, 1001, 1001, yes, yes, ancYes, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isTrustedUnixWriteMode(
+				tc.goos,
+				tc.path,
+				tc.mode,
+				tc.entryUID,
+				tc.entryGID,
+				tc.nlink,
+				tc.currentUID,
+				tc.currentGID,
+				tc.isUPG,
+				tc.isNamedPrimary,
+				tc.hasPrivateAncestor,
+			)
+			if got != tc.want {
+				t.Fatalf("isTrustedUnixWriteMode(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasTrustedUnixWritePermissionsRealFilesystem(t *testing.T) {
+	prevUmask := syscall.Umask(0o002)
+	defer syscall.Umask(prevUmask)
+
+	base := t.TempDir()
+	dir := filepath.Join(base, "dir-0775")
+	if err := os.Mkdir(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file-0664")
+	if err := os.WriteFile(file, []byte("ok"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	_, namedPrimary := isPrimaryGroupNamedForUser(uid, gid)
+	wantEnclosedOK := runtime.GOOS == "linux" && namedPrimary
+	if got := HasTrustedUnixWritePermissions(dir, dirInfo); got != wantEnclosedOK {
+		t.Fatalf("HasTrustedUnixWritePermissions(%s, 0775) = %v, want %v", dir, got, wantEnclosedOK)
+	}
+	if got := HasTrustedUnixWritePermissions(file, fileInfo); got != wantEnclosedOK {
+		t.Fatalf("HasTrustedUnixWritePermissions(%s, 0664) = %v, want %v", file, got, wantEnclosedOK)
+	}
+
+	// Without a path, only a strict single-user Linux UPG allows group-write.
+	wantStrictOK := runtime.GOOS == "linux" && IsUserPrivateGroup(uid, gid)
+	if got := HasTrustedUnixWritePermissions("", dirInfo); got != wantStrictOK {
+		t.Fatalf("HasTrustedUnixWritePermissions(\"\", 0775) = %v, want %v", got, wantStrictOK)
+	}
+	if got := HasTrustedUnixWritePermissions("", fileInfo); got != wantStrictOK {
+		t.Fatalf("HasTrustedUnixWritePermissions(\"\", 0664) = %v, want %v", got, wantStrictOK)
+	}
+
+	// World-writable entries are always rejected.
+	if err := os.Chmod(file, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	wwInfo, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if HasTrustedUnixWritePermissions(file, wwInfo) {
+		t.Fatal("HasTrustedUnixWritePermissions accepted 0666 world-writable file")
+	}
+	if err := os.Chmod(file, 0o664); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink entries are always rejected.
+	sym := filepath.Join(dir, "sym")
+	if err := os.Symlink(file, sym); err != nil {
+		t.Fatal(err)
+	}
+	symInfo, err := os.Lstat(sym)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if HasTrustedUnixWritePermissions(sym, symInfo) {
+		t.Fatal("HasTrustedUnixWritePermissions accepted symlink")
+	}
+
+	// Exposed multi-member primary-group directory directly under /tmp must be rejected.
+	if runtime.GOOS == "linux" && namedPrimary && !IsUserPrivateGroup(uid, gid) {
+		exposedDir, mkErr := os.MkdirTemp("/tmp", "pfs-trusted-write-*")
+		if mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		defer func() { _ = os.RemoveAll(exposedDir) }()
+		if err := os.Chmod(exposedDir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		expInfo, err := os.Lstat(exposedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if HasTrustedUnixWritePermissions(exposedDir, expInfo) {
+			t.Fatal("HasTrustedUnixWritePermissions accepted exposed multi-member primary-group 0775 dir")
 		}
 	}
 }

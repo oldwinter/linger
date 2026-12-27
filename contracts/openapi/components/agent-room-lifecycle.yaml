@@ -126,10 +126,23 @@ components:
         description:
           type: string
           maxLength: 2000
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without mutating the Room.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
         operation_id:
           type: string
           minLength: 1
           maxLength: 256
+
+    AgentRoomUpdateResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentRoomDetail"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
 
     AgentRoomArchiveRequest:
       type: object
@@ -143,10 +156,23 @@ components:
           maxLength: 128
         archived:
           type: boolean
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without changing archive state.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict on drift.
         operation_id:
           type: string
           minLength: 1
           maxLength: 256
+
+    AgentRoomArchiveResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentRoomDetail"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
 
     AgentRoomDeleteRequest:
       type: object
@@ -161,7 +187,20 @@ components:
         rationale:
           type: string
           maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or deleting the Room.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
         operation_id:
           type: string
           minLength: 1
           maxLength: 256
+
+    AgentRoomDeleteResponse:
+      oneOf:
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"

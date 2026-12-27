@@ -106,32 +106,31 @@ export class AgentRunnerLifecycle {
   ): Promise<number> {
     options.signal?.throwIfAborted();
     return this.runAgentMutation(options.agentId, async () => {
-      this.owners
-        .connections()
-        .requireLocalPlacement(
-          options.placement,
-          options.modelId,
-          options.reasoningEffort,
-        );
       const computerId = options.placement.computerId;
       const connection = this.owners.connections().getConnection(computerId);
       if (!connection?.connected) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
-      await this.#leaveOtherComputers(options.agentId, computerId);
+      await this.owners
+        .connections()
+        .awaitInitialRuntimeDiagnostics(computerId, options.signal);
       options.signal?.throwIfAborted();
-      let timeoutMs = this.context.agentRunnerReadyTimeoutMs;
+      if (
+        !connection.connected ||
+        this.owners.connections().getConnection(computerId) !== connection
+      ) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
+      const timeoutMs = this.context.agentRunnerReadyTimeoutMs;
       if (connection.agentRunnerHandshake) {
         // Never bind to the previous connection's record while welcome is in flight.
-        const started = performance.now();
+        // The readiness budget starts after handshake and diagnostics synchronization.
         await waitForHandshake(
           connection.agentRunnerHandshake,
           timeoutMs,
           options.signal,
         );
         options.signal?.throwIfAborted();
-        timeoutMs -= performance.now() - started;
-        if (timeoutMs <= 0) throw new LocalAgentRunnerReadinessError();
       }
       if (
         !connection.connected ||
@@ -139,6 +138,15 @@ export class AgentRunnerLifecycle {
       ) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
+      this.owners
+        .connections()
+        .requireLocalPlacement(
+          options.placement,
+          options.modelId,
+          options.reasoningEffort,
+        );
+      await this.#leaveOtherComputers(options.agentId, computerId);
+      options.signal?.throwIfAborted();
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -235,6 +243,15 @@ export class AgentRunnerLifecycle {
         new Map(placements.map((placement) => [placement.agentId, placement])),
       );
     }
+    // Keep raw TeamHub placements while the Daemon finishes its startup
+    // diagnostics backfill. Resolving against a partial model catalog would
+    // emit false placement.unavailable warnings and reject queued activation.
+    if (
+      this.owners.connections().getConnection(computerId)
+        ?.awaitingInitialRuntimeDiagnosticsSync
+    ) {
+      return [];
+    }
     return placements.flatMap((placement) => {
       const resolved = this.#tryResolveRawPlacement(computerId, placement);
       return resolved ? [resolved] : [];
@@ -266,6 +283,17 @@ export class AgentRunnerLifecycle {
     computerId: string,
     reportedSnapshots?: readonly AgentRunnerSnapshot[],
   ): Promise<void> {
+    const connection = this.owners.connections().getConnection(computerId);
+    if (
+      connection?.awaitingInitialRuntimeDiagnosticsSync ||
+      connection?.awaitingPostWelcomeDshSync
+    ) {
+      connection.pendingPlacementRefresh = true;
+      if (reportedSnapshots !== undefined) {
+        connection.pendingPlacementSnapshots = [...reportedSnapshots];
+      }
+      return;
+    }
     const reportedByKey = new Map<string, AgentRunnerSnapshot>(
       (reportedSnapshots ?? []).map((snapshot) => [
         agentRunnerKey({

@@ -30,6 +30,7 @@ import {
   createAutoReviewClient,
   normalizeAutoReviewOverview,
 } from "./api";
+import { formatAutoreviewCategoryLabel } from "./autoreview-category-label";
 import { autoreviewMessages as m } from "./autoreview.messages";
 import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
 
@@ -773,7 +774,9 @@ function AutoreviewConsoleSectionBody({
                 key={cat.category}
               >
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="font-mono text-app-ink">{cat.category}</span>
+                  <span className="font-medium text-app-ink [overflow-wrap:anywhere]">
+                    {formatAutoreviewCategoryLabel(cat.category, t)}
+                  </span>
                   {cat.auto_allowed ? (
                     <StatusPill tone="success">
                       {t(m.autonomyStatusAutoAllowed)}
@@ -801,7 +804,7 @@ function AutoreviewConsoleSectionBody({
                 {cat.auto_allowed || cat.clean_approval_streak > 0 ? (
                   <Button
                     aria-label={t(a11y.revokeAutonomyTarget, {
-                      category: cat.category,
+                      category: formatAutoreviewCategoryLabel(cat.category, t),
                     })}
                     data-testid={`autonomy-revoke-${cat.category}`}
                     data-voice-risk="confirm"
@@ -897,8 +900,8 @@ function AutoreviewConsoleSectionBody({
                   ? t(m.dryRunDecisionBlock)
                   : t(m.dryRunDecisionAsk)}
             </StatusPill>
-            <span className="font-mono text-muted-foreground">
-              {dryRunResult.action_category}
+            <span className="font-medium text-muted-foreground [overflow-wrap:anywhere]">
+              {formatAutoreviewCategoryLabel(dryRunResult.action_category, t)}
             </span>
             {dryRunResult.injection_detected ? (
               <StatusPill tone="danger">{t(m.dryRunInjectionFlag)}</StatusPill>

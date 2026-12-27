@@ -15,6 +15,7 @@ import (
 )
 
 func TestCrossAgentRoutineWritesBlockedInExternalNonOwnerContext(t *testing.T) {
+	t.Parallel()
 	taintedRoomAuth := agentauth.Authorization{
 		Principal: &agentcredential.Principal{
 			TenantID:       "tenant_acme",

@@ -26,6 +26,7 @@ func (c *conversationCore) TerminalRead(context.Context, herdrcore.TerminalReadP
 }
 
 func TestHerdrCoreConversationOwnerScopeAndStaleFallback(t *testing.T) {
+	t.Parallel()
 	core := &conversationCore{current: herdrcore.Terminal{Address: "t1", CreatedMS: 999}}
 	d := &Daemon{herdrCore: core}
 	d.herdrCoreV1.Store(true)
@@ -52,6 +53,7 @@ func (c *conversationCore) TerminalKeys(context.Context, herdrcore.TerminalKeysP
 }
 
 func TestHerdrCoreConversationGuardOnKeys(t *testing.T) {
+	t.Parallel()
 	stamp := uint64(120)
 	core := &conversationCore{current: herdrcore.Terminal{Address: "t1", CreatedMS: 100, State: "live", Turn: 3, StatusMS: &stamp, Status: &herdrcore.Status{State: "blocked"}}}
 	d := &Daemon{herdrCore: core}
@@ -77,6 +79,7 @@ func (c *conversationCore) TerminalSend(_ context.Context, params herdrcore.Term
 }
 
 func TestHerdrCoreConversationGuardOnText(t *testing.T) {
+	t.Parallel()
 	stamp := uint64(120)
 	core := &conversationCore{current: herdrcore.Terminal{Address: "t1", CreatedMS: 100, State: "live", Turn: 3, StatusMS: &stamp, Status: &herdrcore.Status{State: "blocked"}}}
 	d := &Daemon{herdrCore: core}
@@ -102,6 +105,7 @@ func TestHerdrCoreConversationGuardOnText(t *testing.T) {
 }
 
 func TestHerdrCoreConversationRelayHint(t *testing.T) {
+	t.Parallel()
 	pid := uint32(42)
 	term := herdrcore.Terminal{PID: &pid, Argv: []string{"sh", "-c", "pi --session-id 1c53c11d-af66-4edb-9293-01f40dc8f341"},
 		Foreground: &herdrcore.Foreground{PID: 42, Name: "node", Argv: []string{"private"}}}

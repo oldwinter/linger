@@ -311,15 +311,36 @@ func (RuntimeHealthObservation) RequiredFields() []string {
 	return []string{"state", "evidence", "failure_reason", "next"}
 }
 
+// SandboxPassport mirrors the SandboxPassport schema shape.
+type SandboxPassport struct {
+	Backend             string   `json:"backend"`
+	Enforced            bool     `json:"enforced"`
+	ReadOnlySweep       bool     `json:"read_only_sweep"`
+	NetworkMode         string   `json:"network_mode"`
+	WritableScopeLabels []string `json:"writable_scope_labels"`
+	DeniedCategories    []string `json:"denied_categories"`
+	GitGatewayRepos     []string `json:"git_gateway_repos"`
+	DegradedReason      string   `json:"degraded_reason,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SandboxPassport.
+func (SandboxPassport) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SandboxPassport must carry.
+func (SandboxPassport) RequiredFields() []string {
+	return []string{"backend", "enforced", "read_only_sweep", "network_mode", "writable_scope_labels", "denied_categories", "git_gateway_repos"}
+}
+
 // RuntimeHealth mirrors the RuntimeHealth schema shape.
 type RuntimeHealth struct {
-	OverallState  string                   `json:"overall_state"`
-	Trigger       string                   `json:"trigger"`
-	Model         RuntimeHealthObservation `json:"model"`
-	Communication RuntimeHealthObservation `json:"communication"`
-	Execution     RuntimeHealthObservation `json:"execution"`
-	Files         RuntimeHealthObservation `json:"files"`
-	Permissions   RuntimeHealthObservation `json:"permissions"`
+	OverallState    string                   `json:"overall_state"`
+	Trigger         string                   `json:"trigger"`
+	Model           RuntimeHealthObservation `json:"model"`
+	Communication   RuntimeHealthObservation `json:"communication"`
+	Execution       RuntimeHealthObservation `json:"execution"`
+	Files           RuntimeHealthObservation `json:"files"`
+	Permissions     RuntimeHealthObservation `json:"permissions"`
+	SandboxPassport *SandboxPassport         `json:"sandbox_passport,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeHealth.
@@ -4431,18 +4452,19 @@ func (RunnerHeartbeat) RequiredFields() []string {
 
 // RunnerRuntimeDiagnostics mirrors the RunnerRuntimeDiagnostics schema shape.
 type RunnerRuntimeDiagnostics struct {
-	Type                   string              `json:"type"`
-	ProtocolVersion        string              `json:"protocol_version"`
-	RunnerID               string              `json:"runner_id"`
-	SentAt                 string              `json:"sent_at"`
-	Revision               uint64              `json:"revision"`
-	RuntimeDiagnostics     []RuntimeDiagnostic `json:"runtime_diagnostics"`
-	WindowsGitBash         *bool               `json:"windows_git_bash,omitempty"`
-	ActiveOperations       []ActiveOperation   `json:"active_operations,omitempty"`
-	AgentRunners           []json.RawMessage   `json:"agent_runners,omitempty"`
-	CLIToolsSupported      *bool               `json:"cli_tools_supported,omitempty"`
-	DshExtensionsSupported *bool               `json:"dsh_extensions_supported,omitempty"`
-	ByokDisplayName        *bool               `json:"byok_display_name,omitempty"`
+	Type                      string              `json:"type"`
+	ProtocolVersion           string              `json:"protocol_version"`
+	RunnerID                  string              `json:"runner_id"`
+	SentAt                    string              `json:"sent_at"`
+	Revision                  uint64              `json:"revision"`
+	RuntimeDiagnostics        []RuntimeDiagnostic `json:"runtime_diagnostics"`
+	RuntimeDiagnosticsPending *bool               `json:"runtime_diagnostics_pending,omitempty"`
+	WindowsGitBash            *bool               `json:"windows_git_bash,omitempty"`
+	ActiveOperations          []ActiveOperation   `json:"active_operations,omitempty"`
+	AgentRunners              []json.RawMessage   `json:"agent_runners,omitempty"`
+	CLIToolsSupported         *bool               `json:"cli_tools_supported,omitempty"`
+	DshExtensionsSupported    *bool               `json:"dsh_extensions_supported,omitempty"`
+	ByokDisplayName           *bool               `json:"byok_display_name,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerRuntimeDiagnostics.

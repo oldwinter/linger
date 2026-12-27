@@ -41,6 +41,7 @@ func propPathStrictlyUnder(root, candidate string) bool {
 
 // Regression property test for commit e769aeea6 (byor-managed-read-only-paths-enumeration).
 func TestPropertyBYORManagedReadOnlyPathsEnumeration_e769aeea6(t *testing.T) {
+	t.Parallel()
 	supportedProviders := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
 	unsupportedProviders := []string{"", "   ", "codex", "claude", "pi", "antigravity", "unknown", "gemini-cli"}
 
@@ -98,6 +99,7 @@ func TestPropertyBYORManagedReadOnlyPathsEnumeration_e769aeea6(t *testing.T) {
 
 // Regression property test for commit e769aeea6 (codex-sandbox-args-least-privilege).
 func TestPropertyCodexSandboxArgsLeastPrivilege_e769aeea6(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		goos := rapid.OneOf(
 			rapid.SampledFrom([]string{"windows", "darwin", "linux", "freebsd", "", "Windows", "WINDOWS", "win32"}),
@@ -128,6 +130,7 @@ func TestPropertyCodexSandboxArgsLeastPrivilege_e769aeea6(t *testing.T) {
 
 // Regression property test for commit bdee29b37 (antigravity-settings-scalar-allowlist-sanitization).
 func TestPropertyAntigravitySettingsScalarAllowlistSanitization_bdee29b37(t *testing.T) {
+	t.Parallel()
 	allowedKeys := make([]string, 0, len(antigravitySettingsAllowedKeys))
 	for k := range antigravitySettingsAllowedKeys {
 		allowedKeys = append(allowedKeys, k)
@@ -281,6 +284,7 @@ func TestPropertyAntigravitySettingsScalarAllowlistSanitization_bdee29b37(t *tes
 
 // Regression property test for commit bdee29b37 (byor-runtime-home-isolation-and-case-insensitive-env-override).
 func TestPropertyBYORRuntimeHomeIsolationAndEnvOverride_bdee29b37(t *testing.T) {
+	t.Parallel()
 	t.Run("apply_isolated_vars_case_dedup_and_immutability", func(t *testing.T) {
 		envPool := []string{
 			"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",

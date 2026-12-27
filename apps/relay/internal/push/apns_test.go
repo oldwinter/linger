@@ -76,6 +76,7 @@ func verifyES256JWT(t *testing.T, jwt string, pub *ecdsa.PublicKey) (map[string]
 }
 
 func TestAPNsBackendES256JWTAndHTTP2Delivery(t *testing.T) {
+	t.Parallel()
 	key, keyPEM := generateTestAPNsKey(t, elliptic.P256())
 	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
 	deviceToken := strings.Repeat("ab", 32)
@@ -182,6 +183,7 @@ func TestAPNsBackendES256JWTAndHTTP2Delivery(t *testing.T) {
 }
 
 func TestAPNsBackendTokenCachingAndRefresh(t *testing.T) {
+	t.Parallel()
 	key, keyPEM := generateTestAPNsKey(t, elliptic.P256())
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
@@ -296,6 +298,7 @@ func TestAPNsBackendTokenCachingAndRefresh(t *testing.T) {
 }
 
 func TestAPNsBackendPermanentFailureClassification(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestAPNsKey(t, elliptic.P256())
 	cases := []struct {
 		name     string
@@ -355,6 +358,7 @@ func TestAPNsBackendPermanentFailureClassification(t *testing.T) {
 }
 
 func TestAPNsBackendSandboxEndpointsAndHardening(t *testing.T) {
+	t.Parallel()
 	_, keyPEM := generateTestAPNsKey(t, elliptic.P256())
 
 	prod, err := NewAPNsBackend(APNsConfig{
@@ -438,6 +442,7 @@ func TestAPNsBackendSandboxEndpointsAndHardening(t *testing.T) {
 }
 
 func TestAPNsAuditHardeningControlCharsMultiBlockPEMAndNestedURLError(t *testing.T) {
+	t.Parallel()
 	key, _ := generateTestAPNsKey(t, elliptic.P256())
 	ecDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {

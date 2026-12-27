@@ -206,6 +206,42 @@ func (e ActionHomeVerbKind) Valid() bool {
 	}
 }
 
+// Defines values for ActivityGroupSummaryEntryKind.
+const (
+	ActivityGroupSummaryEntryKindAgentComm      ActivityGroupSummaryEntryKind = "agent_comm"
+	ActivityGroupSummaryEntryKindAgentDispatch  ActivityGroupSummaryEntryKind = "agent_dispatch"
+	ActivityGroupSummaryEntryKindAgentProgress  ActivityGroupSummaryEntryKind = "agent_progress"
+	ActivityGroupSummaryEntryKindBackgroundTask ActivityGroupSummaryEntryKind = "background_task"
+	ActivityGroupSummaryEntryKindMemoryUpdate   ActivityGroupSummaryEntryKind = "memory_update"
+	ActivityGroupSummaryEntryKindRoomNotice     ActivityGroupSummaryEntryKind = "room_notice"
+	ActivityGroupSummaryEntryKindSettledCard    ActivityGroupSummaryEntryKind = "settled_card"
+	ActivityGroupSummaryEntryKindWorkItem       ActivityGroupSummaryEntryKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the ActivityGroupSummaryEntryKind enum.
+func (e ActivityGroupSummaryEntryKind) Valid() bool {
+	switch e {
+	case ActivityGroupSummaryEntryKindAgentComm:
+		return true
+	case ActivityGroupSummaryEntryKindAgentDispatch:
+		return true
+	case ActivityGroupSummaryEntryKindAgentProgress:
+		return true
+	case ActivityGroupSummaryEntryKindBackgroundTask:
+		return true
+	case ActivityGroupSummaryEntryKindMemoryUpdate:
+		return true
+	case ActivityGroupSummaryEntryKindRoomNotice:
+		return true
+	case ActivityGroupSummaryEntryKindSettledCard:
+		return true
+	case ActivityGroupSummaryEntryKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActorKind.
 const (
 	ActorKindAgent ActorKind = "agent"
@@ -10958,6 +10994,45 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for MeetingShareFormat.
+const (
+	MeetingShareFormatJson     MeetingShareFormat = "json"
+	MeetingShareFormatMarkdown MeetingShareFormat = "markdown"
+)
+
+// Valid indicates whether the value is a known member of the MeetingShareFormat enum.
+func (e MeetingShareFormat) Valid() bool {
+	switch e {
+	case MeetingShareFormatJson:
+		return true
+	case MeetingShareFormatMarkdown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingSummaryLengthMode.
+const (
+	MeetingSummaryLengthModeConcise  MeetingSummaryLengthMode = "concise"
+	MeetingSummaryLengthModeDetailed MeetingSummaryLengthMode = "detailed"
+	MeetingSummaryLengthModeStandard MeetingSummaryLengthMode = "standard"
+)
+
+// Valid indicates whether the value is a known member of the MeetingSummaryLengthMode enum.
+func (e MeetingSummaryLengthMode) Valid() bool {
+	switch e {
+	case MeetingSummaryLengthModeConcise:
+		return true
+	case MeetingSummaryLengthModeDetailed:
+		return true
+	case MeetingSummaryLengthModeStandard:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingSummaryStatus.
 const (
 	MeetingSummaryStatusPending     MeetingSummaryStatus = "pending"
@@ -10973,6 +11048,33 @@ func (e MeetingSummaryStatus) Valid() bool {
 	case MeetingSummaryStatusReady:
 		return true
 	case MeetingSummaryStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingTranscriptEditOperation.
+const (
+	MeetingTranscriptEditOperationAssignSegmentSpeaker MeetingTranscriptEditOperation = "assign_segment_speaker"
+	MeetingTranscriptEditOperationEditText             MeetingTranscriptEditOperation = "edit_text"
+	MeetingTranscriptEditOperationMergeSegments        MeetingTranscriptEditOperation = "merge_segments"
+	MeetingTranscriptEditOperationResetToOriginal      MeetingTranscriptEditOperation = "reset_to_original"
+	MeetingTranscriptEditOperationSplitSegment         MeetingTranscriptEditOperation = "split_segment"
+)
+
+// Valid indicates whether the value is a known member of the MeetingTranscriptEditOperation enum.
+func (e MeetingTranscriptEditOperation) Valid() bool {
+	switch e {
+	case MeetingTranscriptEditOperationAssignSegmentSpeaker:
+		return true
+	case MeetingTranscriptEditOperationEditText:
+		return true
+	case MeetingTranscriptEditOperationMergeSegments:
+		return true
+	case MeetingTranscriptEditOperationResetToOriginal:
+		return true
+	case MeetingTranscriptEditOperationSplitSegment:
 		return true
 	default:
 		return false
@@ -11774,6 +11876,48 @@ func (e OpsCanvasHandoffTrigger) Valid() bool {
 	}
 }
 
+// Defines values for OpsCanvasMobileOutlineApprovalKind.
+const (
+	OpsCanvasMobileOutlineApprovalKindApproval        OpsCanvasMobileOutlineApprovalKind = "approval"
+	OpsCanvasMobileOutlineApprovalKindHandoffApproval OpsCanvasMobileOutlineApprovalKind = "handoff_approval"
+	OpsCanvasMobileOutlineApprovalKindTerminalAlert   OpsCanvasMobileOutlineApprovalKind = "terminal_alert"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasMobileOutlineApprovalKind enum.
+func (e OpsCanvasMobileOutlineApprovalKind) Valid() bool {
+	switch e {
+	case OpsCanvasMobileOutlineApprovalKindApproval:
+		return true
+	case OpsCanvasMobileOutlineApprovalKindHandoffApproval:
+		return true
+	case OpsCanvasMobileOutlineApprovalKindTerminalAlert:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasMobileOutlineSectionKey.
+const (
+	OpsCanvasMobileOutlineSectionActiveItems       OpsCanvasMobileOutlineSectionKey = "active_items"
+	OpsCanvasMobileOutlineSectionNeedsYouApprovals OpsCanvasMobileOutlineSectionKey = "needs_you_approvals"
+	OpsCanvasMobileOutlineSectionZones             OpsCanvasMobileOutlineSectionKey = "zones"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasMobileOutlineSectionKey enum.
+func (e OpsCanvasMobileOutlineSectionKey) Valid() bool {
+	switch e {
+	case OpsCanvasMobileOutlineSectionActiveItems:
+		return true
+	case OpsCanvasMobileOutlineSectionNeedsYouApprovals:
+		return true
+	case OpsCanvasMobileOutlineSectionZones:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsCanvasNodeKind.
 const (
 	OpsCanvasNodeKindAgent      OpsCanvasNodeKind = "agent"
@@ -11873,6 +12017,42 @@ func (e OpsCanvasViewMode) Valid() bool {
 	case OpsCanvasViewModeLanes:
 		return true
 	case OpsCanvasViewModeTopology:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasZoneMemberKind.
+const (
+	OpsCanvasZoneMemberKindAgent OpsCanvasZoneMemberKind = "agent"
+	OpsCanvasZoneMemberKindRoom  OpsCanvasZoneMemberKind = "room"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasZoneMemberKind enum.
+func (e OpsCanvasZoneMemberKind) Valid() bool {
+	switch e {
+	case OpsCanvasZoneMemberKindAgent:
+		return true
+	case OpsCanvasZoneMemberKindRoom:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasZoneWikiRefKind.
+const (
+	OpsCanvasZoneWikiRefKindDocument OpsCanvasZoneWikiRefKind = "document"
+	OpsCanvasZoneWikiRefKindWikiPage OpsCanvasZoneWikiRefKind = "wiki_page"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasZoneWikiRefKind enum.
+func (e OpsCanvasZoneWikiRefKind) Valid() bool {
+	switch e {
+	case OpsCanvasZoneWikiRefKindDocument:
+		return true
+	case OpsCanvasZoneWikiRefKindWikiPage:
 		return true
 	default:
 		return false
@@ -18942,6 +19122,48 @@ type ActionHomeWorkItemTarget struct {
 	WorkItemId Id `json:"work_item_id"`
 }
 
+// ActivityGroupSummaryBatchRequest defines model for ActivityGroupSummaryBatchRequest.
+type ActivityGroupSummaryBatchRequest struct {
+	Items []ActivityGroupSummaryItem `json:"items"`
+
+	// ReadOnly When true, return cached summaries only without enqueueing background generation.
+	ReadOnly *bool `json:"read_only,omitempty"`
+}
+
+// ActivityGroupSummaryBatchResponse defines model for ActivityGroupSummaryBatchResponse.
+type ActivityGroupSummaryBatchResponse struct {
+	Pending   []string                             `json:"pending"`
+	Summaries map[string]ActivityGroupSummaryValue `json:"summaries"`
+}
+
+// ActivityGroupSummaryEntry Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces.
+type ActivityGroupSummaryEntry struct {
+	Action  *string                       `json:"action,omitempty"`
+	Actor   *string                       `json:"actor,omitempty"`
+	Id      string                        `json:"id"`
+	Kind    ActivityGroupSummaryEntryKind `json:"kind"`
+	Status  *string                       `json:"status,omitempty"`
+	Subject *string                       `json:"subject,omitempty"`
+	Target  *string                       `json:"target,omitempty"`
+}
+
+// ActivityGroupSummaryEntryKind defines model for ActivityGroupSummaryEntryKind.
+type ActivityGroupSummaryEntryKind string
+
+// ActivityGroupSummaryItem defines model for ActivityGroupSummaryItem.
+type ActivityGroupSummaryItem struct {
+	Entries        []ActivityGroupSummaryEntry `json:"entries"`
+	EntrySignature *string                     `json:"entry_signature,omitempty"`
+	SegmentKey     string                      `json:"segment_key"`
+}
+
+// ActivityGroupSummaryValue defines model for ActivityGroupSummaryValue.
+type ActivityGroupSummaryValue struct {
+	En    string  `json:"en"`
+	Model *string `json:"model,omitempty"`
+	Zh    string  `json:"zh"`
+}
+
 // Actor defines model for Actor.
 type Actor struct {
 	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -22227,6 +22449,22 @@ type CreateLivePanelShareResponse struct {
 	Share          LivePanelShare                  `json:"share"`
 }
 
+// CreateMeetingSummaryTemplateRequest defines model for CreateMeetingSummaryTemplateRequest.
+type CreateMeetingSummaryTemplateRequest struct {
+	AllowedVariables *[]string `json:"allowed_variables,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode        `json:"default_length_mode,omitempty"`
+	DescriptionEn      *string                          `json:"description_en,omitempty"`
+	DescriptionZhCn    *string                          `json:"description_zh_cn,omitempty"`
+	IsFavorite         *bool                            `json:"is_favorite,omitempty"`
+	NameEn             string                           `json:"name_en"`
+	NameZhCn           *string                          `json:"name_zh_cn,omitempty"`
+	PromptInstructions *string                          `json:"prompt_instructions,omitempty"`
+	Sections           *[]MeetingSummaryTemplateSection `json:"sections,omitempty"`
+	Slug               string                           `json:"slug"`
+}
+
 // CreateMobileRelayNodeRequest defines model for CreateMobileRelayNodeRequest.
 type CreateMobileRelayNodeRequest struct {
 	Label *string `json:"label,omitempty"`
@@ -22247,6 +22485,16 @@ type CreateOpsCanvasHandoffWireRequest struct {
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
 	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+}
+
+// CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
+type CreateOpsCanvasProjectZoneRequest struct {
+	Color          *string                      `json:"color,omitempty"`
+	MemberAgentIds *[]string                    `json:"memberAgentIds,omitempty"`
+	MemberRoomIds  *[]string                    `json:"memberRoomIds,omitempty"`
+	OperationId    *string                      `json:"operationId,omitempty"`
+	SharedWikiRefs *[]OpsCanvasZoneWikiRefInput `json:"sharedWikiRefs,omitempty"`
+	Title          string                       `json:"title"`
 }
 
 // CreateOpsCanvasQueueAfterRequest defines model for CreateOpsCanvasQueueAfterRequest.
@@ -23290,6 +23538,14 @@ type DeleteOpsCanvasHandoffWireResponse struct {
 	LastRunReceipt                  *OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt,omitempty"`
 	UntouchedRunningDownstreamCount int                                 `json:"untouchedRunningDownstreamCount"`
 	WireId                          string                              `json:"wireId"`
+}
+
+// DeleteOpsCanvasProjectZoneResponse defines model for DeleteOpsCanvasProjectZoneResponse.
+type DeleteOpsCanvasProjectZoneResponse struct {
+	Deleted            bool   `json:"deleted"`
+	RevokedMemberCount int    `json:"revokedMemberCount"`
+	RevokedSlotCount   int    `json:"revokedSlotCount"`
+	ZoneId             string `json:"zoneId"`
 }
 
 // DesktopHandoffAction defines model for DesktopHandoffAction.
@@ -31298,6 +31554,12 @@ type MarkPersonalMomentsSeenResponse struct {
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
 
+// MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
+type MeetingAutoFormatPreference struct {
+	Instructions string   `json:"instructions"`
+	Variables    []string `json:"variables"`
+}
+
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
 	// CanRegenerate True when summary_status is unavailable and the authenticated Human has an eligible recording and active Another Me that can regenerate the summary.
@@ -31319,6 +31581,27 @@ type MeetingFiles struct {
 	TranscriptVersionId  string  `json:"transcript_version_id"`
 }
 
+// MeetingLocalizedText defines model for MeetingLocalizedText.
+type MeetingLocalizedText struct {
+	En   string `json:"en"`
+	ZhCn string `json:"zh_cn"`
+}
+
+// MeetingMemo defines model for MeetingMemo.
+type MeetingMemo struct {
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId Id `json:"capture_session_id"`
+
+	// MemoMarkdown Owner-private Markdown memo for this meeting, isolated from shared exports by default.
+	MemoMarkdown string `json:"memo_markdown"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+
+	// Version Monotonic optimistic-locking version (0 when no memo has been saved yet).
+	Version int `json:"version"`
+}
+
 // MeetingNotesSegment A recording's quick notes. TeamHub may post this segment before the recording and transcript when recovering speech. Clients read the Capture's quick_notes. Only TeamHub creates it.
 type MeetingNotesSegment struct {
 	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -31329,14 +31612,218 @@ type MeetingNotesSegment struct {
 	Type    string `json:"type"`
 }
 
+// MeetingOriginalTranscriptSegment defines model for MeetingOriginalTranscriptSegment.
+type MeetingOriginalTranscriptSegment struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	Id            string  `json:"id"`
+	SpeakerId     *string `json:"speaker_id,omitempty"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          string  `json:"text"`
+}
+
+// MeetingSelfSpeakerProfile defines model for MeetingSelfSpeakerProfile.
+type MeetingSelfSpeakerProfile struct {
+	DefaultSpeakerId *string `json:"default_speaker_id,omitempty"`
+	DisplayName      *string `json:"display_name,omitempty"`
+	WikiContactId    *string `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingSeriesTemplateDefault defines model for MeetingSeriesTemplateDefault.
+type MeetingSeriesTemplateDefault struct {
+	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode MeetingSummaryLengthMode `json:"length_mode"`
+	TemplateId string                   `json:"template_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// MeetingShareFormat defines model for MeetingShareFormat.
+type MeetingShareFormat string
+
+// MeetingShareRequest defines model for MeetingShareRequest.
+type MeetingShareRequest struct {
+	Format *MeetingShareFormat `json:"format,omitempty"`
+
+	// IncludeMemo Must be explicitly true to include owner memo_markdown; defaults to false (zero memo leakage).
+	IncludeMemo *bool `json:"include_memo,omitempty"`
+
+	// SummaryMarkdown Optional AI summary Markdown when supplied directly; otherwise TeamHub loads the meeting summary.
+	SummaryMarkdown *string `json:"summary_markdown,omitempty"`
+
+	// TargetRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetRoomId *Id     `json:"target_room_id,omitempty"`
+	Title        *string `json:"title,omitempty"`
+}
+
+// MeetingShareResult defines model for MeetingShareResult.
+type MeetingShareResult struct {
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId Id `json:"capture_session_id"`
+
+	// ExportedJson Structured JSON export payload populated when format is json.
+	ExportedJson     *map[string]interface{} `json:"exported_json,omitempty"`
+	ExportedMarkdown string                  `json:"exported_markdown"`
+	Format           MeetingShareFormat      `json:"format"`
+
+	// MemoExcludedFromSummary True whenever a private memo or memo-fusion taint exists and default share omits memo-derived content (even when fallback output uses non-fused Quick Notes or transcript-only highlights).
+	MemoExcludedFromSummary *bool `json:"memo_excluded_from_summary,omitempty"`
+	MemoIncluded            bool  `json:"memo_included"`
+
+	// SharedMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SharedMessageId *Id    `json:"shared_message_id,omitempty"`
+	SummaryMarkdown string `json:"summary_markdown"`
+	Title           string `json:"title"`
+}
+
+// MeetingSpeakerBinding defines model for MeetingSpeakerBinding.
+type MeetingSpeakerBinding struct {
+	ContactDocumentId *string `json:"contact_document_id,omitempty"`
+	DisplayName       string  `json:"display_name"`
+	FallbackLabel     string  `json:"fallback_label"`
+	IsSelf            bool    `json:"is_self"`
+	SegmentCount      int     `json:"segment_count"`
+	SpeakerId         string  `json:"speaker_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt     *Timestamp `json:"updated_at,omitempty"`
+	WikiContactId *string    `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingSummaryLengthMode Output detail density for generated meeting summaries and quick notes.
+type MeetingSummaryLengthMode string
+
+// MeetingSummaryRegenerateOptionsRequest defines model for MeetingSummaryRegenerateOptionsRequest.
+type MeetingSummaryRegenerateOptionsRequest struct {
+	CalendarSeriesId *string `json:"calendar_series_id,omitempty"`
+	Force            *bool   `json:"force,omitempty"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	TemplateId *string                   `json:"template_id,omitempty"`
+}
+
 // MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
 type MeetingSummaryRegenerateResult struct {
-	CaptureId     string               `json:"capture_id"`
-	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
+	CaptureId string `json:"capture_id"`
+
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode    *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	MemoFused     *bool                     `json:"memo_fused,omitempty"`
+	SummaryStatus MeetingSummaryStatus      `json:"summary_status"`
+	TemplateId    *string                   `json:"template_id,omitempty"`
 }
 
 // MeetingSummaryStatus defines model for MeetingSummaryStatus.
 type MeetingSummaryStatus string
+
+// MeetingSummaryTemplate defines model for MeetingSummaryTemplate.
+type MeetingSummaryTemplate struct {
+	AllowedVariables []string `json:"allowed_variables"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt *Timestamp `json:"created_at,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  MeetingSummaryLengthMode        `json:"default_length_mode"`
+	Description        MeetingLocalizedText            `json:"description"`
+	Id                 string                          `json:"id"`
+	IsBuiltin          bool                            `json:"is_builtin"`
+	IsFavorite         bool                            `json:"is_favorite"`
+	Name               MeetingLocalizedText            `json:"name"`
+	PromptInstructions string                          `json:"prompt_instructions"`
+	Sections           []MeetingSummaryTemplateSection `json:"sections"`
+	Slug               string                          `json:"slug"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// MeetingSummaryTemplateListResponse defines model for MeetingSummaryTemplateListResponse.
+type MeetingSummaryTemplateListResponse struct {
+	AllowedTemplateVariables []string                       `json:"allowed_template_variables"`
+	Items                    []MeetingSummaryTemplate       `json:"items"`
+	SeriesDefaults           []MeetingSeriesTemplateDefault `json:"series_defaults"`
+}
+
+// MeetingSummaryTemplateSection defines model for MeetingSummaryTemplateSection.
+type MeetingSummaryTemplateSection struct {
+	Guidance    *string `json:"guidance,omitempty"`
+	HeadingEn   string  `json:"heading_en"`
+	HeadingZhCn *string `json:"heading_zh_cn,omitempty"`
+	Key         string  `json:"key"`
+}
+
+// MeetingTranscriptEditOperation defines model for MeetingTranscriptEditOperation.
+type MeetingTranscriptEditOperation string
+
+// MeetingTranscriptEditRequest defines model for MeetingTranscriptEditRequest.
+type MeetingTranscriptEditRequest struct {
+	ExpectedVersion int                            `json:"expected_version"`
+	FirstSpeakerId  *string                        `json:"first_speaker_id,omitempty"`
+	FirstText       *string                        `json:"first_text,omitempty"`
+	Operation       MeetingTranscriptEditOperation `json:"operation"`
+	SecondSpeakerId *string                        `json:"second_speaker_id,omitempty"`
+	SecondText      *string                        `json:"second_text,omitempty"`
+	SegmentId       *string                        `json:"segment_id,omitempty"`
+	SegmentIds      *[]string                      `json:"segment_ids,omitempty"`
+	SpeakerId       *string                        `json:"speaker_id,omitempty"`
+	SplitOffsetMs   *int64                         `json:"split_offset_ms,omitempty"`
+	Text            *string                        `json:"text,omitempty"`
+}
+
+// MeetingTranscriptSegment defines model for MeetingTranscriptSegment.
+type MeetingTranscriptSegment struct {
+	ContactDocumentId *string   `json:"contact_document_id,omitempty"`
+	Edited            bool      `json:"edited"`
+	EndOffsetMs       int64     `json:"end_offset_ms"`
+	Id                string    `json:"id"`
+	MergedFromIds     *[]string `json:"merged_from_ids,omitempty"`
+	SourceSegmentIds  []string  `json:"source_segment_ids"`
+	SpeakerId         *string   `json:"speaker_id,omitempty"`
+	SpeakerIsSelf     bool      `json:"speaker_is_self"`
+	SpeakerName       *string   `json:"speaker_name,omitempty"`
+	SplitFromId       *string   `json:"split_from_id,omitempty"`
+	StartOffsetMs     int64     `json:"start_offset_ms"`
+	Text              string    `json:"text"`
+	WikiContactId     *string   `json:"wiki_contact_id,omitempty"`
+}
+
+// MeetingTranscriptWorkspace defines model for MeetingTranscriptWorkspace.
+type MeetingTranscriptWorkspace struct {
+	BaseOffsetMs int64 `json:"base_offset_ms"`
+
+	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureSessionId   Id                                 `json:"capture_session_id"`
+	HasEdits           bool                               `json:"has_edits"`
+	OriginalMarkdown   string                             `json:"original_markdown"`
+	OriginalSegments   []MeetingOriginalTranscriptSegment `json:"original_segments"`
+	RenderedMarkdown   string                             `json:"rendered_markdown"`
+	RevisionVersion    int                                `json:"revision_version"`
+	Segments           []MeetingTranscriptSegment         `json:"segments"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile         `json:"self_speaker_profile,omitempty"`
+	Speakers           []MeetingSpeakerBinding            `json:"speakers"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// MeetingWorkspacePreferences defines model for MeetingWorkspacePreferences.
+type MeetingWorkspacePreferences struct {
+	AllowedTemplateVariables []string                    `json:"allowed_template_variables"`
+	AutoFormatPreference     MeetingAutoFormatPreference `json:"auto_format_preference"`
+	AutoSummarizeMeetings    bool                        `json:"auto_summarize_meetings"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  MeetingSummaryLengthMode   `json:"default_length_mode"`
+	DefaultTemplateId  string                     `json:"default_template_id"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
 
 // MemberAddedNotice The Message author added this Human or Agent to the Room.
 type MemberAddedNotice struct {
@@ -32498,6 +32985,110 @@ type OpsCanvasLayoutUpdateRequest struct {
 	Viewport *OpsCanvasViewport `json:"viewport,omitempty"`
 }
 
+// OpsCanvasMobileOutlineApprovalItem defines model for OpsCanvasMobileOutlineApprovalItem.
+type OpsCanvasMobileOutlineApprovalItem struct {
+	AgentId    *string `json:"agentId,omitempty"`
+	ApprovalId *string `json:"approvalId,omitempty"`
+
+	// Kind Category of red-light Needs-You item prioritized at the top of the mobile outline.
+	Kind        OpsCanvasMobileOutlineApprovalKind `json:"kind"`
+	NodeId      string                             `json:"nodeId"`
+	OperationId *string                            `json:"operationId,omitempty"`
+	RoomId      *string                            `json:"roomId,omitempty"`
+	Summary     string                             `json:"summary"`
+	TaskId      *string                            `json:"taskId,omitempty"`
+	Title       string                             `json:"title"`
+	UpdatedAt   time.Time                          `json:"updatedAt"`
+	WireId      *string                            `json:"wireId,omitempty"`
+	ZoneId      *string                            `json:"zoneId,omitempty"`
+}
+
+// OpsCanvasMobileOutlineApprovalKind Category of red-light Needs-You item prioritized at the top of the mobile outline.
+type OpsCanvasMobileOutlineApprovalKind string
+
+// OpsCanvasMobileOutlineCounts defines model for OpsCanvasMobileOutlineCounts.
+type OpsCanvasMobileOutlineCounts struct {
+	ActiveItemCount int  `json:"activeItemCount"`
+	NeedsYouCount   int  `json:"needsYouCount"`
+	PausedZoneCount int  `json:"pausedZoneCount"`
+	Truncated       bool `json:"truncated"`
+	ZoneCount       int  `json:"zoneCount"`
+}
+
+// OpsCanvasMobileOutlineItem defines model for OpsCanvasMobileOutlineItem.
+type OpsCanvasMobileOutlineItem struct {
+	AgentId *string `json:"agentId,omitempty"`
+
+	// Kind Topology node category represented on the Agent Operations Canvas.
+	Kind   OpsCanvasNodeKind `json:"kind"`
+	NodeId string            `json:"nodeId"`
+	RoomId *string           `json:"roomId,omitempty"`
+
+	// Status Real observable lifecycle status of a topology node.
+	Status    OpsCanvasNodeStatus `json:"status"`
+	Summary   string              `json:"summary"`
+	TaskId    *string             `json:"taskId,omitempty"`
+	Title     string              `json:"title"`
+	UpdatedAt time.Time           `json:"updatedAt"`
+}
+
+// OpsCanvasMobileOutlineResponse defines model for OpsCanvasMobileOutlineResponse.
+type OpsCanvasMobileOutlineResponse struct {
+	ActiveItems       []OpsCanvasMobileOutlineItem         `json:"activeItems"`
+	Counts            OpsCanvasMobileOutlineCounts         `json:"counts"`
+	GeneratedAt       time.Time                            `json:"generatedAt"`
+	NeedsYouApprovals []OpsCanvasMobileOutlineApprovalItem `json:"needsYouApprovals"`
+	Revision          string                               `json:"revision"`
+	SectionOrder      []OpsCanvasMobileOutlineSectionKey   `json:"sectionOrder"`
+	Zones             []OpsCanvasMobileOutlineZoneGroup    `json:"zones"`
+}
+
+// OpsCanvasMobileOutlineSectionKey Fixed priority section order for mobile outline rendering.
+type OpsCanvasMobileOutlineSectionKey string
+
+// OpsCanvasMobileOutlineZoneGroup defines model for OpsCanvasMobileOutlineZoneGroup.
+type OpsCanvasMobileOutlineZoneGroup struct {
+	ActiveMemberCount  int                          `json:"activeMemberCount"`
+	Color              *string                      `json:"color,omitempty"`
+	Items              []OpsCanvasMobileOutlineItem `json:"items"`
+	MemberAgentCount   int                          `json:"memberAgentCount"`
+	MemberRoomCount    int                          `json:"memberRoomCount"`
+	Paused             bool                         `json:"paused"`
+	RedLightCount      int                          `json:"redLightCount"`
+	SharedWikiRefCount int                          `json:"sharedWikiRefCount"`
+	Title              string                       `json:"title"`
+	ZoneId             string                       `json:"zoneId"`
+}
+
+// OpsCanvasMountedContextResponse defines model for OpsCanvasMountedContextResponse.
+type OpsCanvasMountedContextResponse struct {
+	ActiveZoneIds        []string                      `json:"activeZoneIds"`
+	MountedSlots         []OpsCanvasMountedContextSlot `json:"mountedSlots"`
+	RenderedByteCount    int                           `json:"renderedByteCount"`
+	RenderedContextBlock string                        `json:"renderedContextBlock"`
+	TargetId             string                        `json:"targetId"`
+
+	// TargetKind Entity kind eligible for dynamic membership in a Project Context Zone.
+	TargetKind OpsCanvasZoneMemberKind `json:"targetKind"`
+}
+
+// OpsCanvasMountedContextSlot defines model for OpsCanvasMountedContextSlot.
+type OpsCanvasMountedContextSlot struct {
+	DocumentId *string `json:"documentId,omitempty"`
+	Excerpt    *string `json:"excerpt,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind            OpsCanvasZoneWikiRefKind `json:"kind"`
+	ProvenanceLabel string                   `json:"provenanceLabel"`
+	ReadOnly        bool                     `json:"readOnly"`
+	RefId           string                   `json:"refId"`
+	SlotId          string                   `json:"slotId"`
+	Title           string                   `json:"title"`
+	WikiPageKey     *string                  `json:"wikiPageKey,omitempty"`
+	ZoneId          string                   `json:"zoneId"`
+	ZoneTitle       string                   `json:"zoneTitle"`
+}
+
 // OpsCanvasNode defines model for OpsCanvasNode.
 type OpsCanvasNode struct {
 	AgentId      *string  `json:"agentId,omitempty"`
@@ -32544,6 +33135,65 @@ type OpsCanvasNodeStatus string
 // OpsCanvasNullableHandoffRunReceipt defines model for OpsCanvasNullableHandoffRunReceipt.
 type OpsCanvasNullableHandoffRunReceipt = *OpsCanvasHandoffRunReceipt
 
+// OpsCanvasProjectZone defines model for OpsCanvasProjectZone.
+type OpsCanvasProjectZone struct {
+	ArchivedAt       *time.Time             `json:"archivedAt,omitempty"`
+	Color            *string                `json:"color,omitempty"`
+	CreatedAt        time.Time              `json:"createdAt"`
+	MemberAgentIds   []string               `json:"memberAgentIds"`
+	MemberRoomIds    []string               `json:"memberRoomIds"`
+	MountedSlotCount int                    `json:"mountedSlotCount"`
+	OperationId      *string                `json:"operationId,omitempty"`
+	Paused           bool                   `json:"paused"`
+	PausedAt         *time.Time             `json:"pausedAt,omitempty"`
+	SharedWikiRefs   []OpsCanvasZoneWikiRef `json:"sharedWikiRefs"`
+	Title            string                 `json:"title"`
+	UpdatedAt        time.Time              `json:"updatedAt"`
+	ZoneId           string                 `json:"zoneId"`
+}
+
+// OpsCanvasProjectZoneArchiveResponse defines model for OpsCanvasProjectZoneArchiveResponse.
+type OpsCanvasProjectZoneArchiveResponse struct {
+	Archived            bool                 `json:"archived"`
+	PreservedAgentCount int                  `json:"preservedAgentCount"`
+	PreservedRoomCount  int                  `json:"preservedRoomCount"`
+	RevokedMemberCount  int                  `json:"revokedMemberCount"`
+	RevokedSlotCount    int                  `json:"revokedSlotCount"`
+	Zone                OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneListResponse defines model for OpsCanvasProjectZoneListResponse.
+type OpsCanvasProjectZoneListResponse struct {
+	Zones []OpsCanvasProjectZone `json:"zones"`
+}
+
+// OpsCanvasProjectZoneMutationResponse defines model for OpsCanvasProjectZoneMutationResponse.
+type OpsCanvasProjectZoneMutationResponse struct {
+	IdempotentReplay bool                 `json:"idempotentReplay"`
+	Zone             OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZonePauseResponse defines model for OpsCanvasProjectZonePauseResponse.
+type OpsCanvasProjectZonePauseResponse struct {
+	CancelledPendingHandoffCount int                  `json:"cancelledPendingHandoffCount"`
+	PausedHandoffWireCount       int                  `json:"pausedHandoffWireCount"`
+	PausedRoutineCount           int                  `json:"pausedRoutineCount"`
+	UntouchedRunningCount        int                  `json:"untouchedRunningCount"`
+	Zone                         OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneResponse defines model for OpsCanvasProjectZoneResponse.
+type OpsCanvasProjectZoneResponse struct {
+	Zone OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasProjectZoneResumeResponse defines model for OpsCanvasProjectZoneResumeResponse.
+type OpsCanvasProjectZoneResumeResponse struct {
+	ResumedHandoffWireCount int                  `json:"resumedHandoffWireCount"`
+	ResumedRoutineCount     int                  `json:"resumedRoutineCount"`
+	Zone                    OpsCanvasProjectZone `json:"zone"`
+}
+
 // OpsCanvasQueueAfterCancelResponse defines model for OpsCanvasQueueAfterCancelResponse.
 type OpsCanvasQueueAfterCancelResponse struct {
 	CancelledAt time.Time          `json:"cancelledAt"`
@@ -32589,6 +33239,7 @@ type OpsCanvasSnapshotResponse struct {
 	Nodes        []OpsCanvasNode         `json:"nodes"`
 	QueueRules   []OpsCanvasQueueRule    `json:"queueRules"`
 	Revision     string                  `json:"revision"`
+	Zones        *[]OpsCanvasProjectZone `json:"zones,omitempty"`
 }
 
 // OpsCanvasTrigger defines model for OpsCanvasTrigger.
@@ -32610,6 +33261,49 @@ type OpsCanvasViewport struct {
 	Y    float64 `json:"y"`
 	Zoom float64 `json:"zoom"`
 }
+
+// OpsCanvasZoneMemberKind Entity kind eligible for dynamic membership in a Project Context Zone.
+type OpsCanvasZoneMemberKind string
+
+// OpsCanvasZoneMemberMutationRequest defines model for OpsCanvasZoneMemberMutationRequest.
+type OpsCanvasZoneMemberMutationRequest struct {
+	Id string `json:"id"`
+
+	// Kind Entity kind eligible for dynamic membership in a Project Context Zone.
+	Kind OpsCanvasZoneMemberKind `json:"kind"`
+}
+
+// OpsCanvasZoneMemberMutationResponse defines model for OpsCanvasZoneMemberMutationResponse.
+type OpsCanvasZoneMemberMutationResponse struct {
+	Changed         bool                 `json:"changed"`
+	MountedRefCount int                  `json:"mountedRefCount"`
+	RevokedRefCount int                  `json:"revokedRefCount"`
+	Zone            OpsCanvasProjectZone `json:"zone"`
+}
+
+// OpsCanvasZoneWikiRef defines model for OpsCanvasZoneWikiRef.
+type OpsCanvasZoneWikiRef struct {
+	DocumentId *string `json:"documentId,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind        OpsCanvasZoneWikiRefKind `json:"kind"`
+	ReadOnly    bool                     `json:"readOnly"`
+	RefId       string                   `json:"refId"`
+	Title       string                   `json:"title"`
+	WikiPageKey *string                  `json:"wikiPageKey,omitempty"`
+}
+
+// OpsCanvasZoneWikiRefInput defines model for OpsCanvasZoneWikiRefInput.
+type OpsCanvasZoneWikiRefInput struct {
+	DocumentId *string `json:"documentId,omitempty"`
+
+	// Kind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+	Kind        OpsCanvasZoneWikiRefKind `json:"kind"`
+	WikiPageKey *string                  `json:"wikiPageKey,omitempty"`
+}
+
+// OpsCanvasZoneWikiRefKind Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+type OpsCanvasZoneWikiRefKind string
 
 // PageMeta defines model for PageMeta.
 type PageMeta struct {
@@ -34154,6 +34848,13 @@ type PublishTeamBotRequest struct {
 	Slug                   string                 `json:"slug"`
 	SourceAgentActorId     *string                `json:"source_agent_actor_id,omitempty"`
 	VisibilityScope        TeamBotVisibilityScope `json:"visibility_scope"`
+}
+
+// PutMeetingSeriesTemplateDefaultRequest defines model for PutMeetingSeriesTemplateDefaultRequest.
+type PutMeetingSeriesTemplateDefaultRequest struct {
+	// LengthMode Output detail density for generated meeting summaries and quick notes.
+	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+	TemplateId string                    `json:"template_id"`
 }
 
 // PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
@@ -36216,6 +36917,11 @@ type SetExternalConnectionDefaultWritePolicyRequest struct {
 
 	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
 	DefaultWritePolicy ExternalConnectionWritePolicy `json:"default_write_policy"`
+}
+
+// SetMeetingSummaryTemplateFavoriteRequest defines model for SetMeetingSummaryTemplateFavoriteRequest.
+type SetMeetingSummaryTemplateFavoriteRequest struct {
+	IsFavorite bool `json:"is_favorite"`
 }
 
 // SetWebSearchDefaultRequest defines model for SetWebSearchDefaultRequest.
@@ -38544,6 +39250,42 @@ type UpdateLocalHealthPolicyResponse struct {
 	Policy LocalHealthPolicy `json:"policy"`
 }
 
+// UpdateMeetingMemoRequest defines model for UpdateMeetingMemoRequest.
+type UpdateMeetingMemoRequest struct {
+	// ExpectedUpdatedAt Optional RFC 3339 timestamp secondary CAS check.
+	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
+
+	// ExpectedVersion Expected current version for optimistic locking; mismatches return HTTP 409.
+	ExpectedVersion int    `json:"expected_version"`
+	MemoMarkdown    string `json:"memo_markdown"`
+}
+
+// UpdateMeetingSummaryTemplateRequest defines model for UpdateMeetingSummaryTemplateRequest.
+type UpdateMeetingSummaryTemplateRequest struct {
+	AllowedVariables *[]string `json:"allowed_variables,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode        `json:"default_length_mode,omitempty"`
+	DescriptionEn      *string                          `json:"description_en,omitempty"`
+	DescriptionZhCn    *string                          `json:"description_zh_cn,omitempty"`
+	IsFavorite         *bool                            `json:"is_favorite,omitempty"`
+	NameEn             *string                          `json:"name_en,omitempty"`
+	NameZhCn           *string                          `json:"name_zh_cn,omitempty"`
+	PromptInstructions *string                          `json:"prompt_instructions,omitempty"`
+	Sections           *[]MeetingSummaryTemplateSection `json:"sections,omitempty"`
+}
+
+// UpdateMeetingWorkspacePreferencesRequest defines model for UpdateMeetingWorkspacePreferencesRequest.
+type UpdateMeetingWorkspacePreferencesRequest struct {
+	AutoFormatPreference  *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
+	AutoSummarizeMeetings *bool                        `json:"auto_summarize_meetings,omitempty"`
+
+	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	DefaultLengthMode  *MeetingSummaryLengthMode  `json:"default_length_mode,omitempty"`
+	DefaultTemplateId  *string                    `json:"default_template_id,omitempty"`
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+}
+
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
@@ -38568,6 +39310,15 @@ type UpdateOpsCanvasHandoffWireRequest struct {
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
 	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+}
+
+// UpdateOpsCanvasProjectZoneRequest defines model for UpdateOpsCanvasProjectZoneRequest.
+type UpdateOpsCanvasProjectZoneRequest struct {
+	Color          *string                      `json:"color,omitempty"`
+	MemberAgentIds *[]string                    `json:"memberAgentIds,omitempty"`
+	MemberRoomIds  *[]string                    `json:"memberRoomIds,omitempty"`
+	SharedWikiRefs *[]OpsCanvasZoneWikiRefInput `json:"sharedWikiRefs,omitempty"`
+	Title          *string                      `json:"title,omitempty"`
 }
 
 // UpdatePersonalGoalRequest defines model for UpdatePersonalGoalRequest.
@@ -38733,6 +39484,24 @@ type UpsertEnterpriseInferenceQuotaRequest struct {
 	MonthlyTokenLimit     *int64                        `json:"monthly_token_limit,omitempty"`
 	ScopeId               string                        `json:"scope_id"`
 	ScopeType             EnterpriseInferenceQuotaScope `json:"scope_type"`
+}
+
+// UpsertMeetingSpeakerRequest defines model for UpsertMeetingSpeakerRequest.
+type UpsertMeetingSpeakerRequest struct {
+	// ContactDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContactDocumentId *Id    `json:"contact_document_id,omitempty"`
+	DisplayName       string `json:"display_name"`
+	IsSelf            *bool  `json:"is_self,omitempty"`
+
+	// SaveAsSelfProfile When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
+	SaveAsSelfProfile *bool   `json:"save_as_self_profile,omitempty"`
+	WikiContactId     *string `json:"wiki_contact_id,omitempty"`
+}
+
+// UpsertMeetingSpeakerResponse defines model for UpsertMeetingSpeakerResponse.
+type UpsertMeetingSpeakerResponse struct {
+	SelfSpeakerProfile *MeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+	Speaker            MeetingSpeakerBinding      `json:"speaker"`
 }
 
 // UpsertTeamBotPrivateConnectorRequest defines model for UpsertTeamBotPrivateConnectorRequest.
@@ -41919,8 +42688,25 @@ type SearchTenantMessagesParams struct {
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
+// GetOpsCanvasMountedContextParams defines parameters for GetOpsCanvasMountedContext.
+type GetOpsCanvasMountedContextParams struct {
+	Kind OpsCanvasZoneMemberKind `form:"kind" json:"kind"`
+	Id   Id                      `form:"id" json:"id"`
+}
+
 // CreateOpsCanvasHandoffWireParams defines parameters for CreateOpsCanvasHandoffWire.
 type CreateOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// ListOpsCanvasZonesParams defines parameters for ListOpsCanvasZones.
+type ListOpsCanvasZonesParams struct {
+	IncludeArchived *bool `form:"includeArchived,omitempty" json:"includeArchived,omitempty"`
+}
+
+// CreateOpsCanvasZoneParams defines parameters for CreateOpsCanvasZone.
+type CreateOpsCanvasZoneParams struct {
 	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
 	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
 }
@@ -42583,6 +43369,9 @@ type UpdateMobileRelayNodeJSONRequestBody = UpdateMobileRelayNodeRequest
 // UpdateRoomJSONRequestBody defines body for UpdateRoom for application/json ContentType.
 type UpdateRoomJSONRequestBody = RoomUpdateRequest
 
+// BatchActivityGroupSummariesJSONRequestBody defines body for BatchActivityGroupSummaries for application/json ContentType.
+type BatchActivityGroupSummariesJSONRequestBody = ActivityGroupSummaryBatchRequest
+
 // UpdateRoomArchiveJSONRequestBody defines body for UpdateRoomArchive for application/json ContentType.
 type UpdateRoomArchiveJSONRequestBody = RoomArchiveUpdateRequest
 
@@ -43081,6 +43870,36 @@ type MoveLibraryDocumentsJSONRequestBody = LibraryDocumentMoveRequest
 // TrashLibraryDocumentsJSONRequestBody defines body for TrashLibraryDocuments for application/json ContentType.
 type TrashLibraryDocumentsJSONRequestBody = LibraryDocumentSelection
 
+// UpdateMeetingWorkspacePreferencesJSONRequestBody defines body for UpdateMeetingWorkspacePreferences for application/json ContentType.
+type UpdateMeetingWorkspacePreferencesJSONRequestBody = UpdateMeetingWorkspacePreferencesRequest
+
+// PutMeetingSeriesTemplateDefaultJSONRequestBody defines body for PutMeetingSeriesTemplateDefault for application/json ContentType.
+type PutMeetingSeriesTemplateDefaultJSONRequestBody = PutMeetingSeriesTemplateDefaultRequest
+
+// CreateMeetingSummaryTemplateJSONRequestBody defines body for CreateMeetingSummaryTemplate for application/json ContentType.
+type CreateMeetingSummaryTemplateJSONRequestBody = CreateMeetingSummaryTemplateRequest
+
+// UpdateMeetingSummaryTemplateJSONRequestBody defines body for UpdateMeetingSummaryTemplate for application/json ContentType.
+type UpdateMeetingSummaryTemplateJSONRequestBody = UpdateMeetingSummaryTemplateRequest
+
+// SetMeetingSummaryTemplateFavoriteJSONRequestBody defines body for SetMeetingSummaryTemplateFavorite for application/json ContentType.
+type SetMeetingSummaryTemplateFavoriteJSONRequestBody = SetMeetingSummaryTemplateFavoriteRequest
+
+// PutMeetingMemoJSONRequestBody defines body for PutMeetingMemo for application/json ContentType.
+type PutMeetingMemoJSONRequestBody = UpdateMeetingMemoRequest
+
+// ShareMeetingSummaryJSONRequestBody defines body for ShareMeetingSummary for application/json ContentType.
+type ShareMeetingSummaryJSONRequestBody = MeetingShareRequest
+
+// UpsertMeetingSpeakerJSONRequestBody defines body for UpsertMeetingSpeaker for application/json ContentType.
+type UpsertMeetingSpeakerJSONRequestBody = UpsertMeetingSpeakerRequest
+
+// RegenerateMeetingSummaryJSONRequestBody defines body for RegenerateMeetingSummary for application/json ContentType.
+type RegenerateMeetingSummaryJSONRequestBody = MeetingSummaryRegenerateOptionsRequest
+
+// ApplyMeetingTranscriptEditJSONRequestBody defines body for ApplyMeetingTranscriptEdit for application/json ContentType.
+type ApplyMeetingTranscriptEditJSONRequestBody = MeetingTranscriptEditRequest
+
 // PutTodayPocketNoteJSONRequestBody defines body for PutTodayPocketNote for application/json ContentType.
 type PutTodayPocketNoteJSONRequestBody = PocketNoteUpdateRequest
 
@@ -43125,6 +43944,15 @@ type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
 
 // CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
 type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
+// CreateOpsCanvasZoneJSONRequestBody defines body for CreateOpsCanvasZone for application/json ContentType.
+type CreateOpsCanvasZoneJSONRequestBody = CreateOpsCanvasProjectZoneRequest
+
+// UpdateOpsCanvasZoneJSONRequestBody defines body for UpdateOpsCanvasZone for application/json ContentType.
+type UpdateOpsCanvasZoneJSONRequestBody = UpdateOpsCanvasProjectZoneRequest
+
+// AddOpsCanvasZoneMemberJSONRequestBody defines body for AddOpsCanvasZoneMember for application/json ContentType.
+type AddOpsCanvasZoneMemberJSONRequestBody = OpsCanvasZoneMemberMutationRequest
 
 // CreatePersonalProfileGenerationJSONRequestBody defines body for CreatePersonalProfileGeneration for application/json ContentType.
 type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationCreateRequest

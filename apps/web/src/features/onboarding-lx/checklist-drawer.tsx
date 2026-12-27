@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { shellDeclutterMessages as sm } from "@/i18n/shell-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
@@ -224,8 +225,8 @@ export function OnboardingLxChecklistDrawer() {
     {
       id: "first_chat",
       icon: Message01Icon,
-      title: t(m.milestoneFirstChatTitle),
-      desc: t(m.milestoneFirstChatDesc),
+      title: t(sm.milestoneFirstChatTitle),
+      desc: t(sm.milestoneFirstChatDesc),
       actionLabel: t(m.milestoneActionGo),
       onAction: () => {
         onboarding.setChecklistOpen(false);
@@ -282,8 +283,8 @@ export function OnboardingLxChecklistDrawer() {
     {
       id: "expert_preview",
       icon: LayoutGridIcon,
-      title: t(m.milestoneExpertTitle),
-      desc: t(m.milestoneExpertDesc),
+      title: t(sm.milestoneEngineeringTitle),
+      desc: t(sm.milestoneEngineeringDesc),
       actionLabel: t(m.milestoneActionGo),
       onAction: () => {
         onboarding.setChecklistOpen(false);
@@ -443,7 +444,7 @@ export function OnboardingLxChecklistDrawer() {
             type="button"
           >
             <Icon icon={ViewOffIcon} size={13} />
-            <span>{t(m.checklistHidePill)}</span>
+            <span>{t(sm.checklistHide)}</span>
           </button>
         </div>
       </aside>
