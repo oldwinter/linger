@@ -195,16 +195,19 @@ func (p Policy) CheckAPIRoute(method, rawPath string, readOnlySweep bool) (strin
 		return "", "", err
 	}
 	sub := parts[3:]
-	cleaned := "/repos/" + url.PathEscape(strings.Split(repo, "/")[0]) + "/" + url.PathEscape(strings.Split(repo, "/")[1])
+	owner, repoName, _ := strings.Cut(repo, "/")
+	cleaned := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repoName)
 	for _, segment := range sub {
 		cleaned += "/" + url.PathEscape(segment)
 	}
-	if isHardDeniedAPISubpath(sub) {
-		return "", "", &PolicyError{Code: "api_route_denied", Message: "sensitive repository administrative endpoint is forbidden"}
-	}
-	// Phase-1 hard invariant: PR merge is unconditionally denied.
-	if len(sub) == 3 && sub[0] == "pulls" && sub[2] == "merge" {
-		return "", "", &PolicyError{Code: "pr_merge_denied", Message: "merging pull requests is forbidden in scoped git gateway Phase-1"}
+	for _, variant := range expandSubpathVariants(sub) {
+		if isHardDeniedAPISubpath(variant) {
+			return "", "", &PolicyError{Code: "api_route_denied", Message: "sensitive repository administrative endpoint is forbidden"}
+		}
+		// Phase-1 hard invariant: PR merge is unconditionally denied.
+		if len(variant) >= 3 && strings.EqualFold(variant[0], "pulls") && strings.EqualFold(variant[2], "merge") {
+			return "", "", &PolicyError{Code: "pr_merge_denied", Message: "merging pull requests is forbidden in scoped git gateway Phase-1"}
+		}
 	}
 
 	switch method {
@@ -233,16 +236,22 @@ func isHardDeniedAPISubpath(sub []string) bool {
 	if len(sub) == 0 {
 		return false
 	}
-	switch sub[0] {
-	case "secrets", "variables", "hooks", "keys", "environments", "collaborators", "invitations", "transfer", "settings", "releases", "merges", "git", "deployments", "pages", "vulnerability-alerts", "automated-security-fixes", "rulesets":
+	switch strings.ToLower(sub[0]) {
+	case "secrets", "variables", "hooks", "keys", "environments", "collaborators", "invitations", "transfer", "settings", "releases", "merges", "git", "deployments", "pages", "vulnerability-alerts", "automated-security-fixes", "rulesets", "rules", "dependabot", "codespaces", "security-advisories", "secret-scanning", "code-scanning", "interaction-limits", "private-vulnerability-reporting", "properties", "attestations", "autolinks", "import", "teams", "dispatches":
 		return true
 	case "actions":
-		if len(sub) >= 2 && (sub[1] == "secrets" || sub[1] == "variables" || sub[1] == "permissions" || sub[1] == "oidc") {
-			return true
+		if len(sub) >= 2 {
+			switch strings.ToLower(sub[1]) {
+			case "secrets", "variables", "permissions", "oidc", "runners", "organization-secrets", "organization-variables", "cache":
+				return true
+			}
 		}
 	case "branches":
-		if len(sub) >= 3 && sub[2] == "protection" {
-			return true
+		for _, seg := range sub[2:] {
+			switch strings.ToLower(seg) {
+			case "protection", "rename", "rules", "rulesets", "settings", "secrets", "variables", "hooks", "keys", "permissions", "collaborators", "restrictions", "enforce_admins", "required_status_checks", "required_pull_request_reviews", "required_signatures", "merge", "merges":
+				return true
+			}
 		}
 	}
 	return false
@@ -277,6 +286,9 @@ func isAllowedReadSubpath(sub []string) bool {
 			return true
 		}
 	case "commits":
+		if len(sub) >= 2 && segmentDecodesToSlash(sub[1]) {
+			return false
+		}
 		if len(sub) <= 2 {
 			return true
 		}
@@ -293,9 +305,14 @@ func isAllowedReadSubpath(sub []string) bool {
 			return true
 		}
 	case "branches":
-		return len(sub) <= 2
+		if len(sub) == 1 {
+			return true
+		}
+		if len(sub) == 2 {
+			return !segmentHasMultiEncodedSlash(sub[1]) && isValidGitRefName("refs/heads/"+sub[1])
+		}
 	case "compare":
-		return len(sub) == 2
+		return len(sub) == 2 && !segmentHasMultiEncodedSlash(sub[1])
 	case "contents":
 		return len(sub) >= 1
 	}
@@ -524,4 +541,72 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func expandSubpathVariants(sub []string) [][]string {
+	const maxPathDecodePasses = 4
+	if len(sub) == 0 {
+		return nil
+	}
+	cur := slices.Clone(sub)
+	variants := make([][]string, 0, maxPathDecodePasses+2)
+	variants = append(variants, cur)
+	if expanded := splitSegmentsOnSlash(cur); !slices.Equal(expanded, cur) {
+		variants = append(variants, expanded)
+	}
+	for pass := 0; pass < maxPathDecodePasses; pass++ {
+		next := make([]string, len(cur))
+		changed := false
+		for i, seg := range cur {
+			decoded, segChanged := unescapeValidPercentTokens(seg)
+			next[i] = decoded
+			if segChanged {
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+		cur = next
+		variants = append(variants, splitSegmentsOnSlash(cur))
+	}
+	return variants
+}
+
+func splitSegmentsOnSlash(segments []string) []string {
+	out := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		for _, piece := range strings.Split(seg, "/") {
+			if piece != "" {
+				out = append(out, piece)
+			}
+		}
+	}
+	return out
+}
+
+func segmentDecodesToSlash(seg string) bool {
+	if strings.Contains(seg, "/") {
+		return true
+	}
+	return segmentHasMultiEncodedSlash(seg)
+}
+
+func segmentHasMultiEncodedSlash(seg string) bool {
+	const maxPathDecodePasses = 4
+	cur := seg
+	for pass := 0; pass < maxPathDecodePasses; pass++ {
+		next, changed := unescapeValidPercentTokens(cur)
+		if !changed {
+			return false
+		}
+		if strings.Contains(next, "/") && !strings.Contains(cur, "/") {
+			return true
+		}
+		if strings.Count(next, "/") > strings.Count(cur, "/") {
+			return true
+		}
+		cur = next
+	}
+	return false
 }
