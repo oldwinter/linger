@@ -1855,4 +1855,255 @@ class OnDeviceUiProjectionsTest {
             )
         }
     }
+
+    @Test
+    fun `projectLiveHudExpert and projectHardwareHealth guard non-finite metrics and saturate token sums`() {
+        val badValues = listOf(
+            Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+            Double.NaN,
+            -12.5,
+        )
+        val pack = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        for (bad in badValues) {
+            // 1. HardwareHealthProjection degrades non-finite/negative UFS read speed to 0.0 and UNTESTED.
+            val hw = DeviceHardwareProfile(
+                totalRamBytes = gib(12),
+                availableRamBytes = gib(6),
+                ufsSequentialReadMbPerSec = bad,
+            )
+            val hwProj = OnDeviceUiProjections.projectHardwareHealth(hw, pack)
+            assertEquals("ufsReadMbPerSec=$bad must degrade to 0.0", 0.0, hwProj.ufsReadMbPerSec, 0.0)
+            assertTrue("ufsReadMbPerSec must always be finite", hwProj.ufsReadMbPerSec.isFinite())
+            assertEquals(OnDeviceUiProjections.UfsSpeedTier.UNTESTED, hwProj.ufsTier)
+
+            // 2. LiveHudExpertProjection degrades non-finite/negative liveHud metrics to "--" / null.
+            val liveState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                liveHud = LiveInferenceHudSample(
+                    phase = HudSamplePhase.DECODE,
+                    ttftMs = 150L,
+                    prefillTokPerSec = bad,
+                    decodeTokPerSec = bad,
+                    promptTokens = Int.MAX_VALUE,
+                    generatedTokens = 100,
+                    contextCapacityTokens = 32768,
+                    rssMb = 4096,
+                    kvCacheMb = 256,
+                    flashMoeCacheHitRate = bad,
+                    ioStallMs = bad,
+                    residentExpertsMb = 1200,
+                    specAcceptRate = bad,
+                ),
+            )
+            val hud = OnDeviceUiProjections.projectLiveHudExpert(liveState)
+            assertEquals("prefill=$bad must format as --", "--", hud.prefillTokSecLabel)
+            assertEquals("decode=$bad must format as --", "--", hud.decodeTokSecLabel)
+            assertNull("flashMoeCacheHitRate=$bad must degrade to null", hud.flashMoeHitRatePct)
+            assertNull("ioStallMs=$bad must degrade to null", hud.ioStallMs)
+            assertNull("specAcceptRate=$bad must degrade to null", hud.specAcceptRatePct)
+            assertEquals(
+                "Int.MAX_VALUE + 100 must saturate to Int.MAX_VALUE instead of wrapping negative",
+                Int.MAX_VALUE,
+                hud.contextUsedTokens,
+            )
+
+            // 3. Fallback assistant metrics with Infinity / NaN / negative also degrade safely.
+            val fallbackSession = LocalChatSession(
+                id = "s_bad",
+                title = "Bad Metrics",
+                createdAtMs = 1L,
+                updatedAtMs = 2L,
+                messages = listOf(
+                    LocalChatMessage(
+                        id = "a_bad",
+                        role = "assistant",
+                        content = "ok",
+                        metrics = LocalInferenceMetrics(
+                            ttftMs = 100L,
+                            prefillTokensPerSecond = bad,
+                            tokensPerSecond = bad,
+                            promptTokens = -50,
+                            generatedTokens = -20,
+                            flashMoeCacheHitRate = bad,
+                            ioStallMs = bad,
+                            specAcceptRate = bad,
+                        ),
+                    ),
+                ),
+            )
+            val fallbackState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                sessions = listOf(fallbackSession),
+                activeSessionId = fallbackSession.id,
+                liveHud = null,
+            )
+            val fbHud = OnDeviceUiProjections.projectLiveHudExpert(fallbackState)
+            assertEquals("--", fbHud.prefillTokSecLabel)
+            assertEquals("--", fbHud.decodeTokSecLabel)
+            assertEquals("Negative token counts must clamp to 0", 0, fbHud.contextUsedTokens)
+            assertNull(fbHud.flashMoeHitRatePct)
+            assertNull(fbHud.ioStallMs)
+            assertNull(fbHud.specAcceptRatePct)
+        }
+    }
+
+    @Test
+    fun `compareSemver implements SemVer 2_0_0 pre-release precedence and build metadata rules`() {
+        // Pre-release MUST be strictly less than matching release.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.1", "0.2.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0", "0.2.0-rc.1") > 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("v0.2.0-rc.1+build.9", "0.2.0") < 0)
+
+        // Build metadata (+...) MUST be ignored even if it contains hyphens.
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build.1", "0.2.0+build.2"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build-rc.1", "0.2.0"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0-rc.1+sha.aaa", "0.2.0-rc.1+sha.bbb"))
+
+        // SemVer 2.0.0 section 11 canonical precedence chain.
+        val chain = listOf(
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        )
+        for (i in 0 until chain.size - 1) {
+            assertTrue(
+                "Expected ${chain[i]} < ${chain[i + 1]}",
+                OnDeviceUiProjections.compareSemver(chain[i], chain[i + 1]) < 0,
+            )
+            assertTrue(
+                "Expected ${chain[i + 1]} > ${chain[i]}",
+                OnDeviceUiProjections.compareSemver(chain[i + 1], chain[i]) > 0,
+            )
+        }
+
+        // Numeric vs numeric and numeric vs alphanumeric pre-release identifiers.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.2", "0.2.0-rc.10") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-1", "0.2.0-alpha") < 0)
+
+        // projectInferPackGuidance MUST report UPGRADE_AVAILABLE when installed is 0.2.0-rc.1 and target is 0.2.0.
+        val hw = DeviceHardwareProfile(totalRamBytes = gib(12), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val rcPack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.2.0-rc.1",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, rcPack, targetEngineVersion = "0.2.0")
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, guidance.status)
+        assertTrue(guidance.needsUpgrade)
+
+        // Strict SemVer 2.0.0 rejects malformed versions: they MUST compare < 0 against "0.3.0" and NEVER yield UP_TO_DATE.
+        val malformedVersions = listOf(
+            "0.3.x",
+            "0.3.0-",
+            "0.3",
+            "0.03.0",
+            "0.3.0+",
+            "0.3.0.1",
+            "",
+            "bad",
+            "0.3.0-01",
+            "0.3.0-rc..1",
+            "0.3.0+build..1",
+            "0.3.0+a+b",
+            "vv0.3.0",
+            "vV0.3.0",
+        )
+        for (badVer in malformedVersions) {
+            assertNull("parseStrictSemver('$badVer') must return null", OnDeviceUiProjections.parseStrictSemver(badVer))
+            assertTrue(
+                "compareSemver('$badVer', '0.3.0') must be < 0",
+                OnDeviceUiProjections.compareSemver(badVer, "0.3.0") < 0,
+            )
+            assertTrue(
+                "compareSemver('0.3.0', '$badVer') must be > 0",
+                OnDeviceUiProjections.compareSemver("0.3.0", badVer) > 0,
+            )
+            val badPack = rcPack.copy(engineVersion = badVer)
+            val badGuidance = OnDeviceUiProjections.projectInferPackGuidance(hw, badPack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed installed version '$badVer' must never yield UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                badGuidance.status,
+            )
+            assertTrue(badGuidance.needsUpgrade)
+        }
+
+        // Valid SemVer 2.0.0 edge cases: zero pre-release, alphanumeric pre-release with leading zero, numeric build metadata with leading zero.
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0-0a"))
+        assertNotNull(OnDeviceUiProjections.parseStrictSemver("0.3.0+001"))
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0", "0.3.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0a", "0.3.0") < 0)
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.3.0+001", "0.3.0"))
+    }
+
+    @Test
+    fun `projectEngramOffload and projectInferPackGuidance agree on strict raw SemVer validation without double v-prefix stripping`() {
+        val hw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val basePack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.3.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+
+        // Valid single-or-no v-prefix versions yield ACTIVE_ABI_V3 and UP_TO_DATE consistently.
+        for (validVer in listOf("0.3.0", "v0.3.0", "V0.3.0")) {
+            val pack = basePack.copy(engineVersion = validVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Valid version '$validVer' must activate Engram ABI v3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3,
+                engram.status,
+            )
+            assertTrue(engram.isActive)
+            assertFalse(engram.needsUpgradeToV3)
+            assertEquals(
+                "Valid version '$validVer' must report UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE,
+                guidance.status,
+            )
+        }
+
+        // Double v-prefix, pre-release, and malformed versions MUST NEVER report ACTIVE_ABI_V3 or UP_TO_DATE.
+        for (badVer in listOf("vv0.3.0", "vV0.3.0", "Vv0.3.0", "0.3.0-rc.1", "0.3.x", "0.3", "")) {
+            val pack = basePack.copy(engineVersion = badVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must NOT report ACTIVE_ABI_V3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL,
+                engram.status,
+            )
+            assertFalse(engram.isActive)
+            assertTrue(engram.needsUpgradeToV3)
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must report UPGRADE_AVAILABLE consistently",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                guidance.status,
+            )
+            assertTrue(guidance.needsUpgrade)
+        }
+    }
 }

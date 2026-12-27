@@ -368,6 +368,34 @@ object OnDeviceUiProjections {
         ),
     )
 
+    private fun sanitizeNonNegativeFinite(value: Double): Double =
+        if (value.isFinite() && value >= 0.0) value else 0.0
+
+    data class ParsedSemver(
+        val major: String,
+        val minor: String,
+        val patch: String,
+        val preRelease: List<String>? = null,
+    )
+
+    private fun isAsciiDigits(value: String): Boolean =
+        value.isNotEmpty() && value.all { it in '0'..'9' }
+
+    private fun isStrictNumericIdentifier(value: String): Boolean =
+        isAsciiDigits(value) && (value.length == 1 || value[0] != '0')
+
+    private fun isValidSemverIdentifierChars(value: String): Boolean =
+        value.isNotEmpty() && value.all { ch ->
+            ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '-'
+        }
+
+    private fun compareUnsignedDecimalStrings(a: String, b: String): Int {
+        val normA = a.trimStart('0').ifEmpty { "0" }
+        val normB = b.trimStart('0').ifEmpty { "0" }
+        if (normA.length != normB.length) return normA.length.compareTo(normB.length)
+        return normA.compareTo(normB)
+    }
+
     /**
      * Normalizes a Hexagon HTP architecture token (`v73`/`v75`/`v79`/`v81`/`v85`),
      * strictly filtering blank values and `"none"` so UI never renders `"HTP none"`
@@ -514,7 +542,7 @@ object OnDeviceUiProjections {
         targetEngineVersion: String = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
     ): HexagonPackGuidanceProjection {
         val fallbackBackend = resolveHonestNonHtpBackend(hardware, engineFamily)
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val targetVer = stripSingleLeadingV(targetEngineVersion)
         val errorKind = mapNativePackErrorKind(hexagonPack.errorCode)
 
         if (!hardware.isQualcomm) {
@@ -557,7 +585,7 @@ object OnDeviceUiProjections {
 
         val detectedArch = resolveDetectedHtpArch(hardware)
         val htpActive = isHexagonHtpActive(hardware, hexagonPack, activeBackend)
-        val installedVer = hexagonPack.engineVersion.trim().removePrefix("v").removePrefix("V")
+        val installedVer = stripSingleLeadingV(hexagonPack.engineVersion)
         val status = when {
             hexagonPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
                 if (hexagonPack.errorCode == NativePackErrorCode.UNSUPPORTED_SOC) {
@@ -787,7 +815,8 @@ object OnDeviceUiProjections {
         inferPack: NativePackUiState?,
         targetEngineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
     ): EngramOffloadProjection {
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val rawTarget = targetEngineVersion.trim()
+        val targetVer = stripSingleLeadingV(rawTarget)
         if (!supportsNativeIq4NlEngramOffload(spec)) {
             return EngramOffloadProjection(
                 status = EngramOffloadUiStatus.NOT_APPLICABLE,
@@ -808,8 +837,9 @@ object OnDeviceUiProjections {
                 targetEngineVersion = targetVer,
             )
         }
-        val installedVer = inferPack.engineVersion.trim().removePrefix("v").removePrefix("V").ifBlank { "0.1.0" }
-        return if (compareSemver(installedVer, targetVer) >= 0) {
+        val rawInstalled = inferPack.engineVersion.trim()
+        val installedVer = stripSingleLeadingV(rawInstalled).ifBlank { "0.1.0" }
+        return if (isEngineVersionAtLeast(rawInstalled, rawTarget)) {
             EngramOffloadProjection(
                 status = EngramOffloadUiStatus.ACTIVE_ABI_V3,
                 isApplicable = true,
@@ -830,28 +860,131 @@ object OnDeviceUiProjections {
         }
     }
 
+    private fun stripSingleLeadingV(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.isNotEmpty() && (trimmed[0] == 'v' || trimmed[0] == 'V')) {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+    }
+
+    private fun isEngineVersionAtLeast(rawInstalled: String, rawTarget: String): Boolean {
+        val parsedInstalled = parseStrictSemver(rawInstalled) ?: return false
+        val parsedTarget = parseStrictSemver(rawTarget) ?: return false
+        return compareParsedSemver(parsedInstalled, parsedTarget) >= 0
+    }
+
     /**
-     * Compares dotted semantic versions (e.g. `"0.2.0"` vs `"0.3.0"`), stripping any leading `v`.
+     * Strictly parses a SemVer 2.0.0 version string with an optional single leading `v`/`V`:
+     * - Core MUST have exactly 3 dot-separated numeric parts (`major.minor.patch`) without leading zeros.
+     * - Optional `-prerelease` MUST contain >= 1 non-empty `[0-9A-Za-z-]+` dot-separated identifiers,
+     *   with no leading zeros on purely numeric identifiers.
+     * - Optional `+build` MUST contain >= 1 non-empty `[0-9A-Za-z-]+` dot-separated identifiers and is
+     *   ignored for precedence.
+     * Returns `null` for any malformed string.
+     */
+    fun parseStrictSemver(raw: String): ParsedSemver? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val body = if (trimmed[0] == 'v' || trimmed[0] == 'V') {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+        if (body.isEmpty()) return null
+
+        val plusIdx = body.indexOf('+')
+        val beforeBuild = if (plusIdx >= 0) {
+            val buildPart = body.substring(plusIdx + 1)
+            if (buildPart.isEmpty()) return null
+            val buildIds = buildPart.split('.')
+            if (buildIds.any { !isValidSemverIdentifierChars(it) }) return null
+            body.substring(0, plusIdx)
+        } else {
+            body
+        }
+
+        val dashIdx = beforeBuild.indexOf('-')
+        val corePart: String
+        val preIds: List<String>?
+        if (dashIdx >= 0) {
+            corePart = beforeBuild.substring(0, dashIdx)
+            val prePart = beforeBuild.substring(dashIdx + 1)
+            if (prePart.isEmpty()) return null
+            val ids = prePart.split('.')
+            for (id in ids) {
+                if (!isValidSemverIdentifierChars(id)) return null
+                if (isAsciiDigits(id) && !isStrictNumericIdentifier(id)) return null
+            }
+            preIds = ids
+        } else {
+            corePart = beforeBuild
+            preIds = null
+        }
+
+        val coreParts = corePart.split('.')
+        if (coreParts.size != 3) return null
+        for (part in coreParts) {
+            if (!isStrictNumericIdentifier(part)) return null
+        }
+        return ParsedSemver(
+            major = coreParts[0],
+            minor = coreParts[1],
+            patch = coreParts[2],
+            preRelease = preIds,
+        )
+    }
+
+    /**
+     * Compares SemVer 2.0.0 versions (e.g. `"0.1.0"`, `"0.2.0-rc.1"`, `"v0.2.0+build.1"`):
+     * - Parses strictly via [parseStrictSemver]; malformed versions sort strictly below any valid
+     *   version so malformed installed strings can never masquerade as `UP_TO_DATE`.
+     * - Compares `major.minor.patch` numerically.
+     * - When core versions match, a release without pre-release tag is strictly greater than a
+     *   pre-release (`0.2.0-rc.1 < 0.2.0`); two pre-release tags are compared dot-identifier by
+     *   dot-identifier (numeric numerically, alphanumeric lexically, numeric < alphanumeric, fewer
+     *   fields < more fields).
      */
     fun compareSemver(a: String, b: String): Int {
-        fun parse(raw: String): List<Int> =
-            raw.trim()
-                .removePrefix("v")
-                .removePrefix("V")
-                .substringBefore('-')
-                .substringBefore('+')
-                .split('.')
-                .map { it.toIntOrNull() ?: 0 }
+        val pa = parseStrictSemver(a)
+        val pb = parseStrictSemver(b)
+        if (pa == null && pb == null) return 0
+        if (pa == null) return -1
+        if (pb == null) return 1
+        return compareParsedSemver(pa, pb)
+    }
 
-        val pa = parse(a)
-        val pb = parse(b)
-        val len = maxOf(pa.size, pb.size)
-        for (i in 0 until len) {
-            val va = pa.getOrElse(i) { 0 }
-            val vb = pb.getOrElse(i) { 0 }
-            if (va != vb) return va.compareTo(vb)
+    private fun compareParsedSemver(pa: ParsedSemver, pb: ParsedSemver): Int {
+        val majorCmp = compareUnsignedDecimalStrings(pa.major, pb.major)
+        if (majorCmp != 0) return majorCmp
+        val minorCmp = compareUnsignedDecimalStrings(pa.minor, pb.minor)
+        if (minorCmp != 0) return minorCmp
+        val patchCmp = compareUnsignedDecimalStrings(pa.patch, pb.patch)
+        if (patchCmp != 0) return patchCmp
+
+        val preA = pa.preRelease
+        val preB = pb.preRelease
+        if (preA == null && preB == null) return 0
+        if (preA != null && preB == null) return -1
+        if (preA == null) return 1
+        if (preB == null) return -1
+        val commonLen = minOf(preA.size, preB.size)
+        for (i in 0 until commonLen) {
+            val idA = preA[i]
+            val idB = preB[i]
+            if (idA == idB) continue
+            val numA = isAsciiDigits(idA)
+            val numB = isAsciiDigits(idB)
+            val cmp = when {
+                numA && numB -> compareUnsignedDecimalStrings(idA, idB)
+                numA && !numB -> -1
+                !numA && numB -> 1
+                else -> idA.compareTo(idB)
+            }
+            if (cmp != 0) return cmp
         }
-        return 0
+        return preA.size.compareTo(preB.size)
     }
 
     fun projectInferPackGuidance(
@@ -861,8 +994,10 @@ object OnDeviceUiProjections {
     ): InferPackGuidanceProjection {
         val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
-        val installedVer = inferPack.engineVersion.trim().removePrefix("v").removePrefix("V")
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val rawInstalled = inferPack.engineVersion.trim()
+        val rawTarget = targetEngineVersion.trim()
+        val installedVer = stripSingleLeadingV(rawInstalled)
+        val targetVer = stripSingleLeadingV(rawTarget)
 
         val status = when {
             apiBelowMin || inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
@@ -875,11 +1010,10 @@ object OnDeviceUiProjections {
             inferPack.phase == NativePackPhase.ERROR ->
                 InferPackUpgradeStatus.ERROR
             inferPack.isReady -> {
-                val effectiveInstalled = installedVer.ifBlank { "0.1.0" }
-                if (compareSemver(effectiveInstalled, targetVer) < 0) {
-                    InferPackUpgradeStatus.UPGRADE_AVAILABLE
-                } else {
+                if (isEngineVersionAtLeast(rawInstalled, rawTarget)) {
                     InferPackUpgradeStatus.UP_TO_DATE
+                } else {
+                    InferPackUpgradeStatus.UPGRADE_AVAILABLE
                 }
             }
             else -> InferPackUpgradeStatus.NOT_INSTALLED
@@ -914,24 +1048,26 @@ object OnDeviceUiProjections {
         activeBackend: String? = null,
         engineFamily: OnDeviceEngineFamily? = null,
     ): HardwareHealthProjection {
-        val totalRamGb = hardware.totalRamGb
+        val totalRamGb = sanitizeNonNegativeFinite(hardware.totalRamGb)
         val availableRamGb = if (hardware.availableRamBytes > 0L) {
-            hardware.availableRamBytes.toDouble() / BYTES_PER_GIB
+            sanitizeNonNegativeFinite(hardware.availableRamBytes.toDouble() / BYTES_PER_GIB)
         } else {
             0.0
         }
         val usedRamFraction = if (hardware.totalRamBytes > 0L) {
-            ((hardware.totalRamBytes - hardware.availableRamBytes).coerceAtLeast(0L).toDouble() /
-                hardware.totalRamBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            val rawFrac = ((hardware.totalRamBytes - hardware.availableRamBytes).coerceAtLeast(0L).toDouble() /
+                hardware.totalRamBytes.toDouble()).toFloat()
+            if (rawFrac.isFinite()) rawFrac.coerceIn(0f, 1f) else 0f
         } else {
             0f
         }
         val totalStorageGb = if (hardware.totalStorageBytes > 0L) {
-            hardware.totalStorageBytes.toDouble() / BYTES_PER_GIB
+            sanitizeNonNegativeFinite(hardware.totalStorageBytes.toDouble() / BYTES_PER_GIB)
         } else {
             0.0
         }
-        val availableStorageGb = hardware.availableStorageGb
+        val availableStorageGb = sanitizeNonNegativeFinite(hardware.availableStorageGb)
+        val safeUfsReadMbPerSec = sanitizeNonNegativeFinite(hardware.ufsSequentialReadMbPerSec)
 
         val tier = when {
             hardware.isUltraMemoryTier || (hardware.isHighMemoryTier && (hardware.isDimensityFlagship || hardware.isSnapdragonFlagship)) ->
@@ -1005,7 +1141,7 @@ object OnDeviceUiProjections {
             usedRamFraction = usedRamFraction,
             totalStorageGb = totalStorageGb,
             availableStorageGb = availableStorageGb,
-            ufsReadMbPerSec = hardware.ufsSequentialReadMbPerSec,
+            ufsReadMbPerSec = safeUfsReadMbPerSec,
             ufsTier = ufsTier,
             thermalTone = thermalTone,
             vulkanSafeFallbackNotice = hardware.vulkanBlacklisted,
@@ -1515,7 +1651,7 @@ object OnDeviceUiProjections {
             DownloadPhase.FAILED ->
                 if (isChecksumErr) DownloadStageKind.FAILED_CHECKSUM else DownloadStageKind.FAILED_OTHER
         }
-        val pct = progress.fraction?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
+        val pct = progress.fraction?.takeIf { it.isFinite() }?.let { (it.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100) }
         val eta = progress.etaSeconds?.takeIf { it > 0L }?.let { formatDurationCompact(it) }
         val speed = progress.bytesPerSecond.takeIf { it > 0L }?.let { formatSpeedMbPerSec(it) }
         return DownloadProgressProjection(
@@ -1557,7 +1693,11 @@ object OnDeviceUiProjections {
             optInOk &&
             (spec?.comingSoon != true)
         val isTooLarge = !ramOk || (spec != null && evaluateFluency(spec, hardware) == FluencyTier.TOO_LARGE)
-        val b4UfsTier = if (result.ufsTier != UfsReadSpeedTier.UNTESTED || hardware.ufsSequentialReadMbPerSec <= 0.0) {
+        val b4UfsTier = if (
+            result.ufsTier != UfsReadSpeedTier.UNTESTED ||
+            !hardware.ufsSequentialReadMbPerSec.isFinite() ||
+            hardware.ufsSequentialReadMbPerSec <= 0.0
+        ) {
             result.ufsTier
         } else {
             hardware.ufsReadSpeedTier
@@ -1922,14 +2062,18 @@ object OnDeviceUiProjections {
             else -> 0L
         }
         val prefillTps = when {
+            sample != null && (!sample.prefillTokPerSec.isFinite() || sample.prefillTokPerSec < 0.0) -> 0.0
             sample != null && sample.prefillTokPerSec > 0.05 -> sample.prefillTokPerSec
-            fallbackMetrics != null && fallbackMetrics.prefillTokensPerSecond > 0.05 ->
+            fallbackMetrics != null && fallbackMetrics.prefillTokensPerSecond.isFinite() &&
+                fallbackMetrics.prefillTokensPerSecond > 0.05 ->
                 fallbackMetrics.prefillTokensPerSecond
             else -> 0.0
         }
         val decodeTps = when {
+            sample != null && (!sample.decodeTokPerSec.isFinite() || sample.decodeTokPerSec < 0.0) -> 0.0
             sample != null && sample.decodeTokPerSec > 0.05 -> sample.decodeTokPerSec
-            fallbackMetrics != null && fallbackMetrics.tokensPerSecond > 0.05 ->
+            fallbackMetrics != null && fallbackMetrics.tokensPerSecond.isFinite() &&
+                fallbackMetrics.tokensPerSecond > 0.05 ->
                 fallbackMetrics.tokensPerSecond
             else -> 0.0
         }
@@ -1960,26 +2104,34 @@ object OnDeviceUiProjections {
         val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
         val engramOffload = projectEngramOffload(loadedSpec, state.inferPack)
 
-        val totalRamMb = (state.hardware.totalRamBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+        val totalRamMb = (state.hardware.totalRamBytes / (1024L * 1024L))
+            .coerceIn(1L, Int.MAX_VALUE.toLong())
+            .toInt()
         val ramFrac = if (rssMb > 0) (rssMb.toFloat() / totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
         val kvFrac = if (kvMb > 0 && rssMb > 0) (kvMb.toFloat() / rssMb.toFloat()).coerceIn(0f, 0.5f) else 0f
 
-        val usedTokens = (sample?.promptTokens ?: fallbackMetrics?.promptTokens ?: 0) +
-            (sample?.generatedTokens ?: fallbackMetrics?.generatedTokens ?: 0)
-        val capTokens = sample?.contextCapacityTokens?.takeIf { it > 0 } ?: state.config.maxContextTokens
+        val promptTokens = (sample?.promptTokens ?: fallbackMetrics?.promptTokens ?: 0).coerceAtLeast(0).toLong()
+        val generatedTokens = (sample?.generatedTokens ?: fallbackMetrics?.generatedTokens ?: 0).coerceAtLeast(0).toLong()
+        val usedTokens = (promptTokens + generatedTokens).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val capTokens = (sample?.contextCapacityTokens?.takeIf { it > 0 } ?: state.config.maxContextTokens).coerceAtLeast(0)
 
         val elasticMoe = isElasticMoeActive(state)
         val moeHitPct = if (elasticMoe) {
-            val raw = sample?.flashMoeCacheHitRate?.takeIf { it > 0.0 && it.isFinite() }
-                ?: fallbackMetrics?.flashMoeCacheHitRate?.takeIf { it > 0.0 && it.isFinite() }
-            raw?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
+            val raw = if (sample != null) {
+                sample.flashMoeCacheHitRate.takeIf { it.isFinite() && it > 0.0 }
+            } else {
+                fallbackMetrics?.flashMoeCacheHitRate?.takeIf { it.isFinite() && it > 0.0 }
+            }
+            raw?.let { (it.coerceIn(0.0, 1.0) * 100.0).roundToInt().coerceIn(0, 100) }
         } else {
             null
         }
         val ioStall = if (elasticMoe) {
-            val raw = sample?.ioStallMs?.takeIf { it.isFinite() && it >= 0.0 }
-                ?: fallbackMetrics?.ioStallMs?.takeIf { it.isFinite() && it > 0.0 }
-            raw
+            if (sample != null) {
+                sample.ioStallMs.takeIf { it.isFinite() && it >= 0.0 }
+            } else {
+                fallbackMetrics?.ioStallMs?.takeIf { it.isFinite() && it > 0.0 }
+            }
         } else {
             null
         }
@@ -1999,7 +2151,7 @@ object OnDeviceUiProjections {
             } else {
                 fallbackMetrics?.specAcceptRate?.takeIf { it.isFinite() && it > 0.0 }
             }
-            )?.let { (it * 100.0).roundToInt().coerceIn(0, 100) }
+            )?.let { (it.coerceIn(0.0, 1.0) * 100.0).roundToInt().coerceIn(0, 100) }
         val trimState = sanitizeMemoryTrimState(sample?.memoryTrimState, elasticMoe)
         val lastParkMs = if (elasticMoe) {
             val raw = sample?.lastParkElapsedMs?.takeIf { it > 0L }
@@ -2014,8 +2166,8 @@ object OnDeviceUiProjections {
         return LiveHudExpertProjection(
             phase = sample?.phase ?: if (state.isGenerating) HudSamplePhase.DECODE else HudSamplePhase.IDLE,
             ttftLabel = if (ttftMs > 0L) String.format(Locale.US, "%.2fs", ttftMs / 1000.0) else "--",
-            prefillTokSecLabel = if (prefillTps > 0.05) String.format(Locale.US, "%.1f", prefillTps) else "--",
-            decodeTokSecLabel = if (decodeTps > 0.05) String.format(Locale.US, "%.1f", decodeTps) else "--",
+            prefillTokSecLabel = if (prefillTps.isFinite() && prefillTps > 0.05) String.format(Locale.US, "%.1f", prefillTps) else "--",
+            decodeTokSecLabel = if (decodeTps.isFinite() && decodeTps > 0.05) String.format(Locale.US, "%.1f", decodeTps) else "--",
             backendPill = backend,
             rssMb = rssMb,
             kvCacheMb = kvMb,
