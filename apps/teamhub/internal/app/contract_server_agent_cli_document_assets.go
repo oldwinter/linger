@@ -15,7 +15,7 @@ import (
 func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicUploadAgentCLIDocumentAssetParams](c)
-	p, ok := a.authorizeAgentAction(c, "upload_agent_document_asset")
+	p, ok := a.authorizeAgentDocumentAction(c, "upload_agent_document_asset", documentID)
 	if !ok {
 		return
 	}
@@ -23,7 +23,7 @@ func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document asset uploads are forbidden under read_only_sweep policy")
 		return
 	}
-	result, err := a.documents.CreateAgentAsset(c.Request.Context(), document.CreateAgentAssetInput{
+	result, err := a.agentCLIDocumentStore().CreateAgentAsset(c.Request.Context(), document.CreateAgentAssetInput{
 		TenantID: p.TenantID, AgentID: p.AgentID, DocumentID: documentID,
 		Filename: params.Filename, OperationID: params.OperationId,
 		Contents: http.MaxBytesReader(c.Writer, c.Request.Body, document.MaxAgentAssetBytes+1),
@@ -40,11 +40,11 @@ func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 func (a *App) publicDownloadAgentCLIDocumentAsset(c *gin.Context) {
 	assetID := c.Param("assetId")
 	documentID := c.Param("documentId")
-	p, ok := a.authorizeAgentAction(c, "download_agent_document_asset")
+	p, ok := a.authorizeAgentDocumentAction(c, "download_agent_document_asset", documentID)
 	if !ok {
 		return
 	}
-	content, err := a.documents.OpenAgentAssetContent(c.Request.Context(), p.TenantID, p.AgentID, documentID, assetID)
+	content, err := a.agentCLIDocumentStore().OpenAgentAssetContent(c.Request.Context(), p.TenantID, p.AgentID, documentID, assetID)
 	if a.writeAgentCLIFileError(c, err) {
 		return
 	}
