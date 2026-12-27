@@ -15,8 +15,8 @@ import (
 func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicUploadAgentCLIDocumentAssetParams](c)
-	p, ok := a.authorizeAgentDocumentAction(c, "upload_agent_document_asset", documentID)
-	if !ok {
+	p, ok := a.authorizeAgentAction(c, "upload_agent_document_asset")
+	if !ok || !a.requireAgentDocumentScope(c, p, documentID) {
 		return
 	}
 	if p.IsReadOnlySweep() {
@@ -40,8 +40,8 @@ func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 func (a *App) publicDownloadAgentCLIDocumentAsset(c *gin.Context) {
 	assetID := c.Param("assetId")
 	documentID := c.Param("documentId")
-	p, ok := a.authorizeAgentDocumentAction(c, "download_agent_document_asset", documentID)
-	if !ok {
+	p, ok := a.authorizeAgentAction(c, "download_agent_document_asset")
+	if !ok || !a.requireAgentDocumentScope(c, p, documentID) {
 		return
 	}
 	content, err := a.agentCLIDocumentStore().OpenAgentAssetContent(c.Request.Context(), p.TenantID, p.AgentID, documentID, assetID)

@@ -31,78 +31,86 @@ func (a *App) agentCLIDocumentStore() agentCLIDocumentService {
 	return a.documents
 }
 
-func (a *App) authorizeAgentAuthorization(c *gin.Context, action string) (agentauth.Authorization, bool) {
+const agentActionAuthKey = "teamhub.agent_action_auth"
+
+func (a *App) authorizeAgentAction(c *gin.Context, action string) (agentcredential.Principal, bool) {
 	token, ok := strictAgentBearer(c)
 	if !ok {
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is required")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	}
 	if a.agentAuth == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
 	switch {
 	case err == nil && auth.Principal != nil:
 		p := *auth.Principal
+		c.Set(agentActionAuthKey, auth)
 		c.Request = c.Request.WithContext(agentcredential.WithPrincipal(c.Request.Context(), p))
-		return auth, true
+		return p, true
 	case errors.Is(err, agentauth.ErrCredentialInvalid):
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent credential is invalid")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	case errors.Is(err, agentauth.ErrInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent command target is invalid")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	case errors.Is(err, agentauth.ErrDocumentScopeForbidden):
 		a.writeDocumentScopeForbidden(c)
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	case errors.Is(err, agentauth.ErrReadOnlySweepForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document writes are forbidden under read_only_sweep policy")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	case errors.Is(err, agentauth.ErrExternalNonOwnerForbidden):
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "File operation is forbidden in an external non-Owner context")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	case errors.Is(err, agentauth.ErrForbidden), err == nil:
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Agent file operation is forbidden")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	default:
 		a.writeError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Authorization service is temporarily unavailable")
-		return agentauth.Authorization{}, false
+		return agentcredential.Principal{}, false
 	}
 }
 
-func (a *App) authorizeAgentAction(c *gin.Context, action string) (agentcredential.Principal, bool) {
-	auth, ok := a.authorizeAgentAuthorization(c, action)
-	if !ok {
-		return agentcredential.Principal{}, false
+func agentActionAuthorization(c *gin.Context, p agentcredential.Principal) agentauth.Authorization {
+	if raw, ok := c.Get(agentActionAuthKey); ok {
+		if auth, valid := raw.(agentauth.Authorization); valid && auth.Principal != nil {
+			return auth
+		}
 	}
-	return *auth.Principal, true
+	principalCopy := p
+	return agentauth.Authorization{Principal: &principalCopy}
 }
 
-func (a *App) authorizeAgentDocumentAction(c *gin.Context, action, documentID string) (agentcredential.Principal, bool) {
-	auth, ok := a.authorizeAgentAuthorization(c, action)
-	if !ok {
-		return agentcredential.Principal{}, false
-	}
-	if !agentauth.AllowsDocumentTarget(auth, documentID) {
+func (a *App) requireAgentDocumentScope(c *gin.Context, p agentcredential.Principal, documentID string) bool {
+	if !agentauth.AllowsDocumentTarget(agentActionAuthorization(c, p), documentID) {
 		a.writeDocumentScopeForbidden(c)
-		return agentcredential.Principal{}, false
+		return false
 	}
-	return *auth.Principal, true
+	return true
+}
+
+func (a *App) resolveAgentDocumentScope(c *gin.Context, p agentcredential.Principal) (string, bool, bool) {
+	scopedDocumentID, scoped, scopeErr := agentauth.DocumentScope(agentActionAuthorization(c, p))
+	if scopeErr != nil {
+		a.writeDocumentScopeForbidden(c)
+		return "", false, false
+	}
+	return scopedDocumentID, scoped, true
 }
 
 func (a *App) publicListAgentCLIFiles(c *gin.Context) {
 	params := contractParams[teamhubagentapi.PublicListAgentCLIFilesParams](c)
-	auth, ok := a.authorizeAgentAuthorization(c, "list_agent_files")
+	p, ok := a.authorizeAgentAction(c, "list_agent_files")
 	if !ok {
 		return
 	}
-	scopedDocumentID, scoped, scopeErr := agentauth.DocumentScope(auth)
-	if scopeErr != nil {
-		a.writeDocumentScopeForbidden(c)
+	scopedDocumentID, scoped, ok := a.resolveAgentDocumentScope(c, p)
+	if !ok {
 		return
 	}
-	p := *auth.Principal
 	limit := 100
 	if params.Limit != nil {
 		limit = *params.Limit
@@ -146,8 +154,8 @@ func (a *App) publicListAgentCLIFiles(c *gin.Context) {
 func (a *App) publicDownloadAgentCLIFile(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicDownloadAgentCLIFileParams](c)
-	p, ok := a.authorizeAgentDocumentAction(c, "download_agent_file", documentID)
-	if !ok {
+	p, ok := a.authorizeAgentAction(c, "download_agent_file")
+	if !ok || !a.requireAgentDocumentScope(c, p, documentID) {
 		return
 	}
 	format := "markdown"
@@ -182,8 +190,8 @@ func (a *App) publicDownloadAgentCLIFile(c *gin.Context) {
 func (a *App) publicReplaceAgentCLIDocumentBody(c *gin.Context) {
 	documentID := c.Param("documentId")
 	params := contractParams[teamhubagentapi.PublicReplaceAgentCLIDocumentBodyParams](c)
-	p, ok := a.authorizeAgentDocumentAction(c, "replace_agent_document_body", documentID)
-	if !ok {
+	p, ok := a.authorizeAgentAction(c, "replace_agent_document_body")
+	if !ok || !a.requireAgentDocumentScope(c, p, documentID) {
 		return
 	}
 	if p.IsReadOnlySweep() {
