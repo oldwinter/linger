@@ -348,9 +348,16 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	manifest := make(map[string]manifestEntry, len(assets))
 	writtenKeys := make([]string, 0, len(assets))
 	newKeySet := make(map[string]struct{}, len(assets))
-	cleanupWritten := func() {
-		for _, k := range writtenKeys {
-			_ = s.blobs.Delete(ctx, k)
+	// A disconnected publisher must not cancel rollback or old-release cleanup.
+	// Share one deadline across the entire batch of obsolete blobs.
+	cleanupBlobs := func(keys []string) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		for _, key := range keys {
+			if cleanupCtx.Err() != nil {
+				return
+			}
+			_ = s.blobs.Delete(cleanupCtx, key)
 		}
 	}
 	for _, a := range assets {
@@ -358,7 +365,7 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		// republish rollback can never overwrite or delete a live release's blobs.
 		key := fmt.Sprintf("gardens/%s/%s/%s/%s", gardenID, version, relID, a.cleanPath)
 		if err := s.blobs.Put(ctx, key, a.data); err != nil {
-			cleanupWritten()
+			cleanupBlobs(writtenKeys)
 			return nil, fmt.Errorf("store garden asset %q: %w", a.cleanPath, err)
 		}
 		writtenKeys = append(writtenKeys, key)
@@ -372,7 +379,7 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 	}
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
-		cleanupWritten()
+		cleanupBlobs(writtenKeys)
 		return nil, err
 	}
 
@@ -425,21 +432,23 @@ func (s *Service) Publish(ctx context.Context, userID, userPlan, rawSlug string,
 		return err
 	})
 	if err != nil {
-		cleanupWritten()
+		cleanupBlobs(writtenKeys)
 		return nil, err
 	}
 
 	if prevManifestJSON != "" {
 		var prevManifest map[string]manifestEntry
 		if unmarshalErr := json.Unmarshal([]byte(prevManifestJSON), &prevManifest); unmarshalErr == nil {
+			obsoleteKeys := make([]string, 0, len(prevManifest))
 			for _, entry := range prevManifest {
 				if entry.StorageKey == "" {
 					continue
 				}
 				if _, stillUsed := newKeySet[entry.StorageKey]; !stillUsed {
-					_ = s.blobs.Delete(ctx, entry.StorageKey)
+					obsoleteKeys = append(obsoleteKeys, entry.StorageKey)
 				}
 			}
+			cleanupBlobs(obsoleteKeys)
 		}
 	}
 

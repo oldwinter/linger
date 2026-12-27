@@ -83,7 +83,10 @@ export type EnqueueRecordingOutcome = "enqueued" | "running" | "ready";
 export class SessionTriggerMonitor {
   readonly #pending = new Map<string, PendingSessionTrigger>();
   readonly #pendingGeneration = new Map<string, number>();
-  readonly #running = new Map<string, Promise<void>>();
+  readonly #running = new Map<
+    string,
+    { target: SessionTriggerTarget; execution: Promise<void> }
+  >();
   readonly #checkFailures = new Map<
     string,
     {
@@ -144,6 +147,18 @@ export class SessionTriggerMonitor {
         )
           return;
         const existing = this.#pending.get(key);
+        // A stale discovery can still report the prior transcript after an
+        // explicit enqueue. Equal source timestamps do not order versions.
+        if (
+          target.recordingId &&
+          existing &&
+          !existing.started &&
+          existing.attempts === 0 &&
+          existing.target.version !== target.version &&
+          Date.parse(existing.target.messageCreatedAt) >=
+            Date.parse(target.messageCreatedAt)
+        )
+          return;
         let processedVersion: string | undefined;
         try {
           if (recording)
@@ -247,10 +262,9 @@ export class SessionTriggerMonitor {
     // slot for new work even when all four slots had been occupied.
     let collecting = this.#running.size;
     if (this.#pending.size > MAX_QUEUED_TARGETS) {
-      for (const key of [...this.#running.keys()]) {
-        const target = this.#pending.get(key)?.target;
+      for (const { target } of [...this.#running.values()]) {
         if (
-          target?.recordingId &&
+          target.recordingId &&
           (await isSessionTargetProcessed(this.dataRoot, target))
         )
           collecting--;
@@ -319,7 +333,7 @@ export class SessionTriggerMonitor {
           .finally(() => {
             this.#running.delete(key);
           });
-        this.#running.set(key, execution);
+        this.#running.set(key, { target: pending.target, execution });
       });
       if (capacityFull) break;
     }
@@ -331,7 +345,9 @@ export class SessionTriggerMonitor {
   }
 
   async idle(): Promise<void> {
-    await Promise.all(this.#running.values());
+    await Promise.all(
+      [...this.#running.values()].map(({ execution }) => execution),
+    );
   }
 
   /**
@@ -352,8 +368,19 @@ export class SessionTriggerMonitor {
     }
     const key = sessionTriggerTargetKey(target);
     return this.#keyLane(key, async () => {
-      if (this.#running.has(key)) return "running";
-      if (prepare && (await prepare()) === "ready") return "ready";
+      const active = this.#running.get(key)?.target;
+      if (active) {
+        const queued = this.#pending.get(key)?.target ?? active;
+        if (
+          target.version === active.version ||
+          target.version === queued.version ||
+          Date.parse(target.messageCreatedAt) <
+            Date.parse(queued.messageCreatedAt)
+        )
+          return "running";
+        // Persist the replacement without touching the running checkpoint.
+        // Its fresh generation fences both completion and retry of the old run.
+      } else if (prepare && (await prepare()) === "ready") return "ready";
       const pending: PendingSessionTrigger = {
         target,
         attempts: 0,

@@ -501,6 +501,9 @@ describe("window policy", () => {
     }
     expect(isAboutSrcdocUrl("about:blank#x")).toBe(false);
     expect(isAboutSrcdocUrl("about:srcdoc2")).toBe(false);
+    for (const raw of ["about:src\tdoc", "\nabout:srcdoc", "about:srcdoc\0"]) {
+      expect(isAboutSrcdocUrl(raw)).toBe(false);
+    }
   });
 });
 

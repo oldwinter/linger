@@ -74,7 +74,8 @@ function collectMemoryMarkdownValidation(
   const normalizedPath = path.posix.normalize(
     relativePath.replaceAll("\\", "/"),
   );
-  if (!normalizedPath.endsWith(".md")) {
+  const lowerPath = normalizedPath.toLowerCase();
+  if (!lowerPath.endsWith(".md")) {
     return { content, issues: [] };
   }
   const filename = normalizedPath.split("/").at(-1) ?? normalizedPath;
@@ -90,7 +91,7 @@ function collectMemoryMarkdownValidation(
   const fields = validation.fields ? { ...validation.fields } : undefined;
   const issues = [...validation.issues];
   if (fields) {
-    for (const field of requiredFields(normalizedPath)) {
+    for (const field of requiredFields(lowerPath)) {
       if (!hasValue(fields[field])) {
         issues.push({
           code: "missing_memory_metadata",

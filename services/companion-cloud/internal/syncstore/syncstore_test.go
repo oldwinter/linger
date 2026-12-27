@@ -325,6 +325,68 @@ func TestSnapshotTimelineAndRetentionPrune(t *testing.T) {
 	}
 }
 
+func TestSnapshotExpiryUsesInstantsAcrossOffsets(t *testing.T) {
+	ctx := t.Context()
+	svc, authSvc, _, _ := setupSyncTestEnv(t, 0)
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email: "offsets@example.com", Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := reg.User.ID
+	for _, vault := range []string{"vault_one", "vault_two"} {
+		if _, err := svc.PutHeader(ctx, uid, vault, VaultHeaderRequest{WrappedVMKPassphrase: "w", KeyCheck: "k"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			id     string
+			expiry any
+			active bool
+		}{
+			{"past", "2026-12-13T17:59:59.999999999+08:00", false},
+			{"equal", "2026-12-13T18:00:00+08:00", false},
+			{"future", "2026-12-13T05:00:01-05:00", true},
+			{"nano", "2026-12-13T10:00:00.000000001Z", true},
+			{"permanent", nil, true},
+		} {
+			id := vault + "_" + tc.id
+			if _, err := svc.db.Exec(ctx, `INSERT INTO sync_snapshots
+				(snapshot_id, vault_id, user_id, server_seq, commit_id, manifest_ciphertext_b64, size_bytes, created_at, expires_at)
+				VALUES (?, ?, ?, 1, 'cmt', 'data', 4, ?, ?)`, id, vault, uid, now.Format(time.RFC3339Nano), tc.expiry); err != nil {
+				t.Fatal(err)
+			}
+			got, err := svc.GetSnapshot(ctx, uid, vault, id)
+			if tc.active && (err != nil || got == nil) || !tc.active && !errors.Is(err, ErrSnapshotNotFound) {
+				t.Errorf("GetSnapshot(%s) active=%t, err=%v", id, tc.active, err)
+			}
+		}
+		list, err := svc.ListSnapshots(ctx, uid, vault)
+		if err != nil || len(list) != 3 {
+			t.Errorf("ListSnapshots(%s) count=%d, err=%v", vault, len(list), err)
+		}
+		for _, snap := range list {
+			if snap.SnapshotID == vault+"_past" || snap.SnapshotID == vault+"_equal" {
+				t.Errorf("listed expired snapshot %s", snap.SnapshotID)
+			}
+		}
+	}
+	for _, scope := range []string{"vault_one", ""} {
+		if n, err := svc.PruneExpiredSnapshots(ctx, scope); err != nil || n != 2 {
+			t.Fatalf("prune %q: count=%d err=%v", scope, n, err)
+		}
+	}
+	for _, vault := range []string{"vault_one", "vault_two"} {
+		for _, suffix := range []string{"_future", "_nano", "_permanent"} {
+			if _, err := svc.GetSnapshot(ctx, uid, vault, vault+suffix); err != nil {
+				t.Errorf("lost active snapshot %s%s: %v", vault, suffix, err)
+			}
+		}
+	}
+}
+
 func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
 	ctx := context.Background()
 	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 10*1024*1024)

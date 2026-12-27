@@ -90,7 +90,7 @@ export const isSafeSubframeUrl = (rawUrl: string): boolean => {
 };
 
 export const isAboutSrcdocUrl = (url: string | undefined): boolean => {
-  if (typeof url !== "string") return false;
+  if (typeof url !== "string" || hasControlChars(url)) return false;
   const trimmed = url.trim();
   if (!trimmed) return false;
   try {

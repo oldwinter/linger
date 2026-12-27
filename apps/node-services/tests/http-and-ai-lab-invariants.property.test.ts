@@ -290,9 +290,14 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
       fc.asyncProperty(
         fc.constantFrom<HybridTaskKind>(...HYBRID_TASK_KINDS),
         fc.constantFrom<"local" | "cloud">("local", "cloud"),
-        fc.integer({ min: -500, max: -1 }),
+        fc.oneof(
+          fc.integer({ min: -500, max: -1 }),
+          fc.integer({ min: 0, max: 500 }).map((n) => n + 0.5),
+          fc.constant(-0),
+          fc.constant(Number.MAX_SAFE_INTEGER + 1),
+        ),
         fc.constantFrom("false", "true", 0, 1, null, {}),
-        async (taskKind, executedOn, negativeCount, badEscalated) => {
+        async (taskKind, executedOn, invalidCount, badEscalated) => {
           const ts = Date.UTC(2026, 11, 27);
           const monthKey = monthKeyFromTimestamp(ts);
           const before = ledger.getSnapshot(monthKey);
@@ -300,7 +305,7 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
             {
               taskKind,
               executedOn,
-              inputTokens: negativeCount,
+              inputTokens: invalidCount,
               outputTokens: 10,
               timestamp: ts,
             },
@@ -308,7 +313,7 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
               taskKind,
               executedOn,
               inputTokens: 10,
-              outputTokens: negativeCount,
+              outputTokens: invalidCount,
               timestamp: ts,
             },
             {
@@ -316,7 +321,7 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
               executedOn,
               inputTokens: 10,
               outputTokens: 10,
-              cachedInputTokens: negativeCount,
+              cachedInputTokens: invalidCount,
               timestamp: ts,
             },
             {
@@ -324,13 +329,14 @@ describe("Hybrid Router invariants (0f0d9fdb3)", () => {
               executedOn,
               inputTokens: 10,
               outputTokens: 10,
-              cacheWriteTokens: negativeCount,
+              cacheWriteTokens: invalidCount,
               timestamp: ts,
             },
           ]) {
             await expect(ledger.record(badEntry)).rejects.toThrow(
               "Token usage counts must be non-negative",
             );
+            expect(ledger.getSnapshot(monthKey)).toEqual(before);
           }
           await expect(
             ledger.record({

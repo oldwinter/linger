@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
@@ -501,8 +502,9 @@ func TestGardenContentTypeSpoofingBlockedAndAllowlisted(t *testing.T) {
 
 type hookedBlobStore struct {
 	storage.BlobStore
-	mu    sync.Mutex
-	onPut func(key string)
+	mu       sync.Mutex
+	onPut    func(key string)
+	onDelete func(context.Context)
 }
 
 func (h *hookedBlobStore) Put(ctx context.Context, key string, data []byte) error {
@@ -516,6 +518,66 @@ func (h *hookedBlobStore) Put(ctx context.Context, key string, data []byte) erro
 		cb(key)
 	}
 	return nil
+}
+
+func (h *hookedBlobStore) Delete(ctx context.Context, key string) error {
+	if h.onDelete != nil {
+		h.onDelete(ctx)
+	}
+	return h.BlobStore.Delete(ctx, key)
+}
+
+func TestGardenPublishCleanupSurvivesCancellation(t *testing.T) {
+	for _, phase := range []string{"rollback", "post-commit"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, authSvc, _ := setupGardenTestEnv(t, config.ModeCloud)
+			reg, err := authSvc.Register(t.Context(), auth.RegisterRequest{
+				Email: "cleanup@example.com", Password: "strong-password-123",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish := func(ctx context.Context) error {
+				_, err := svc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "site-a", PublishRequest{
+					Version: "v1",
+					Files:   []PublishFile{{Path: "index.html", ContentBase64: base64.StdEncoding.EncodeToString([]byte("home"))}},
+				})
+				return err
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var firstKey string
+			svc.blobs = &hookedBlobStore{
+				BlobStore: svc.blobs,
+				onPut: func(key string) {
+					if firstKey == "" {
+						firstKey = key
+					}
+					if phase == "rollback" {
+						cancel()
+					}
+				},
+				onDelete: func(cleanup context.Context) {
+					// A disconnect during deletion must not interrupt a committed replacement.
+					cancel()
+					if deadline, ok := cleanup.Deadline(); !ok || time.Until(deadline) > 10*time.Second || cleanup.Err() != nil {
+						t.Errorf("expected active bounded cleanup, deadline %v, error %v", deadline, cleanup.Err())
+					}
+				},
+			}
+			if phase == "post-commit" {
+				if err := publish(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := publish(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected canceled publish request, got %v", err)
+			}
+			if exists, err := svc.blobs.Exists(t.Context(), firstKey); err != nil || exists {
+				t.Fatalf("obsolete blob after cancellation: exists=%t, err=%v", exists, err)
+			}
+		})
+	}
 }
 
 func TestGardenFailedRepublishPreservesLiveActiveRelease(t *testing.T) {

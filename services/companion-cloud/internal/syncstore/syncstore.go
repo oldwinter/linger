@@ -870,21 +870,31 @@ func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID 
 	}, nil
 }
 
+// RFC3339 offsets and fractional seconds do not sort chronologically as text.
+// Keep unparseable rows for recovery but never serve them as active snapshots.
+func snapshotExpired(value string, now time.Time) (bool, error) {
+	expiry, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return false, err
+	}
+	return !expiry.UTC().After(now), nil
+}
+
 // ListSnapshots returns non-expired time-machine snapshots ordered newest first.
 func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]SnapshotRecord, error) {
 	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
 		return nil, err
 	}
-	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	now := s.now().UTC()
 	rows, err := s.db.Query(ctx,
 		`SELECT s.snapshot_id, s.vault_id, s.server_seq, s.commit_id,
 		        s.manifest_ciphertext_b64, s.size_bytes, s.created_at, s.expires_at,
 		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
 		 FROM sync_snapshots s
 		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
-		 WHERE s.vault_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)
+		 WHERE s.vault_id = ?
 		 ORDER BY s.server_seq DESC, s.created_at DESC`,
-		vaultID, nowStr,
+		vaultID,
 	)
 	if err != nil {
 		return nil, err
@@ -909,6 +919,9 @@ func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]
 			return nil, err
 		}
 		if expires.Valid {
+			if expired, err := snapshotExpired(expires.String, now); err != nil || expired {
+				continue
+			}
 			rec.ExpiresAt = expires.String
 		}
 		if parentID.Valid {
@@ -937,7 +950,6 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		return nil, err
 	}
 	now := s.now().UTC()
-	nowStr := now.Format(time.RFC3339Nano)
 	var (
 		rec          SnapshotRecord
 		expires      sql.NullString
@@ -952,8 +964,8 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
 		 FROM sync_snapshots s
 		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
-		 WHERE s.vault_id = ? AND s.snapshot_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)`,
-		vaultID, snapshotID, nowStr,
+		 WHERE s.vault_id = ? AND s.snapshot_id = ?`,
+		vaultID, snapshotID,
 	).Scan(
 		&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
 		&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
@@ -966,7 +978,7 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		return nil, err
 	}
 	if expires.Valid {
-		if expTime, parseErr := time.Parse(time.RFC3339Nano, expires.String); parseErr == nil && !expTime.After(now) {
+		if expired, err := snapshotExpired(expires.String, now); err != nil || expired {
 			return nil, ErrSnapshotNotFound
 		}
 		rec.ExpiresAt = expires.String
@@ -989,26 +1001,51 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 // PruneExpiredSnapshots deletes snapshots whose retention window has passed.
 // If vaultID is empty, prunes across all vaults.
 func (s *Service) PruneExpiredSnapshots(ctx context.Context, vaultID string) (int64, error) {
-	nowStr := s.now().UTC().Format(time.RFC3339Nano)
-	var (
-		res sql.Result
-		err error
-	)
+	now := s.now().UTC()
+	query := `SELECT snapshot_id, expires_at FROM sync_snapshots WHERE expires_at IS NOT NULL`
+	var args []any
 	if vaultID != "" {
-		res, err = s.db.Exec(ctx,
-			`DELETE FROM sync_snapshots WHERE vault_id = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-			vaultID, nowStr,
-		)
-	} else {
-		res, err = s.db.Exec(ctx,
-			`DELETE FROM sync_snapshots WHERE expires_at IS NOT NULL AND expires_at <= ?`,
-			nowStr,
-		)
+		query += " AND vault_id = ?"
+		args = append(args, vaultID)
 	}
+	var pruned int64
+	err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		type candidate struct{ id, expiry string }
+		var obsolete []candidate
+		for rows.Next() {
+			var row candidate
+			if err := rows.Scan(&row.id, &row.expiry); err != nil {
+				return err
+			}
+			if expired, err := snapshotExpired(row.expiry, now); err == nil && expired {
+				obsolete = append(obsolete, row)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, row := range obsolete {
+			res, err := tx.Exec(ctx, `DELETE FROM sync_snapshots WHERE snapshot_id = ? AND expires_at = ?`, row.id, row.expiry)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			pruned += n
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	return pruned, nil
 }
 
 // RegisterRoutes attaches all /v1/sync/vaults/* endpoints to mux.

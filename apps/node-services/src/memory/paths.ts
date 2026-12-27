@@ -30,6 +30,12 @@ export function resolveMemoryOutputPath(
   dataRoot: string,
   relativePath: string,
 ): string {
+  for (let i = 0; i < relativePath.length; i++) {
+    const code = relativePath.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error("Memory output path is invalid: control character");
+    }
+  }
   const normalized = relativePath.replaceAll("\\", "/");
   if (path.isAbsolute(relativePath) || normalized.startsWith("/")) {
     throw new Error(`Memory output path must be relative: ${relativePath}`);

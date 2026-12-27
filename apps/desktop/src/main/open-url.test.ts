@@ -62,6 +62,7 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
       "https://example.com/path",
     );
     expect(sanitizeXdgTarget("/tmp/models/demo")).toBe("/tmp/models/demo");
+    expect(sanitizeXdgTarget("/tmp/models/demo/.")).toBe("/tmp/models/demo");
 
     const command = await opener("process.exit(0)");
     for (const bad of [
@@ -88,6 +89,7 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
       "/tmp/run.bat",
       "/tmp/run.sh",
       "/tmp/launcher.desktop",
+      "/tmp/evil.desktop/.",
       "/tmp/payload.AppImage",
     ]) {
       expect(() => sanitizeXdgTarget(bad)).toThrow(

@@ -806,6 +806,22 @@ describe("hybrid-router hardening (savings-ledger atomicity, symlinks, overflow 
     expect(ledger.getSnapshot("2026-02").total_saved_tokens).toBe(250);
     expect(ledger.getSnapshot("2026-03").total_saved_tokens).toBe(0);
 
+    const persisted = await readFile(stateFilePath, "utf8");
+    for (const inputTokens of [1.9, -0, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        ledger.record({
+          taskKind: "interactive_chat",
+          executedOn: "local",
+          inputTokens,
+          outputTokens: 1,
+          timestamp: Date.UTC(2026, 2, 15),
+        }),
+      ).rejects.toThrow(/non-negative/u);
+      expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(150);
+      expect(ledger.getSnapshot("2026-03").total_local_calls).toBe(0);
+      expect(await readFile(stateFilePath, "utf8")).toBe(persisted);
+    }
+
     // P3: Finite multiplication overflowing to +Infinity must clamp to MAX_SAFE_LEDGER_USD (not 0 or Infinity).
     const overflowCost = computeTokenCostUsd(
       { inputTokens: 1e15, outputTokens: 0 },

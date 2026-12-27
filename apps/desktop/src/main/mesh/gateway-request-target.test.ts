@@ -89,8 +89,17 @@ describe("TailscaleMeshGateway RFC 9112 request target hardening (#1762)", () =>
     expect(originLocal).toMatch(/^HTTP\/1\.1 403 /u);
     expect(originLocal).toContain("MESH_PATH_FORBIDDEN");
 
-    // Percent-encoded # / ? / / / \ / dot-segment traversal bypasses into /v0/local/* must be rejected with 403 (#2605).
+    // Literal #, encoded delimiters and dot segments must fail closed on both transports (#2605).
     for (const bypassPath of [
+      "/a#/../v0/local/account",
+      "/#/../v0/local/account",
+      "/a#/../v0/local/airgap",
+      "/__mesh/health?value=#",
+      "/v0%25252flocal",
+      "/v0%2525252Flocal/account",
+      "/v0/%25256cocal/account",
+      "/public/%2525252541",
+      "/public/%25ZZ",
       "/a%23/../v0/local/account",
       "/a%3f/../v0/local/account",
       "/a%3F/../v0/local/account",

@@ -18,6 +18,7 @@ import { sessionPath } from "../../src/memory/session-source.js";
 import { memoryFilePath } from "../../src/memory/paths.js";
 import { filesystemMemoryTaskState } from "../../src/memory/task-state.js";
 import type { MemoryScheduleConfig } from "../../src/memory/config.js";
+import { deferred } from "./deferred.js";
 import { SessionTriggerFixture } from "./scheduler-state-fixture.js";
 
 const config: MemoryScheduleConfig = {
@@ -912,6 +913,65 @@ describe("source-triggered Sessionly", () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(store.pending.size).toBe(0);
   });
+
+  it.each(["success", "failure"])(
+    "keeps a new recording version through an older run's %s at the same source time",
+    async (outcome) => {
+      const v1 = {
+        ...target(),
+        recordingId: "capture_busy",
+        version: "v1:hash",
+      };
+      const v2 = { ...v1, version: "v2:hash" };
+      const key = sessionTriggerTargetKey(v1);
+      const started = deferred();
+      const release = deferred();
+      const periods: string[] = [];
+      const monitor = new SessionTriggerMonitor(
+        root,
+        store,
+        async (_, period) => {
+          periods.push(period);
+          if (period === key + ":" + v1.version) {
+            started.resolve();
+            await release.promise;
+            if (outcome === "failure") throw new Error("old recording failed");
+            await complete(v1);
+          }
+        },
+        async () => [v1],
+      );
+      await monitor.enqueueRecording(v1, at("10:00:00"));
+      await monitor.poll(at("10:00:00"));
+      await started.promise;
+      const prepare = vi.fn(async () => "enqueue" as const);
+      try {
+        expect(
+          await monitor.enqueueRecording(v2, at("10:00:05"), prepare),
+        ).toBe("enqueued");
+        expect(
+          await monitor.enqueueRecording(v1, at("10:00:06"), prepare),
+        ).toBe("running");
+        expect(
+          await monitor.enqueueRecording(v2, at("10:00:07"), prepare),
+        ).toBe("running");
+        expect(prepare).not.toHaveBeenCalled();
+        expect(store.pending.get(key)?.target.version).toBe(v2.version);
+      } finally {
+        release.resolve();
+        await monitor.idle();
+      }
+      expect(store.pending.get(key)).toEqual({
+        target: v2,
+        attempts: 0,
+        nextAttemptAt: at("10:00:05").toISOString(),
+      });
+      await monitor.poll(at("10:00:10"));
+      await monitor.idle();
+      expect(periods).toEqual([key + ":v1:hash", key + ":v2:hash"]);
+      expect(store.pending.size).toBe(0);
+    },
+  );
 
   it("aborts enqueue without persisting when prepare reports summary already ready", async () => {
     const capture: SessionTriggerTarget = {
