@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,7 +23,11 @@ func propGenCleanAbsPath(t *rapid.T) string {
 		}
 		segs = append(segs, seg)
 	}
-	return filepath.Join(append([]string{string(filepath.Separator)}, segs...)...)
+	root := string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
+	return filepath.Join(append([]string{root}, segs...)...)
 }
 
 func propGenInvalidPolicyPath(t *rapid.T) string {
