@@ -17,9 +17,11 @@ const (
 	defaultPrefixWarmupRetryBaseDelay = 15 * time.Second
 	defaultPrefixWarmupMaxRetries     = 3
 
-	// Supported prefix warm-up modes selected from a model's inference engine.
-	PrefixWarmupModeNone        = ""
-	PrefixWarmupModeStrataPin   = "strata_pin"
+	// PrefixWarmupModeNone disables post-load prefix warm-up for unsupported engines.
+	PrefixWarmupModeNone = ""
+	// PrefixWarmupModeStrataPin warms up and pins static prefixes via managed Kit plans.
+	PrefixWarmupModeStrataPin = "strata_pin"
+	// PrefixWarmupModeOMLXPrefill warms up oMLX/MLX models via direct prompt prefill.
 	PrefixWarmupModeOMLXPrefill = "omlx_prefill"
 )
 
