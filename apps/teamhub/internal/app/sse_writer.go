@@ -106,11 +106,20 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 	deadline := now.Add(w.writeTimeout)
 	if !hardDeadline.IsZero() {
 		if !hardDeadline.After(now) {
-			w.failed = true
+			// Normal stream timeout elapsed before writing the next line: stop
+			// emitting without marking the socket failed so Close() preserves
+			// shutdownFlushTimeout for net/http's chunked EOF terminator.
 			return false
 		}
-		if hardDeadline.Before(deadline) {
-			deadline = hardDeadline
+		// Keep a minimum socket write budget of shutdownFlushTimeout on any
+		// committed line so scheduler jitter right before hardDeadline cannot
+		// trip os.ErrDeadlineExceeded mid-chunk and poison net/http's conn.werr.
+		effectiveHard := hardDeadline
+		if minDeadline := now.Add(w.shutdownFlushTimeout()); effectiveHard.Before(minDeadline) {
+			effectiveHard = minDeadline
+		}
+		if effectiveHard.Before(deadline) {
+			deadline = effectiveHard
 		}
 	}
 	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {

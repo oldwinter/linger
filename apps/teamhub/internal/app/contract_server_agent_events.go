@@ -234,7 +234,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		return
 	}
 
-	deadline := time.NewTimer(timeoutDur)
+	deadline := time.NewTimer(max(0, time.Until(streamDeadline)))
 	defer deadline.Stop()
 	heartbeat := time.NewTimer(heartbeatDur)
 	defer heartbeat.Stop()
