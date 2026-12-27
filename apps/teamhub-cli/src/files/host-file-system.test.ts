@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -14,9 +15,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WINDOWS_PRIVATE_SCRIPT,
   windowsPowerShellArguments,
+  windowsPowerShellEnv,
+  windowsPowerShellPath,
 } from "@linger/service-kit/windows-private";
 import {
   createHostFileExclusive,
+  isWindowsFileSharingError,
   protectWindowsDirectories,
   replaceHostFile,
   type WindowsHelperExecOptions,
@@ -35,6 +39,9 @@ const rename = vi.mocked(fs.rename);
 const link = vi.mocked(fs.link);
 const platform = process.platform;
 const roots: string[] = [];
+const activeLocks = new Set<{
+  close(force?: boolean): Promise<number | null>;
+}>();
 
 function stubPlatform(value: NodeJS.Platform) {
   Object.defineProperty(process, "platform", { value, configurable: true });
@@ -56,6 +63,10 @@ afterEach(async () => {
   rename.mockReset().mockImplementation(actual.rename);
   link.mockReset().mockImplementation(actual.link);
   await Promise.all(
+    [...activeLocks].map((lock) => lock.close(true).catch(() => null)),
+  );
+  activeLocks.clear();
+  await Promise.all(
     roots.splice(0).map((value) =>
       rm(value, {
         recursive: true,
@@ -68,42 +79,233 @@ afterEach(async () => {
 });
 
 describe("replaceHostFile", () => {
-  it("retries Windows sharing violations until the rename succeeds", async () => {
-    stubPlatform("win32");
-    rename
-      .mockRejectedValueOnce(errno("EBUSY"))
-      .mockRejectedValueOnce(errno("EBUSY"))
-      .mockResolvedValueOnce(undefined);
-    await expect(replaceHostFile("a", "b")).resolves.toBeUndefined();
-    expect(rename).toHaveBeenCalledTimes(3);
-  });
+  it.each(["EPERM", "EACCES", "EBUSY"])(
+    "retries transient Windows %s sharing violations until rename succeeds",
+    async (code) => {
+      let clock = 0;
+      const delays: number[] = [];
+      rename
+        .mockRejectedValueOnce(errno(code))
+        .mockRejectedValueOnce(errno(code))
+        .mockRejectedValueOnce(errno(code))
+        .mockResolvedValueOnce(undefined);
+      await expect(
+        replaceHostFile("a", "b", undefined, {
+          platform: "win32",
+          sleep: async (ms) => {
+            delays.push(ms);
+            clock += ms;
+          },
+          now: () => clock,
+        }),
+      ).resolves.toBeUndefined();
+      expect(rename).toHaveBeenCalledTimes(4);
+      expect(delays).toEqual([25, 50, 100]);
+    },
+  );
 
-  it("rethrows the original error once the Windows budget is spent", async () => {
+  it("caps exponential backoff and obeys the Windows retry budget", async () => {
     vi.useFakeTimers();
     stubPlatform("win32");
     const error = errno("EPERM");
+    const observedDelays: number[] = [];
+    const observedAttempts: number[] = [];
     rename.mockRejectedValue(error);
-    const pending = replaceHostFile("a", "b");
+    const pending = replaceHostFile("a", "b", undefined, {
+      onRetry: (retryError, attempt, delayMs) => {
+        expect(retryError).toBe(error);
+        observedAttempts.push(attempt);
+        observedDelays.push(delayMs);
+      },
+    });
     const outcome = expect(pending).rejects.toBe(error);
     await vi.runAllTimersAsync();
     await outcome;
-    expect(rename.mock.calls.length).toBeGreaterThan(2);
+
+    expect(observedDelays.slice(0, 6)).toEqual([25, 50, 100, 200, 250, 250]);
+    expect(Math.max(...observedDelays)).toBe(250);
+    expect(observedDelays.reduce((total, delay) => total + delay, 0)).toBe(
+      5_000,
+    );
+    expect(observedAttempts).toEqual(
+      Array.from({ length: observedDelays.length }, (_, index) => index + 1),
+    );
+    expect(rename).toHaveBeenCalledTimes(observedDelays.length + 1);
   });
 
-  it("does not retry other Windows errors", async () => {
-    stubPlatform("win32");
-    const error = errno("ENOENT");
-    rename.mockRejectedValue(error);
-    await expect(replaceHostFile("a", "b")).rejects.toBe(error);
-    expect(rename).toHaveBeenCalledTimes(1);
+  it("bounds Windows retries by elapsed wall-clock time when attempts are slow", async () => {
+    let clock = 0;
+    const delays: number[] = [];
+    const error = errno("EPERM");
+    rename.mockImplementation(async () => {
+      clock += 300;
+      throw error;
+    });
+    await expect(
+      replaceHostFile("a", "b", undefined, {
+        platform: "win32",
+        retryBudgetMs: 1_000,
+        sleep: async (ms) => {
+          delays.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).rejects.toBe(error);
+    expect(delays).toEqual([25, 50, 25]);
+    expect(rename).toHaveBeenCalledTimes(4);
+    expect(clock).toBe(1_300);
   });
 
-  it("does not retry outside Windows", async () => {
-    stubPlatform("linux");
-    const error = errno("EBUSY");
-    rename.mockRejectedValue(error);
-    await expect(replaceHostFile("a", "b")).rejects.toBe(error);
+  it("retries wrapped Windows sharing errors thrown by beforeReplace and reruns beforeReplace", async () => {
+    let clock = 0;
+    let checks = 0;
+    const delays: number[] = [];
+    const beforeReplace = vi.fn(async () => {
+      checks += 1;
+      if (checks <= 2) {
+        throw new Error("file unavailable", { cause: errno("EPERM") });
+      }
+    });
+    rename.mockResolvedValueOnce(undefined);
+    await expect(
+      replaceHostFile("a", "b", beforeReplace, {
+        platform: "win32",
+        sleep: async (ms) => {
+          delays.push(ms);
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).resolves.toBeUndefined();
+    expect(beforeReplace).toHaveBeenCalledTimes(3);
     expect(rename).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([25, 50]);
+  });
+
+  it("aborts immediately when beforeReplace throws a non-sharing error", async () => {
+    const failure = new Error("target changed");
+    const sleep = vi.fn(async () => {});
+    const onRetry = vi.fn();
+    const beforeReplace = vi.fn(async () => {
+      throw failure;
+    });
+    await expect(
+      replaceHostFile("a", "b", beforeReplace, {
+        platform: "win32",
+        sleep,
+        onRetry,
+      }),
+    ).rejects.toBe(failure);
+    expect(beforeReplace).toHaveBeenCalledTimes(1);
+    expect(rename).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it.each(["ENOENT", "EINVAL", "EISDIR"])(
+    "fails immediately on non-retryable Windows %s error without waiting",
+    async (code) => {
+      const error = errno(code);
+      const sleep = vi.fn(async () => {});
+      const onRetry = vi.fn();
+      rename.mockRejectedValue(error);
+      await expect(
+        replaceHostFile("a", "b", undefined, {
+          platform: "win32",
+          sleep,
+          onRetry,
+        }),
+      ).rejects.toBe(error);
+      expect(rename).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(onRetry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["linux", "darwin"] as const)(
+    "does not retry sharing errors on %s",
+    async (nonWindowsPlatform) => {
+      for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+        rename.mockReset();
+        const error = errno(code);
+        const sleep = vi.fn(async () => {});
+        const onRetry = vi.fn();
+        rename.mockRejectedValue(error);
+        await expect(
+          replaceHostFile("a", "b", undefined, {
+            platform: nonWindowsPlatform,
+            sleep,
+            onRetry,
+          }),
+        ).rejects.toBe(error);
+        expect(rename).toHaveBeenCalledTimes(1);
+        expect(sleep).not.toHaveBeenCalled();
+        expect(onRetry).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("replaces real files without leaving stray temp files on success and preserves target on permanent failure", async () => {
+    const directory = await root();
+    const target = path.join(directory, "book.xlsx");
+    const source = path.join(directory, "book.tmp");
+    await writeFile(target, "old");
+    await writeFile(source, "new");
+
+    let clock = 0;
+    rename
+      .mockRejectedValueOnce(errno("EPERM"))
+      .mockImplementationOnce(actual.rename);
+    await replaceHostFile(source, target, undefined, {
+      platform: "win32",
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+    });
+    expect(await readFile(target, "utf8")).toBe("new");
+    expect(await readdir(directory)).toEqual(["book.xlsx"]);
+
+    const secondSource = path.join(directory, "book-2.tmp");
+    await writeFile(secondSource, "blocked");
+    const permanent = errno("EPERM");
+    rename.mockRejectedValue(permanent);
+    await expect(
+      replaceHostFile(secondSource, target, undefined, {
+        platform: "win32",
+        retryBudgetMs: 100,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        now: () => clock,
+      }),
+    ).rejects.toBe(permanent);
+    expect(await readFile(target, "utf8")).toBe("new");
+    expect(await readFile(secondSource, "utf8")).toBe("blocked");
+  });
+
+  it("classifies direct and wrapped Windows sharing errors accurately", () => {
+    expect(isWindowsFileSharingError(errno("EPERM"), "win32")).toBe(true);
+    expect(isWindowsFileSharingError(errno("EACCES"), "win32")).toBe(true);
+    expect(isWindowsFileSharingError(errno("EBUSY"), "win32")).toBe(true);
+    expect(
+      isWindowsFileSharingError(
+        new Error("wrapped", { cause: errno("EPERM") }),
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsFileSharingError(
+        Object.assign(new Error("direct", { cause: new Error("detail") }), {
+          code: "EPERM",
+        }),
+        "win32",
+      ),
+    ).toBe(true);
+    expect(isWindowsFileSharingError(errno("ENOENT"), "win32")).toBe(false);
+    expect(isWindowsFileSharingError(errno("EPERM"), "linux")).toBe(false);
+    expect(isWindowsFileSharingError("EPERM", "win32")).toBe(false);
   });
 });
 
@@ -165,36 +367,107 @@ describe("createHostFileExclusive", () => {
 });
 
 describe("replaceHostFile on Windows", () => {
-  const powershell = path.win32.join(
-    process.env.SystemRoot ?? "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
+  interface WindowsFileLock {
+    release(): void;
+    close(force?: boolean): Promise<number | null>;
+  }
 
-  // Holds the file open without delete sharing, as Office does.
-  async function holdOpen(file: string, milliseconds: number) {
+  // Holds the file open without delete sharing, as Office does, using pure
+  // mscorlib calls (avoiding PowerShell cmdlet/module autoload) and an explicit
+  // stdin handshake so handle release never races CI startup jitter.
+  async function holdOpen(file: string): Promise<WindowsFileLock> {
+    const script =
+      "$ErrorActionPreference = 'Stop'; " +
+      "$f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); " +
+      "try { [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [void][Console]::In.ReadLine() } " +
+      "finally { $f.Close() }";
     const child = spawn(
-      powershell,
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `$f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); [Console]::Out.WriteLine('held'); Start-Sleep -Milliseconds ${milliseconds}; $f.Close()`,
-      ],
-      { env: { ...process.env, HOLD_PATH: file }, windowsHide: true },
+      windowsPowerShellPath(process.env),
+      windowsPowerShellArguments(script),
+      {
+        env: {
+          ...windowsPowerShellEnv(process.env),
+          HOLD_PATH: file,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
     );
-    await new Promise<void>((resolve, reject) => {
-      child.once("error", reject);
-      child.stdout.once("data", () => resolve());
+    child.stdin.on("error", () => {
+      // The exit handler settles the helper lifecycle.
     });
-    return {
-      exited: new Promise<void>((resolve) =>
-        child.once("exit", () => resolve()),
-      ),
+
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => resolve(code));
+    });
+    closed.catch(() => {});
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      child.stdin.end("\n");
     };
+
+    const lock: WindowsFileLock = {
+      release,
+      async close(force = false) {
+        activeLocks.delete(lock);
+        release();
+        if (force) child.kill();
+        return closed;
+      },
+    };
+    activeLocks.add(lock);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let stdout = "";
+        const cleanup = () => {
+          child.stdout.off("data", onData);
+          child.off("error", onError);
+          child.off("close", onClose);
+        };
+        const onData = (chunk: string) => {
+          stdout += chunk;
+          if (
+            stdout.includes("\n") &&
+            stdout.split(/\r?\n/u).some((line) => line.trim() === "held")
+          ) {
+            cleanup();
+            resolve();
+          }
+        };
+        const onError = (error: Error) => {
+          cleanup();
+          reject(error);
+        };
+        const onClose = (code: number | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Windows lock helper exited with code ${String(code)} before locking ${file}: ${stderr.trim()}`,
+            ),
+          );
+        };
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", onData);
+        child.once("error", onError);
+        child.once("close", onClose);
+      });
+    } catch (error) {
+      await lock.close(true).catch(() => null);
+      throw error;
+    }
+
+    return lock;
   }
 
   it.runIf(process.platform === "win32")(
@@ -205,13 +478,23 @@ describe("replaceHostFile on Windows", () => {
       const source = path.join(directory, "book.tmp");
       await writeFile(target, "old");
       await writeFile(source, "new");
-      const { exited } = await holdOpen(target, 250);
+      let retries = 0;
+      let exitCode: number | null;
+      const lock = await holdOpen(target);
       try {
-        await replaceHostFile(source, target);
+        await replaceHostFile(source, target, undefined, {
+          onRetry: () => {
+            retries += 1;
+            if (retries === 1) lock.release();
+          },
+        });
       } finally {
-        await exited;
+        exitCode = await lock.close();
       }
+      expect(retries).toBeGreaterThanOrEqual(1);
+      expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("new");
+      expect(await readdir(directory)).toEqual(["book.xlsx"]);
     },
     15_000,
   );
@@ -224,17 +507,26 @@ describe("replaceHostFile on Windows", () => {
       const source = path.join(directory, "book.tmp");
       await writeFile(target, "old");
       await writeFile(source, "new");
-      const { exited } = await holdOpen(target, 6_000);
+      let retries = 0;
+      let exitCode: number | null;
+      const lock = await holdOpen(target);
       try {
-        const error = await replaceHostFile(source, target).then(
+        const error = await replaceHostFile(source, target, undefined, {
+          onRetry: () => {
+            retries += 1;
+          },
+        }).then(
           () => null,
           (reason: NodeJS.ErrnoException) => reason,
         );
         expect(["EPERM", "EACCES", "EBUSY"]).toContain(error?.code);
+        expect(retries).toBeGreaterThan(2);
       } finally {
-        await exited;
+        exitCode = await lock.close();
       }
+      expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("old");
+      expect(await readFile(source, "utf8")).toBe("new");
     },
     20_000,
   );
