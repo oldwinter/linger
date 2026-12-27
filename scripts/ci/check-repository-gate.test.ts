@@ -508,7 +508,8 @@ describe("app-linted paths", () => {
         ),
       ) as { scripts?: { lint?: string } };
       const lint = (manifest.scripts?.lint ?? "").split(/\s+/);
-      if (packageDirectory === "apps/web" && lint[0] === "node") {
+      if (packageDirectory === "apps/web") {
+        expect(lint[0]).toBe("node");
         expect(lint[1]).toBe("../../scripts/lint-web.mjs");
         expect(lint).toContain("--max-warnings=0");
         expect(WEB_LINT_DEFAULT_TARGETS).toContain(relative);
