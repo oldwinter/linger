@@ -479,6 +479,7 @@
     <string name="ondevice_hex_pack_simple_install_btn">Install chip accelerator</string>
     <string name="ondevice_hex_pack_simple_busy_fmt">Installing chip accelerator… %1$d%%</string>
     <string name="ondevice_hex_pack_simple_busy">Preparing chip accelerator…</string>
+    <string name="ondevice_hex_pack_simple_removing">Removing chip accelerator…</string>
     <string name="ondevice_hex_pack_simple_installed">Installed</string>
     <string name="ondevice_hex_pack_simple_bundled">Built into app</string>
     <string name="ondevice_hex_pack_simple_remove_btn">Uninstall</string>
@@ -510,6 +511,7 @@
     <string name="ondevice_htp_safe_simple_recovered">Chip acceleration is back on.</string>
     <string name="ondevice_htp_safe_simple_still_tripped">Could not re-enable chip acceleration yet; continuing in stable mode.</string>
     <string name="ondevice_htp_safe_simple_failed">Reset did not complete. Please try again later.</string>
+    <string name="ondevice_htp_safe_dismiss_a11y">Dismiss notice</string>
 
     <string name="ondevice_htp_safe_expert_title_fmt">Safe Mode · Fallback to %1$s</string>
     <string name="ondevice_htp_safe_expert_body_fmt">FastRPC circuit breaker tripped to prevent crashes; running safely on %1$s.</string>

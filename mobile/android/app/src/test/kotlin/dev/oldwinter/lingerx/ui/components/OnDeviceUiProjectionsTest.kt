@@ -228,6 +228,7 @@ class OnDeviceUiProjectionsTest {
             "ondevice_hex_pack_simple_install_btn",
             "ondevice_hex_pack_simple_busy_fmt",
             "ondevice_hex_pack_simple_busy",
+            "ondevice_hex_pack_simple_removing",
             "ondevice_hex_pack_simple_installed",
             "ondevice_hex_pack_simple_bundled",
             "ondevice_hex_pack_simple_remove_btn",
@@ -241,6 +242,7 @@ class OnDeviceUiProjectionsTest {
             "ondevice_htp_safe_simple_recovered",
             "ondevice_htp_safe_simple_still_tripped",
             "ondevice_htp_safe_simple_failed",
+            "ondevice_htp_safe_dismiss_a11y",
             "ondevice_engram_preflight_title_simple",
             "ondevice_engram_active_simple",
             "ondevice_engram_upgrade_simple",
@@ -1483,7 +1485,7 @@ class OnDeviceUiProjectionsTest {
         assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS, downloadingHex.status)
         assertEquals(50, downloadingHex.progressPercent)
 
-        // 7. Defensive UNSUPPORTED_SOC error mapping.
+        // 7. Defensive UNSUPPORTED_SOC / UNSUPPORTED_API hide retry button; transient errors allow retry.
         val errHex = OnDeviceUiProjections.projectHexagonPackGuidance(
             snapActiveHtpHw,
             hexNotInstalled.copy(
@@ -1493,6 +1495,62 @@ class OnDeviceUiProjectionsTest {
         )
         assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.ERROR, errHex.status)
         assertEquals(OnDeviceUiProjections.HexagonPackErrorKind.UNSUPPORTED_SOC, errHex.errorKind)
+        assertFalse("Terminal UNSUPPORTED_SOC error must hide Retry CTA", errHex.canRetry)
+
+        val errApiHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.ERROR,
+                errorCode = NativePackErrorCode.UNSUPPORTED_ANDROID_API,
+            ),
+        )
+        assertFalse("Terminal UNSUPPORTED_API error must hide Retry CTA", errApiHex.canRetry)
+
+        val errNetHex = OnDeviceUiProjections.projectHexagonPackGuidance(
+            snapActiveHtpHw,
+            hexNotInstalled.copy(
+                phase = NativePackPhase.ERROR,
+                errorCode = NativePackErrorCode.NETWORK,
+            ),
+        )
+        assertTrue("Transient NETWORK error must allow Retry CTA", errNetHex.canRetry)
+
+        // 8. Non-DOWNLOADING busy phases (REMOVING / RESOLVING / VERIFYING / INSTALLING) with stale
+        //    downloadedBytes == totalBytes MUST output progressPercent == null (never fake 100%) and
+        //    Simple mode REMOVING MUST map to dedicated REMOVING copy + synchronous double-tap guard.
+        for (nonDownloadBusyPhase in listOf(
+            NativePackPhase.REMOVING,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+        )) {
+            val staleBytesPack = hexNotInstalled.copy(
+                phase = nonDownloadBusyPhase,
+                downloadedBytes = 7_759_802L,
+                totalBytes = 7_759_802L,
+            )
+            val busyProj = OnDeviceUiProjections.projectHexagonPackGuidance(snapActiveHtpHw, staleBytesPack)
+            assertEquals(OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS, busyProj.status)
+            assertNull(
+                "Busy phase $nonDownloadBusyPhase must not emit stale 100% progressPercent",
+                busyProj.progressPercent,
+            )
+        }
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.REMOVING,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.REMOVING, null),
+        )
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.DOWNLOADING_WITH_PERCENT,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.DOWNLOADING, 50),
+        )
+        assertEquals(
+            OnDeviceUiProjections.SimpleHexagonBusyCopyKind.PREPARING_OR_INSTALLING,
+            OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(NativePackPhase.INSTALLING, null),
+        )
+        assertTrue(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = false, packIsBusy = false))
+        assertFalse(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = true, packIsBusy = false))
+        assertFalse(OnDeviceUiProjections.canStartHexagonPackAction(localActionBusy = false, packIsBusy = true))
     }
 
     @Test
@@ -1539,6 +1597,47 @@ class OnDeviceUiProjectionsTest {
         assertTrue(banner.visible)
         assertTrue(banner.canReset)
         assertEquals("Vulkan (Adreno 830)", banner.fallbackBackendLabel)
+
+        // Re-tripped safe mode while local resetState is still RECOVERED MUST normalize back to IDLE
+        // so UI never displays green "Recovered" copy alongside an active "Reset" button.
+        val recoveredResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState(
+            phase = OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED,
+            inProgress = false,
+        )
+        val retrippedBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(trippedState, recoveredResetState)
+        assertTrue(retrippedBanner.visible)
+        assertTrue(retrippedBanner.canReset)
+        assertEquals(OnDeviceUiProjections.HtpSafeModeResetPhase.IDLE, retrippedBanner.resetState.phase)
+
+        // Simple-mode HUD yields RECOVERED banner to active runtime statuses (GENERATING / THERMAL / MEMORY_SELF_PROTECTED).
+        val recoveredIdleState = trippedState.copy(
+            hardware = snapTrippedHw.copy(htpSafeModeTripped = false, htpAvailable = true, thermalStatus = "nominal"),
+            isGenerating = false,
+        )
+        val recoveredBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(recoveredIdleState, recoveredResetState)
+        assertTrue(recoveredBanner.visible)
+        assertTrue(OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(recoveredIdleState, recoveredBanner))
+
+        val generatingState = recoveredIdleState.copy(isGenerating = true, enginePhase = EngineRuntimePhase.GENERATING)
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters GENERATING",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(generatingState, recoveredBanner),
+        )
+        val thermalState = recoveredIdleState.copy(
+            hardware = recoveredIdleState.hardware.copy(thermalStatus = "fair"),
+        )
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters THERMAL_PACING",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(thermalState, recoveredBanner),
+        )
+        val memProtectedState = recoveredIdleState.copy(
+            loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+            liveHud = LiveInferenceHudSample(memoryTrimState = "budget_parked", residentExpertsMb = 1200),
+        )
+        assertFalse(
+            "RECOVERED banner must yield when Simple HUD enters MEMORY_SELF_PROTECTED",
+            OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(memProtectedState, recoveredBanner),
+        )
 
         // Non-Qualcomm device hides safe-mode banner even if flag is erroneously true.
         val dimensityBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(

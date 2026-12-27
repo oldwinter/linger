@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -73,6 +74,7 @@ fun OnDeviceLiveHudCapsule(
     onParkExpertMemory: (() -> Unit)? = null,
     htpResetState: OnDeviceUiProjections.HtpSafeModeRecoveryState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
     onResetHtpSafeMode: (() -> Unit)? = null,
+    onDismissHtpRecovered: (() -> Unit)? = null,
 ) {
     if (state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) return
 
@@ -96,7 +98,7 @@ fun OnDeviceLiveHudCapsule(
     }
 
     if (interfaceMode == InterfaceMode.SIMPLE) {
-        if (htpSafeBanner.visible && onResetHtpSafeMode != null) {
+        if (onResetHtpSafeMode != null && OnDeviceUiProjections.shouldShowSimpleHudHtpBanner(state, htpSafeBanner)) {
             Box(
                 modifier = modifier
                     .fillMaxWidth()
@@ -107,6 +109,7 @@ fun OnDeviceLiveHudCapsule(
                     banner = htpSafeBanner,
                     interfaceMode = InterfaceMode.SIMPLE,
                     onResetHtpSafeMode = onResetHtpSafeMode,
+                    onDismissRecovered = onDismissHtpRecovered,
                     compact = true,
                 )
             }
@@ -162,13 +165,17 @@ fun OnDeviceLiveHudCapsule(
         modifier = modifier
             .fillMaxWidth()
             .background(colors.canvas)
-            .clickable(role = Role.Button) { expanded = !expanded }
-            .semantics { contentDescription = toggleA11y }
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = TownTheme.spacing.touchTarget)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .semantics { contentDescription = toggleA11y }
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -233,6 +240,7 @@ fun OnDeviceLiveHudCapsule(
                 banner = htpSafeBanner,
                 interfaceMode = InterfaceMode.EXPERT,
                 onResetHtpSafeMode = onResetHtpSafeMode,
+                onDismissRecovered = onDismissHtpRecovered,
                 compact = true,
             )
         }

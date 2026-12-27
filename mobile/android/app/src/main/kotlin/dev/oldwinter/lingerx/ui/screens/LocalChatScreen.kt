@@ -180,6 +180,21 @@ fun LocalChatScreen(
         }
     }
 
+    LaunchedEffect(state.htpSafeModeTripped) {
+        if (state.htpSafeModeTripped && !htpResetState.inProgress) {
+            htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+        }
+    }
+
+    LaunchedEffect(htpResetState.phase) {
+        if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+            delay(4_500L)
+            if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+                htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+            }
+        }
+    }
+
     LaunchedEffect(state.inferPack.phase, pendingUpgradeState) {
         val (nextState, action) = OnDeviceUiProjections.advancePendingPackUpgradeState(
             state = pendingUpgradeState,
@@ -483,6 +498,7 @@ fun LocalChatScreen(
             onParkExpertMemory = { triggerManualParkExpertMemory() },
             htpResetState = htpResetState,
             onResetHtpSafeMode = { triggerResetHtpSafeMode() },
+            onDismissHtpRecovered = { htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState() },
         )
 
         if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {

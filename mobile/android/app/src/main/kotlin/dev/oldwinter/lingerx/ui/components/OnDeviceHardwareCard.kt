@@ -81,6 +81,7 @@ fun OnDeviceHardwareHealthCard(
     hexagonActionInProgress: Boolean = false,
     htpResetState: OnDeviceUiProjections.HtpSafeModeRecoveryState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
     onResetHtpSafeMode: () -> Unit = {},
+    onDismissHtpRecovered: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val telemetry = TownTheme.telemetry
@@ -134,6 +135,7 @@ fun OnDeviceHardwareHealthCard(
                     onCancelHexagonPack = onCancelHexagonPack,
                     onRemoveHexagonPack = onRemoveHexagonPack,
                     onResetHtpSafeMode = onResetHtpSafeMode,
+                    onDismissHtpRecovered = onDismissHtpRecovered,
                 )
             } else {
                 val guidance = projection.inferPackGuidance
@@ -158,6 +160,7 @@ fun OnDeviceHardwareHealthCard(
                         banner = htpSafeBanner,
                         interfaceMode = InterfaceMode.EXPERT,
                         onResetHtpSafeMode = onResetHtpSafeMode,
+                        onDismissRecovered = onDismissHtpRecovered,
                     )
                 }
 
@@ -442,7 +445,7 @@ fun OnDeviceHardwareHealthCard(
                         OnDeviceUiProjections.formatHonestActiveBackend(
                             hardware = state.hardware,
                             hexagonPack = state.hexagonPack,
-                            activeBackend = state.activeBackendLabel,
+                            activeBackend = rawActiveBackend,
                             engineFamily = state.activeEngineFamily,
                         ),
                     )
@@ -728,6 +731,7 @@ fun HtpSafeModeRecoveryBanner(
     interfaceMode: InterfaceMode,
     onResetHtpSafeMode: () -> Unit,
     modifier: Modifier = Modifier,
+    onDismissRecovered: (() -> Unit)? = null,
     compact: Boolean = false,
 ) {
     if (!banner.visible) return
@@ -781,6 +785,15 @@ fun HtpSafeModeRecoveryBanner(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (isRecovered && onDismissRecovered != null) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_close,
+                        contentDescription = stringResource(R.string.ondevice_htp_safe_dismiss_a11y),
+                        tint = colors.inkMuted,
+                        iconSize = 15.dp,
+                        onClick = onDismissRecovered,
+                    )
+                }
             }
             if (!isRecovered) {
                 val bodyText = when (resetPhase) {
@@ -840,6 +853,15 @@ fun HtpSafeModeRecoveryBanner(
                     },
                     modifier = Modifier.weight(1f),
                 )
+                if (isRecovered && onDismissRecovered != null) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_close,
+                        contentDescription = stringResource(R.string.ondevice_htp_safe_dismiss_a11y),
+                        tint = colors.inkMuted,
+                        iconSize = 15.dp,
+                        onClick = onDismissRecovered,
+                    )
+                }
             }
         }
 
@@ -885,6 +907,7 @@ private fun SimpleHardwareHealthBody(
     onCancelHexagonPack: () -> Unit,
     onRemoveHexagonPack: () -> Unit,
     onResetHtpSafeMode: () -> Unit,
+    onDismissHtpRecovered: (() -> Unit)?,
 ) {
     val colors = TownTheme.colors
     val line1Res = when (projection.tier) {
@@ -920,6 +943,7 @@ private fun SimpleHardwareHealthBody(
             banner = htpSafeBanner,
             interfaceMode = InterfaceMode.SIMPLE,
             onResetHtpSafeMode = onResetHtpSafeMode,
+            onDismissRecovered = onDismissHtpRecovered,
         )
     }
 
@@ -1108,10 +1132,10 @@ private fun SimpleHexagonPackSection(
                 )
             }
             OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS -> {
-                val frac = pack.downloadFraction
-                if (frac != null) {
+                val pct = guidance.progressPercent
+                if (pack.phase == NativePackPhase.DOWNLOADING && pct != null) {
                     LinearProgressIndicator(
-                        progress = { frac },
+                        progress = { (pct / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(),
                         color = colors.ink,
                         trackColor = colors.muted,
@@ -1123,17 +1147,21 @@ private fun SimpleHexagonPackSection(
                         trackColor = colors.muted,
                     )
                 }
+                val busyText = when (OnDeviceUiProjections.resolveSimpleHexagonBusyCopyKind(pack.phase, pct)) {
+                    OnDeviceUiProjections.SimpleHexagonBusyCopyKind.REMOVING ->
+                        stringResource(R.string.ondevice_hex_pack_simple_removing)
+                    OnDeviceUiProjections.SimpleHexagonBusyCopyKind.DOWNLOADING_WITH_PERCENT ->
+                        stringResource(R.string.ondevice_hex_pack_simple_busy_fmt, pct ?: 0)
+                    OnDeviceUiProjections.SimpleHexagonBusyCopyKind.PREPARING_OR_INSTALLING ->
+                        stringResource(R.string.ondevice_hex_pack_simple_busy)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = if (guidance.progressPercent != null) {
-                            stringResource(R.string.ondevice_hex_pack_simple_busy_fmt, guidance.progressPercent)
-                        } else {
-                            stringResource(R.string.ondevice_hex_pack_simple_busy)
-                        },
+                        text = busyText,
                         style = TownTheme.typography.badge.tabular(),
                         color = colors.inkSecondary,
                         modifier = Modifier.weight(1f),
@@ -1186,12 +1214,14 @@ private fun SimpleHexagonPackSection(
                     style = TownTheme.typography.meta,
                     color = colors.danger,
                 )
-                TownSecondaryButton(
-                    label = stringResource(R.string.ondevice_hex_pack_simple_retry_btn),
-                    enabled = !actionInProgress,
-                    onClick = onInstall,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (guidance.canRetry) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.ondevice_hex_pack_simple_retry_btn),
+                        enabled = !actionInProgress,
+                        onClick = onInstall,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             else -> Unit
         }
@@ -1322,10 +1352,10 @@ private fun ExpertHexagonPackSection(
         )
 
         if (guidance.status == OnDeviceUiProjections.HexagonPackUiStatus.IN_PROGRESS) {
-            val frac = pack.downloadFraction
-            if (frac != null) {
+            val pct = guidance.progressPercent
+            if (pack.phase == NativePackPhase.DOWNLOADING && pct != null) {
                 LinearProgressIndicator(
-                    progress = { frac },
+                    progress = { (pct / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                     color = colors.ink,
                     trackColor = colors.muted,
@@ -1398,14 +1428,16 @@ private fun ExpertHexagonPackSection(
                     }
                 }
                 OnDeviceUiProjections.HexagonPackUiStatus.ERROR -> {
-                    TownCompactButton(
-                        label = stringResource(R.string.ondevice_hw_pack_retry_btn),
-                        primary = true,
-                        enabled = !actionInProgress,
-                        fillWidth = true,
-                        onClick = onInstall,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (guidance.canRetry) {
+                        TownCompactButton(
+                            label = stringResource(R.string.ondevice_hw_pack_retry_btn),
+                            primary = true,
+                            enabled = !actionInProgress,
+                            fillWidth = true,
+                            onClick = onInstall,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 else -> Unit
             }

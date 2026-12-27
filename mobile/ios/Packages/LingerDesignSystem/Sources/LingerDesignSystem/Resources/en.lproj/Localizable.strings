@@ -2310,8 +2310,10 @@
 "ondevice_hex_pack_simple_install_btn" = "Install chip accelerator";
 "ondevice_hex_pack_simple_installed" = "Installed";
 "ondevice_hex_pack_simple_remove_btn" = "Uninstall";
+"ondevice_hex_pack_simple_removing" = "Removing chip accelerator…";
 "ondevice_hex_pack_simple_retry_btn" = "Retry install";
 "ondevice_hex_pack_simple_title" = "Qualcomm chip accelerator";
+"ondevice_htp_safe_dismiss_a11y" = "Dismiss notice";
 "ondevice_htp_safe_expert_body_fmt" = "FastRPC circuit breaker tripped to prevent crashes; running safely on %1$@.";
 "ondevice_htp_safe_expert_btn" = "Reset HTP safe mode & re-probe";
 "ondevice_htp_safe_expert_busy" = "Resetting safe mode & re-probing…";

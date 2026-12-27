@@ -137,13 +137,22 @@ fun OnDeviceSettingsScreen(
     }
 
     fun triggerHexagonPackAction(action: () -> Unit) {
-        if (hexagonActionInProgress) return
-        scope.launch {
-            OnDeviceUiProjections.executePackActionGuarded(
-                isBusy = { hexagonActionInProgress },
-                setBusy = { hexagonActionInProgress = it },
-                action = { action() },
+        if (!OnDeviceUiProjections.canStartHexagonPackAction(
+                localActionBusy = hexagonActionInProgress,
+                packIsBusy = controller.state.value.hexagonPack.isBusy,
             )
+        ) {
+            return
+        }
+        hexagonActionInProgress = true
+        scope.launch {
+            try {
+                action()
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                hexagonActionInProgress = false
+            }
         }
     }
 
@@ -156,6 +165,21 @@ fun OnDeviceSettingsScreen(
                 performReset = { controller.resetHtpSafeModeSync() },
                 isStillTrippedAfterReset = { controller.state.value.htpSafeModeTripped },
             )
+        }
+    }
+
+    LaunchedEffect(state.htpSafeModeTripped) {
+        if (state.htpSafeModeTripped && !htpResetState.inProgress) {
+            htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+        }
+    }
+
+    LaunchedEffect(htpResetState.phase) {
+        if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+            delay(4_500L)
+            if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+                htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+            }
         }
     }
 
@@ -318,6 +342,7 @@ fun OnDeviceSettingsScreen(
             hexagonActionInProgress = hexagonActionInProgress,
             htpResetState = htpResetState,
             onResetHtpSafeMode = { triggerResetHtpSafeMode() },
+            onDismissHtpRecovered = { htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState() },
         )
 
         // 2. Android On-Device Model Center

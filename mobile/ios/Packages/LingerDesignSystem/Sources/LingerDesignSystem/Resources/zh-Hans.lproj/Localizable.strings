@@ -2310,8 +2310,10 @@
 "ondevice_hex_pack_simple_install_btn" = "安装芯片加速包";
 "ondevice_hex_pack_simple_installed" = "已安装";
 "ondevice_hex_pack_simple_remove_btn" = "卸载";
+"ondevice_hex_pack_simple_removing" = "正在移除芯片加速包…";
 "ondevice_hex_pack_simple_retry_btn" = "重试安装";
 "ondevice_hex_pack_simple_title" = "高通芯片专属加速包";
+"ondevice_htp_safe_dismiss_a11y" = "关闭提示";
 "ondevice_htp_safe_expert_body_fmt" = "FastRPC 防闪退熔断已触发，当前自动回退至 %1$@ 稳定运行。";
 "ondevice_htp_safe_expert_btn" = "重置 HTP 安全熔断并重新探测";
 "ondevice_htp_safe_expert_busy" = "正在重置安全熔断并重新探测…";

@@ -655,15 +655,7 @@ private fun ModelCenterRow(
                         color = colors.warnText,
                     )
                 }
-                OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> {
-                    if (interfaceMode == InterfaceMode.SIMPLE) {
-                        Text(
-                            text = stringResource(R.string.ondevice_engram_upgrade_simple),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkMuted,
-                        )
-                    }
-                }
+                OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> Unit
                 OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE -> Unit
             }
         }

@@ -479,6 +479,7 @@
     <string name="ondevice_hex_pack_simple_install_btn">安装芯片加速包</string>
     <string name="ondevice_hex_pack_simple_busy_fmt">正在安装芯片加速包… %1$d%%</string>
     <string name="ondevice_hex_pack_simple_busy">正在准备芯片加速包…</string>
+    <string name="ondevice_hex_pack_simple_removing">正在移除芯片加速包…</string>
     <string name="ondevice_hex_pack_simple_installed">已安装</string>
     <string name="ondevice_hex_pack_simple_bundled">已随应用内置</string>
     <string name="ondevice_hex_pack_simple_remove_btn">卸载</string>
@@ -510,6 +511,7 @@
     <string name="ondevice_htp_safe_simple_recovered">已恢复芯片加速</string>
     <string name="ondevice_htp_safe_simple_still_tripped">暂未能恢复芯片加速，将继续使用稳定运行模式。</string>
     <string name="ondevice_htp_safe_simple_failed">重新尝试未能完成，请稍后再试。</string>
+    <string name="ondevice_htp_safe_dismiss_a11y">关闭提示</string>
 
     <string name="ondevice_htp_safe_expert_title_fmt">安全熔断已触发 · 已降级至 %1$s</string>
     <string name="ondevice_htp_safe_expert_body_fmt">FastRPC 防闪退熔断已触发，当前自动回退至 %1$s 稳定运行。</string>

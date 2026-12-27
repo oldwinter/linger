@@ -269,6 +269,12 @@ object OnDeviceUiProjections {
         GENERIC,
     }
 
+    enum class SimpleHexagonBusyCopyKind {
+        DOWNLOADING_WITH_PERCENT,
+        PREPARING_OR_INSTALLING,
+        REMOVING,
+    }
+
     data class HexagonPackGuidanceProjection(
         val visible: Boolean,
         val status: HexagonPackUiStatus,
@@ -283,6 +289,7 @@ object OnDeviceUiProjections {
         val progressPercent: Int?,
         val errorKind: HexagonPackErrorKind,
         val errorDetail: String?,
+        val canRetry: Boolean = false,
     )
 
     enum class HtpSafeModeResetPhase {
@@ -571,7 +578,14 @@ object OnDeviceUiProjections {
             status != HexagonPackUiStatus.UNSUPPORTED_API
         val canRemove = hexagonPack.isReady && hexagonPack.installSource == NativePackInstallSource.SPLIT_INSTALLED
         val isBundled = hexagonPack.isReady && hexagonPack.installSource == NativePackInstallSource.BUNDLED
-        val pct = hexagonPack.downloadFraction?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
+        val pct = if (hexagonPack.phase == NativePackPhase.DOWNLOADING) {
+            hexagonPack.downloadFraction?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
+        } else {
+            null
+        }
+        val canRetry = status == HexagonPackUiStatus.ERROR &&
+            errorKind != HexagonPackErrorKind.UNSUPPORTED_SOC &&
+            errorKind != HexagonPackErrorKind.UNSUPPORTED_API
 
         return HexagonPackGuidanceProjection(
             visible = visible,
@@ -587,12 +601,36 @@ object OnDeviceUiProjections {
             progressPercent = pct,
             errorKind = errorKind,
             errorDetail = hexagonPack.errorDetail,
+            canRetry = canRetry,
         )
     }
 
     /**
+     * Resolves Simple-mode busy copy for Hexagon pack transitions so `REMOVING` never
+     * displays install/downloading copy or stale percentages.
+     */
+    fun resolveSimpleHexagonBusyCopyKind(
+        phase: NativePackPhase,
+        progressPercent: Int?,
+    ): SimpleHexagonBusyCopyKind = when {
+        phase == NativePackPhase.REMOVING -> SimpleHexagonBusyCopyKind.REMOVING
+        phase == NativePackPhase.DOWNLOADING && progressPercent != null ->
+            SimpleHexagonBusyCopyKind.DOWNLOADING_WITH_PERCENT
+        else -> SimpleHexagonBusyCopyKind.PREPARING_OR_INSTALLING
+    }
+
+    /**
+     * Synchronous double-tap / concurrency guard checked before launching a Hexagon pack action.
+     */
+    fun canStartHexagonPackAction(
+        localActionBusy: Boolean,
+        packIsBusy: Boolean,
+    ): Boolean = !localActionBusy && !packIsBusy
+
+    /**
      * Projects the HTP FastRPC safe-mode circuit-breaker recovery banner for Qualcomm devices.
      * Strictly hidden on non-Qualcomm devices.
+     * Normalizes contradictory `htpSafeModeTripped == true && phase == RECOVERED` back to `IDLE`.
      */
     fun projectHtpSafeModeBanner(
         state: OnDeviceUiState,
@@ -608,16 +646,45 @@ object OnDeviceUiProjections {
                 canReset = false,
             )
         }
-        val showOutcome = resetState.inProgress || resetState.phase != HtpSafeModeResetPhase.IDLE
+        val normalizedResetState = if (state.htpSafeModeTripped && resetState.phase == HtpSafeModeResetPhase.RECOVERED) {
+            HtpSafeModeRecoveryState()
+        } else {
+            resetState
+        }
+        val showOutcome = normalizedResetState.inProgress || normalizedResetState.phase != HtpSafeModeResetPhase.IDLE
         val visible = state.htpSafeModeTripped || showOutcome
         val fallbackLabel = resolveHonestNonHtpBackend(hw, state.activeEngineFamily)
         return HtpSafeModeBannerProjection(
             visible = visible,
             detectedArch = resolveDetectedHtpArch(hw),
             fallbackBackendLabel = fallbackLabel,
-            resetState = resetState,
-            canReset = state.htpSafeModeTripped && !resetState.inProgress,
+            resetState = normalizedResetState,
+            canReset = state.htpSafeModeTripped && !normalizedResetState.inProgress,
         )
+    }
+
+    /**
+     * Determines whether Simple-mode Live HUD should render the HTP safe-mode recovery banner
+     * instead of the standard runtime status strip:
+     * - Always shows when safe mode is actively tripped, resetting, still tripped, or failed.
+     * - When in post-recovery `RECOVERED` state, yields to active runtime statuses
+     *   (`GENERATING`, `THERMAL_PACING`, `MEMORY_SELF_PROTECTED`, `LOADING_MODEL`) so it never
+     *   hijacks or hides live conversation notices.
+     */
+    fun shouldShowSimpleHudHtpBanner(
+        state: OnDeviceUiState,
+        banner: HtpSafeModeBannerProjection,
+    ): Boolean {
+        if (!banner.visible) return false
+        if (banner.resetState.phase == HtpSafeModeResetPhase.RECOVERED) {
+            val runtimeStatus = projectLiveHudSimple(state)
+            if (runtimeStatus != LiveHudSimpleStatus.OFFLINE_READY &&
+                runtimeStatus != LiveHudSimpleStatus.NO_MODEL
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     /**
