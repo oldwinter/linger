@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 var (
@@ -32,6 +33,131 @@ type ExternalAttribution struct {
 }
 
 type herdrCoreToolContextKey struct{}
+type readOnlySweepRouteDeniedContextKey struct{}
+
+// WithReadOnlySweepRouteDenied marks ctx as targeting an Agent API route that
+// route-level policy forbids under policy_mode == "read_only_sweep".
+func WithReadOnlySweepRouteDenied(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlySweepRouteDeniedContextKey{}, true)
+}
+
+// ReadOnlySweepRouteDeniedFromContext reports whether ctx targets an Agent API
+// route forbidden under policy_mode == "read_only_sweep".
+func ReadOnlySweepRouteDeniedFromContext(ctx context.Context) bool {
+	denied, _ := ctx.Value(readOnlySweepRouteDeniedContextKey{}).(bool)
+	return denied
+}
+
+// IsLegacyReadOnlySweep reports whether a legacy th_agent_* bearer credential
+// is currently restricted by policy_mode == "read_only_sweep" (via an active
+// Look Around sweep or a bound read_only_sweep local Run).
+//
+// Legacy credentials are authenticated before inspecting sweep state so
+// unauthenticated callers cannot probe execution state. Non-legacy credentials
+// return (false, nil).
+func (s *Service) IsLegacyReadOnlySweep(ctx context.Context, token string) (bool, error) {
+	if !strings.HasPrefix(token, "th_agent_") {
+		return false, nil
+	}
+	if s == nil || s.pool == nil {
+		return false, ErrCredentialInvalid
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return s.IsLegacyReadOnlySweepInTx(ctx, tx, token)
+}
+
+// IsLegacyReadOnlySweepInTx reports whether a legacy th_agent_* bearer
+// credential is currently restricted by policy_mode == "read_only_sweep" within tx.
+func (s *Service) IsLegacyReadOnlySweepInTx(ctx context.Context, tx pgx.Tx, token string) (bool, error) {
+	if !strings.HasPrefix(token, "th_agent_") {
+		return false, nil
+	}
+	if s == nil || tx == nil {
+		return false, ErrCredentialInvalid
+	}
+	signingKey, now, _, _ := s.snapshotConfig()
+	if len(signingKey) > 0 && len(agentcredential.RunTokenSigningKeyFromContext(ctx)) == 0 {
+		ctx = agentcredential.WithRunTokenSigningKey(ctx, signingKey)
+	}
+	if now != nil {
+		ctx = agentcredential.WithClock(ctx, now)
+	}
+	p, err := agentcredential.AuthenticateInTx(ctx, tx, token)
+	if errors.Is(err, agentcredential.ErrForbidden) {
+		return false, ErrForbidden
+	}
+	if errors.Is(err, agentcredential.ErrInvalid) {
+		return false, ErrCredentialInvalid
+	}
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(p.TenantID) == "" || strings.TrimSpace(p.AgentActorID) == "" || strings.TrimSpace(p.AgentID) == "" {
+		return false, ErrCredentialInvalid
+	}
+	if p.AgentType != "general" && p.AgentType != "anotherme" {
+		return false, ErrForbidden
+	}
+	target := TargetFromContext(ctx)
+	if !validTargetShape(target) {
+		return false, ErrInvalid
+	}
+	auth := Authorization{
+		Principal:  &p,
+		Target:     target,
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	return resolveLegacyReadOnlySweepInTx(ctx, tx, &auth)
+}
+
+func resolveLegacyReadOnlySweepInTx(ctx context.Context, tx pgx.Tx, auth *Authorization) (bool, error) {
+	if auth == nil || auth.Principal == nil || auth.Principal.IsRunToken() {
+		return false, nil
+	}
+	if auth.Target.Kind == "thread" && auth.DocumentID == "" {
+		docID, err := store.New(tx).GetRoomDocumentCommentThreadDocumentID(ctx, store.GetRoomDocumentCommentThreadDocumentIDParams{
+			ThreadID: auth.Target.ID,
+			TenantID: auth.TenantID,
+		})
+		if err == nil && docID != "" {
+			auth.DocumentID = docID
+			auth.Target = Target{Kind: "document", ID: docID}
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+	}
+	runClaim := messagecreation.RunClaim(ctx)
+	matchedActiveTarget := false
+	if runClaim != "" {
+		if !validAuthTokenField(runClaim, 256) {
+			return false, ErrInvalid
+		}
+		var err error
+		matchedActiveTarget, err = applyActiveLocalRunConstraints(ctx, tx, auth, runClaim)
+		if auth.IsReadOnlySweep() {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := checkLegacyActiveLookAroundSweep(ctx, tx, auth, matchedActiveTarget); err != nil {
+		return false, err
+	}
+	if auth.IsReadOnlySweep() {
+		return true, nil
+	}
+	if !matchedActiveTarget {
+		if err := checkLegacyActiveSweepLocalRun(ctx, tx, auth); err != nil {
+			return false, err
+		}
+	}
+	return auth.IsReadOnlySweep(), nil
+}
 
 // WithHerdrCoreTool records the structured herdr-core tool name for the current
 // request so read_only_sweep enforcement can distinguish read-only inspection
@@ -120,11 +246,16 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 	}
 
 	// Enforce active Look Around read_only_sweep even if a legacy token is used.
-	if err := checkLegacyActiveLookAroundSweep(ctx, tx, auth); err != nil {
+	if err := checkLegacyActiveLookAroundSweep(ctx, tx, auth, matchedActiveTarget); err != nil {
 		return err
 	}
 
 	if !policyStage1SensitiveWrite(ctx, action, policy) {
+		if ReadOnlySweepRouteDeniedFromContext(ctx) && auth.PolicyMode != agentcredential.PolicyModeReadOnlySweep && !matchedActiveTarget {
+			if err := checkLegacyActiveSweepLocalRun(ctx, tx, auth); err != nil {
+				return err
+			}
+		}
 		if !matchedActiveTarget && !policy.ExternalNonOwnerAllowed {
 			if auth.Target.Kind == "" {
 				return checkLegacyActiveRestrictedRun(ctx, tx, auth)
@@ -399,11 +530,8 @@ func requireMatchingActiveLocalRun(ctx context.Context, tx pgx.Tx, auth *Authori
 	return nil
 }
 
-func checkLegacyActiveLookAroundSweep(ctx context.Context, tx pgx.Tx, auth *Authorization) error {
-	if auth.PolicyMode == agentcredential.PolicyModeReadOnlySweep {
-		return nil
-	}
-	if auth.Target.Kind != "" && auth.Target.Kind != agentcredential.ContextKindLookAround {
+func checkLegacyActiveLookAroundSweep(ctx context.Context, tx pgx.Tx, auth *Authorization, matchedActiveTarget bool) error {
+	if auth.PolicyMode == agentcredential.PolicyModeReadOnlySweep || matchedActiveTarget {
 		return nil
 	}
 	var lastStatus string
@@ -415,9 +543,72 @@ func checkLegacyActiveLookAroundSweep(ctx context.Context, tx pgx.Tx, auth *Auth
 	if err != nil {
 		return err
 	}
-	if lastStatus == "running" {
+	if lastStatus != "running" {
+		return nil
+	}
+	if auth.Target.Kind == "" || auth.Target.Kind == agentcredential.ContextKindLookAround {
+		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+		return nil
+	}
+	// A caller presenting a room/task/document target header without a matched
+	// active Run claim during a running Look Around sweep may only escape sweep
+	// mode when PostgreSQL confirms a live running non-sweep Run on that target.
+	hasDefaultTargetRun, err := hasActiveNonSweepRunForTarget(ctx, tx, auth)
+	if err != nil {
+		return err
+	}
+	if !hasDefaultTargetRun {
 		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	}
+	return nil
+}
+
+func hasActiveNonSweepRunForTarget(ctx context.Context, tx pgx.Tx, auth *Authorization) (bool, error) {
+	targetKind := auth.Target.Kind
+	targetID := auth.Target.ID
+	if targetKind == "room" && auth.RoomID != "" {
+		targetID = auth.RoomID
+	}
+	if targetKind == "document" && auth.DocumentID != "" {
+		targetID = auth.DocumentID
+	}
+	if targetKind != "room" && targetKind != "task" && targetKind != "document" {
+		return false, nil
+	}
+	return store.New(tx).HasActiveDefaultLocalRunForTarget(ctx, store.HasActiveDefaultLocalRunForTargetParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TargetKind:   targetKind,
+		TargetID:     targetID,
+	})
+}
+
+func checkLegacyActiveSweepLocalRun(ctx context.Context, tx pgx.Tx, auth *Authorization) error {
+	if auth.PolicyMode == agentcredential.PolicyModeReadOnlySweep {
+		return nil
+	}
+	targetKind := auth.Target.Kind
+	targetID := auth.Target.ID
+	if targetKind == "room" && auth.RoomID != "" {
+		targetID = auth.RoomID
+	}
+	if targetKind == "document" && auth.DocumentID != "" {
+		targetID = auth.DocumentID
+	}
+	runID, err := store.New(tx).GetActiveReadOnlySweepLocalRunID(ctx, store.GetActiveReadOnlySweepLocalRunIDParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TargetKind:   targetKind,
+		TargetID:     targetID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	auth.RunID = runID
+	auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	return nil
 }
 

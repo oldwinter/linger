@@ -44,11 +44,28 @@ export const MAX_TRANSCRIPT_BYTES = 4_000_000;
  */
 const transientOwnerMemos = new WeakMap<SessionlyCollection, string>();
 
+/**
+ * Holds personal vocabulary hints strictly in memory per SessionlyCollection
+ * instance so raw custom_vocabulary terms are NEVER serialized into
+ * collection.json on disk.
+ */
+const transientCustomVocabularies = new WeakMap<
+  SessionlyCollection,
+  readonly string[]
+>();
+
 /** Reads an in-memory owner memo attached to a SessionlyCollection, if present. */
 export function getTransientOwnerMemo(
   collection: SessionlyCollection,
 ): string | undefined {
   return transientOwnerMemos.get(collection);
+}
+
+/** Reads in-memory personal vocabulary terms attached to a SessionlyCollection, if present. */
+export function getTransientCustomVocabulary(
+  collection: SessionlyCollection,
+): readonly string[] | undefined {
+  return transientCustomVocabularies.get(collection);
 }
 
 export interface RecordingCandidate extends RecordingSessionSource {
@@ -63,6 +80,8 @@ export interface RecordingCandidate extends RecordingSessionSource {
   humanIsMember: boolean;
   /** Owner-private meeting memo kept strictly in memory (never written to collection.json). */
   ownerMemoMarkdown?: string;
+  /** Personal vocabulary terms kept strictly in memory (never written to collection.json). */
+  customVocabulary?: readonly string[];
   /** The recorder's private questions and task requests; set only when the recorder is the represented Human. */
   privateContext?: string;
 }
@@ -193,6 +212,8 @@ export async function queryRecordingCandidates(
       auto_format_instructions?: string | null;
       auto_format_variables?: string[] | null;
       summary_attendees?: string[] | null;
+      custom_vocabulary?: string[] | null;
+      summary_output_language?: string | null;
     }[]
   >`
     SELECT capture_id AS id, tenant_id, room_id, room_name, document_id,
@@ -202,7 +223,8 @@ export async function queryRecordingCandidates(
       owner_memo_markdown, summary_template_id, summary_template_name_en,
       summary_template_sections, summary_template_prompt_instructions,
       summary_template_allowed_variables, summary_length_mode,
-      auto_format_instructions, auto_format_variables, summary_attendees
+      auto_format_instructions, auto_format_variables, summary_attendees,
+      custom_vocabulary, summary_output_language
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
@@ -248,6 +270,17 @@ export async function queryRecordingCandidates(
           })()
         : {}),
       ...(row.output_language ? { outputLanguage: row.output_language } : {}),
+      ...(row.summary_output_language?.trim()
+        ? { summaryOutputLanguage: row.summary_output_language.trim() }
+        : {}),
+      ...(Array.isArray(row.custom_vocabulary)
+        ? (() => {
+            const vocab = row.custom_vocabulary
+              .map((term) => (typeof term === "string" ? term.trim() : ""))
+              .filter(Boolean);
+            return vocab.length > 0 ? { customVocabulary: vocab } : {};
+          })()
+        : {}),
       ...(row.owner_memo_markdown?.trim()
         ? { ownerMemoMarkdown: row.owner_memo_markdown.trim() }
         : {}),
@@ -562,6 +595,9 @@ export function recordingCollection(
         ? { attendees: candidate.attendees }
         : {}),
       outputLanguage: candidate.outputLanguage,
+      ...(candidate.summaryOutputLanguage
+        ? { summaryOutputLanguage: candidate.summaryOutputLanguage }
+        : {}),
       ...(candidate.summaryTemplateId
         ? { summaryTemplateId: candidate.summaryTemplateId }
         : {}),
@@ -638,10 +674,16 @@ export function recordingCollection(
       after: { messageId: documentVersionId, createdAt: readyAt },
     },
   };
-  // Attach ownerMemoMarkdown strictly in memory so writeAtomicJsonFile never
-  // persists raw owner memos to collection.json on disk.
+  // Attach ownerMemoMarkdown and customVocabulary strictly in memory so
+  // writeAtomicJsonFile never persists raw owner memos or personal vocabulary
+  // terms to collection.json on disk.
   if (candidate.ownerMemoMarkdown?.trim()) {
     transientOwnerMemos.set(collection, candidate.ownerMemoMarkdown.trim());
+  }
+  if (candidate.customVocabulary && candidate.customVocabulary.length > 0) {
+    transientCustomVocabularies.set(collection, [
+      ...candidate.customVocabulary,
+    ]);
   }
   return collection;
 }

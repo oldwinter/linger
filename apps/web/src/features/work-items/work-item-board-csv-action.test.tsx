@@ -1,24 +1,16 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
 import { WorkItemBoardExportMenu } from "./work-item-board-export-menu";
 import { createWorkItemDashboardFilters } from "./work-item-dashboard-filters";
 import { DEFAULT_WORK_ITEM_DASHBOARD_SORT } from "./work-item-sort";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
-
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: download.triggerArtifactDownload,
-  }),
-);
+const download = { triggerArtifactDownload: vi.fn() };
 
 beforeEach(() => {
   download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(2026, 6, 30, 12));
 });

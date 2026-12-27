@@ -72,7 +72,7 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 		return nil, err
 	}
 	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	proc, err := startACP(antigravityInvocation(program, r.profile, launchEnv), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
 	if err != nil {
 		if releaseAllTemp != nil {
 			_ = releaseAllTemp()

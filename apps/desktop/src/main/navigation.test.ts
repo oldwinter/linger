@@ -12,6 +12,7 @@ import {
   permissionAllowed,
   sameOrigin,
   sanitizeExternalHttpUrl,
+  isAboutSrcdocUrl,
   isSafeSubframeUrl,
   isSandboxedFragmentFrame,
   isLocalNetworkHost,
@@ -472,6 +473,37 @@ describe("window policy", () => {
         serverUrl: server,
       }),
     ).toBe(true);
+
+    // #2605: about:srcdoc URLs with #fragment or ?query must remain inside the #610 sandbox fence.
+    for (const srcdocVariant of [
+      "about:srcdoc#x",
+      "about:srcdoc?foo=bar",
+      "ABOUT:SRCDOC#section-1",
+      "about:srcdoc?a=1#b",
+    ]) {
+      expect(isAboutSrcdocUrl(srcdocVariant)).toBe(true);
+      expect(isSandboxedFragmentFrame({ url: srcdocVariant })).toBe(true);
+      expect(
+        allowSubframeNavigation({
+          url: "https://evil.example/steal",
+          frameUrl: srcdocVariant,
+          initiatorUrl: srcdocVariant,
+        }),
+      ).toBe(false);
+      expect(
+        allowDefaultSessionRequest({
+          url: "https://evil.example/exfil",
+          resourceType: "xhr",
+          frameUrl: srcdocVariant,
+          serverUrl: server,
+        }),
+      ).toBe(false);
+    }
+    expect(isAboutSrcdocUrl("about:blank#x")).toBe(false);
+    expect(isAboutSrcdocUrl("about:srcdoc2")).toBe(false);
+    for (const raw of ["about:src\tdoc", "\nabout:srcdoc", "about:srcdoc\0"]) {
+      expect(isAboutSrcdocUrl(raw)).toBe(false);
+    }
   });
 });
 

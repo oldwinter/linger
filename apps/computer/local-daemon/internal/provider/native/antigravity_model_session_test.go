@@ -18,6 +18,7 @@ import (
 )
 
 func TestAntigravityModelSessionsReuseProcessAndSubtractDeltaUsage(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -40,12 +41,12 @@ func TestAntigravityModelSessionsReuseProcessAndSubtractDeltaUsage(t *testing.T)
 		Executable: program,
 		Version:    "1.5.21",
 		Model:      "gemini-flash",
-		Environment: map[string]string{
+		Environment: withFakeGoRace(map[string]string{
 			"HOME":           userHome,
 			agyFakeEnv:       "model-invoke-json",
 			agyFakeRecordEnv: recordPath,
 			agyFakeMetaEnv:   metaPath,
-		},
+		}),
 		Dir:             workDir,
 		Root:            rootDir,
 		AuthFingerprint: "fp-1",
@@ -152,7 +153,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-heavy-input", agyFakeRecordEnv: recordPath},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-heavy-input", agyFakeRecordEnv: recordPath}),
 			Dir:         workDir,
 			Root:        rootDir,
 		}
@@ -178,7 +179,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-large-structured"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-large-structured"}),
 			Dir:         workDir,
 			Root:        rootDir,
 		}
@@ -205,7 +206,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke", agyFakeGateEnv: gate},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke", agyFakeGateEnv: gate}),
 			Dir:         workDir,
 			Root:        rootDir,
 		}
@@ -276,7 +277,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}),
 			Dir:         workDir,
 			Root:        sessRoot,
 		}
@@ -323,13 +324,13 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 				Executable: program,
 				Version:    "1.5.21",
 				Model:      "gemini-flash",
-				Environment: map[string]string{
+				Environment: withFakeGoRace(map[string]string{
 					"HOME":           t.TempDir(),
 					"Gemini_Api_Key": "  ",
 					"GOOGLE_API_KEY": "fixture-google-key",
 					agyFakeEnv:       fakeMode,
 					agyFakeRecordEnv: recordPath,
-				},
+				}),
 				Dir:  workDir,
 				Root: t.TempDir(),
 			}
@@ -389,7 +390,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-stream"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-stream"}),
 			Dir:         workDir,
 			Root:        t.TempDir(),
 		}
@@ -453,7 +454,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Version:       "1.5.21",
 			Model:         "unknown-model",
 			OfferedModels: []string{"unknown-model", "gemini-flash"},
-			Environment:   map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"},
+			Environment:   withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}),
 			Dir:           workDir,
 			Root:          t.TempDir(),
 		}
@@ -503,7 +504,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-multi-step-recovery", agyFakeRecordEnv: recordPath},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-multi-step-recovery", agyFakeRecordEnv: recordPath}),
 			Dir:         workDir,
 			Root:        t.TempDir(),
 		}
@@ -551,7 +552,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool-loop"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool-loop"}),
 			Dir:         workDir,
 			Root:        t.TempDir(),
 		}
@@ -601,7 +602,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-reminder-loop"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-reminder-loop"}),
 			Dir:         workDir,
 			Root:        t.TempDir(),
 		}
@@ -643,7 +644,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 			Executable:  program,
 			Version:     "1.5.21",
 			Model:       "gemini-flash",
-			Environment: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-turn2-tool-loop"},
+			Environment: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-turn2-tool-loop"}),
 			Dir:         workDir,
 			Root:        sessRoot,
 		}
@@ -690,6 +691,7 @@ func TestAntigravityModelSessionsRetiresOnMaxInputLimitAndBusyFallback(t *testin
 }
 
 func TestAntigravitySessionTurnUsageReconciliation(t *testing.T) {
+	t.Parallel()
 	stepSum := antigravityPrintUsage{InputTokens: 130, OutputTokens: 35, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
 
 	// Turn 1 with under-reported result.usage picks higher stepSum.

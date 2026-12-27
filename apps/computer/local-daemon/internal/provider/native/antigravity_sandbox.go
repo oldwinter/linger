@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	antigravitySweepSeedMaxBytes    = 4 << 20
-	antigravityStartupStderrMaxRune = 500
-	antigravitySweepPrefix          = "antigravity-sweep-"
-	antigravitySweepFallbackPrefix  = "linger-agy-sweep-"
+	antigravitySweepSeedMaxBytes        = 4 << 20
+	antigravityStartupStderrMaxRune     = 500
+	antigravitySweepPrefix              = "antigravity-sweep-"
+	antigravitySweepFallbackPrefix      = "linger-agy-sweep-"
+	antigravityForceFileTokenStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" //nolint:gosec // environment variable name, not a credential
 )
 
 // Protect every login path even when Keychain prevents staging the files.
@@ -44,14 +45,38 @@ var (
 )
 
 // antigravityLaunchEnv holds the effective runtime home, app data store root,
-// launch arguments, sandbox policy, and cleanup callback resolved for one
-// `agy acp` launch.
+// launch arguments, sandbox policy, child-only storage override flag, and
+// cleanup callback resolved for one `agy acp` launch.
 type antigravityLaunchEnv struct {
-	runtimeHome   string
-	storeRoot     string
-	launchArgs    []string
-	sandboxPolicy *procsandbox.Policy
-	cleanup       func() error
+	runtimeHome         string
+	storeRoot           string
+	launchArgs          []string
+	sandboxPolicy       *procsandbox.Policy
+	forceFileTokenStore bool
+	cleanup             func() error
+}
+
+// antigravityInvocation constructs the child Invocation for one `agy acp`
+// process. When host-Keychain projection is active, it injects
+// AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 strictly into the child process
+// environment slice without mutating profile.Env or host environment maps.
+func antigravityInvocation(program string, profile Profile, launchEnv antigravityLaunchEnv) Invocation {
+	inv := profileInvocation(program, nil, profile.Env)
+	if launchEnv.forceFileTokenStore {
+		inv.Env = setAntigravityChildEnvVar(inv.Env, antigravityForceFileTokenStorageEnv, "1")
+	}
+	return inv.WithSandbox(launchEnv.sandboxPolicy, profile.SandboxApplyOptions, profile.OnSandboxCleanup)
+}
+
+func setAntigravityChildEnvVar(entries []string, key, value string) []string {
+	out := make([]string, 0, len(entries)+1)
+	for _, entry := range entries {
+		if existingKey, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(existingKey, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
 }
 
 func antigravitySandboxReadOnlySweep(profile Profile) bool {
@@ -89,9 +114,10 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 			return antigravityLaunchEnv{}, err
 		}
 		return antigravityLaunchEnv{
-			runtimeHome: cleanHome,
-			storeRoot:   antigravityAppDataDir(cleanHome, profile.Env),
-			launchArgs:  launchArgs,
+			runtimeHome:         cleanHome,
+			storeRoot:           antigravityAppDataDir(cleanHome, profile.Env),
+			launchArgs:          launchArgs,
+			forceFileTokenStore: cleanHome != "" && daemonws.AntigravityRuntimeHomeKeychainProjected(cleanHome),
 		}, nil
 	}
 	if !profile.SandboxPolicy.ReadOnlySweep {
@@ -118,10 +144,11 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 		}
 		cloned.ReadOnlyPaths = readOnlyPaths
 		return antigravityLaunchEnv{
-			runtimeHome:   cleanHome,
-			storeRoot:     antigravityAppDataDir(cleanHome, profile.Env),
-			launchArgs:    launchArgs,
-			sandboxPolicy: &cloned,
+			runtimeHome:         cleanHome,
+			storeRoot:           antigravityAppDataDir(cleanHome, profile.Env),
+			launchArgs:          launchArgs,
+			sandboxPolicy:       &cloned,
+			forceFileTokenStore: cleanHome != "" && daemonws.AntigravityRuntimeHomeKeychainProjected(cleanHome),
 		}, nil
 	}
 
@@ -130,7 +157,7 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 	if err != nil {
 		return antigravityLaunchEnv{}, fmt.Errorf("prepare Antigravity read_only_sweep home: %w", err)
 	}
-	sweepAppData, err := stageAntigravitySweepHome(ctx, sweepHome, cleanHome, profile)
+	sweepAppData, keychainProjected, err := stageAntigravitySweepHomeWithMode(ctx, sweepHome, cleanHome, profile)
 	if err != nil {
 		if cleanup != nil {
 			_ = cleanup()
@@ -144,6 +171,13 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 		}
 		return antigravityLaunchEnv{}, err
 	}
+	denyRealRuntimeHome := keychainProjected || (profile.AntigravityUseHostKeychain != nil && *profile.AntigravityUseHostKeychain)
+	if denyRealRuntimeHome && cleanHome != "" && antigravityPathsOverlap(sweepHome, cleanHome) {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		return antigravityLaunchEnv{}, errors.New("Antigravity read_only_sweep home overlaps real Runtime home")
+	}
 	policy := buildAntigravityReadOnlySweepPolicyForOS(
 		runtime.GOOS,
 		*profile.SandboxPolicy,
@@ -152,14 +186,16 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 		cleanHome,
 		sweepHome,
 		addSweepWritable,
+		denyRealRuntimeHome,
 		profile.Env,
 	)
 	return antigravityLaunchEnv{
-		runtimeHome:   sweepHome,
-		storeRoot:     sweepAppData,
-		launchArgs:    launchArgs,
-		sandboxPolicy: &policy,
-		cleanup:       cleanup,
+		runtimeHome:         sweepHome,
+		storeRoot:           sweepAppData,
+		launchArgs:          launchArgs,
+		sandboxPolicy:       &policy,
+		forceFileTokenStore: keychainProjected,
+		cleanup:             cleanup,
 	}, nil
 }
 
@@ -170,6 +206,11 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 //   - Workspace, hookDir, and realRuntimeHome (holding the real settings.json,
 //     OAuth files, source markers, and installation_id)
 //     are always locked in ReadOnlyPaths and never placed in WritablePaths.
+//   - When denyRealRuntimeHome is true (host-Keychain projection under
+//     read_only_sweep), realRuntimeHome is additionally added to DeniedPaths so
+//     macOS Seatbelt emits `(deny file-read* file-write* ...)` last and Linux
+//     Landlock/bwrap deny both reads and writes to the persistent RuntimeHome
+//     while the child uses only its ephemeral sweepHome token copy.
 //   - On macOS Seatbelt (last-match-wins), the staged bootstrap files inside
 //     sweepHome are additionally locked in ReadOnlyPaths so Seatbelt emits
 //     `(deny file-write* ...)` after `(allow file-write* ...)` for WritablePaths.
@@ -183,13 +224,14 @@ func buildAntigravityReadOnlySweepPolicyForOS(
 	goos string,
 	base procsandbox.Policy,
 	workspaceDir, hookDir, realRuntimeHome, sweepHome string,
-	addSweepWritable bool,
+	addSweepWritable, denyRealRuntimeHome bool,
 	env map[string]string,
 ) procsandbox.Policy {
 	cloned := base
 	cloned.ReadOnlySweep = true
 	readOnlyPaths := slices.Clone(base.ReadOnlyPaths)
 	writablePaths := slices.Clone(base.WritablePaths)
+	deniedPaths := slices.Clone(base.DeniedPaths)
 
 	if addSweepWritable && sweepHome != "" && filepath.IsAbs(sweepHome) {
 		writablePaths = appendUniqueAbsPath(writablePaths, sweepHome)
@@ -198,11 +240,22 @@ func buildAntigravityReadOnlySweepPolicyForOS(
 	readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, hookDir)
 	if realRuntimeHome != "" && filepath.IsAbs(realRuntimeHome) {
 		readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, realRuntimeHome)
+		if denyRealRuntimeHome {
+			deniedPaths = appendUniqueAbsPath(deniedPaths, realRuntimeHome)
+		}
 	} else if userAppData := daemonws.AntigravityUserAppDataDir(env); userAppData != "" && filepath.IsAbs(userAppData) {
 		for _, name := range antigravityBootstrapFiles {
 			candidate := filepath.Join(userAppData, name)
 			if _, err := os.Lstat(candidate); err == nil {
 				readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, candidate)
+			}
+		}
+		if denyRealRuntimeHome {
+			for _, name := range daemonws.AntigravityOAuthFileNames() {
+				candidate := filepath.Join(userAppData, name)
+				if sweepHome == "" || !antigravityPathsOverlap(candidate, sweepHome) {
+					deniedPaths = appendUniqueAbsPath(deniedPaths, candidate)
+				}
 			}
 		}
 	}
@@ -219,6 +272,7 @@ func buildAntigravityReadOnlySweepPolicyForOS(
 	}
 	cloned.ReadOnlyPaths = readOnlyPaths
 	cloned.WritablePaths = writablePaths
+	cloned.DeniedPaths = deniedPaths
 	return cloned
 }
 
@@ -288,6 +342,15 @@ func antigravityPathsOverlap(a, b string) bool {
 	return antigravityPathContains(ca, cb) || antigravityPathContains(cb, ca)
 }
 
+func antigravityPathOverlapsAny(candidate string, protected []string) bool {
+	for _, p := range protected {
+		if antigravityPathsOverlap(candidate, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func allocateAntigravitySweepHome(writablePaths []string, tempBase string, protected []string) (sweepHome string, addWritable bool, cleanup func() error, err error) {
 	for _, raw := range writablePaths {
 		candidate := strings.TrimSpace(raw)
@@ -298,14 +361,7 @@ func allocateAntigravitySweepHome(writablePaths []string, tempBase string, prote
 		if statErr != nil || !info.IsDir() {
 			continue
 		}
-		overlaps := false
-		for _, p := range protected {
-			if antigravityPathsOverlap(candidate, p) {
-				overlaps = true
-				break
-			}
-		}
-		if overlaps {
+		if antigravityPathOverlapsAny(candidate, protected) {
 			continue
 		}
 		dir, mkErr := os.MkdirTemp(candidate, antigravitySweepPrefix)
@@ -314,25 +370,40 @@ func allocateAntigravitySweepHome(writablePaths []string, tempBase string, prote
 		}
 		return dir, false, func() error { return os.RemoveAll(dir) }, nil
 	}
-	root, removeRoot, err := daemonws.PrivateTempRoot(tempBase, antigravitySweepFallbackPrefix)
+	fallbackBase := strings.TrimSpace(tempBase)
+	if fallbackBase != "" && antigravityPathOverlapsAny(fallbackBase, protected) {
+		fallbackBase = ""
+	}
+	root, removeRoot, err := daemonws.PrivateTempRoot(fallbackBase, antigravitySweepFallbackPrefix)
 	if err != nil {
 		return "", false, nil, err
+	}
+	if antigravityPathOverlapsAny(root, protected) {
+		if removeRoot != nil {
+			_ = removeRoot()
+		}
+		return "", false, nil, errors.New("Antigravity read_only_sweep fallback temp overlaps protected path")
 	}
 	return root, true, removeRoot, nil
 }
 
 func stageAntigravitySweepHome(ctx context.Context, sweepHome, realRuntimeHome string, profile Profile) (string, error) {
+	appData, _, err := stageAntigravitySweepHomeWithMode(ctx, sweepHome, realRuntimeHome, profile)
+	return appData, err
+}
+
+func stageAntigravitySweepHomeWithMode(ctx context.Context, sweepHome, realRuntimeHome string, profile Profile) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	geminiDir := daemonws.AntigravityGeminiDir(sweepHome)
 	sweepAppData := daemonws.AntigravityAppDataDir(sweepHome)
 	for _, dir := range []string{sweepHome, geminiDir, sweepAppData} {
 		if err := privfs.EnsureDir(dir); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	var seed daemonws.AntigravityRuntimeHomeOptions
@@ -341,26 +412,40 @@ func stageAntigravitySweepHome(ctx context.Context, sweepHome, realRuntimeHome s
 	} else if realRuntimeHome == "" || runtime.GOOS == "darwin" && !profile.AntigravityFileWrapper {
 		seed = *antigravityBackgroundSeed(ctx, profile.Env, profile.AntigravityFileWrapper, false, daemonws.AntigravityFileLogin{})
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	if realRuntimeHome == "" {
 		if err := daemonws.SeedAntigravityAppDataDirWithOptions(sweepAppData, profile.Env, seed); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return sweepAppData, nil
+		if seed.UseHostKeychain {
+			projected, err := daemonws.ProjectAntigravityKeychainTokenIntoAppDataDir(ctx, sweepAppData, profile.Env)
+			if err != nil {
+				return "", false, err
+			}
+			return sweepAppData, projected, nil
+		}
+		return sweepAppData, false, nil
 	}
 	// A fresh sweep has no confirmed login to preserve during a store outage.
 	if seed.PreserveLogin {
-		return "", daemonws.ErrAntigravityLoginUnavailable
+		return "", false, daemonws.ErrAntigravityLoginUnavailable
 	}
 	if err := copyAntigravityBootstrapFiles(realRuntimeHome, sweepAppData, seed.UseHostKeychain); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := ensureAntigravitySweepInstallationID(sweepAppData); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return sweepAppData, nil
+	if seed.UseHostKeychain {
+		projected, err := daemonws.ProjectAntigravityKeychainTokenIntoAppDataDir(ctx, sweepAppData, profile.Env)
+		if err != nil {
+			return "", false, err
+		}
+		return sweepAppData, projected, nil
+	}
+	return sweepAppData, false, nil
 }
 
 func copyAntigravityBootstrapFiles(realRuntimeHome, destAppData string, useHostKeychain bool) error {
@@ -398,6 +483,8 @@ func copyAntigravityBootstrapFiles(realRuntimeHome, destAppData string, useHostK
 
 	files := antigravityBootstrapFiles
 	if useHostKeychain {
+		// Copy only non-OAuth config from realRuntimeHome; Keychain-mode
+		// sweeps project their OAuth token directly into ephemeral opTemp.
 		files = antigravityConfigFiles
 	}
 	for _, name := range files {

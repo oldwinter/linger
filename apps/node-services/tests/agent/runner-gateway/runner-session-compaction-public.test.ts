@@ -400,7 +400,7 @@ describe("RunnerGateway session compaction", () => {
       piOnlyComputer.connection.disconnect();
     }
 
-    for (const daemonVersion of ["0.66.0", "dev"] as const) {
+    for (const daemonVersion of ["0.66.0", "0.87.0"] as const) {
       const current = await connect({
         ...hello(),
         daemon_version: daemonVersion,

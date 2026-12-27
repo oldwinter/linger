@@ -30,6 +30,7 @@ import {
 } from "./speech-text-cleaner";
 
 const SYSTEM_VOICES_WAIT_MS = 250;
+let systemVoicesWaitMsOverride: number | null = null;
 const DEFAULT_VOICE_VOLUME_PERCENT = 100;
 
 const LOW_PRIORITY_SYSTEM_URI_PREFIXES = [
@@ -350,7 +351,9 @@ async function loadSystemVoices(
       const onAbort = () => finish([]);
       const timer = setTimeout(
         () => finish(synth.getVoices()),
-        SYSTEM_VOICES_WAIT_MS,
+        import.meta.env.MODE === "test" && systemVoicesWaitMsOverride !== null
+          ? systemVoicesWaitMsOverride
+          : SYSTEM_VOICES_WAIT_MS,
       );
       synth.addEventListener("voiceschanged", onChanged);
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1239,12 +1242,39 @@ export async function runReadAloudSession(
 }
 
 /**
+ * Starts read-aloud playback for an already-claimed session `token`.
+ * Returns immediately without starting playback when `token` was invalidated
+ * while the controller chunk was loading asynchronously.
+ */
+export function startReadAloudSessionWithToken(
+  token: number,
+  request: StartReadAloudRequest,
+): void {
+  if (!isReadAloudTokenCurrent(token)) return;
+  const runner = sessionRunnerOverride ?? runReadAloudSession;
+  void Promise.resolve()
+    .then(() => {
+      if (!isReadAloudTokenCurrent(token)) return;
+      return runner(token, request);
+    })
+    .catch(() => {
+      if (isReadAloudTokenCurrent(token)) {
+        finishReadAloudSession(token);
+        showToast({
+          message: translate(m.playbackFailedToast),
+          tone: "neutral",
+        });
+      }
+    });
+}
+
+/**
  * Toggles read-aloud for a single Assistant reply:
  * - clicking the currently reading message stops immediately
  * - clicking another message stops the previous message and starts the new one
- * Runs via statically bundled controller core so cold-cache offline clicks
- * never fail on an uncached dynamic chunk, and surfaces a gentle toast on any
- * unexpected failure instead of dropping silently to idle.
+ * Claims the session token synchronously before running the playback pipeline
+ * and surfaces a gentle toast on any unexpected failure instead of dropping
+ * silently to idle.
  */
 export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
   const current = getReadAloudSnapshot();
@@ -1260,18 +1290,7 @@ export function toggleMessageReadAloud(request: StartReadAloudRequest): void {
     tenantId: request.tenantId,
   });
 
-  const runner = sessionRunnerOverride ?? runReadAloudSession;
-  void Promise.resolve()
-    .then(() => runner(token, request))
-    .catch(() => {
-      if (isReadAloudTokenCurrent(token)) {
-        finishReadAloudSession(token);
-        showToast({
-          message: translate(m.playbackFailedToast),
-          tone: "neutral",
-        });
-      }
-    });
+  startReadAloudSessionWithToken(token, request);
 }
 
 /** Test hook to simulate unexpected controller runner failures cleanly. */
@@ -1286,4 +1305,17 @@ export function setReadAloudLocalEngineLoaderForTest(
   loader: LocalEngineLoader | null,
 ): void {
   localEngineLoaderOverride = loader;
+}
+
+/** Test hook to shorten or skip the voiceschanged fallback wait in jsdom. */
+export function setSystemVoicesWaitMsForTest(ms: number | null): void {
+  systemVoicesWaitMsOverride = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    systemVoicesWaitMsOverride = null;
+  });
 }

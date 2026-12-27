@@ -41,6 +41,7 @@ func setupSyncBenchEnv(tb testing.TB) (*Service, *auth.Service) {
 }
 
 func TestMissingBlobs2000OrderPreservationAndDeduplication(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	syncSvc, authSvc := setupSyncBenchEnv(t)
 

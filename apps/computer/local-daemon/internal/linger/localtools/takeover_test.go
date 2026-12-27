@@ -41,6 +41,7 @@ func testHandoff(t *testing.T) (*takeoverBridge, *handoffFixture, takeoverReques
 }
 
 func TestTakeoverScope(t *testing.T) {
+	t.Parallel()
 	b, _, r := testHandoff(t)
 	raw, _ := json.Marshal(r)
 	w := httptest.NewRecorder()
@@ -71,6 +72,7 @@ func TestTakeoverScope(t *testing.T) {
 }
 
 func TestTakeoverConsumeFrame(t *testing.T) {
+	t.Parallel()
 	b, page, r := testHandoff(t)
 	call := func(want int) {
 		t.Helper()
@@ -110,6 +112,7 @@ func TestTakeoverConsumeFrame(t *testing.T) {
 }
 
 func TestTakeoverFocusChangesVersionEvenWithIdenticalImage(t *testing.T) {
+	t.Parallel()
 	b, page, r := testHandoff(t)
 	if _, code := b.handle(t.Context(), r); code != 200 {
 		t.Fatal("claim failed")
@@ -137,6 +140,7 @@ func TestTakeoverFocusChangesVersionEvenWithIdenticalImage(t *testing.T) {
 }
 
 func TestTakeoverRevocation(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"cancelled", "expired", "lost"} {
 		t.Run(mode, func(t *testing.T) {
 			b, page, r := testHandoff(t)
@@ -164,6 +168,7 @@ func TestTakeoverRevocation(t *testing.T) {
 }
 
 func TestTakeoverWaitingAndIdleControlAreIndependent(t *testing.T) {
+	t.Parallel()
 	b, page, r := testHandoff(t)
 	h := b.current
 	h.desktop = make(chan struct{}, 1)
@@ -189,6 +194,7 @@ func TestTakeoverWaitingAndIdleControlAreIndependent(t *testing.T) {
 }
 
 func TestTakeoverHeartbeatKeepsOneJSONResponse(t *testing.T) {
+	t.Parallel()
 	rec := httptest.NewRecorder()
 	heartbeat := responseHeartbeat(rec)
 	for range 3 {
@@ -220,6 +226,7 @@ func (p *disconnectingPage) frame(ctx context.Context) (takeoverFrame, error) {
 }
 
 func TestTakeoverSurvivesRouteChangeDuringFrame(t *testing.T) {
+	t.Parallel()
 	b, page, r := testHandoff(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -244,6 +251,7 @@ func TestTakeoverSurvivesRouteChangeDuringFrame(t *testing.T) {
 }
 
 func TestTakeoverNoticeWait(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		b, _, r := testHandoff(t)
 		h := b.current

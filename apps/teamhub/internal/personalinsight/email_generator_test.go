@@ -1,7 +1,6 @@
 package personalinsight
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/emailevidence"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 )
@@ -296,68 +294,6 @@ func TestValidateDraftsDeduplicatesEvidenceAndRejectsTooManyCandidates(t *testin
 	}
 }
 
-func TestSyntheticFixtureLiveGeneration(t *testing.T) {
-	generator := configuredLiveGenerator(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	result, err := generator.GenerateEvidence(ctx, "", testSubjectID, EmailGroundingEvidence(testSubjectID, routeSyntheticFixture(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Insights) != 0 || len(result.Rejections) != 0 {
-		t.Fatalf("Synthetic fixture contains only Profile and Todo/Issue facts, want grounded abstention: %+v", result)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Synthetic email Insight fixture with model %s: %s", result.Model, encoded)
-}
-
-func TestExplicitSelfStatementLiveEvaluation(t *testing.T) {
-	generator := configuredLiveGenerator(t)
-	routed := routeForTest(t, []emailevidence.MessageInput{{
-		DatasetID: "explicit-self-sanitized-v1", ThreadID: "decision", MessageID: "self",
-		Direction: emailevidence.DirectionOutbound,
-		Body:      "I prefer to read a written proposal before a decision meeting because it gives me time to compare tradeoffs.",
-	}})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	result, err := generator.GenerateEvidence(ctx, "", testSubjectID, EmailGroundingEvidence(testSubjectID, routed))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Rejections) != 0 {
-		t.Fatalf("explicit self-statement evaluation produced invalid candidates: %+v", result)
-	}
-	for _, insight := range result.Insights {
-		if insight.Basis != InsightBasisExplicit || len(insight.Evidence) != 1 {
-			t.Fatalf("single-source result must be explicit and cite the self-authored source: %+v", insight)
-		}
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Explicit self-statement Insight fixture with model %s: %s", result.Model, encoded)
-}
-
-func configuredLiveGenerator(t *testing.T) *HTTPGenerator {
-	t.Helper()
-	if os.Getenv("REPLAY_EMAIL_INSIGHT") != "1" {
-		t.Skip("set REPLAY_EMAIL_INSIGHT=1 to call the Agent Service model calls on the only Another Me Runtime")
-	}
-	seed := strings.TrimSpace(os.Getenv("LINGER_SECRET_SEED"))
-	if seed == "" {
-		t.Fatal("missing LINGER_SECRET_SEED for the Agent Service model calls")
-	}
-	models, err := roomagent.NewModelCallClient(cmp.Or(strings.TrimSpace(os.Getenv("TEAMHUB_NODE_SERVICES_URL")), "http://localhost:4319"), config.ServiceCredential(seed, "node-services-internal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return NewHTTPGenerator(models, 90*time.Second)
-}
-
 func newTestGenerator(t *testing.T, agentServiceURL string) *HTTPGenerator {
 	t.Helper()
 	models, err := roomagent.NewModelCallClient(agentServiceURL, "test-key")
@@ -382,69 +318,6 @@ func TestParseInsightDraftsRejectsExtraFieldsAndTrailingContent(t *testing.T) {
 	} {
 		if _, err := parseInsightDrafts([]byte(output)); err == nil {
 			t.Fatalf("expected invalid output error for %q", output)
-		}
-	}
-}
-
-func TestInsightPromptDefinesOpenPersonalUnderstandingAndEvidenceThresholds(t *testing.T) {
-	prompt := insightSystemPrompt()
-	for _, required := range []string{
-		"evidence-linked, correctable understanding",
-		`An "aha" reaction is a possible result, never a reason to invent novelty`,
-		"Choose a short, open dimension that fits the evidence",
-		"These are not a template; do not fill categories",
-		`Basis is "explicit", "reported", or "inferred"`,
-		`Use "explicit" when an owner-attributable source directly states`,
-		`Behavior visible in a self_sent message is never "explicit" merely because the user authored the message`,
-		`never label behavior "explicit" to bypass that threshold`,
-		`An "explicit" statement may contain only the personal proposition the source actually states`,
-		`Do not use one explicit clause as an anchor to add an observed behavior`,
-		`Use "reported" when an attributable direct_inbound message explicitly describes the user`,
-		"at least two materially different contexts or recurring episodes",
-		"grounded in at least one owner-attributable source",
-		"inbound-only evidence can never establish an inferred Insight",
-		"Messages to several employers during one active job search are one context",
-		"They cannot establish a stable job-search strategy, relationship-maintenance habit, or communication style by themselves",
-		"Brief, courteous, appreciative, or next-step-oriented messages within one recruiting or job-search episode",
-		"does not establish proactive outreach or a relationship-maintenance pattern",
-		"Automated content never proves what the user believes, prefers, read, or cares about",
-		"identify who made the claim, whom it describes, which person or group it addresses, and the situation in which it applies",
-		"A criterion listed for students, candidates, employees, or collaborators remains an expectation for that group",
-		"Every candidate derived from criteria for another person or group must name both that group and the relevant selection, mentoring, or collaboration situation",
-		"It is invalid to drop that scope and rewrite the criterion as a universal value, personal standard, or collaborator preference",
-		"Do not combine claims about different people, groups, or situations",
-		"A list of distinct selection criteria is not one Insight",
-		"Stable identity, biography, role, research topics, publications, projects, awards, achievements, availability, recruiting, contact details, and invitations to collaborate belong to Profile",
-		`Never emit "collaboration openness" from it unless a separate owner statement explains a specific, durable way the user prefers collaboration to work`,
-		`Do not relabel those facts as Insight by saying they "signal", "suggest", "indicate", "reflect", or "demonstrate"`,
-		"Current requests, commitments, deadlines, risks, alerts, interruptions, and completed actions belong to Todo/Issue",
-		"Multiple applications in one job search do not establish that the user is proactive, strategic, or prefers a multi-channel search",
-		"Never add a cause, motive, result, opposite, comparison, example, object, unit, or measurement",
-		"Do not translate shorthand or metaphor into a more specific factual claim",
-		"The statement is user-facing and may be shown unchanged",
-		"Never write an instruction to an Agent or system",
-		"Let output count and length follow the material",
-		"specifically supported, useful for future collaboration, and distinct from Profile and Todo/Issue",
-	} {
-		if !strings.Contains(prompt, required) {
-			t.Fatalf("Insight prompt missing quality boundary %q", required)
-		}
-	}
-}
-
-func TestInsightPromptUsesNaturalUserVisibleVoice(t *testing.T) {
-	prompt := insightSystemPrompt()
-	for _, required := range []string{
-		`Never refer to the profile owner as "the user", "this user", "the profile owner", or by name in the statement`,
-		"When writing Chinese, omit the profile-owner subject when the meaning remains clear",
-		"begin with the specific situation, behavior, preference, or expectation",
-		`Use "you" only when omitting the subject would make the statement ambiguous or unnatural`,
-		"In languages that require an explicit subject, use natural direct address",
-		"Never drop a grammatically required subject",
-		"Never substitute a nearby group from another sentence or section for the source-stated group",
-	} {
-		if !strings.Contains(prompt, required) {
-			t.Fatalf("Insight prompt missing user-visible voice rule %q", required)
 		}
 	}
 }

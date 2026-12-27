@@ -32,6 +32,9 @@ import { formatDateTime } from "@/lib/date-format";
 import {
   getDesktopSoulGrowthBridge,
   hasRecentSoulGrowthTrait,
+  normalizeSoulGrowthAgentState,
+  normalizeSoulGrowthConfig,
+  normalizeSoulGrowthStatus,
   SOUL_GROWTH_CADENCE_OPTIONS,
   soulGrowthQueryKey,
   type SoulGrowthOutcome,
@@ -73,7 +76,17 @@ const OUTCOME_LABEL: Record<SoulGrowthOutcome, Message<string>> = {
   failed: m.outcomeFailed,
 };
 
-function selectClosestCadenceValue(everyDays: number): string {
+function resolveOutcomeMessage(outcome: unknown): Message<string> | undefined {
+  if (typeof outcome === "string" && Object.hasOwn(OUTCOME_LABEL, outcome)) {
+    return OUTCOME_LABEL[outcome as SoulGrowthOutcome];
+  }
+  return undefined;
+}
+
+function selectClosestCadenceValue(everyDays: unknown): string {
+  if (typeof everyDays !== "number" || !Number.isFinite(everyDays)) {
+    return String(SOUL_GROWTH_CADENCE_OPTIONS[0]);
+  }
   const exact = SOUL_GROWTH_CADENCE_OPTIONS.find(
     (option) => option === everyDays,
   );
@@ -91,7 +104,7 @@ function selectClosestCadenceValue(everyDays: number): string {
 }
 
 function mapRunNowFeedback(
-  outcome: SoulGrowthRunNowOutcome,
+  outcome: SoulGrowthRunNowOutcome | undefined,
   t: ReturnType<typeof useT>,
 ): FeedbackBanner {
   switch (outcome) {
@@ -148,7 +161,11 @@ function ScopedSoulGrowthCard({
 
   const statusQuery = useQuery({
     queryKey,
-    queryFn: () => bridge!.getStatus({ tenantId, agentId }),
+    queryFn: async () =>
+      normalizeSoulGrowthStatus(
+        await bridge!.getStatus({ tenantId, agentId }),
+        { tenantId, agentId },
+      ),
     enabled: Boolean(bridge && tenantId && agentId),
     retry: false,
     staleTime: 15_000,
@@ -160,13 +177,18 @@ function ScopedSoulGrowthCard({
   }
 
   function applyStatus(
-    status: SoulGrowthStatusResponse,
+    rawStatus: unknown,
     start: ReturnType<typeof captureStatus> | undefined,
   ) {
     const current = captureStatus();
     if (!start?.query || start.query !== current.query) return;
     // Another card may have saved newer habits or tenant settings in the meantime.
     if (current.updates !== start.updates) {
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+      return;
+    }
+    const status = normalizeSoulGrowthStatus(rawStatus, { tenantId, agentId });
+    if (!status) {
       void queryClient.invalidateQueries({ queryKey, exact: true });
       return;
     }
@@ -179,22 +201,31 @@ function ScopedSoulGrowthCard({
     scope: { id: JSON.stringify(tenantKey) },
     mutationFn: (action: "toggle" | { everyDays: number }) => {
       // A queued toggle must use the preceding save's result, not the click-time value.
-      const current =
-        queryClient.getQueryData<SoulGrowthStatusResponse>(queryKey);
+      const current = queryClient.getQueryData<SoulGrowthStatusResponse | null>(
+        queryKey,
+      );
       if (!cardRef.current || !current)
         throw new Error("Reflection card closed");
+      const currentConfig = normalizeSoulGrowthConfig(current.config);
       return bridge!.updateConfig({
         tenantId,
-        ...(action === "toggle"
-          ? { enabled: !current.config.enabled }
-          : action),
+        ...(action === "toggle" ? { enabled: !currentConfig.enabled } : action),
       });
     },
     onSuccess: (nextConfig) => {
       void queryClient.cancelQueries({ queryKey: tenantKey });
-      queryClient.setQueriesData<SoulGrowthStatusResponse>(
+      queryClient.setQueriesData<SoulGrowthStatusResponse | null>(
         { queryKey: tenantKey },
-        (prev) => (prev ? { ...prev, config: nextConfig } : prev),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                config: normalizeSoulGrowthConfig(
+                  nextConfig,
+                  normalizeSoulGrowthConfig(prev.config),
+                ),
+              }
+            : prev,
       );
       // Restart canceled first reads that had no cached status to update.
       void queryClient.refetchQueries({
@@ -216,8 +247,8 @@ function ScopedSoulGrowthCard({
     mutationFn: () => bridge!.runNow({ tenantId, agentId }),
     onMutate: captureStatus,
     onSuccess: (result, _variables, start) => {
-      applyStatus(result.status, start);
-      setFeedback(mapRunNowFeedback(result.outcome, t));
+      applyStatus(result?.status, start);
+      setFeedback(mapRunNowFeedback(result?.outcome, t));
     },
     onError: () => {
       setFeedback({ tone: "danger", text: t(m.feedbackFailed) });
@@ -232,7 +263,7 @@ function ScopedSoulGrowthCard({
       bridge!.deleteTrait({ tenantId, agentId, traitId }),
     onMutate: captureStatus,
     onSuccess: (result, _variables, start) => {
-      applyStatus(result.status, start);
+      applyStatus(result?.status, start);
       setFeedback(null);
     },
     onError: () => {
@@ -249,7 +280,7 @@ function ScopedSoulGrowthCard({
       bridge!.toggleLockTrait({ tenantId, agentId, traitId }),
     onMutate: captureStatus,
     onSuccess: (result, _variables, start) => {
-      applyStatus(result.status, start);
+      applyStatus(result?.status, start);
       setFeedback(null);
     },
     onError: () => {
@@ -265,11 +296,11 @@ function ScopedSoulGrowthCard({
     mutationFn: () => bridge!.restoreReplacedTrait({ tenantId, agentId }),
     onMutate: captureStatus,
     onSuccess: (result, _variables, start) => {
-      applyStatus(result.status, start);
-      if (result.restored) {
+      applyStatus(result?.status, start);
+      if (result?.restored) {
         setReplacedOpen(false);
         setFeedback({ tone: "success", text: t(m.feedbackRestored) });
-      } else if (result.reason === "all_locked") {
+      } else if (result?.reason === "all_locked") {
         setFeedback({
           tone: "warning",
           text: t(m.feedbackRestoreUnavailable),
@@ -335,15 +366,23 @@ function ScopedSoulGrowthCard({
   }
 
   const data = statusQuery.data;
+  const config = normalizeSoulGrowthConfig(data?.config);
+  const state = normalizeSoulGrowthAgentState(data?.state);
   const traits: readonly SoulGrowthTraitItem[] = Array.isArray(data?.traits)
-    ? data.traits
+    ? data.traits.filter(
+        (item): item is SoulGrowthTraitItem =>
+          Boolean(item) &&
+          typeof item.id === "string" &&
+          typeof item.text === "string",
+      )
     : [];
   const hasNewBadge = hasRecentSoulGrowthTrait(data);
-  const replacedTrait = data?.state.replacedTrait;
-  const replacedAt = data?.state.replacedAt;
-  const lastCheckedFormatted = data?.state.lastRunAt
-    ? formatDateTime(data.state.lastRunAt, undefined, formatLocale())
+  const replacedTrait = state.replacedTrait;
+  const replacedAt = state.replacedAt;
+  const lastCheckedFormatted = state.lastRunAt
+    ? formatDateTime(state.lastRunAt, undefined, formatLocale())
     : "";
+  const outcomeMessage = resolveOutcomeMessage(state.outcome);
 
   const surfaceClass = compact
     ? `flex flex-col gap-3 px-4 py-3.5 ${AGENT_INFO_CARD_SURFACE_CLASS}`
@@ -460,11 +499,11 @@ function ScopedSoulGrowthCard({
             <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/60 bg-muted/30 px-3 py-2">
               <div className="flex items-center gap-2">
                 <button
-                  aria-checked={data.config.enabled}
+                  aria-checked={config.enabled}
                   aria-label={t(m.autoGrowToggleAria)}
                   className={cn(
                     "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-                    data.config.enabled
+                    config.enabled
                       ? "border-primary bg-primary"
                       : "border-border bg-muted",
                   )}
@@ -478,9 +517,7 @@ function ScopedSoulGrowthCard({
                     aria-hidden="true"
                     className={cn(
                       "pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform",
-                      data.config.enabled
-                        ? "translate-x-4.5"
-                        : "translate-x-0.5",
+                      config.enabled ? "translate-x-4.5" : "translate-x-0.5",
                     )}
                   />
                 </button>
@@ -495,7 +532,7 @@ function ScopedSoulGrowthCard({
                   aria-label={t(m.cadenceSelectAria)}
                   disabled={anyBusy}
                   onValueChange={handleCadenceChange}
-                  value={selectClosestCadenceValue(data.config.everyDays)}
+                  value={selectClosestCadenceValue(config.everyDays)}
                   variant="pill"
                 >
                   {SOUL_GROWTH_CADENCE_OPTIONS.map((days) => (
@@ -690,9 +727,12 @@ function ScopedSoulGrowthCard({
                     : t(m.statusNeverChecked)}
                 </span>
               </span>
-              {data.state.outcome ? (
-                <span className="tabular-nums">
-                  {t(OUTCOME_LABEL[data.state.outcome])}
+              {outcomeMessage ? (
+                <span
+                  className="tabular-nums"
+                  data-testid="soul-growth-outcome"
+                >
+                  {t(outcomeMessage)}
                 </span>
               ) : null}
             </footer>

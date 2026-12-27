@@ -43,38 +43,114 @@ type Message struct {
 // rebuild without losing parts.
 var ErrMalformedMessage = errors.New("the Feishu draft is not a message TeamHub can rebuild")
 
+// ErrInvalidHeader reports an RFC 5322 or MIME header value containing
+// forbidden control characters (CR, LF, or NUL) or invalid address syntax.
+var ErrInvalidHeader = errors.New("the Feishu message header is invalid")
+
+func containsHeaderControl(value string) bool {
+	return strings.ContainsAny(value, "\r\n\x00")
+}
+
+func hasUnfoldedLineBreak(value string) bool {
+	if strings.ContainsRune(value, '\x00') {
+		return true
+	}
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\r':
+			if i+2 >= len(value) || value[i+1] != '\n' || (value[i+2] != ' ' && value[i+2] != '\t') {
+				return true
+			}
+			i++
+		case '\n':
+			return true
+		}
+	}
+	return false
+}
+
 // BuildMessage encodes msg as an RFC 5322 message: text and HTML bodies as
 // alternatives, and attachments, inline ones included, as parts beside them.
 func BuildMessage(msg Message) ([]byte, error) {
-	var out bytes.Buffer
-	header := func(name, value string) {
-		if value != "" {
-			fmt.Fprintf(&out, "%s: %s\r\n", name, value)
+	if containsHeaderControl(msg.Subject) {
+		return nil, fmt.Errorf("%w: subject contains forbidden control characters", ErrInvalidHeader)
+	}
+	if containsHeaderControl(msg.InReplyTo) {
+		return nil, fmt.Errorf("%w: In-Reply-To contains forbidden control characters", ErrInvalidHeader)
+	}
+	for _, ref := range msg.References {
+		if containsHeaderControl(ref) {
+			return nil, fmt.Errorf("%w: References contains forbidden control characters", ErrInvalidHeader)
 		}
 	}
-	header("Date", time.Now().UTC().Format(time.RFC1123Z))
-	header("Message-ID", newMessageID())
-	header("To", addressList(msg.To))
-	header("Cc", addressList(msg.Cc))
-	header("Bcc", addressList(msg.Bcc))
-	header("Subject", mime.QEncoding.Encode("utf-8", msg.Subject))
-	header("In-Reply-To", msg.InReplyTo)
-	header("References", strings.Join(msg.References, " "))
-	header("MIME-Version", "1.0")
+	toHeader, err := addressList(msg.To)
+	if err != nil {
+		return nil, err
+	}
+	ccHeader, err := addressList(msg.Cc)
+	if err != nil {
+		return nil, err
+	}
+	bccHeader, err := addressList(msg.Bcc)
+	if err != nil {
+		return nil, err
+	}
+
+	var out bytes.Buffer
+	writeHeader := func(name, value string, allowFolded bool) error {
+		if value == "" {
+			return nil
+		}
+		if containsHeaderControl(name) {
+			return fmt.Errorf("%w: header name contains forbidden control characters", ErrInvalidHeader)
+		}
+		if allowFolded {
+			if hasUnfoldedLineBreak(value) {
+				return fmt.Errorf("%w: header %s contains unfolded line break", ErrInvalidHeader, name)
+			}
+		} else if containsHeaderControl(value) {
+			return fmt.Errorf("%w: header %s contains forbidden control characters", ErrInvalidHeader, name)
+		}
+		fmt.Fprintf(&out, "%s: %s\r\n", name, value)
+		return nil
+	}
+	for _, h := range []struct {
+		name        string
+		value       string
+		allowFolded bool
+	}{
+		{"Date", time.Now().UTC().Format(time.RFC1123Z), false},
+		{"Message-ID", newMessageID(), false},
+		{"To", toHeader, false},
+		{"Cc", ccHeader, false},
+		{"Bcc", bccHeader, false},
+		{"Subject", mime.QEncoding.Encode("utf-8", msg.Subject), true},
+		{"In-Reply-To", strings.TrimSpace(msg.InReplyTo), false},
+		{"References", strings.Join(msg.References, " "), false},
+		{"MIME-Version", "1.0", false},
+	} {
+		if err := writeHeader(h.name, h.value, h.allowFolded); err != nil {
+			return nil, err
+		}
+	}
 	body, bodyHeader, err := bodyPart(msg)
 	if err != nil {
 		return nil, err
 	}
 	if len(msg.Attachments) == 0 {
 		for _, name := range []string{"Content-Type", "Content-Transfer-Encoding"} {
-			header(name, bodyHeader.Get(name))
+			if err := writeHeader(name, bodyHeader.Get(name), false); err != nil {
+				return nil, err
+			}
 		}
 		out.WriteString("\r\n")
 		out.Write(body)
 		return out.Bytes(), nil
 	}
 	writer := multipart.NewWriter(&out)
-	header("Content-Type", "multipart/mixed; boundary="+writer.Boundary())
+	if err := writeHeader("Content-Type", "multipart/mixed; boundary="+writer.Boundary(), false); err != nil {
+		return nil, err
+	}
 	out.WriteString("\r\n")
 	part, err := writer.CreatePart(bodyHeader)
 	if err != nil {
@@ -127,17 +203,45 @@ func bodyPart(msg Message) ([]byte, textproto.MIMEHeader, error) {
 }
 
 func writeAttachment(writer *multipart.Writer, attachment Attachment) error {
+	if containsHeaderControl(attachment.Name) {
+		return fmt.Errorf("%w: attachment filename contains forbidden control characters", ErrInvalidHeader)
+	}
+	if containsHeaderControl(attachment.ContentID) {
+		return fmt.Errorf("%w: attachment Content-ID contains forbidden control characters", ErrInvalidHeader)
+	}
 	disposition := "attachment"
 	if attachment.Inline {
 		disposition = "inline"
 	}
+	formattedCT := formatAttachmentContentType(attachment.ContentType, attachment.Name)
+	if formattedCT == "" || containsHeaderControl(formattedCT) {
+		return fmt.Errorf("%w: invalid attachment Content-Type", ErrInvalidHeader)
+	}
+	formattedCD := mime.FormatMediaType(disposition, map[string]string{"filename": attachment.Name})
+	if formattedCD == "" || containsHeaderControl(formattedCD) {
+		return fmt.Errorf("%w: invalid attachment Content-Disposition", ErrInvalidHeader)
+	}
 	header := textproto.MIMEHeader{
-		"Content-Type":              {formatAttachmentContentType(attachment.ContentType, attachment.Name)},
-		"Content-Disposition":       {mime.FormatMediaType(disposition, map[string]string{"filename": attachment.Name})},
+		"Content-Type":              {formattedCT},
+		"Content-Disposition":       {formattedCD},
 		"Content-Transfer-Encoding": {"base64"},
 	}
 	if attachment.ContentID != "" {
-		header.Set("Content-ID", "<"+strings.Trim(attachment.ContentID, "<>")+">")
+		cid := strings.Trim(strings.TrimSpace(attachment.ContentID), "<>")
+		if cid == "" || containsHeaderControl(cid) {
+			return fmt.Errorf("%w: invalid attachment Content-ID", ErrInvalidHeader)
+		}
+		header.Set("Content-ID", "<"+cid+">")
+	}
+	for k, vals := range header {
+		if containsHeaderControl(k) {
+			return fmt.Errorf("%w: invalid MIME header key", ErrInvalidHeader)
+		}
+		for _, v := range vals {
+			if containsHeaderControl(v) {
+				return fmt.Errorf("%w: MIME header %s contains forbidden control characters", ErrInvalidHeader, k)
+			}
+		}
 	}
 	part, err := writer.CreatePart(header)
 	if err != nil {
@@ -287,12 +391,23 @@ func headerAddresses(header mail.Header, name string) []string {
 	return addresses
 }
 
-func addressList(addresses []string) string {
+func addressList(addresses []string) (string, error) {
 	formatted := make([]string, 0, len(addresses))
 	for _, address := range addresses {
-		formatted = append(formatted, (&mail.Address{Address: address}).String())
+		if containsHeaderControl(address) {
+			return "", fmt.Errorf("%w: email address contains forbidden control characters", ErrInvalidHeader)
+		}
+		trimmed := strings.TrimSpace(address)
+		if trimmed == "" {
+			return "", fmt.Errorf("%w: email address is empty", ErrInvalidHeader)
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || containsHeaderControl(parsed.Address) || containsHeaderControl(parsed.Name) {
+			return "", fmt.Errorf("%w: invalid email address", ErrInvalidHeader)
+		}
+		formatted = append(formatted, (&mail.Address{Address: parsed.Address}).String())
 	}
-	return strings.Join(formatted, ", ")
+	return strings.Join(formatted, ", "), nil
 }
 
 func quotedPrintable(text string) []byte {

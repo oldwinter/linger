@@ -18,6 +18,7 @@ import (
 // - cache-tenant-pocket-notes-and-outbox-kind-isolation
 
 func TestProperty_OutboxPoisonPillDrain_90caac2ec(t *testing.T) {
+	t.Parallel()
 	// PermanentOutboxError(nil) == nil and idempotent wrapping.
 	if PermanentOutboxError(nil) != nil {
 		t.Fatalf("PermanentOutboxError(nil) != nil")
@@ -148,6 +149,7 @@ func TestProperty_OutboxPoisonPillDrain_90caac2ec(t *testing.T) {
 }
 
 func TestProperty_TenantPocketNotesOutboxKindIsolationAndClear_b43871516(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		ctx := context.Background()
 		store, err := Open(ctx, ":memory:")

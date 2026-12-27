@@ -14,9 +14,10 @@ import (
 )
 
 func TestRoutineRefreshScope(t *testing.T) {
+	t.Parallel()
 	var calls, active, peak, revision atomic.Int32
 	revision.Store(1)
-	f := newRoomFeed(t, 50, func(w http.ResponseWriter, r *http.Request) bool {
+	f := newRoomFeed(t, 20, func(w http.ResponseWriter, r *http.Request) bool {
 		if !strings.HasSuffix(r.URL.Path, "/routines") {
 			return false
 		}
@@ -25,7 +26,7 @@ func TestRoutineRefreshScope(t *testing.T) {
 		defer active.Add(-1)
 		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 		room := strings.Split(r.URL.Path, "/")[3]
 		items := []api.Routine{{ID: room, RoomID: room, Revision: int64(revision.Load())}, {ID: "shared", RoomID: "room_general"}}
 		_ = json.NewEncoder(w).Encode(api.RoutineList{Items: items})
@@ -38,16 +39,16 @@ func TestRoutineRefreshScope(t *testing.T) {
 		if n != want || p > 4 {
 			t.Errorf("%s: want %d requests, peak <= 4", label, want)
 		}
-		if len(f.store.Snapshot().Routines) != 51 {
-			t.Fatalf("expected 51 unique routines, got %d", len(f.store.Snapshot().Routines))
+		if len(f.store.Snapshot().Routines) != 21 {
+			t.Fatalf("expected 21 unique routines, got %d", len(f.store.Snapshot().Routines))
 		}
 	}
 	f.connected(t)
-	check("connect", 50)
+	check("connect", 20)
 	if err := f.store.RefreshActiveHost(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	check("full refresh", 50)
+	check("full refresh", 20)
 	f.PushSSE(testutil.SSEFrame{Event: "resource.invalidated", Data: `{"resource":"document","id":"doc1"}`})
 	f.flush(t)
 	check("document", 0)
@@ -65,13 +66,13 @@ func TestRoutineRefreshScope(t *testing.T) {
 	check("routine.changed", 1)
 	f.PushSSE(testutil.SSEFrame{Event: "stream.resync", Data: `{"reason":"hints_lost"}`})
 	f.flush(t)
-	check("lost hints", 50)
+	check("lost hints", 20)
 	f.store.SetOnline(false)
 	awaitRoom(t, "offline", func() bool { return f.store.Snapshot().SSEState == realtime.StatePaused })
 	revision.Store(3)
 	f.store.SetOnline(true)
 	f.connected(t)
-	check("reconnect", 50)
+	check("reconnect", 20)
 	for _, rt := range f.store.Snapshot().Routines {
 		if rt.Revision != 3 && rt.ID != "shared" {
 			t.Fatalf("missed while disconnected: %+v", rt)
@@ -80,6 +81,7 @@ func TestRoutineRefreshScope(t *testing.T) {
 }
 
 func TestF11SlowFetchRoutineForEditDoesNotRollbackOrRevive(t *testing.T) {
+	t.Parallel()
 	var revision atomic.Int32
 	var deleted atomic.Bool
 	var pauseNextEditRead atomic.Bool

@@ -90,6 +90,7 @@ export function ActionHomeCard({
   const locale = formatLocale(language);
 
   const factText = formatActionHomeFact(item, t, locale);
+  const ariaTarget = compactAriaTarget(factText);
   const sourceLabel = actionHomeSourceLabel(item.source, t);
   const primaryVerbLabel = actionHomeVerbLabel(item.verb_kind, t);
   const secondaryVerbLabel = item.secondary_verb_kind
@@ -178,10 +179,8 @@ export function ActionHomeCard({
           {!compact ? (
             <button
               aria-label={
-                compactAriaTarget(factText)
-                  ? t(uxa.ignoreActionTarget, {
-                      target: compactAriaTarget(factText),
-                    })
+                ariaTarget
+                  ? t(uxa.ignoreActionTarget, { target: ariaTarget })
                   : t(m.ignoreOnce)
               }
               className="inline-flex h-6 items-center rounded-md px-1.5 text-[11px] font-medium text-muted-foreground opacity-80 transition-colors hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:hidden"
@@ -198,10 +197,8 @@ export function ActionHomeCard({
             buttonClassName="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             items={quietMenuItems}
             label={
-              compactAriaTarget(factText)
-                ? t(uxa.moreActionsTarget, {
-                    target: compactAriaTarget(factText),
-                  })
+              ariaTarget
+                ? t(uxa.moreActionsTarget, { target: ariaTarget })
                 : t(m.moreCardActions)
             }
             placement="bottom-end"
@@ -219,10 +216,10 @@ export function ActionHomeCard({
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-0.5">
         <Button
           aria-label={
-            compactAriaTarget(factText)
+            ariaTarget
               ? t(uxa.actionOnTarget, {
                   action: primaryVerbLabel,
-                  target: compactAriaTarget(factText),
+                  target: ariaTarget,
                 })
               : undefined
           }
@@ -244,10 +241,10 @@ export function ActionHomeCard({
         {secondaryVerbLabel && item.secondary_verb_kind ? (
           <Button
             aria-label={
-              compactAriaTarget(factText)
+              ariaTarget
                 ? t(uxa.actionOnTarget, {
                     action: secondaryVerbLabel,
-                    target: compactAriaTarget(factText),
+                    target: ariaTarget,
                   })
                 : undefined
             }
@@ -266,10 +263,8 @@ export function ActionHomeCard({
         {item.can_mute && item.mute_key && !compact ? (
           <button
             aria-label={
-              compactAriaTarget(factText)
-                ? t(uxa.muteSimilarTarget, {
-                    target: compactAriaTarget(factText),
-                  })
+              ariaTarget
+                ? t(uxa.muteSimilarTarget, { target: ariaTarget })
                 : t(m.muteSimilar)
             }
             className="ml-auto inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 max-sm:ml-0"

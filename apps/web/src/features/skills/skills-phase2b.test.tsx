@@ -413,7 +413,9 @@ describe("Phase 2B Skills standalone lifecycle, local import, and fallback previ
     )!;
     expect(within(existingRow).getByText("In Library")).toBeVisible();
     expect(
-      within(existingRow).getByRole("button", { name: "Update version" }),
+      within(existingRow).getByRole("button", {
+        name: "Update version: /existing-local",
+      }),
     ).toBeVisible();
 
     // Unsupported binary Skill stays read-only with clear reason and no import button.
@@ -422,13 +424,15 @@ describe("Phase 2B Skills standalone lifecycle, local import, and fallback previ
       within(binaryRow).getByText(/compiled binary executable/i),
     ).toBeVisible();
     expect(
-      within(binaryRow).queryByRole("button", { name: "Import to Library" }),
+      within(binaryRow).queryByRole("button", { name: /^Import to Library/ }),
     ).toBeNull();
 
     // Script-bearing Skill opens ConfirmDialog before importing.
     const scriptRow = screen.getByText("/script-runner").closest("li")!;
     fireEvent.click(
-      within(scriptRow).getByRole("button", { name: "Import to Library" }),
+      within(scriptRow).getByRole("button", {
+        name: "Import to Library: /script-runner",
+      }),
     );
     const scriptDialog = await screen.findByRole("dialog", {
       name: "Import /script-runner with scripts?",
@@ -448,7 +452,9 @@ describe("Phase 2B Skills standalone lifecycle, local import, and fallback previ
     // Clean ready Skill imports immediately, shows readable name + 1-click Bind to Agent.
     const cleanRow = screen.getByText("/clean-notes").closest("li")!;
     fireEvent.click(
-      within(cleanRow).getByRole("button", { name: "Import to Library" }),
+      within(cleanRow).getByRole("button", {
+        name: "Import to Library: /clean-notes",
+      }),
     );
     expect(
       await screen.findByText(

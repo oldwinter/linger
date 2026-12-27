@@ -505,7 +505,7 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 		if hint.TenantID == "" || hint.TenantID != s.tenantID {
 			continue
 		}
-		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus || hint.Resource == realtime.InvalidateRoomActivitySummaries) && hint.ID != "" {
 			roomIDSet[hint.ID] = struct{}{}
 		}
 	}
@@ -546,7 +546,7 @@ func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeB
 		if hint.TenantID == "" || hint.TenantID != s.tenantID {
 			continue
 		}
-		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus) && hint.ID != "" {
+		if (hint.Resource == realtime.InvalidateRoom || hint.Resource == realtime.InvalidateRoomRunStatus || hint.Resource == realtime.InvalidateRoomActivitySummaries) && hint.ID != "" {
 			if vis, found := visibilities[hint.ID]; found && vis.IsBtw && vis.BtwOwnerAccountID != s.accountID {
 				continue
 			}
@@ -812,14 +812,7 @@ func (s *humanEventStream) resolveRoomVisibilities(roomIDs []string) (map[string
 
 func (s *humanEventStream) writeBytes(p []byte) bool {
 	if s.sse != nil {
-		if !s.sse.prepareWrite() {
-			return false
-		}
-		if _, err := s.sse.c.Writer.Write(p); err != nil {
-			s.sse.failed = true
-			return false
-		}
-		return true
+		return s.sse.writeBytesBuffered(p)
 	}
 	_, err := s.writer.Write(p)
 	return err == nil

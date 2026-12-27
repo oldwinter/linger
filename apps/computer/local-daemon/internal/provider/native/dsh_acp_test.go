@@ -378,6 +378,7 @@ type dshFakeRPCRecord struct {
 }
 
 func TestDSHACPHelperProcess(t *testing.T) {
+	t.Parallel()
 	mode := os.Getenv("LINGER_DSH_FAKE_MODE")
 	if mode == "" {
 		return
@@ -868,7 +869,8 @@ func makeDSHTestWrapper(t *testing.T) string {
 		t.Fatal(err)
 	}
 	wrapper := filepath.Join(t.TempDir(), "fake-dsh")
-	script := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestDSHACPHelperProcess$ -- \"$@\"\n", exe)
+	goraceFallback := "'" + strings.ReplaceAll(fakeGoRaceValue(), "'", `'\''`) + "'"
+	script := fmt.Sprintf("#!/bin/sh\nif [ -z \"${GORACE:-}\" ]; then\n  GORACE=%s\nfi\nexport GORACE\nexec %q -test.run=^TestDSHACPHelperProcess$ -- \"$@\"\n", goraceFallback, exe)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -876,6 +878,7 @@ func makeDSHTestWrapper(t *testing.T) string {
 }
 
 func TestDSHACPResumeReasoningEffortAndPermissionLookup(t *testing.T) {
+	t.Parallel()
 	wrapper := makeDSHTestWrapper(t)
 
 	t.Run("prefers_session_resume_and_sets_model_and_reasoning_effort", func(t *testing.T) {

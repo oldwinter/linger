@@ -172,9 +172,33 @@ export async function setVoicePipBounds(
  * Call it synchronously from the click handler so the desktop window opens
  * under that gesture. Resolves undefined when the client refuses.
  */
+interface VoicePipTestHandlers {
+  readonly open?: (owner: VoicePipOwner) => Promise<Window | undefined>;
+  readonly close?: (owner: VoicePipOwner) => void;
+}
+
+let voicePipTestHandlers: VoicePipTestHandlers | null = null;
+
+export function setVoicePipHandlersForTest(
+  handlers: VoicePipTestHandlers | null,
+) {
+  voicePipTestHandlers = handlers;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    voicePipTestHandlers = null;
+  });
+}
+
 export async function openVoicePip(
   owner: VoicePipOwner,
 ): Promise<Window | undefined> {
+  if (import.meta.env.MODE === "test" && voicePipTestHandlers?.open) {
+    return voicePipTestHandlers.open(owner);
+  }
   if (!voicePipSupported()) return undefined;
   // A page gets one such window; the newest owner takes it.
   if (pip?.owner === owner) return pip.window;
@@ -263,6 +287,10 @@ export async function openVoicePip(
 }
 
 export function closeVoicePip(owner: VoicePipOwner) {
+  if (import.meta.env.MODE === "test" && voicePipTestHandlers?.close) {
+    voicePipTestHandlers.close(owner);
+    return;
+  }
   if (pip?.owner !== owner) return;
   const current = pip;
   publish(undefined);
@@ -371,4 +399,10 @@ export function resetVoicePipForTest() {
   pip = undefined;
   listeners.clear();
   closedByHuman.clear();
+}
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.preResetRegistry")
+  ]?.add(resetVoicePipForTest);
 }

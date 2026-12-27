@@ -489,6 +489,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		StaticPrefixBytes:     staticPrefixBytes,
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
 		DeveloperInstructions: request.SessionOptions.DeveloperInstructions,
+		Ephemeral:             request.SessionOptions.Ephemeral,
 		MCPRelays:             append(json.RawMessage(nil), request.RunResources.MCPServers...),
 		LocalVaultIDs:         slices.Clone(request.RunResources.LocalVaultIDs),
 		CodexVersion:          installation.Version,
@@ -762,6 +763,7 @@ type semanticRequest struct {
 		ThreadName            string  `json:"thread_name"`
 		BaseInstructions      *string `json:"base_instructions,omitempty"`
 		DeveloperInstructions *string `json:"developer_instructions,omitempty"`
+		Ephemeral             bool    `json:"ephemeral,omitempty"`
 	} `json:"session_options"`
 	Session         semanticSession `json:"session,omitempty"`
 	PreviousSession *struct {

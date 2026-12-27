@@ -69,6 +69,7 @@ func newLifeAlchemyTestContext(method, path, body, tenantParam, idParamKey, idPa
 }
 
 func TestLifeAlchemyOverviewDefaultsToRedactedAndSetsSecurityHeaders(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	var seenInput lifealchemy.OverviewInput
 	var seenTenant, seenOwner string
@@ -120,6 +121,7 @@ func TestLifeAlchemyOverviewDefaultsToRedactedAndSetsSecurityHeaders(t *testing.
 }
 
 func TestLifeAlchemyRejectsCrossTenantAccess(t *testing.T) {
+	t.Parallel()
 	called := false
 	app := &App{
 		lifeAlchemy: &stubLifeAlchemyService{
@@ -143,6 +145,7 @@ func TestLifeAlchemyRejectsCrossTenantAccess(t *testing.T) {
 }
 
 func TestLifeAlchemyErrorMappingsAndPayloadLimits(t *testing.T) {
+	t.Parallel()
 	app := &App{
 		lifeAlchemy: &stubLifeAlchemyService{
 			generateFn: func(_ context.Context, tenantID, ownerActorID string, input lifealchemy.GenerateTicketInput) (lifealchemy.Ticket, error) {
@@ -209,6 +212,7 @@ func TestLifeAlchemyErrorMappingsAndPayloadLimits(t *testing.T) {
 }
 
 func TestLifeAlchemyMutedUndercurrentOverviewAndUnmuteAction(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	var seenAction string
 	var seenExperimentID string

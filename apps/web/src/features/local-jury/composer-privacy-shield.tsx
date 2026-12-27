@@ -891,11 +891,13 @@ export function ComposerPrivacyShield({
   const hasProtectedDraftMatch =
     !isLocal && !isDirect && !isOff && draftPreview.totalMasked > 0;
   const isPausedOnProtected = !isLocal && !isDirect && isOff;
-  const isExpanded =
-    hasDanger ||
-    hasDirectDraftWarning ||
-    hasProtectedDraftMatch ||
-    isPausedOnProtected;
+  const hasActiveSignal =
+    hasDanger || hasDirectDraftWarning || hasProtectedDraftMatch;
+  const isExpanded = hasActiveSignal || isPausedOnProtected;
+
+  if (!open && !hasActiveSignal) {
+    return null;
+  }
 
   const effectiveDraftOriginal = draftShowOriginal || draftHovered;
   const recentBackendEvents = Array.isArray(overview.recent_events)

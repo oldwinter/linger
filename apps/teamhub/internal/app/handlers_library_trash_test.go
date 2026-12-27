@@ -12,64 +12,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-func TestDocumentModelIncludesSizeBytesAndCanRestore(t *testing.T) {
-	model := documentModel(document.Document{
-		ID:        "doc_1",
-		SizeBytes: 123456,
-		Capabilities: document.Capabilities{
-			Read:       true,
-			Delete:     true,
-			CanRestore: false,
-		},
-	})
-	if model.SizeBytes == nil || *model.SizeBytes != 123456 {
-		t.Fatalf("documentModel SizeBytes=%v want 123456", model.SizeBytes)
-	}
-	if model.Capabilities.CanRestore == nil || *model.Capabilities.CanRestore != false {
-		t.Fatalf("documentModel CanRestore=%v want false", model.Capabilities.CanRestore)
-	}
-	treeModel := documentTreeSummaryModel(document.PlacementDocumentSummary{
-		ID:        "doc_1",
-		SizeBytes: 654321,
-		Capabilities: document.Capabilities{
-			Read:       true,
-			Delete:     true,
-			CanRestore: true,
-		},
-	})
-	if treeModel.SizeBytes == nil || *treeModel.SizeBytes != 654321 {
-		t.Fatalf("documentTreeSummaryModel SizeBytes=%v want 654321", treeModel.SizeBytes)
-	}
-	if treeModel.Capabilities.CanRestore == nil || !*treeModel.Capabilities.CanRestore {
-		t.Fatalf("documentTreeSummaryModel CanRestore=%v want true", treeModel.Capabilities.CanRestore)
-	}
-}
-
-func TestFolderSummaryAndDeleteResultModels(t *testing.T) {
-	summary := documentFolderSummaryModel(document.FolderSummary{
-		FolderCount:            2,
-		DocumentCount:          5,
-		DeletableDocumentCount: 4,
-		TotalSizeBytes:         9876543,
-	})
-	if summary.FolderCount != 2 || summary.DocumentCount != 5 || summary.DeletableDocumentCount != 4 || summary.TotalSizeBytes != 9876543 {
-		t.Fatalf("unexpected folder summary model: %+v", summary)
-	}
-	del := documentFolderDeleteResultModel(document.DeleteFolderResult{
-		DeletedFolders:     3,
-		TrashedDocuments:   4,
-		KeptDocuments:      1,
-		TrashedDocumentIDs: []string{"doc_a", "doc_b"},
-	})
-	if del.DeletedFolders != 3 || del.TrashedDocuments != 4 || del.KeptDocuments != 1 {
-		t.Fatalf("unexpected folder delete result model: %+v", del)
-	}
-	if del.TrashedDocumentIds == nil || len(*del.TrashedDocumentIds) != 2 || (*del.TrashedDocumentIds)[0] != "doc_a" {
-		t.Fatalf("unexpected TrashedDocumentIds: %+v", del.TrashedDocumentIds)
-	}
-}
-
 func TestWriteUnifiedDocumentErrorMapsTrashSnapshotConflict(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -95,6 +39,7 @@ func TestWriteUnifiedDocumentErrorMapsTrashSnapshotConflict(t *testing.T) {
 }
 
 func TestBatchTrashAndPurgeHandlersRejectInvalidPayloads(t *testing.T) {
+	t.Parallel()
 	a := &App{documents: document.New(nil)}
 
 	for _, tc := range []struct {

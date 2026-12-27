@@ -11,54 +11,35 @@ import {
   VoiceMaterialsProvider,
   useOptionalVoiceMaterials,
 } from "./voice-materials-context";
-import type { VoiceModeControls } from "./voice-mode-controls";
-import type { VoiceModeRoomBinding } from "./voice-mode-session";
-import type { ReactNode } from "react";
+import {
+  setVoiceModeControlsRendererForTest,
+  type VoiceModeControlsProps,
+} from "./voice-mode-controls";
+import {
+  setVoiceModeSessionForTest,
+  type VoiceModeRoomBinding,
+} from "./voice-mode-session";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { readRoomComposerDraft } from "../../room-drafts";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 // The composer binds its turn callbacks to the app-level session; capture
 // that binding to drive Voice Mode presentation and turns directly.
-const voice = vi.hoisted(() => {
-  const state = {
-    binding: undefined as undefined | VoiceModeRoomBinding,
-    props: undefined as undefined | Parameters<typeof VoiceModeControls>[0],
-  };
-  const api = {
+const voice = {
+  binding: undefined as undefined | VoiceModeRoomBinding,
+  props: undefined as undefined | VoiceModeControlsProps,
+  api: {
     bind: (_roomId: string, binding: VoiceModeRoomBinding) => {
-      state.binding = binding;
+      voice.binding = binding;
       return () => {
-        if (state.binding === binding) state.binding = undefined;
+        if (voice.binding === binding) voice.binding = undefined;
       };
     },
     session: undefined,
-  };
-  return Object.assign(state, { api });
-});
-vi.mock("./voice-mode-session", () => ({
-  VoiceModeSessionProvider: ({ children }: { children: ReactNode }) => children,
-  useOptionalVoiceModeSession: () => voice.api,
-}));
-vi.mock("./voice-mode-controls", () => ({
-  VoiceModeControls: (props: Parameters<typeof VoiceModeControls>[0]) => {
-    voice.props = props;
-    return (
-      <button
-        onClick={() =>
-          voice.binding!.onChange({
-            entered: true,
-            text: "",
-            sourceId: "source-1",
-          })
-        }
-      >
-        Start Voice Mode
-      </button>
-    );
-  },
-}));
+  } as unknown as NonNullable<Parameters<typeof setVoiceModeSessionForTest>[0]>,
+};
 
 const scope = {
   accountId: "voice-material-account",
@@ -104,15 +85,34 @@ function mount(props: Partial<Parameters<typeof MessageComposer>[0]> = {}) {
 
 beforeEach(() => {
   const values = new Map<string, string>();
-  Object.defineProperty(window, "localStorage", {
+  defineGlobalProperty(window, "localStorage", {
     configurable: true,
     value: {
+      clear: () => values.clear(),
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => values.set(key, value),
       removeItem: (key: string) => values.delete(key),
     },
   });
   voice.props = undefined;
+  voice.binding = undefined;
+  setVoiceModeSessionForTest(voice.api);
+  setVoiceModeControlsRendererForTest((props) => {
+    voice.props = props;
+    return (
+      <button
+        onClick={() =>
+          voice.binding!.onChange({
+            entered: true,
+            text: "",
+            sourceId: "source-1",
+          })
+        }
+      >
+        Start Voice Mode
+      </button>
+    );
+  });
 });
 
 describe("voice material composer", () => {

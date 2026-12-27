@@ -13,6 +13,7 @@ import (
 )
 
 func TestReplayRoomMessages(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		refs   []int
@@ -39,6 +40,7 @@ func TestReplayRoomMessages(t *testing.T) {
 }
 
 func TestReplayRejectsNonSurrogates(t *testing.T) {
+	t.Parallel()
 	for _, event := range []ReplayEvent{{0, "rooms.sendMessage", 1}, {0, "seen", 2}, {0, "seen", 0}, {300001, "seen", 1}, {-1, "seen", 1}} {
 		_, err := ReplayRoomMessages(ReplayCase{1, []ReplayEvent{{0, "offline", 0}, {0, "send", 0}, {0, "online", 0}, event}}, "v1")
 		if err == nil {
@@ -48,6 +50,7 @@ func TestReplayRejectsNonSurrogates(t *testing.T) {
 }
 
 func TestReplayControlAndDeliveryEvidence(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"accepted", "not_sent", "rejected", "queue_requested", "unconfirmed"} {
 		input := ReplayCase{1, []ReplayEvent{{0, "offline", 0}, {1, kind, 0}, {2, "online", 0}}}
 		if err := input.Validate(); err != nil {
@@ -67,6 +70,7 @@ func TestReplayControlAndDeliveryEvidence(t *testing.T) {
 // Exercise the existing production sender against an unreachable isolated
 // endpoint. Losing the transport does not remove the client from the store.
 func TestReplayReconnectWithClientDoesNotEnqueueFailedSend(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.NotFoundHandler())
 	srv.Close()
 	client, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, AllowPlainHTTP: true, Mode: api.AuthModeCompanion})

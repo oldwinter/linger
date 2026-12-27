@@ -316,7 +316,7 @@ func TestModelSourceLocalApplySyncsDirectPiAndUnloadsOnSwitchToSubscription(t *t
 		StateDirectory: fake.state,
 		Tool:           &fake.tool,
 		Library:        library,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 		OnApplied: func(context.Context) map[string][]RuntimeModelOption {
 			return map[string][]RuntimeModelOption{
@@ -380,7 +380,7 @@ func TestByokAndLocalModelsCoexistInUnifiedPiProfile(t *testing.T) {
 		StateDirectory: fake.state,
 		Tool:           &fake.tool,
 		Library:        library,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 		HTTPClient:     upstream.Client(),
 	})
@@ -862,7 +862,7 @@ func TestModelSourceApplyVerifiesExplicitLocalModelTarget(t *testing.T) {
 		writeLoadedLibrary(t, ft, "localmodels-library/zeta-27b")
 		ms := NewModelSource(ModelSourceOptions{
 			Tool:            &ft.tool,
-			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 			JobDirectory:    filepath.Join(t.TempDir(), "jobs"),
 			LibrarySnapshot: func() *wire.LocalModelsSnapshot { return snapshot },
 			OnApplied: func(context.Context) map[string][]RuntimeModelOption {
@@ -894,7 +894,7 @@ func TestModelSourceApplyVerifiesExplicitLocalModelTarget(t *testing.T) {
 		writeLoadedLibrary(t, ft, "localmodels-library/alpha-4b")
 		ms := NewModelSource(ModelSourceOptions{
 			Tool:            &ft.tool,
-			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 			JobDirectory:    filepath.Join(t.TempDir(), "jobs"),
 			LibrarySnapshot: func() *wire.LocalModelsSnapshot { return snapshot },
 			OnApplied: func(context.Context) map[string][]RuntimeModelOption {
@@ -925,7 +925,7 @@ func TestModelSourceApplyVerifiesExplicitLocalModelTarget(t *testing.T) {
 		writeLoadedLibrary(t, ft, "localmodels-library/zeta-27b")
 		ms := NewModelSource(ModelSourceOptions{
 			Tool:            &ft.tool,
-			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 			JobDirectory:    filepath.Join(t.TempDir(), "jobs"),
 			LibrarySnapshot: func() *wire.LocalModelsSnapshot { return snapshot },
 			OnApplied: func(context.Context) map[string][]RuntimeModelOption {
@@ -950,7 +950,7 @@ func TestModelSourceApplyVerifiesExplicitLocalModelTarget(t *testing.T) {
 			writeLoadedLibrary(t, ft, returned)
 			ms := NewModelSource(ModelSourceOptions{
 				Tool:            &ft.tool,
-				Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+				Environment:     map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 				JobDirectory:    filepath.Join(t.TempDir(), "jobs"),
 				LibrarySnapshot: func() *wire.LocalModelsSnapshot { return snapshot },
 			})
@@ -1207,7 +1207,7 @@ func TestOneShotApplyLocalSkipsRedundantLoadWhenAlreadyLoaded(t *testing.T) {
 	ms := NewModelSource(ModelSourceOptions{
 		Tool:           &fake.tool,
 		StateDirectory: fake.state,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 		OneShot:        true,
 	})
@@ -1351,7 +1351,7 @@ func TestWithPiSettingsSyncDrainsMissedSyncAfterApplyLock(t *testing.T) {
 
 	lib := New(Options{
 		Tool:         &fake.tool,
-		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"),
 	})
 	defer lib.Close()
@@ -1361,7 +1361,7 @@ func TestWithPiSettingsSyncDrainsMissedSyncAfterApplyLock(t *testing.T) {
 		Tool:           &fake.tool,
 		Library:        lib,
 		StateDirectory: fake.state,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 	})
 	defer ms.Close()
@@ -2047,7 +2047,7 @@ func TestModelSourceSubscriptionVerificationPreventsDestructiveSwitch(t *testing
 
 	lib := New(Options{
 		Tool:         &fake.tool,
-		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"),
 	})
 	defer lib.Close()
@@ -2078,7 +2078,7 @@ func TestModelSourceSubscriptionVerificationPreventsDestructiveSwitch(t *testing
 		Tool:           &fake.tool,
 		Library:        lib,
 		StateDirectory: fake.state,
-		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:    map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory:   filepath.Join(t.TempDir(), "jobs"),
 		VerifySubscriptionRuntime: func(_ context.Context, runtimeName string) error {
 			verifiedRuntime = runtimeName

@@ -134,6 +134,7 @@ func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(),
 	for _, id := range unique {
 		l.unloading[id]++
 	}
+	l.cancelBackgroundPrefetchLocked()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -363,6 +364,166 @@ func (l *Library) CanWakeModel(piModel string) bool {
 	return false
 }
 
+func (l *Library) acquirePrefetchPreemptionLocked() {
+	l.prefetchUserPreempt++
+	l.cancelBackgroundPrefetchLocked()
+}
+
+func (l *Library) releasePrefetchPreemptionLocked() {
+	if l.prefetchUserPreempt > 0 {
+		l.prefetchUserPreempt--
+	}
+}
+
+type leaseIdleHandoff struct {
+	deferred        []deferredEngineUpgradeLaunch
+	retryTargets    map[string]prefixWarmupFingerprint
+	retryStopGen    uint64
+	retryWGAdded    bool
+	publishSnapshot bool
+}
+
+// releaseLeasesLocked decrements active leases for leased models, releases the
+// matching prefetch-preemption hold, and prepares last-lease-zero handoffs
+// (deferred engine upgrades and idle-deferred prefix warmup retries) for every
+// model transitioning 1 -> 0 while still holding l.mu.
+// Caller holds l.mu.
+func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (handoff leaseIdleHandoff) {
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if handoff.retryWGAdded {
+			handoff.retryWGAdded = false
+			l.wg.Done()
+		}
+		for _, item := range handoff.deferred {
+			if item.overlayID != 0 {
+				l.clearEngineUpgradeOverlayLocked(item.action.Model, item.overlayID)
+				delete(l.jobs, item.action.Model)
+				if l.jobEnded != nil {
+					l.jobEnded[item.action.Model] = l.commits
+				}
+			}
+			if item.holdsModelSlot {
+				l.releaseUpgradeModelLocked(item.action.Model)
+			}
+			if item.preLaunched {
+				l.leavePreLaunchLocked()
+				l.wg.Done()
+			}
+		}
+		handoff = leaseIdleHandoff{}
+	}()
+
+	// Release every active lease and the prefetch-preemption hold before
+	// invoking l.now() or post-idle follow-ups so a panic cannot leave
+	// remaining models' leases or counters leaked.
+	becameIdle := make([]string, 0, len(leased))
+	for _, id := range leased {
+		current := l.activity[id]
+		if current == nil {
+			continue
+		}
+		if current.activeLeases > 0 {
+			current.activeLeases--
+			if current.activeLeases == 0 {
+				becameIdle = append(becameIdle, id)
+			}
+		}
+	}
+	l.releasePrefetchPreemptionLocked()
+	if len(becameIdle) == 0 {
+		committed = true
+		return handoff
+	}
+	l.broadcastLeaseIdleLocked()
+
+	nowFn := time.Now
+	if l.now != nil {
+		nowFn = l.now
+	}
+	releasedAt := nowFn()
+	for _, id := range becameIdle {
+		if current := l.activity[id]; current != nil {
+			if updateLastUsed || current.lastUsedAt.IsZero() {
+				current.lastUsedAt = releasedAt
+			}
+		}
+		if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+			delete(l.pendingEngineUpgrades, id)
+			if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+				handoff.deferred = append(handoff.deferred, *launch)
+			} else {
+				handoff.publishSnapshot = true
+			}
+		} else if fp, ok := l.takeIdleDeferredPrefixWarmupRetryLocked(id, releasedAt); ok {
+			if handoff.retryTargets == nil {
+				handoff.retryTargets = make(map[string]prefixWarmupFingerprint, len(becameIdle))
+				handoff.retryStopGen = l.stopGen
+			}
+			handoff.retryTargets[id] = fp
+		}
+	}
+	if len(handoff.retryTargets) > 0 {
+		l.wg.Add(1)
+		handoff.retryWGAdded = true
+	}
+	committed = true
+	return handoff
+}
+
+// dispatchIdleHandoff launches post-idle follow-ups prepared by
+// releaseLeasesLocked after l.mu has been released, rolling back any unstarted
+// reservations if snapshot publication panics.
+func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
+	if !handoff.retryWGAdded && !handoff.publishSnapshot && len(handoff.deferred) == 0 {
+		return
+	}
+	retryStarted := false
+	var deferredStarted []bool
+	defer func() {
+		if handoff.retryWGAdded && !retryStarted {
+			l.wg.Done()
+		}
+		for i, item := range handoff.deferred {
+			if i < len(deferredStarted) && deferredStarted[i] {
+				continue
+			}
+			if item.overlayID != 0 {
+				l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
+			}
+			if item.holdsModelSlot {
+				l.releaseUpgradeModel(item.action.Model)
+			}
+			if item.preLaunched {
+				l.leavePreLaunch()
+				l.wg.Done()
+			}
+		}
+	}()
+
+	if len(handoff.retryTargets) > 0 {
+		retryStarted = true
+		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
+			defer l.wg.Done()
+			l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
+		}(handoff.retryTargets, handoff.retryStopGen)
+	}
+	if handoff.publishSnapshot {
+		l.publishEngineUpgradeSnapshot(true)
+	}
+	deferredStarted = make([]bool, len(handoff.deferred))
+	for i, item := range handoff.deferred {
+		if item.overlayID != 0 {
+			l.publishEngineUpgradeSnapshot(true)
+		}
+		deferredStarted[i] = true
+		l.launchPreparedDeferredEngineUpgrade(item)
+	}
+}
+
 // AcquireUse holds an active use lease for the local library model whose
 // pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
 // uses it. An empty piModel leases every loaded library model once no unload
@@ -380,9 +541,47 @@ func (l *Library) AcquireUse(piModel string) func() {
 // local Pi model ID together with its idempotent release function. It never
 // grants an active lease to an idle or otherwise non-loaded model row.
 func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
-	releasePrefetchPreemption := l.beginUserPrefetchPreemption()
+	if l == nil {
+		return "", func() {}, false
+	}
 	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
+	if l.closed || l.stoppingCount > 0 {
+		l.mu.Unlock()
+		return "", func() {}, false
+	}
+	startStopGen := l.stopGen
+	l.acquirePrefetchPreemptionLocked()
+	committed := false
+	muLocked := true
+	unlock := func() {
+		if muLocked {
+			muLocked = false
+			l.mu.Unlock()
+		}
+	}
+	lock := func() {
+		if !muLocked {
+			l.mu.Lock()
+			muLocked = true
+		}
+	}
+	var leased []string
+	defer func() {
+		var handoff leaseIdleHandoff
+		defer unlock()
+		if !committed {
+			lock()
+			if len(leased) > 0 {
+				handoff = l.releaseLeasesLocked(leased, false)
+			} else {
+				l.releasePrefetchPreemptionLocked()
+			}
+		}
+		unlock()
+		l.dispatchIdleHandoff(handoff)
+	}()
+
 	var ids []string
 	leasedPiModel := ""
 	if isDefaultPiSelector(trimmed) {
@@ -390,7 +589,6 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
 		if l.hasPendingLifecycleTransitionLocked() {
-			l.mu.Unlock()
 			return "", func() {}, false
 		}
 		if l.current != nil && l.current.Available {
@@ -418,14 +616,21 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 				}
 			}
 		}
-	} else if l.current == nil {
+	} else {
 		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
 			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
 			// below. Only loaded disk records are eligible for an active lease.
 			stateDir := tool.StateDirectory
-			l.mu.Unlock()
+			afterDiskLookup := l.testAfterDiskLookup
+			unlock()
 			_, rec, found := findDiskModelByPiModel(stateDir, trimmed)
-			l.mu.Lock()
+			if afterDiskLookup != nil {
+				afterDiskLookup()
+			}
+			lock()
+			if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
+				return "", func() {}, false
+			}
 			if found && rec.State == "loaded" {
 				// Re-check against l.current in case a Refresh completed while unlocked.
 				stillLoaded := true
@@ -447,8 +652,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			}
 		}
 	}
+	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
+		return "", func() {}, false
+	}
 	var preemptCancels []context.CancelFunc
-	leased := make([]string, 0, len(ids))
+	leased = make([]string, 0, len(ids))
 	for _, id := range ids {
 		// Never grant a use lease to a model that is not loaded or is reserved
 		// for unloading/restarting under the same l.mu mutex.
@@ -463,6 +671,9 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 				continue
 			}
 		}
+		if l.activity == nil {
+			l.activity = make(map[string]*modelActivity)
+		}
 		act := l.activity[id]
 		if act == nil {
 			act = &modelActivity{}
@@ -473,7 +684,9 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// Preempt any in-flight oMLX background prefill so a live user Run or
 		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
 		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
-			active.cancel()
+			if active.cancel != nil {
+				preemptCancels = append(preemptCancels, active.cancel)
+			}
 			delete(l.prefixWarmups, id)
 			if retry, hasRetry := l.prefixWarmupRetries[id]; hasRetry && retry.fp == active.fp && retry.attempts <= l.prefixWarmupRetryLimit() {
 				if retry.timer != nil {
@@ -487,69 +700,95 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		}
 		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
 	}
-	l.mu.Unlock()
-	for _, cancel := range preemptCancels {
-		cancel()
-	}
 	if len(leased) == 0 {
-		releasePrefetchPreemption()
 		return "", func() {}, false
+	}
+	if len(preemptCancels) > 0 {
+		hadSnapshot := l.current != nil
+		expectedInstances := make(map[string]*PiModelInstance, len(leased))
+		expectedEndpoints := make(map[string]string, len(leased))
+		for _, id := range leased {
+			if inst := l.piInstances[id]; inst != nil {
+				expectedInstances[id] = inst
+			}
+			if l.current != nil {
+				if row := l.rowByIDLocked(id); row != nil && row.Endpoint != nil {
+					expectedEndpoints[id] = row.Endpoint.BaseURL
+				}
+			}
+		}
+		unlock()
+		for _, cancel := range preemptCancels {
+			cancel()
+		}
+		lock()
+		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints) {
+			return "", func() {}, false
+		}
 	}
 
 	var once sync.Once
-	return leasedPiModel, func() {
+	release := func() {
 		once.Do(func() {
-			releasePrefetchPreemption()
-			var deferred []deferredEngineUpgradeLaunch
-			var retrySnap *wire.LocalModelsSnapshot
-			var retryStopGen uint64
 			l.mu.Lock()
-			for _, id := range leased {
-				current := l.activity[id]
-				if current == nil {
-					continue
-				}
-				if current.activeLeases > 0 {
-					current.activeLeases--
-				}
-				if current.activeLeases == 0 {
-					current.lastUsedAt = l.now()
-					l.broadcastLeaseIdleLocked()
-					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-						delete(l.pendingEngineUpgrades, id)
-						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-							deferred = append(deferred, *launch)
-						}
-					} else if l.takeIdleDeferredPrefixWarmupRetryLocked(id) && retrySnap == nil {
-						copied := cloneSnapshot(*l.current)
-						retrySnap = &copied
-						retryStopGen = l.stopGen
-						l.wg.Add(1)
-					}
-				}
-			}
-			l.mu.Unlock()
-			if retrySnap != nil {
-				go func(snap wire.LocalModelsSnapshot, stopGen uint64) {
-					defer l.wg.Done()
-					l.reconcilePrefixWarmups(&snap, stopGen)
-				}(*retrySnap, retryStopGen)
-			}
-			for _, item := range deferred {
-				if item.overlayID != 0 {
-					l.publishEngineUpgradeSnapshot(true)
-				}
-				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
-			}
+			handoff := func() leaseIdleHandoff {
+				defer l.mu.Unlock()
+				return l.releaseLeasesLocked(leased, true)
+			}()
+			l.dispatchIdleHandoff(handoff)
 		})
-	}, true
+	}
+	committed = true
+	return leasedPiModel, release, true
+}
+
+func (l *Library) verifyLeasedModelsLocked(
+	trimmedSelector string,
+	startStopGen uint64,
+	hadSnapshot bool,
+	leased []string,
+	expectedInstances map[string]*PiModelInstance,
+	expectedEndpoints map[string]string,
+) bool {
+	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
+		return false
+	}
+	if isDefaultPiSelector(trimmedSelector) && l.hasPendingLifecycleTransitionLocked() {
+		return false
+	}
+	if hadSnapshot && (l.current == nil || !l.current.Available) {
+		return false
+	}
+	for _, id := range leased {
+		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+			return false
+		}
+		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
+			return false
+		}
+		if l.current != nil {
+			if !l.current.Available {
+				return false
+			}
+			row := l.rowByIDLocked(id)
+			if row == nil || row.State != "loaded" {
+				return false
+			}
+			if wantEndpoint := expectedEndpoints[id]; wantEndpoint != "" {
+				if row.Endpoint == nil || row.Endpoint.BaseURL != wantEndpoint {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // IsStandbyModel reports whether piModel names a catalog-eligible local
 // library model that is not currently loaded (for example idle on standby,
 // loading, or retryably failed). Models outside the catalog return false.
 func (l *Library) IsStandbyModel(piModel string) bool {
-	if piModel == "" {
+	if l == nil || piModel == "" {
 		return false
 	}
 	l.mu.Lock()
@@ -1092,12 +1331,15 @@ func (s *SpeechLibrary) trackActiveTranscribe() func() {
 	s.mu.Lock()
 	s.activeTranscribes++
 	s.mu.Unlock()
+	var once sync.Once
 	return func() {
-		s.mu.Lock()
-		if s.activeTranscribes > 0 {
-			s.activeTranscribes--
-		}
-		s.mu.Unlock()
+		once.Do(func() {
+			s.mu.Lock()
+			if s.activeTranscribes > 0 {
+				s.activeTranscribes--
+			}
+			s.mu.Unlock()
+		})
 	}
 }
 
@@ -1259,11 +1501,14 @@ func (t *TtsLibrary) trackActiveSynthesize() func() {
 	t.mu.Lock()
 	t.activeSynthesizes++
 	t.mu.Unlock()
+	var once sync.Once
 	return func() {
-		t.mu.Lock()
-		if t.activeSynthesizes > 0 {
-			t.activeSynthesizes--
-		}
-		t.mu.Unlock()
+		once.Do(func() {
+			t.mu.Lock()
+			if t.activeSynthesizes > 0 {
+				t.activeSynthesizes--
+			}
+			t.mu.Unlock()
+		})
 	}
 }

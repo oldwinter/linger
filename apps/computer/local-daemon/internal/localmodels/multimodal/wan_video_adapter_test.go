@@ -125,6 +125,7 @@ func runMockWanHelperProcess(args []string) {
 }
 
 func TestWanVideoConfigRejectsNonLoopbackAndTraversal(t *testing.T) {
+	t.Parallel()
 	badConfigs := []struct {
 		name string
 		cfg  WanVideoConfig
@@ -153,6 +154,7 @@ func TestWanVideoConfigRejectsNonLoopbackAndTraversal(t *testing.T) {
 }
 
 func TestWanVideoRejects14BModelsAndMissingBinaryWithoutUnloadingLLM(t *testing.T) {
+	t.Parallel()
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
 			{ID: "gpt-oss-20b-MXFP4-Q8", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(13.7), State: "loaded"},
@@ -263,11 +265,11 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	adapter, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath: testBin,
 		ModelDir:   modelDir,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_WAN_HELPER=1",
 			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
 			"LINGER_TEST_OUTPUT_PATH_FILE=" + outPathFile,
-		},
+		}),
 		Arbiter:             arbiter,
 		RequestTimeout:      10 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
@@ -352,6 +354,7 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 }
 
 func TestWanVideoConcurrentCallsSerializeUnderExclusiveLease(t *testing.T) {
+	t.Parallel()
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
 
@@ -417,6 +420,7 @@ func TestWanVideoConcurrentCallsSerializeUnderExclusiveLease(t *testing.T) {
 }
 
 func TestWanVideoRejectsInvalidPayloadBytesAndNon4NPlus1Frames(t *testing.T) {
+	t.Parallel()
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
 		_, _ = w.Write([]byte("not-a-valid-mp4-container"))
@@ -451,10 +455,10 @@ func TestWanVideoRejectsInvalidPayloadBytesAndNon4NPlus1Frames(t *testing.T) {
 	}
 	cliBad, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath: testBin,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_WAN_HELPER=1",
 			"LINGER_TEST_BAD_OUTPUT=1",
-		},
+		}),
 		RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -545,11 +549,11 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 
 	managed, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath: testBin,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_WAN_HELPER=1",
 			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
-		},
+		}),
 		RequestTimeout:      10 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
 	})
@@ -587,11 +591,11 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 	timeoutGrandchildFile := filepath.Join(tmpDir, "wan_timeout_grandchild.pid")
 	slowWan, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath: testBin,
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_WAN_HELPER=1",
 			"LINGER_TEST_SLEEP_MS=10000",
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + timeoutGrandchildFile,
-		},
+		}),
 		RequestTimeout:      250 * time.Millisecond,
 		GracefulStopTimeout: 200 * time.Millisecond,
 	})
@@ -613,6 +617,7 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 }
 
 func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	t.Parallel()
 	preset := BuiltinVideoPresets()[0]
 	cases := []struct {
 		name           string
@@ -674,10 +679,10 @@ func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
 	adapter, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath: testBin,
 		ModelDir:   filepath.Join(probeDir, "Wan2.1-T2V-1.3B-MLX"),
-		Env: []string{
+		Env: withFakeGoRaceSlice([]string{
 			"LINGER_TEST_WAN_HELPER=1",
 			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
-		},
+		}),
 		RequestTimeout:      10 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
 	})

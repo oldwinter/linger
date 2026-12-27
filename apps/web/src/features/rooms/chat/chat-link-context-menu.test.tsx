@@ -1,31 +1,26 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
+
 import {
   ChatLinkContextMenu,
   computeContextMenuPosition,
 } from "./chat-link-context-menu";
 
 const writeClipboardText = vi.fn().mockResolvedValue(undefined);
-vi.mock("@/lib/clipboard", () => ({
-  writeClipboardText: (value: string) => writeClipboardText(value),
-}));
 
-const showToast = vi.fn();
-vi.mock("@/components/ui/toast-store", () => ({
-  showToast: (input: unknown) => showToast(input),
-}));
-
-const isDesktopShell = vi.fn(() => false);
-vi.mock("@/app/desktop-shell", () => ({
-  isDesktopShell: () => isDesktopShell(),
-}));
+beforeEach(() => {
+  writeClipboardText.mockReset().mockResolvedValue(undefined);
+  setClipboardWriterForTest(writeClipboardText);
+  clearToasts();
+});
 
 afterEach(() => {
   cleanup();
-  writeClipboardText.mockClear();
-  showToast.mockClear();
-  isDesktopShell.mockReturnValue(false);
+  clearToasts();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.restoreAllMocks();
 });
@@ -53,7 +48,6 @@ describe("computeContextMenuPosition", () => {
 
 describe("ChatLinkContextMenu", () => {
   it("shows system browser label on Desktop and delegates click to openExternal", () => {
-    isDesktopShell.mockReturnValue(true);
     const openExternal = vi.fn().mockResolvedValue(undefined);
     (window as { lingerDesktop?: unknown }).lingerDesktop = { openExternal };
     const onClose = vi.fn();
@@ -119,7 +113,7 @@ describe("ChatLinkContextMenu", () => {
     expect(writeClipboardText).toHaveBeenCalledWith("http://localhost:3000/");
     expect(onClose).toHaveBeenCalledOnce();
     await vi.waitFor(() => {
-      expect(showToast).toHaveBeenCalledOnce();
+      expect(getToastsSnapshot()).toHaveLength(1);
     });
 
     onClose.mockClear();

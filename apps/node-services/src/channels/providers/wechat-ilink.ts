@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 
 import { sleep } from "@linger/service-kit";
+import {
+  AIRGAP_ERROR_CODE,
+  AirgapBlockedError,
+} from "@linger/service-kit/airgap";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  isNodeAirgapBlockingOutbound,
+  recordNodeAirgapBlocked,
+} from "../../airgap-runtime.js";
 import {
   computeJitteredBackoffMs,
   splitFenceSafeMarkdown,
@@ -25,6 +33,7 @@ import {
   buildBaseInfo,
   CONFLICT_BACKOFF_MS,
   COOLDOWN_DURATION_MS,
+  createWeChatAirgapStopGuard,
   DEFAULT_API_TIMEOUT_MS,
   DEFAULT_CONFIG_TIMEOUT_MS,
   DEFAULT_LONG_POLL_TIMEOUT_MS,
@@ -34,13 +43,12 @@ import {
   MAX_CONSECUTIVE_FAILURES,
   MAX_INBOUND_MEDIA_ITEMS,
   MAX_LONG_POLL_TIMEOUT_MS,
-  MAX_QUOTE_CACHE_ENTRIES,
-  MAX_QUOTE_CACHE_TEXT_CHARS,
   MESSAGE_STATE_FINISH,
   MESSAGE_TYPE_BOT,
   MESSAGE_TYPE_USER,
   MIN_LONG_POLL_TIMEOUT_MS,
   parseWeixinApiJson,
+  resolveWeChatActivityTarget,
   RETRY_DELAY_MS,
   STALE_TOKEN_ERRCODE,
   TYPING_CANCEL,
@@ -51,8 +59,7 @@ import {
   type GetConfigResp,
   type GetUpdatesResp,
   type SendMessageResp,
-  type WeChatPersistedQuoteEntry,
-  type WeChatQuoteMemoryEntry,
+  type WeChatActivityKind,
   type WeixinMessage,
 } from "./wechat-ilink-protocol.js";
 import {
@@ -61,6 +68,7 @@ import {
   filterWeChatMarkdown,
   findReferenceMessage,
   resolveWeChatMessageId,
+  WeChatQuoteCache,
 } from "./wechat-ilink-text.js";
 
 export {
@@ -117,6 +125,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   readonly #botToken: string;
   readonly #baseUrl: string;
   readonly #allowedOrigin: string;
+  readonly #activityTarget: string;
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -132,13 +141,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   #cooldownUntilMs: number;
   #conflictUntilMs = 0;
   #startReady: Promise<void> | undefined;
-  readonly #quoteCache = new Map<string, WeChatQuoteMemoryEntry>();
+  readonly #quoteCache = new WeChatQuoteCache();
 
   constructor(options: WeChatAdapterOptions) {
     this.#bindingId = options.bindingId;
     this.#botToken = options.botToken;
     this.#baseUrl = options.baseUrl || WECHAT_ILINK_DEFAULT_BASE_URL;
     this.#allowedOrigin = new URL(this.#baseUrl).origin;
+    this.#activityTarget = resolveWeChatActivityTarget(this.#baseUrl);
     this.#remoteUserId =
       options.remoteUserId ||
       (typeof options.initialState?.remote_user_id === "string" &&
@@ -160,32 +170,16 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         ? options.initialState.last_context_token
         : undefined;
     this.#cooldownUntilMs = options.initialCooldownUntilMs ?? 0;
-
-    // Accept both compact { id, messageId } entries and legacy { id, text, messageId } rows.
-    const savedQuotes = options.initialState?.quote_cache;
-    if (Array.isArray(savedQuotes)) {
-      for (const entry of savedQuotes) {
-        if (!entry || typeof entry !== "object") continue;
-        const id =
-          typeof (entry as { id?: unknown }).id === "string"
-            ? (entry as { id: string }).id
-            : undefined;
-        const text =
-          typeof (entry as { text?: unknown }).text === "string"
-            ? (entry as { text: string }).text
-            : undefined;
-        const messageId =
-          typeof (entry as { messageId?: unknown }).messageId === "string"
-            ? (entry as { messageId: string }).messageId
-            : undefined;
-        if (id && (messageId || text)) {
-          this.#rememberQuote(id, text, messageId);
-        }
-      }
-    }
+    this.#quoteCache.loadInitial(options.initialState?.quote_cache);
   }
 
   canSend(): SendPreflight {
+    if (isNodeAirgapBlockingOutbound()) {
+      return {
+        ok: false,
+        errorCode: AIRGAP_ERROR_CODE,
+      };
+    }
     const remainingMs = this.#cooldownUntilMs - Date.now();
     if (remainingMs > 0) {
       return {
@@ -218,20 +212,48 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     const cleanId = externalId.trim();
     const cleanMessageId = teamHubMessageId.trim();
     if (!cleanId || !cleanMessageId) return undefined;
-    if (!this.#rememberQuote(cleanId, undefined, cleanMessageId)) {
+    if (!this.#quoteCache.remember(cleanId, undefined, cleanMessageId)) {
       return undefined;
     }
-    return { quote_cache: this.#persistedQuoteCacheSnapshot() };
+    return { quote_cache: this.#quoteCache.persistedSnapshot() };
   }
 
   async start(ctx: AdapterRunContext): Promise<void> {
+    if (ctx.signal.aborted || isNodeAirgapBlockingOutbound()) {
+      if (isNodeAirgapBlockingOutbound()) {
+        recordNodeAirgapBlocked("channel", "sync", this.#activityTarget);
+      }
+      return;
+    }
+
+    const airgapGuard = createWeChatAirgapStopGuard({
+      callerSignal: ctx.signal,
+      activityKind: "sync",
+      targetHost: this.#activityTarget,
+      message: "Air-Gapped Mode is active: WeChat iLink polling stopped.",
+    });
+    const runSignal = airgapGuard.signal;
+    const isStopped = (): boolean =>
+      runSignal.aborted || isNodeAirgapBlockingOutbound();
+    if (isStopped()) {
+      airgapGuard.cleanup();
+      return;
+    }
+
     let resolveReady!: () => void;
     this.#startReady = new Promise<void>((resolve) => {
       resolveReady = resolve;
     });
-    let notifyStartOk: boolean;
+    let notifyStartAttempted = false;
+    let notifyStartOk = false;
     try {
-      notifyStartOk = await this.#notifyBestEffort("ilink/bot/msg/notifystart");
+      if (!isStopped()) {
+        notifyStartAttempted = true;
+        notifyStartOk = await this.#notifyBestEffort(
+          "ilink/bot/msg/notifystart",
+          runSignal,
+        );
+      }
     } finally {
       resolveReady();
     }
@@ -241,11 +263,11 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     let lastReportedErrorCode: string | undefined;
 
     try {
-      while (!ctx.signal.aborted) {
+      while (!isStopped()) {
         const remainingCooldown = this.#cooldownUntilMs - Date.now();
         if (remainingCooldown > 0) {
           markedConnected = false;
-          await this.#sleepImpl(remainingCooldown, ctx.signal).catch(
+          await this.#sleepImpl(remainingCooldown, runSignal).catch(
             () => undefined,
           );
           continue;
@@ -253,7 +275,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         const remainingConflict = this.#conflictUntilMs - Date.now();
         if (remainingConflict > 0) {
           markedConnected = false;
-          await this.#sleepImpl(remainingConflict, ctx.signal).catch(
+          await this.#sleepImpl(remainingConflict, runSignal).catch(
             () => undefined,
           );
           continue;
@@ -262,9 +284,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         try {
           const { resp, timedOut } = await this.#getUpdates(
             nextTimeoutMs,
-            ctx.signal,
+            runSignal,
           );
-          if (ctx.signal.aborted) return;
+          if (isStopped()) return;
           if (timedOut) {
             if (markedConnected) {
               if (
@@ -335,7 +357,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
                 binding_id: this.#bindingId,
                 errcode: STALE_TOKEN_ERRCODE,
               });
-              await this.#sleepImpl(COOLDOWN_DURATION_MS, ctx.signal).catch(
+              await this.#sleepImpl(COOLDOWN_DURATION_MS, runSignal).catch(
                 () => undefined,
               );
               continue;
@@ -360,7 +382,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
               maxMs: BACKOFF_DELAY_MS,
               random: this.#randomImpl,
             });
-            await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
+            await this.#sleepImpl(delayMs, runSignal).catch(() => undefined);
             continue;
           }
 
@@ -381,8 +403,8 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
           // Process the entire batch before advancing get_updates_buf so a
           // crash or transient TeamHub failure retries instead of losing input.
           for (const msg of resp.msgs ?? []) {
-            if (ctx.signal.aborted) return;
-            await this.#handleInboundMessage(msg, ctx);
+            if (isStopped()) return;
+            await this.#handleInboundMessage(msg, ctx, runSignal);
           }
 
           const nextBuf =
@@ -415,7 +437,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
             }
           }
         } catch (err) {
-          if (ctx.signal.aborted) return;
+          if (isStopped() || err instanceof AirgapBlockedError) return;
           notifyStartOk = false;
           if (err instanceof HttpStatusError && err.status === 403) {
             this.#conflictUntilMs = Date.now() + CONFLICT_BACKOFF_MS;
@@ -430,7 +452,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
             this.#logger.log("warn", "channels.wechat_poll_conflict", {
               binding_id: this.#bindingId,
             });
-            await this.#sleepImpl(CONFLICT_BACKOFF_MS, ctx.signal).catch(
+            await this.#sleepImpl(CONFLICT_BACKOFF_MS, runSignal).catch(
               () => undefined,
             );
             continue;
@@ -473,19 +495,40 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
               lastReportedErrorCode = "WECHAT_NETWORK_ERROR";
             }
           }
-          await this.#sleepImpl(delayMs, ctx.signal).catch(() => undefined);
+          await this.#sleepImpl(delayMs, runSignal).catch(() => undefined);
         }
       }
     } finally {
-      await this.#notifyBestEffort("ilink/bot/msg/notifystop");
+      airgapGuard.cleanup();
+      // Never leak Bearer tokens via notifystop when exiting under Air-Gapped
+      // Mode (in-memory, disk-persisted, or pending/failed sync).
+      if (
+        notifyStartAttempted &&
+        !airgapGuard.isAirgapAborted() &&
+        !isNodeAirgapBlockingOutbound()
+      ) {
+        await this.#notifyBestEffort("ilink/bot/msg/notifystop");
+      }
     }
   }
 
-  async sendText(message: OutboundChannelMessage): Promise<SendOutcome> {
-    if (this.#startReady) {
-      await this.#startReady;
-    }
-    if (message.signal?.aborted) {
+  async #prepareOutboundSend(
+    activityKind: "text" | "media",
+    signal?: AbortSignal,
+  ): Promise<SendOutcome | undefined> {
+    const blockedOutcome = (): SendOutcome => {
+      recordNodeAirgapBlocked("channel", activityKind, this.#activityTarget);
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: AIRGAP_ERROR_CODE,
+      };
+    };
+    if (isNodeAirgapBlockingOutbound()) return blockedOutcome();
+    if (this.#startReady) await this.#startReady;
+    if (isNodeAirgapBlockingOutbound()) return blockedOutcome();
+    if (signal?.aborted) {
       return {
         ok: false,
         retryable: false,
@@ -494,9 +537,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
       };
     }
     const preflight = this.canSend();
-    if (!preflight.ok) {
-      return { ...preflight, retryable: false };
-    }
+    return preflight.ok
+      ? undefined
+      : { ...preflight, retryable: false, confirmedNotSent: true };
+  }
+
+  async sendText(message: OutboundChannelMessage): Promise<SendOutcome> {
+    const blocked = await this.#prepareOutboundSend("text", message.signal);
+    if (blocked) return blocked;
     try {
       return await this.#postMessageItem({
         item: {
@@ -506,6 +554,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         quoteText: message.text,
         teamHubMessageId: message.teamHubMessageId,
         label: "sendMessage",
+        activityKind: "text",
         ...(message.signal ? { signal: message.signal } : {}),
       });
     } catch (err) {
@@ -519,21 +568,8 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
   }
 
   async sendMedia(media: OutboundChannelMedia): Promise<SendOutcome> {
-    if (this.#startReady) {
-      await this.#startReady;
-    }
-    if (media.signal?.aborted) {
-      return {
-        ok: false,
-        retryable: false,
-        confirmedNotSent: true,
-        errorCode: "CHANNEL_ABORTED",
-      };
-    }
-    const preflight = this.canSend();
-    if (!preflight.ok) {
-      return { ...preflight, retryable: false };
-    }
+    const blocked = await this.#prepareOutboundSend("media", media.signal);
+    if (blocked) return blocked;
     try {
       const uploaded = await uploadWeChatMediaToCdn({
         bindingId: this.#bindingId,
@@ -567,6 +603,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         quoteText: media.filename,
         teamHubMessageId: media.teamHubMessageId,
         label: "sendMediaMessage",
+        activityKind: "media",
         ...(media.signal ? { signal: media.signal } : {}),
       });
     } catch (err) {
@@ -579,10 +616,20 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     }
   }
 
-  async setTyping(active: boolean): Promise<void> {
-    if (!this.#remoteUserId || this.#cooldownUntilMs > Date.now()) return;
-    const ticket = await this.#ensureTypingTicket();
-    if (!ticket) return;
+  async setTyping(active: boolean, signal?: AbortSignal): Promise<void> {
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked("channel", "text", this.#activityTarget);
+      return;
+    }
+    if (
+      signal?.aborted ||
+      !this.#remoteUserId ||
+      this.#cooldownUntilMs > Date.now()
+    ) {
+      return;
+    }
+    const ticket = await this.#ensureTypingTicket(signal);
+    if (!ticket || isNodeAirgapBlockingOutbound() || signal?.aborted) return;
     try {
       await ilinkPost({
         baseUrl: this.#baseUrl,
@@ -596,7 +643,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         token: this.#botToken,
         timeoutMs: DEFAULT_CONFIG_TIMEOUT_MS,
         label: "sendTyping",
+        activityKind: "text",
         fetchImpl: this.#fetchImpl,
+        ...(signal ? { abortSignal: signal } : {}),
       });
     } catch {
       // Typing indicator is best-effort.
@@ -608,6 +657,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     readonly quoteText: string;
     readonly teamHubMessageId: string | undefined;
     readonly label: string;
+    readonly activityKind: WeChatActivityKind;
     readonly signal?: AbortSignal;
   }): Promise<SendOutcome> {
     const raw = await ilinkPost({
@@ -630,6 +680,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
       token: this.#botToken,
       timeoutMs: DEFAULT_API_TIMEOUT_MS,
       label: params.label,
+      activityKind: params.activityKind,
       fetchImpl: this.#fetchImpl,
       ...(params.signal ? { abortSignal: params.signal } : {}),
     });
@@ -655,7 +706,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         errorCode: "WECHAT_API_ERROR",
       };
     }
-    const persisted = this.#rememberQuote(
+    const persisted = this.#quoteCache.remember(
       resp.message_id,
       params.quoteText,
       params.teamHubMessageId,
@@ -665,7 +716,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
       ...(persisted
         ? {
             adapterStatePatch: {
-              quote_cache: this.#persistedQuoteCacheSnapshot(),
+              quote_cache: this.#quoteCache.persistedSnapshot(),
             },
           }
         : {}),
@@ -678,6 +729,13 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     event: string,
     signal?: AbortSignal,
   ): SendOutcome {
+    if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
+      return {
+        ok: false,
+        retryable: false,
+        errorCode: AIRGAP_ERROR_CODE,
+      };
+    }
     if (signal?.aborted) {
       return {
         ok: false,
@@ -723,57 +781,10 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     };
   }
 
-  #rememberQuote(
-    id: string | undefined,
-    text: string | undefined,
-    messageId?: string,
-  ): boolean {
-    const cleanId = id?.trim();
-    if (!cleanId) return false;
-    const cleanText = text?.trim();
-    const cleanMessageId = messageId?.trim();
-    const existing = this.#quoteCache.get(cleanId);
-    const nextText = cleanText
-      ? cleanText.length > MAX_QUOTE_CACHE_TEXT_CHARS
-        ? cleanText.slice(0, MAX_QUOTE_CACHE_TEXT_CHARS)
-        : cleanText
-      : existing?.text;
-    const nextMessageId = cleanMessageId || existing?.messageId;
-    if (!nextText && !nextMessageId) return false;
-
-    const idMappingChanged = Boolean(
-      nextMessageId && nextMessageId !== existing?.messageId,
-    );
-    this.#quoteCache.delete(cleanId);
-    this.#quoteCache.set(cleanId, {
-      ...(nextText ? { text: nextText } : {}),
-      ...(nextMessageId ? { messageId: nextMessageId } : {}),
-    });
-    while (this.#quoteCache.size > MAX_QUOTE_CACHE_ENTRIES) {
-      const oldest = this.#quoteCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.#quoteCache.delete(oldest);
-    }
-    return idMappingChanged;
-  }
-
-  /**
-   * Persists only compact `{ id, messageId }` pairs into TeamHub adapter_state
-   * while keeping full text snippets in memory for partial-quote matching.
-   */
-  #persistedQuoteCacheSnapshot(): WeChatPersistedQuoteEntry[] {
-    const entries: WeChatPersistedQuoteEntry[] = [];
-    for (const [id, entry] of this.#quoteCache) {
-      if (entry.messageId) {
-        entries.push({ id, messageId: entry.messageId });
-      }
-    }
-    return entries;
-  }
-
   async #handleInboundMessage(
     msg: WeixinMessage,
     ctx: AdapterRunContext,
+    signal: AbortSignal,
   ): Promise<void> {
     if (msg.message_type !== MESSAGE_TYPE_USER || msg.group_id?.trim()) return;
     const sender = msg.from_user_id?.trim();
@@ -797,7 +808,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         reference_id: cacheMissReferenceId,
       });
     }
-    const attachments = await this.#downloadInboundAttachments(msg, ctx.signal);
+    const attachments = await this.#downloadInboundAttachments(msg, signal);
     if (!text && attachments.length === 0) return;
 
     if (!this.#remoteUserIdPersisted) {
@@ -807,7 +818,7 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     const messageId = resolveWeChatMessageId(msg);
     const cacheableBody =
       text || attachments.map((attachment) => attachment.filename).join(", ");
-    this.#rememberQuote(messageId, cacheableBody);
+    this.#quoteCache.remember(messageId, cacheableBody);
 
     const externalId =
       messageId ||
@@ -835,33 +846,34 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     if (msg.message_type !== MESSAGE_TYPE_USER || msg.group_id?.trim()) {
       return [];
     }
-    const out: InboundChannelAttachment[] = [];
-    for (const item of msg.item_list ?? []) {
-      if (signal?.aborted) break;
-      if (out.length >= MAX_INBOUND_MEDIA_ITEMS) break;
-      const attachment = await downloadWeChatMediaItem({
+    const download = (
+      item: NonNullable<WeixinMessage["item_list"]>[number],
+      imageOrdinal: number,
+    ) =>
+      downloadWeChatMediaItem({
         bindingId: this.#bindingId,
         allowedOrigin: this.#allowedOrigin,
         item,
-        imageOrdinal: out.length + 1,
+        imageOrdinal,
         logger: this.#logger,
         fetchImpl: this.#fetchImpl,
         ...(signal ? { abortSignal: signal } : {}),
       });
+    const out: InboundChannelAttachment[] = [];
+    for (const item of msg.item_list ?? []) {
+      if (signal?.aborted || isNodeAirgapBlockingOutbound()) break;
+      if (out.length >= MAX_INBOUND_MEDIA_ITEMS) break;
+      const attachment = await download(item, out.length + 1);
       if (attachment) out.push(attachment);
     }
-    if (out.length === 0 && !signal?.aborted) {
+    if (
+      out.length === 0 &&
+      !signal?.aborted &&
+      !isNodeAirgapBlockingOutbound()
+    ) {
       const refItem = findReferenceMessage(msg)?.message_item;
       if (refItem) {
-        const refAttachment = await downloadWeChatMediaItem({
-          bindingId: this.#bindingId,
-          allowedOrigin: this.#allowedOrigin,
-          item: refItem,
-          imageOrdinal: 1,
-          logger: this.#logger,
-          fetchImpl: this.#fetchImpl,
-          ...(signal ? { abortSignal: signal } : {}),
-        });
+        const refAttachment = await download(refItem, 1);
         if (refAttachment) out.push(refAttachment);
       }
     }
@@ -883,11 +895,15 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         token: this.#botToken,
         timeoutMs,
         label: "getUpdates",
+        activityKind: "sync",
         fetchImpl: this.#fetchImpl,
         abortSignal: signal,
       });
       return { resp: parseWeixinApiJson<GetUpdatesResp>(raw), timedOut: false };
     } catch (err) {
+      if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {
+        throw err;
+      }
       if (
         !signal.aborted &&
         err instanceof Error &&
@@ -902,7 +918,10 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     }
   }
 
-  async #ensureTypingTicket(): Promise<string | undefined> {
+  async #ensureTypingTicket(signal?: AbortSignal): Promise<string | undefined> {
+    if (isNodeAirgapBlockingOutbound() || signal?.aborted) {
+      return undefined;
+    }
     if (
       this.#typingTicket &&
       Date.now() - this.#typingTicketFetchedAt < TYPING_TICKET_TTL_MS
@@ -924,7 +943,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         token: this.#botToken,
         timeoutMs: DEFAULT_CONFIG_TIMEOUT_MS,
         label: "getConfig",
+        activityKind: "sync",
         fetchImpl: this.#fetchImpl,
+        ...(signal ? { abortSignal: signal } : {}),
       });
       const resp = JSON.parse(raw) as GetConfigResp;
       if (resp.typing_ticket) {
@@ -937,7 +958,14 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
     return this.#typingTicket;
   }
 
-  async #notifyBestEffort(endpoint: string): Promise<boolean> {
+  async #notifyBestEffort(
+    endpoint: string,
+    abortSignal?: AbortSignal,
+  ): Promise<boolean> {
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked("channel", "sync", this.#activityTarget);
+      return false;
+    }
     try {
       await ilinkPost({
         baseUrl: this.#baseUrl,
@@ -946,7 +974,9 @@ export class WeChatClawBotAdapter implements ChannelAdapter {
         token: this.#botToken,
         timeoutMs: DEFAULT_CONFIG_TIMEOUT_MS,
         label: endpoint,
+        activityKind: "sync",
         fetchImpl: this.#fetchImpl,
+        ...(abortSignal ? { abortSignal } : {}),
       });
       return true;
     } catch {

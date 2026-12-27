@@ -653,7 +653,7 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		if errors.Is(probeErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, context.Canceled
 		}
-		if requiredCapability == CapabilityOCR {
+		if requiredCapability == CapabilityOCR && s.isRecognizedOCRModelID(reqID) {
 			return nil, normalizeOCRProbeError(ctx, probeErr)
 		}
 	}

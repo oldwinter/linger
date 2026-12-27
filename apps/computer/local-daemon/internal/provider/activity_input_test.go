@@ -11,6 +11,7 @@ import (
 )
 
 func TestToolActivityPublishesDisplayInput(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		tool, key string
 		value     any
@@ -72,6 +73,7 @@ func TestToolActivityPublishesDisplayInput(t *testing.T) {
 }
 
 func TestToolActivityInputIsBoundedValidJSONAndRedacted(t *testing.T) {
+	t.Parallel()
 	projection := eventProjection{operationID: "operation"}
 	command := "TOKEN=private-value " + strings.Repeat("€", 5000)
 	events := projection.project(native.Event{Kind: native.EventToolCall, InvocationID: "call", ToolName: "exec_command", Input: map[string]any{"cmd": command}})
@@ -91,6 +93,7 @@ func TestToolActivityInputIsBoundedValidJSONAndRedacted(t *testing.T) {
 }
 
 func TestToolActivityUnwrapsMCPArgumentsAndPatchPaths(t *testing.T) {
+	t.Parallel()
 	for _, input := range []map[string]any{
 		{"arguments": map[string]any{"path": "src/app.tsx", "password": "private-value"}},
 		{"arguments": `{"path":"src/app.tsx","password":"private-value"}`},
@@ -111,6 +114,7 @@ func TestToolActivityUnwrapsMCPArgumentsAndPatchPaths(t *testing.T) {
 }
 
 func TestComputerActivityInputKeepsTargetsAndDropsTypedText(t *testing.T) {
+	t.Parallel()
 	content := activityInput(map[string]any{
 		"pid": float64(42), "window_id": float64(7), "element_token": "private-token", "text": "private-text", "value": "private-value",
 		"actions": []any{
@@ -132,6 +136,7 @@ func TestComputerActivityInputKeepsTargetsAndDropsTypedText(t *testing.T) {
 }
 
 func TestComputerActivityInputClipsScripts(t *testing.T) {
+	t.Parallel()
 	content := activityInput(map[string]any{"script": strings.Repeat("a", 2000)}, activityStatus{})
 	var input map[string]string
 	if err := json.Unmarshal([]byte(content[0]["content"].(string)), &input); err != nil {
@@ -143,6 +148,7 @@ func TestComputerActivityInputClipsScripts(t *testing.T) {
 }
 
 func TestArrayCommandInputIsJoinedAndRedacted(t *testing.T) {
+	t.Parallel()
 	content := activityInput(map[string]any{"command": []any{"/bin/zsh", "-lc", "TOKEN=private-value git status"}}, activityStatus{})
 	if len(content) != 1 {
 		t.Fatalf("content = %v", content)
@@ -158,6 +164,7 @@ func TestArrayCommandInputIsJoinedAndRedacted(t *testing.T) {
 }
 
 func TestPublishedInputPrioritizesRedactedStatusFields(t *testing.T) {
+	t.Parallel()
 	token := "ghp_" + strings.Repeat("a", 36)
 	_, input, status := activityPresentation(native.Event{
 		ActivityKind: native.ActivityCommand,

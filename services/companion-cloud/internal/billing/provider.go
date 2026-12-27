@@ -3,21 +3,28 @@ package billing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 )
 
 var (
-	ErrProviderNotFound      = errors.New("billing provider not found")
-	ErrUnsupportedOperation  = errors.New("operation unsupported by billing provider")
-	ErrInvalidWebhookSig     = errors.New("invalid webhook signature")
-	ErrWebhookTimestampSkew  = errors.New("webhook signature timestamp outside tolerance")
-	ErrInvalidWebhookPayload = errors.New("invalid webhook payload")
-	ErrRedeemCodeNotFound    = errors.New("redemption code not found")
-	ErrRedeemCodeExhausted   = errors.New("redemption code has already been used")
-	ErrRedeemCodeExpired     = errors.New("redemption code has expired")
-	ErrAlreadyRedeemed       = errors.New("redemption code already redeemed by this account")
-	ErrInvalidPlan           = errors.New("invalid subscription plan")
+	ErrProviderNotFound              = errors.New("billing provider not found")
+	ErrUnsupportedOperation          = errors.New("operation unsupported by billing provider")
+	ErrInvalidWebhookSig             = errors.New("invalid webhook signature")
+	ErrWebhookTimestampSkew          = errors.New("webhook signature timestamp outside tolerance")
+	ErrInvalidWebhookPayload         = errors.New("invalid webhook payload")
+	ErrUnresolvedWebhookTarget       = errors.New("webhook target subscription could not be resolved")
+	ErrAmbiguousWebhookTarget        = fmt.Errorf("%w: multiple matching subscriptions", ErrUnresolvedWebhookTarget)
+	ErrSubscriptionOwnershipMismatch = errors.New("subscription belongs to a different account")
+	ErrRedeemCodeNotFound            = errors.New("redemption code not found")
+	ErrRedeemCodeExhausted           = errors.New("redemption code has already been used")
+	ErrRedeemCodeExpired             = errors.New("redemption code has expired")
+	ErrAlreadyRedeemed               = errors.New("redemption code already redeemed by this account")
+	ErrInvalidPlan                   = errors.New("invalid subscription plan")
 )
 
 // CheckoutRequest initiates a hosted checkout session for a paid tier.
@@ -40,16 +47,26 @@ type CheckoutSession struct {
 
 // WebhookEvent is the normalized, signature-verified provider event.
 type WebhookEvent struct {
-	Provider         string            `json:"provider"`
-	EventID          string            `json:"event_id"`
-	EventType        string            `json:"event_type"`
-	UserID           string            `json:"user_id"`
-	ExternalID       string            `json:"external_id"`
-	Plan             string            `json:"plan"`
-	Status           string            `json:"status"`
-	CurrentPeriodEnd *time.Time        `json:"current_period_end,omitempty"`
-	GraceUntil       *time.Time        `json:"grace_until,omitempty"`
-	Metadata         map[string]string `json:"metadata,omitempty"`
+	Provider          string            `json:"provider"`
+	EventID           string            `json:"event_id"`
+	EventType         string            `json:"event_type"`
+	EventTime         *time.Time        `json:"event_time,omitempty"`
+	UserID            string            `json:"user_id"`
+	ExternalID        string            `json:"external_id"`
+	SubscriptionID    string            `json:"subscription_id,omitempty"`
+	CustomerID        string            `json:"customer_id,omitempty"`
+	InvoiceID         string            `json:"invoice_id,omitempty"`
+	ChargeID          string            `json:"charge_id,omitempty"`
+	PaymentIntentID   string            `json:"payment_intent_id,omitempty"`
+	OrderID           string            `json:"order_id,omitempty"`
+	Plan              string            `json:"plan"`
+	Status            string            `json:"status"`
+	Ignored           bool              `json:"ignored,omitempty"`
+	IsStateTransition bool              `json:"-"`
+	DisputeWon        bool              `json:"-"`
+	CurrentPeriodEnd  *time.Time        `json:"current_period_end,omitempty"`
+	GraceUntil        *time.Time        `json:"grace_until,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
 }
 
 // SubscriptionStatus summarizes an account's billing state.
@@ -87,4 +104,42 @@ type Provider interface {
 	ParseAndVerifyWebhook(ctx context.Context, headers http.Header, body []byte) (*WebhookEvent, error)
 	GetSubscriptionStatus(ctx context.Context, externalID string) (*SubscriptionStatus, error)
 	RedeemCode(ctx context.Context, req RedeemRequest) (*RedeemResult, error)
+}
+
+func isPaidCloudPlan(plan string) bool {
+	switch plan {
+	case config.PlanCompanionSync, config.PlanCompanionPro:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvePaidPlan(catalog map[string]string, itemID string) string {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return ""
+	}
+	plan := strings.TrimSpace(catalog[id])
+	if isPaidCloudPlan(plan) {
+		return plan
+	}
+	return ""
+}
+
+func computeWebhookGraceUntil(status string, periodEnd *time.Time, gracePeriod time.Duration) *time.Time {
+	if periodEnd == nil {
+		return nil
+	}
+	boundedGrace := config.EffectiveGracePeriod(gracePeriod)
+	switch status {
+	case "active":
+		g := periodEnd.Add(boundedGrace)
+		return &g
+	case "canceled":
+		g := *periodEnd
+		return &g
+	default:
+		return nil
+	}
 }

@@ -1,58 +1,74 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 const events: string[] = [];
 let close: (() => Promise<void>) | undefined;
 
-vi.mock("../src/process-lifecycle.js", () => ({
-  SHUTDOWN_TIMEOUT_MS: 1_000,
-  runServiceProcess: async (
-    start: (control: unknown) => Promise<{ close(): Promise<void> }>,
-  ) => {
-    const running = await start({
-      signal: new AbortController().signal,
-      progress: () => undefined,
-    });
-    close = running.close;
-  },
-}));
+beforeAll(() => {
+  vi.resetModules();
+  vi.doMock("../src/process-lifecycle.js", () => ({
+    SHUTDOWN_TIMEOUT_MS: 1_000,
+    runServiceProcess: async (
+      start: (control: unknown) => Promise<{ close(): Promise<void> }>,
+    ) => {
+      const running = await start({
+        signal: new AbortController().signal,
+        progress: () => undefined,
+      });
+      close = running.close;
+    },
+  }));
+  vi.doMock("../src/http-host.js", () => ({
+    startHttpHost: async () => ({
+      url: "http://127.0.0.1:0",
+      finishStartup: () => events.push("http:finishStartup"),
+      close: async () => undefined,
+    }),
+  }));
+  vi.doMock("../src/model-packages.js", () => ({
+    pruneModelPackages: async () => [],
+  }));
+  vi.doMock("../src/memory/main.js", () => ({
+    startMemoryService: async () => {
+      events.push("memory:start");
+      return {
+        flashback: {},
+        started: () => events.push("memory:started"),
+        stopping: () => events.push("memory:stopping"),
+        stop: async () => {
+          events.push("memory:stop");
+        },
+      };
+    },
+  }));
+  vi.doMock("../src/agent/main.js", () => ({
+    startAgentService: async () => {
+      events.push("agent:start");
+      return {
+        modelCall: {},
+        stop: async () => {
+          events.push("agent:stop");
+        },
+      };
+    },
+  }));
+});
 
-vi.mock("../src/http-host.js", () => ({
-  startHttpHost: async () => ({
-    url: "http://127.0.0.1:0",
-    finishStartup: () => events.push("http:finishStartup"),
-    close: async () => undefined,
-  }),
-}));
-
-vi.mock("../src/model-packages.js", () => ({
-  pruneModelPackages: async () => [],
-}));
-
-vi.mock("../src/memory/main.js", () => ({
-  startMemoryService: async () => {
-    events.push("memory:start");
-    return {
-      flashback: {},
-      started: () => events.push("memory:started"),
-      stopping: () => events.push("memory:stopping"),
-      stop: async () => {
-        events.push("memory:stop");
-      },
-    };
-  },
-}));
-
-vi.mock("../src/agent/main.js", () => ({
-  startAgentService: async () => {
-    events.push("agent:start");
-    return {
-      modelCall: {},
-      stop: async () => {
-        events.push("agent:stop");
-      },
-    };
-  },
-}));
+afterAll(() => {
+  vi.doUnmock("../src/process-lifecycle.js");
+  vi.doUnmock("../src/http-host.js");
+  vi.doUnmock("../src/model-packages.js");
+  vi.doUnmock("../src/memory/main.js");
+  vi.doUnmock("../src/agent/main.js");
+  vi.resetModules();
+});
 
 afterEach(() => {
   events.length = 0;

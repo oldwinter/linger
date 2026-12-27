@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseACPAvailableCommands(t *testing.T) {
+	t.Parallel()
 	t.Run("keeps_valid_commands_beside_a_malformed_record", func(t *testing.T) {
 		raw := json.RawMessage(`[{"name":"plan"},{"name":"broken","input":42},{"name":"goal"}]`)
 		want := []RuntimeCommand{{Name: "plan"}, {Name: "goal"}}
@@ -192,6 +193,7 @@ func TestParseACPAvailableCommands(t *testing.T) {
 }
 
 func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
+	t.Parallel()
 	rawCommands := `[
 		{"name": "goal", "description": "Run until complete.", "input": {"hint": "goal description"}},
 		{"name": "/plan", "description": "Plan before executing."},
@@ -206,6 +208,7 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 	}
 
 	t.Run("full_catalog_probe", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeAvailableCommandsEnv: rawCommands,
 			agyFakeUsageWindowsEnv:      `{"gemini-pro":1048576,"gemini-flash":1048576}`,
@@ -220,6 +223,7 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 	})
 
 	t.Run("skip_context_windows_refresh_still_captures_commands", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeAvailableCommandsEnv: rawCommands,
 		})
@@ -235,6 +239,7 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 	})
 
 	t.Run("skip_model_catalog_captures_async_delayed_commands", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeAvailableCommandsEnv:      rawCommands,
 			agyFakeAvailableCommandsDelayEnv: "10",
@@ -252,6 +257,7 @@ func TestAntigravityCatalogProbePopulatesAvailableCommands(t *testing.T) {
 }
 
 func TestBYORACPProbeWaitsForSessionCommandsAfterUsage(t *testing.T) {
+	t.Parallel()
 	res, err := ProbeBYORACP(t.Context(), "gemini", byorHelperInvocation(t, map[string]string{
 		"BYOR_ACP_MODE": "commands_after_usage",
 	}))
@@ -264,6 +270,7 @@ func TestBYORACPProbeWaitsForSessionCommandsAfterUsage(t *testing.T) {
 }
 
 func TestBYORACPProbePopulatesAvailableCommands(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

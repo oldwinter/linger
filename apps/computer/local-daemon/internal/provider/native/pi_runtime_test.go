@@ -41,6 +41,7 @@ func piNewHarness(t *testing.T, mode string, extra map[string]string) *piHarness
 	for key, value := range extra {
 		h.env[key] = value
 	}
+	h.env = withFakeGoRace(h.env)
 	h.runtime, err = Open("pi", Profile{Program: program, Env: h.env})
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +85,7 @@ func piCollect(t *testing.T, run *Run) ([]Event, Outcome) {
 }
 
 func TestPiSessionLifecycle(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "finish", nil)
 	if _, err := h.runtime.Start(t.Context(), "", RunSpec{PrepareOnly: true, Dir: h.dir}); err == nil {
 		t.Fatal("a blank prepare-only prompt started")
@@ -134,6 +136,7 @@ func TestPiSessionIdentityFormat(t *testing.T) {
 }
 
 func TestPiStartPreconditions(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "finish", nil)
 	cases := map[string]struct {
 		prompt string
@@ -593,13 +596,13 @@ func TestPiInputUnderPipePressure(t *testing.T) {
 	t.Run("blocked", func(t *testing.T) {
 		// The blocked fake answers neither abort nor stdin close, so both
 		// waits expire before the stop escalates to signals.
-		shortenForTest(t, &piAbortBudget, 200*time.Millisecond)
-		shortenForTest(t, &piExitWait, 200*time.Millisecond)
+		shortenForTest(t, &piAbortBudget, 60*time.Millisecond)
+		shortenForTest(t, &piExitWait, 60*time.Millisecond)
 		h := piNewHarness(t, "blocked", nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		run := h.start(ctx, prompt, RunSpec{})
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		began := time.Now()
 		cancel()
 		_, outcome := piCollect(t, run)
@@ -612,13 +615,14 @@ func TestPiInputUnderPipePressure(t *testing.T) {
 func TestPiBudgetTimeout(t *testing.T) {
 	t.Parallel()
 	h := piNewHarness(t, "steer", nil)
-	_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Budget: 300 * time.Millisecond}))
+	_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Budget: 120 * time.Millisecond}))
 	if outcome.Status != statusTimeout || outcome.Error == "" || outcome.Diagnostics.ExitCode != nil {
 		t.Fatalf("outcome = %+v", outcome)
 	}
 }
 
 func TestPiLaunchArguments(t *testing.T) {
+	t.Parallel()
 	argv := filepath.Join(t.TempDir(), "argv")
 	extension := filepath.Join(t.TempDir(), "mcp-extension.js")
 	if err := os.WriteFile(extension, []byte("export default {}\n"), 0o600); err != nil {
@@ -1109,7 +1113,7 @@ func TestPiCatalogCorrelationAndCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	invocation := NewInvocation(program, nil).WithEnvironment(map[string]string{piFakeEnv: "catalog"})
+	invocation := NewInvocation(program, nil).WithEnvironment(withFakeGoRace(map[string]string{piFakeEnv: "catalog"}))
 	list, err := DiscoverModels(t.Context(), "pi", invocation)
 	if err != nil {
 		t.Fatal(err)
@@ -1140,7 +1144,7 @@ func TestPiCatalogFailures(t *testing.T) {
 		t.Fatal("absent program discovered")
 	}
 	program, _ := os.Executable()
-	silent := NewInvocation(program, nil).WithEnvironment(map[string]string{fixtureEnvKey: "print", "FIXTURE_STDOUT": `{"type":"response","id":"linger-state","command":"get_state","success":false}` + "\n"})
+	silent := NewInvocation(program, nil).WithEnvironment(withFakeGoRace(map[string]string{fixtureEnvKey: "print", "FIXTURE_STDOUT": `{"type":"response","id":"linger-state","command":"get_state","success":false}` + "\n"}))
 	if _, err := DiscoverPiModels(t.Context(), silent); err == nil || err.Error() != errPiNoModels.Error() {
 		t.Fatalf("rejected reply = %v", err)
 	}
@@ -1626,7 +1630,7 @@ func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 				}
 				outcome, _, err := InvokePiModel(t.Context(), Profile{
 					Program: program,
-					Env:     env,
+					Env:     withFakeGoRace(env),
 				}, t.TempDir(), t.TempDir(), "", "", tc.prompt, "low")
 				if err != nil || outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode ||
 					outcome.Diagnostics.Code != tc.wantDiag || !outcome.ExitConfirmed {
@@ -1908,6 +1912,7 @@ func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
 }
 
 func TestPiDeferExternalMCPHelpers(t *testing.T) {
+	t.Parallel()
 	// Universal external MCP deferral applies across all context windows (local and cloud).
 	for _, cw := range []int{0, 16 * 1024, 32768, 65536, 65537, 128 * 1024, 200000, 1_000_000} {
 		if !shouldDeferExternalMCP(cw) {

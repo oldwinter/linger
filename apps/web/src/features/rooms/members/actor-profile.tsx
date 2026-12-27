@@ -414,7 +414,14 @@ export function AgentProfileContent({
 
   return (
     <AgentInfoContent
+      accountId={identity.account.id}
       batchAccountId={canRunBatch ? identity.account.id : undefined}
+      canEditBackgroundCard={Boolean(
+        currentActorId &&
+        agentRegistration &&
+        currentActorId === agentRegistration.created_by.id &&
+        agentRegistration.status === "active",
+      )}
       canEditIdentity={canEditAvatar}
       canEditName={canEditName && !agentBusy}
       initialTab={initialTab}

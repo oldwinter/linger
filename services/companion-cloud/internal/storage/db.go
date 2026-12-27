@@ -223,13 +223,23 @@ func (t *Tx) ForUpdateSuffix() string {
 	return ""
 }
 
+const migrationAdvisoryLockID int64 = 5241893047218531
+
 // Migrate applies all embedded SQL migrations in lexicographical order.
 func (d *DB) Migrate(ctx context.Context) error {
 	const createTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version TEXT PRIMARY KEY,
 		applied_at TEXT NOT NULL
 	);`
-	if _, err := d.Exec(ctx, createTable); err != nil {
+	if err := d.WithTx(ctx, func(tx *Tx) error {
+		if tx.driver == DriverPostgres {
+			if _, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(?)`, migrationAdvisoryLockID); lockErr != nil {
+				return fmt.Errorf("acquire migration lock: %w", lockErr)
+			}
+		}
+		_, execErr := tx.Exec(ctx, createTable)
+		return execErr
+	}); err != nil {
 		return fmt.Errorf("create schema_migrations table: %w", err)
 	}
 
@@ -261,6 +271,21 @@ func (d *DB) Migrate(ctx context.Context) error {
 		}
 		statements := splitSQLStatements(string(content))
 		if err := d.WithTx(ctx, func(tx *Tx) error {
+			if tx.driver == DriverPostgres {
+				// Serialize concurrent startup migrations across PostgreSQL
+				// replicas before rechecking schema_migrations and running DDL.
+				if _, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(?)`, migrationAdvisoryLockID); lockErr != nil {
+					return fmt.Errorf("acquire migration lock for %s: %w", name, lockErr)
+				}
+			}
+			var applied string
+			checkErr := tx.QueryRow(ctx, `SELECT version FROM schema_migrations WHERE version = ?`, name).Scan(&applied)
+			if checkErr == nil {
+				return nil
+			}
+			if !errors.Is(checkErr, sql.ErrNoRows) {
+				return fmt.Errorf("recheck migration %s: %w", name, checkErr)
+			}
 			for _, stmt := range statements {
 				if _, execErr := tx.Exec(ctx, stmt); execErr != nil {
 					return fmt.Errorf("execute migration %s statement: %w", name, execErr)

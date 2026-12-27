@@ -29,3 +29,7 @@ func windowsForegroundWindowOS() (int, int64, error) {
 func windowsIsLingerHostPIDOS(pid int) bool {
 	return false
 }
+
+func windowsEnumerateVisibleWindowsOS() ([]windowsWindowIdentity, error) {
+	return nil, nil
+}

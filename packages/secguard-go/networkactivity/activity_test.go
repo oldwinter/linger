@@ -98,6 +98,8 @@ func TestPeerClassification(t *testing.T) {
 		"api.dingtalk.com",
 		"oapi.dingtalk.com",
 		"wss-open-connection.dingtalk.com",
+		"ilinkai.weixin.qq.com",
+		"novac2c.cdn.weixin.qq.com",
 	} {
 		if got := target(allowed); got != allowed {
 			t.Errorf("target(%q) = %q, want %q", allowed, got, allowed)
@@ -114,6 +116,7 @@ func TestPeerClassification(t *testing.T) {
 		"wss-evil.slack.com",
 		"tenant.api.dingtalk.com",
 		"wss-tenant.dingtalk.com",
+		"evil.cdn.weixin.qq.com",
 	} {
 		if got := target(rejected); got != "…" {
 			t.Errorf("target(%q) = %q, want ellipsis", rejected, got)

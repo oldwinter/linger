@@ -16,6 +16,7 @@ func codexCompletedItem(item map[string]any) map[string]any {
 }
 
 func TestCodexActivityKinds(t *testing.T) {
+	t.Parallel()
 	read := map[string]any{"type": "read", "command": "cat notes.md", "name": "notes.md", "path": "/work/notes.md"}
 	search := map[string]any{"type": "search", "command": "rg flights", "query": "flights"}
 	unknown := map[string]any{"type": "unknown", "command": "make"}
@@ -89,6 +90,7 @@ func TestCodexActivityKinds(t *testing.T) {
 }
 
 func TestCodexCommandActivityRules(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		actions string
 		kind    string

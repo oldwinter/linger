@@ -31,6 +31,9 @@ import {
   TeamHubRuntimeProvider,
   useTeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
+import { setRoomRealtimeSyncForTest } from "./chat/room-realtime-sync";
+import { setRoomChatComponentForTest } from "./room-chat-loader";
+import { setRoomShellComponentForTest } from "./room-shell-loader";
 import {
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
@@ -38,30 +41,27 @@ import {
   roomQueryKey,
 } from "./room-queries";
 
-const subscriptions = vi.hoisted(() => ({ starts: vi.fn(), stops: vi.fn() }));
-vi.mock("./room-shell", () => ({
-  RoomShell: () => (
+const subscriptions = { starts: vi.fn(), stops: vi.fn() };
+function MockRoomShell() {
+  return (
     <Suspense fallback={<p>Loading destination</p>}>
       <Outlet />
     </Suspense>
-  ),
-}));
-vi.mock("./chat/room-chat", () => ({ RoomChat: ChatProbe }));
-vi.mock("./chat/room-realtime-sync", () => ({
-  RoomRealtimeSync: ({
-    roomId,
-    initialRoomSeq,
-  }: {
-    roomId: string;
-    initialRoomSeq: number;
-  }) => {
-    useEffect(() => {
-      subscriptions.starts(roomId, initialRoomSeq);
-      return () => subscriptions.stops(roomId);
-    }, [roomId, initialRoomSeq]);
-    return null;
-  },
-}));
+  );
+}
+function MockRoomRealtimeSync({
+  roomId,
+  initialRoomSeq,
+}: {
+  roomId: string;
+  initialRoomSeq?: number;
+}) {
+  useEffect(() => {
+    subscriptions.starts(roomId, initialRoomSeq);
+    return () => subscriptions.stops(roomId);
+  }, [roomId, initialRoomSeq]);
+  return null;
+}
 
 function ChatProbe() {
   const { client } = useTeamHubRuntime();
@@ -175,6 +175,9 @@ async function setup({
 
 describe("Room cached presentation during bootstrap", () => {
   beforeEach(() => {
+    setRoomShellComponentForTest(MockRoomShell);
+    setRoomChatComponentForTest(ChatProbe);
+    setRoomRealtimeSyncForTest((props) => <MockRoomRealtimeSync {...props} />);
     subscriptions.starts.mockClear();
     subscriptions.stops.mockClear();
   });

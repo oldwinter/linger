@@ -13,6 +13,7 @@ func codexCatalogFake(t *testing.T, pages string, modes string) Invocation {
 }
 
 func TestCodexProtocolCatalog(t *testing.T) {
+	t.Parallel()
 	pages := `[{"data":[{"id":"a","model":"gpt-a","displayName":"A","isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high","description":"deep"}]},{"id":"h","hidden":true}],"nextCursor":"c1"},` +
 		`{"data":[{"id":"gpt-b"},{"model":"gpt-a"}],"nextCursor":null}]`
 	models, err := discoverCodexProtocolCatalog(context.Background(), codexCatalogFake(t, pages, ""))
@@ -30,6 +31,7 @@ func TestCodexProtocolCatalog(t *testing.T) {
 		"rejected":        {`[]`, "Codex catalog RPC was rejected"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			_, err := discoverCodexProtocolCatalog(context.Background(), codexCatalogFake(t, tc.pages, ""))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v", err)
@@ -39,6 +41,7 @@ func TestCodexProtocolCatalog(t *testing.T) {
 }
 
 func TestCodexCatalogUsesNativeSelectableModels(t *testing.T) {
+	t.Parallel()
 	pages := `[{"data":[
   {"id":"gpt-6.1-sol","model":"gpt-6.1-sol","displayName":"GPT-6.1-Sol","isDefault":true},
   {"id":"hidden","hidden":true},

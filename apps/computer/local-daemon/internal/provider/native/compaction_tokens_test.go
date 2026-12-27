@@ -8,6 +8,7 @@ import (
 )
 
 func TestCodexRolloutCapturesPreAndPostCompactionTokens(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	sessionsDir := filepath.Join(home, "sessions", "2026", "12", "20")
 	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
@@ -39,6 +40,7 @@ func TestCodexRolloutCapturesPreAndPostCompactionTokens(t *testing.T) {
 }
 
 func TestSummarizeAntigravityCompactionPreAndPostSteps(t *testing.T) {
+	t.Parallel()
 	appDataDir := t.TempDir()
 	sessionID := "session-ag-compact"
 	logDir := filepath.Join(appDataDir, "brain", sessionID, ".system_generated", "logs")

@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -254,6 +255,14 @@ func executeClause(
 		return 1, false, false, nil
 	}
 
+	cmdArgs := clause.Args
+	if clause.Program == "git" {
+		var err error
+		cmdArgs, err = readonlygit.Args(runCtx, workDir, procEnv, clause.Args)
+		if err != nil {
+			return -1, false, false, err
+		}
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return -1, false, false, fmt.Errorf("initialize precheck pipe: %w", err)
@@ -266,7 +275,7 @@ func executeClause(
 	}
 	defer closeRead()
 
-	cmd := exec.Command(clause.Program, clause.Args...)
+	cmd := exec.Command(clause.Program, cmdArgs...)
 	cmd.Dir = workDir
 	cmd.Env = procEnv
 	cmd.Stdin = nil
@@ -637,6 +646,12 @@ func buildProcessEnv(hostVars []string, teamHubCLIBin string) []string {
 		kept["PATH"] = normalizedPath
 	}
 	kept["GIT_TERMINAL_PROMPT"] = "0"
+	kept["GIT_OPTIONAL_LOCKS"] = "0"
+	kept["GIT_PAGER"] = "cat"
+	kept["GIT_ASKPASS"] = ""
+	kept["GCM_INTERACTIVE"] = "never"
+	kept["GIT_CONFIG_NOSYSTEM"] = "1"
+	kept["GIT_CONFIG_GLOBAL"] = os.DevNull
 
 	keys := make([]string, 0, len(kept))
 	for k := range kept {
