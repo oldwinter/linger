@@ -590,29 +590,6 @@ func stripMacAppSuffix(raw string) string {
 	return trimmed
 }
 
-func darwinAppLookupNames(appName, base, trimmed string) []string {
-	var out []string
-	seen := make(map[string]struct{}, 3)
-	add := func(cand string) {
-		cand = strings.TrimSpace(cand)
-		if cand == "" {
-			return
-		}
-		key := strings.ToLower(cand)
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, cand)
-	}
-	add(appName)
-	add(base)
-	if !strings.ContainsAny(trimmed, `/\`) {
-		add(trimmed)
-	}
-	return out
-}
-
 func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, resolveByName bool) *permission.Desktop {
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
@@ -635,20 +612,14 @@ func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, r
 		return direct
 	}
 	if resolveByName {
-		for _, lookupName := range darwinAppLookupNames(appName, base, trimmed) {
-			if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, lookupName); ok && strings.TrimSpace(resolvedBundle) != "" {
-				if !strings.EqualFold(trimmed, lookupName) && !strings.ContainsAny(trimmed, `/\`) {
-					seedDarwinAppBundleLookupCache(ctx, trimmed, resolvedBundle, resolvedName, true)
-				}
-				cand := &permission.Desktop{
-					BundleID:    strings.TrimSpace(resolvedBundle),
-					App:         firstNonEmptyCuaToken(resolvedName, appName),
-					ProcessName: firstNonEmptyCuaToken(resolvedName, appName),
-				}
-				if op.isBlockedDesktopTarget(cand) {
-					return cand
-				}
-				break
+		if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, trimmed); ok && strings.TrimSpace(resolvedBundle) != "" {
+			cand := &permission.Desktop{
+				BundleID:    strings.TrimSpace(resolvedBundle),
+				App:         firstNonEmptyCuaToken(resolvedName, appName),
+				ProcessName: firstNonEmptyCuaToken(resolvedName, appName),
+			}
+			if op.isBlockedDesktopTarget(cand) {
+				return cand
 			}
 		}
 	}

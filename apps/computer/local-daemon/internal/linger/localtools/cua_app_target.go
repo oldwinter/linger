@@ -412,33 +412,30 @@ func withDarwinAppBundleLookupCache(ctx context.Context) context.Context {
 	})
 }
 
-func seedDarwinAppBundleLookupCache(ctx context.Context, name, bundleID, appName string, ok bool) {
-	if ctx == nil {
-		return
+func canonicalDarwinAppLookupName(raw string) string {
+	trimmed := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
+	if trimmed == "" {
+		return ""
 	}
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" {
-		return
+	candidate := trimmed
+	if strings.ContainsAny(candidate, `/\`) {
+		normalized := strings.TrimRight(strings.ReplaceAll(candidate, `\`, "/"), "/")
+		if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
+			candidate = normalized[idx+1:]
+		} else {
+			candidate = normalized
+		}
+		candidate = strings.TrimSpace(strings.Trim(strings.TrimSpace(candidate), `"'`))
 	}
-	cache, _ := ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
-	if cache == nil {
-		return
-	}
-	cache.mu.Lock()
-	cache.entries[key] = darwinAppBundleLookupResult{
-		bundleID: bundleID,
-		appName:  appName,
-		ok:       ok,
-	}
-	cache.mu.Unlock()
+	return stripMacAppSuffix(candidate)
 }
 
 func lookupAppBundleByNameCached(ctx context.Context, name string) (bundleID, appName string, ok bool) {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
+	query := canonicalDarwinAppLookupName(name)
+	if query == "" {
 		return "", "", false
 	}
-	key := strings.ToLower(trimmed)
+	key := strings.ToLower(query)
 	var cache *darwinAppBundleLookupCache
 	if ctx != nil {
 		cache, _ = ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
@@ -451,7 +448,7 @@ func lookupAppBundleByNameCached(ctx context.Context, name string) (bundleID, ap
 			return cached.bundleID, cached.appName, cached.ok
 		}
 	}
-	bundleID, appName, ok = lookupAppBundleByName(ctx, trimmed)
+	bundleID, appName, ok = lookupAppBundleByName(ctx, query)
 	if cache != nil {
 		cache.mu.Lock()
 		cache.entries[key] = darwinAppBundleLookupResult{
