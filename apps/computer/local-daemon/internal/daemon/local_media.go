@@ -245,10 +245,13 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			BaseDirectory:  modelBaseDir,
 			ToolsDirectory: opts.ToolsDirectory,
 			ExtraPathDirs:  extraPathDirs,
+			Arbiter:        arbiter,
 		})
 		if err != nil {
 			return nil, err
 		}
+	} else if arbiter != nil {
+		onnxAdapter.AttachArbiter(arbiter)
 	}
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
 	if listenAddr == "" {
@@ -581,6 +584,15 @@ func (s *LocalMediaService) SetAudioMemoryProbe(fn func() (uint64, []string)) {
 // status, and 24 GiB MemoryArbiter state suitable for control-plane frames.
 func (s *LocalMediaService) StatusPayload() map[string]any {
 	return s.StatusPayloadContext(context.Background())
+}
+
+// Arbiter returns the MemoryArbiter coordinating unified memory for this
+// local media service, or nil when unconfigured.
+func (s *LocalMediaService) Arbiter() *multimodal.MemoryArbiter {
+	if s == nil {
+		return nil
+	}
+	return s.arbiter
 }
 
 // ArbiterStatus returns the current multimodal MemoryArbiter snapshot without

@@ -34,6 +34,7 @@ type localModelsCatalogAdapter struct {
 	speech         unifiedgateway.SpeechProvider
 	tts            unifiedgateway.TTSProvider
 	images         unifiedgateway.ImageProvider
+	localMedia     *daemon.LocalMediaService
 }
 
 func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgateway.ModelInfo {
@@ -251,7 +252,45 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 	if a.library == nil {
 		return nil
 	}
+	if a.localMedia != nil {
+		if arbiter := a.localMedia.Arbiter(); arbiter != nil {
+			req := a.resolveArbiterAdmissionRequest(modelID)
+			adm, err := arbiter.AdmitLLM(ctx, req)
+			if err != nil {
+				return err
+			}
+			defer adm.Release()
+		}
+	}
 	return a.library.EnsureLoadedByID(ctx, modelID)
+}
+
+func (a *localModelsCatalogAdapter) resolveArbiterAdmissionRequest(modelID string) multimodal.LLMAdmissionRequest {
+	trimmed := strings.TrimSpace(modelID)
+	normalized := localmodels.NormalizeLocalPiModel(trimmed)
+	req := multimodal.LLMAdmissionRequest{
+		ModelID: trimmed,
+	}
+	if a == nil || a.library == nil {
+		return req
+	}
+	if snap := a.library.Snapshot(); snap != nil && snap.Available {
+		for _, row := range snap.Models {
+			if row.ID == trimmed || row.PiModel == trimmed ||
+				(normalized != "" && localmodels.NormalizeLocalPiModel(row.PiModel) == normalized) {
+				if row.ID != "" {
+					req.ModelID = row.ID
+				}
+				req.EstimatedBytes = row.MemoryBytes
+				if req.EstimatedBytes == 0 && row.MinimumMemoryBytes != nil {
+					req.EstimatedBytes = *row.MinimumMemoryBytes
+				}
+				req.AlreadyLoaded = row.State == "loaded"
+				return req
+			}
+		}
+	}
+	return req
 }
 
 func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) {
@@ -1168,6 +1207,7 @@ func newDaemonUnifiedGateway(
 		speech:         speechProvider,
 		tts:            ttsProvider,
 		images:         imageProvider,
+		localMedia:     localMedia,
 	}
 	svc, err := unifiedgateway.NewService(unifiedgateway.Options{
 		StateDirectory: stateDir,

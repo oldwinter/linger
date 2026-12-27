@@ -57,6 +57,9 @@ const (
 	ModalityVideo Modality = "video"
 	// ModalityAudio represents local audio generation or transcription workloads.
 	ModalityAudio Modality = "audio"
+	// ModalityONNX represents resident cross-platform ONNX Runtime workloads
+	// (embeddings, reranking, and local PP-OCRv6).
+	ModalityONNX Modality = "onnx"
 )
 
 // Strategy describes how MemoryArbiter admitted a multimodal workload.
@@ -87,7 +90,98 @@ var (
 	ErrSoftYieldFailed = errors.New("failed to soft-yield loaded LLM for multimodal workload")
 	// ErrArbiterClosed reports that MemoryArbiter was closed while waiting or acquiring.
 	ErrArbiterClosed = errors.New("multimodal memory arbiter is closed")
+	// ErrMemoryArbiterExclusiveLeaseActive reports that an active or pending
+	// ExclusiveLease (such as Wan2.1 video generation) blocks competing LLM or
+	// non-exclusive resident allocations until the lease is released.
+	ErrMemoryArbiterExclusiveLeaseActive = errors.New("memory arbiter exclusive lease is active")
+	// ErrMemoryArbiterInsufficientHeadroom reports that admitting a competing LLM
+	// load alongside active multimodal leases or resident providers would breach
+	// the host's safe unified memory budget.
+	ErrMemoryArbiterInsufficientHeadroom = errors.New("memory arbiter insufficient headroom for LLM load")
 )
+
+const (
+	// CodeArbiterExclusiveLeaseActive is the structured refusal code returned when
+	// an active ExclusiveLease blocks competing LLM or resident allocations.
+	CodeArbiterExclusiveLeaseActive = "MEMORY_ARBITER_EXCLUSIVE_LEASE_ACTIVE"
+	// CodeArbiterInsufficientHeadroom is the structured refusal code returned when
+	// remaining unified memory headroom cannot fit an incoming LLM load.
+	CodeArbiterInsufficientHeadroom = "MEMORY_ARBITER_INSUFFICIENT_HEADROOM"
+)
+
+// LLMAdmissionError is a structured error returned when MemoryArbiter blocks a
+// competing LLM load or resident allocation to protect unified memory headroom.
+type LLMAdmissionError struct {
+	Err                   error
+	Code                  string
+	ActiveModality        Modality
+	ActiveStrategy        Strategy
+	ActiveModelID         string
+	SafeBudgetBytes       uint64
+	CurrentResidentBytes  uint64
+	ActiveMultimodalBytes uint64
+	RequestedBytes        uint64
+	AvailableHeadroom     uint64
+	Retryable             bool
+}
+
+// Error returns a diagnostic summary of the blocked LLM admission.
+func (e *LLMAdmissionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if errors.Is(e.Err, ErrMemoryArbiterExclusiveLeaseActive) {
+		return fmt.Sprintf("%s: active_modality=%s active_model=%q reserved=%d",
+			e.Err, e.ActiveModality, e.ActiveModelID, e.ActiveMultimodalBytes)
+	}
+	return fmt.Sprintf("%s: requested=%d available_headroom=%d current_resident=%d active_multimodal=%d safe_budget=%d",
+		e.Err, e.RequestedBytes, e.AvailableHeadroom, e.CurrentResidentBytes, e.ActiveMultimodalBytes, e.SafeBudgetBytes)
+}
+
+// Unwrap returns the underlying sentinel error so errors.Is matches
+// ErrMemoryArbiterExclusiveLeaseActive or ErrMemoryArbiterInsufficientHeadroom.
+func (e *LLMAdmissionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// LLMAdmissionRequest describes an incoming local LLM load or active-use check
+// against MemoryArbiter.
+type LLMAdmissionRequest struct {
+	ModelID               string
+	EstimatedBytes        uint64
+	AlreadyLoaded         bool
+	Pinned                bool
+	WaitForRelease        bool
+	DisallowResidentEvict bool
+}
+
+// LLMAdmission represents an active in-flight LLM load reservation held on
+// MemoryArbiter. Callers must invoke Release (typically via defer) once the
+// load finishes, fails, or is canceled. Release is idempotent.
+type LLMAdmission struct {
+	ID               string
+	ModelID          string
+	EstimatedBytes   uint64
+	EvictedResidents []string
+	AcquiredAt       time.Time
+
+	arbiter     *MemoryArbiter
+	releaseOnce sync.Once
+}
+
+// Release frees the in-flight LLM load reservation and wakes any waiting
+// multimodal arbiter calls. Release is idempotent.
+func (l *LLMAdmission) Release() {
+	if l == nil || l.arbiter == nil {
+		return
+	}
+	l.releaseOnce.Do(func() {
+		l.arbiter.releaseLLMAdmission(l.ID)
+	})
+}
 
 // LoadedModelInfo describes one currently resident local LLM managed by an
 // inference engine backend.
@@ -312,9 +406,11 @@ type ArbiterStatus struct {
 	LoadedLLMBytes             uint64   `json:"loaded_llm_bytes"`
 	ActiveMultimodalBytes      uint64   `json:"active_multimodal_bytes"`
 	ActiveModality             string   `json:"active_modality,omitempty"`
+	ActiveStrategy             Strategy `json:"active_strategy,omitempty"`
 	ONNXResidentBytes          uint64   `json:"onnx_resident_bytes,omitempty"`
 	ONNXRetrievalResidentBytes uint64   `json:"onnx_retrieval_resident_bytes,omitempty"`
 	AudioResidentBytes         uint64   `json:"audio_resident_bytes,omitempty"`
+	TotalResidentBytes         uint64   `json:"total_resident_bytes,omitempty"`
 	ONNXActiveModels           []string `json:"onnx_active_models,omitempty"`
 	AudioActiveModels          []string `json:"audio_active_models,omitempty"`
 	ResidentMemoryEstimated    bool     `json:"resident_memory_estimated,omitempty"`
@@ -322,6 +418,8 @@ type ArbiterStatus struct {
 	YieldedModels              []string `json:"yielded_models,omitempty"`
 	ActiveLeases               int      `json:"active_leases"`
 	ExclusiveActive            bool     `json:"exclusive_active"`
+	ActiveLLMLoads             int      `json:"active_llm_loads,omitempty"`
+	ReservedLLMLoadBytes       uint64   `json:"reserved_llm_load_bytes,omitempty"`
 	QueuedWaiters              int      `json:"queued_waiters"`
 }
 
@@ -330,25 +428,36 @@ type arbiterWaiter struct {
 }
 
 // ResidentProvider exposes non-LLM resident multimodal memory (for example MLX
-// Audio weights kept warm between requests) so MemoryArbiter accounts for it in
-// budget checks and evicts it before granting an ExclusiveLease or SoftYield.
+// Audio or ONNX Runtime weights kept warm between requests) so MemoryArbiter
+// accounts for it in budget checks and evicts it before granting an
+// ExclusiveLease, SoftYield, or large LLM admission.
 type ResidentProvider struct {
-	Modality    Modality
-	MemoryBytes func() (modelID string, bytes uint64)
-	Evict       func(ctx context.Context) error
+	Modality     Modality
+	MemoryBytes  func() (modelID string, bytes uint64)
+	ActiveModels func() []string
+	Evict        func(ctx context.Context) error
 }
 
 type registeredResidentProvider struct {
 	name     string
+	gen      uint64
 	provider ResidentProvider
 }
 
+type activeLLMAdmission struct {
+	id             string
+	modelID        string
+	estimatedBytes uint64
+	acquiredAt     time.Time
+}
+
 // MemoryArbiter serializes on-demand multimodal bursts on unified memory hosts
-// and enforces Coexist, SoftYield, and ExclusiveLease policies against the host's
-// safe memory ceiling.
+// and enforces bidirectional Coexist, SoftYield, and ExclusiveLease policies
+// across multimodal workloads, resident non-LLM providers, and local LLM loads.
 type MemoryArbiter struct {
 	safeBudgetBytes      uint64
 	hostTotalMemoryBytes uint64
+	hasCalibratedBudget  bool
 	pinnedBaselineBytes  uint64
 	llm                  LLMController
 	unloadTimeout        time.Duration
@@ -360,6 +469,12 @@ type MemoryArbiter struct {
 	closed                bool
 	slotBusy              bool
 	waiters               []*arbiterWaiter
+	stateVersion          uint64
+	leaseChangedCh        chan struct{}
+	admittingExclusive    bool
+	admittingModality     Modality
+	admittingModelID      string
+	admittingPeakBytes    uint64
 	activeLeaseID         string
 	activeModality        Modality
 	activeModelID         string
@@ -371,21 +486,28 @@ type MemoryArbiter struct {
 	lastLoadedLLMBytes    uint64
 	lastPinnedBytes       uint64
 	onEvent               func(ArbiterEvent)
+	residentGenSeq        uint64
 	residents             []registeredResidentProvider
+	llmAdmissions         map[string]*activeLLMAdmission
 }
 
 // RegisterResidentProvider registers a resident multimodal provider whose
-// memory is accounted for and evicted before conflicting ExclusiveLease or
-// SoftYield grants. Returns an idempotent unregister function.
+// memory is accounted for and evicted before conflicting ExclusiveLease,
+// SoftYield, or LLM headroom grants. Returns an idempotent, generation-safe
+// unregister function.
 func (a *MemoryArbiter) RegisterResidentProvider(name string, provider ResidentProvider) func() {
 	if a == nil || strings.TrimSpace(name) == "" {
 		return func() {}
 	}
 	trimmed := strings.TrimSpace(name)
 	a.mu.Lock()
+	a.residentGenSeq++
+	gen := a.residentGenSeq
+	a.stateVersion++
 	replaced := false
 	for i := range a.residents {
 		if a.residents[i].name == trimmed {
+			a.residents[i].gen = gen
 			a.residents[i].provider = provider
 			replaced = true
 			break
@@ -394,6 +516,7 @@ func (a *MemoryArbiter) RegisterResidentProvider(name string, provider ResidentP
 	if !replaced {
 		a.residents = append(a.residents, registeredResidentProvider{
 			name:     trimmed,
+			gen:      gen,
 			provider: provider,
 		})
 	}
@@ -403,8 +526,9 @@ func (a *MemoryArbiter) RegisterResidentProvider(name string, provider ResidentP
 		once.Do(func() {
 			a.mu.Lock()
 			for i := range a.residents {
-				if a.residents[i].name == trimmed {
+				if a.residents[i].name == trimmed && a.residents[i].gen == gen {
 					a.residents = append(a.residents[:i], a.residents[i+1:]...)
+					a.stateVersion++
 					break
 				}
 			}
@@ -471,15 +595,18 @@ func NewMemoryArbiter(cfg ArbiterConfig) *MemoryArbiter {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	hasCalibrated := cfg.HostTotalMemoryBytes > 0 || cfg.SafeBudgetBytes > 0 || totalBytes > 0
 	return &MemoryArbiter{
 		safeBudgetBytes:      safeBudget,
 		hostTotalMemoryBytes: totalBytes,
+		hasCalibratedBudget:  hasCalibrated,
 		pinnedBaselineBytes:  cfg.PinnedBytes,
 		llm:                  cfg.LLM,
 		unloadTimeout:        unloadTimeout,
 		now:                  nowFn,
 		lastPinnedBytes:      cfg.PinnedBytes,
 		onEvent:              cfg.OnEvent,
+		llmAdmissions:        make(map[string]*activeLLMAdmission),
 	}
 }
 
@@ -542,31 +669,433 @@ func (a *MemoryArbiter) WithExclusiveLease(ctx context.Context, req LeaseRequest
 	return fn(ctx, lease)
 }
 
-// Status returns a snapshot of the arbiter's current budget and active leases.
+// Status returns a concurrency-safe snapshot of the arbiter's current budget,
+// active leases, in-flight LLM reservations, and live registered resident
+// providers (such as ONNX Runtime and MLX Audio).
 func (a *MemoryArbiter) Status() ArbiterStatus {
 	if a == nil {
 		return ArbiterStatus{}
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	activeCount := 0
 	activeModality := ""
+	activeStrategy := Strategy("")
 	if a.activeLeaseID != "" {
 		activeCount = 1
 		activeModality = string(a.activeModality)
+		activeStrategy = a.activeStrategy
 	}
-	return ArbiterStatus{
+	status := ArbiterStatus{
 		SafeBudgetBytes:       a.safeBudgetBytes,
 		HostTotalMemoryBytes:  a.hostTotalMemoryBytes,
 		PinnedBytes:           a.lastPinnedBytes,
 		LoadedLLMBytes:        a.lastLoadedLLMBytes,
 		ActiveMultimodalBytes: a.activeMultimodalBytes,
 		ActiveModality:        activeModality,
+		ActiveStrategy:        activeStrategy,
 		YieldedToModality:     a.yieldedToModality,
 		YieldedModels:         slices.Clone(a.yieldedModels),
 		ActiveLeases:          activeCount,
 		ExclusiveActive:       a.exclusiveActive,
+		ActiveLLMLoads:        len(a.llmAdmissions),
+		ReservedLLMLoadBytes:  a.sumInFlightLLMAdmissionsLocked(""),
 		QueuedWaiters:         len(a.waiters),
+	}
+	registeredResidents := slices.Clone(a.residents)
+	a.mu.Unlock()
+
+	resSummary := inspectRegisteredResidents(registeredResidents, "")
+	status.ONNXResidentBytes = resSummary.onnxBytes
+	status.ONNXActiveModels = resSummary.onnxModels
+	status.AudioResidentBytes = resSummary.audioBytes
+	status.AudioActiveModels = resSummary.audioModels
+	if resSummary.totalBytes > 0 {
+		status.ResidentMemoryEstimated = true
+	}
+	effectiveAudioAndMedia := saturatingAddUint64(status.ActiveMultimodalBytes, status.AudioResidentBytes)
+	if status.ActiveModality == string(ModalityAudio) && status.ActiveMultimodalBytes > 0 {
+		effectiveAudioAndMedia = max(status.ActiveMultimodalBytes, status.AudioResidentBytes)
+	}
+	status.TotalResidentBytes = saturatingAddUint64(
+		status.PinnedBytes,
+		status.LoadedLLMBytes,
+		status.ReservedLLMLoadBytes,
+		status.ONNXResidentBytes,
+		resSummary.otherBytes,
+		effectiveAudioAndMedia,
+	)
+	return status
+}
+
+// Snapshot returns a live concurrency-safe snapshot of MemoryArbiter state
+// including registered ONNX and audio resident providers.
+func (a *MemoryArbiter) Snapshot() ArbiterStatus {
+	return a.Status()
+}
+
+// CheckResidentAdmission reports whether a resident provider (such as
+// ONNXAdapter) may start a new worker right now. While an ExclusiveLease is
+// active or being admitted for another modality, competing spawns are blocked.
+func (a *MemoryArbiter) CheckResidentAdmission(modality Modality) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrArbiterClosed
+	}
+	if a.exclusiveActive || a.admittingExclusive {
+		activeModality := a.activeModality
+		activeModelID := a.activeModelID
+		if activeModality == "" {
+			activeModality = a.admittingModality
+			activeModelID = a.admittingModelID
+		}
+		if modality != activeModality {
+			return &LLMAdmissionError{
+				Err:                   ErrMemoryArbiterExclusiveLeaseActive,
+				Code:                  CodeArbiterExclusiveLeaseActive,
+				ActiveModality:        activeModality,
+				ActiveStrategy:        StrategyExclusiveLease,
+				ActiveModelID:         activeModelID,
+				SafeBudgetBytes:       a.safeBudgetBytes,
+				ActiveMultimodalBytes: max(a.activeMultimodalBytes, a.admittingPeakBytes),
+				Retryable:             true,
+			}
+		}
+	}
+	return nil
+}
+
+// AvailableLLMHeadroom returns the estimated unified-memory headroom currently
+// available for loading an additional unpinned local LLM, accounting for pinned
+// baselines, loaded LLMs, in-flight LLM reservations, registered resident
+// providers (such as ONNX and MLX Audio), and active multimodal leases.
+func (a *MemoryArbiter) AvailableLLMHeadroom(ctx context.Context) (availableBytes uint64, exclusiveActive bool, err error) {
+	if a == nil {
+		return 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return 0, false, ErrArbiterClosed
+	}
+	exclusive := a.exclusiveActive || a.admittingExclusive
+	activeModality := a.activeModality
+	if activeModality == "" {
+		activeModality = a.admittingModality
+	}
+	reservedMedia := max(a.activeMultimodalBytes, a.admittingPeakBytes)
+	inFlightLLM := a.sumInFlightLLMAdmissionsLocked("")
+	registeredResidents := slices.Clone(a.residents)
+	a.mu.Unlock()
+
+	if exclusive {
+		return 0, true, nil
+	}
+	models, err := a.inspectLoadedModels(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	pinnedBytes := a.pinnedBaselineBytes
+	var loadedLLMBytes uint64
+	for _, m := range models {
+		if m.State != "" && m.State != "loaded" {
+			continue
+		}
+		if m.Pinned {
+			pinnedBytes = saturatingAddUint64(pinnedBytes, m.MemoryBytes)
+			continue
+		}
+		loadedLLMBytes = saturatingAddUint64(loadedLLMBytes, m.MemoryBytes)
+	}
+	resSummary := inspectRegisteredResidents(registeredResidents, "")
+	effectiveAudioAndMedia := saturatingAddUint64(reservedMedia, resSummary.audioBytes)
+	if activeModality == ModalityAudio && reservedMedia > 0 {
+		effectiveAudioAndMedia = max(reservedMedia, resSummary.audioBytes)
+	}
+	currentResident := saturatingAddUint64(
+		pinnedBytes,
+		loadedLLMBytes,
+		inFlightLLM,
+		resSummary.onnxBytes,
+		resSummary.otherBytes,
+		effectiveAudioAndMedia,
+	)
+	if a.safeBudgetBytes <= currentResident {
+		return 0, false, nil
+	}
+	return a.safeBudgetBytes - currentResident, false, nil
+}
+
+// AdmitLLM enforces bidirectional unified-memory arbitration for an incoming
+// local LLM load or active-use check. It rejects (or waits boundedly when
+// req.WaitForRelease is set) while an ExclusiveLease is active, enforces
+// remaining unified-memory headroom against active SoftYield/multimodal leases
+// and registered resident providers (such as ONNXAdapter), and optionally
+// requests eviction of idle non-LLM resident providers when needed to fit a
+// large LLM within SafeBudgetBytes. Callers must invoke Release() on the
+// returned LLMAdmission once the load completes or fails.
+func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (*LLMAdmission, error) {
+	if a == nil {
+		return &LLMAdmission{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	trimmedModel := strings.TrimSpace(req.ModelID)
+	var evictedResidents []string
+	evictedOnce := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil, ErrArbiterClosed
+		}
+		stateVersion := a.stateVersion
+		exclusive := a.exclusiveActive || a.admittingExclusive
+		activeModality := a.activeModality
+		activeModelID := a.activeModelID
+		activeStrategy := a.activeStrategy
+		if activeModality == "" && a.admittingModality != "" {
+			activeModality = a.admittingModality
+			activeModelID = a.admittingModelID
+		}
+		reservedMedia := max(a.activeMultimodalBytes, a.admittingPeakBytes)
+		inFlightLLM, sameModelReserved := a.inFlightLLMAdmissionFootprintLocked(trimmedModel)
+		registeredResidents := slices.Clone(a.residents)
+		changedCh := a.ensureLeaseChangedChLocked()
+		a.mu.Unlock()
+
+		if exclusive && !req.Pinned {
+			if req.WaitForRelease {
+				select {
+				case <-changedCh:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, &LLMAdmissionError{
+				Err:                   ErrMemoryArbiterExclusiveLeaseActive,
+				Code:                  CodeArbiterExclusiveLeaseActive,
+				ActiveModality:        activeModality,
+				ActiveStrategy:        StrategyExclusiveLease,
+				ActiveModelID:         activeModelID,
+				SafeBudgetBytes:       a.safeBudgetBytes,
+				ActiveMultimodalBytes: reservedMedia,
+				RequestedBytes:        req.EstimatedBytes,
+				Retryable:             true,
+			}
+		}
+
+		models, err := a.inspectLoadedModels(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		pinnedBytes := a.pinnedBaselineBytes
+		var loadedLLMBytes uint64
+		targetAlreadyLoaded := req.AlreadyLoaded
+		for _, m := range models {
+			if m.State != "" && m.State != "loaded" {
+				continue
+			}
+			if trimmedModel != "" && strings.EqualFold(strings.TrimSpace(m.ID), trimmedModel) {
+				targetAlreadyLoaded = true
+			}
+			if m.Pinned {
+				pinnedBytes = saturatingAddUint64(pinnedBytes, m.MemoryBytes)
+				continue
+			}
+			loadedLLMBytes = saturatingAddUint64(loadedLLMBytes, m.MemoryBytes)
+		}
+
+		additionalNeeded := req.EstimatedBytes
+		if targetAlreadyLoaded || req.Pinned {
+			additionalNeeded = 0
+		} else if trimmedModel != "" && sameModelReserved > 0 {
+			if additionalNeeded <= sameModelReserved {
+				additionalNeeded = 0
+			} else {
+				additionalNeeded -= sameModelReserved
+			}
+		}
+
+		resSummary := inspectRegisteredResidents(registeredResidents, activeModality)
+		effectiveAudioAndMedia := saturatingAddUint64(reservedMedia, resSummary.audioBytes)
+		if activeModality == ModalityAudio && reservedMedia > 0 {
+			effectiveAudioAndMedia = max(reservedMedia, resSummary.audioBytes)
+		}
+		currentNonMedia := saturatingAddUint64(
+			pinnedBytes,
+			loadedLLMBytes,
+			inFlightLLM,
+			resSummary.onnxBytes,
+			resSummary.otherBytes,
+		)
+		if activeModality != ModalityAudio {
+			currentNonMedia = saturatingAddUint64(currentNonMedia, resSummary.audioBytes)
+		}
+		currentResident := saturatingAddUint64(
+			pinnedBytes,
+			loadedLLMBytes,
+			inFlightLLM,
+			resSummary.onnxBytes,
+			resSummary.otherBytes,
+			effectiveAudioAndMedia,
+		)
+		projected := saturatingAddUint64(currentResident, additionalNeeded)
+
+		mediaActive := reservedMedia > 0 || activeStrategy != ""
+		if !targetAlreadyLoaded && !req.Pinned && req.EstimatedBytes == 0 && activeStrategy == StrategySoftYield {
+			if req.WaitForRelease {
+				select {
+				case <-changedCh:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			avail := uint64(0)
+			if a.safeBudgetBytes > currentResident {
+				avail = a.safeBudgetBytes - currentResident
+			}
+			return nil, &LLMAdmissionError{
+				Err:                   ErrMemoryArbiterInsufficientHeadroom,
+				Code:                  CodeArbiterInsufficientHeadroom,
+				ActiveModality:        activeModality,
+				ActiveStrategy:        activeStrategy,
+				ActiveModelID:         activeModelID,
+				SafeBudgetBytes:       a.safeBudgetBytes,
+				CurrentResidentBytes:  currentResident,
+				ActiveMultimodalBytes: reservedMedia,
+				RequestedBytes:        req.EstimatedBytes,
+				AvailableHeadroom:     avail,
+				Retryable:             true,
+			}
+		}
+
+		hasResidentProviders := resSummary.totalBytes > 0
+		enforceCeiling := mediaActive || a.hasCalibratedBudget
+		if projected > a.safeBudgetBytes && (enforceCeiling || hasResidentProviders) {
+			if !req.DisallowResidentEvict && !evictedOnce && len(resSummary.evictable) > 0 {
+				var projectedAfterEvict uint64
+				if projected > resSummary.evictableBytes {
+					projectedAfterEvict = projected - resSummary.evictableBytes
+				}
+				if projectedAfterEvict <= a.safeBudgetBytes || !enforceCeiling {
+					evictedOnce = true
+					evicted, evErr := a.evictResidentSnapshots(ctx, resSummary.evictable)
+					evictedResidents = append(evictedResidents, evicted...)
+					if evErr == nil {
+						continue
+					}
+					// Eviction failed or timed out (for example, an in-flight ONNX call
+					// did not finish draining within ctx). Re-evaluate against the real
+					// remaining resident bytes instead of assuming memory was freed.
+					resSummary = inspectRegisteredResidents(registeredResidents, activeModality)
+					effectiveAudioAndMedia = saturatingAddUint64(reservedMedia, resSummary.audioBytes)
+					if activeModality == ModalityAudio && reservedMedia > 0 {
+						effectiveAudioAndMedia = max(reservedMedia, resSummary.audioBytes)
+					}
+					currentResident = saturatingAddUint64(
+						pinnedBytes,
+						loadedLLMBytes,
+						inFlightLLM,
+						resSummary.onnxBytes,
+						resSummary.otherBytes,
+						effectiveAudioAndMedia,
+					)
+					projected = saturatingAddUint64(currentResident, additionalNeeded)
+				}
+			}
+
+			if projected > a.safeBudgetBytes && enforceCeiling {
+				if req.WaitForRelease && mediaActive && saturatingAddUint64(currentNonMedia, additionalNeeded) <= a.safeBudgetBytes {
+					select {
+					case <-changedCh:
+						continue
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				avail := uint64(0)
+				if a.safeBudgetBytes > currentResident {
+					avail = a.safeBudgetBytes - currentResident
+				}
+				return nil, &LLMAdmissionError{
+					Err:                   ErrMemoryArbiterInsufficientHeadroom,
+					Code:                  CodeArbiterInsufficientHeadroom,
+					ActiveModality:        activeModality,
+					ActiveStrategy:        activeStrategy,
+					ActiveModelID:         activeModelID,
+					SafeBudgetBytes:       a.safeBudgetBytes,
+					CurrentResidentBytes:  currentResident,
+					ActiveMultimodalBytes: reservedMedia,
+					RequestedBytes:        additionalNeeded,
+					AvailableHeadroom:     avail,
+					Retryable:             mediaActive,
+				}
+			}
+		}
+
+		// Optimistic atomic commit: confirm no lease, admission, or resident
+		// registration changed while we inspected providers off-lock.
+		now := a.now().UTC()
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil, ErrArbiterClosed
+		}
+		if a.stateVersion != stateVersion {
+			a.mu.Unlock()
+			continue
+		}
+		a.lastLoadedLLMBytes = loadedLLMBytes
+		a.lastPinnedBytes = pinnedBytes
+		if targetAlreadyLoaded || req.Pinned {
+			a.mu.Unlock()
+			return &LLMAdmission{
+				ModelID:          trimmedModel,
+				EvictedResidents: slices.Clone(evictedResidents),
+				AcquiredAt:       now,
+			}, nil
+		}
+		admID := "llm_adm_" + strconv.FormatUint(a.leaseSeq.Add(1), 10)
+		if a.llmAdmissions == nil {
+			a.llmAdmissions = make(map[string]*activeLLMAdmission)
+		}
+		a.llmAdmissions[admID] = &activeLLMAdmission{
+			id:             admID,
+			modelID:        trimmedModel,
+			estimatedBytes: req.EstimatedBytes,
+			acquiredAt:     now,
+		}
+		a.stateVersion++
+		a.mu.Unlock()
+
+		return &LLMAdmission{
+			ID:               admID,
+			ModelID:          trimmedModel,
+			EstimatedBytes:   req.EstimatedBytes,
+			EvictedResidents: slices.Clone(evictedResidents),
+			AcquiredAt:       now,
+			arbiter:          a,
+		}, nil
 	}
 }
 
@@ -581,6 +1110,8 @@ func (a *MemoryArbiter) Close() {
 		return
 	}
 	a.closed = true
+	a.stateVersion++
+	a.broadcastLeaseChangedLocked()
 	waiters := a.waiters
 	a.waiters = nil
 	a.mu.Unlock()
@@ -676,7 +1207,223 @@ func (a *MemoryArbiter) isClosed() bool {
 	return closed
 }
 
+type residentSnapshot struct {
+	name        string
+	modelID     string
+	memoryBytes uint64
+	provider    ResidentProvider
+}
+
+type residentInspectionSummary struct {
+	evictable         []residentSnapshot
+	evictableBytes    uint64
+	nonEvictableBytes uint64
+	totalBytes        uint64
+	onnxBytes         uint64
+	audioBytes        uint64
+	otherBytes        uint64
+	onnxModels        []string
+	audioModels       []string
+}
+
+func inspectRegisteredResidents(registered []registeredResidentProvider, skipEvictModality Modality) residentInspectionSummary {
+	var out residentInspectionSummary
+	var onnxModelLists [][]string
+	var audioModelLists [][]string
+	for _, rp := range registered {
+		if rp.provider.MemoryBytes == nil {
+			continue
+		}
+		resModel, resBytes := rp.provider.MemoryBytes()
+		if resBytes == 0 {
+			continue
+		}
+		out.totalBytes = saturatingAddUint64(out.totalBytes, resBytes)
+		var models []string
+		if rp.provider.ActiveModels != nil {
+			models = rp.provider.ActiveModels()
+		}
+		if len(models) == 0 && strings.TrimSpace(resModel) != "" {
+			models = []string{strings.TrimSpace(resModel)}
+		}
+		switch rp.provider.Modality {
+		case ModalityONNX:
+			out.onnxBytes = saturatingAddUint64(out.onnxBytes, resBytes)
+			if len(models) > 0 {
+				onnxModelLists = append(onnxModelLists, models)
+			}
+		case ModalityAudio:
+			out.audioBytes = saturatingAddUint64(out.audioBytes, resBytes)
+			if len(models) > 0 {
+				audioModelLists = append(audioModelLists, models)
+			}
+		default:
+			out.otherBytes = saturatingAddUint64(out.otherBytes, resBytes)
+		}
+		if rp.provider.Evict == nil || (skipEvictModality != "" && rp.provider.Modality == skipEvictModality) {
+			out.nonEvictableBytes = saturatingAddUint64(out.nonEvictableBytes, resBytes)
+			continue
+		}
+		out.evictable = append(out.evictable, residentSnapshot{
+			name:        rp.name,
+			modelID:     strings.TrimSpace(resModel),
+			memoryBytes: resBytes,
+			provider:    rp.provider,
+		})
+		out.evictableBytes = saturatingAddUint64(out.evictableBytes, resBytes)
+	}
+	if len(onnxModelLists) > 0 {
+		out.onnxModels = mergeSortedUniqueStrings(onnxModelLists...)
+	}
+	if len(audioModelLists) > 0 {
+		out.audioModels = mergeSortedUniqueStrings(audioModelLists...)
+	}
+	return out
+}
+
+func (a *MemoryArbiter) evictResidentSnapshots(ctx context.Context, targets []residentSnapshot) ([]string, error) {
+	var evicted []string
+	for _, r := range targets {
+		if r.provider.Evict == nil {
+			continue
+		}
+		evictCtx, cancel := context.WithTimeout(ctx, a.unloadTimeout)
+		evErr := r.provider.Evict(evictCtx)
+		cancel()
+		if evErr != nil {
+			return evicted, fmt.Errorf("evict resident %s: %w", r.name, evErr)
+		}
+		if r.modelID != "" {
+			evicted = append(evicted, r.modelID)
+		}
+	}
+	return evicted, nil
+}
+
+func (a *MemoryArbiter) ensureLeaseChangedChLocked() chan struct{} {
+	if a.leaseChangedCh == nil {
+		a.leaseChangedCh = make(chan struct{})
+	}
+	return a.leaseChangedCh
+}
+
+func (a *MemoryArbiter) broadcastLeaseChangedLocked() {
+	if a.leaseChangedCh != nil {
+		close(a.leaseChangedCh)
+		a.leaseChangedCh = nil
+	}
+}
+
+func (a *MemoryArbiter) inFlightLLMAdmissionFootprintLocked(modelID string) (totalBytes uint64, sameModelMax uint64) {
+	if len(a.llmAdmissions) == 0 {
+		return 0, 0
+	}
+	perModelMax := make(map[string]uint64, len(a.llmAdmissions))
+	var unnamedTotal uint64
+	for _, adm := range a.llmAdmissions {
+		if adm == nil {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(adm.modelID))
+		if key == "" {
+			unnamedTotal = saturatingAddUint64(unnamedTotal, adm.estimatedBytes)
+			continue
+		}
+		if adm.estimatedBytes > perModelMax[key] {
+			perModelMax[key] = adm.estimatedBytes
+		}
+	}
+	total := unnamedTotal
+	for _, v := range perModelMax {
+		total = saturatingAddUint64(total, v)
+	}
+	if trimmed := strings.ToLower(strings.TrimSpace(modelID)); trimmed != "" {
+		sameModelMax = perModelMax[trimmed]
+	}
+	return total, sameModelMax
+}
+
+func (a *MemoryArbiter) sumInFlightLLMAdmissionsLocked(modelID string) uint64 {
+	total, _ := a.inFlightLLMAdmissionFootprintLocked(modelID)
+	return total
+}
+
+func (a *MemoryArbiter) waitForInFlightLLMAdmissions(ctx context.Context) error {
+	waitCtx, cancel := context.WithTimeout(ctx, a.unloadTimeout)
+	defer cancel()
+	for {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return ErrArbiterClosed
+		}
+		if len(a.llmAdmissions) == 0 {
+			a.mu.Unlock()
+			return nil
+		}
+		ch := a.ensureLeaseChangedChLocked()
+		a.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: timed out waiting for in-flight LLM load to settle", ErrSoftYieldFailed)
+		}
+	}
+}
+
 func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*Lease, error) {
+	if saturatingAddUint64(a.pinnedBaselineBytes, req.EstimatedPeakBytes) > a.safeBudgetBytes {
+		return nil, fmt.Errorf("%w: pinned=%d + requested=%d exceeds safe_budget=%d",
+			ErrExceedsMemoryBudget, a.pinnedBaselineBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
+	}
+	exclusive := req.RequireExclusive || req.Modality == ModalityVideo
+	trimmedModelID := strings.TrimSpace(req.ModelID)
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrArbiterClosed
+	}
+	a.admittingExclusive = exclusive
+	a.admittingModality = req.Modality
+	a.admittingModelID = trimmedModelID
+	a.admittingPeakBytes = req.EstimatedPeakBytes
+	a.stateVersion++
+	a.broadcastLeaseChangedLocked()
+	hasInFlightLLM := len(a.llmAdmissions) > 0
+	inFlightLLMBytes := a.sumInFlightLLMAdmissionsLocked("")
+	lastLoadedLLM := a.lastLoadedLLMBytes
+	a.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		a.mu.Lock()
+		a.admittingExclusive = false
+		a.admittingModality = ""
+		a.admittingModelID = ""
+		a.admittingPeakBytes = 0
+		a.stateVersion++
+		a.broadcastLeaseChangedLocked()
+		a.mu.Unlock()
+	}()
+
+	// If an LLM load is currently in flight and this multimodal request is
+	// exclusive or could collide with the in-flight load's unified memory, wait
+	// for the in-flight LLM load to settle while admitting* already prevents new
+	// conflicting LLM loads from entering.
+	if hasInFlightLLM && (exclusive || saturatingAddUint64(a.pinnedBaselineBytes, lastLoadedLLM, inFlightLLMBytes, req.EstimatedPeakBytes) > a.safeBudgetBytes) {
+		if err := a.waitForInFlightLLMAdmissions(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	if a.isClosed() {
 		return nil, ErrArbiterClosed
 	}
@@ -703,21 +1450,15 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		loadedLLMBytes = saturatingAddUint64(loadedLLMBytes, m.MemoryBytes)
 	}
 
-	exclusive := req.RequireExclusive || req.Modality == ModalityVideo
 	yieldReason := YieldedReasonPrefix + string(req.Modality)
 
-	type residentSnapshot struct {
-		name        string
-		modelID     string
-		memoryBytes uint64
-		provider    ResidentProvider
-	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		return nil, ErrArbiterClosed
 	}
 	registeredResidents := slices.Clone(a.residents)
+	inFlightLLMBytes = a.sumInFlightLLMAdmissionsLocked("")
 	a.mu.Unlock()
 	var evictableResidents []residentSnapshot
 	var evictableResidentBytes uint64
@@ -746,25 +1487,6 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		evictableResidentBytes = saturatingAddUint64(evictableResidentBytes, resBytes)
 	}
 
-	evictResidents := func(targets []residentSnapshot) ([]string, error) {
-		var evicted []string
-		for _, r := range targets {
-			if r.provider.Evict == nil {
-				continue
-			}
-			evictCtx, cancel := context.WithTimeout(ctx, a.unloadTimeout)
-			evErr := r.provider.Evict(evictCtx)
-			cancel()
-			if evErr != nil {
-				return evicted, fmt.Errorf("evict resident %s: %w", r.name, evErr)
-			}
-			if r.modelID != "" {
-				evicted = append(evicted, r.modelID)
-			}
-		}
-		return evicted, nil
-	}
-
 	var (
 		strategy       Strategy
 		yieldedModels  []string
@@ -772,7 +1494,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		remainingLLMBs = loadedLLMBytes
 	)
 
-	fixedFloorBytes := saturatingAddUint64(pinnedBytes, nonEvictableResidentBytes)
+	fixedFloorBytes := saturatingAddUint64(pinnedBytes, nonEvictableResidentBytes, inFlightLLMBytes)
 	minRequired := saturatingAddUint64(fixedFloorBytes, req.EstimatedPeakBytes)
 	totalBeforeYield := saturatingAddUint64(fixedFloorBytes, loadedLLMBytes, evictableResidentBytes, req.EstimatedPeakBytes)
 
@@ -789,7 +1511,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			if a.isClosed() {
 				return nil, ErrArbiterClosed
 			}
-			evictedRes, evErr := evictResidents(evictableResidents)
+			evictedRes, evErr := a.evictResidentSnapshots(ctx, evictableResidents)
 			if evErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
 			}
@@ -821,9 +1543,9 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		}
 		remainingEvictableBytes := evictableResidentBytes
 		projected := totalBeforeYield
-		// First evict conflicting evictable non-LLM resident weights (e.g. MLX audio) if needed.
+		// First evict conflicting evictable non-LLM resident weights (e.g. ONNX or MLX audio) if needed.
 		if len(evictableResidents) > 0 && projected > a.safeBudgetBytes {
-			evictedRes, evErr := evictResidents(evictableResidents)
+			evictedRes, evErr := a.evictResidentSnapshots(ctx, evictableResidents)
 			if evErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
 			}
@@ -877,7 +1599,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 	lease := &Lease{
 		ID:                 leaseID,
 		Modality:           req.Modality,
-		ModelID:            strings.TrimSpace(req.ModelID),
+		ModelID:            trimmedModelID,
 		Strategy:           strategy,
 		EstimatedPeakBytes: req.EstimatedPeakBytes,
 		YieldedModels:      slices.Clone(yieldedModels),
@@ -891,6 +1613,10 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 		a.mu.Unlock()
 		return nil, ErrArbiterClosed
 	}
+	a.admittingExclusive = false
+	a.admittingModality = ""
+	a.admittingModelID = ""
+	a.admittingPeakBytes = 0
 	a.activeLeaseID = leaseID
 	a.activeModality = req.Modality
 	a.activeModelID = lease.ModelID
@@ -901,6 +1627,9 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 	a.yieldedModels = slices.Clone(yieldedModels)
 	a.lastLoadedLLMBytes = remainingLLMBs
 	a.lastPinnedBytes = pinnedBytes
+	a.stateVersion++
+	a.broadcastLeaseChangedLocked()
+	committed = true
 	onEvent := a.onEvent
 	a.mu.Unlock()
 
@@ -959,11 +1688,25 @@ func (a *MemoryArbiter) releaseLease(leaseID string) {
 	a.exclusiveActive = false
 	a.yieldedToModality = ""
 	a.yieldedModels = nil
+	a.stateVersion++
+	a.broadcastLeaseChangedLocked()
 	next := a.popNextWaiterLocked()
 	a.mu.Unlock()
 	if next != nil {
 		close(next.ch)
 	}
+}
+
+func (a *MemoryArbiter) releaseLLMAdmission(admID string) {
+	a.mu.Lock()
+	if _, ok := a.llmAdmissions[admID]; !ok {
+		a.mu.Unlock()
+		return
+	}
+	delete(a.llmAdmissions, admID)
+	a.stateVersion++
+	a.broadcastLeaseChangedLocked()
+	a.mu.Unlock()
 }
 
 func (a *MemoryArbiter) releaseSlotLockedCleanup() {

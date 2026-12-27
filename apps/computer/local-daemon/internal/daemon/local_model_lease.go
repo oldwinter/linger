@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	leaselm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 type localModelUnloadGuard interface {
@@ -27,6 +28,156 @@ type localModelWakeChecker interface {
 const maxLocalModelLeaseAttempts = 8
 
 var errLocalModelLeaseUnavailable = errors.New("local model is unloading, unavailable, or restarting; unable to acquire active use lease")
+
+type localModelArbiterBlockedError struct {
+	admissionErr *multimodal.LLMAdmissionError
+	loadErr      *leaselm.LocalModelLoadError
+	cause        error
+}
+
+func (e *localModelArbiterBlockedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.admissionErr != nil {
+		return e.admissionErr.Error()
+	}
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	if e.loadErr != nil {
+		return e.loadErr.Error()
+	}
+	return ""
+}
+
+func (e *localModelArbiterBlockedError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	var out []error
+	if e.admissionErr != nil {
+		out = append(out, e.admissionErr)
+	} else if e.cause != nil {
+		out = append(out, e.cause)
+	}
+	if e.loadErr != nil {
+		out = append(out, e.loadErr)
+	}
+	return out
+}
+
+func (d *Daemon) localModelArbiter() *multimodal.MemoryArbiter {
+	if d == nil || d.localMedia == nil {
+		return nil
+	}
+	return d.localMedia.Arbiter()
+}
+
+func (d *Daemon) isKnownLocalModelInSnapshot(piModel string) bool {
+	trimmed := strings.TrimSpace(piModel)
+	if trimmed == "" || d == nil || d.localModels == nil {
+		return false
+	}
+	snapReader, ok := d.localModels.(localModelSnapshotReader)
+	if !ok {
+		return false
+	}
+	snap := snapReader.Snapshot()
+	if snap == nil || !snap.Available {
+		return false
+	}
+	normalized := leaselm.NormalizeLocalPiModel(trimmed)
+	for _, row := range snap.Models {
+		if row.ID == trimmed || row.PiModel == trimmed ||
+			(normalized != "" && leaselm.NormalizeLocalPiModel(row.PiModel) == normalized) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) resolveLocalModelArbiterRequest(piModel string, forceNotLoaded, disallowResidentEvict bool) multimodal.LLMAdmissionRequest {
+	trimmed := strings.TrimSpace(piModel)
+	normalized := leaselm.NormalizeLocalPiModel(trimmed)
+	req := multimodal.LLMAdmissionRequest{
+		ModelID:               normalized,
+		DisallowResidentEvict: disallowResidentEvict,
+	}
+	if d == nil || d.localModels == nil {
+		if forceNotLoaded {
+			req.AlreadyLoaded = false
+		}
+		return req
+	}
+	matchedSnapshot := false
+	if snapReader, ok := d.localModels.(localModelSnapshotReader); ok {
+		if snap := snapReader.Snapshot(); snap != nil && snap.Available {
+			for _, row := range snap.Models {
+				if (normalized != "" && leaselm.NormalizeLocalPiModel(row.PiModel) == normalized) ||
+					(trimmed != "" && (row.ID == trimmed || row.PiModel == trimmed)) {
+					if row.ID != "" {
+						req.ModelID = row.ID
+					}
+					req.EstimatedBytes = row.MemoryBytes
+					if req.EstimatedBytes == 0 && row.MinimumMemoryBytes != nil {
+						req.EstimatedBytes = *row.MinimumMemoryBytes
+					}
+					req.AlreadyLoaded = row.State == "loaded"
+					matchedSnapshot = true
+					break
+				}
+			}
+		}
+	}
+	if !matchedSnapshot && trimmed != "" {
+		req.AlreadyLoaded = !d.localModels.WillLoad(trimmed) && !d.localModels.IsStandbyModel(trimmed)
+	}
+	if forceNotLoaded {
+		req.AlreadyLoaded = false
+	}
+	return req
+}
+
+func (d *Daemon) admitLocalModelWithArbiter(
+	ctx context.Context,
+	piModel string,
+	forceNotLoaded bool,
+	disallowResidentEvict bool,
+) (*multimodal.LLMAdmission, string, error) {
+	arbiter := d.localModelArbiter()
+	if arbiter == nil {
+		return nil, "", nil
+	}
+	req := d.resolveLocalModelArbiterRequest(piModel, forceNotLoaded, disallowResidentEvict)
+	admission, err := arbiter.AdmitLLM(ctx, req)
+	if err == nil {
+		return admission, "", nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, "", err
+	}
+	modelID := req.ModelID
+	if modelID == "" {
+		modelID = strings.TrimSpace(piModel)
+	}
+	var admErr *multimodal.LLMAdmissionError
+	if errors.As(err, &admErr) {
+		code := admErr.Code
+		if code == "" {
+			code = leaselm.CodeLoadFailed
+		}
+		return nil, d.localModelUnavailableFailureCode(ctx), &localModelArbiterBlockedError{
+			admissionErr: admErr,
+			loadErr:      &leaselm.LocalModelLoadError{Code: code, ModelID: modelID},
+			cause:        err,
+		}
+	}
+	return nil, d.localModelUnavailableFailureCode(ctx), &localModelArbiterBlockedError{
+		loadErr: &leaselm.LocalModelLoadError{Code: leaselm.CodeLoadFailed, ModelID: modelID},
+		cause:   err,
+	}
+}
 
 func isDefaultPiModelSelector(model string) bool {
 	trimmed := strings.TrimSpace(model)
@@ -146,6 +297,16 @@ func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtim
 				pinned = resolved
 			}
 		}
+		isLocalTarget := leaselm.IsLocalRuntimeModel(leaseTarget) ||
+			(isDefaultPiModelSelector(model) && pinned != "") ||
+			d.isKnownLocalModelInSnapshot(leaseTarget)
+		if isLocalTarget {
+			adm, _, err := d.admitLocalModelWithArbiter(ctx, leaseTarget, false, true)
+			if err != nil {
+				return "", func() {}, false
+			}
+			defer adm.Release()
+		}
 		release := d.localModels.AcquireUse(leaseTarget)
 		return pinned, release, d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget)
 	}
@@ -162,6 +323,11 @@ func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtim
 	if !isDefault {
 		leaseTarget = strings.TrimSpace(model)
 	}
+	adm, _, admErr := d.admitLocalModelWithArbiter(ctx, leaseTarget, false, true)
+	if admErr != nil {
+		return "", func() {}, false
+	}
+	defer adm.Release()
 
 	leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
 	if !acquired {
@@ -206,6 +372,18 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 				ensureTarget = resolved
 				pinned = resolved
 			}
+		}
+		isLocalTarget := leaselm.IsLocalRuntimeModel(ensureTarget) ||
+			(isDefaultPiModelSelector(model) && pinned != "") ||
+			d.willLoadLocalModel(runtimeType, ensureTarget) ||
+			d.isLocalModelStandby(runtimeType, ensureTarget) ||
+			d.isKnownLocalModelInSnapshot(ensureTarget)
+		if isLocalTarget {
+			adm, failureCode, err := d.admitLocalModelWithArbiter(ctx, ensureTarget, false, false)
+			if err != nil {
+				return "", func() {}, failureCode, err
+			}
+			defer adm.Release()
 		}
 		release := d.localModels.AcquireUse(ensureTarget)
 		if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureTarget); err != nil {
@@ -280,16 +458,24 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 				}
 				return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 			}
-			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget); err != nil {
+			adm, admFailureCode, admErr := d.admitLocalModelWithArbiter(ctx, leaseTarget, true, false)
+			if admErr != nil {
+				return "", func() {}, admFailureCode, admErr
+			}
+			failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget)
+			if err != nil {
+				adm.Release()
 				return "", func() {}, failureCode, err
 			}
 			if guard.HasPendingUnload() {
+				adm.Release()
 				if err := guard.WaitPendingUnloads(ctx); err != nil {
 					return "", func() {}, "", err
 				}
 				continue
 			}
 			leasedModel, release, acquired = guard.AcquireUseChecked(leaseTarget)
+			adm.Release()
 			if !acquired {
 				if guard.HasPendingUnload() {
 					if err := guard.WaitPendingUnloads(ctx); err != nil {
@@ -324,7 +510,14 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 			if ensureCheckTarget == "" {
 				ensureCheckTarget = leaseTarget
 			}
-			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureCheckTarget); err != nil {
+			adm, admFailureCode, admErr := d.admitLocalModelWithArbiter(ctx, ensureCheckTarget, false, false)
+			if admErr != nil {
+				release()
+				return "", func() {}, admFailureCode, admErr
+			}
+			failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureCheckTarget)
+			adm.Release()
+			if err != nil {
 				release()
 				return "", func() {}, failureCode, err
 			}
