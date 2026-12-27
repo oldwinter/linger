@@ -45,11 +45,12 @@ import {
   hasOutputBudgetOptions,
 } from "./output-budget.js";
 
-interface CliDependencies {
+export interface CliDependencies {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly fetch: typeof fetch;
   readonly readInput?: (source: string) => Promise<string>;
+  readonly stdin?: AsyncIterable<Uint8Array | string>;
   readonly stdout: (text: string) => void | Promise<void>;
   readonly stderr: (text: string) => void;
   readonly timing?: CliTiming;
@@ -244,7 +245,16 @@ export async function runCli(
         localPath,
         timing: dependencies.timing,
         target: command.target,
+        ...(dependencies.stdin ? { stdin: dependencies.stdin } : {}),
+        stdout: dependencies.stdout,
+        stderr: dependencies.stderr,
+        ...(dependencies.lookupHost
+          ? { lookupHost: dependencies.lookupHost }
+          : {}),
+        ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+        ...(dependencies.signal ? { signal: dependencies.signal } : {}),
       });
+      if (selected.streaming) return 0;
       const projected = selected.project ? selected.project(result) : result;
       const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
       const output = emitJson

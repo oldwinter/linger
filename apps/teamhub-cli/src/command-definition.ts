@@ -57,6 +57,12 @@ export interface OfflineCommandContext {
   readonly localPath?: (source: string, relativeTo?: string) => string;
   readonly timing?: CliTiming;
   readonly target?: CommandTarget;
+  readonly stdin?: AsyncIterable<Uint8Array | string>;
+  readonly stdout?: (text: string) => void | Promise<void>;
+  readonly stderr?: (text: string) => void;
+  readonly lookupHost?: HostLookupFn;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 export interface CommandExecutionContext {

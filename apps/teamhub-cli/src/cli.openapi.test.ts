@@ -1825,6 +1825,7 @@ async function fixture(
   const errors: string[] = [];
   const stdout: string[] = [];
   const stderr: string[] = [];
+  let stdinProvider: AsyncIterable<Uint8Array | string> | undefined;
   const env = writeCliConfig(configDirectory, {
     url: "https://teamhub.test",
     token,
@@ -1833,6 +1834,9 @@ async function fixture(
   const dependencies = {
     cwd,
     env,
+    get stdin() {
+      return stdinProvider;
+    },
     stdout: (value: string) => {
       stdout.push(value);
     },
@@ -1863,6 +1867,9 @@ async function fixture(
     errors,
     stdout,
     stderr,
+    setStdin(input: AsyncIterable<Uint8Array | string> | undefined) {
+      stdinProvider = input;
+    },
     async run(args: string[]) {
       stdout.length = 0;
       stderr.length = 0;
@@ -1954,6 +1961,27 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           await writeFile(path.join(f.cwd, "download.html"), "<p>Changed</p>");
           f.operations.length = 0;
           f.requests.length = 0;
+        }
+        if (descriptor.toolName === "mcp_serve") {
+          const initializeFrame =
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: {
+                  name: "openapi-contract-test",
+                  version: "1.0.0",
+                },
+              },
+            }) + "\n";
+          f.setStdin(
+            (async function* () {
+              yield initializeFrame;
+            })(),
+          );
         }
         await f.run([...descriptor.command, ...example!]);
         if (checkCategory(descriptor) === "offline") {

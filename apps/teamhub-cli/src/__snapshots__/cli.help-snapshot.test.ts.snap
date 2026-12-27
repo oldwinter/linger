@@ -4233,6 +4233,33 @@ Options:
 {"command":["mcp","list"],"description":"List external MCP servers available to this Agent (metadata and masked secret previews only).","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["inherit_shared_mcps","servers"],"properties":{"inherit_shared_mcps":{"type":"boolean"},"servers":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["teamhub mcp list"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "mcp serve": {
+    "help": "exit 0
+teamhub mcp serve [--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]
+Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.
+
+Options:
+  --transport <value>  MCP transport: stdio (default) or loopback http.
+  --host <value>  Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost).
+  --port <value>  Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr).
+  --auth-token <value>  HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set).
+  --read-only  Locally restrict invoke_capability to Tier A read-only commands before any API call.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.
+Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.
+HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store.
+Examples:
+teamhub mcp serve --transport stdio
+teamhub mcp serve --transport stdio --read-only
+TEAMHUB_MCP_AUTH_TOKEN=<token> teamhub mcp serve --transport http --host 127.0.0.1 --port 0
+",
+    "schema": "exit 0
+{"command":["mcp","serve"],"description":"Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"transport":{"enum":["stdio","http"],"description":"MCP transport protocol: stdio (default) or loopback http."},"host":{"enum":["127.0.0.1","::1","localhost"],"description":"Loopback bind host for HTTP transport (default 127.0.0.1; non-loopback hosts are rejected)."},"port":{"type":"integer","minimum":0,"maximum":65535,"description":"Loopback listen port for HTTP transport (0 for ephemeral port, or 1-65535)."},"auth_token":{"type":"string","minLength":8,"maxLength":512,"description":"Bearer token for HTTP transport (8-512 printable ASCII chars; required for http unless TEAMHUB_MCP_AUTH_TOKEN is set)."},"read_only":{"type":"boolean","description":"Locally restrict invoke_capability to Tier A read-only commands only."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["jsonrpc","id"],"properties":{"jsonrpc":{"const":"2.0"},"id":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"null"}]},"result":{"type":"object"},"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"data":{}}}}},"cli":{"usage":["[--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]"],"arguments":[],"options":{"--transport":{"description":"MCP transport: stdio (default) or loopback http."},"--host":{"description":"Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost)."},"--port":{"description":"Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr)."},"--auth-token":{"description":"HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set)."},"--read-only":{"description":"Locally restrict invoke_capability to Tier A read-only commands before any API call.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.","Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.","HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store."]}}
+",
+  },
   "meetings list": {
     "help": "exit 0
 teamhub meetings list [flags]
@@ -10930,6 +10957,27 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+
+teamhub mcp serve [--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]
+Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.
+
+Options:
+  --transport <value>  MCP transport: stdio (default) or loopback http.
+  --host <value>  Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost).
+  --port <value>  Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr).
+  --auth-token <value>  HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set).
+  --read-only  Locally restrict invoke_capability to Tier A read-only commands before any API call.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.
+Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.
+HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store.
+Examples:
+teamhub mcp serve --transport stdio
+teamhub mcp serve --transport stdio --read-only
+TEAMHUB_MCP_AUTH_TOKEN=<token> teamhub mcp serve --transport http --host 127.0.0.1 --port 0
 ",
   "meetings": "exit 0
 teamhub meetings list [flags]

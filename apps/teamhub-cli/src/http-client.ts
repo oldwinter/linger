@@ -75,6 +75,7 @@ export function createTeamHubClient(
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
     maxUpgradeRetries?: number;
     timeoutMs?: number;
+    signal?: AbortSignal;
   },
 ): TeamHubHttpClient {
   const sleep = dependencies.sleep ?? defaultSleep;
@@ -120,13 +121,18 @@ export function createTeamHubClient(
       const started = timing?.now() ?? 0;
       const requestId = timing ? randomUUID() : undefined;
       if (requestId) headers.set("x-request-id", requestId);
+      const baseSignal =
+        options.signal ?? AbortSignal.timeout(defaultTimeoutMs);
+      const effectiveSignal = dependencies.signal
+        ? AbortSignal.any([dependencies.signal, baseSignal])
+        : baseSignal;
       let response: Response;
       try {
         response = await dependencies.fetch(`${config.url}${endpoint}`, {
           ...options,
           headers,
           redirect: "error",
-          signal: options.signal ?? AbortSignal.timeout(defaultTimeoutMs),
+          signal: effectiveSignal,
         });
       } catch (error) {
         timing?.record("http", timing.now() - started, {
@@ -183,7 +189,7 @@ export function createTeamHubClient(
           normalizedCode === "service_upgrading" &&
           repeatable &&
           attempt < maxUpgradeRetries &&
-          !options.signal?.aborted
+          !effectiveSignal.aborted
         ) {
           const waitSeconds = Math.min(
             Math.max(
@@ -193,7 +199,7 @@ export function createTeamHubClient(
             MAX_UPGRADE_RETRY_AFTER_SECONDS,
           );
           try {
-            await sleep(waitSeconds * 1000, options.signal ?? undefined);
+            await sleep(waitSeconds * 1000, effectiveSignal);
             continue;
           } catch {
             // Aborted while waiting for upgrade; fall through and throw explicit
