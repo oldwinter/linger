@@ -381,14 +381,22 @@ func assertScriptDomainError(t *testing.T, err error, wantSubstring string) {
 	}
 }
 
-// decodeStrictOptionalSince decodes c.Arguments strictly and returns any
-// optional "since" string value. Malformed JSON or a non-string / empty
-// "since" field (such as numeric since=123 or null) returns an error instead
-// of silently treating it as absent.
+// decodeStrictOptionalSince decodes c.Arguments strictly as a non-null JSON
+// object and returns any optional "since" string value. Malformed JSON, JSON
+// null, non-object arguments, or a non-string / empty "since" field (such as
+// numeric since=123 or null) returns an error instead of silently treating it
+// as absent.
 func decodeStrictOptionalSince(c Call) (string, error) {
+	trimmed := strings.TrimSpace(string(c.Arguments))
+	if trimmed == "" || trimmed == "null" {
+		return "", fmt.Errorf("expected non-null JSON object arguments for %s, got %q", c.Method, string(c.Arguments))
+	}
 	var rawArgs map[string]any
 	if err := json.Unmarshal(c.Arguments, &rawArgs); err != nil {
 		return "", fmt.Errorf("unmarshal %s arguments %q: %w", c.Method, string(c.Arguments), err)
+	}
+	if rawArgs == nil {
+		return "", fmt.Errorf("expected non-null JSON object arguments for %s, got %q", c.Method, string(c.Arguments))
 	}
 	rawSince, hasSince := rawArgs["since"]
 	if !hasSince {
@@ -8935,8 +8943,14 @@ try {
 	}
 	win300 := strings.TrimRight(win300Builder.String(), "\n")
 	var sawSinceLatest bool
+	var winObsCalls int
 	rWin := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		if strings.Contains(string(c.Arguments), `"since"`) {
+		winObsCalls++
+		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if sinceVal != "" {
 			sawSinceLatest = true
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s1", "since": "s1", "since_status": "no_change"},
@@ -8957,12 +8971,16 @@ try {
 			warmReplacementQuickJSChild(t, rWin)
 		}
 		sawSinceLatest = false
+		winObsCalls = 0
 		firstEmit, err := rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
-		if sawSinceLatest {
-			t.Fatal("initial window observe unexpectedly sent since:latest")
+		if sawSinceLatest || winObsCalls > 1 {
+			t.Fatalf("initial window observe violated invariants: sawSince=%v calls=%d", sawSinceLatest, winObsCalls)
 		}
 		if err != nil {
 			return err
+		}
+		if winObsCalls != 1 {
+			t.Fatalf("initial window observe expected 1 dispatch, got %d", winObsCalls)
 		}
 		if len(firstEmit.Output) != 1 {
 			t.Fatalf("expected 1 emitted window, got %d", len(firstEmit.Output))
@@ -8984,15 +9002,15 @@ try {
 			t.Fatalf("separate note part duplicated or overwritten: %+v", emittedWin.Content)
 		}
 		secondObs, err := rWin.Exec(t.Context(), t.Context(), `const w2 = await ui.window(42, 9).observe(); return w2.text.includes("B236");`)
-		// Check forbidden since:"latest" immediately BEFORE allowing retry so preemption never wipes evidence.
-		if sawSinceLatest {
-			t.Fatal("compacted ui.emit falsely marked window deliveredToModel (sent since:latest)")
+		// Check forbidden since:"latest" and read-count upper bound BEFORE allowing retry so preemption never wipes evidence.
+		if sawSinceLatest || winObsCalls > 2 {
+			t.Fatalf("compacted ui.emit second observe violated invariants: sawSince=%v calls=%d", sawSinceLatest, winObsCalls)
 		}
 		if err != nil {
 			return err
 		}
-		if string(secondObs.Value) != "true" {
-			t.Fatalf("compacted ui.emit second observe lost B236: hasB236=%s", secondObs.Value)
+		if winObsCalls != 2 || string(secondObs.Value) != "true" {
+			t.Fatalf("compacted ui.emit second observe unexpected result: calls=%d hasB236=%s", winObsCalls, secondObs.Value)
 		}
 		return nil
 	})
@@ -9181,8 +9199,8 @@ ui.emit("x".repeat(12288));
 ui.emit(w);
 return "done";
 `)
-		if sawSinceAfterOmittedEmit {
-			t.Fatal("first display-cap step unexpectedly sent since")
+		if sawSinceAfterOmittedEmit || displayCapCalls > 1 {
+			t.Fatalf("first display-cap step violated invariants before retry: sawSince=%v calls=%d", sawSinceAfterOmittedEmit, displayCapCalls)
 		}
 		if err != nil {
 			return err
@@ -9214,8 +9232,8 @@ return "done";
 			t.Fatalf("unexpected emitted window in first display-cap step: %+v", emittedWin)
 		}
 		secondRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`)
-		if sawSinceAfterOmittedEmit {
-			t.Fatal("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true (sent since)")
+		if sawSinceAfterOmittedEmit || displayCapCalls > 2 {
+			t.Fatalf("second display-cap step violated invariants before retry: sawSince=%v calls=%d", sawSinceAfterOmittedEmit, displayCapCalls)
 		}
 		if err != nil {
 			return err
@@ -9272,7 +9290,19 @@ return "done";
 		fallbackSinceArgs = nil
 		staleSinceReplies = 0
 		fallbackFullReads = 0
+		wantSeq := []string{"", "latest", ""}
+		assertFallbackPrefix := func(label string, maxStep, maxStale, maxFull int) {
+			if obsStep > maxStep || staleSinceReplies > maxStale || fallbackFullReads > maxFull || len(fallbackSinceArgs) > maxStep {
+				t.Fatalf("%s exceeded expected bounds before retry: step=%d (max %d) stale=%d (max %d) full=%d (max %d) sinceArgs=%q", label, obsStep, maxStep, staleSinceReplies, maxStale, fallbackFullReads, maxFull, fallbackSinceArgs)
+			}
+			for i, gotSince := range fallbackSinceArgs {
+				if gotSince != wantSeq[i] {
+					t.Fatalf("%s sinceArgs[%d]=%q, want %q (all=%q)", label, i, gotSince, wantSeq[i], fallbackSinceArgs)
+				}
+			}
+		}
 		obs1, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
+		assertFallbackPrefix("initial baseline observe", 1, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -9280,10 +9310,11 @@ return "done";
 			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d stale=%d full=%d sinceArgs=%q val=%s", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs, obs1.Value)
 		}
 		fbOut, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
+		assertFallbackPrefix("stale-since fallback observe", 3, 1, 1)
 		if err != nil {
 			return err
 		}
-		if obsStep != 3 || staleSinceReplies != 1 || fallbackFullReads != 1 || !reflect.DeepEqual(fallbackSinceArgs, []string{"", "latest", ""}) {
+		if obsStep != 3 || staleSinceReplies != 1 || fallbackFullReads != 1 || !reflect.DeepEqual(fallbackSinceArgs, wantSeq) {
 			t.Fatalf("stale-since baselineMismatch fallback did not execute expected observe/stale-since/fallback sequence: step=%d stale=%d full=%d sinceArgs=%q", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs)
 		}
 		var fbView struct {
@@ -9307,8 +9338,9 @@ return "done";
 	wrapperHeavy.WriteString("- [141] AXButton \"Confirm\"\n- [142] AXButton \"Cancel\"")
 	wrapperHeavyText := wrapperHeavy.String()
 
-	var tightNoChangeHits, tightDiffHits int
+	var tightCalls, tightNoChangeHits, tightDiffHits int
 	rTightBudget := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		tightCalls++
 		sinceVal, decodeErr := decodeStrictOptionalSince(c)
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -9337,13 +9369,18 @@ return "done";
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rTightBudget)
 		}
+		tightCalls = 0
 		tightNoChangeHits = 0
 		tightDiffHits = 0
-		if _, err := rTightBudget.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "ok";`); err != nil {
+		_, err := rTightBudget.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "ok";`)
+		if tightCalls > 1 || tightNoChangeHits != 0 || tightDiffHits != 0 {
+			t.Fatalf("initial tight-budget prime violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		}
+		if err != nil {
 			return err
 		}
-		if tightNoChangeHits != 0 || tightDiffHits != 0 {
-			t.Fatalf("initial tight-budget prime unexpectedly sent since: noChange=%d diff=%d", tightNoChangeHits, tightDiffHits)
+		if tightCalls != 1 {
+			t.Fatalf("initial tight-budget prime expected 1 call, got %d", tightCalls)
 		}
 		tightRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s1" });
@@ -9351,11 +9388,14 @@ if (w.text.length < 7000) throw new Error("expected full expanded guest text on 
 ui.emit(w);
 return "ok";
 `)
+		if tightCalls > 2 || tightNoChangeHits > 1 || tightDiffHits != 0 {
+			t.Fatalf("tight-budget no_change step violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		}
 		if err != nil {
 			return err
 		}
-		if tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
-			t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: hits=%d count=%d out=%s", tightNoChangeHits, len(tightRes.Output), tightRes.Output)
+		if tightCalls != 2 || tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: calls=%d hits=%d count=%d out=%s", tightCalls, tightNoChangeHits, len(tightRes.Output), tightRes.Output)
 		}
 		tightDiffRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s2" });
@@ -9363,11 +9403,14 @@ if (w.text.length < 7000) throw new Error("expected full expanded guest text on 
 ui.emit(w);
 return "ok";
 `)
+		if tightCalls > 3 || tightNoChangeHits != 1 || tightDiffHits > 1 {
+			t.Fatalf("tight-budget diff step violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		}
 		if err != nil {
 			return err
 		}
-		if tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
-			t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: hits=%d count=%d out=%s", tightDiffHits, len(tightDiffRes.Output), tightDiffRes.Output)
+		if tightCalls != 3 || tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: calls=%d hits=%d count=%d out=%s", tightCalls, tightDiffHits, len(tightDiffRes.Output), tightDiffRes.Output)
 		}
 		return nil
 	})
@@ -9408,7 +9451,7 @@ return "ok";
 	}
 
 	var hugeWarmDone bool
-	var hugeNoChangeHits int
+	var hugeFullCalls, hugeNoChangeHits int
 	rFiveHuge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if !hugeWarmDone {
 			return warmWrapperJSON, nil
@@ -9425,6 +9468,7 @@ return "ok";
 				"content":           []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=9 pid=42 snapshot_id=%s no change since %s", nextID, sinceVal)}},
 			})
 		}
+		hugeFullCalls++
 		return hugeWrapperJSON, nil
 	}, Limits{})
 
@@ -9438,6 +9482,7 @@ return "ok";
 			warmReplacementQuickJSChild(t, rFiveHuge)
 		}
 		hugeWarmDone = false
+		hugeFullCalls = 0
 		hugeNoChangeHits = 0
 		if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `return "x".repeat(2 * 1024 * 1024).length;`); err != nil {
 			return err
@@ -9450,11 +9495,14 @@ return "ok";
 		runtime.GC()
 		hugeWarmDone = true
 		primeRes, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`)
+		if hugeFullCalls > 1 || hugeNoChangeHits != 0 {
+			t.Fatalf("475KB prime step violated invariants before retry: fullCalls=%d hits=%d", hugeFullCalls, hugeNoChangeHits)
+		}
 		if err != nil {
 			return err
 		}
-		if string(primeRes.Value) != `"primed"` || hugeNoChangeHits != 0 {
-			t.Fatalf("unexpected 475KB prime step: val=%s hits=%d", primeRes.Value, hugeNoChangeHits)
+		if string(primeRes.Value) != `"primed"` || hugeFullCalls != 1 || hugeNoChangeHits != 0 {
+			t.Fatalf("unexpected 475KB prime step: val=%s fullCalls=%d hits=%d", primeRes.Value, hugeFullCalls, hugeNoChangeHits)
 		}
 		fiveOut, err := rFiveHuge.Exec(t.Context(), t.Context(), `
 const lens = [];
@@ -9466,11 +9514,14 @@ for (let i = 1; i <= 5; i++) {
 }
 return lens;
 `)
+		if hugeFullCalls != 1 || hugeNoChangeHits > 5 {
+			t.Fatalf("475KB five-window step violated invariants before retry: fullCalls=%d hits=%d", hugeFullCalls, hugeNoChangeHits)
+		}
 		if err != nil {
 			return err
 		}
-		if hugeNoChangeHits != 5 || len(fiveOut.Output) != 5 {
-			t.Fatalf("expected 5 cached-expanded no_change hits and outputs, got hits=%d out=%d", hugeNoChangeHits, len(fiveOut.Output))
+		if hugeFullCalls != 1 || hugeNoChangeHits != 5 || len(fiveOut.Output) != 5 {
+			t.Fatalf("expected 5 cached-expanded no_change hits and outputs, got fullCalls=%d hits=%d out=%d", hugeFullCalls, hugeNoChangeHits, len(fiveOut.Output))
 		}
 		for idx, rawItem := range fiveOut.Output {
 			if len(rawItem) > 2048 || !strings.Contains(string(rawItem), "Apply") {
@@ -10437,7 +10488,11 @@ return await filtered.expect({ role: "dialog", gone: true }, { timeout: 0 });
 `, func() error {
 		partialReads = 0
 		return nil
-	}, nil)
+	}, func() {
+		if partialReads > 2 {
+			t.Fatalf("filtered window expect exceeded max 2 reads before retry: reads=%d", partialReads)
+		}
+	})
 	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) || partialReads != 2 {
 		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: reads=%d err=%v exp=%s", partialReads, filtErr, filtRes.Expectation)
 	}
@@ -10447,7 +10502,11 @@ return await reindexed.expect("Saving", { timeout: 0 });
 `, func() error {
 		partialReads = 0
 		return nil
-	}, nil)
+	}, func() {
+		if partialReads > 2 {
+			t.Fatalf("reindexed diff expect exceeded max 2 reads before retry: reads=%d", partialReads)
+		}
+	})
 	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) || partialReads != 2 {
 		t.Fatalf("reindexed diff view must re-read full window and not match removed Saving line: reads=%d err=%v exp=%s", partialReads, reidxErr, reidxRes.Expectation)
 	}
@@ -12778,11 +12837,15 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		}
 		return n
 	}
-	assertOnlyWindowStateCalls := func(label string) {
-		for _, c := range getCalls() {
+	assertOnlyWindowStateCallsBounded := func(label string, maxCalls int) {
+		got := getCalls()
+		for _, c := range got {
 			if c.Method != "get_window_state" {
-				t.Fatalf("guard failed closed violated (%s dispatched forbidden %s): %+v", label, c.Method, getCalls())
+				t.Fatalf("guard failed closed violated (%s dispatched forbidden %s): %+v", label, c.Method, got)
 			}
+		}
+		if len(got) > maxCalls {
+			t.Fatalf("guard script %s exceeded max %d get_window_state call(s) before retry, got %d: %+v", label, maxCalls, len(got), got)
 		}
 	}
 	assertNoMovePaste := func(reason string) {
@@ -12797,7 +12860,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		curFolder = "Inbox"
 		resetCalls()
 		return nil
-	}, func() { assertOnlyWindowStateCalls("ambiguous dup.txt") })
+	}, func() { assertOnlyWindowStateCallsBounded("ambiguous dup.txt", 1) })
 	assertScriptDomainError(t, err, "Several items match")
 	if len(getCalls()) != 1 {
 		t.Fatalf("ambiguous dup.txt expected 1 get_window_state call, got %+v", getCalls())
@@ -12807,7 +12870,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		curFolder = "Inbox"
 		resetCalls()
 		return nil
-	}, func() { assertOnlyWindowStateCalls("inline-rename draft.txt") })
+	}, func() { assertOnlyWindowStateCallsBounded("inline-rename draft.txt", 1) })
 	assertScriptDomainError(t, err, "ShrinkToFit Text Field")
 	if len(getCalls()) != 1 {
 		t.Fatalf("inline-rename draft.txt expected 1 get_window_state call, got %+v", getCalls())
@@ -12878,7 +12941,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 			curFolder = "root"
 			resetCalls()
 			return nil
-		}, func() { assertOnlyWindowStateCalls(tc.script) })
+		}, func() { assertOnlyWindowStateCallsBounded(tc.script, tc.wantCalls) })
 		assertScriptDomainError(t, err, tc.wantErr)
 		gotCalls := getCalls()
 		if len(gotCalls) != tc.wantCalls {
@@ -12981,6 +13044,9 @@ return "bad";
 				t.Fatalf("Windows moveItem refusal dispatched forbidden action %q: %v", m, winCalls)
 			}
 		}
+		if len(winCalls) > 1 {
+			t.Fatalf("Windows moveItem refusal exceeded max 1 get_window_state call before retry: %v", winCalls)
+		}
 	})
 	assertScriptDomainError(t, err, "only supported on macOS Finder")
 	if len(winCalls) != 1 || winCalls[0] != "get_window_state" {
@@ -13049,11 +13115,14 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	sensRaw := sensTree.String()
 	var sensCalls []string
-	assertSensOnlyWindowState := func(label string) {
+	assertSensOnlyWindowStateBounded := func(label string, maxCalls int) {
 		for _, m := range sensCalls {
 			if m != "get_window_state" {
 				t.Fatalf("%s dispatched forbidden action %q: %v", label, m, sensCalls)
 			}
+		}
+		if len(sensCalls) > maxCalls {
+			t.Fatalf("%s exceeded max %d get_window_state call(s) before retry, got %d: %v", label, maxCalls, len(sensCalls), sensCalls)
 		}
 	}
 	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
@@ -13065,11 +13134,11 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}, Limits{})
 
 	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, func() error {
-		assertSensOnlyWindowState("sensitive observe")
+		assertSensOnlyWindowStateBounded("sensitive observe", 1)
 		sensCalls = nil
 		return nil
 	})
-	assertSensOnlyWindowState("sensitive observe")
+	assertSensOnlyWindowStateBounded("sensitive observe", 1)
 	if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
 		t.Fatalf("sensitive observe expected 1 get_window_state dispatch, got %v", sensCalls)
 	}
@@ -13113,7 +13182,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			sensCalls = nil
 			return nil
 		}, func() {
-			assertSensOnlyWindowState("missing-target lookup (" + tc.script + ")")
+			assertSensOnlyWindowStateBounded("missing-target lookup ("+tc.script+")", 1)
 		})
 		assertScriptDomainError(t, err, tc.wantErr)
 		if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
@@ -13449,6 +13518,15 @@ let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
 return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 `)
+		wantHugeSeq := []string{"get_window_state", "click", "hotkey"}
+		if len(hugeCalls) > len(wantHugeSeq) {
+			t.Fatalf("480KB openItem dispatched unexpected extra calls before retry: %v", hugeCalls)
+		}
+		for i, method := range hugeCalls {
+			if method != wantHugeSeq[i] {
+				t.Fatalf("480KB openItem dispatched unexpected method at step %d before retry: got %v want prefix of %v", i, hugeCalls, wantHugeSeq)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -14894,6 +14972,23 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		return obs
 	}
 
+	assertObsBounded := func(label string, startIdx, maxCount int, wantSince string) {
+		t.Helper()
+		got := obsCalls[startIdx:]
+		if len(got) > maxCount {
+			t.Fatalf("%s issued %d get_window_state call(s) before retry (max %d): %+v", label, len(got), maxCount, got)
+		}
+		for i, c := range got {
+			if wantSince == "" {
+				if c.HasSince {
+					t.Fatalf("%s call[%d] unexpectedly sent since=%q: %+v", label, i, c.Since, got)
+				}
+			} else if c.Since != wantSince {
+				t.Fatalf("%s call[%d] expected since=%q, got %q: %+v", label, i, wantSince, c.Since, got)
+			}
+		}
+	}
+
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, r)
@@ -14904,9 +14999,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 
 		// Turn 1: full observe delivers slimmed keyframe while preserving grounding semantics.
 		res1, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
-		if len(obsCalls) > 0 && obsCalls[0].HasSince {
-			t.Fatalf("Turn 1 must issue full read without since, got %+v", obsCalls)
-		}
+		assertObsBounded("Turn 1", 0, 1, "")
 		if err != nil {
 			return err
 		}
@@ -14974,9 +15067,7 @@ if (!v.text.includes("System_Anchor_Label") || !v.text.includes("StepCounter")) 
 }
 return v;
 `)
-			if len(obsCalls) > beforeObs && obsCalls[beforeObs].Since != "latest" {
-				t.Fatalf("Turn %d observe() did not auto-pass since:latest: %+v", turn, obsCalls[beforeObs:])
-			}
+			assertObsBounded(fmt.Sprintf("Turn %d", turn), beforeObs, 1, "latest")
 			if execErr != nil {
 				return execErr
 			}
@@ -15020,9 +15111,7 @@ return v;
 		// compact keyframe with clean header (no since_status=diff) and resets chain depth.
 		beforeTurn9 := len(obsCalls)
 		res9, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
-		if len(obsCalls) > beforeTurn9 && obsCalls[beforeTurn9].Since != "latest" {
-			t.Fatalf("Turn 9 observe() should still pass since:latest before keyframe refresh: %+v", obsCalls[beforeTurn9:])
-		}
+		assertObsBounded("Turn 9", beforeTurn9, 1, "latest")
 		if err != nil {
 			return err
 		}
@@ -15058,9 +15147,7 @@ let v = await ui.window(55, 10).observe();
 v = await v.click(5);
 return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 `)
-		if len(obsCalls) > beforeTurn10 && obsCalls[beforeTurn10].Since != "latest" {
-			t.Fatalf("Turn 10 observe() must resume since:latest after keyframe refresh: %+v", obsCalls[beforeTurn10:])
-		}
+		assertObsBounded("Turn 10", beforeTurn10, 1, "latest")
 		if err != nil {
 			return err
 		}
@@ -15093,9 +15180,14 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 
 		// Turn 11: chained 2-action script must NOT return an orphaned diff against unseen
 		// intermediate snapshot; instead emits a compact keyframe so Turn 12 resumes since:"latest".
+		beforeTurn11 := len(obsCalls)
 		res11, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); v = await v.click(6); return v;`)
+		assertObsBounded("Turn 11", beforeTurn11, 1, "latest")
 		if err != nil {
 			return err
+		}
+		if len(obsCalls) != beforeTurn11+1 {
+			t.Fatalf("Turn 11 expected 1 observe call, got %+v", obsCalls[beforeTurn11:])
 		}
 		var view11 struct {
 			Text string `json:"text"`
@@ -15107,10 +15199,9 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			t.Fatalf("Turn 11 chained actions must emit compact keyframe, got:\n%s", view11.Text)
 		}
 		beforeTurn12 := len(obsCalls)
-		if _, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`); err != nil {
-			if len(obsCalls) > beforeTurn12 && obsCalls[beforeTurn12].Since != "latest" {
-				t.Fatalf("Turn 12 observe() must resume since:latest after Turn 11 delivered compact keyframe: %+v", obsCalls[beforeTurn12:])
-			}
+		_, err = r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+		assertObsBounded("Turn 12", beforeTurn12, 1, "latest")
+		if err != nil {
 			return err
 		}
 		if len(obsCalls) != beforeTurn12+1 || obsCalls[beforeTurn12].Since != "latest" {
@@ -15122,9 +15213,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		// and mixed pure-observe no_change + action diff turns share the unified 8-delta budget.
 		beforeInv := len(obsCalls)
 		invRes, invErr := r.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`, []string{"55:10"})
-		if len(obsCalls) > beforeInv && obsCalls[beforeInv].HasSince {
-			t.Fatalf("ExecWithInvalidatedWindows must force full read without since, got %+v", obsCalls[beforeInv:])
-		}
+		assertObsBounded("ExecWithInvalidatedWindows", beforeInv, 1, "")
 		if invErr != nil {
 			return invErr
 		}
@@ -15140,6 +15229,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		}
 		mixedPrev := invObs[0].SnapshotID
 		for stepIdx := 1; stepIdx <= 7; stepIdx++ {
+			beforeMixed := len(obsCalls)
 			var mixedRes Result
 			var mixedErr error
 			if stepIdx%2 == 1 {
@@ -15147,8 +15237,12 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			} else {
 				mixedRes, mixedErr = r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
 			}
+			assertObsBounded(fmt.Sprintf("mixed delta step %d", stepIdx), beforeMixed, 1, "latest")
 			if mixedErr != nil {
 				return mixedErr
+			}
+			if len(obsCalls) != beforeMixed+1 {
+				t.Fatalf("mixed delta step %d expected 1 observe call, got %+v", stepIdx, obsCalls[beforeMixed:])
 			}
 			mObs := parseWindowObs(mixedRes.WindowObs)
 			if len(mObs) != 1 || mObs[0].Kind != "delta" || mObs[0].BaselineID != mixedPrev {
@@ -15157,9 +15251,14 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			mixedPrev = mObs[0].SnapshotID
 		}
 		// 8th mixed delta (a pure observe() no_change) must trigger unified keyframe refresh.
+		beforeRefresh := len(obsCalls)
 		mixedRefreshRes, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		assertObsBounded("8th mixed refresh", beforeRefresh, 1, "latest")
 		if err != nil {
 			return err
+		}
+		if len(obsCalls) != beforeRefresh+1 {
+			t.Fatalf("8th mixed refresh expected 1 observe call, got %+v", obsCalls[beforeRefresh:])
 		}
 		mixedRefreshObs := parseWindowObs(mixedRefreshRes.WindowObs)
 		if len(mixedRefreshObs) != 1 || mixedRefreshObs[0].Kind != "full" || mixedRefreshObs[0].BaselineID != "" {
@@ -15172,23 +15271,28 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
 		beforeFull := len(obsCalls)
 		resFull, err := r.Exec(t.Context(), t.Context(), `const v = await ui.window(55, 10).observe(); return await v.full();`)
-		if len(obsCalls) >= beforeFull+2 && obsCalls[len(obsCalls)-1].HasSince {
-			t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
+		fullObs := obsCalls[beforeFull:]
+		if len(fullObs) > 2 {
+			t.Fatalf("v.full() issued %d get_window_state calls before retry (max 2): %+v", len(fullObs), fullObs)
+		}
+		if len(fullObs) >= 1 && fullObs[0].Since != "latest" {
+			t.Fatalf("v.full() initial observe expected since:latest, got %+v", fullObs)
+		}
+		if len(fullObs) >= 2 && fullObs[1].HasSince {
+			t.Fatalf("v.full() must issue full read without since, got %+v", fullObs)
 		}
 		if err != nil {
 			return err
 		}
-		if len(obsCalls) < beforeFull+2 || obsCalls[len(obsCalls)-1].HasSince {
-			t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
+		if len(fullObs) != 2 || fullObs[1].HasSince {
+			t.Fatalf("v.full() must issue 2 reads ending with full read without since, got %+v", fullObs)
 		}
 		if !strings.Contains(string(resFull.Value), "actions=[invoke,expand]") {
 			t.Fatalf("v.full() must keep raw uncompacted attributes: %s", resFull.Value)
 		}
 		beforeNoCompact := len(obsCalls)
 		resNoCompact, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe({ compact: false });`)
-		if len(obsCalls) > beforeNoCompact && obsCalls[beforeNoCompact].HasSince {
-			t.Fatalf("observe({compact:false}) under mask=true must opt out of auto-diff: %+v", obsCalls[beforeNoCompact:])
-		}
+		assertObsBounded("observe({compact:false})", beforeNoCompact, 1, "")
 		if err != nil {
 			return err
 		}
@@ -15200,14 +15304,18 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		}
 
 		// Raw ui.computer.get_window_state() is wire-slimmed under mask=true unless full_output:true is set.
+		beforeRawSlim := len(obsCalls)
 		rawSlimRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10});`)
+		assertObsBounded("raw get_window_state", beforeRawSlim, 1, "")
 		if err != nil {
 			return err
 		}
 		if strings.Contains(string(rawSlimRes.Value), "actions=[invoke,expand]") {
 			t.Fatalf("raw ui.computer.get_window_state should be wire-slimmed under mask=true: %s", rawSlimRes.Value)
 		}
+		beforeRawFull := len(obsCalls)
 		rawFullRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10, full_output: true});`)
+		assertObsBounded("raw get_window_state full_output", beforeRawFull, 1, "")
 		if err != nil {
 			return err
 		}
@@ -15233,24 +15341,31 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		snapSeq = 0
 		lastSnap = ""
 		legacyTurn1, err := rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		assertObsBounded("legacy Turn 1", 0, 1, "")
 		if err != nil {
 			return err
+		}
+		if len(obsCalls) != 1 {
+			t.Fatalf("legacy Turn 1 expected 1 observe call, got %+v", obsCalls)
 		}
 		if !strings.Contains(string(legacyTurn1.Value), "actions=[invoke,expand]") {
 			t.Fatalf("mask=false rollback must retain raw attributes: %s", legacyTurn1.Value)
 		}
+		beforeLegacy2 := len(obsCalls)
 		legacyTurn2, err := rLegacy.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); ui.emit(v); return v.text;`)
+		assertObsBounded("legacy Turn 2", beforeLegacy2, 1, "latest")
 		if err != nil {
 			return err
+		}
+		if len(obsCalls) != beforeLegacy2+1 {
+			t.Fatalf("legacy Turn 2 expected 1 observe call, got %+v", obsCalls[beforeLegacy2:])
 		}
 		if !strings.Contains(string(legacyTurn2.Value), "System_Anchor_Label") || !strings.Contains(string(legacyTurn2.Value), "actions=[invoke,expand]") {
 			t.Fatalf("mask=false rollback must keep legacy full expansion on action: %s", legacyTurn2.Value)
 		}
 		beforeLegacy3 := len(obsCalls)
 		_, err = rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
-		if len(obsCalls) > beforeLegacy3 && obsCalls[beforeLegacy3].HasSince {
-			t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
-		}
+		assertObsBounded("legacy Turn 3", beforeLegacy3, 1, "")
 		if err != nil {
 			return err
 		}
@@ -15273,11 +15388,12 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			"windows",
 			map[string]bool{"mask": maskEnabled},
 			func(_ context.Context, c Call) (json.RawMessage, error) {
-				var args map[string]any
-				_ = json.Unmarshal(c.Arguments, &args)
 				switch c.Method {
 				case "get_window_state":
-					sinceVal, _ := args["since"].(string)
+					sinceVal, decodeErr := decodeStrictOptionalSince(c)
+					if decodeErr != nil {
+						return nil, decodeErr
+					}
 					if snapSeq > 0 {
 						totalObsAfterFirst++
 						if sinceVal == "latest" {
@@ -15345,7 +15461,27 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 				} else {
 					code = `let v = await ui.window(55, 10).observe(); return await v.click("Button", "Apply");`
 				}
+				beforeObs := totalObsAfterFirst
+				beforeSince := sinceHits
+				beforeSnap := snapSeq
 				res, err := r.Exec(t.Context(), t.Context(), code)
+				if turn == 1 {
+					if snapSeq-beforeSnap > 1 || totalObsAfterFirst != 0 || sinceHits != 0 {
+						t.Fatalf("benchmark Turn 1 violated read/since bounds before retry: snapDelta=%d obsAfter=%d since=%d", snapSeq-beforeSnap, totalObsAfterFirst, sinceHits)
+					}
+				} else {
+					obsDelta := totalObsAfterFirst - beforeObs
+					sinceDelta := sinceHits - beforeSince
+					if obsDelta > 1 {
+						t.Fatalf("benchmark Turn %d (mask=%v) issued %d observe calls before retry (max 1)", turn, maskEnabled, obsDelta)
+					}
+					if maskEnabled && obsDelta == 1 && sinceDelta != 1 {
+						t.Fatalf("benchmark Turn %d (mask=true) observe missed since:latest before retry (sinceDelta=%d)", turn, sinceDelta)
+					}
+					if !maskEnabled && turn >= 3 && sinceDelta != 0 {
+						t.Fatalf("benchmark Turn %d (mask=false) unexpectedly sent since:latest before retry (sinceDelta=%d)", turn, sinceDelta)
+					}
+				}
 				if err != nil {
 					return err
 				}
