@@ -2,7 +2,15 @@
 
 Open Live Studio, choose **3D**, select a Room and an Agent, then choose **See the desk**. **Put away** restores the cup for every desk of this Agent in the current workspace. **Visit 1F** keeps the return address. At the cabinet, open the sleeve or the music box. The buttons offer the same actions. The tower overview also has a **Pocket Ensemble** entrance.
 
-Choose **Find me** to center the owner's portrait. The invited lead lasts for one show. On the stage, drag the crank or use the arrow keys, Space to play or pause, 1–3 for solos, M to mute, R to reset and T to test sound. Change the season in the tower's theme menu to try each festival. Escape closes the roster before leaving the album. Without WebGL 2, use the album, local film or the link back to 2D Studio.
+Choose **Find me** to center the owner's portrait. The invited lead lasts for one show. On the stage, drag the crank or use the left and right arrow keys. Press Space to play or pause, 1–3 for solos, M to mute and R to reset. Change the season in the tower's theme menu to try each festival. Escape closes the roster before leaving the album. Without WebGL 2, use the album, local film or the link back to 2D Studio.
+
+Press T or use the button beside the speaker icon. With sound on, its action depends on playback.
+
+- **Test sound** plays a bell when the live stage is idle or paused.
+- **Reload & play** reloads the idle or paused short film and starts or resumes playback. With **Less motion**, the soundtrack plays over a still poster.
+- **Restore sound** retries audio during playback or if the short film fails to play.
+
+While muted, pressing T or choosing **Muted** only shows “Unmute to hear the music.” Choose **Unmute** or press M to turn sound back on.
 
 ## Identity and ordering
 
@@ -13,6 +21,8 @@ Join by the exact figure ID in the avatar key. The picker interleaves note, beat
 | `band_01` |      3 |    55 |         79 |   7 |    1 |    1 |
 | `beat_12` |     35 |    39 |         80 |   7 |    2 |    2 |
 | `note_01` |      1 |     1 |         81 |   7 |    3 |    3 |
+
+In **Roster**, digits match the printed photo numbers `01`–`81`. Full-width digits work too. Typing `2` highlights `02` (Crescent Wave) ahead of `20`–`29`. Press Enter to select the highlighted player. Full figure IDs work as hidden search aliases. For example, `note_02` finds Double Flag (`01`) and `beat_12` finds Sunshine (`80`).
 
 Uploaded images keep their original portrait and cup. A tint or outfit change preserves the figure ID. Desk preferences use the tenant and actor IDs and clear on sign-out.
 
@@ -37,3 +47,5 @@ pnpm --filter @linger/web run build:assets
 ```
 
 With synthetic data, repeat the route at desktop and phone widths. Change a sibling's task during playback, then add a review for the original task. Only the second change should prompt a return. Check the destination and keyboard focus without approving anything. Repeat with a lost permission, a slow inbox, a hidden tab, reduced motion and WebGL disabled.
+
+On a small phone in landscape, choose **Headphone Note** as **Guest lead**. Check that **Enlarge figure** leaves the name and number readable. Enlarge the figure, then choose **Show group portrait**. All three leads and the full **Play with Headphone Note** button should fit and remain tappable.
