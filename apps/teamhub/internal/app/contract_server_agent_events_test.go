@@ -2,11 +2,13 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -2124,6 +2126,32 @@ func TestAgentRoomCursorBoundedMemoryGapExpiryAndOverflow(t *testing.T) {
 		}
 	})
 
+	t.Run("compactRoom clears pendingRetries when TTL expires gap past pendingTarget", func(t *testing.T) {
+		t.Parallel()
+		tracker := newAgentRoomStateTracker()
+		tracker.seedInitial("room_ttl", collaboration.AgentRoomEventBaseline{Watermark: 10, MembershipEpochID: "epoch_1"})
+		st := tracker.rooms["room_ttl"]
+		tracker.markDelivered("room_ttl", st, 12, t0)
+		tracker.setPendingTarget("room_ttl", st, 12)
+		if !tracker.hasPendingRetries() || st.pendingTarget != 12 {
+			t.Fatalf("expected room_ttl in pendingRetries with pendingTarget=12, got pending=%v target=%d",
+				tracker.hasPendingRetries(), st.pendingTarget)
+		}
+		// Before TTL expiry, compactRoom keeps pendingRetries intact.
+		tracker.compactRoom("room_ttl", st, t0.Add(agentEventStreamGapTTL-time.Second))
+		if !tracker.hasPendingRetries() || st.pendingTarget != 12 {
+			t.Fatalf("pendingRetries cleared prematurely before TTL expiry: pending=%v target=%d",
+				tracker.hasPendingRetries(), st.pendingTarget)
+		}
+		// Once TTL expires gap [11, 11], contiguous drains through 12 and
+		// compactRoom must immediately clear pendingTarget and pendingRetries.
+		tracker.compactRoom("room_ttl", st, t0.Add(agentEventStreamGapTTL))
+		if st.contiguous != 12 || st.pendingTarget != 0 || tracker.hasPendingRetries() {
+			t.Fatalf("compactRoom did not synchronize pendingRetries after TTL expiry: contiguous=%d pendingTarget=%d hasPending=%v",
+				st.contiguous, st.pendingTarget, tracker.hasPendingRetries())
+		}
+	})
+
 	t.Run("math.MaxInt64 cursor boundary does not overflow", func(t *testing.T) {
 		t.Parallel()
 		st := newAgentRoomCursor(math.MaxInt64-2, "")
@@ -2418,6 +2446,225 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 		}
 	})
 
+	t.Run("StopStreams during SetWriteDeadline before headers returns 503 never 200", func(t *testing.T) {
+		t.Parallel()
+
+		streamsDone, stopStreams := context.WithCancel(context.Background())
+		defer stopStreams()
+
+		reader := newStubAgentEventStreamReader()
+		reader.allow("tenant_1", "actor_agent_1", "room_1")
+		a := &App{
+			streamsDone:                     streamsDone,
+			broker:                          realtime.NewBroker(16),
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 2 * time.Second,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		var stopOnce sync.Once
+		rw := &hookedDeadlineResponseWriter{
+			propSSEResponseWriter: newPropSSEResponseWriter(),
+			onSetWriteDeadline: func(time.Time) error {
+				stopOnce.Do(stopStreams)
+				return nil
+			},
+		}
+		c, _ := gin.CreateTestContext(rw)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+		c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+		roomID := "room_1"
+		timeoutSec := 1
+		hbSec := 30
+		c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+			RoomId:           &roomID,
+			TimeoutSeconds:   &timeoutSec,
+			HeartbeatSeconds: &hbSec,
+		})
+
+		a.streamAgentEvents(c)
+		if rw.status != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, want 503 when StopStreams fires during SetWriteDeadline", rw.status)
+		}
+		if gotCT := rw.header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+			t.Fatalf("NDJSON header must not be staged on 503: Content-Type=%q", gotCT)
+		}
+		if !strings.Contains(rw.buf.String(), string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable)) {
+			t.Fatalf("expected dependency_unavailable 503 body, got %q", rw.buf.String())
+		}
+	})
+
+	t.Run("streamWorkDeadline expiry during SetWriteDeadline returns 503 never 200", func(t *testing.T) {
+		t.Parallel()
+
+		reader := newStubAgentEventStreamReader()
+		reader.allow("tenant_1", "actor_agent_1", "room_1")
+		a := &App{
+			broker:                          realtime.NewBroker(16),
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
+			agentAuth:                       testAgentEventAuthorizer(),
+		}
+		var once sync.Once
+		rw := &hookedDeadlineResponseWriter{
+			propSSEResponseWriter: newPropSSEResponseWriter(),
+			onSetWriteDeadline: func(deadline time.Time) error {
+				once.Do(func() {
+					// Wait past streamWorkDeadline (streamDeadline - 10ms) while
+					// still before streamDeadline so prepareWriteUntil returns true
+					// and the post-prepareWriteUntil re-check must catch streamCtx expiry.
+					if rem := time.Until(deadline.Add(-5 * time.Millisecond)); rem > 0 {
+						time.Sleep(rem)
+					}
+				})
+				return nil
+			},
+		}
+		c, _ := gin.CreateTestContext(rw)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+		c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+		roomID := "room_1"
+		timeoutSec := 1
+		hbSec := 30
+		c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+			RoomId:           &roomID,
+			TimeoutSeconds:   &timeoutSec,
+			HeartbeatSeconds: &hbSec,
+		})
+
+		a.streamAgentEvents(c)
+		if rw.status != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d, want 503 when streamWorkDeadline expires during SetWriteDeadline", rw.status)
+		}
+		if gotCT := rw.header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+			t.Fatalf("NDJSON header must not be staged on 503: Content-Type=%q", gotCT)
+		}
+	})
+
+	t.Run("client cancel during entry auth exits silently without 503 or auth_error log", func(t *testing.T) {
+		t.Parallel()
+
+		var logs bytes.Buffer
+		entered := make(chan struct{}, 1)
+		reader := newStubAgentEventStreamReader()
+		reader.allow("tenant_1", "actor_agent_1", "room_1")
+		a := &App{
+			logger:                          slog.New(slog.NewJSONHandler(&logs, nil)),
+			broker:                          realtime.NewBroker(16),
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 5 * time.Second,
+			agentAuth: funcAgentAuthorizer(func(ctx context.Context, _, _ string) (agentauth.Authorization, error) {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return agentauth.Authorization{}, ctx.Err()
+			}),
+		}
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=5&heartbeat_seconds=30", nil).WithContext(reqCtx)
+		c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+		roomID := "room_1"
+		timeoutSec := 5
+		hbSec := 30
+		c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+			RoomId:           &roomID,
+			TimeoutSeconds:   &timeoutSec,
+			HeartbeatSeconds: &hbSec,
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.streamAgentEvents(c)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for entry auth")
+		}
+		cancelReq()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("streamAgentEvents did not return after client cancel during auth")
+		}
+
+		if c.Writer.Written() || rec.Body.Len() != 0 {
+			t.Fatalf("expected silent exit on client cancel during auth, got written=%v status=%d body=%q",
+				c.Writer.Written(), rec.Code, rec.Body.String())
+		}
+		if strings.Contains(logs.String(), "cli_facade.auth_error") {
+			t.Fatalf("expected no cli_facade.auth_error log on client cancel, got %s", logs.String())
+		}
+	})
+
+	t.Run("StopStreams during entry auth with connected client still returns 503", func(t *testing.T) {
+		t.Parallel()
+
+		streamsDone, stopStreams := context.WithCancel(context.Background())
+		defer stopStreams()
+
+		entered := make(chan struct{}, 1)
+		reader := newStubAgentEventStreamReader()
+		reader.allow("tenant_1", "actor_agent_1", "room_1")
+		a := &App{
+			streamsDone:                     streamsDone,
+			broker:                          realtime.NewBroker(16),
+			agentEventStreamReader:          reader,
+			agentEventStreamTimeoutOverride: 5 * time.Second,
+			agentAuth: funcAgentAuthorizer(func(ctx context.Context, _, _ string) (agentauth.Authorization, error) {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return agentauth.Authorization{}, ctx.Err()
+			}),
+		}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=5&heartbeat_seconds=30", nil)
+		c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+		roomID := "room_1"
+		timeoutSec := 5
+		hbSec := 30
+		c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+			RoomId:           &roomID,
+			TimeoutSeconds:   &timeoutSec,
+			HeartbeatSeconds: &hbSec,
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.streamAgentEvents(c)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for entry auth")
+		}
+		stopStreams()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("streamAgentEvents did not return after StopStreams during auth")
+		}
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d body=%q, want 503 when StopStreams cancels entry auth with live client", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("context-ignoring slow entry auth skips room baselines once deadline expired", func(t *testing.T) {
 		t.Parallel()
 
@@ -2534,6 +2781,20 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 			})
 		}
 	})
+}
+
+type hookedDeadlineResponseWriter struct {
+	*propSSEResponseWriter
+	onSetWriteDeadline func(time.Time) error
+}
+
+func (w *hookedDeadlineResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	if w.onSetWriteDeadline != nil {
+		if err := w.onSetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	return w.propSSEResponseWriter.SetWriteDeadline(deadline)
 }
 
 type shutdownBlockingAgentEventStreamReader struct {

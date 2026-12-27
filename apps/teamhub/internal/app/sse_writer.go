@@ -199,6 +199,10 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 		w.failed = true
 		return false
 	}
+	if w.c.Request.Context().Err() != nil || (w.streamsDone != nil && w.streamsDone.Err() != nil) {
+		w.failed = true
+		return false
+	}
 	w.activeDeadline = deadline
 	w.hasActiveDeadline = true
 	return true

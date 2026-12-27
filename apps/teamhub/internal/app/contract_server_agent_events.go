@@ -126,6 +126,9 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	streamCtx, cancelStream := context.WithDeadline(baseStreamCtx, streamWorkDeadline)
 	defer cancelStream()
 
+	if reqCtx.Err() != nil {
+		return
+	}
 	auth, ok := a.authorizeCliFacadeActionWithContext(streamCtx, c, "events_stream")
 	if !ok {
 		return
@@ -271,14 +274,27 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 
 	// Single atomic gate BEFORE committing HTTP 200 headers: require streamCtx
 	// (deadline = streamDeadline - writeCutoff) to be live AND the first write
-	// slot to be prepared within streamDeadline. Once passed, 200 headers and
-	// the initial heartbeat line are written unconditionally without a second
-	// cutoff check that could leave an empty HTTP 200.
+	// slot to be prepared within streamDeadline. Re-check cancellation AFTER
+	// prepareWriteUntil (which calls SetWriteDeadline) so a concurrent
+	// StopStreams or streamWorkDeadline expiry during SetWriteDeadline returns
+	// HTTP 503 cleanly instead of committing HTTP 200 headers.
 	if reqCtx.Err() != nil {
 		writer.detach()
 		return
 	}
 	if baseStreamCtx.Err() != nil || streamCtx.Err() != nil || !writer.prepareWriteUntil(streamDeadline) {
+		writer.detach()
+		if reqCtx.Err() != nil {
+			return
+		}
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
+	if reqCtx.Err() != nil {
+		writer.detach()
+		return
+	}
+	if baseStreamCtx.Err() != nil || streamCtx.Err() != nil {
 		writer.detach()
 		if reqCtx.Err() != nil {
 			return
@@ -439,7 +455,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			now := time.Now().UTC()
 			if len(rows) == 0 {
 				if recordTarget {
-					state.recordTargetSeen(throughSeq, now)
+					tracker.recordTargetSeen(roomID, state, throughSeq, now)
 				}
 				tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
 				return true, false
@@ -465,18 +481,18 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 						return false, false
 					}
 				}
-				state.markDelivered(row.RoomSeq, now)
+				tracker.markDelivered(roomID, state, row.RoomSeq, now)
 			}
 			if len(rows) < agentEventStreamMaxRoomBatchSize || !progressed {
 				if recordTarget {
-					state.recordTargetSeen(throughSeq, now)
+					tracker.recordTargetSeen(roomID, state, throughSeq, now)
 				}
 				tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
 				return true, false
 			}
 		}
 		if recordTarget {
-			state.recordTargetSeen(throughSeq, time.Now().UTC())
+			tracker.recordTargetSeen(roomID, state, throughSeq, time.Now().UTC())
 		}
 		tracker.clearPendingTargetIfReached(roomID, state, throughSeq)
 		return true, false
@@ -718,7 +734,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 					roomsToQuery = append(roomsToQuery, roomID)
 					continue
 				}
-				state.compact(now)
+				tracker.compactRoom(roomID, state, now)
 				backfills := coalescePendingBackfillRanges(state, rw)
 				maxTarget := state.highestSeen
 				if len(rw) > 0 && rw[len(rw)-1] > maxTarget {
@@ -969,7 +985,7 @@ func (t *agentRoomStateTracker) applyBaseline(
 		t.rooms[roomID] = state
 		return state
 	}
-	state.compact(now)
+	t.compactRoom(roomID, state, now)
 	if baseline.MembershipFloorSeq > state.contiguous {
 		state.advanceFloor(baseline.MembershipFloorSeq, now)
 	}
@@ -983,16 +999,40 @@ func (t *agentRoomStateTracker) applyBaseline(
 		state.revokedAt = time.Time{}
 	}
 	if baseline.MembershipEpochID != "" {
-		if state.membershipEpochID != "" && state.membershipEpochID != baseline.MembershipEpochID && state.pendingTarget <= state.contiguous {
-			state.pendingTarget = 0
-		}
 		state.membershipEpochID = baseline.MembershipEpochID
 	}
-	if state.pendingTarget <= state.contiguous {
-		state.pendingTarget = 0
-		delete(t.pendingRetries, roomID)
-	}
+	t.syncPendingRetry(roomID, state)
 	return state
+}
+
+func (t *agentRoomStateTracker) syncPendingRetry(roomID string, state *agentRoomCursor) {
+	if state == nil || state.revoked || state.pendingTarget <= state.contiguous {
+		if state != nil {
+			state.pendingTarget = 0
+		}
+		delete(t.pendingRetries, roomID)
+		return
+	}
+	t.pendingRetries[roomID] = struct{}{}
+}
+
+func (t *agentRoomStateTracker) compactRoom(roomID string, state *agentRoomCursor, now time.Time) {
+	if state == nil {
+		delete(t.pendingRetries, roomID)
+		return
+	}
+	state.compact(now)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) markDelivered(roomID string, state *agentRoomCursor, seq int64, now time.Time) {
+	state.markDelivered(seq, now)
+	t.syncPendingRetry(roomID, state)
+}
+
+func (t *agentRoomStateTracker) recordTargetSeen(roomID string, state *agentRoomCursor, targetSeq int64, now time.Time) {
+	state.recordTargetSeen(targetSeq, now)
+	t.syncPendingRetry(roomID, state)
 }
 
 func (t *agentRoomStateTracker) markRevoked(roomID string, now time.Time) {
@@ -1028,16 +1068,14 @@ func (t *agentRoomStateTracker) markRevoked(roomID string, now time.Time) {
 
 func (t *agentRoomStateTracker) setPendingTarget(roomID string, state *agentRoomCursor, targetSeq int64) {
 	state.recordPendingTarget(targetSeq)
-	if !state.revoked && state.pendingTarget > state.contiguous {
-		t.pendingRetries[roomID] = struct{}{}
-	}
+	t.syncPendingRetry(roomID, state)
 }
 
 func (t *agentRoomStateTracker) clearPendingTargetIfReached(roomID string, state *agentRoomCursor, reachedSeq int64) {
 	if state.pendingTarget <= reachedSeq {
 		state.pendingTarget = 0
-		delete(t.pendingRetries, roomID)
 	}
+	t.syncPendingRetry(roomID, state)
 }
 
 func (t *agentRoomStateTracker) hasPendingRetries() bool {
@@ -1205,6 +1243,10 @@ func (c *agentRoomCursor) compact(now time.Time) {
 
 	for !now.IsZero() && len(c.gapWindows) > 0 && now.Sub(c.gapWindows[0].observedAt) >= agentEventStreamGapTTL {
 		c.advanceContiguousTo(c.gapWindows[0].hi)
+	}
+
+	if c.pendingTarget <= c.contiguous {
+		c.pendingTarget = 0
 	}
 }
 

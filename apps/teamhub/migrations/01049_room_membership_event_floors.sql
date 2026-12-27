@@ -92,7 +92,11 @@ CREATE TRIGGER room_members_record_event_floors
     EXECUTE FUNCTION public.record_room_membership_event_floors();
 
 -- One-time backfill for memberships that already existed prior to this
--- migration (direct Rooms and their live non-/btw child Threads).
+-- migration (direct Rooms and their live non-/btw child Threads). Uses the
+-- unambiguous, conservative upgrade watermark coalesce(max(room_seq), 0) rather
+-- than occurred_at < joined_at so pre-upgrade clock-inverted absent events can
+-- never sit above the floor; all post-upgrade events and membership epochs are
+-- tracked by the lock-serialized trigger above.
 INSERT INTO public.room_membership_event_floors (
     membership_epoch_id,
     room_id,
@@ -100,23 +104,11 @@ INSERT INTO public.room_membership_event_floors (
 )
 SELECT membership.membership_epoch_id,
        membership.room_id,
-       greatest(coalesce(
-         (
-           SELECT max(me.room_seq) - 1
-             FROM public.room_events me
-            WHERE me.room_id = membership.room_id
-              AND me.tenant_id = membership.tenant_id
-              AND me.event_type = 'room.member.added'
-              AND me.resource_id = membership.actor_id
-         ),
-         (
-           SELECT max(te.room_seq)
-             FROM public.room_events te
-            WHERE te.room_id = membership.room_id
-              AND te.tenant_id = membership.tenant_id
-              AND te.occurred_at < membership.joined_at
-         ),
-         0
+       coalesce((
+         SELECT max(e.room_seq)
+           FROM public.room_events e
+          WHERE e.room_id = membership.room_id
+            AND e.tenant_id = membership.tenant_id
        ), 0)::bigint
   FROM public.room_members membership
   JOIN public.rooms r
@@ -133,11 +125,10 @@ INSERT INTO public.room_membership_event_floors (
 SELECT membership.membership_epoch_id,
        child.id,
        coalesce((
-         SELECT max(te.room_seq)
-           FROM public.room_events te
-          WHERE te.room_id = child.id
-            AND te.tenant_id = child.tenant_id
-            AND te.occurred_at < membership.joined_at
+         SELECT max(e.room_seq)
+           FROM public.room_events e
+          WHERE e.room_id = child.id
+            AND e.tenant_id = child.tenant_id
        ), 0)::bigint
   FROM public.room_members membership
   JOIN public.rooms child

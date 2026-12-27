@@ -36,6 +36,17 @@ func TestRoomMembershipEventFloorsMigrationUpAndDown(t *testing.T) {
 			t.Errorf("up migration missing %q", needle)
 		}
 	}
+	var nonCommentSQL strings.Builder
+	for _, line := range strings.Split(upPart, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		nonCommentSQL.WriteString(line)
+		nonCommentSQL.WriteByte('\n')
+	}
+	if strings.Contains(nonCommentSQL.String(), "occurred_at") || strings.Contains(nonCommentSQL.String(), "joined_at") {
+		t.Error("up migration SQL must not compare wall-clock occurred_at or joined_at")
+	}
 
 	for _, needle := range []string{
 		"DROP TRIGGER IF EXISTS room_members_record_event_floors ON public.room_members",
