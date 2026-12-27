@@ -459,26 +459,48 @@ func isAlreadyNonWritable(apiPath string, isDir bool) bool {
 	if err != nil {
 		return false
 	}
-	access := uint32(windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.DELETE)
 	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	probes := []uint32{
+		windows.FILE_WRITE_DATA,
+		windows.FILE_APPEND_DATA,
+		windows.FILE_WRITE_EA,
+		windows.FILE_WRITE_ATTRIBUTES,
+		windows.DELETE,
+		windows.WRITE_DAC,
+		windows.WRITE_OWNER,
+	}
 	if isDir {
-		access = fileAddFile | fileAddSubdirectory | windows.DELETE
 		flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+		probes = []uint32{
+			fileAddFile,
+			fileAddSubdirectory,
+			fileDeleteChild,
+			windows.FILE_WRITE_EA,
+			windows.FILE_WRITE_ATTRIBUTES,
+			windows.DELETE,
+			windows.WRITE_DAC,
+			windows.WRITE_OWNER,
+		}
 	}
-	handle, err := windows.CreateFile(
-		name,
-		access,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		flags,
-		0,
-	)
-	if err == nil {
-		_ = windows.CloseHandle(handle)
-		return false
+	for _, access := range probes {
+		handle, err := windows.CreateFile(
+			name,
+			access,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			flags,
+			0,
+		)
+		if err == nil {
+			_ = windows.CloseHandle(handle)
+			return false
+		}
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+			return false
+		}
 	}
-	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD)
+	return true
 }
 
 // WrapCommand returns ErrSandboxUnavailable on Windows because confinement is

@@ -269,3 +269,75 @@ func TestWindowsSandboxConcurrentSealsAreRefCountedAndCleanupIsIdempotent(t *tes
 		t.Fatalf("expected shared executable to be writable after final seal cleanup: %v", err)
 	}
 }
+
+func TestIsAlreadyNonWritableProbesEachRightFailClosed(t *testing.T) {
+	sid, err := privatefs.CurrentSID()
+	if err != nil {
+		t.Fatalf("CurrentSID: %v", err)
+	}
+	sidStr := sid.String()
+	root := t.TempDir()
+
+	// File granting FILE_WRITE_DATA without DELETE must NOT be treated as non-writable.
+	partialFile := filepath.Join(root, "write-no-delete.bin")
+	if err := os.WriteFile(partialFile, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = setWindowsFullControlFallback(win32SealPath(partialFile), sidStr, false)
+	})
+	partialFileMask := windowsReadExecuteMask | windows.FILE_WRITE_DATA
+	partialFileSDDL := "O:" + sidStr + "D:P(D;;0x00010000;;;" + sidStr + ")(A;;0x" +
+		formatHexMask(partialFileMask) + ";;;" + sidStr + ")(A;;FA;;;SY)"
+	if err := applyWindowsSDDL(win32SealPath(partialFile), partialFileSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("apply partial file ACL: %v", err)
+	}
+	if isAlreadyNonWritable(win32SealPath(partialFile), false) {
+		t.Fatalf("expected file with FILE_WRITE_DATA (without DELETE) to report writable (false)")
+	}
+
+	// Directory granting fileAddFile without DELETE must NOT be treated as non-writable.
+	partialDir := filepath.Join(root, "add-no-delete")
+	if err := os.MkdirAll(partialDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = setWindowsFullControlFallback(win32SealPath(partialDir), sidStr, true)
+	})
+	partialDirMask := windowsReadExecuteMask | fileAddFile
+	partialDirSDDL := "O:" + sidStr + "D:P(D;OICI;0x00010000;;;" + sidStr + ")(A;OICI;0x" +
+		formatHexMask(partialDirMask) + ";;;" + sidStr + ")(A;OICI;FA;;;SY)"
+	if err := applyWindowsSDDL(win32SealPath(partialDir), partialDirSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("apply partial dir ACL: %v", err)
+	}
+	if isAlreadyNonWritable(win32SealPath(partialDir), true) {
+		t.Fatalf("expected dir with FILE_ADD_FILE (without DELETE) to report writable (false)")
+	}
+
+	// Non-existent path returns ERROR_FILE_NOT_FOUND (not access denied) -> must fail closed (false).
+	if isAlreadyNonWritable(win32SealPath(filepath.Join(root, "missing.bin")), false) {
+		t.Fatal("expected missing path to return false (fail-closed)")
+	}
+
+	// TrustedInstaller-owned system binary (e.g., System32\cmd.exe) denies all write/delete/ACL bits.
+	systemRoot := os.Getenv("SystemRoot")
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	cmdExe := filepath.Join(systemRoot, "System32", "cmd.exe")
+	if _, statErr := os.Stat(cmdExe); statErr == nil {
+		if !isAlreadyNonWritable(win32SealPath(cmdExe), false) {
+			t.Fatalf("expected TrustedInstaller-owned %q to report already non-writable (true)", cmdExe)
+		}
+	}
+}
+
+func formatHexMask(mask uint32) string {
+	const hexDigits = "0123456789abcdef"
+	var out [8]byte
+	for i := 7; i >= 0; i-- {
+		out[i] = hexDigits[mask&0xf]
+		mask >>= 4
+	}
+	return string(out[:])
+}
