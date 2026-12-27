@@ -77,9 +77,11 @@ object LockScreenVoicePolicy {
  *
  * `SideEffect` alone runs immediately after Compose recomposition — BEFORE Android draws
  * and commits the new redacted buffer to SurfaceFlinger. This gate keeps
- * [isSafeFrameCommitted] `false` until a registered post-draw / frame-commit callback fires
- * with a matching [activeToken] AND confirmed live safety, and fails closed on invalidation
- * (`onStop`, screen-off, route exit, lock) or registration failure.
+ * [isSafeFrameCommitted] `false` until a real draw / frame-commit callback fires with a
+ * matching [activeToken], matching [committedSessionId], live view attachment, observed draw
+ * pass (`drawObserved == true`), and confirmed live safety, and fails closed on invalidation
+ * (`onStop`, screen-off, view detach, route exit, redaction/session change, lock) or
+ * registration failure.
  */
 internal class SafeLockFrameCommitGate {
     var activeToken: Long = 0L
@@ -91,88 +93,153 @@ internal class SafeLockFrameCommitGate {
     var pendingRedacted: Boolean = false
         private set
 
+    var pendingSessionId: String? = null
+        private set
+
     var isSafeFrameCommitted: Boolean = false
         private set
 
     var committedRedacted: Boolean = false
         private set
 
+    var committedSessionId: String? = null
+        private set
+
+    fun isCommittedFor(
+        requiresRedacted: Boolean,
+        activeSessionId: String? = null,
+    ): Boolean = isSafeFrameCommitted &&
+        committedSessionId == activeSessionId &&
+        (!requiresRedacted || committedRedacted)
+
     fun invalidate(): Boolean {
         val changed = isSafeFrameCommitted || pendingToken != null
         activeToken += 1L
         pendingToken = null
         pendingRedacted = false
+        pendingSessionId = null
         isSafeFrameCommitted = false
         committedRedacted = false
+        committedSessionId = null
         return changed
     }
 
     /**
+     * Invalidates any pending or committed frame whenever the voice call session or
+     * redaction requirement changes (or view detaches).
+     */
+    fun invalidateIfContextChanged(
+        requiresRedacted: Boolean,
+        activeSessionId: String? = null,
+    ): Boolean {
+        val committedMismatch = isSafeFrameCommitted &&
+            (committedSessionId != activeSessionId || committedRedacted != requiresRedacted)
+        val pendingMismatch = pendingToken != null &&
+            (pendingSessionId != activeSessionId || pendingRedacted != requiresRedacted)
+        return if (committedMismatch || pendingMismatch) invalidate() else false
+    }
+
+    /**
      * Schedules a single-shot frame commit callback unless a safe frame satisfying
-     * [requiresRedacted] is already committed or pending. Returns `true` if a safe
-     * frame is already committed or a new commit callback was registered; returns
+     * [requiresRedacted] and [activeSessionId] is already committed or pending. Returns `true`
+     * if a safe frame is already committed or a new commit callback was registered; returns
      * `false` (fail-closed) when callback registration fails or throws.
      */
     fun requestSafeFrameCommit(
         requiresRedacted: Boolean,
+        activeSessionId: String? = null,
         registerCommitCallback: (token: Long) -> Boolean,
     ): Boolean {
-        if (isSafeFrameCommitted && (!requiresRedacted || committedRedacted)) {
+        if (isSafeFrameCommitted &&
+            committedSessionId == activeSessionId &&
+            committedRedacted == requiresRedacted
+        ) {
             return true
         }
-        if (pendingToken != null && (!requiresRedacted || pendingRedacted)) {
+        if (pendingToken != null &&
+            pendingSessionId == activeSessionId &&
+            pendingRedacted == requiresRedacted
+        ) {
             return false
         }
         val token = ++activeToken
         pendingToken = token
         pendingRedacted = requiresRedacted
+        pendingSessionId = activeSessionId
         isSafeFrameCommitted = false
         committedRedacted = false
+        committedSessionId = null
         val registered = runCatching { registerCommitCallback(token) }.getOrDefault(false)
         if (!registered && pendingToken == token) {
             pendingToken = null
             pendingRedacted = false
+            pendingSessionId = null
             isSafeFrameCommitted = false
             committedRedacted = false
+            committedSessionId = null
         }
         return registered
     }
 
     /**
      * Completes a previously registered frame-commit callback. Returns `true` ONLY when
-     * [token] still matches [activeToken] & [pendingToken], [stillAllowed] is `true`, and
-     * (if [currentlyKeyguardLocked] is `true`) the committed frame was actually redacted.
+     * [token] still matches [activeToken] & [pendingToken], [viewAttached] and [drawObserved]
+     * are `true`, [activeSessionId] still matches the scheduled session, [stillAllowed] is
+     * `true`, and (if [currentlyKeyguardLocked] is `true`) the committed frame was redacted.
      */
     fun completeCommit(
         token: Long,
         stillAllowed: Boolean,
         currentlyKeyguardLocked: Boolean,
+        activeSessionId: String? = null,
+        viewAttached: Boolean = true,
+        drawObserved: Boolean = true,
     ): Boolean {
         if (token <= 0L || token != activeToken || pendingToken != token) {
             return false
         }
         val wasRedacted = pendingRedacted
+        val expectedSession = pendingSessionId
         pendingToken = null
         pendingRedacted = false
-        if (!stillAllowed || (currentlyKeyguardLocked && !wasRedacted)) {
+        pendingSessionId = null
+        if (!viewAttached || !drawObserved || !stillAllowed ||
+            activeSessionId != expectedSession ||
+            (currentlyKeyguardLocked && !wasRedacted)
+        ) {
             isSafeFrameCommitted = false
             committedRedacted = false
+            committedSessionId = null
             return false
         }
         isSafeFrameCommitted = true
         committedRedacted = wasRedacted
+        committedSessionId = expectedSession
         return true
     }
 }
 
+/** Unique identity of one launched `BiometricPrompt` attempt. */
+internal data class BiometricPromptLaunch(
+    val attemptId: Long,
+    val generation: Long,
+)
+
 /**
- * Tracks one in-flight AndroidX `BiometricPrompt` round trip so API 26–28's separate
- * `ConfirmDeviceCredential` Activity handoff (which triggers a single legitimate
- * `MainActivity.onStop()` before returning `onActivityResult`) does not falsely invalidate
- * `launchedGeneration`, while ANY second stop, API 29+ stop, cancel, or unresolved resume
- * immediately invalidates the prompt generation.
+ * Tracks one in-flight AndroidX `BiometricPrompt` round trip keyed by a unique monotonic
+ * `attemptId` so:
+ * 1. API 26–28's separate `ConfirmDeviceCredential` Activity handoff (one legitimate
+ *    `MainActivity.onStop()` before `onActivityResult`) preserves `launchedGeneration`;
+ * 2. Any second stop, API 29+ stop, cancel, or unresolved resume invalidates the attempt;
+ * 3. Delayed callbacks from an invalidated earlier attempt A (`attemptId != activeAttemptId`)
+ *    are strict no-ops and NEVER consume or clobber a newer retry attempt B!
  */
 internal class BiometricPromptRoundTripTracker {
+    private var nextAttemptId: Long = 0L
+
+    var activeAttemptId: Long = 0L
+        private set
+
     var promptInFlight: Boolean = false
         private set
 
@@ -184,17 +251,23 @@ internal class BiometricPromptRoundTripTracker {
 
     private var allowOneCredentialStop: Boolean = false
 
-    fun onPromptLaunched(generation: Long, sdkInt: Int) {
+    fun onPromptLaunched(generation: Long, sdkInt: Int): BiometricPromptLaunch {
+        val attemptId = ++nextAttemptId
+        activeAttemptId = attemptId
         promptInFlight = true
         launchedGeneration = generation
         allowOneCredentialStop = sdkInt < ANDROID_Q_API_LEVEL
         credentialStopConsumed = false
+        return BiometricPromptLaunch(attemptId = attemptId, generation = generation)
     }
+
+    fun isAttemptActive(attemptId: Long): Boolean =
+        promptInFlight && attemptId > 0L && attemptId == activeAttemptId
 
     /**
      * Called from `MainActivity.onStop()`. Returns `true` when the caller MUST bump
-     * `lockGeneration` (normal backgrounding, API 29+, second stop, or config change),
-     * or `false` ONLY when absorbing the single legitimate API 26–28 credential Activity stop.
+     * `biometricPromptGeneration` (normal backgrounding, API 29+, second stop, or config
+     * change), or `false` ONLY when absorbing the single legitimate API 26–28 credential stop.
      */
     fun onActivityStop(isChangingConfigurations: Boolean): Boolean {
         if (promptInFlight && allowOneCredentialStop && !credentialStopConsumed && !isChangingConfigurations) {
@@ -206,12 +279,15 @@ internal class BiometricPromptRoundTripTracker {
     }
 
     /**
-     * Called when `BiometricPrompt` delivers a terminal result (`onAuthenticationSucceeded`
-     * or `onAuthenticationError`). Returns the original [launchedGeneration] ONLY when
-     * [succeeded] is `true` and the prompt was still validly in flight; otherwise returns `null`.
+     * Called when a `BiometricPrompt` instance bound to [attemptId] delivers a terminal result.
+     * Callbacks from superseded attempts (`attemptId != activeAttemptId`) return `null` as a
+     * strict no-op without mutating any newer active attempt.
      */
-    fun onPromptFinished(succeeded: Boolean): Long? {
-        val validGen = if (promptInFlight && succeeded) launchedGeneration else null
+    fun onPromptFinished(attemptId: Long, succeeded: Boolean): Long? {
+        if (!isAttemptActive(attemptId)) {
+            return null
+        }
+        val validGen = if (succeeded) launchedGeneration else null
         reset()
         return validGen
     }
@@ -219,13 +295,12 @@ internal class BiometricPromptRoundTripTracker {
     fun isAwaitingCredentialReturn(): Boolean = promptInFlight && credentialStopConsumed
 
     /**
-     * Expires an API 26–28 credential handoff that returned to `MainActivity.onResume()`
-     * without delivering `onAuthenticationSucceeded` (e.g. user left credential screen via
-     * recents/launcher and returned without unlocking). Returns `true` if caller MUST bump
-     * `lockGeneration`.
+     * Expires an API 26–28 credential handoff for [attemptId] that returned to `onResume()`
+     * without delivering `onAuthenticationSucceeded`. Returns `true` if caller MUST bump
+     * `biometricPromptGeneration`.
      */
-    fun expireUnresolvedCredentialReturn(): Boolean {
-        if (!promptInFlight || !credentialStopConsumed) {
+    fun expireUnresolvedCredentialReturn(attemptId: Long = activeAttemptId): Boolean {
+        if (!isAttemptActive(attemptId) || !credentialStopConsumed) {
             return false
         }
         reset()
@@ -233,6 +308,7 @@ internal class BiometricPromptRoundTripTracker {
     }
 
     fun reset() {
+        activeAttemptId = 0L
         promptInFlight = false
         launchedGeneration = 0L
         allowOneCredentialStop = false
@@ -284,6 +360,9 @@ internal class NativeBiometricLockSyncTracker {
     @Volatile
     private var confirmedLockedSeq: Long = 0L
 
+    @Volatile
+    private var pendingUnlockSeq: Long = 0L
+
     val isDesiredLocked: Boolean
         get() = desiredLocked
 
@@ -293,6 +372,7 @@ internal class NativeBiometricLockSyncTracker {
     fun beginSync(locked: Boolean): Long {
         desiredLocked = locked
         latestSeq += 1L
+        pendingUnlockSeq = 0L
         if (!locked) {
             confirmedLockedSeq = 0L
         }
@@ -300,24 +380,44 @@ internal class NativeBiometricLockSyncTracker {
     }
 
     /**
-     * Atomically marks native lock state unlocked ONLY if no lock transition (e.g. `onStop`)
-     * occurred since [expectedSeq] was captured before unlock IO began. Returns `true` on
-     * uninterrupted commit, or `false` (preserving `desiredLocked = true` unchanged) if
-     * interrupted by a newer lock sync.
+     * Atomically reserves an exclusive sequence number under the serialized native-lock IO
+     * mutex right before calling `lifecycle.setBiometricLocked(false)`.
+     *
+     * Advancing [latestSeq] immediately retires any older pending `beginSync(true)` (seq N)
+     * queued behind `snapshotLock`, while keeping [desiredLocked] intact until Main commits.
+     * Any subsequent `onStop()` calling `beginSync(true)` advances [latestSeq] past the
+     * reservation and clears [pendingUnlockSeq], allowing the newer lock to run and forcing
+     * [commitUnlockedIfReserved] on Main to reject UI unlock (preventing native/UI split-brain).
      */
     @Synchronized
-    fun markUnlockedIfUninterrupted(expectedSeq: Long): Boolean {
-        if (latestSeq != expectedSeq) {
+    fun reserveUnlock(): Long {
+        latestSeq += 1L
+        pendingUnlockSeq = latestSeq
+        confirmedLockedSeq = 0L
+        return latestSeq
+    }
+
+    @Synchronized
+    fun commitUnlockedIfReserved(reservedUnlockSeq: Long): Boolean {
+        if (reservedUnlockSeq <= 0L || latestSeq != reservedUnlockSeq || pendingUnlockSeq != reservedUnlockSeq) {
             return false
         }
         desiredLocked = false
-        latestSeq += 1L
+        pendingUnlockSeq = 0L
         confirmedLockedSeq = 0L
         return true
     }
 
+    @Synchronized
+    fun cancelUnlockReservation(reservedUnlockSeq: Long) {
+        if (reservedUnlockSeq > 0L && pendingUnlockSeq == reservedUnlockSeq) {
+            pendingUnlockSeq = 0L
+        }
+    }
+
+    @Synchronized
     fun shouldDispatch(seq: Long, locked: Boolean, currentUiLocked: Boolean): Boolean =
-        seq == latestSeq && desiredLocked == locked && currentUiLocked == locked
+        seq == latestSeq && desiredLocked == locked && pendingUnlockSeq == 0L && currentUiLocked == locked
 
     @Synchronized
     fun markDispatched(seq: Long, locked: Boolean, ok: Boolean) {
@@ -326,8 +426,9 @@ internal class NativeBiometricLockSyncTracker {
         }
     }
 
+    @Synchronized
     fun needsBackgroundLockReconcile(): Boolean =
-        !desiredLocked || latestSeq == 0L || confirmedLockedSeq < latestSeq
+        !desiredLocked || pendingUnlockSeq != 0L || latestSeq == 0L || confirmedLockedSeq < latestSeq
 }
 
 /**

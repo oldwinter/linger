@@ -33,11 +33,11 @@ object BiometricLock {
         subtitle: String,
         onError: ((String) -> Unit)? = null,
         onResult: (Boolean) -> Unit,
-    ) {
+    ): BiometricPrompt? {
         if (!isAvailable(activity)) {
             onError?.invoke(activity.getString(R.string.settings_lock_unavailable_error))
             onResult(false)
-            return
+            return null
         }
         val prompt = BiometricPrompt(
             activity,
@@ -70,7 +70,7 @@ object BiometricLock {
                 }
             },
         )
-        runCatching {
+        return runCatching {
             prompt.authenticate(
                 BiometricPrompt.PromptInfo.Builder()
                     .setTitle(title)
@@ -78,11 +78,13 @@ object BiometricLock {
                     .setAllowedAuthenticators(AUTHENTICATORS)
                     .build(),
             )
-        }.onFailure { err ->
+            prompt
+        }.getOrElse { err ->
             val msg = err.message?.trim()?.takeIf { it.isNotEmpty() }
                 ?: activity.getString(R.string.settings_lock_unavailable_error)
             onError?.invoke(msg)
             onResult(false)
+            null
         }
     }
 }

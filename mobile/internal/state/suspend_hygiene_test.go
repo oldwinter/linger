@@ -562,3 +562,119 @@ func TestAppStoreTryLANUpgradeSuspendBetweenClientCommitAndRoutePublishEmitsZero
 		t.Fatalf("expected 0 stale UI notifies after SetSuspended(true), before=%d after=%d", notifiesAfterSuspend.Load(), gotNotifies)
 	}
 }
+
+func TestR4SnapshotConsistency(t *testing.T) {
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failPrimary.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_diag_cons","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer lanSrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_diag_cons","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer fallbackSrv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_diag_cons",
+		Name:           "Studio",
+		PrimaryURL:     lanSrv.URL,
+		TailscaleURL:   fallbackSrv.URL,
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	const myGen = uint64(1)
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        lanSrv.URL,
+		FallbackURL:    fallbackSrv.URL,
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteAuto,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		OnRouteChanged: func(via, ep string) { store.handleRouteChanged(myGen, via, ep) },
+		OnRouteEvent:   func(ev relaytransport.RouteEvent) { store.handleRouteEvent(myGen, ev) },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("initial failover ProbeAndSelectEndpoint: %v", err)
+	}
+	store.mu.Lock()
+	store.connGen = myGen
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	// Bring LAN online and inject SetSuspended(true) right between client LAN commit and publish.
+	failPrimary.Store(false)
+	store.testBeforeLANRoutePublish = func() {
+		store.SetSuspended(true)
+	}
+	if upgraded := store.TryLANUpgrade(context.Background()); upgraded {
+		t.Fatal("expected TryLANUpgrade == false when suspended before publish")
+	}
+
+	// While suspended after rejected publish: public route tier AND RouteDiagnostics MUST agree on tailscale!
+	snapSuspended := store.Snapshot()
+	if !snapSuspended.Suspended {
+		t.Fatal("expected snapSuspended.Suspended == true")
+	}
+	if snapSuspended.ActiveRouteTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected public routeTier=tailscale, got %q", snapSuspended.ActiveRouteTier)
+	}
+	if snapSuspended.RouteDiagnostics.ActiveTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected committed diagTier=tailscale (no LAN leak), got %q", snapSuspended.RouteDiagnostics.ActiveTier)
+	}
+	if snapSuspended.RouteDiagnostics.UpgradeCount != 0 {
+		t.Fatalf("expected committed UpgradeCount=0, got %d", snapSuspended.RouteDiagnostics.UpgradeCount)
+	}
+	if snapSuspended.RouteDiagnostics.LastTransition != nil && snapSuspended.RouteDiagnostics.LastTransition.Reason == "try_lan_upgrade" {
+		t.Fatalf("committed diagnostics leaked rejected try_lan_upgrade transition: %+v", snapSuspended.RouteDiagnostics.LastTransition)
+	}
+
+	// On resume, AppStore reconciles the already-LAN client cleanly so public tier and diagnostics match!
+	store.testBeforeLANRoutePublish = nil
+	store.SetSuspended(false)
+	snapResumed := store.Snapshot()
+	if snapResumed.Suspended {
+		t.Fatal("expected snapResumed.Suspended == false")
+	}
+	if snapResumed.ActiveRouteTier != relaytransport.RouteLAN {
+		t.Fatalf("expected reconciled ActiveRouteTier=lan on resume, got %q", snapResumed.ActiveRouteTier)
+	}
+	if snapResumed.RouteDiagnostics.ActiveTier != relaytransport.RouteLAN {
+		t.Fatalf("expected reconciled RouteDiagnostics.ActiveTier=lan on resume, got %q", snapResumed.RouteDiagnostics.ActiveTier)
+	}
+	if snapResumed.RouteDiagnostics.UpgradeCount < 1 {
+		t.Fatalf("expected reconciled UpgradeCount >= 1 on resume, got %d", snapResumed.RouteDiagnostics.UpgradeCount)
+	}
+}

@@ -914,7 +914,19 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 		return false
 	}
 	if client.ActiveRouteTier() == relaytransport.RouteLAN {
-		return false
+		s.mu.RLock()
+		committedTier := s.activeRouteTier
+		s.mu.RUnlock()
+		if committedTier == relaytransport.RouteLAN {
+			return false
+		}
+		diag := client.RouteDiagnostics()
+		canReconcile := func() bool {
+			return ctx.Err() == nil &&
+				!s.suspendedAtomic.Load() &&
+				s.resumeEpochAtomic.Load() == targetEpoch
+		}
+		return s.publishUpgradedRoute(connGen, targetEpoch, client, diag, diag.LastTransition, ctx, ctx, canReconcile)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
@@ -1366,7 +1378,8 @@ func snapshotClientRouteDiagnostics(clientRef *api.Client) *relaytransport.Route
 
 func (s *AppStore) snapshotRouteAndCompanionLocked(liveDiag *relaytransport.RouteDiagnostics) (relaytransport.RouteDiagnostics, *companion.ReadOnlySummary, int) {
 	routeDiagCopy := cloneRouteDiagnostics(s.routeDiag)
-	if liveDiag != nil && liveDiag.ActiveTier != "" {
+	if !s.suspended && liveDiag != nil && liveDiag.ActiveTier != "" &&
+		(s.activeRouteTier == "" || liveDiag.ActiveTier == s.activeRouteTier) {
 		routeDiagCopy = cloneRouteDiagnostics(*liveDiag)
 	}
 	var cloudStatusCopy *companion.ReadOnlySummary

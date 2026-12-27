@@ -1258,7 +1258,18 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	if !suspended && resumeCtx != nil {
 		s.mu.RLock()
 		stillActive := !s.suspended && s.suspendSeq == seq && s.resumeEpoch == epoch && s.client == client && resumeCtx.Err() == nil
+		needsReconcileLAN := stillActive &&
+			!s.biometricLocked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
+			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN &&
+			client.ActiveRouteTier() == relaytransport.RouteLAN
+		connGen := s.connGen
 		s.mu.RUnlock()
+		if needsReconcileLAN {
+			diag := client.RouteDiagnostics()
+			s.publishUpgradedRoute(connGen, epoch, client, diag, diag.LastTransition, resumeCtx, resumeCtx, func() bool {
+				return resumeCtx.Err() == nil && !s.suspendedAtomic.Load() && s.resumeEpochAtomic.Load() == epoch
+			})
+		}
 		if stillActive {
 			s.onRoomOrgOnlineRecovered()
 			go func() {

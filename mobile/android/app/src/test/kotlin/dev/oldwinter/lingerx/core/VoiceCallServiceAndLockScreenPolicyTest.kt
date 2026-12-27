@@ -1978,10 +1978,14 @@ class VoiceCallServiceAndLockScreenPolicyTest {
                         ioDispatcher = io,
                         mainDispatcher = main,
                         hostGeneration = { lockGen.get() },
+                        biometricPromptGeneration = { lockGen.get() },
                         isAppInBackground = { appInBackground.get() },
-                        currentNativeLockSyncSeq = { tracker.currentSeq() },
-                        commitNativeUnlockedIfUninterrupted = { expectedSeq ->
-                            tracker.markUnlockedIfUninterrupted(expectedSeq)
+                        reserveNativeUnlockSeq = { tracker.reserveUnlock() },
+                        commitNativeUnlockedIfReserved = { reservedSeq ->
+                            tracker.commitUnlockedIfReserved(reservedSeq)
+                        },
+                        cancelNativeUnlockReservation = { reservedSeq ->
+                            tracker.cancelUnlockReservation(reservedSeq)
                         },
                     )
 
@@ -2023,29 +2027,29 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         val tracker = BiometricPromptRoundTripTracker()
 
         // 1. API 28: single ConfirmDeviceCredential Activity onStop() preserves launched generation G1
-        tracker.onPromptLaunched(generation = 1L, sdkInt = 28)
+        val l1 = tracker.onPromptLaunched(generation = 1L, sdkInt = 28)
         assertFalse("First API 28 credential stop must not bump generation", tracker.onActivityStop(isChangingConfigurations = false))
         assertTrue(tracker.isAwaitingCredentialReturn())
-        assertEquals(1L, tracker.onPromptFinished(succeeded = true))
+        assertEquals(1L, tracker.onPromptFinished(attemptId = l1.attemptId, succeeded = true))
         assertFalse(tracker.promptInFlight)
 
         // 2. API 28: second onStop() (e.g. Home bounce) MUST bump generation and invalidate prompt
-        tracker.onPromptLaunched(generation = 5L, sdkInt = 28)
+        val l2 = tracker.onPromptLaunched(generation = 5L, sdkInt = 28)
         assertFalse(tracker.onActivityStop(isChangingConfigurations = false))
         assertTrue("Second onStop must bump generation", tracker.onActivityStop(isChangingConfigurations = false))
-        assertNull("Stale callback after second onStop must be rejected", tracker.onPromptFinished(succeeded = true))
+        assertNull("Stale callback after second onStop must be rejected", tracker.onPromptFinished(attemptId = l2.attemptId, succeeded = true))
 
         // 3. API 28: user leaves credential screen and returns to onResume() with NO success callback -> expires & bumps
-        tracker.onPromptLaunched(generation = 9L, sdkInt = 28)
+        val l3 = tracker.onPromptLaunched(generation = 9L, sdkInt = 28)
         assertFalse(tracker.onActivityStop(isChangingConfigurations = false))
         assertTrue(tracker.isAwaitingCredentialReturn())
-        assertTrue("Unresolved return must expire and bump generation", tracker.expireUnresolvedCredentialReturn())
-        assertNull("Callback after unresolved return must be rejected", tracker.onPromptFinished(succeeded = true))
+        assertTrue("Unresolved return must expire and bump generation", tracker.expireUnresolvedCredentialReturn(l3.attemptId))
+        assertNull("Callback after unresolved return must be rejected", tracker.onPromptFinished(attemptId = l3.attemptId, succeeded = true))
 
         // 4. API 29+: every onStop() bumps generation immediately (no separate credential Activity handoff)
-        tracker.onPromptLaunched(generation = 12L, sdkInt = 29)
+        val l4 = tracker.onPromptLaunched(generation = 12L, sdkInt = 29)
         assertTrue("API 29 onStop must immediately bump generation", tracker.onActivityStop(isChangingConfigurations = false))
-        assertNull(tracker.onPromptFinished(succeeded = true))
+        assertNull(tracker.onPromptFinished(attemptId = l4.attemptId, succeeded = true))
     }
 
     @Test
@@ -2125,5 +2129,270 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertEquals("alpha", sentRequests[1].workspaceScope)
         assertEquals(7uL, sentRequests[1].workspaceGeneration)
         assertTrue(sentRequests[1].payload.toString().contains("vs_orphan_g2"))
+    }
+
+    // --- Codex R4 Audit Regressions (P1-A, P1-NEW, P2-B, P2-NEW) ---
+
+    @Test
+    fun `R5 P1-A SafeLockFrameCommitGate rejects undrawn cancel detached view and session switch`() {
+        val gate = SafeLockFrameCommitGate()
+
+        // 1. API 26-28 cancelDraw (drawObserved=false) MUST NOT enable showWhenLocked
+        var tokDraw = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true, activeSessionId = "sess_A") { tok -> tokDraw = tok; true })
+        assertFalse(
+            gate.completeCommit(
+                token = tokDraw,
+                stillAllowed = true,
+                currentlyKeyguardLocked = true,
+                activeSessionId = "sess_A",
+                viewAttached = true,
+                drawObserved = false,
+            ),
+        )
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 2. Detached window (viewAttached=false) at completion fails closed
+        var tokDetach = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true, activeSessionId = "sess_A") { tok -> tokDetach = tok; true })
+        assertFalse(
+            gate.completeCommit(
+                token = tokDetach,
+                stillAllowed = true,
+                currentlyKeyguardLocked = true,
+                activeSessionId = "sess_A",
+                viewAttached = false,
+                drawObserved = true,
+            ),
+        )
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 3. Valid redacted draw for sess_A commits, then switching to sess_B immediately invalidates!
+        var tokA = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true, activeSessionId = "sess_A") { tok -> tokA = tok; true })
+        assertTrue(
+            gate.completeCommit(
+                token = tokA,
+                stillAllowed = true,
+                currentlyKeyguardLocked = true,
+                activeSessionId = "sess_A",
+                viewAttached = true,
+                drawObserved = true,
+            ),
+        )
+        assertTrue(gate.isCommittedFor(requiresRedacted = true, activeSessionId = "sess_A"))
+        assertFalse(gate.isCommittedFor(requiresRedacted = true, activeSessionId = "sess_B"))
+        assertTrue(gate.invalidateIfContextChanged(requiresRedacted = true, activeSessionId = "sess_B"))
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 4. Session change while commit for sess_A is pending rejects sess_A callback when sess_B is active
+        var tokPendingA = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true, activeSessionId = "sess_A") { tok -> tokPendingA = tok; true })
+        assertFalse(
+            gate.completeCommit(
+                token = tokPendingA,
+                stillAllowed = true,
+                currentlyKeyguardLocked = true,
+                activeSessionId = "sess_B",
+                viewAttached = true,
+                drawObserved = true,
+            ),
+        )
+        assertFalse(gate.isSafeFrameCommitted)
+    }
+
+    @Test
+    fun `R5 P1-NEW delayed callback from superseded attempt A never consumes or clobbers retry attempt B`() {
+        val tracker = BiometricPromptRoundTripTracker()
+
+        // 1. Launch attempt A (id=1, gen=11), then onStop invalidates it
+        val attemptA = tracker.onPromptLaunched(generation = 11L, sdkInt = 34)
+        assertEquals(1L, attemptA.attemptId)
+        assertEquals(11L, attemptA.generation)
+        assertTrue(tracker.onActivityStop(isChangingConfigurations = false))
+
+        // 2. User returns and retries as attempt B (id=2, gen=12)
+        val attemptB = tracker.onPromptLaunched(generation = 12L, sdkInt = 34)
+        assertEquals(2L, attemptB.attemptId)
+        assertEquals(12L, attemptB.generation)
+        assertTrue(tracker.isAttemptActive(attemptB.attemptId))
+        assertFalse(tracker.isAttemptActive(attemptA.attemptId))
+
+        // 3. Delayed onAuthenticationSucceeded from superseded attempt A (id=1) MUST return null
+        //    AND leave attempt B completely untouched!
+        assertNull(tracker.onPromptFinished(attemptId = attemptA.attemptId, succeeded = true))
+        assertTrue("Superseded attempt A must not clobber active attempt B", tracker.isAttemptActive(attemptB.attemptId))
+        assertTrue(tracker.promptInFlight)
+
+        // 4. Real onAuthenticationSucceeded from attempt B (id=2) succeeds with gen=12!
+        assertEquals(12L, tracker.onPromptFinished(attemptId = attemptB.attemptId, succeeded = true))
+        assertFalse(tracker.promptInFlight)
+    }
+
+    @Test
+    fun `R5 P2-B API 26-28 idle credential onStop preserves biometricPromptGeneration across revokeHostWork bump`() = runBlocking {
+        val hostGen = AtomicLong(1L) // bumped by revokeHostWork() during idle background suspension
+        val promptGen = AtomicLong(1L) // dedicated biometricPromptGeneration
+        val appInBackground = AtomicBoolean(false)
+        val unlockedCount = AtomicInteger(0)
+        val tracker = BiometricPromptRoundTripTracker()
+        var uiState = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = true,
+                suspended = false,
+                prefs = AppPreferencesDto(biometricLock = true),
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val controller = SettingsController(
+                scope = scope,
+                currentState = { uiState },
+                updateState = { transform -> uiState = transform(uiState) },
+                refresh = {},
+                showMessage = { _, _ -> },
+                strings = { "" },
+                onHostSwitched = {},
+                onSignedOut = {},
+                onBiometricUnlocked = { unlockedCount.incrementAndGet() },
+                dispatch = { _, _ -> ActionResponseDto(ok = true) },
+                ioDispatcher = Dispatchers.Unconfined,
+                mainDispatcher = Dispatchers.Unconfined,
+                hostGeneration = { hostGen.get() },
+                biometricPromptGeneration = { promptGen.get() },
+                isAppInBackground = { appInBackground.get() },
+            )
+
+            // 1. Launch PIN prompt on API 28 while idle (no active voice call)
+            val launch = tracker.onPromptLaunched(generation = promptGen.get(), sdkInt = 28)
+
+            // 2. ConfirmDeviceCredential Activity triggers MainActivity.onStop():
+            //    - tracker absorbs single credential stop (bumpPromptGen = false)
+            //    - idle suspension runs revokeHostWork(), which bumps hostGen (1 -> 2),
+            //      while dedicated promptGen remains 1!
+            val bumpPromptGen = tracker.onActivityStop(isChangingConfigurations = false)
+            assertFalse(bumpPromptGen)
+            appInBackground.set(true)
+            hostGen.incrementAndGet() // revokeHostWork() bump!
+            uiState = uiState.copy(core = uiState.core.copy(suspended = true))
+
+            // 3. User enters valid PIN -> onStart clears background/suspended -> callback arrives
+            appInBackground.set(false)
+            uiState = uiState.copy(core = uiState.core.copy(suspended = false))
+            val verifiedGen = tracker.onPromptFinished(attemptId = launch.attemptId, succeeded = true)
+            assertEquals(1L, verifiedGen)
+            controller.reportBiometricUnlocked(promptGeneration = checkNotNull(verifiedGen))
+
+            assertFalse("Valid API 28 idle PIN unlock must succeed even though hostGen bumped", uiState.core.biometricLocked)
+            assertEquals(1, unlockedCount.get())
+
+            // 4. Contrast: unrelated background onStop bumps promptGen and rejects stale callback
+            uiState = uiState.copy(core = uiState.core.copy(biometricLocked = true))
+            val launch2 = tracker.onPromptLaunched(generation = promptGen.get(), sdkInt = 29)
+            assertTrue(tracker.onActivityStop(isChangingConfigurations = false))
+            promptGen.incrementAndGet()
+            controller.reportBiometricUnlocked(promptGeneration = launch2.generation)
+            assertTrue(uiState.core.biometricLocked)
+            assertEquals(1, unlockedCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `R5 P2-NEW reserveUnlock under snapshotLock retires older pending lock N preventing native-UI split-brain`() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { ioUnlock ->
+                Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { ioOldLock ->
+                    val snapshotLock = Any()
+                    val tracker = NativeBiometricLockSyncTracker()
+                    // Pending older lock with seq N (not yet executed on IO)
+                    val oldLockSeq = tracker.beginSync(locked = true)
+                    val promptGen = AtomicLong(1L)
+                    val nativeLocked = AtomicBoolean(true)
+                    val unlockedCallbacks = AtomicInteger(0)
+                    val ioUnlockDone = CountDownLatch(1)
+                    val oldLockChecked = CountDownLatch(1)
+                    val releaseMain = CountDownLatch(1)
+                    val mainCommitObserved = CountDownLatch(1)
+
+                    val uiState = java.util.concurrent.atomic.AtomicReference(
+                        LingerUiState(
+                            nativeCoreActive = true,
+                            core = CoreScopeDto(
+                                biometricLocked = true,
+                                suspended = false,
+                                prefs = AppPreferencesDto(biometricLock = true),
+                            ),
+                        ),
+                    )
+                    val scope = CoroutineScope(SupervisorJob() + main)
+                    try {
+                        val controller = SettingsController(
+                            scope = scope,
+                            currentState = { uiState.get() },
+                            updateState = { transform -> uiState.set(transform(uiState.get())) },
+                            refresh = {},
+                            showMessage = { _, _ -> },
+                            strings = { "" },
+                            onHostSwitched = {},
+                            onSignedOut = {},
+                            onBiometricUnlocked = {
+                                unlockedCallbacks.incrementAndGet()
+                                mainCommitObserved.countDown()
+                            },
+                            dispatch = { type, payload ->
+                                if (type == "lifecycle.setBiometricLocked") {
+                                    val locked = (payload as? JsonObject)?.get("locked")?.toString()?.toBooleanStrictOrNull() ?: false
+                                    nativeLocked.set(locked)
+                                    if (!locked) ioUnlockDone.countDown()
+                                }
+                                ActionResponseDto(ok = true)
+                            },
+                            ioDispatcher = ioUnlock,
+                            mainDispatcher = main,
+                            biometricPromptGeneration = { promptGen.get() },
+                            serializeSnapshotChange = { block -> synchronized(snapshotLock) { block() } },
+                            isAppInBackground = { false },
+                            reserveNativeUnlockSeq = { tracker.reserveUnlock() },
+                            commitNativeUnlockedIfReserved = { seq -> tracker.commitUnlockedIfReserved(seq) },
+                            cancelNativeUnlockReservation = { seq -> tracker.cancelUnlockReservation(seq) },
+                        )
+
+                        // 1. Hold Main paused while unlock reserves seq N+1 and runs native unlock under snapshotLock!
+                        main.executor.execute {
+                            controller.reportBiometricUnlocked(promptGeneration = 1L)
+                            assertTrue(releaseMain.await(3, TimeUnit.SECONDS))
+                        }
+                        assertTrue("Native unlock did not run", ioUnlockDone.await(2, TimeUnit.SECONDS))
+
+                        // 2. While Main is STILL paused (uiLocked == true!), older pending lock N acquires
+                        //    snapshotLock — because reserveUnlock advanced latestSeq to N+1, shouldDispatch(N)
+                        //    MUST return false and retire older lock N cleanly without re-locking Go!
+                        ioOldLock.executor.execute {
+                            synchronized(snapshotLock) {
+                                if (tracker.shouldDispatch(oldLockSeq, locked = true, currentUiLocked = uiState.get().core.biometricLocked)) {
+                                    nativeLocked.set(true)
+                                }
+                            }
+                            oldLockChecked.countDown()
+                        }
+                        assertTrue("Older lock worker did not run", oldLockChecked.await(2, TimeUnit.SECONDS))
+
+                        // 3. Release Main so unlock commits -> BOTH nativeLocked AND uiLocked MUST agree (false, false)!
+                        releaseMain.countDown()
+                        assertTrue("Main unlock did not commit", mainCommitObserved.await(2, TimeUnit.SECONDS))
+
+                        assertFalse("Go must remain unlocked (zero split-brain)", nativeLocked.get())
+                        assertFalse("UI must be unlocked (zero split-brain)", uiState.get().core.biometricLocked)
+                        assertEquals(1, unlockedCallbacks.get())
+                        assertFalse(tracker.isDesiredLocked)
+                    } finally {
+                        scope.cancel()
+                    }
+                }
+            }
+        }
     }
 }

@@ -441,9 +441,6 @@ func (r *Runtime) dispatchVoiceRefreshToken(
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: voice.refreshToken requires session_id")
 	}
 	hasStamp := stamp.Scope != nil || stamp.Generation != nil
-	if !hasStamp && r.store.IsBiometricLocked() {
-		return nil, "BIOMETRIC_LOCKED", context.Canceled
-	}
 	r.mu.RLock()
 	lease := r.activeVoice
 	r.mu.RUnlock()
@@ -459,24 +456,15 @@ func (r *Runtime) dispatchVoiceRefreshToken(
 		}
 		return nil, "VOICE_LEASE_REVOKED", context.Canceled
 	}
-	var sessionLifetime context.Context
-	if hasStamp {
-		if !stamp.matchesLeaseScope(lease.scope) {
-			return nil, "WORKSPACE_CHANGED", context.Canceled
-		}
-	} else {
-		curOutbox := r.store.OutboxSession()
-		if r.store.IsBiometricLocked() {
-			return nil, "BIOMETRIC_LOCKED", context.Canceled
-		}
-		if curOutbox.Scope != lease.scope || curOutbox.Client != lease.client {
-			return nil, "VOICE_LEASE_REVOKED", context.Canceled
-		}
-		sessionLifetime = curOutbox.Lifetime
+	if hasStamp && !stamp.matchesLeaseScope(lease.scope) {
+		return nil, "WORKSPACE_CHANGED", context.Canceled
 	}
 	client, activeEndpoint, connCtx, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
 	if !ok {
 		r.clearActiveVoiceLeaseByID(lease.id)
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", context.Canceled
+		}
 		return nil, "VOICE_LEASE_REVOKED", context.Canceled
 	}
 	callCtx, callCancel := context.WithCancel(ctx)
@@ -485,14 +473,7 @@ func (r *Runtime) dispatchVoiceRefreshToken(
 	if connCtx != nil {
 		stopConn = context.AfterFunc(connCtx, callCancel)
 	}
-	var stopSession func() bool
-	if sessionLifetime != nil {
-		stopSession = context.AfterFunc(sessionLifetime, callCancel)
-	}
 	defer func() {
-		if stopSession != nil {
-			_ = stopSession()
-		}
 		if stopConn != nil {
 			_ = stopConn()
 		}
@@ -520,11 +501,6 @@ func (r *Runtime) dispatchVoiceRefreshToken(
 	if !stillValid {
 		r.clearActiveVoiceLeaseByID(lease.id)
 		return nil, "VOICE_LEASE_REVOKED", context.Canceled
-	}
-	if !hasStamp {
-		if r.store.IsBiometricLocked() || r.store.OutboxSession().Scope != lease.scope {
-			return nil, "VOICE_LEASE_REVOKED", context.Canceled
-		}
 	}
 	if curEndpoint != "" {
 		activeEndpoint = curEndpoint
@@ -566,7 +542,8 @@ func (r *Runtime) tryDispatchActiveVoiceLease(
 	if lease == nil || lease.sessionID != sessionID || lease.scope == "" || lease.hostID == "" || lease.client == nil {
 		return false, nil, "", nil
 	}
-	if !stamp.matchesLeaseScope(lease.scope) {
+	hasStamp := stamp.Scope != nil || stamp.Generation != nil
+	if hasStamp && !stamp.matchesLeaseScope(lease.scope) {
 		return false, nil, "", nil
 	}
 	client, _, connCtx, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)

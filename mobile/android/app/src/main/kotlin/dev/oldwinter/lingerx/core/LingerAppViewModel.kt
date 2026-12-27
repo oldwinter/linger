@@ -198,6 +198,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         },
     )
 
+    internal fun activeVoiceSessionId(
+        ui: LingerUiState = _uiState.value,
+        voice: VoiceLiveState = voiceController.state.value,
+    ): String = activeCallSessionId(ui, voice)
+
     private fun activeCallSessionId(
         ui: LingerUiState = _uiState.value,
         voice: VoiceLiveState = voiceController.state.value,
@@ -281,11 +286,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val _voiceNotifRetryEpoch = MutableStateFlow(0L)
     private val voiceNotifCoordinator = VoiceCallNotificationCoordinator()
     private val nativeBiometricLockTracker = NativeBiometricLockSyncTracker()
+    private val biometricPromptGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
-    fun currentBiometricPromptGeneration(): Long = lockGeneration.get()
+    fun currentBiometricPromptGeneration(): Long = biometricPromptGeneration.get()
 
     fun invalidateBiometricPromptGeneration() {
-        lockGeneration.incrementAndGet()
+        biometricPromptGeneration.incrementAndGet()
     }
 
     fun handleOpenVoiceNotificationTap(serviceToken: Long, sessionId: String): Boolean {
@@ -423,12 +429,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
         onHostSwitched = ::afterNativeDisconnect,
         hostGeneration = { lockGeneration.get() },
+        biometricPromptGeneration = { biometricPromptGeneration.get() },
         serializeSnapshotChange = { block -> synchronized(snapshotLock) { block() } },
         isAppInBackground = { appInBackground },
         mainDispatcher = Dispatchers.Main.immediate,
-        currentNativeLockSyncSeq = { nativeBiometricLockTracker.currentSeq() },
-        commitNativeUnlockedIfUninterrupted = { expectedSeq ->
-            nativeBiometricLockTracker.markUnlockedIfUninterrupted(expectedSeq)
+        reserveNativeUnlockSeq = { nativeBiometricLockTracker.reserveUnlock() },
+        commitNativeUnlockedIfReserved = { reservedSeq ->
+            nativeBiometricLockTracker.commitUnlockedIfReserved(reservedSeq)
+        },
+        cancelNativeUnlockReservation = { reservedSeq ->
+            nativeBiometricLockTracker.cancelUnlockReservation(reservedSeq)
         },
         permitsHost = ::permitsHost,
         useClient = { block -> voiceClient.start(block) },
@@ -439,9 +449,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (ticket == hostRequest.get() && !_uiState.value.restricted) block()
             }
         },
-        onSignedOut = { clearPerHostCaches(clearPersistedDrafts = true); resetToConnect() },
+        onSignedOut = {
+            biometricPromptGeneration.incrementAndGet()
+            clearPerHostCaches(clearPersistedDrafts = true)
+            resetToConnect()
+        },
         onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
         onBiometricLocked = {
+            biometricPromptGeneration.incrementAndGet()
             _lockedVoiceContinuation.value = null
             revokeHostWork()
             voiceClient.endCall()
@@ -850,6 +865,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // Wait for any in-flight snapshot on IO after host.disconnect completed.
     // No old scope or retained room map can survive into the next connect.
     private fun afterNativeDisconnect() = synchronized(snapshotLock) {
+        biometricPromptGeneration.incrementAndGet()
         startupHost.set(null)
         deepLinks.revoke()
         _uiState.update { it.afterNativeDisconnect() }
@@ -3242,11 +3258,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         preserveBiometricPromptGeneration: Boolean = false,
     ) {
         appInBackground = suspended
-        if (suspended && !preserveBiometricPromptGeneration) {
-            // Unconditionally advance lockGeneration on every background transition so an
-            // in-flight biometric unlock from before onStop can NEVER commit while backgrounded,
-            // even when biometricLocked was already true and an active voice call keeps core awake.
+        if (suspended) {
             lockGeneration.incrementAndGet()
+            if (!preserveBiometricPromptGeneration) {
+                // Advance biometricPromptGeneration on every unrelated background transition
+                // (even when biometricLocked was already true and an active voice call keeps core
+                // awake), while preserving it strictly across a single API 26–28 credential stop
+                // even when revokeHostWork() bumps lockGeneration.
+                biometricPromptGeneration.incrementAndGet()
+            }
         }
         applyDiscoveryCommand(discoveryGate.setSuspended(suspended))
         reconcileCoreSuspension(fromLifecycleEdge = true)

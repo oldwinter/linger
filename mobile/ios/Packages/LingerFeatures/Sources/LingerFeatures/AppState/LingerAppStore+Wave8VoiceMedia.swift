@@ -60,6 +60,15 @@ extension LingerAppStore {
         guard generation == hubGeneration, workspace === currentWorkspace else { return }
 
         if resp.ok, let prepared = try? resp.data?.decode(VoicePreparedSessionDTO.self) {
+            if !prepared.demo,
+               let sid = prepared.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sid.isEmpty,
+               let voiceLease = WorkspaceLease(scope: workspace.scope, generation: workspace.generation)
+            {
+                retainActiveVoiceWorkspaceLease(sessionId: sid, lease: voiceLease)
+            } else {
+                clearActiveVoiceWorkspaceLease(for: nil)
+            }
             let finalContext = ActiveVoiceCallContext(
                 roomId: prepared.roomId.isEmpty ? context.roomId : prepared.roomId,
                 roomName: context.roomName,
@@ -257,7 +266,31 @@ extension LingerAppStore {
         companionSurfacesController.syncScope(scopeKey)
     }
 
+    internal func retainActiveVoiceWorkspaceLease(sessionId: String, lease: WorkspaceLease) {
+        activeVoiceWorkspaceLease?.lease.invalidate()
+        activeVoiceWorkspaceLease = (sessionId: sessionId, lease: lease)
+    }
+
+    internal func voiceDispatchLease(for sessionId: String) -> WorkspaceLease? {
+        if let retained = activeVoiceWorkspaceLease,
+           retained.sessionId == sessionId,
+           retained.lease.isCurrent
+        {
+            return retained.lease
+        }
+        return currentWorkspace
+    }
+
+    internal func clearActiveVoiceWorkspaceLease(for sessionId: String?) {
+        guard let retained = activeVoiceWorkspaceLease else { return }
+        if sessionId == nil || retained.sessionId == sessionId {
+            retained.lease.invalidate()
+            activeVoiceWorkspaceLease = nil
+        }
+    }
+
     public func clearWave8VoiceAndCompanionState() {
+        clearActiveVoiceWorkspaceLease(for: nil)
         voiceController.endCall(notifyBackend: false)
         companionSurfacesController.reset()
         audioFocusCoordinator.reset()

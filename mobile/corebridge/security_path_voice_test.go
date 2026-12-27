@@ -778,3 +778,140 @@ func TestVoicePrepareSessionMidCreateBiometricLockReceivesSessionIDAndDeletesOrp
 		t.Fatalf("expected FakeServer to record exactly 1 closed orphan session, got %v", closed)
 	}
 }
+
+func TestR4SwiftLockedDispatch(t *testing.T) {
+	// Sub-case A: Swift retains captured voice-only (scope, generation) stamp through biometric lock.
+	t.Run("captured_voice_stamp_while_locked", func(t *testing.T) {
+		rt, srv := startVoiceProxyRuntime(t, nil)
+		roomID := srv.Rooms[0].ID
+		session := rt.Store().OutboxSession()
+
+		prepWire, _ := json.Marshal(map[string]any{
+			"id":                   "prep_swift_a",
+			"type":                 "voice.prepareSession",
+			"workspace_scope":      session.Scope,
+			"workspace_generation": session.Generation,
+			"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+		})
+		rawPrep, err := rt.Dispatch(prepWire)
+		if err != nil {
+			t.Fatalf("prepareSession: %v (%s)", err, string(rawPrep))
+		}
+		var prepResp struct {
+			Data struct {
+				SessionID string `json:"session_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(rawPrep, &prepResp)
+		sid := prepResp.Data.SessionID
+
+		if raw, err := rt.Dispatch([]byte(`{"id":"lock_a","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); err != nil {
+			t.Fatalf("lock: %v (%s)", err, string(raw))
+		}
+
+		// Refresh with captured voice-only stamp succeeds while locked.
+		refWire, _ := json.Marshal(map[string]any{
+			"id":                   "ref_swift_a",
+			"type":                 "voice.refreshToken",
+			"workspace_scope":      session.Scope,
+			"workspace_generation": session.Generation,
+			"payload":              map[string]any{"session_id": sid},
+		})
+		if raw, err := rt.Dispatch(refWire); err != nil || !strings.Contains(string(raw), `"ok":true`) {
+			t.Fatalf("expected stamped locked refresh to succeed, got %s (%v)", string(raw), err)
+		}
+
+		// End session with captured voice-only stamp closes on server and clears lease.
+		endWire, _ := json.Marshal(map[string]any{
+			"id":                   "end_swift_a",
+			"type":                 "voice.endSession",
+			"workspace_scope":      session.Scope,
+			"workspace_generation": session.Generation,
+			"payload":              map[string]any{"session_id": sid},
+		})
+		if raw, err := rt.Dispatch(endWire); err != nil || !strings.Contains(string(raw), `"closed":true`) {
+			t.Fatalf("expected stamped locked endSession to succeed, got %s (%v)", string(raw), err)
+		}
+		if closed := srv.ClosedVoiceSessionIDs(); len(closed) != 1 || closed[0] != sid {
+			t.Fatalf("expected serverClosed=1 (%q), got %v", sid, closed)
+		}
+		rt.mu.RLock()
+		lease := rt.activeVoice
+		rt.mu.RUnlock()
+		if lease != nil {
+			t.Fatalf("expected activeVoice lease cleared, got %+v", lease)
+		}
+	})
+
+	// Sub-case B: Unstamped Swift locked refreshToken & endSession with matching active lease.
+	t.Run("unstamped_matched_lease_while_locked", func(t *testing.T) {
+		rt, srv := startVoiceProxyRuntime(t, nil)
+		roomID := srv.Rooms[0].ID
+		session := rt.Store().OutboxSession()
+
+		prepWire, _ := json.Marshal(map[string]any{
+			"id":                   "prep_swift_b",
+			"type":                 "voice.prepareSession",
+			"workspace_scope":      session.Scope,
+			"workspace_generation": session.Generation,
+			"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+		})
+		rawPrep, err := rt.Dispatch(prepWire)
+		if err != nil {
+			t.Fatalf("prepareSession: %v (%s)", err, string(rawPrep))
+		}
+		var prepResp struct {
+			Data struct {
+				SessionID string `json:"session_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(rawPrep, &prepResp)
+		sid := prepResp.Data.SessionID
+
+		if raw, err := rt.Dispatch([]byte(`{"id":"lock_b","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); err != nil {
+			t.Fatalf("lock: %v (%s)", err, string(raw))
+		}
+
+		// Wrong session_id while locked MUST still return BIOMETRIC_LOCKED.
+		wrongUnstamped, _ := json.Marshal(ActionRequest{
+			ID:      "ref_wrong_unstamped",
+			Type:    "voice.refreshToken",
+			Payload: json.RawMessage(`{"session_id":"vs_wrong_id"}`),
+		})
+		if raw, err := rt.Dispatch(wrongUnstamped); err == nil || !strings.Contains(string(raw), `"code":"BIOMETRIC_LOCKED"`) {
+			t.Fatalf("expected BIOMETRIC_LOCKED for wrong session_id while locked, got %s (%v)", string(raw), err)
+		}
+
+		// Matching active session_id (unstamped) succeeds for refreshToken & endSession while locked!
+		matchRef, _ := json.Marshal(ActionRequest{
+			ID:      "ref_match_unstamped",
+			Type:    "voice.refreshToken",
+			Payload: json.RawMessage(`{"session_id":"` + sid + `"}`),
+		})
+		if raw, err := rt.Dispatch(matchRef); err != nil || !strings.Contains(string(raw), `"ok":true`) {
+			t.Fatalf("expected matched unstamped refreshToken while locked to succeed, got %s (%v)", string(raw), err)
+		}
+		matchEnd, _ := json.Marshal(ActionRequest{
+			ID:      "end_match_unstamped",
+			Type:    "voice.endSession",
+			Payload: json.RawMessage(`{"session_id":"` + sid + `"}`),
+		})
+		if raw, err := rt.Dispatch(matchEnd); err != nil || !strings.Contains(string(raw), `"closed":true`) {
+			t.Fatalf("expected matched unstamped endSession while locked to succeed, got %s (%v)", string(raw), err)
+		}
+		if closed := srv.ClosedVoiceSessionIDs(); len(closed) != 1 || closed[0] != sid {
+			t.Fatalf("expected serverClosed=1 (%q), got %v", sid, closed)
+		}
+		rt.mu.RLock()
+		lease := rt.activeVoice
+		rt.mu.RUnlock()
+		if lease != nil {
+			t.Fatalf("expected activeVoice lease cleared, got %+v", lease)
+		}
+
+		// Once closed, repeating unstamped refreshToken while locked MUST fail closed!
+		if raw, err := rt.Dispatch(matchRef); err == nil || !strings.Contains(string(raw), `"code":"BIOMETRIC_LOCKED"`) {
+			t.Fatalf("expected BIOMETRIC_LOCKED after lease closed, got %s (%v)", string(raw), err)
+		}
+	})
+}
