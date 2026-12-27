@@ -298,7 +298,7 @@ type RedactionResult struct {
 func RedactSecrets(input string) RedactionResult {
 	current := input
 	total := 0
-	kindSet := map[string]bool{}
+	var kindSet map[string]bool
 	maxPasses := len(combinedSecretDetectors) + 1
 	for range maxPasses {
 		passMatches := 0
@@ -309,12 +309,18 @@ func RedactSecrets(input string) RedactionResult {
 			}
 			passMatches += count
 			total += count
+			if kindSet == nil {
+				kindSet = make(map[string]bool, 4)
+			}
 			kindSet[detector.kind] = true
 			current = next
 		}
 		if passMatches == 0 {
 			break
 		}
+	}
+	if total == 0 {
+		return RedactionResult{Text: current}
 	}
 	kinds := make([]string, 0, len(kindSet))
 	for kind := range kindSet {
