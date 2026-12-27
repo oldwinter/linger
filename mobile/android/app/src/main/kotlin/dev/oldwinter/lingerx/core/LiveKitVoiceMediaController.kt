@@ -449,6 +449,165 @@ internal fun computeTokenRefreshDelayMs(
 }
 
 /**
+ * Pure guard ensuring Android `AudioManager` communication routing is never mutated
+ * before an active LiveKit room attaches and pre-call audio state has been captured,
+ * and guaranteeing teardown restores audio routing whenever any mutation occurred.
+ */
+internal class VoiceAudioRoutingGuard(
+    initialSpeakerOn: Boolean = true,
+) {
+    var userSpeakerOn: Boolean = initialSpeakerOn
+        private set
+    var proximityForceEarpiece: Boolean = false
+        private set
+    var roomAttached: Boolean = false
+        private set
+    var preCallStateCaptured: Boolean = false
+        private set
+    var audioRoutingMutated: Boolean = false
+        private set
+
+    fun effectiveSpeakerOn(): Boolean =
+        if (proximityForceEarpiece) false else userSpeakerOn
+
+    fun canMutateAudioManager(): Boolean = roomAttached && preCallStateCaptured
+
+    fun onUserSpeakerChanged(enabled: Boolean): Boolean? {
+        userSpeakerOn = enabled
+        if (!canMutateAudioManager()) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onProximityOverrideChanged(forceEarpiece: Boolean): Boolean? {
+        if (proximityForceEarpiece == forceEarpiece) return null
+        proximityForceEarpiece = forceEarpiece
+        if (!canMutateAudioManager()) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onRoomAttached(capturedPreCallState: Boolean) {
+        roomAttached = true
+        if (capturedPreCallState) {
+            preCallStateCaptured = true
+        }
+    }
+
+    fun onPreCallStateCaptured() {
+        preCallStateCaptured = true
+    }
+
+    fun markAudioRoutingMutated() {
+        audioRoutingMutated = true
+    }
+
+    fun onRoomConnected(): Boolean? {
+        if (!canMutateAudioManager()) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onTeardown(): Boolean {
+        val shouldRestore = audioRoutingMutated || preCallStateCaptured
+        roomAttached = false
+        preCallStateCaptured = false
+        audioRoutingMutated = false
+        proximityForceEarpiece = false
+        return shouldRestore
+    }
+
+    companion object {
+        /**
+         * Returns `true` only when the pre-call `AudioManager` snapshot contains every field
+         * required to restore communication routing cleanly on the current Android API level:
+         * - API 31+ (`S`): `clearCommunicationDevice()` restores routing, so `savedAudioMode != null` suffices.
+         * - API < 31: restoring speakerphone requires BOTH `savedAudioMode != null` AND `savedSpeakerphoneOn != null`.
+         */
+        fun isPreCallAudioStateComplete(
+            sdkInt: Int,
+            savedAudioMode: Int?,
+            savedSpeakerphoneOn: Boolean?,
+        ): Boolean = if (sdkInt >= Build.VERSION_CODES.S) {
+            savedAudioMode != null
+        } else {
+            savedAudioMode != null && savedSpeakerphoneOn != null
+        }
+    }
+}
+
+/**
+ * Owns the pre-call `AudioManager` snapshot paired with [VoiceAudioRoutingGuard].
+ *
+ * Incomplete snapshots (for example API < 31 where `audioMode` reads cleanly but
+ * `isSpeakerphoneOn` throws) are discarded immediately so [restoreIfNeeded] NEVER
+ * overwrites unrelated system audio state on teardown.
+ */
+internal class PreCallAudioStateStore(
+    private val guard: VoiceAudioRoutingGuard,
+) {
+    var savedAudioMode: Int? = null
+        private set
+
+    var savedSpeakerphoneOn: Boolean? = null
+        private set
+
+    fun capture(
+        sdkInt: Int,
+        readMode: () -> Int?,
+        readSpeakerphone: () -> Boolean?,
+    ): Boolean {
+        if (VoiceAudioRoutingGuard.isPreCallAudioStateComplete(sdkInt, savedAudioMode, savedSpeakerphoneOn)) {
+            guard.onPreCallStateCaptured()
+            return true
+        }
+        val candidateMode = savedAudioMode ?: runCatching { readMode() }.getOrNull()
+        val candidateSpeaker = savedSpeakerphoneOn ?: runCatching { readSpeakerphone() }.getOrNull()
+        val complete = VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+            sdkInt = sdkInt,
+            savedAudioMode = candidateMode,
+            savedSpeakerphoneOn = candidateSpeaker,
+        )
+        if (complete) {
+            savedAudioMode = candidateMode
+            savedSpeakerphoneOn = candidateSpeaker
+            guard.onPreCallStateCaptured()
+            return true
+        }
+        // Discard any partial capture so teardown can never write stale/incomplete fields.
+        savedAudioMode = null
+        savedSpeakerphoneOn = null
+        return false
+    }
+
+    fun restoreIfNeeded(
+        sdkInt: Int,
+        shouldRestore: Boolean,
+        clearCommunicationDevice: () -> Unit,
+        writeSpeakerphone: (Boolean) -> Unit,
+        writeMode: (Int) -> Unit,
+    ): Boolean {
+        val mode = savedAudioMode
+        val speaker = savedSpeakerphoneOn
+        savedAudioMode = null
+        savedSpeakerphoneOn = null
+        if (!shouldRestore) return false
+        if (mode == null && speaker == null && sdkInt < Build.VERSION_CODES.S) return false
+        runCatching {
+            if (sdkInt >= Build.VERSION_CODES.S) {
+                clearCommunicationDevice()
+            } else if (speaker != null) {
+                writeSpeakerphone(speaker)
+            }
+            if (mode != null) {
+                writeMode(mode)
+            }
+        }
+        return true
+    }
+}
+
+/**
  * Production LiveKit Android WebRTC [VoiceMediaController].
  *
  * - Demo sessions delegate seamlessly to [PreviewVoiceMediaController] so offline/demo
@@ -523,9 +682,8 @@ class LiveKitVoiceMediaController(
     private var refreshJob: Job? = null
     private var microphoneJob: Job? = null
     private var meterActive: Boolean = true
-
-    private var savedAudioMode: Int? = null
-    private var savedSpeakerphoneOn: Boolean? = null
+    internal val audioRoutingGuard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+    internal val preCallAudioStore = PreCallAudioStateStore(audioRoutingGuard)
 
     override fun beginPreparing() {
         checkMediaThread()
@@ -736,8 +894,20 @@ class LiveKitVoiceMediaController(
             demoController.setSpeakerOn(enabled)
             return
         }
-        applySpeakerRouting(activeRoom, enabled)
+        val targetSpeaker = audioRoutingGuard.onUserSpeakerChanged(enabled) ?: return
+        val room = activeRoom ?: return
+        applySpeakerRouting(room, targetSpeaker)
     }
+
+    override fun setProximityEarpieceOverride(forceEarpiece: Boolean) {
+        checkMediaThread()
+        val targetSpeaker = audioRoutingGuard.onProximityOverrideChanged(forceEarpiece) ?: return
+        if (usingDemo) return
+        val room = activeRoom ?: return
+        applySpeakerRouting(room, targetSpeaker)
+    }
+
+    private fun effectiveSpeakerOn(): Boolean = audioRoutingGuard.effectiveSpeakerOn()
 
     override fun setCaptionsVisible(visible: Boolean) {
         checkMediaThread()
@@ -863,7 +1033,8 @@ class LiveKitVoiceMediaController(
                 return
             }
             activeRoom = room
-            captureAudioManagerState()
+            val captured = captureAudioManagerState()
+            audioRoutingGuard.onRoomAttached(captured)
 
             // Signals true when a recoverable disconnect requests a fresh-token reconnect,
             // or false when the session terminated cleanly/fatally.
@@ -902,7 +1073,9 @@ class LiveKitVoiceMediaController(
                 }
 
                 if (generationCounter.get() != gen || activeRoom !== room) return
-                applySpeakerRouting(room, _state.value.speakerOn)
+                audioRoutingGuard.onRoomConnected()?.let { targetSpeaker ->
+                    applySpeakerRouting(room, targetSpeaker)
+                }
                 val enabled = room.localParticipant.setMicrophoneEnabled(!_state.value.muted)
                 if (generationCounter.get() != gen || activeRoom !== room) return
                 if (!enabled && !_state.value.muted) {
@@ -1017,7 +1190,9 @@ class LiveKitVoiceMediaController(
             }
 
             is RoomEvent.Reconnected -> {
-                applySpeakerRouting(room, _state.value.speakerOn)
+                audioRoutingGuard.onRoomConnected()?.let { targetSpeaker ->
+                    applySpeakerRouting(room, targetSpeaker)
+                }
                 _state.update { st ->
                     st.copy(
                         connected = true,
@@ -1361,7 +1536,8 @@ class LiveKitVoiceMediaController(
         }
         cancelRealJobsOnly()
         releaseActiveRoom()
-        restoreAudioManagerState()
+        val shouldRestoreAudio = audioRoutingGuard.onTeardown()
+        restoreAudioManagerState(shouldRestore = shouldRestoreAudio)
         activeSession = null
         activeRoute = null
         activeSessionKey = null
@@ -1429,16 +1605,23 @@ class LiveKitVoiceMediaController(
         runCatching { room.release() }
     }
 
-    private fun captureAudioManagerState() {
-        if (savedAudioMode != null) return
-        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        savedAudioMode = runCatching { audioManager.mode }.getOrNull()
-        @Suppress("DEPRECATION")
-        savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
+    private fun captureAudioManagerState(): Boolean {
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return preCallAudioStore.capture(
+            sdkInt = Build.VERSION.SDK_INT,
+            readMode = { audioManager.mode },
+            readSpeakerphone = {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn
+            },
+        )
     }
 
     private fun applySpeakerRouting(room: Room?, speakerOn: Boolean) {
-        val switchHandler = room?.audioHandler as? AudioSwitchHandler
+        if (room == null) return
+        if (!captureAudioManagerState() || !audioRoutingGuard.canMutateAudioManager()) return
+        audioRoutingGuard.markAudioRoutingMutated()
+        val switchHandler = room.audioHandler as? AudioSwitchHandler
         if (switchHandler != null) {
             runCatching {
                 val devices = switchHandler.availableAudioDevices
@@ -1463,6 +1646,7 @@ class LiveKitVoiceMediaController(
                     devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 } else {
                     devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
                         ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
@@ -1477,24 +1661,24 @@ class LiveKitVoiceMediaController(
         }
     }
 
-    private fun restoreAudioManagerState() {
-        val mode = savedAudioMode
-        val speaker = savedSpeakerphoneOn
-        if (mode == null && speaker == null) return
-        savedAudioMode = null
-        savedSpeakerphoneOn = null
-        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager.clearCommunicationDevice()
-            } else if (speaker != null) {
+    private fun restoreAudioManagerState(shouldRestore: Boolean) {
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        preCallAudioStore.restoreIfNeeded(
+            sdkInt = Build.VERSION.SDK_INT,
+            shouldRestore = shouldRestore && audioManager != null,
+            clearCommunicationDevice = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager?.clearCommunicationDevice()
+                }
+            },
+            writeSpeakerphone = { speaker ->
                 @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = speaker
-            }
-            if (mode != null) {
-                audioManager.mode = mode
-            }
-        }
+                audioManager?.isSpeakerphoneOn = speaker
+            },
+            writeMode = { mode ->
+                audioManager?.mode = mode
+            },
+        )
     }
 
     companion object {
@@ -1521,11 +1705,19 @@ class LiveKitVoiceMediaController(
             phase: VoiceSessionPhase,
         ): Boolean = meterActive && !muted && phase == VoiceSessionPhase.CONNECTED
 
-        internal fun dispatchRefreshVoiceToken(session: VoicePreparedSessionDto): VoiceConnectionCredentialDto? {
-            val resp = CoreBridge.dispatch(
-                type = "voice.refreshToken",
-                payload = buildJsonObject { put("session_id", session.sessionId) },
-            )
+        internal fun dispatchRefreshVoiceToken(
+            session: VoicePreparedSessionDto,
+            owner: WorkIdentityScopeKey? = null,
+        ): VoiceConnectionCredentialDto? {
+            val payload = buildJsonObject { put("session_id", session.sessionId) }
+            val resp = if (owner != null) {
+                CoreBridge.dispatchVoiceTokenRefresh(owner = owner, payload = payload)
+            } else {
+                CoreBridge.dispatch(
+                    type = "voice.refreshToken",
+                    payload = payload,
+                )
+            }
             if (!resp.ok || resp.data == null) return null
             return runCatching {
                 CoreBridgeJson.decodeFromJsonElement<VoiceConnectionCredentialDto>(resp.data)

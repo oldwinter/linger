@@ -945,6 +945,26 @@ describe("LocalASRProvider", () => {
       tenantId: "tenant-1",
       ownerActorId: "actor-1",
     });
+
+    expect(
+      voiceSpeechFromMetadata(
+        JSON.stringify({
+          voice_session_created_at: "2026-12-26T00:00:00Z",
+          voice_purpose: "hardware_control",
+          speech: {
+            provider: "cloud",
+            language: "auto",
+            spoken_languages: ["zh", "en", "auto", "ZH"],
+            custom_vocabulary: [" oMLX ", "omlx", "LingerX", "bad\nline"],
+          },
+        }),
+      ),
+    ).toEqual({
+      provider: "cloud",
+      language: "auto",
+      spokenLanguages: ["zh", "en"],
+      customVocabulary: ["oMLX", "LingerX"],
+    });
   });
 
   it("aborts a stale in-flight partial request once its segment final settles", async () => {

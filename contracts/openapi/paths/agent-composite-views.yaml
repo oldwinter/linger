@@ -1,0 +1,104 @@
+briefToday:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentTodayBrief
+    summary: Aggregate a sanitized daily brief for the authenticated Agent across pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    parameters:
+      - name: window_hours
+        in: query
+        required: false
+        description: Lookback window in hours for recent failed runs (default 24, range 1..168).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 168
+      - name: limit
+        in: query
+        required: false
+        description: Maximum items returned per section (default 10, range 1..25).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 25
+    responses:
+      "200":
+        description: Sanitized daily brief projection strictly scoped to the authenticated Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-composite-views.yaml#/components/schemas/AgentTodayBriefResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+roomCatchup:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentRoomCatchup
+    summary: Aggregate a sanitized, noise-filtered Room catchup projection for an authorized Room member.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        description: Authorized Room identifier in the authenticated Agent's Tenant.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+      - name: since_hours
+        in: query
+        required: false
+        description: Lookback window in hours when since is not supplied (default 24, range 1..168).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 168
+      - name: since
+        in: query
+        required: false
+        description: RFC 3339 UTC timestamp lower bound for Room highlights and recent runs (within the last 168 hours; mutually exclusive with since_hours).
+        schema:
+          type: string
+          format: date-time
+          maxLength: 64
+      - name: limit
+        in: query
+        required: false
+        description: Maximum message highlights returned (default 30, range 1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Sanitized Room catchup projection strictly scoped to the authorized Room and caller.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-composite-views.yaml#/components/schemas/AgentRoomCatchupResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

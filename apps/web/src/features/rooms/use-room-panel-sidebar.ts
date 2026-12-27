@@ -56,6 +56,7 @@ export function useRoomPanelSidebar({
   const history = useContext(RoomPanelHistoryContext);
   const navigation = useNavigationType();
   const { key } = useLocation();
+  const roomScope = JSON.stringify([scope.accountId, scope.tenantId]);
   const entry = JSON.stringify([
     scope.accountId,
     scope.tenantId,
@@ -64,9 +65,17 @@ export function useRoomPanelSidebar({
   ]);
   const temporary = layout === "preview";
   function readDocumentReturn() {
-    if (temporary || navigation !== "POP" || profileOpen) return;
-    const open = history?.get(entry);
-    if (open === undefined || !hasActiveDocument(scope)) return;
+    if (temporary || profileOpen || !hasActiveDocument(scope)) return;
+    let open: boolean | undefined;
+    if (navigation === "POP") {
+      open = history?.entries.get(entry);
+    } else if (history?.hasPendingWorkspaceReturn(scope.tenantId)) {
+      const last = history.lastRoom.get(roomScope);
+      if (last?.roomId === scope.roomId) {
+        open = last.open;
+      }
+    }
+    if (open === undefined) return;
     // Match the inclusive overlay rule in globals.css, including font scaling.
     return open && !window.matchMedia("(max-width: 70rem)").matches;
   }
@@ -83,15 +92,33 @@ export function useRoomPanelSidebar({
     if (restored !== undefined) setExpertOpen(restored);
   }
   useLayoutEffect(() => {
+    // Workspace-return restoration is one-shot; clear once a Room commits so
+    // later unrelated visits never replay it.
+    history?.consumeWorkspaceReturn(scope.tenantId);
+  }, [entry, history, scope.tenantId]);
+  useLayoutEffect(() => {
     if (!history || temporary || profileOpen) return;
     return () => {
       // Check the departing tab too. A later visit can change the shared store.
-      history.delete(entry);
-      if (!hasActiveDocument(scope)) return;
-      history.set(entry, expertOpen);
-      if (history.size > 100) history.delete(history.keys().next().value!);
+      history.entries.delete(entry);
+      if (!hasActiveDocument(scope)) {
+        history.lastRoom.delete(roomScope);
+        return;
+      }
+      history.entries.set(entry, expertOpen);
+      if (history.entries.size > 100) {
+        history.entries.delete(history.entries.keys().next().value!);
+      }
+      history.lastRoom.delete(roomScope);
+      history.lastRoom.set(roomScope, {
+        roomId: scope.roomId,
+        open: expertOpen,
+      });
+      if (history.lastRoom.size > 100) {
+        history.lastRoom.delete(history.lastRoom.keys().next().value!);
+      }
     };
-  }, [entry, expertOpen, history, profileOpen, scope, temporary]);
+  }, [entry, expertOpen, history, profileOpen, roomScope, scope, temporary]);
   const panelOpen = temporary ? temporaryOpen : expertOpen;
   const setPanelOpen = temporary ? setTemporaryOpen : setExpertOpen;
   const lastLayout = useRef(layout);

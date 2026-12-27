@@ -1,0 +1,544 @@
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection, createServer, type Server } from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { setDesktopAirgapEnabledFlag } from "./airgap-guard.js";
+import { CredentialStore } from "./computer-credential.js";
+import {
+  ComputerDaemonModule,
+  MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
+  attachDesktopBridgeSocket,
+  desktopBridgeSocketPath,
+  desktopBridgeTokenPath,
+  spawnDaemon,
+  type ComputerDaemonOptions,
+  type DaemonChild,
+  type SpawnDaemonLaunchOptions,
+} from "./computer-daemon.js";
+import { ConfigStore } from "./config.js";
+import { EventBus, type ModuleContext } from "./modules.js";
+
+const TOKEN = "sr1.test-proxy-attach-0123456789abcdefghij";
+
+function canConnectTcp(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    const done = (ok: boolean) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+    socket.setTimeout(500, () => done(false));
+  });
+}
+
+function parseProxyHostPort(proxyUrl: string): { host: string; port: number } {
+  const parsed = new URL(proxyUrl);
+  return { host: parsed.hostname, port: Number(parsed.port) };
+}
+
+class SocketFakeChild implements DaemonChild {
+  readonly exits: ((code: number | null, reason?: string) => void)[] = [];
+  readonly processExits: ((code: number | null, reason?: string) => void)[] =
+    [];
+  readonly lines: ((line: string) => void)[] = [];
+  readonly written: Record<string, unknown>[] = [];
+  readonly mode = "socket" as const;
+  detached = false;
+  stopped = false;
+  killed = false;
+  constructor(
+    readonly pid: number,
+    readonly env: Record<string, string> = {},
+    readonly launchOptions?: SpawnDaemonLaunchOptions,
+  ) {}
+  onExit(listener: (code: number | null, reason?: string) => void): void {
+    this.exits.push(listener);
+  }
+  onProcessExit(
+    listener: (code: number | null, reason?: string) => void,
+  ): void {
+    this.processExits.push(listener);
+  }
+  onLine(listener: (line: string) => void): void {
+    this.lines.push(listener);
+  }
+  write(line: string): void {
+    this.written.push(JSON.parse(line) as Record<string, unknown>);
+  }
+  stop(): void {
+    this.stopped = true;
+    this.emitProcessExit(0);
+  }
+  kill(): void {
+    this.killed = true;
+  }
+  async detach(): Promise<void> {
+    this.detached = true;
+  }
+  send(message: object): void {
+    const raw = JSON.stringify(message);
+    for (const listener of this.lines) listener(raw);
+  }
+  emitTimeout(): void {
+    for (const listener of this.exits.splice(0)) {
+      listener(null, "desktop bridge socket connect timeout");
+    }
+  }
+  emitProcessExit(code: number | null, reason?: string): void {
+    for (const listener of this.exits.splice(0)) listener(code, reason);
+    for (const listener of this.processExits.splice(0)) listener(code, reason);
+  }
+}
+
+const tempDirs: string[] = [];
+const openServers: Server[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  setDesktopAirgapEnabledFlag(false);
+  vi.useRealTimers();
+  for (const server of openServers.splice(0)) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createContextAndStores(directory: string) {
+  const config = new ConfigStore(path.join(directory, "config.json"));
+  config.update({
+    computerId: "computer-proxy-1",
+    tenantId: "tenant-1",
+    displayName: "Proxy Mac",
+    workspaceGrants: [
+      {
+        grantId: "grant-1",
+        path: "/Users/me/Linger",
+        label: "Linger",
+        access: "read_write",
+        createdAt: "2026-12-27T00:00:00Z",
+      },
+    ],
+  });
+  const credentials = new CredentialStore(
+    path.join(directory, "credential.json"),
+  );
+  credentials.write({
+    computerId: "computer-proxy-1",
+    gatewayUrl: "wss://linger.example/v1/runner-gateway",
+    token: TOKEN,
+  });
+  const bus = new EventBus();
+  const ctx: ModuleContext = {
+    config,
+    bus,
+    log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    get: () => {
+      throw new Error("unused");
+    },
+  };
+  return { config, credentials, bus, ctx };
+}
+
+describe("ComputerDaemonModule proxy relay timeout protection & attach sync", () => {
+  it("Scenario A: keeps live child proxy open across bridge socket connect timeout and preserves it on live-PID attach", async () => {
+    const directory = createTempDir("linger-proxy-a-");
+    const computerDir = path.join(directory, "computer");
+    const { credentials, ctx } = createContextAndStores(directory);
+
+    const liveDaemonPid = 44221;
+    let spawnedChild: SocketFakeChild | undefined;
+    let attachAttempt = 0;
+    let attachedChild: SocketFakeChild | undefined;
+
+    const spawn: ComputerDaemonOptions["spawn"] = (
+      _configFile,
+      env,
+      launchOptions,
+    ) => {
+      spawnedChild = new SocketFakeChild(liveDaemonPid, env, launchOptions);
+      return spawnedChild;
+    };
+
+    const attachSocket: NonNullable<
+      ComputerDaemonOptions["attachSocket"]
+    > = async () => {
+      attachAttempt += 1;
+      if (attachAttempt === 1) {
+        // Cold start: no socket yet, forces spawn.
+        return undefined;
+      }
+      // Retry after connect timeout: daemon finished starting and accepts attach.
+      const handle = new SocketFakeChild(liveDaemonPid);
+      attachedChild = handle;
+      setTimeout(() => {
+        handle.send({
+          type: "status",
+          computer_id: "computer-proxy-1",
+          gateway_state: "connected",
+          pid: liveDaemonPid,
+          bridge_protocol_version: MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
+        });
+      }, 5);
+      return handle;
+    };
+
+    const daemon = new ComputerDaemonModule({
+      spawn,
+      attachSocket,
+      detachedSocket: true,
+      credentials,
+      directory: computerDir,
+      platform: "darwin",
+      env: { HOME: "/Users/me" },
+      resolveProxy: async () => "PROXY 127.0.0.1:7890",
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(spawnedChild).toBeDefined());
+
+    const initialProxyUrl = spawnedChild!.env.LINGER_RUNTIME_HTTPS_PROXY;
+    expect(initialProxyUrl).toMatch(/^http:\/\/linger:[^@]+@127\.0\.0\.1:\d+$/);
+    const { host, port } = parseProxyHostPort(initialProxyUrl!);
+    expect(await canConnectTcp(host, port)).toBe(true);
+
+    // Fire desktop bridge socket connect timeout WITHOUT real child process exit.
+    spawnedChild!.emitTimeout();
+
+    // Critical invariant: proxy listener MUST remain open while child PID is still alive!
+    expect(await canConnectTcp(host, port)).toBe(true);
+
+    // Trigger retry attach to the now-ready live daemon PID.
+    await vi.waitFor(() => expect(attachedChild).toBeDefined(), {
+      timeout: 5_000,
+    });
+    await vi.waitFor(() =>
+      expect(
+        attachedChild!.written.some(
+          (msg) => msg.type === "update_runtime_proxy",
+        ),
+      ).toBe(true),
+    );
+
+    const proxyMsg = attachedChild!.written.find(
+      (msg) => msg.type === "update_runtime_proxy",
+    );
+    expect(proxyMsg?.https_proxy).toBe(initialProxyUrl);
+    expect(await canConnectTcp(host, port)).toBe(true);
+
+    // Real cleanup closes the proxy listener cleanly.
+    await daemon.stop("quit");
+    expect(await canConnectTcp(host, port)).toBe(false);
+  });
+
+  it("Scenario B: pushes fresh update_runtime_proxy over Desktop Bridge when a new Desktop attaches after old Desktop exits", async () => {
+    const directory = createTempDir("linger-proxy-b-");
+    const computerDir = path.join(directory, "computer");
+    const stateDir = path.join(computerDir, "state");
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    chmodSync(stateDir, 0o700);
+    const socketPath = desktopBridgeSocketPath(stateDir, {
+      platform: "darwin",
+    })!;
+    const socketDir = path.dirname(socketPath);
+    mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketDir, 0o700);
+    if (socketDir !== stateDir) {
+      tempDirs.push(socketDir);
+    }
+    const tokenPath = desktopBridgeTokenPath(socketPath, stateDir);
+    const tokenDir = path.dirname(tokenPath);
+    mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+    chmodSync(tokenDir, 0o700);
+    const bridgeToken =
+      "deadbeef0123456789abcdef01234567deadbeef0123456789abcdef01234567";
+    writeFileSync(tokenPath, `${bridgeToken}\n`, { mode: 0o600 });
+    chmodSync(tokenPath, 0o600);
+
+    const receivedFrames: Record<string, unknown>[] = [];
+    const daemonPid = 55332;
+    const bridgeServer = createServer((conn) => {
+      conn.on("error", () => {});
+      let buffer = "";
+      conn.setEncoding("utf8");
+      conn.on("data", (chunk: string) => {
+        buffer += chunk;
+        let idx: number;
+        while ((idx = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          receivedFrames.push(msg);
+          if (msg.type === "hello") {
+            conn.write(
+              `${JSON.stringify({ type: "hello_ack", ok: true })}\n${JSON.stringify(
+                {
+                  type: "status",
+                  computer_id: "computer-proxy-1",
+                  gateway_state: "connected",
+                  pid: daemonPid,
+                  bridge_protocol_version:
+                    MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
+                },
+              )}\n`,
+            );
+          } else if (msg.type === "detach") {
+            conn.end();
+          }
+        }
+      });
+    });
+    openServers.push(bridgeServer);
+    await new Promise<void>((resolve, reject) => {
+      bridgeServer.once("error", reject);
+      bridgeServer.listen(socketPath, () => {
+        chmodSync(socketPath, 0o600);
+        resolve();
+      });
+    });
+
+    // 1. Old Desktop attaches, gets proxy #1, then detaches for update (closing proxy #1).
+    const first = createContextAndStores(directory);
+    const oldDesktop = new ComputerDaemonModule({
+      spawn: vi.fn(),
+      attachSocket: attachDesktopBridgeSocket,
+      detachedSocket: true,
+      credentials: first.credentials,
+      directory: computerDir,
+      platform: "darwin",
+      env: { HOME: "/Users/me" },
+      resolveProxy: async () => "PROXY 127.0.0.1:7890",
+    });
+    await oldDesktop.start(first.ctx);
+    await vi.waitFor(() =>
+      expect(
+        receivedFrames.some((msg) => msg.type === "update_runtime_proxy"),
+      ).toBe(true),
+    );
+    const firstProxyMsg = receivedFrames.find(
+      (msg) => msg.type === "update_runtime_proxy",
+    )!;
+    const firstProxyUrl =
+      typeof firstProxyMsg.https_proxy === "string"
+        ? firstProxyMsg.https_proxy
+        : "";
+    const firstEndpoint = parseProxyHostPort(firstProxyUrl);
+    expect(await canConnectTcp(firstEndpoint.host, firstEndpoint.port)).toBe(
+      true,
+    );
+
+    await oldDesktop.detachForUpdate();
+    expect(await canConnectTcp(firstEndpoint.host, firstEndpoint.port)).toBe(
+      false,
+    );
+
+    // 2. New Desktop starts and attaches to the still-running detached daemon.
+    const framesBeforeSecond = receivedFrames.length;
+    const second = createContextAndStores(directory);
+    const newDesktop = new ComputerDaemonModule({
+      spawn: vi.fn(),
+      attachSocket: attachDesktopBridgeSocket,
+      detachedSocket: true,
+      credentials: second.credentials,
+      directory: computerDir,
+      platform: "darwin",
+      env: { HOME: "/Users/me" },
+      resolveProxy: async () => "PROXY 127.0.0.1:7890",
+    });
+    await newDesktop.start(second.ctx);
+
+    await vi.waitFor(() => {
+      const freshUpdates = receivedFrames
+        .slice(framesBeforeSecond)
+        .filter((msg) => msg.type === "update_runtime_proxy");
+      expect(freshUpdates.length).toBeGreaterThanOrEqual(1);
+    });
+
+    const secondProxyMsg = receivedFrames
+      .slice(framesBeforeSecond)
+      .find((msg) => msg.type === "update_runtime_proxy")!;
+    const secondProxyUrl =
+      typeof secondProxyMsg.https_proxy === "string"
+        ? secondProxyMsg.https_proxy
+        : "";
+    expect(secondProxyUrl).toMatch(/^http:\/\/linger:[^@]+@127\.0\.0\.1:\d+$/);
+    expect(secondProxyUrl).not.toBe(firstProxyUrl);
+    expect(secondProxyMsg.http_proxy).toBe(secondProxyUrl);
+    expect(
+      typeof secondProxyMsg.no_proxy === "string"
+        ? secondProxyMsg.no_proxy
+        : "",
+    ).toContain("127.0.0.1");
+
+    const secondEndpoint = parseProxyHostPort(secondProxyUrl);
+    expect(await canConnectTcp(secondEndpoint.host, secondEndpoint.port)).toBe(
+      true,
+    );
+
+    await newDesktop.detachForUpdate();
+    expect(await canConnectTcp(secondEndpoint.host, secondEndpoint.port)).toBe(
+      false,
+    );
+  });
+
+  it("closes replacement runtime proxy listener on real child exit after airgap toggle", async () => {
+    const directory = createTempDir("linger-proxy-airgap-");
+    const computerDir = path.join(directory, "computer");
+    const { credentials, ctx } = createContextAndStores(directory);
+
+    const liveDaemonPid = 66118;
+    let spawnedChild: SocketFakeChild | undefined;
+
+    const spawn: ComputerDaemonOptions["spawn"] = (
+      _configFile,
+      env,
+      launchOptions,
+    ) => {
+      const child = new SocketFakeChild(liveDaemonPid, env, launchOptions);
+      const originalWrite = child.write.bind(child);
+      child.write = (line: string) => {
+        originalWrite(line);
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.type === "airgap.set" && typeof msg.id === "string") {
+          child.send({
+            type: "airgap.ack",
+            id: msg.id,
+            enabled: Boolean(msg.enabled),
+            blocked_count: 0,
+          });
+        }
+      };
+      spawnedChild = child;
+      return child;
+    };
+
+    const daemon = new ComputerDaemonModule({
+      spawn,
+      attachSocket: async () => undefined,
+      detachedSocket: true,
+      credentials,
+      directory: computerDir,
+      platform: "darwin",
+      env: { HOME: "/Users/me" },
+      resolveProxy: async () => "PROXY 127.0.0.1:7890",
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(spawnedChild).toBeDefined());
+
+    const initialProxyUrl = spawnedChild!.env.LINGER_RUNTIME_HTTPS_PROXY!;
+    const initialEndpoint = parseProxyHostPort(initialProxyUrl);
+    expect(
+      await canConnectTcp(initialEndpoint.host, initialEndpoint.port),
+    ).toBe(true);
+
+    // Enable airgap: initial proxy closes.
+    setDesktopAirgapEnabledFlag(true);
+    const onAck = await daemon.setAirgap(true, "test");
+    expect(onAck.acked).toBe(true);
+    expect(
+      await canConnectTcp(initialEndpoint.host, initialEndpoint.port),
+    ).toBe(false);
+
+    // Disable airgap: replacement proxy opens and is pushed over Desktop Bridge.
+    setDesktopAirgapEnabledFlag(false);
+    const offAck = await daemon.setAirgap(false, "test");
+    expect(offAck.acked).toBe(true);
+    await vi.waitFor(() =>
+      expect(
+        spawnedChild!.written.some(
+          (msg) => msg.type === "update_runtime_proxy",
+        ),
+      ).toBe(true),
+    );
+    const replacementMsg = spawnedChild!.written.find(
+      (msg) => msg.type === "update_runtime_proxy",
+    )!;
+    const replacementProxyUrl =
+      typeof replacementMsg.https_proxy === "string"
+        ? replacementMsg.https_proxy
+        : "";
+    expect(replacementProxyUrl).toMatch(
+      /^http:\/\/linger:[^@]+@127\.0\.0\.1:\d+$/,
+    );
+    expect(replacementProxyUrl).not.toBe(initialProxyUrl);
+    const replacementEndpoint = parseProxyHostPort(replacementProxyUrl);
+    expect(
+      await canConnectTcp(replacementEndpoint.host, replacementEndpoint.port),
+    ).toBe(true);
+
+    // Real child process exit MUST close the replacement proxy listener (zero leak).
+    spawnedChild!.emitProcessExit(0);
+    expect(
+      await canConnectTcp(replacementEndpoint.host, replacementEndpoint.port),
+    ).toBe(false);
+
+    await daemon.stop("quit");
+  });
+
+  it("spawnDaemon separates socket connect timeout from real child process exit", async () => {
+    const dir = createTempDir("linger-spawn-timeout-");
+    const socketPath = desktopBridgeSocketPath(dir, {
+      platform: "darwin",
+    })!;
+    const socketDir = path.dirname(socketPath);
+    mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketDir, 0o700);
+    if (socketDir !== dir) {
+      tempDirs.push(socketDir);
+    }
+    const logPath = path.join(dir, "daemon.log");
+    const scriptPath = path.join(dir, "slow-daemon");
+    writeFileSync(scriptPath, "#!/bin/sh\nsleep 1.5\nexit 0\n");
+    chmodSync(scriptPath, 0o755);
+
+    const child = spawnDaemon(scriptPath, logPath, {
+      connectTimeoutMs: 120,
+    })(
+      "config.json",
+      {},
+      {
+        desktopSocket: socketPath,
+      },
+    );
+
+    let processExitFired = false;
+    child.onProcessExit?.(() => {
+      processExitFired = true;
+    });
+
+    const [code, reason] = await new Promise<[number | null, string?]>(
+      (resolve) => child.onExit((...args) => resolve(args)),
+    );
+    expect(code).toBeNull();
+    expect(reason).toBe("desktop bridge socket connect timeout");
+    // Child is still alive sleeping; onProcessExit must NOT have fired!
+    expect(processExitFired).toBe(false);
+    if (child.pid) {
+      try {
+        process.kill(child.pid, "SIGTERM");
+      } catch {
+        // Ignore if already exited.
+      }
+    }
+  });
+});

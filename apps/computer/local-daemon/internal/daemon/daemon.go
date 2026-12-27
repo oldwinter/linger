@@ -493,8 +493,9 @@ type Daemon struct {
 	runtimeIdentityDiagnostics atomic.Bool
 	// runtimeHealth holds whether the current Agent Service declared
 	// serviceFeatureRuntimeHealth in its welcome.
-	runtimeHealth   atomic.Bool
-	runtimeCommands atomic.Bool
+	runtimeHealth                 atomic.Bool
+	runtimeCommands               atomic.Bool
+	runtimeCatalogDiagnosticCodes atomic.Bool
 	// sandboxPassport holds whether the current Agent Service declared
 	// serviceFeatureSandboxPassport in its welcome.
 	sandboxPassport atomic.Bool

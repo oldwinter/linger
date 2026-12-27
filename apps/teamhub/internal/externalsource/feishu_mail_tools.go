@@ -312,11 +312,7 @@ func (c feishuMailCall) createDraft(ctx context.Context) (map[string]any, error)
 	if len(message.To)+len(message.Cc)+len(message.Bcc) == 0 {
 		return nil, errors.Join(ErrInvalid, errors.New("a draft needs at least one recipient"))
 	}
-	raw, err := feishu.BuildMessage(message)
-	if err != nil {
-		return nil, err
-	}
-	draftID, err := c.mailbox.CreateDraft(ctx, raw)
+	draftID, err := c.mailbox.SaveMessageDraft(ctx, "", message)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +321,9 @@ func (c feishuMailCall) createDraft(ctx context.Context) (map[string]any, error)
 
 func (c feishuMailCall) updateDraft(ctx context.Context) (map[string]any, error) {
 	draftID := c.str("draft_id")
+	if draftID == "" {
+		return nil, ErrInvalid
+	}
 	raw, _, err := c.mailbox.GetDraft(ctx, draftID)
 	if err != nil {
 		return nil, err
@@ -336,10 +335,7 @@ func (c feishuMailCall) updateDraft(ctx context.Context) (map[string]any, error)
 	if err = c.apply(&message); err != nil {
 		return nil, err
 	}
-	if raw, err = feishu.BuildMessage(message); err != nil {
-		return nil, err
-	}
-	if err = c.mailbox.UpdateDraft(ctx, draftID, raw); err != nil {
+	if _, err = c.mailbox.SaveMessageDraft(ctx, draftID, message); err != nil {
 		return nil, err
 	}
 	return map[string]any{"draft_id": draftID}, nil

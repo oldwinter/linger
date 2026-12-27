@@ -122,8 +122,8 @@ internal class WorkspaceSnapshot(
             val locked = prev.core.biometricLocked || raw.biometricLocked
             val pairing = !raw.demoMode && (expected != null || raw.relayPendingCode.isNotBlank() ||
                 host != null && (raw.phase != "disconnected" || raw.offlineViewingCache) &&
-                (!host.identified() || cacheOwners?.needsIdentity(host) == true ||
-                    raw.usesWorkspaceContract && !raw.hasWorkspaceOwner() && !locked))
+                !locked && (!host.identified() || cacheOwners?.needsIdentity(host) == true ||
+                    raw.usesWorkspaceContract && !raw.hasWorkspaceOwner()))
             // A refused approval and an unauthorized first Me stop the native
             // handshake. Go keeps the selected profile even after disconnect.
             val terminated = raw.pairingEnded && !raw.hasWorkspaceOwner() &&

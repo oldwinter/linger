@@ -142,9 +142,11 @@ const EVERYDAY_AGENT_INFO_TABS = [
 ] as const satisfies readonly (readonly [AgentInfoTab, Message<string>])[];
 
 export function AgentInfoContent({
+  accountId,
   actor,
   batchAccountId,
   availability,
+  canEditBackgroundCard,
   canEditIdentity = false,
   canEditName = false,
   currentActorId,
@@ -164,10 +166,12 @@ export function AgentInfoContent({
   tenantId,
   workingFolderCard,
 }: {
+  accountId?: string;
   actor: TeamHubActor;
   batchAccountId?: string;
   tenantId: string;
   availability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
+  canEditBackgroundCard?: boolean;
   canEditIdentity?: boolean;
   canEditName?: boolean;
   currentActorId?: string;
@@ -204,20 +208,42 @@ export function AgentInfoContent({
   const activeTab: AgentInfoTab = visibleTabs.some(([id]) => id === tab)
     ? tab
     : "basic";
+  const providedAccountId = accountId ?? batchAccountId;
   const identityQuery = useQuery({
     ...teamHubIdentityQueryOptions(client),
-    enabled: simpleMode,
+    enabled: simpleMode && !providedAccountId,
   });
   const tenantAgentsQuery = useQuery({
     ...tenantAgentsQueryOptions(client, tenantId),
-    enabled: simpleMode,
+    enabled: simpleMode && canEditBackgroundCard === undefined,
   });
   const everydayAgent = simpleMode
     ? tenantAgentsQuery.data?.items.find(
         (candidate) => candidate.actor.id === actor.id,
       )
     : undefined;
-  const everydayAccountId = identityQuery.data?.account.id;
+  const backgroundCardAccountId =
+    providedAccountId ??
+    (simpleMode && everydayAgent ? identityQuery.data?.account.id : undefined);
+  const roomQuery = useQuery({
+    ...roomQueryOptions(client, tenantId, roomId ?? ""),
+    enabled: Boolean(roomId && backgroundCardAccountId),
+  });
+  const showBackgroundCard = Boolean(
+    backgroundCardAccountId && roomQuery.data?.participation !== "left",
+  );
+  const backgroundCardSponsor = Boolean(
+    (canEditBackgroundCard ??
+      (everydayAgent
+        ? Boolean(
+            currentActorId &&
+            currentActorId === everydayAgent.created_by.id &&
+            everydayAgent.status === "active",
+          )
+        : canEditIdentity)) &&
+    !roomQuery.data?.archived_at &&
+    !roomQuery.data?.direct_peer_archived,
+  );
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const tabId = useId();
@@ -362,20 +388,19 @@ export function AgentInfoContent({
       >
         {workingFolderCard}
         {details}
-        {simpleMode && everydayAccountId && everydayAgent ? (
-          <Suspense fallback={null}>
-            <BackgroundCard
-              key={JSON.stringify([everydayAccountId, tenantId, actor.id])}
-              accountId={everydayAccountId}
-              agentId={actor.id}
-              sponsor={Boolean(
-                currentActorId &&
-                currentActorId === everydayAgent.created_by.id &&
-                everydayAgent.status === "active",
-              )}
-              tenantId={tenantId}
-            />
-          </Suspense>
+        {showBackgroundCard && backgroundCardAccountId ? (
+          <div className={AGENT_INFO_SECTION_INSET_CLASS}>
+            <Suspense fallback={null}>
+              <BackgroundCard
+                key={`${backgroundCardAccountId}:${tenantId}:${actor.id}`}
+                accountId={backgroundCardAccountId}
+                agentId={actor.id}
+                embedded
+                sponsor={backgroundCardSponsor}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          </div>
         ) : null}
         {batchAccountId ? (
           <div className={AGENT_INFO_SECTION_INSET_CLASS}>

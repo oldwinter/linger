@@ -4326,6 +4326,40 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/brief/today": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Aggregate a sanitized daily brief for the authenticated Agent across pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals. */
+    get: operations["getAgentTodayBrief"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/rooms/{roomId}/catchup": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Aggregate a sanitized, noise-filtered Room catchup projection for an authorized Room member. */
+    get: operations["getAgentRoomCatchup"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -11223,6 +11257,106 @@ export interface components {
       execution_status?: components["schemas"]["AgentConfirmationExecutionStatus"];
       /** @description Sanitized summary or outcome excerpt with secrets and host paths redacted. */
       summary?: string;
+    };
+    /** @description Sanitized pending Tier C confirmation card owned by the authenticated Agent and Sponsor scope. Never includes raw request arguments or host paths. */
+    AgentBriefConfirmationItem: {
+      request_id: string;
+      action: string;
+      room_id: string;
+      status: components["schemas"]["AgentConfirmationStatus"];
+      summary?: string;
+      /** Format: date-time */
+      expires_at?: string;
+    };
+    /** @description Sanitized summary of an active Work Item visible to the authenticated Agent. */
+    AgentBriefWorkItem: {
+      id: string;
+      room_id?: string;
+      title: string;
+      status: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized summary of a recently failed Agent Run within the requested window. */
+    AgentBriefFailedRun: {
+      run_id: string;
+      room_id?: string;
+      status: string;
+      error_summary?: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized active Personal Pulse Goal included only when the caller is authorized for get_personal_goals (AnotherMe outside Task Context). */
+    AgentBriefGoal: {
+      id: string;
+      title: string;
+      status: string;
+      health: string;
+      progress_percent: number;
+      target_date?: string;
+    };
+    AgentBriefSummaryCounts: {
+      pending_confirmations: number;
+      active_work_items: number;
+      recent_failed_runs: number;
+      active_goals: number;
+      /** @description True when one or more sections were capped by the per-section limit. */
+      truncated: boolean;
+    };
+    /** @description Composite daily brief aggregated server-side strictly within the authenticated Agent's Tenant, Actor, and Room authorization scope. */
+    AgentTodayBriefResponse: {
+      /** Format: date-time */
+      generated_at: string;
+      window_hours: number;
+      pending_confirmations: components["schemas"]["AgentBriefConfirmationItem"][];
+      active_work_items: components["schemas"]["AgentBriefWorkItem"][];
+      recent_failed_runs: components["schemas"]["AgentBriefFailedRun"][];
+      active_goals: components["schemas"]["AgentBriefGoal"][];
+      summary_counts: components["schemas"]["AgentBriefSummaryCounts"];
+    };
+    /** @enum {string} */
+    AgentCatchupRoomKind: "room" | "direct" | "thread";
+    AgentCatchupRoom: {
+      id: string;
+      name: string;
+      kind: components["schemas"]["AgentCatchupRoomKind"];
+    };
+    AgentCatchupWindow: {
+      /** Format: date-time */
+      since: string;
+      /** Format: date-time */
+      until: string;
+      message_count: number;
+      truncated: boolean;
+    };
+    /** @description Sanitized, noise-filtered recent Room message highlight. */
+    AgentCatchupHighlight: {
+      message_id: string;
+      author_actor_id: string;
+      author_display_name: string;
+      author_kind: string;
+      message_kind: string;
+      excerpt: string;
+      /** Format: date-time */
+      created_at: string;
+    };
+    /** @description Sanitized summary of a recent Agent Run inside the Room. */
+    AgentCatchupRunSummary: {
+      run_id: string;
+      agent_actor_id?: string;
+      status: string;
+      summary?: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Sanitized, noise-filtered Room catchup projection scoped strictly to an authorized Room member in the authenticated Agent's Tenant. */
+    AgentRoomCatchupResponse: {
+      room: components["schemas"]["AgentCatchupRoom"];
+      window: components["schemas"]["AgentCatchupWindow"];
+      highlights: components["schemas"]["AgentCatchupHighlight"][];
+      open_work_items: components["schemas"]["AgentBriefWorkItem"][];
+      pending_confirmations: components["schemas"]["AgentBriefConfirmationItem"][];
+      recent_runs: components["schemas"]["AgentCatchupRunSummary"][];
     };
   };
   responses: {
@@ -19423,6 +19557,72 @@ export interface operations {
         };
         content: {
           "application/x-ndjson": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentTodayBrief: {
+    parameters: {
+      query?: {
+        /** @description Lookback window in hours for recent failed runs (default 24, range 1..168). */
+        window_hours?: number;
+        /** @description Maximum items returned per section (default 10, range 1..25). */
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized daily brief projection strictly scoped to the authenticated Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentTodayBriefResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentRoomCatchup: {
+    parameters: {
+      query?: {
+        /** @description Lookback window in hours when since is not supplied (default 24, range 1..168). */
+        since_hours?: number;
+        /** @description RFC 3339 UTC timestamp lower bound for Room highlights and recent runs (within the last 168 hours; mutually exclusive with since_hours). */
+        since?: string;
+        /** @description Maximum message highlights returned (default 30, range 1..100). */
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        /** @description Authorized Room identifier in the authenticated Agent's Tenant. */
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Room catchup projection strictly scoped to the authorized Room and caller. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoomCatchupResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

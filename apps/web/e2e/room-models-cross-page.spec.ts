@@ -10,7 +10,7 @@ import {
   navigateAndAwaitEnterprise,
   runAndAwaitResponse,
   runWithModelErrorObservation,
-  waitForComposerPrivacyShield,
+  waitForRoomComposer,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -81,7 +81,7 @@ async function signIn(
       count: isLocalOrigin ? 2 : 1,
       description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
       settleObservedRequests,
-      waitForReady: () => waitForComposerPrivacyShield(page),
+      waitForReady: () => waitForRoomComposer(page),
     },
   );
 }
@@ -381,7 +381,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
           {
             requirePolicy: true,
             settleObservedRequests,
-            waitForReady: () => waitForComposerPrivacyShield(page),
+            waitForReady: () => waitForRoomComposer(page),
           },
           () => page.goto(directRoomPath),
         );

@@ -10,9 +10,10 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { EnterpriseAuditTab } from "./enterprise-audit-tab";
 import type { EnterpriseStatusResponse } from "./enterprise-queries";
 import { EnterpriseSettingsPage } from "./enterprise-settings-page";
 
@@ -361,6 +362,161 @@ describe("Enterprise console resilience (#1465)", () => {
       createObjectURL.mockRestore();
       revokeObjectURL.mockRestore();
       clickSpy.mockRestore();
+    }
+  });
+
+  it("formats EnterpriseAuditTab timestamps adaptively in en and zh-CN and fails closed on invalid occurred_at (#2171)", async () => {
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const dtfSpy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function MockDateTimeFormat(locales, options) {
+        return new OriginalDateTimeFormat(locales, {
+          timeZone: "Asia/Shanghai",
+          ...options,
+        });
+      });
+    const nowSpy = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-12-26T08:30:00.000Z"));
+    const RealDate = Date;
+    const FixedDate = class extends RealDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) {
+          super("2026-12-26T08:30:00.000Z");
+        } else {
+          // @ts-expect-error Forwarding variadic Date constructor args in test.
+          super(...args);
+        }
+      }
+    };
+    vi.stubGlobal("Date", FixedDate);
+
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/enterprise/audit-events",
+        () => ({
+          events: [
+            {
+              action: "inference.local.complete",
+              actor_email: "alice@example.com",
+              category: "inference",
+              chain_seq: 1,
+              event_hash: "1".repeat(64),
+              id: "ev-same",
+              metadata: {},
+              occurred_at: "2026-12-26T06:15:09.000Z",
+              outcome: "success",
+              prev_hash: "0".repeat(64),
+              severity: "info",
+            },
+            {
+              action: "egress.blocked",
+              actor_email: "bob@example.com",
+              category: "policy",
+              chain_seq: 2,
+              event_hash: "2".repeat(64),
+              id: "ev-prior-day",
+              metadata: {},
+              occurred_at: "2026-12-20T06:15:09.000Z",
+              outcome: "denied",
+              prev_hash: "1".repeat(64),
+              severity: "high",
+            },
+            {
+              action: "session.verified",
+              actor_email: "carol@example.com",
+              category: "auth",
+              chain_seq: 3,
+              event_hash: "3".repeat(64),
+              id: "ev-prior-year",
+              metadata: {},
+              occurred_at: "2025-11-15T06:15:09.000Z",
+              outcome: "success",
+              prev_hash: "2".repeat(64),
+              severity: "info",
+            },
+            {
+              action: "clock.check",
+              actor_email: "sys@example.com",
+              category: "system",
+              chain_seq: 4,
+              event_hash: "4".repeat(64),
+              id: "ev-invalid",
+              metadata: {},
+              occurred_at: "2026-02-30T01:02:03Z",
+              outcome: "warning",
+              prev_hash: "3".repeat(64),
+              severity: "info",
+            },
+            {
+              action: "clock.null",
+              actor_email: "sys@example.com",
+              category: "system",
+              chain_seq: 5,
+              event_hash: "5".repeat(64),
+              id: "ev-null",
+              metadata: {},
+              occurred_at: null as unknown as string,
+              outcome: "warning",
+              prev_hash: "4".repeat(64),
+              severity: "info",
+            },
+          ],
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const { container, rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <EnterpriseAuditTab
+            client={runtime.client}
+            status={makeStatus()}
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("alice@example.com")).toBeVisible();
+
+      const getTimeCells = () =>
+        Array.from(container.querySelectorAll("tbody tr td:nth-child(2)")).map(
+          (cell) => cell.textContent?.trim() ?? "",
+        );
+
+      expect(getTimeCells()).toEqual([
+        "14:15:09",
+        "Dec 20, 14:15:09",
+        "Nov 15, 2025, 14:15:09",
+        "\u2014",
+        "\u2014",
+      ]);
+
+      await setLanguage("zh-CN");
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <EnterpriseAuditTab
+            client={runtime.client}
+            status={makeStatus()}
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(getTimeCells()).toEqual([
+        "14:15:09",
+        "12\u670820\u65e5 14:15:09",
+        "2025\u5e7411\u670815\u65e5 14:15:09",
+        "\u2014",
+        "\u2014",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      nowSpy.mockRestore();
+      dtfSpy.mockRestore();
     }
   });
 });
