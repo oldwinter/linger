@@ -246,6 +246,7 @@ type activeOpLease struct {
 	pauseCapture           *pauseCaptureSlot
 	capsulePauseID         string
 	capsuleFreshObsPending bool
+	capsuleSynthesis       *inFlightCapsuleSynthesis
 	lastInputKind          InputKind
 	pausedAtWall           time.Time
 	resumeAtMono           time.Duration
@@ -371,6 +372,7 @@ type HumanTakeoverController struct {
 	lastCapsuleOutcome    *TakeoverCapsuleOutcome
 	roomCapsuleOutcomes   map[string]*TakeoverCapsuleOutcome
 	sensitiveSkippedCount uint64
+	nextSynthesisGen      uint64
 }
 
 // NewHumanTakeoverController constructs a HumanTakeoverController with
@@ -2848,6 +2850,7 @@ func (c *HumanTakeoverController) Snapshot() HumanTakeoverSnapshot {
 	if c == nil {
 		return HumanTakeoverSnapshot{Status: HumanTakeoverStatusIdle}
 	}
+	c.reconcilePendingCapsulesAgainstProvider()
 	c.mu.Lock()
 	snap := c.snapshotLocked(c.clock.NowMono())
 	c.mu.Unlock()

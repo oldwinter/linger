@@ -445,8 +445,13 @@ func TestTakeoverCapsule_DefaultPathFreshObservationAndLivePrivacySwitch(t *test
 		`{"text":"[4] AXSecureTextField [focused]"}`,
 		`{"text":"[9] PasswordField [secure]"}`,
 	} {
-		_, secure := parseObservedAXElementsFromResult(json.RawMessage(sample))
-		if !secure {
+		parsed := parseObservedToolCallPayload(nil, json.RawMessage(sample))
+		snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+			WindowTitle:      parsed.title,
+			IsSecureFocused:  parsed.isSecureFocused,
+			HasSecureElement: parsed.isSecureFocused,
+		}, parsed.body, nil)
+		if !snap.IsSecureFocused {
 			t.Fatalf("expected untitled secure AX row %s to set isSecureFocused=true", sample)
 		}
 	}
@@ -478,10 +483,14 @@ func TestTakeoverReadsRetainedWindowContent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		title, _, _, _ := extractWindowTitleFromToolCall(nil, retained)
-		rows, secure := parseObservedAXElementsFromResult(retained)
-		if title != "Inventory" || secure || len(rows) != 1 || rows[0].Title != "Refresh" {
-			t.Fatalf("lost window observation: %q %+v", title, rows)
+		parsed := parseObservedToolCallPayload(nil, retained)
+		snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+			WindowTitle:      parsed.title,
+			IsSecureFocused:  parsed.isSecureFocused,
+			HasSecureElement: parsed.isSecureFocused,
+		}, parsed.body, nil)
+		if parsed.title != "Inventory" || snap.IsSecureFocused || len(snap.Elements) != 1 || snap.Elements[0].Title != "Refresh" {
+			t.Fatalf("lost window observation: %q %+v", parsed.title, snap.Elements)
 		}
 	}
 }
@@ -747,16 +756,20 @@ func TestTakeoverCapsule_P1_2_EmptyWindowTitleSameAppProbeFailsClosed(t *testing
 func TestTakeoverCapsule_P2_1_WindowsAXTreeWindowHeaderParsed(t *testing.T) {
 	t.Parallel()
 	fixture := json.RawMessage(`{"text":"window_id=111477510 pid=4242\n- Window \"Save As\"\n  - [53] ComboBox \"File name:\""}`)
-	title, _, _, _ := extractWindowTitleFromToolCall(nil, fixture)
-	if title != "Save As" {
-		t.Fatalf("expected Windows AX tree WindowTitle=%q, got %q", "Save As", title)
+	parsed := parseObservedToolCallPayload(nil, fixture)
+	if parsed.title != "Save As" {
+		t.Fatalf("expected Windows AX tree WindowTitle=%q, got %q", "Save As", parsed.title)
 	}
-	rows, secure := parseObservedAXElementsFromResult(fixture)
-	if secure {
+	snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
+		WindowTitle:      parsed.title,
+		IsSecureFocused:  parsed.isSecureFocused,
+		HasSecureElement: parsed.isSecureFocused,
+	}, parsed.body, nil)
+	if snap.IsSecureFocused {
 		t.Fatalf("expected non-secure Windows Save As dialog")
 	}
-	if len(rows) != 1 || rows[0].Role != "ComboBox" || rows[0].Title != "File name:" {
-		t.Fatalf("expected ComboBox File name: control row without duplicating Window header, got %+v", rows)
+	if len(snap.Elements) != 1 || snap.Elements[0].Role != "ComboBox" || snap.Elements[0].Title != "File name:" {
+		t.Fatalf("expected ComboBox File name: control row without duplicating Window header, got %+v", snap.Elements)
 	}
 }
 
@@ -1143,22 +1156,20 @@ func TestTakeoverCapsule_ObservedAXParserPreservesPrivacyBeyondLimits(t *testing
 		t.Fatal(err)
 	}
 
-	title, _, _, _ := extractWindowTitleFromToolCall(nil, payload)
-	if !strings.Contains(title, "Incognito") {
-		t.Fatalf("expected full window title containing Incognito, got %q", title)
+	parsed := parseObservedToolCallPayload(nil, payload)
+	if !strings.Contains(parsed.title, "Incognito") {
+		t.Fatalf("expected full window title containing Incognito, got %q", parsed.title)
 	}
 
-	rows, secure := parseObservedAXElementsFromResult(payload)
-	snap := uiruntime.TakeoverBoundarySnapshot{
+	snap := buildObservedTakeoverBoundaryFromBody(uiruntime.TakeoverBoundarySnapshot{
 		AppBundleID:      "com.google.chrome",
 		AppName:          "Google Chrome",
 		WindowTitle:      "Operations Dashboard",
-		Elements:         rows,
-		IsSecureFocused:  secure,
-		HasSecureElement: secure,
-	}
+		IsSecureFocused:  parsed.isSecureFocused,
+		HasSecureElement: parsed.isSecureFocused,
+	}, parsed.body, nil)
 	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snap, nil); !d.Sensitive {
-		t.Fatalf("expected parsed AX elements beyond index 20 to trip privacy fuse, got %+v (len=%d, secure=%v)", d, len(rows), secure)
+		t.Fatalf("expected parsed AX elements beyond index 20 to trip privacy fuse, got %+v (len=%d, secure=%v)", d, len(snap.Elements), snap.IsSecureFocused)
 	}
 }
 
